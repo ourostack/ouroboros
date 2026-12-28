@@ -2436,11 +2436,13 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
-    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    // Only an agent kept where agents live changes this machine, never a throwaway or synthetic one.
+    let kept = !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|folder| root.parent() == Some(folder.as_path()));
     let minded = || {
-        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
-        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        if kept && !uses_synthetic {
+        if kept {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2468,12 +2470,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     let custom = UP_SETUP.iter().any(|name| has(p, name));
-    let managed = !custom
-        && !has(p, "foreground")
-        && !uses_synthetic
-        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
-            .iter()
-            .any(|folder| root.parent() == Some(folder.as_path()));
+    let managed = kept && !custom && !has(p, "foreground");
     let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
         startup::prepare(&agent, &root, running.is_some())
     } else {
@@ -2583,7 +2580,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let watching = Arc::downgrade(&daemon);
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         ouro_daemon::heart::sign_ins::keep(&daemon);
-        if !uses_synthetic {
+        if kept {
             ouro_daemon::hands::messages::keep_current(&daemon);
         }
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
