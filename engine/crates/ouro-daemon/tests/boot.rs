@@ -595,6 +595,13 @@ fn answer_to(approval: &Value, approved: bool) -> ApprovalAnswer {
     }
 }
 
+/// A guest reads what people said in the chat, but not the call it led to or that it waits.
+fn assert_not_told_of_the_call(heard: &str) {
+    for private in ["Waiting for approval", "called `wire_money`", "tool_use"] {
+        assert!(!heard.contains(private), "{heard}");
+    }
+}
+
 #[test]
 fn an_approval_answered_after_another_message_still_settles_its_call_once() {
     for approved in [true, false] {
@@ -622,7 +629,7 @@ fn an_approval_answered_after_another_message_still_settles_its_call_once() {
         guest.trust = Trust::Acquaintance;
         d.run_turn(&guest, &model).unwrap();
         let heard = model.0.lock().unwrap().clone();
-        assert!(!heard.contains("wire_money"), "{heard}");
+        assert_not_told_of_the_call(&heard);
 
         let answer = answer_to(&approval, approved);
         assert!(d.resume(&req, &answer, &Stopped).is_err());
@@ -638,7 +645,7 @@ fn an_approval_answered_after_another_message_still_settles_its_call_once() {
         // The moved step still belongs to the trust that asked for it.
         d.run_turn(&guest, &model).unwrap();
         let heard = model.0.lock().unwrap().clone();
-        assert!(!heard.contains("wire_money"), "{heard}");
+        assert_not_told_of_the_call(&heard);
         d.run_turn(&meanwhile, &model).unwrap();
         let heard = model.0.lock().unwrap().clone();
         assert!(!heard.contains("Waiting for approval"), "{heard}");
@@ -673,7 +680,7 @@ fn two_calls_waiting_in_one_session_are_answered_in_either_order() {
             guest.trust = Trust::Acquaintance;
             d.run_turn(&guest, &model).unwrap();
             let heard = model.0.lock().unwrap().clone();
-            assert!(!heard.contains("wire_money"), "{heard}");
+            assert_not_told_of_the_call(&heard);
             assert_eq!(ran.load(Ordering::SeqCst), done + 1, "{order:?}");
         }
     }
