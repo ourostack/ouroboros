@@ -72,9 +72,11 @@ const HOUSEKEEPING: &[&str] = &["generation", "source_path", "source_sha256"];
 /// Columns that hold a JSON document, whose fields can be asked for like columns.
 const DOCUMENTS: &[&str] = &["body", "payload", "receipt"];
 
-/// The session a message belongs to.
-const SESSION: &str =
-    "coalesce(payload->>'$.session', transport || ':' || (payload->>'$.params.conversation_id'))";
+/// The session a message belongs to. A thread is its own, except where
+/// [`crate::UNIFIED_THREAD_TRANSPORTS`] keeps it in the chat's.
+const SESSION: &str = "coalesce(payload->>'$.session', transport || ':' || \
+     (payload->>'$.params.conversation_id') || CASE WHEN transport = 'imessage' \
+     THEN '' ELSE coalesce('#' || (payload->>'$.params.thread_id'), '') END)";
 /// Where a `turn_attempts` row's message is.
 const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key";
 /// Where what a `side_effect_journal` row sent is.
@@ -112,10 +114,18 @@ const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
     ("side_effect_journal", &["sense"], "payload->>'$.transport'", SENT),
     ("side_effect_journal", &["conversation_id"], "payload->>'$.conversation_id'", SENT),
     ("side_effect_journal", &["text"], "payload->>'$.text'", SENT),
+    ("side_effect_journal", &["session_id", "session_key"], "coalesce(receipt->>'$.session', \
+        (SELECT (payload->>'$.transport') || ':' || (payload->>'$.conversation_id') || \
+         CASE WHEN payload->>'$.transport' = 'imessage' \
+         THEN '' ELSE coalesce('#' || (payload->>'$.thread_id'), '') END \
+         FROM main.side_effect_payloads AS sent \
+         WHERE sent.idempotency_key = side_effect_journal.idempotency_key))", ""),
     ("flight_events", &["payload"], "body", ""),
     ("flight_events", &["kind", "event"], "coalesce(body->>'$.event', body->>'$.kind')", ""),
     ("flight_events", &["created_at_ms", "ts_ms"], "coalesce(body->>'$.at_ms', \
         CAST(unixepoch(body->>'$.recordedAt', 'subsec') * 1000 AS INTEGER))", ""),
+    ("scheduled_tasks", &["last_run_at_ms"], "body->>'$.last_run_ms'", ""),
+    ("scheduled_tasks", &["next_run_at_ms"], "body->>'$.next_run_ms'", ""),
     ("jobs", &["id"], "job_id", ""),
     ("evolution_trace_lines", &["id"], "case_id", ""),
     ("counters", &["id", "key"], "name", ""),
