@@ -134,6 +134,8 @@ pub struct Download {
     pub sha256: String,
 }
 
+type CheckPrograms = fn(&Path) -> Result<(), String>;
+
 impl Download {
     /// Puts the file at `to`. Its bytes collect in a `.part` file beside it, so a download that was
     /// cut off goes on from where it stopped. They come through this process, so `curl` ends when it does.
@@ -254,19 +256,11 @@ impl Download {
     }
 
     /// Check the extracted programs before making them visible to another agent.
-    pub fn unpack_checked(
-        &self,
-        to: &Path,
-        check: fn(&Path) -> Result<(), String>,
-    ) -> Result<(), String> {
+    pub fn unpack_checked(&self, to: &Path, check: CheckPrograms) -> Result<(), String> {
         Self::note(to, self.download_and_unpack(to, Some(check)))
     }
 
-    fn download_and_unpack(
-        &self,
-        to: &Path,
-        check: Option<fn(&Path) -> Result<(), String>>,
-    ) -> Result<(), String> {
+    fn download_and_unpack(&self, to: &Path, check: Option<CheckPrograms>) -> Result<(), String> {
         let archive = self.archive(to);
         self.download(&archive)?;
         let unpacked = (|| {
