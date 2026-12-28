@@ -213,6 +213,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         wait: ouro_core::waiting::Wait::since(since_ms),
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
+        thread: to.in_reply_to.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
@@ -9510,6 +9511,11 @@ mod waiting_tests {
         assert!(w.streams);
         assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
         assert!(waiting(&dm("voice"), 0).is_some());
+        assert_eq!(w.thread, None);
+        let mut threaded = dm("imessage");
+        threaded.reply_to.as_mut().unwrap().in_reply_to = Some("m-7".into());
+        let w = waiting(&threaded, 0).unwrap();
+        assert_eq!(w.thread.as_deref(), Some("m-7"));
         let mut unnamed = dm("telegram");
         unnamed.sender_name = None;
         assert_eq!(
