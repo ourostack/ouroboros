@@ -15,7 +15,7 @@ jobs:
         working-directory: small-machine
         run: |
           npm pack --silent @ouro.bot/cli@0.1.0-alpha.3159; mv ouro.bot-cli-*.tgz ouro.tgz
-          git clone -q --depth 1 https://github.com/ourostack/desk /tmp/desk; cp -a /tmp/desk/plugins/desk desk; printf '{"repository":"ourostack/desk","version":"0.0.0-try","commit":"%s","tree":"%s"}\n' "$(git -C /tmp/desk rev-parse HEAD)" "$(git -C /tmp/desk rev-parse HEAD:plugins/desk)" > desk/.ouro-desk.json
+          git clone -q --depth 1 -b arimendelow/search-model-by-row https://github.com/ourostack/desk /tmp/desk; cp -a /tmp/desk/plugins/desk desk; printf '{"repository":"ourostack/desk","version":"0.0.0-try","commit":"%s","tree":"%s"}\n' "$(git -C /tmp/desk rev-parse HEAD)" "$(git -C /tmp/desk rev-parse HEAD:plugins/desk)" > desk/.ouro-desk.json
           docker build -q -t ouro-standin:base .; docker build -q -f Dockerfile.fix -t ouro-standin:fix .; docker build -q -f Dockerfile.all -t ouro-standin:all .; docker build -f ../desk-memory/Dockerfile.trace -t trace ../desk-memory 2>&1 | tail -5
       - name: Run the job
         run: mkdir -m 777 /tmp/out; touch /tmp/out/go; docker run --init --cpus=0.5 -v /tmp/out:/out trace node /t/job.cjs 2>&1 | cut -c1-200
