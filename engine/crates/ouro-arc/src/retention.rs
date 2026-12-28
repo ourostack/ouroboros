@@ -974,6 +974,15 @@ fn exclusive(path: &Path) -> Result<Connection> {
     }
 }
 
+/// Called around the daemon's lifetime, never while a running store must be interrupted.
+pub fn compact_offline(root: &Path, machine: Option<&str>, now: u64) -> Result<HistoryCompaction> {
+    let preview = compact(root, machine, now, None, false)?;
+    match preview.confirmation.as_deref() {
+        Some(token) => compact(root, machine, now, Some(token), false),
+        None => Ok(preview),
+    }
+}
+
 /// With no confirmation, inspect only. A confirmation must match this exact plan
 /// recomputed offline; no caller can supply a cutoff or substitute a list of ids.
 pub fn scheduled_history(

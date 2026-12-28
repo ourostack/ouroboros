@@ -641,3 +641,30 @@ fn post_commit_failure_keeps_counts_and_retries_acknowledgment_without_a_second_
     );
     assert_eq!(fs::read_to_string(mirror(root)).unwrap(), new);
 }
+
+#[test]
+fn offline_upkeep_defers_while_open_then_retries_without_vacuum_or_flight_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (store, original) = fixture(root);
+    store
+        .append_flight_event("2000-01-01", &json!({"keep":true}))
+        .unwrap();
+    let now = SystemClock.now_ms() + AGE;
+    let upkeep = |at| ouro_arc::compact_offline(root, Some("here"), at).unwrap();
+    let deferred = upkeep(now);
+    assert_eq!(deferred.eligible, 0);
+    assert!(deferred.custody_unverified);
+    drop(store);
+    assert_eq!(upkeep(now - AGE).eligible, 0);
+    assert_eq!(fs::read_to_string(mirror(root)).unwrap(), original);
+    let saved = upkeep(now);
+    assert!(saved.payload_bytes > 0 && !saved.vacuumed);
+    assert_eq!(saved.payload_bytes, saved.mirror_bytes);
+    assert_eq!(upkeep(now).eligible, 0);
+    let store = ArcStore::open_bundle(root).unwrap();
+    assert_eq!(
+        store.flight_events("2000-01-01").unwrap(),
+        [json!({"keep":true})]
+    );
+}

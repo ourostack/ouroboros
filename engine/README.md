@@ -171,6 +171,8 @@ The report separates changes in stored JSON and mirror lengths from reusable SQL
 
 Keep answered A2A messages' `transport_meta` whole. The [peer board](crates/ouro-arc/src/now.rs) still reads the newest board and the latest contact time, which can come from different messages. Answering a message does not retire that evidence.
 
+The foreground daemon checks eligible histories before opening its store and retries on clean shutdown after releasing its handles. Each pass uses the same 14-day window, local custody and exclusive access as manual compaction. It defers when the database or a mirror publisher is busy. These passes never restart the daemon, interrupt work, prune flight events or vacuum the database. A daemon that stays up continuously waits for the next offline opportunity.
+
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
 On a Mac where a LaunchAgent runs the agent, `ouro-v2 up` has launchd start it, loading the job when it isn't loaded, and `ouro-v2 down` unloads the job so launchd doesn't start the daemon again until `ouro-v2 up` or the next login. A flag that asks for another setup, such as `--addr` or `--lane`, starts a daemon outside launchd.

@@ -2298,6 +2298,18 @@ fn starting_status(agent: String) -> ExecResult {
     }
 }
 
+fn offline_history_upkeep(root: &Path, now: u64) -> Value {
+    let machine = ouro_core::turn::read_local_machine_id();
+    match ouro_arc::compact_offline(root, machine.as_deref(), now) {
+        Ok(r) => json!({
+            "deferred":r.custody_unverified || r.pending_mirrors>0 || r.conflicts>0 || r.reclamation_error.is_some(),
+            "histories":r.eligible,"payload_bytes":r.payload_bytes,"mirror_bytes":r.mirror_bytes,
+            "pending_mirrors":r.pending_mirrors,"conflicts":r.conflicts
+        }),
+        Err(error) => json!({"deferred":true,"busy":error.is_busy()}),
+    }
+}
+
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
@@ -2407,6 +2419,20 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             )));
         }
         daemon.log_provider_events();
+        let now = daemon.clock().now_ms();
+        let startup = offline_history_upkeep(&root, now);
+        if startup["deferred"] == true || startup["histories"].as_u64().is_some_and(|n| n > 0) {
+            use ouro_core::telemetry::{Level, TelemetryEvent};
+            let level = if startup["deferred"] == true {
+                Level::Warn
+            } else {
+                Level::Info
+            };
+            daemon.telemetry_sink().emit(
+                TelemetryEvent::new("daemon", "scheduled_history_upkeep", level, now)
+                    .attr("counts", startup.clone()),
+            );
+        }
         let model = if explicit_model {
             match model_for(p, &daemon, lane, stdin) {
                 Ok(m) => m,
@@ -2541,8 +2567,16 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
+        // A publisher may have been winding down at startup. Retry once all our
+        // own store handles have gone. A surviving handle still excludes this pass.
+        let now = daemon.clock().now_ms();
+        drop(sense_host);
+        drop(daemon);
+        let shutdown = offline_history_upkeep(&root, now);
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
-        out.data = Some(json!({"agent": agent, "stopped": true}));
+        out.data = Some(
+            json!({"agent": agent, "stopped": true,"history_upkeep":{"startup":startup,"shutdown":shutdown}}),
+        );
         return ExecResult::Outcome {
             text: format!("daemon {agent} stopped"),
             outcome: Box::new(out),
