@@ -384,6 +384,25 @@ fn restart_one(
     }
 }
 
+/// Whether `agent` is down or says it runs another build than `commit`; `None` when it never
+/// answers. One that doesn't answer may be doing its work on the right build.
+fn needs(host: &dyn Host, agent: &Agent, commit: &str) -> Option<bool> {
+    for look in 0..SETTLE_LOOKS {
+        if look > 0 {
+            host.pause(SETTLE_EVERY);
+        }
+        match host.live(agent) {
+            Live::Down => return Some(true),
+            Live::Up(status) => {
+                let on = status["engine"]["commit"].as_str();
+                return Some(on.is_some_and(|on| on != commit));
+            }
+            Live::Unsure(_) => {}
+        }
+    }
+    None
+}
+
 /// One run of the job: [`update`], keeping for doctor why a release still waits.
 pub(crate) fn run(host: &dyn Host) -> Done {
     let done = update(host);
@@ -555,6 +574,7 @@ fn update(host: &dyn Host) -> Done {
         .take(halt.restarted)
         .map(|(a, _)| (a.clone(), BTreeSet::new()))
         .collect();
+    let mut left = Vec::new();
     let back = host
         .put_back()
         .and_then(|()| match host.installed() {
@@ -569,21 +589,28 @@ fn update(host: &dyn Host) -> Done {
             // that still doesn't start is as it was before.
             let rest = running.iter().skip(halt.restarted).map(|(a, _)| (a, false));
             for (agent, late) in rest.chain(late.iter().map(|a| (a, true))) {
-                if host.runs(agent, &from_commit) {
-                    continue;
+                match needs(host, agent, &from_commit) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        left.push(format!("{} didn't say which build it runs", agent.name));
+                        continue;
+                    }
                 }
                 let down = || matches!(host.live(agent), Live::Down);
                 let was_down = down();
                 let one = [(agent.clone(), BTreeSet::new())];
-                if let Err(halt) = restart_onto(host, &one, &from_commit, cut)
-                    && !(late && was_down && down())
-                {
-                    return Err(halt.why);
+                match restart_onto(host, &one, &from_commit, cut) {
+                    Err(halt) if halt.busy => {
+                        left.push(format!("{}, so it was left on {tag}", halt.why));
+                    }
+                    Err(halt) if !(late && was_down && down()) => return Err(halt.why),
+                    _ => {}
                 }
             }
             Ok(())
         });
-    let why = halt.why;
+    let why = [vec![halt.why], left].concat().join("; ");
     if halt.busy && back.is_ok() {
         // The build was never judged: it is tried again at the next lull.
         let why = format!("{tag} was put back for now: {why}");
@@ -1106,6 +1133,9 @@ mod tests {
         /// Whether a second agent starts a turn once the new build is installed, and the first
         /// one when the old build is back.
         busy_neighbour: bool,
+        /// What that second agent does once the old build is back: "silent", or "on the new
+        /// build" with a turn that doesn't end, instead of being idle.
+        then: Option<&'static str>,
         /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
         /// it and then `up --foreground`.
         down: Option<&'static str>,
@@ -1146,6 +1176,7 @@ mod tests {
                 good,
                 may_cut: false,
                 busy_neighbour: false,
+                then: None,
                 down: None,
                 stopped: Cell::new(false),
                 back_at: Cell::new(0),
@@ -1214,9 +1245,15 @@ mod tests {
         }
         fn live(&self, agent: &Agent) -> Live {
             if agent.name == "neighbour" {
-                let turns = usize::from(*self.installed.borrow() != OLD);
+                let undone = self.steps.borrow().iter().any(|s| s == "put back");
+                let then = self.then.filter(|_| undone);
+                if then == Some("silent") {
+                    return Live::Unsure("timed out".into());
+                }
+                let turns = usize::from(*self.installed.borrow() != OLD || then.is_some());
+                let on = if then.is_some() { NEW } else { OLD };
                 return Live::Up(json!({"active_turns": vec![json!({}); turns],
-                    "last_inbound_ms": null}));
+                    "last_inbound_ms": null, "engine": {"commit": format!("commit-of-{on}")}}));
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
             if twin_at.is_some_and(|at| self.now.get() < at) {
@@ -1722,6 +1759,25 @@ mod tests {
                 "restart onto v2-alpha.47"
             ]
         );
+    }
+
+    #[test]
+    fn a_busy_agent_that_cannot_be_put_back_does_not_make_the_release_a_failed_one() {
+        for (then, says) in [
+            ("silent", "neighbour didn't say which build it runs"),
+            ("on the new build", "so it was left on v2-alpha.48"),
+        ] {
+            let mut world = World::new(true);
+            world.busy_neighbour = true;
+            world.then = Some(then);
+            let done = run(&world);
+            let Done::Waiting(why) = &done else {
+                panic!("{then}: {done:?}")
+            };
+            assert!(why.contains(says), "{why}");
+            assert!(world.state().failed.is_none(), "{then}");
+            assert_eq!(world.steps.borrow().len(), 4, "only the first agent");
+        }
     }
 
     #[test]
