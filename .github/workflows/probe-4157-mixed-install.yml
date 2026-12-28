@@ -59,7 +59,7 @@ jobs:
         working-directory: engine
         run: |
           cargo build -p ouro-cli --bin ouro-v2 --locked
-          target/debug/ouro-v2 version
+          target/debug/ouro-v2 --version
 
       - name: The five mixed-install checks
         run: python3 probe/mixed_install.py "$RUNNER_TEMP/v1/bin/ouro" engine/target/debug/ouro-v2
