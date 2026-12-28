@@ -5,12 +5,15 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
-use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
+use ouro_core::{
+    Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, Role, Trust,
+};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
@@ -29,19 +32,26 @@ struct World {
 /// A model that does the jobs with `job`, given how many turns of a job have begun and the request,
 /// and that in a wake sends all it was told, with the arguments it was given.
 fn model(job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static) -> Arc<ScriptedModel> {
-    ScriptedModel::new(move |_, request| {
-        let prompt = newest_prompt(request);
-        let Some((_, told)) = prompt.split_once("[Scheduled Task: A job you handed off") else {
-            return job(&prompt, request);
-        };
-        if has_result(request) {
-            return Ok(say("Told them."));
-        }
-        let (_, to) = told.split_once("plus `text`: ").unwrap();
-        let mut input: Value = serde_json::from_str(to.lines().next().unwrap()).unwrap();
-        input["text"] = json!(told);
-        Ok(call("send", "send_message", input))
-    })
+    ScriptedModel::new(move |_, request| replies(&job, request))
+}
+
+fn replies(job: &dyn Fn(&str, &ModelRequest) -> Reply, request: &ModelRequest) -> Reply {
+    let prompt = newest_prompt(request);
+    let Some((_, told)) = prompt.split_once("[Scheduled Task: A job you handed off") else {
+        return job(&prompt, request);
+    };
+    if has_result(request) {
+        return Ok(say("Told them."));
+    }
+    Ok(send(told, told))
+}
+
+/// Sends `text` with the arguments a wake's prompt gives.
+fn send(prompt: &str, text: &str) -> Vec<ModelEvent> {
+    let (_, to) = prompt.split_once("plus `text`: ").unwrap();
+    let mut input: Value = serde_json::from_str(to.lines().next().unwrap()).unwrap();
+    input["text"] = json!(text);
+    call("send", "send_message", input)
 }
 
 /// The text of the newest message that isn't a tool's result.
@@ -690,8 +700,12 @@ struct Kit {
 #[cfg(unix)]
 impl Kit {
     fn new() -> Self {
+        Self::with(model(|_, _| Ok(say("The strand did it."))))
+    }
+
+    fn with(model: Arc<ScriptedModel>) -> Self {
         let kit = Self {
-            w: world(model(|_, _| Ok(say("The strand did it.")))),
+            w: world(model),
             folder: tempfile::tempdir().unwrap(),
         };
         kit.set_up(
@@ -1188,6 +1202,50 @@ fn a_question_that_refused_a_turn_which_then_failed_still_wakes_the_chat() {
     assert!(failed.is_none(), "{failed:?}");
     assert!(kit.sent(1).contains("Which year?"));
     kit.sent_only(1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
+    type Running = (Arc<Daemon>, Arc<ManualClock>, String, PathBuf);
+    for fails in [false, true] {
+        let running = Arc::new(OnceLock::<Running>::new());
+        let (seen, steps) = (Arc::clone(&running), AtomicUsize::new(0));
+        let kit = Kit::with(ScriptedModel::new(move |_, request| {
+            let prompt = newest_prompt(request);
+            if !prompt.contains("Which year?") {
+                return replies(&|_, _| Ok(say("Unused.")), request);
+            }
+            let (daemon, clock, id, status) = seen.get().unwrap();
+            match steps.fetch_add(1, SeqCst) {
+                0 => {
+                    let asks = json!({"state": "asking", "text": "Which line?"});
+                    std::fs::write(status, asks.to_string()).unwrap();
+                    Ok(call("year", "hand_off", json!({"id": id, "say": "2024"})))
+                }
+                1 => {
+                    for _ in 0..3 {
+                        clock.advance(1_000);
+                        let found = scan(daemon, clock.now_ms());
+                        assert!(found.fired.is_empty(), "{:?}", found.fired);
+                    }
+                    if fails {
+                        return Err(ModelError::Invalid("the tram site is down".into()));
+                    }
+                    Ok(send(&prompt, "Which line?"))
+                }
+                _ if fails => Err(ModelError::Invalid("the tram site is down".into())),
+                _ => Ok(say("Told them.")),
+            }
+        }));
+        let id = kit.w.hand_off(&kit.job()).remove(0);
+        let (daemon, clock) = (Arc::clone(&kit.w.daemon), Arc::clone(&kit.w.clock));
+        let _ = running.set((daemon, clock, id.clone(), kit.file(&id, "status")));
+        kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+        assert!(kit.sent(1).contains("Which line?"));
+        kit.sent_only(1);
+        assert!(!kit.file(&id, "said").exists());
+    }
 }
 
 #[cfg(unix)]

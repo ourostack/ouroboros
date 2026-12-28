@@ -73,14 +73,23 @@ pub(crate) struct HandOff {
     news: Option<News>,
     /// The number of the newest piece of news.
     news_n: u32,
-    /// The session whose `say` was last refused, and the number of the question it was told then.
+    /// The turn whose `say` was last refused.
     #[serde(skip_serializing_if = "Option::is_none")]
-    refused: Option<(String, u32)>,
+    refused: Option<Refused>,
     /// Nothing is left to do or tell, unless it is told to go on.
     pub(crate) done: bool,
     /// The coding tool that does it, when no strand does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool: Option<Run>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Refused {
+    session: String,
+    /// The number of the question it was told.
+    news_n: u32,
+    /// It speaks to the asker's chat, so the question is told once it has finished.
+    speaks_to_asker: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +148,13 @@ impl HandOff {
             "{NEWS_PREFIX} a job you handed off has news (`{id}`, news {}).",
             self.news_n
         )
+    }
+
+    /// The turn that was told the newest news by a refusal, when it speaks to the asker's chat.
+    fn told_by_refusal(&self) -> Option<&str> {
+        let refused = self.refused.as_ref()?;
+        let speaks = refused.speaks_to_asker && refused.news_n == self.news_n;
+        speaks.then_some(&refused.session)
     }
 
     /// How `say` begins when the tool has just asked something, which tells that question too.
@@ -872,10 +888,18 @@ fn say(
                 Some(news) => news.text.clone(),
                 None => format!("It asks: {question}"),
             };
-            job.refused = Some((ctx.session_id.clone(), job.news_n));
+            // A sub-agent or another job may keep it to itself.
+            let task = job_in(&ctx.session_id);
+            let speaks = ctx.subagent_depth == 0 && task.is_none_or(|id| id.starts_with("wake-"));
+            job.refused = Some(Refused {
+                session: ctx.session_id.clone(),
+                news_n: job.news_n,
+                speaks_to_asker: speaks && chat == job.asker,
+            });
             return Ok(Err(format!("{} {asks}", job.refusal(id))));
         }
-        let knows = job.refused.take() == Some((ctx.session_id.clone(), job.news_n));
+        let refused = job.refused.take();
+        let knows = refused.is_some_and(|r| r.session == ctx.session_id && r.news_n == job.news_n);
         let next = match (&job.question, task.status.as_str()) {
             (Some(_), _) => "It has its answer and goes on.",
             (None, "active") if job.stuck.is_some() => {
@@ -1365,13 +1389,14 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
 }
 
 /// Makes the reminder that tells the asker the job's news, unless a turn of theirs is running,
-/// which reads it itself.
+/// which reads it itself, or one that was told by a refusal.
 fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc::Result<()> {
     let (Some(news), Some(task)) = (row.job.news.clone(), &row.task) else {
         return Ok(());
     };
     let trust = resolve_task_trust(&task.body);
-    if turn_that_may_hear(arc, &row.job.asker, trust) {
+    let hears = |session| turn_that_may_hear(arc, session, trust);
+    if hears(&row.job.asker) || row.job.told_by_refusal().is_some_and(hears) {
         return Ok(());
     }
     let what = match news.kind {
@@ -1575,12 +1600,13 @@ fn moved_a_job(turn: &[Message]) -> bool {
     })
 }
 
-/// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
+/// The unfinished jobs handed off in `session`, or whose question refused it, that a turn with
+/// `trust` may hear of.
 fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
-        if job.done || job.asker != session {
+        if job.done || (job.asker != session && job.told_by_refusal() != Some(session)) {
             return None;
         }
         let task = arc.get_scheduled_task(&rec.id).ok()??.body;
