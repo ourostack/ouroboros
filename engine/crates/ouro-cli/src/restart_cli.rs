@@ -242,9 +242,12 @@ fn apart(bundle: &Path) -> Result<(), String> {
     let (old, bundle) = (last_started(bundle).to_string(), bundle.to_string_lossy());
     let args = ["restart", "--bundle", &bundle, "--replacing", &old];
     let program = std::env::current_exe();
-    let started = program
-        .and_then(|program| crate::spawn_detached_daemon(&program, &args.map(String::from), None));
-    started.map_err(|e| format!("the restart could not start: {e}"))
+    let started = program.and_then(|program| {
+        crate::spawn_detached_daemon(&program, &args.map(String::from), None, None)
+    });
+    started
+        .map(drop)
+        .map_err(|e| format!("the restart could not start: {e}"))
 }
 
 /// Stops the daemon someone started without launchd, and starts it again. While it is `busy` with
