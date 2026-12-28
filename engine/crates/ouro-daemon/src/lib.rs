@@ -7613,6 +7613,10 @@ impl Daemon {
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
+        // `req` is the approval's own message, which may be in another place than the question.
+        if let Some(w) = &mut cfg.waiting {
+            w.thread = None;
+        }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(

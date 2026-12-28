@@ -53,6 +53,9 @@ pub struct Wait {
     /// Whether it wrote after it read the newest of their messages.
     #[serde(default)]
     pub replied: bool,
+    /// Whether the turn read a message of theirs after the one it opened with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 impl Wait {
@@ -62,6 +65,7 @@ impl Wait {
             since_ms: sent_ms,
             last_word_ms: None,
             replied: false,
+            joined: false,
         }
     }
 
@@ -73,6 +77,7 @@ impl Wait {
             self.since_ms.min(sent_ms)
         };
         self.replied = false;
+        self.joined = true;
     }
 
     /// The agent wrote to them.
@@ -98,7 +103,7 @@ impl Waiting {
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
     /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice. When
-    /// what they asked is in a thread, it says the answer goes there.
+    /// the one message of theirs the turn read is in a thread, it says the answer goes there.
     pub fn line(&self, now_ms: u64, wait: &Wait, wrote: bool) -> Option<String> {
         let who = self.who.as_ref()?;
         let waited = span(now_ms.saturating_sub(wait.since_ms));
@@ -115,7 +120,9 @@ impl Waiting {
             ""
         };
         // A batch of results puts the turn's opening, which gives the same id, further back.
-        let thread = self.thread.as_ref().map_or(String::new(), |id| {
+        // One that joined later may be from elsewhere in the chat.
+        let thread = self.thread.as_ref().filter(|_| !wait.joined);
+        let thread = thread.map_or(String::new(), |id| {
             format!(
                 " The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"{id}\"."
             )
