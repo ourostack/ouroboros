@@ -339,6 +339,13 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: echo RUST_TEST_THREADS=12 >> "$GITHUB_ENV"
 
+      # Windows defaults to 4 at once. 16: Claude 12-28, #3908, three runs of each part passed, on average 10% to 15%
+      # sooner than at 4 on the same machines; measured. 8 at once saved less.
+      - name: Run 16 tests at once
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: echo RUST_TEST_THREADS=16 >> "$GITHUB_ENV"
+
       # Tests of what an agent on Linux sees of a phone's photos and videos skip without it.
       - name: Install ffmpeg
         if: matrix.os == 'ubuntu-latest'
@@ -349,7 +356,7 @@ jobs:
       # Most of these tests wait for a clock, a retry or another process. At one per processor, the
       # default, Linux's 4 processors sat mostly idle and this step took 20 minutes.
       # 16: Claude 12-27, #3998, seven runs of the daemon's tests passed at 4 to 6 minutes, not 13; measured.
-      # macOS and Windows start processes more slowly and aren't measured yet.
+      # macOS and Windows take their own numbers from the steps above.
       - name: Test
         run: >-
           cargo test --locked ${{ fromJSON('{
