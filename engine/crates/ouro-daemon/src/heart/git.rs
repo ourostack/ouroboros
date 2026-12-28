@@ -54,6 +54,8 @@ pub fn run_until(
         let _ = pipe.write_all(text.as_bytes());
     }
     let started = Instant::now();
+    // Most git commands end within milliseconds, so the first looks come soon after each other.
+    let mut pause = Duration::from_millis(1);
     let status = loop {
         match child.try_wait().map_err(io)? {
             Some(status) => break status,
@@ -73,7 +75,10 @@ pub fn run_until(
                     format!("{name}: no answer in {} s", limit.as_secs())
                 });
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
         }
     };
     let read = |file: &mut std::fs::File| {
