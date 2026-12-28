@@ -1222,6 +1222,25 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_servers_end_date_clears_only_when_the_server_answers_without_it() {
+        let key = "slugger mcp: sign_in_ends web".to_string();
+        let told = BTreeMap::from([(key.clone(), String::from("ends soon"))]);
+        let cleared = |status: &str, sign_ins: Value| {
+            let (ends, undated) = crate::doctor_report::server_sign_ins(&sign_ins, 0);
+            let servers = json!([{"name": "web", "status": status}]);
+            let data = json!({"lanes": {}, "mcp": {"servers": servers, "sign_ins": sign_ins},
+                "sign_in_ends": ends, "sign_ins_undated": undated});
+            let lines = crate::doctor_report::lines(&data);
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        assert!(cleared("pending", json!({})).is_empty());
+        assert!(cleared("connected", Value::Null).is_empty());
+        assert!(cleared("connected", json!({"web": {"error": "timed out"}})).is_empty());
+        let renewed = json!({"web": {"authenticated": true, "ends_at": null}});
+        assert_eq!(cleared("connected", renewed), [key]);
+    }
+
+    #[test]
     fn the_agent_hears_what_doctor_repaired_though_nothing_is_red() {
         let runs = runs();
         let habit = "added frontmatter to habits/x.md (title \"X\", status: paused)";

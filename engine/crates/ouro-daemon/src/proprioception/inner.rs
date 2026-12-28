@@ -274,9 +274,10 @@ fn read_body(
 /// another of its copies was told instead. One that waits for another copy to be told isn't said.
 fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, bool)> {
     let agent = root.file_stem().unwrap_or_default().to_string_lossy();
-    let own = format!("{agent} copilot: {}", peers::SIGN_IN_ENDS);
+    let own = ["copilot", "mcp"].map(|area| format!("{agent} {area}: {}", peers::SIGN_IN_ENDS));
     let ending = |end: peers::Ending| {
-        let name = end.key.strip_prefix(&own)?.to_string();
+        let name = own.iter().find_map(|own| end.key.strip_prefix(own))?;
+        let name = name.to_string();
         let elsewhere = match end.quiet.as_deref() {
             None => false,
             Some(peers::ELSEWHERE) => true,
@@ -473,7 +474,7 @@ impl Reading {
             let who = if *elsewhere {
                 "another of your copies was told and has it, so don't ask your person too"
             } else {
-                "replace it while it still works, and ask your person only once; `ouro-v2 doctor` says how"
+                "replace it while it still works, and ask your person only once; `ouro-v2 doctor --probe` says how"
             };
             if fresh(key(&["sign_in", name, &at.to_string()])) {
                 changes.add(
@@ -807,6 +808,7 @@ mod tests {
             told["quiet"] = serde_json::json!(quiet);
             let other = serde_json::json!({"says": "s", "ends_ms": 20 * HOUR_MS});
             let said = serde_json::json!({"nora copilot: sign_in_ends github-copilot": told,
+                "nora mcp: sign_in_ends recipes": told,
                 "kit copilot: sign_in_ends github-copilot-second": other});
             std::fs::write(peers::doctor_said(&root), said.to_string()).unwrap();
             sense(
@@ -824,6 +826,7 @@ mod tests {
         let first = read(None, 2);
         assert!(
             first.contains("coming due: the `github-copilot` sign-in ends on 1970-01-01T20:00:00")
+                && first.contains("the `recipes` sign-in ends on 1970-01-01T20:00:00")
                 && first.contains("ask your person only once")
                 && !first.contains("second"),
             "{first}"

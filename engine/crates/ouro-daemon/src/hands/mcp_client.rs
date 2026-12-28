@@ -520,8 +520,12 @@ struct ToolContract {
 const NEEDS_FAMILY: &str = "ouro.bot/needs-family";
 
 /// The read-only tool a server lists when it can say whether it is signed in. It answers JSON
-/// whose `authenticated` is true or false.
+/// whose `authenticated` is true or false, and may say when that ends in [`SIGN_IN_ENDS_AT`].
 const SIGN_IN_CHECK: &str = "auth_status";
+
+/// When the sign-in ends unless someone signs in again: an ISO 8601 time, or null when it has no
+/// end. A server that renews its own access tokens doesn't give their ends here.
+const SIGN_IN_ENDS_AT: &str = "signInEndsAt";
 
 impl ToolContract {
     fn of(tool: &Tool, require_approval: bool) -> Self {
@@ -2998,7 +3002,8 @@ impl McpClientTools {
 
 impl McpClientTools {
     /// Asks every connected server that lists [`SIGN_IN_CHECK`] whether it is signed in. By
-    /// server: `{authenticated}`, or `{error}` when it couldn't say.
+    /// server: `{authenticated}`, with `ends_at` as the server gave it if it did, or `{error}` when
+    /// it couldn't say.
     pub fn sign_ins(&self) -> Value {
         let checks = |tool: &Tool| tool.name == SIGN_IN_CHECK && tool.read_only_hint();
         let servers: Vec<String> = {
@@ -3010,7 +3015,13 @@ impl McpClientTools {
         };
         let ask = |server: &str| match self.call(server, SIGN_IN_CHECK, json!({}))? {
             Ok(said) => Some(match said["authenticated"].as_bool() {
-                Some(yes) => json!({"authenticated": yes}),
+                Some(yes) => {
+                    let mut answer = json!({"authenticated": yes});
+                    if let Some(at) = said.get(SIGN_IN_ENDS_AT) {
+                        answer["ends_at"] = at.clone();
+                    }
+                    answer
+                }
                 None => json!({"error": format!("`{SIGN_IN_CHECK}` didn't say")}),
             }),
             Err(why) => Some(json!({"error": why})),
