@@ -21,6 +21,7 @@ use ouro_core::exec::{
 };
 use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::NullSink;
+use ouro_mind::context::drop_tool_outputs;
 use ouro_mind::testing::RecordingTools;
 use ouro_mind::{ContextBudget, trim_messages};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
@@ -322,11 +323,13 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
     }
     let current_question = format!("final user question for seed {seed}");
     session.push(Message::user_text(current_question.clone()));
-    let original = session.clone();
+    let mut original = session.clone();
     let calls_before_trim = model.calls();
     let current = session.len() - 1;
     let budget = ContextBudget::new(2_000, 20);
     let trim = trim_messages(&mut session, &budget, 2 * budget.context_window, current);
+    // What old calls returned left first; every word before the cut has to be as it was.
+    drop_tool_outputs(&mut original, trim.outputs_before, std::path::Path::new(""));
     faults += 1;
 
     check(
