@@ -215,8 +215,18 @@ fn a_fixed_part_over_max_tokens_leaves_the_chat_some_room() {
     assert_eq!(trims_past(90_000), 110_000);
     assert_eq!(
         trims_past(180_000),
-        184_000,
-        "never past what the model takes"
+        190_000,
+        "the chat and the answer share what the model has left"
+    );
+    let refused = budget.clone().with_fixed(180_000).after_refusal();
+    assert!(
+        refused.target_tokens() <= 184_000,
+        "the cut request leaves room for the whole answer"
+    );
+    let full = budget.clone().with_fixed(210_000);
+    assert!(
+        full.refused_tokens() > full.trims_past(),
+        "a refused request is still cut"
     );
 }
 
