@@ -19,7 +19,7 @@ def handle(r, host, m, path, body):
         if p.startswith("/v1/models"): n = p.split("/")[-1]; return 200, {"object": "list", "data": [{"id": x, "object": "model"} for x in ("gpt-realtime", "gpt-realtime-2", "gpt-4o-transcribe", "whisper-1")]} if n == "models" else {"id": n, "object": "model"}
     return 404, {"error": "no stand-in for " + host}
 import urllib.request, urllib.error, base64, sys
-sys.path.insert(0, os.path.dirname(H)); import lived
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0]))); import lived
 def proxy(port, r, m, path, body):
     q = urllib.request.Request(f"http://127.0.0.1:{port}{path}", body or None, {k: v for k, v in r.headers.items() if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")} | {"X-Forwarded-Proto": "https", "X-Forwarded-Host": r.headers.get("Host", "")}, method=m)
     try: a = urllib.request.urlopen(q, timeout=30)
