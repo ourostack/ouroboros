@@ -1290,11 +1290,24 @@ fn side_answers_during_a_lookup_reach_only_their_own_threads() {
     w.host
         .send_proactive("imessage", SAM_CHAT, "Looking now.", "w1")
         .unwrap();
+    // The agent's own messages have receipts but no inbound echo.
+    let tickets = w
+        .host
+        .send_proactive_with_attachments(
+            "imessage",
+            SAM_CHAT,
+            Some("tickets"),
+            "Checking the seats.",
+            &[],
+            "seats",
+        )
+        .unwrap();
     clock.advance(1_000);
     for (id, thread, text) in [
         ("m1", "van", "when is the van?"),
         ("m2", "photos", "where are the photos?"),
         ("BLUEBIRD-one", "train", "which platform?"),
+        ("m3", "tickets", "which seats?"),
     ] {
         w.plugin()
             .send_inbound(&InboundParams {
@@ -1322,6 +1335,16 @@ fn side_answers_during_a_lookup_reach_only_their_own_threads() {
             "w2",
         )
         .unwrap();
+    w.host
+        .send_proactive_with_attachments(
+            "imessage",
+            SAM_CHAT,
+            Some(&tickets),
+            "Seats 5 and 6.",
+            &[],
+            "w3",
+        )
+        .unwrap();
     clock.advance(30_000);
     wait_for("both side answers", || {
         events(&w.daemon, "sense_host", "side_turn").len() == 2
@@ -1336,7 +1359,7 @@ fn side_answers_during_a_lookup_reach_only_their_own_threads() {
         assert_eq!(payload["in_reply_to"], id);
         assert_eq!(payload["text"], text);
     }
-    assert_eq!(w.outbox.sent().len(), 4);
+    assert_eq!(w.outbox.sent().len(), 6);
 }
 
 /// Sam's chat, busy with a lookup when he asks for a booking, which its side turn makes before it

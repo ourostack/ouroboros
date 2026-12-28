@@ -489,34 +489,53 @@ impl Host {
         let sql = "WITH messages AS (
                        SELECT json_extract(payload, '$.params') AS p FROM inbound_journal
                        WHERE transport = 'imessage' AND json_extract(payload, '$.params.conversation_id') = ?1
+                   ), sent AS (
+                       SELECT j.receipt FROM side_effect_journal j
+                       JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                       WHERE j.action = ?3 AND j.receipt IS NOT NULL
+                       AND json_extract(p.payload, '$.transport') = 'imessage'
+                       AND json_extract(p.payload, '$.conversation_id') = ?1
                    ), ids AS (
                        SELECT coalesce(json_extract(p, '$.transport_meta.message_id'),
                                        json_extract(p, '$.transport_meta.message_guid')) AS id FROM messages
                        UNION SELECT coalesce(json_extract(p, '$.transport_meta.reply_to.message_id'),
                                              json_extract(p, '$.thread_id')) FROM messages
+                       UNION SELECT json_extract(receipt, '$.external_message_id') FROM sent
+                       UNION SELECT value FROM sent, json_each(sent.receipt, '$.other_message_ids')
                    )
                    SELECT json_quote(min(id)) FROM ids
                    WHERE substr(id, 1, length(?2)) = ?2 COLLATE NOCASE HAVING count(*) = 1";
-        self.recall_payload(sql, &[chat, short])?
+        self.recall_payload(sql, &[chat, short, method::OUTBOUND])?
             .as_str()
             .map(String::from)
     }
 
     fn in_thread(&self, due: &Due, root: &str, id: &str) -> bool {
-        let message = |id: &str| self.recall_inbound(&[&due.transport, &due.conversation, id]);
-        if id == root {
-            return true;
+        let mut id = id.to_string();
+        let mut seen = HashSet::new();
+        // A reply can point at our own earlier reply, which has no inbound echo.
+        while seen.insert(id.clone()) {
+            if id == root {
+                return true;
+            }
+            let bind = [due.transport.as_str(), &due.conversation, &id];
+            if let Some(p) = self.recall_inbound(&bind) {
+                return reply_target(&p).as_deref() == Some(root);
+            }
+            if let Some(sent) = self.recall_outbound(&bind) {
+                let Some(parent) = sent.in_reply_to else {
+                    return false;
+                };
+                id = parent;
+            } else if due.transport == "imessage"
+                && let Some(full) = self.full_imessage_id(&due.conversation, &id)
+            {
+                id = full;
+            } else {
+                return false;
+            }
         }
-        if let Some(p) = message(id) {
-            return reply_target(&p).as_deref() == Some(root);
-        }
-        due.transport == "imessage"
-            && self
-                .full_imessage_id(&due.conversation, id)
-                .is_some_and(|full| {
-                    full == root
-                        || message(&full).and_then(|p| reply_target(&p)).as_deref() == Some(root)
-                })
+        false
     }
 
     /// When something last reached this destination, not just somewhere in its conversation.

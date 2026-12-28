@@ -43,6 +43,17 @@ impl Chat {
         held: bool,
         busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
     ) -> Self {
+        Self::with_side(caps, held, busy, |_, nth| {
+            TurnReply::Text(format!("side: {nth}"))
+        })
+    }
+
+    fn with_side(
+        caps: Capabilities,
+        held: bool,
+        busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+        answer: impl Fn(&TurnRequest, usize) -> TurnReply + Send + Sync + 'static,
+    ) -> Self {
         let (side, beside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Gate::default()));
         let (asked, wait) = (side.clone(), beside.clone());
         let runner = FnRunner::new(move |req, on_delta| {
@@ -57,7 +68,7 @@ impl Chat {
             if held {
                 wait.pass();
             }
-            TurnReply::Text(format!("side: {nth}"))
+            answer(req, nth)
         });
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
@@ -339,7 +350,22 @@ fn in_a_group_only_a_message_for_me_starts_the_clock() {
 #[test]
 fn a_pleasantry_in_another_thread_cannot_move_the_answer() {
     let gate = Arc::new(Gate::default());
-    let chat = Chat::stuck(&gate);
+    let busy = gate.clone();
+    let chat = Chat::with_side(
+        typing(),
+        false,
+        move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        },
+        |req, _| {
+            if wrote(&req.text).contains("same van") {
+                TurnReply::Text("Yes, the same one.".into())
+            } else {
+                TurnReply::Silent
+            }
+        },
+    );
     chat.in_chat("m1", Some("van"), "same van as last year?");
     gate.wait_reached(1);
     chat.pass(11);
@@ -348,11 +374,21 @@ fn a_pleasantry_in_another_thread_cannot_move_the_answer() {
     let asked = chat.side(1);
     assert!(wrote(&asked).contains("same van"), "{asked}");
     assert!(!asked.contains("lovely"), "{asked}");
-    wait_for("the van answer", || chat.rec.texts() == ["side: 1"]);
+    wait_for("the van answer", || ended(&chat.rig) == ["said"]);
+    chat.pass(11);
+    let photos = chat.side(2);
+    assert!(
+        wrote(&photos).contains("lovely") && !photos.contains("same van"),
+        "{photos}"
+    );
+    wait_for("no reply to the pleasantry", || {
+        ended(&chat.rig) == ["said", "said nothing"]
+    });
     let rec = chat.rec.clone();
     chat.end(&gate);
     let sent = rec.outbound.lock().unwrap();
     assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, "Yes, the same one.");
     assert_eq!(sent[0].in_reply_to.as_deref(), Some("m1"));
 }
 

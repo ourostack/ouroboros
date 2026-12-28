@@ -4670,22 +4670,10 @@ impl Host {
         if (bind.iter()).any(|v| v.chars().count() > MAX_QUOTED_ID_CHARS) {
             return None;
         }
-        let sent = format!(
-            "SELECT p.payload FROM side_effect_journal j \
-             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
-             WHERE j.action = {action} AND j.receipt IS NOT NULL \
-             AND (json_extract(j.receipt, '$.external_message_id') = ?3 OR EXISTS \
-             (SELECT 1 FROM json_each(j.receipt, '$.other_message_ids') WHERE value = ?3)) \
-             AND json_extract(p.payload, '$.transport') = ?1 \
-             AND json_extract(p.payload, '$.conversation_id') = ?2 \
-             ORDER BY j.rowid DESC LIMIT 1",
-            action = sql_text(method::OUTBOUND),
-        );
-        let own = self
-            .recall_payload(&sent, &bind)
-            .and_then(|v| serde_json::from_value::<OutboundParams>(v).ok())
-            .and_then(|out| describe_sent(&out));
-        if let Some(text) = own {
+        if let Some(text) = self
+            .recall_outbound(&bind)
+            .and_then(|out| describe_sent(&out))
+        {
             return Some(Quote {
                 author: QuoteAuthor::Agent,
                 text,
@@ -4697,6 +4685,22 @@ impl Host {
             author: QuoteAuthor::Sender(inbound.sender_external_id),
             text,
         })
+    }
+
+    /// An earlier send in this transport and conversation, by any id on its receipt.
+    fn recall_outbound(&self, bind: &[&str; 3]) -> Option<OutboundParams> {
+        let sent = format!(
+            "SELECT p.payload FROM side_effect_journal j \
+             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
+             WHERE j.action = {action} AND j.receipt IS NOT NULL \
+             AND (json_extract(j.receipt, '$.external_message_id') = ?3 OR EXISTS \
+             (SELECT 1 FROM json_each(j.receipt, '$.other_message_ids') WHERE value = ?3)) \
+             AND json_extract(p.payload, '$.transport') = ?1 \
+             AND json_extract(p.payload, '$.conversation_id') = ?2 \
+             ORDER BY j.rowid DESC LIMIT 1",
+            action = sql_text(method::OUTBOUND),
+        );
+        serde_json::from_value(self.recall_payload(&sent, bind)?).ok()
     }
 
     /// An earlier message in this transport and conversation, by its platform id.
