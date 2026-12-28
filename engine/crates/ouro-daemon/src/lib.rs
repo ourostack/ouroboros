@@ -170,7 +170,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
-    When something is late, broken, stuck or getting out of hand, or you slipped up yourself, first change what should have noticed it, picked it up or got it right without you, before you list fixes or push it through by hand, or tell another agent to. \
+    When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. \
     That change putting the real case right is the proof. \
     If it's hurting someone, help them by hand first and say so. \
     A job you left waiting, start now. \
@@ -9645,7 +9645,8 @@ mod shared_orientation_tests {
             "not your retelling of the conversation",
             "look at it as it is now, from the side of everyone who uses it",
             "A person left unanswered comes first",
-            "first change what should have noticed it, picked it up or got it right without you",
+            "first change what would get it right without you, before you list fixes, add a watcher",
+            "why the work itself keeps failing (compare recent cases), then why it was missed or stuck",
             "That change putting the real case right is the proof",
             "If it's hurting someone, help them by hand first and say so",
             "A job you left waiting, start now",
