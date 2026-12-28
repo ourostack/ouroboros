@@ -2510,6 +2510,14 @@ impl ControlClient {
         expect_200(self.get("/v1/health"))
     }
 
+    /// A stopping daemon still owns the bundle, but won't take new work.
+    pub fn is_stopping(&self) -> std::result::Result<bool, String> {
+        match self.get("/v1/health") {
+            Ok((503, body)) if body["error"]["code"] == "daemon_stopping" => Ok(true),
+            other => expect_200(other).map(|_| false),
+        }
+    }
+
     pub fn status(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/status"))
     }

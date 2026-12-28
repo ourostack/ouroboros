@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +39,62 @@ fn bundle(dir: &Path) -> PathBuf {
     root
 }
 
+fn cli(root: &Path, command: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    cmd.args([command, "--json", "--bundle"])
+        .arg(root)
+        .env("HOME", root.parent().unwrap())
+        .env("USERPROFILE", root.parent().unwrap())
+        .env_remove("OURO_AGENT_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn reply(out: &Output) -> Value {
+    let text = [&out.stdout[..], &out.stderr[..]].concat();
+    serde_json::from_slice(&text)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&text)))
+}
+
+#[test]
+fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let server = ControlServer::start(
+        daemon,
+        Arc::new(ouro_daemon::SyntheticModel),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    let owner = read_descriptor(&root).unwrap();
+    // The initial probe sees a dead address. While it is in flight another start publishes
+    // its descriptor, just as if this `up` had been suspended before taking the lock.
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut stale = owner.clone();
+    stale.addr = old.local_addr().unwrap().to_string();
+    ouro_daemon::write_descriptor(&root, &stale).unwrap();
+    let bundle = root.clone();
+    let other = std::thread::spawn(move || {
+        let (probe, _) = old.accept().unwrap();
+        drop(old);
+        ouro_daemon::write_descriptor(&bundle, &owner).unwrap();
+        drop(probe);
+    });
+    // A bad bind address makes a missed check fail instead of leaving a second daemon running.
+    let out = cli(&root, "up")
+        .args(["--synthetic", "--foreground", "--addr", "invalid"])
+        .output()
+        .unwrap();
+    other.join().unwrap();
+    let result = reply(&out);
+    assert_eq!(result["data"]["already_running"], true, "{result}");
+    assert_eq!(result["data"]["addr"], server.local_addr().to_string());
+}
+
 #[test]
 fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
     let dir = tempfile::tempdir().unwrap();
@@ -57,20 +113,9 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
     let server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
     was_asked.recv_timeout(PATIENCE).unwrap();
     let original = read_descriptor(&root).unwrap();
-    let cli = |command: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
-        cmd.args([command, "--json", "--bundle"])
-            .arg(&root)
-            .env("HOME", dir.path())
-            .env("USERPROFILE", dir.path())
-            .env_remove("OURO_AGENT_HOME")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
-    };
-    let down = cli("down").output().unwrap();
-    let mut up = cli("up")
+    let down = cli(&root, "down").output().unwrap();
+    let status = cli(&root, "status").output().unwrap();
+    let mut up = cli(&root, "up")
         .args(["--synthetic", "--foreground"])
         .spawn()
         .unwrap();
@@ -84,17 +129,29 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let up = up.wait_with_output().unwrap();
+    let mut detached = cli(&root, "up").arg("--synthetic").spawn().unwrap();
+    let mut waiting = String::new();
+    BufReader::new(detached.stderr.take().unwrap())
+        .read_line(&mut waiting)
+        .unwrap();
     let owner = read_descriptor(&root).map(|d| d.pid);
     let task = store.get_scheduled_task("long").unwrap().unwrap().body;
     let during_shutdown = server.client().post("/v1/actions/pause", &json!({}));
     tell.send(Ok("The year is planned.".into())).unwrap();
     drop(server);
+    let restarted = detached.wait_with_output().unwrap();
+    let replacement = read_descriptor(&root).map(|d| d.pid);
+    let stopped = cli(&root, "down").output().unwrap();
     eprintln!(
         "Before releasing the turn: original pid {}, owner {owner:?}, task {}",
         original.pid, task.status
     );
     assert_eq!(owner, Some(original.pid), "up replaced the draining daemon");
     assert_eq!(task.status, "running");
+    let data = &reply(&status)["data"];
+    assert_eq!(data["status"], "stopping", "{data}");
+    assert_eq!(data["daemon_running"], true);
+    assert_eq!(data["ready"], false);
     let (status, body) = during_shutdown.unwrap();
     assert_eq!(status, 503);
     assert_eq!(body["error"]["code"], "daemon_stopping");
@@ -102,10 +159,15 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
         ("down", down, "still_running"),
         ("up", up, "daemon_not_answering"),
     ] {
-        let reply: Value = serde_json::from_slice(&[out.stdout, out.stderr].concat()).unwrap();
+        let reply = reply(&out);
         eprintln!("{cmd}: {}", reply["error"]["problem"]);
         assert!(!out.status.success());
         assert_eq!(reply["error"]["code"], code, "{reply}");
+        let fix = reply["error"]["fix"].as_str().unwrap();
+        assert!(
+            fix.contains("daemon_running") && !fix.contains("end process"),
+            "{fix}"
+        );
         if cmd == "up" {
             assert!(
                 reply["error"]["problem"]
@@ -115,6 +177,12 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
             );
         }
     }
+    eprintln!("Detached up: {waiting}After release: owner {replacement:?}");
+    assert!(waiting.contains("stopping"), "{waiting}");
+    assert!(restarted.status.success(), "{restarted:?}");
+    assert_eq!(reply(&restarted)["data"]["already_running"], false);
+    assert_ne!(replacement.unwrap(), original.pid);
+    assert!(stopped.status.success(), "{stopped:?}");
     assert!(read_descriptor(&root).is_none());
     let receipts = store.list_habit_receipts(Some("long")).unwrap();
     assert_eq!(receipts.len(), 1);
