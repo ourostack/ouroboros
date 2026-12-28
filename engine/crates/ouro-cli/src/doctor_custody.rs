@@ -726,7 +726,7 @@ mod tests {
         }
         let (new, cleared) = crate::doctor_tell::news(&missing, &told);
         assert_eq!(new.len(), 1, "a missing backup is news after a refused one");
-        assert_eq!(cleared, [key.clone()], "a removed backup isn't refused");
+        assert_eq!(cleared, [key.as_str()], "a removed backup isn't refused");
         let gone = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
         let locked = check(Some("vault"), 200);
         assert!(crate::doctor_tell::news(&locked, &gone).1.is_empty());
