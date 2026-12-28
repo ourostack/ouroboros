@@ -76,7 +76,7 @@ impl Gate {
         self.cv.notify_all();
         let (_state, wait) = self
             .cv
-            .wait_timeout_while(state, T, |s| s.1 < arrival)
+            .wait_timeout_while(state, PARKED, |s| s.1 < arrival)
             .unwrap();
         assert!(!wait.timed_out(), "the turn was never let go");
     }
