@@ -2407,6 +2407,7 @@ async function runCountedTurn(
       ? []
       : ordinaryActiveTools;
     const candidateToolNames = new Set(candidateActiveTools.map((tool) => tool.function.name))
+    const offersPonder = candidateToolNames.has("ponder")
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
@@ -2757,7 +2758,7 @@ async function runCountedTurn(
         && stripThinkBlocksForViolationCheck(result.content).length === 0
         && result.content.length > 0;
       const privateReturnTextAckRetryError = !result.toolCalls.length
-        ? privateReturnRefusal(stripThinkBlocksForViolationCheck(result.content), activeToolNames.has("ponder"))
+        ? privateReturnRefusal(stripThinkBlocksForViolationCheck(result.content), offersPonder)
         : null;
 
       if (!result.toolCalls.length) {
@@ -2823,7 +2824,7 @@ async function runCountedTurn(
           emitNervesEvent({ level: "warn", component: "engine", event: "engine.required_tool_answer_rejected", message: "unsupported terminal answer rejected after required reads", meta: { answerLength: String(msg.content ?? "").length } })
           continue
         }
-        if (privateReturnTextAckRetryError) {
+        if (privateReturnTextAckRetryError && (offersPonder || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES)) {
           toldNothingQueued ||= privateReturnTextAckRetryError === NO_PRIVATE_RETURN_THIS_TURN
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
@@ -2845,7 +2846,7 @@ async function runCountedTurn(
             });
             rejectAttempt(msg, [{
               role: "user",
-              content: activeToolNames.has("ponder")
+              content: offersPonder
                 ? `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`
                 : privateReturnTextAckRetryError,
             }]);
@@ -3160,7 +3161,7 @@ async function runCountedTurn(
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
-            ?? privateReturnRefusal(deliveredAnswer, activeToolNames.has("ponder"))
+            ?? privateReturnRefusal(deliveredAnswer, offersPonder)
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
               intent,
@@ -3172,6 +3173,7 @@ async function runCountedTurn(
               options?.currentObligation ?? null,
               options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
+              // This step's tools: the last step offers only settle, so nobody could act on being told to ponder there.
               activeToolNames.has("ponder"),
             )
           toldNothingQueued ||= retryError === NO_PRIVATE_RETURN_THIS_TURN

@@ -360,6 +360,13 @@ describe("relationship-scoped canonical option boundaries", () => {
       expect(mockCreate).toHaveBeenCalledTimes(2)
     })
 
+    it("keeps a plain-text answer when other corrections have used up the retries", async () => {
+      const thinking = () => makeStream([makeChunk("<think>hmm</think>")])
+      mockCreate.mockReturnValueOnce(thinking()).mockReturnValueOnce(thinking()).mockReturnValueOnce(makeStream([makeChunk("Yes, and it closes later on Saturday.")]))
+      const { delivered } = await turn("I think I need to return this kettle. Is the shop open?", ["settle", "speak"], { toolChoiceRequired: true })
+      expect(delivered).toBe("Yes, and it closes later on Saturday.")
+    })
+
     it.each([
       { offered: ["settle", "speak"], ending: "calling settle with your answer. emit" },
       { offered: ["settle", "speak", "observe"], ending: "calling settle with your answer (or observe). emit" },
@@ -2423,16 +2430,19 @@ describe("runAgent tool loop guard", () => {
       expect(callbacks.onClearText).toHaveBeenCalled()
     })
 
-    it("delivers the last progress report, whose step offers only settle, over pending or promised private work", async () => {
+    it.each([
+      { who: "someone with ponder, over pending private work", ask: "keep probing", report: "probed once, and it was fine", engineTools: {} },
+      { who: "someone without ponder, whatever it says about later", ask: "think about the probe and report back", report: "probed once; I can't return to it later", engineTools: { allowedEngineTools: ["settle"] } },
+    ])("delivers the last progress report to $who", async ({ ask, report, engineTools }) => {
       const { MAX_PROVIDER_ITERATIONS, runAgent } = await import("../../heart/core")
       for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
-      mockCreate.mockReturnValueOnce(settleCall("probed once; I'll return to the private part later"))
-      const result = await runAgent([{ role: "user", content: "think about the probe and report back" }], makeCallbacks(), "cli", undefined, {
-        tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined },
+      mockCreate.mockReturnValueOnce(settleCall(report))
+      const result = await runAgent([{ role: "user", content: ask }], makeCallbacks(), "cli", undefined, {
+        tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined, ...engineTools } as any,
         activeWorkFrame: { inner: { job: { status: "queued", obligationStatus: "pending" } } } as any,
       })
       expect(result.outcome).toBe("settled")
-      expect(result.completion?.answer).toBe("probed once; I'll return to the private part later")
+      expect(result.completion?.answer).toBe(report)
     })
 
     it("stops extending at the hard ceiling and requests the progress report", async () => {
