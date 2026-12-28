@@ -814,7 +814,8 @@ pub(crate) fn live_on_board(
         return false;
     }
     let Some(m) = watch else {
-        return task.status != TASK_WATCHING;
+        // A handed-off job watches while it waits for an answer or for a coding tool.
+        return task.status != TASK_WATCHING || super::hand_off::is_of_one(&task.id);
     };
     if let Some(wake) = &m.wake {
         return wake.reason != "expired";
