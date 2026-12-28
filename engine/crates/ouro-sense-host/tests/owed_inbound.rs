@@ -487,6 +487,37 @@ fn a_pause_holds_the_owed_turn_until_resume() {
     stop(d, client);
 }
 
+/// The daemon froze while it wrote, and was paused before it woke.
+#[test]
+fn a_pause_during_the_write_before_an_owed_turn_holds_it_until_resume() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    let dir = stop(d, client);
+
+    let (runner, seen) = fixed_build();
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, rec) = connected(&d);
+    let store = &d.rig.store;
+    store.set_flag("paused", false, T15 + HOUR).unwrap();
+    paused_mid_write(&d.rig, T15 + HOUR + 1, || {
+        assert_eq!(d.rig.host.replay_owed("chat"), 0);
+    });
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(d.rig.host.poll_outage_replays(), 0);
+    assert!(owed_turns(&seen).is_empty(), "held while paused");
+
+    store.set_flag("paused", false, T15 + HOUR + 2).unwrap();
+    d.rig.host.notify_pause(false);
+    assert_eq!(d.rig.host.poll_outage_replays(), 1);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "answered once");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
 #[test]
 fn an_owed_turn_that_fails_again_gets_a_recovery_turn_and_waits_for_the_next_build() {
     let (runner, _) = poisoned_build();

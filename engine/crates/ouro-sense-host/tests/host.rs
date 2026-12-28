@@ -1120,6 +1120,24 @@ fn a_reconnect_replaces_the_old_link_and_the_old_disconnect_does_not_remove_it()
 }
 
 #[test]
+fn a_pause_during_the_write_before_a_send_holds_it() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let send = || rig.host.send_proactive("chat", "conv-42", "ping", "pro-1");
+    paused_mid_write(&rig, 100, || {
+        let held = send().unwrap_err();
+        assert!(held.contains("paused"), "{held}");
+    });
+    assert!(rec.texts().is_empty());
+    assert!(rig.store.get_side_effect("pro-1").unwrap().is_none());
+
+    rig.host.notices().set_paused(false, 200).unwrap();
+    send().unwrap();
+    assert_eq!(rec.texts(), ["ping"]);
+    client.shutdown();
+}
+
+#[test]
 fn send_proactive_delivers_journals_dedupes_and_respects_pause_switch() {
     let rig = rig_with(echo_runner(), |_| {});
 

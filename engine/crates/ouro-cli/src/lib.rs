@@ -1945,11 +1945,6 @@ fn model_for(
     }
 }
 
-/// Saves the pause where the daemon reads it, for when no daemon answers.
-fn save_pause(daemon: &Daemon, pause: bool) -> Result<(), String> {
-    daemon.save_pause(pause).map_err(|e| e.to_string())
-}
-
 /// Asks a daemon that answers to pause or resume. It gets as long as any quick request, not the
 /// minutes a turn may take.
 fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
@@ -5461,26 +5456,37 @@ fn execute_for_bundle(
                 None
             };
             let mut reached = Reached::look(root, SOON);
+            let mut confirmed = false;
             if let Some(pause) = want {
-                let asked = match &reached {
-                    Reached::Live(_, client) => Some(ask_to_pause(client, pause)),
-                    _ => None,
-                };
-                let op_res = match asked {
-                    Some(Ok(())) => Ok(()),
-                    // It may have stopped answering since it was looked for, or only its answer
-                    // was lost. Asking twice does no more than asking once.
-                    Some(Err(_)) => {
-                        reached = Reached::look(root, SOON);
-                        match &reached {
-                            Reached::Live(_, client) => ask_to_pause(client, pause),
-                            _ => save_pause(&daemon, pause),
-                        }
+                let asked_at =
+                    matches!(reached, Reached::Live(..)).then(|| daemon.clock().now_ms());
+                // It may have stopped answering since it was looked for, or only its answer was
+                // lost. Asking twice does no more than asking once.
+                for _ in 0..2 {
+                    let Reached::Live(_, client) = &reached else {
+                        break;
+                    };
+                    confirmed = ask_to_pause(client, pause).is_ok();
+                    if confirmed {
+                        break;
                     }
-                    None => save_pause(&daemon, pause),
+                    reached = Reached::look(root, SOON);
+                }
+                // Unconfirmed, it is saved here, where the daemon reads it.
+                let op_res = if confirmed {
+                    Ok(())
+                } else {
+                    daemon
+                        .save_pause(pause, asked_at)
+                        .map_err(|e| e.to_string())
                 };
                 if let Err(msg) = op_res {
-                    let (problem, fix) = if matches!(reached, Reached::Silent(..)) {
+                    let daemon_did = match &reached {
+                        Reached::Live(..) => Some("didn't make the change"),
+                        Reached::Silent(..) => Some("is running but not answering"),
+                        Reached::Gone => None,
+                    };
+                    let (problem, fix) = if let Some(daemon_did) = daemon_did {
                         let (unsaved, flag) = if pause {
                             (
                                 "the pause wasn't saved, so messages may still go out",
@@ -5491,7 +5497,7 @@ fn execute_for_bundle(
                         };
                         (
                             format!(
-                                "{unsaved}. The daemon is running but not answering, and the setting couldn't be written: {msg}"
+                                "{unsaved}. The daemon {daemon_did}, and the setting couldn't be written: {msg}"
                             ),
                             format!(
                                 "run `{TOOL_NAME} senses --bundle {} {flag} --json` again",
@@ -5525,12 +5531,11 @@ fn execute_for_bundle(
                     });
                 }
             }
-            let told = matches!(reached, Reached::Live(..));
             let seen = match &reached {
                 Reached::Live(_, client) => client.senses().ok(),
                 _ => None,
             };
-            if told && seen.is_none() {
+            if seen.is_none() && matches!(reached, Reached::Live(..)) {
                 reached = Reached::look(root, SOON);
             }
             let silent = matches!(reached, Reached::Silent(..));
@@ -5549,7 +5554,10 @@ fn execute_for_bundle(
             }
             // Messages owed to a conversation go out when the daemon hears of a resume, or when
             // their sense next reconnects.
-            let unheard = want.filter(|_| silent && !told);
+            let unheard = want.filter(|&pause| {
+                let shown = pause && asked && paused;
+                !confirmed && !shown && !matches!(reached, Reached::Gone)
+            });
             match unheard {
                 Some(true) => text.push_str(
                     ". The pause is saved, but the daemon hasn't confirmed it. It reads the setting before each notice",
@@ -5569,7 +5577,7 @@ fn execute_for_bundle(
             let holds = want.is_none_or(|pause| pause == paused);
             let how = if asked {
                 Some("asked the running daemon")
-            } else if told && want.is_some() {
+            } else if confirmed {
                 Some("the running daemon made the change")
             } else if matches!(reached, Reached::Gone) {
                 Some(

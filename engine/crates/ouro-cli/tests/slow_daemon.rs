@@ -19,6 +19,9 @@ fn ask_after(answers: usize, command: &[&str]) -> (i32, Value, Duration) {
     ask_with(answers, command, |_| (), |_, ()| ())
 }
 
+/// `answers` for a daemon that answers about its health and cuts off everything else.
+const ONLY_HEALTH: usize = usize::MAX;
+
 /// The same, with `before` done to the bundle ahead of the command and `after` once it's over.
 fn ask_with<T>(
     answers: usize,
@@ -53,7 +56,13 @@ fn ask_with<T>(
         std::thread::spawn(move || {
             for _ in 0..answers {
                 let (mut asked, _) = answering.accept().unwrap();
-                let _ = asked.read(&mut [0; 4096]).unwrap();
+                let mut request = [0; 4096];
+                let read = asked.read(&mut request).unwrap();
+                if answers == ONLY_HEALTH
+                    && !String::from_utf8_lossy(&request[..read]).contains("health")
+                {
+                    continue;
+                }
                 asked
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
                     .unwrap();
@@ -105,8 +114,8 @@ fn senses_says_what_it_cannot_know() {
 
 #[test]
 fn a_pause_the_daemon_has_not_confirmed_says_so() {
-    // Silent all along, and silent only once it is asked.
-    for answers in [0, 1] {
+    // Silent all along, silent only once it is asked, and well but for this.
+    for answers in [0, 1, ONLY_HEALTH] {
         for (flag, paused) in [("--pause", true), ("--resume", false)] {
             let (exit, v, _) = ask_after(answers, &["senses", flag]);
             assert_ne!(exit, 0, "{v}");
@@ -131,7 +140,12 @@ fn frozen_mid_write(root: &Path) -> rusqlite::Connection {
 
 #[test]
 fn a_pause_holds_when_the_daemon_froze_mid_write() {
-    for (flag, paused) in [("--pause", true), ("--resume", false)] {
+    for (answers, flag, paused) in [
+        (0, "--pause", true),
+        (0, "--resume", false),
+        (ONLY_HEALTH, "--pause", true),
+        (ONLY_HEALTH, "--resume", false),
+    ] {
         let before = |root: &Path| {
             let arc = ouro_arc::ArcStore::open_bundle(root).unwrap();
             arc.set_flag("paused", !paused, 1).unwrap();
@@ -144,7 +158,7 @@ fn a_pause_holds_when_the_daemon_froze_mid_write() {
             assert!(!arc.set_flag_if_newer("paused", !paused, 2).unwrap());
             assert_eq!(arc.flag("paused").unwrap(), paused);
         };
-        let (exit, v, _) = ask_with(0, &["senses", flag], before, after);
+        let (exit, v, _) = ask_with(answers, &["senses", flag], before, after);
         assert_ne!(exit, 0, "{v}");
         assert_eq!(v["state"], "uncertain", "{v}");
         assert_eq!(v["data"]["paused"], paused, "{v}");

@@ -146,6 +146,13 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 
+/// Why a pause or resume wasn't made.
+fn superseded(action: &str) -> DaemonError {
+    DaemonError::ControlApi(format!(
+        "a later choice superseded this {action}; check `ouro-v2 senses --json`"
+    ))
+}
+
 /// How many starts in a row a turn may have without finishing a step. A guess from the first
 /// build of the engine, never measured.
 const MAX_TURN_ATTEMPTS: u32 = 3;
@@ -3212,13 +3219,24 @@ impl Daemon {
 
     /// [`Self::set_paused`] for a process beside the daemon. When another holds the database, as
     /// a daemon frozen mid-write does, the choice is saved beside it, where the daemon reads it
-    /// before it sends anything unprompted.
-    pub fn save_pause(&self, paused: bool) -> Result<()> {
-        let asked_at = self.clock.now_ms();
-        match self.set_paused(paused) {
+    /// before it sends anything unprompted. A daemon already asked, at `asked_at`, may have made
+    /// the change itself, or a later one, which then stands.
+    pub fn save_pause(&self, paused: bool, asked_at: Option<u64>) -> Result<()> {
+        let now = self.clock.now_ms();
+        let saved = match asked_at {
+            None => self.set_paused(paused).map(|_| true),
+            Some(at) => self
+                .arc_store()
+                .and_then(|arc| Ok(arc.set_flag_if_newer(PAUSE_CONTROL_FLAG, paused, at)?)),
+        };
+        match saved {
             Err(DaemonError::Arc(e)) if e.is_busy() => {
-                ouro_arc::save_pause_beside_db(self.bundle().root(), paused, asked_at)?;
+                let at = asked_at.unwrap_or(now);
+                ouro_arc::save_pause_beside_db(self.bundle().root(), paused, at)?;
                 Ok(())
+            }
+            Ok(false) if self.is_paused() != paused => {
+                Err(superseded(if paused { "pause" } else { "resume" }))
             }
             saved => saved.map(|_| ()),
         }
@@ -4321,16 +4339,17 @@ impl Daemon {
                         paused,
                         requested.min(self.clock.now_ms()),
                     )? {
-                        return Err(DaemonError::ControlApi(format!(
-                            "a later choice superseded this {action}; check `ouro-v2 senses --json`"
-                        )));
+                        return Err(superseded(action));
                     }
                 } else {
                     self.set_paused(paused)?;
                 }
+                // A pause saved beside the database during this resume still stands.
+                if !paused && self.is_paused() {
+                    return Err(superseded(action));
+                }
                 if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
-                    // A pause saved beside the database during this resume still stands.
-                    h.notify_pause(paused || self.is_paused());
+                    h.notify_pause(paused);
                 }
                 let view = self.composed_ui_view("senses", sense_host).ok();
                 Ok(json!({

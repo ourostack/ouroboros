@@ -3703,7 +3703,7 @@ impl Host {
             composed_ui: None,
             attachments: Vec::new(),
         };
-        let delivered = self.deliver_params(ctx.link, &params, None);
+        let delivered = self.deliver_params(ctx.link, &params, None, !answering);
         self.emit(
             "failure_notice_to_owner",
             Level::Info,
@@ -3817,7 +3817,7 @@ impl Host {
 
     /// Starts the host's own replay thread the first time a turn waits, when the policy asks
     /// for one. It holds the host weakly, so it never keeps a dropped host alive.
-    fn start_replay_thread(&self) {
+    pub(super) fn start_replay_thread(&self) {
         let Some(tick) = self.inner.config.outage_replay.tick else {
             return;
         };
@@ -4840,14 +4840,16 @@ impl Host {
         approval: Option<ApprovalIdentity>,
     ) -> bool {
         let params = self.outbound_params(ctx, key, kind, stream_id, text, ui);
-        self.deliver_params(ctx.link, &params, approval)
+        self.deliver_params(ctx.link, &params, approval, false)
     }
 
+    /// A pause stops the write when it is `unprompted`.
     fn deliver_params(
         &self,
         link: &SenseLink,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
+        unprompted: bool,
     ) -> bool {
         // A sense that restarted during the turn is on a new connection. It is looked up before
         // the row is journaled, so a reconnect's recovery never sends the same row too.
@@ -4892,6 +4894,9 @@ impl Host {
                     }
                 };
                 if !compatible {
+                    return false;
+                }
+                if unprompted && self.recheck_unprompted(&link.sense_id, key).is_err() {
                     return false;
                 }
                 self.send_and_settle(link, params, approval, None)
@@ -5222,7 +5227,7 @@ impl Host {
                 stream_id: None,
                 ..params.clone()
             };
-            return self.deliver_params(link, &whole, None);
+            return self.deliver_params(link, &whole, None, false);
         }
         if says_something {
             self.tell_agent(params, &refusal.message);
@@ -5560,6 +5565,7 @@ impl Host {
                 .map(|_| ())
                 .ok_or_else(|| "previous delivery unconfirmed".into());
         }
+        self.recheck_unprompted(&to.sense, &key)?;
         match link.request(method::REACTION, &p, SEND_TIMEOUT) {
             Ok(receipt) => store
                 .record_receipt(&key, &receipt, self.now())
@@ -5585,6 +5591,28 @@ impl Host {
             return Err(format!("sense `{sense_id}` is paused"));
         }
         Ok(())
+    }
+
+    /// [`Self::check_unprompted`] once more, after `key` was journaled and before it is sent: a
+    /// daemon that froze during that write may have been paused meanwhile. The attempt is then
+    /// taken back, since nothing went out.
+    fn recheck_unprompted(&self, sense_id: &str, key: &str) -> Result<(), String> {
+        self.check_unprompted(sense_id).inspect_err(|_| {
+            if let Err(e) = self.inner.store.withdraw_side_effect(key, self.now()) {
+                self.alert("held_send_not_withdrawn", key, &e.to_string());
+            }
+        })
+    }
+
+    /// Whether replays through `sense_id` wait for a resume. Unreadable counts as paused:
+    /// holding a reply is safe, sending one into a pause is not.
+    pub(super) fn holds_replays(&self, sense_id: &str) -> bool {
+        self.inner.notices.is_paused().unwrap_or(true)
+            || self
+                .inner
+                .store
+                .flag(&sense_pause_flag(sense_id))
+                .unwrap_or(true)
     }
 
     /// Where a message for `conversation_id` goes: a peer's chat is its DID, so one kept from
@@ -5729,6 +5757,7 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { .. } => {}
         }
+        self.recheck_unprompted(sense_id, idempotency_key)?;
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -6641,6 +6670,13 @@ impl Host {
             let Some(booking) = claimed.get(&t.inbound_key) else {
                 continue;
             };
+            // Paused while the claim was being written.
+            if self.holds_replays(&booking.sense_id) {
+                self.inner
+                    .replays
+                    .book(&t.inbound_key, &booking.sense_id, booking.due_ms);
+                continue;
+            }
             let attempts = t.attempts;
             let Some(job) = self.replay_job(&booking.sense_id, t) else {
                 continue;
