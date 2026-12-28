@@ -19,7 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash probe/install.sh "${{ matrix.release }}" "$RUNNER_TEMP/got"
-      - run: python3 probe/probe.py "${{ matrix.part }}" --bin-dir "$RUNNER_TEMP/got/installed" --out "$RUNNER_TEMP/out" --summary "$GITHUB_STEP_SUMMARY"
+      - if: matrix.part == 'names'
+        run: bash probe/install.sh v2-2.0.12 "$RUNNER_TEMP/old"
+      - run: python3 probe/probe.py "${{ matrix.part }}" ${{ matrix.part == 'names' && '--only upgrade --old-bin-dir "$RUNNER_TEMP/old/installed"' || '' }} --bin-dir "$RUNNER_TEMP/got/installed" --out "$RUNNER_TEMP/out" --summary "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

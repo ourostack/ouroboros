@@ -21,6 +21,7 @@ jobs (#3798): time of one-off commands with 0 and 50 jobs, the daemon up and dow
 """
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -45,7 +46,23 @@ GUEST_CHAT = f"iMessage;-;{GUEST}"
 GUEST_SESSION = f"imessage:{GUEST_CHAT}"
 NUMBER = "2025550143"
 OUT = Path(".")
+OLD = None
 WAKE = "gave the turn running in"
+CONTEXT = re.compile(r"<turn_context.*?(</turn_context>|\Z)", re.S)
+
+
+def plain(text):
+    """A message without the harness's own block, which quotes other sessions."""
+    return CONTEXT.sub("", text)
+
+
+def mine(req):
+    """What this session was told, without the harness's own blocks."""
+    return [plain(t) for t in req.all_texts()]
+
+
+def beside(req):
+    return any("You are answering beside yourself" in t for t in req.all_texts())
 
 
 class Script:
@@ -74,11 +91,15 @@ class Script:
         return Reply(text="Done.")
 
     def choose(self, req):
+        if beside(req):
+            return self.rest(req)
         msgs = req.messages
         for i in range(len(msgs) - 1, -1, -1):
             if msgs[i].get("role") != "user":
                 continue
-            text = message_text(msgs[i])
+            text = plain(message_text(msgs[i]))
+            if text.lstrip().startswith("[harness: now]"):
+                continue
             step = sum(1 for m in msgs[i + 1:] if m.get("role") == "assistant")
             if WAKE in text or "in-doubt" in text:
                 if step == 0:
@@ -87,15 +108,18 @@ class Script:
                     if self.on_wake:
                         return self.on_wake.pop(0)
                 return self.rest(req)
-            ask = re.findall(r"ASK (\w+)", text)
-            if ask and ask[-1] in self.asks:
-                replies = self.asks[ask[-1]]
-                return replies[step] if step < len(replies) else self.rest(req)
             do = re.search(r"DO (\w+) (\{.*\})", text, re.S)
             if do:
                 if step == 0:
                     return Reply(tool_name=do[1], tool_args=json.loads(do[2]))
                 return Reply(text="Done.")
+            ask = re.findall(r"ASK (\w+)", text)
+            if ask and ask[-1] in self.asks:
+                replies = self.asks[ask[-1]]
+                reply = replies[step] if step < len(replies) else self.rest(req)
+                if reply.status == 400:  # fails once; the turn that tries again only rests
+                    self.asks[ask[-1]] = []
+                return reply
             if "SAY " in text:
                 return Reply(text="Hello back.") if step == 0 else self.rest(req)
             if "[Habit:" in text:
@@ -104,7 +128,8 @@ class Script:
 
     def saw(self, name):
         return self.w.model.requests_where(
-            lambda r: any(re.search(rf"ASK {name}\b", t) for t in r.all_texts()))
+            lambda r: not beside(r) and any(
+                re.search(rf"ASK {name}\b", t) and " DO " not in t for t in mine(r)))
 
 
 def tool(name, _text="", _hold=None, **args):
@@ -119,7 +144,7 @@ def tool_results(w, conversation):
     """What `DO` tools answered in the session `conversation`."""
     out = []
     for r in w.model.requests_where(lambda r: r.final_role() == "tool"):
-        if any(f"[{conversation}]" in t for t in r.all_texts()):
+        if any(f"[{conversation}]" in t for t in mine(r)):
             out.append(r.final_text()[:900])
     return out
 
@@ -145,6 +170,15 @@ def quiet(w, still=6.0, limit=60.0):
     return False
 
 
+def new_lines(w, before):
+    """Lines of the next turn in Alex's chat that no earlier request held."""
+    out = []
+    for r in w.model.requests_where(lambda r: any("SAY anything new" in t for t in mine(r))):
+        for t in r.all_texts():
+            out += [x[:900] for x in t.splitlines() if x not in before and x[:900] not in out]
+    return out
+
+
 def seen_by_alex(w, teams=False):
     if teams:
         return [t for who, t, _ in w.teams.on_screen() if who == "agent"]
@@ -158,6 +192,31 @@ def side_effects(w):
                 w.db_rows("SELECT * FROM side_effect_journal")]
     except Exception as err:  # noqa: BLE001 - evidence only
         return [str(err)]
+
+
+def drop_teams(w, fragment, refuse=False):
+    """Teams shows an activity holding `fragment`, but its answer never comes back; or, with
+    `refuse`, answers 403 and shows nothing."""
+    real, kind = w.teams._take, w.teams.handle
+
+    def handle(h, method):
+        send = h.send_json
+
+        def answer(code, body, *rest):
+            if w.teams.calls and fragment in str(w.teams.calls[-1]["body"].get("text", "")) \
+                    and code == 201 and not refuse:
+                h.close_connection = True
+                h.connection.shutdown(2)
+                return None
+            return send(code, body, *rest)
+        h.send_json = answer
+        kind(h, method)
+
+    def take(activity, new_id):
+        if refuse and fragment in str(activity.get("text", "")):
+            raise ValueError("refused by the probe")
+        return real(activity, new_id)
+    w.teams._take, w.teams.handle = take, handle
 
 
 def drop_responses(w, fragment):
@@ -184,7 +243,7 @@ LINE = "Heads up, your train leaves at nine from platform four tonight."
 OWN = "By the way, tonight's train goes at nine and it is on platform four."
 
 
-def handoff(ctx, name, after, teams=False, drop=None, fail_first=False, trust="family",
+def handoff(ctx, name, after, teams=False, drop=None, refuse=None, trust="family",
             kill=None, moved=False, on_wake=None, release_after=0.0):
     """Alex's turn is held mid-work, a second session sends LINE to that chat, the turn goes on
     with `after`. Returns what Alex saw and any wake-up the sender got."""
@@ -198,7 +257,9 @@ def handoff(ctx, name, after, teams=False, drop=None, fail_first=False, trust="f
         if teams:
             w.start_teams_sense()
         if drop:
-            drop_responses(w, drop)
+            (drop_teams if teams else drop_responses)(w, drop)
+        if refuse:
+            drop_teams(w, refuse, True)
         try:
             text = f"Please look into it. ASK {name}"
             if teams:
@@ -211,18 +272,12 @@ def handoff(ctx, name, after, teams=False, drop=None, fail_first=False, trust="f
                 "sense": "teams" if teams else "imessage",
                 "conversation_id": li.TEAMS_CHAT if teams else li.CHAT_GUID,
                 "text": LINE}, trust)
-            if fail_first:
-                first.status = 400
-                first.error = {"error": {"message": "bad request, scripted"}}
             if kill == "unread":
                 w.daemon.send_signal(signal.SIGKILL)
                 w.daemon.wait()
                 held.set()
             else:
                 held.set()
-                if fail_first:
-                    time.sleep(1)
-                    s.asks[name] = after
             if kill == "read":
                 # The turn has been given the line (its next request is held); then it is killed.
                 wait_until(lambda: len(s.saw(name)) >= 2, 30)
@@ -239,12 +294,22 @@ def handoff(ctx, name, after, teams=False, drop=None, fail_first=False, trust="f
                     sent["machine_was"] = was
                 li._terminate(w.sense, 5)
                 w.start()
-            quiet(w, 12 if kill else 8, 90)
+            quiet(w, 12 if kill else 6, 90)
+            # A line in doubt comes back to its sender after about half a minute.
+            wait_until(lambda: s.wakes, 40)
+            quiet(w, 5, 40)
             saw = seen_by_alex(w, teams)
-            told = any(LINE in t for r in s.saw(name) for t in r.all_texts())
+            told = any(LINE in t for r in s.saw(name) for t in mine(r))
+            before = {x for r in w.model.requests for t in r.all_texts() for x in t.splitlines()}
+            w.deliver_teams("t-9", "SAY anything new") if teams else \
+                w.deliver("m-9", "SAY anything new")
+            quiet(w, 5, 40)
             result = {
                 "sender_told": sent, "turn_read_the_line": told, "alex_saw": saw,
                 "copies": sum(1 for t in saw if "train" in t),
+                "copies_later": sum(1 for t in seen_by_alex(w, teams) if "train" in t),
+                "next_turn_told": [x for x in new_lines(w, before) if "train" in x
+                                   or "lost" in x or "again" in x][:8],
                 "wakes": len(s.wakes), "wake_prompts": [x["prompt"] for x in s.wakes],
                 "journal": side_effects(w),
             }
@@ -260,10 +325,10 @@ def second_loss(ctx, name):
     with World(name, ctx) as w:
         s = Script(w)
         one, two = threading.Event(), threading.Event()
-        s.asks["loss1"] = [busy(one, tag="one"), busy(None, OWN, "two")]
-        s.asks["loss2"] = [busy(two, tag="three"), busy(None, OWN + " Again.", "four")]
+        s.asks["loss1"] = [busy(one, tag="one")]
+        s.asks["loss2"] = [busy(two, tag="three")]
         w.start()
-        drop_responses(w, OWN)
+        drop_responses(w, LINE)
         again = LINE + " (sent again)"
         started = {}
 
@@ -284,15 +349,23 @@ def second_loss(ctx, name):
         try:
             w.deliver("m-1", "Please look into it. ASK loss1")
             wait_until(lambda: s.saw("loss1"), 30)
-            sent = do(w, "errand-loss", "send_message", {
+            sent = do(w, f"errand-{name}", "send_message", {
                 "sense": "imessage", "conversation_id": li.CHAT_GUID, "text": LINE})
             one.set()
-            wait_until(lambda: started, 40)
+            wait_until(lambda: "two" in started, 90)
             time.sleep(4)
             two.set()
-            quiet(w, 10, 90)
+            quiet(w, 6, 60)
+            time.sleep(40)
+            quiet(w, 5, 40)
             saw = seen_by_alex(w)
-            return {"sender_told": sent, "second_turn_ran": started, "alex_saw": saw,
+            before = {x for r in w.model.requests for t in r.all_texts() for x in t.splitlines()}
+            w.deliver("m-9", "SAY anything new")
+            quiet(w, 5, 40)
+            return {"next_turn_told": [x for x in new_lines(w, before) if "train" in x
+                                       or "lost" in x or "again" in x][:8],
+                    "copies_later": sum(1 for t in seen_by_alex(w) if "train" in t),
+                    "sender_told": sent, "second_turn_ran": started, "alex_saw": saw,
                     "copies": sum(1 for t in saw if "train" in t), "wakes": len(s.wakes),
                     "wake_prompts": [x["prompt"] for x in s.wakes], "journal": side_effects(w),
                     "model": s.log}
@@ -306,37 +379,33 @@ def handoff_cases():
     digits = [busy(None, "By the way, your train is at 9 from platform 4 tonight.", "two")]
     exact = [busy(None, LINE, "two")]
     ends = [busy(None, OWN, "two"), Reply(text="And the garage is booked for Friday.")]
-    lead = [busy(None, "One thing first:\n\n" + OWN, "two")]
     never = [busy(None, "Still checking the garage, one moment please.", "two")]
-    final = [Reply(text=OWN)]
-    cases = {
-        "own": lambda c: handoff(c, "own", own),
-        "digits": lambda c: handoff(c, "digits", digits),
-        "exact": lambda c: handoff(c, "exact", exact),
-        "ends": lambda c: handoff(c, "ends", ends),
-        "lead": lambda c: handoff(c, "lead", lead),
-        "yes": lambda c: handoff(c, "yes", [busy(None, "Yes", "two")]),
-        "never": lambda c: handoff(c, "never", never),
-        "silent": lambda c: handoff(c, "silent", []),
-        "final": lambda c: handoff(c, "final", final),
-        "unsure": lambda c: handoff(c, "unsure", own, drop=OWN),
-        "retried": lambda c: handoff(c, "retried", own, fail_first=True),
-        "killread": lambda c: handoff(c, "killread", [Reply(text="late", hold=threading.Event(),
-                                                            hold_s=20)], kill="read"),
-        "killunread": lambda c: handoff(c, "killunread", own, kill="unread"),
-        "movedread": lambda c: handoff(c, "movedread", [Reply(text="late", hold=threading.Event(),
-                                                              hold_s=20)], kill="read", moved=True),
-        "movedunread": lambda c: handoff(c, "movedunread", own, kill="unread", moved=True),
-        "friendwake": lambda c: handoff(c, "friendwake", own, drop=OWN, trust="friend"),
-        "secondloss": lambda c: second_loss(c, "secondloss"),
-        "teamsown": lambda c: handoff(c, "teamsown", own, teams=True),
-        "teamsexact": lambda c: handoff(c, "teamsexact", exact, teams=True),
-        "teamsnever": lambda c: handoff(c, "teamsnever", never, teams=True),
+    late = lambda: [Reply(text="late", hold=threading.Event(), hold_s=20)]  # noqa: E731
+    t = {"teams": True}
+    plan = {
+        # said before a tool call
+        "tmown": (own, t, 5), "tmdigits": (digits, t, 3), "tmexact": (exact, t, 1),
+        "tmends": (ends, t, 2), "tmunsure": (own, {**t, "drop": OWN}, 3),
+        "tmrefused": (own, {**t, "refuse": OWN}, 2), "tmretried": (own + [Reply(status=400, error={"error": {"message": "scripted"}})], t, 2),
+        # not said there: it must still arrive
+        "tmnever": (never, t, 2), "tmsilent": ([], t, 1), "tmfinal": ([Reply(text=OWN)], t, 1),
+        # iMessage
+        "own": (own, {}, 1), "silent": ([], {}, 1), "final": ([Reply(text=OWN)], {}, 1),
+        # killed, on the same machine or moved
+        "killread": (late, {"kill": "read"}, 1), "killunread": (own, {"kill": "unread"}, 1),
+        "movedread": (late, {"kill": "read", "moved": True}, 2),
+        "movedunread": (own, {"kill": "unread", "moved": True}, 3),
+        # the wake-up, for a sender who may and may not read the chat
+        "familywake": ([], {"drop": LINE}, 1), "friendwake": ([], {"drop": LINE, "trust": "friend"}, 2),
     }
-    # The ones that turn on timing, again.
-    for n in ("own", "digits", "movedread", "teamsown"):
-        for i in (2, 3):
-            cases[f"{n}{i}"] = cases[n]
+    cases = {}
+    for n, (after, how, times) in plan.items():
+        for i in range(1, times + 1):
+            tag = f"{n}{i}"
+            cases[tag] = lambda c, tag=tag, after=after, how=how: handoff(
+                c, tag, after() if callable(after) else list(after), **how)
+    for i in (1, 2):
+        cases[f"secondloss{i}"] = lambda c, i=i: second_loss(c, f"secondloss{i}")
     return cases
 
 
@@ -397,7 +466,7 @@ def names(ctx, name, how, running, trust="friend"):
             quiet(w, 4, 40)
             guests = w.model.requests_where(
                 lambda r: any("SAY hello" in t or "ASK guest" in t for t in r.all_texts())
-                and not any("ASK owner" in t for t in r.all_texts()))
+                and not any("ASK owner" in t for t in mine(r)))
             owner = [r.final_text()[:900] for r in s.saw("owner") if r.final_role() == "tool"]
             stored = [p.name for p in (w.state / "sessions").glob("*.history.json")
                       if NUMBER in p.read_text(errors="replace")]
@@ -431,8 +500,41 @@ def names_family(ctx, name):
         return {"alex_lines": lines_with(alex, "parcel is here", "errands-desk")}
 
 
+def names_upgrade(ctx, name):
+    """Alex's chat sends Robin a line on the old release; Robin next writes on this one."""
+    text = "The table is booked for seven on Saturday, says the organiser."
+    now = ctx.bin_dir
+    ctx = copy.copy(ctx)
+    ctx.bin_dir = OLD
+    with World(name, ctx) as w:
+        add_guest(w, "friend")
+        s = Script(w)
+        s.asks["owner"] = [tool("send_message", sense="imessage", conversation_id=GUEST_CHAT,
+                                text=text), Reply(text="Passed on.")]
+        w.start()
+        guest_says(w, "g-1", "SAY hello there")
+        quiet(w, 5, 30)
+        w.deliver("a-1", "Pass it to Robin. ASK owner")
+        quiet(w, 5, 30)
+        count = len(w.model.requests)
+        w.stop_daemon()
+        li._terminate(w.sense, 5)
+        ctx.bin_dir = now
+        w.start()
+        guest_says(w, "g-3", "SAY thanks then")
+        quiet(w, 5, 40)
+        after = [r for r in w.model.requests[count:]
+                 if any("SAY thanks" in t for t in mine(r))]
+        return {"guest_requests": len(after), "guest_requests_with_alexs_number":
+                sum(1 for r in after if any(NUMBER in t for t in r.all_texts())),
+                "guest_lines_with_number_or_text": lines_with(after, NUMBER, text),
+                "model": s.log}
+
+
 def names_cases():
     cases = {}
+    if OLD:
+        cases["upgrade"] = lambda c: names_upgrade(c, "upgrade")
     for how in ("send", "steer"):
         for running in (False, True):
             n = how + ("run" if running else "idle")
@@ -456,9 +558,20 @@ STATE = {
     "a/tool/issues/4": "merged", "a/tool/issues/6": "unmerged",
     "a/other/issues/2": "merged", "a/other/issues/3": "merged", "a/other/issues/5": "merged",
     "a/tool/issues/7": "merged", "a/other/issues/7": "locked",
+    "a/tool/issues/40": "merged", "a/other/issues/50": "merged", "a/tool/issues/60": "open",
+    "a/third/issues/40": "gone",
 }
 path = next((a for a in sys.argv if a.startswith("repos/")), "")[6:]
+if "?state=all" in path:
+    repo = path.split("/issues")[0]
+    if repo == "a/third":  # this caller can't see it
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    print(json.dumps([{"number": 30, "state": "open"}]))
+    sys.exit(0)
 state = STATE.get(path)
+if state == "gone":
+    state = None
 if state in (None, "locked"):
     code = "404" if state is None else "403"
     print(json.dumps({"message": "Not Found" if state is None else "Forbidden", "status": code}))
@@ -497,8 +610,10 @@ CARDS = {
     "one-open": (ONE, "start once #1 and #2 merge", False),
     "open": (ONE, "start once #2 merges", False),
     # A bare number on a card with two repositories.
-    "two-only-first": (TWO, "start once #4 merges", True),
-    "two-only-second": (TWO, "start once #5 merges", True),
+    "two-only-first": (TWO, "start once #40 merges", True),
+    "two-only-second": (TWO, "start once #50 merges", True),
+    "two-only-open": (TWO, "start once #60 merges", False),
+    "two-hidden": (["a/tool", "a/third"], "start once #40 merges", "asks"),
     "two-both": (TWO, "start once #3 merges", "asks"),
     "two-one-open": (TWO, "start once #2 merges", "asks"),
     "two-locked": (TWO, "start once #7 merges", "asks"),
@@ -538,8 +653,8 @@ def heartbeat(ctx, name, cards, real=False):
         rows = {}
         for slug, (_, step, want) in cards.items():
             said = [x.strip() for x in text.splitlines() if re.search(rf"work/{slug}\b", x)]
-            got = "asks" if any("whose repository" in x or "owner/repo" in x for x in said) \
-                else bool(said)
+            said = [x for x in said if x.startswith("- card work/")]
+            got = "asks" if any("whose repository" in x for x in said) else bool(said)
             rows[slug] = {"next_step": step, "want": want, "got": got, "ok": got == want,
                           "said": [x[:400] for x in said]}
         return {"wrong": [k for k, v in rows.items() if not v["ok"]], "cards": rows,
@@ -554,13 +669,13 @@ def heartbeat_cases():
         some = {k: CARDS[k] for k in slugs[i:i + 4]}
         cases[f"beat{i // 4}"] = lambda c, n=f"beat{i // 4}", some=some: heartbeat(c, n, some)
     ours = ["ourostack/ouroboros"]
-    two = ["ourostack/ouroboros", "ourostack/ouro-ui"]
+    two = ["ourostack/ouroboros", "ourostack/butler"]
     cases["realgh"] = lambda c: heartbeat(c, "realgh", {
         "report-from-build": (ours, "close it once a real report arrives from a build with #3955",
                               False),
         "once-merges": (ours, "start once #3955 merges", True),
-        "two-both": (two, "start once #3955 merges", "asks"),
-        "two-only-one": (two, "start once #4264 closes", False),
+        "two-merged": (two, "start once #3955 merges", True),
+        "two-open": (two, "start once #4264 closes", False),
     }, real=True)
     return cases
 
@@ -660,14 +775,16 @@ def jobs(ctx):
 
 
 def main():
-    global OUT
+    global OUT, OLD
     parser = argparse.ArgumentParser()
     parser.add_argument("part", choices=("handoff", "names", "heartbeat", "jobs"))
     parser.add_argument("--bin-dir", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--summary")
     parser.add_argument("--only")
+    parser.add_argument("--old-bin-dir")
     args = parser.parse_args()
+    OLD = Path(args.old_bin_dir).resolve() if args.old_bin_dir else None
     OUT = Path(args.out).resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     bin_dir = Path(args.bin_dir).resolve()
@@ -693,7 +810,7 @@ def main():
             except Exception as err:  # noqa: BLE001 - report it and go on
                 return name, {"error": f"{type(err).__name__}: {err}",
                               "trace": traceback.format_exc()[-1500:]}
-        with ThreadPoolExecutor(1 if args.part == "jobs" else 3) as pool:
+        with ThreadPoolExecutor({"jobs": 1, "handoff": 5}.get(args.part, 3)) as pool:
             for name, got in pool.map(one, cases.items()):
                 results["cases"][name] = got
                 shown = {k: v for k, v in got.items() if k not in ("model", "journal", "beat")}
@@ -703,7 +820,7 @@ def main():
         with open(args.summary, "a") as f:
             f.write(f"### {args.part} on {version}\n\n")
             for name, got in results["cases"].items():
-                short = {k: got[k] for k in ("error", "copies", "wakes", "alex_saw", "wrong",
+                short = {k: got[k] for k in ("error", "copies", "wakes", "alex_saw", "wrong", "copies_later",
                                              "guest_requests_with_alexs_number") if k in got}
                 f.write(f"- `{name}`: {json.dumps(short)}\n")
 
