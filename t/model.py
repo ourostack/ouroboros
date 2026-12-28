@@ -15,7 +15,8 @@ class M(lived.ModelMock):
             j = (re.findall(r"JOB[A-Z]+", q) or [""])[-1]; mine = q[q.rfind("SLOW"):] if j and re.search(r"SLOW \d+ " + j, q) else ""; s = re.findall(r"SLOW (\d+)", mine); c = c if not j or re.search(j + r" CALL", q) else []
             if j == "JOBTWO": return lived.Reply(status=400, error={"error": {"message": "made-up refusal", "type": "invalid_request_error"}})
             if s and not done: time.sleep(int(s[-1]))
-            if c and not done: return lived.Reply(tool_name=c[-1][1], tool_args=json.loads(c[-1][2]))
+            u = max(i for i, x in enumerate(r.body["messages"]) if x["role"] == "user"); k = sum(x["role"] == "tool" for x in r.body["messages"][u:])
+            if k < len(c): return lived.Reply(tool_name=c[k][1], tool_args=json.loads(c[k][2]))
             if "settle" in n: return lived.Reply(tool_name="settle", tool_args={"answer": "HEARD: " + t.strip()[-120:], "intent": "complete"})
             if "rest" in n: return lived.Reply(tool_name="rest", tool_args={})
         if r.final_role() == "tool": return lived.Reply(text="TOOL SAID: " + t[:6000])
