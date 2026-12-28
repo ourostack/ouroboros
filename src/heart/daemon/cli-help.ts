@@ -894,7 +894,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   "vault share": {
     description: "Copy an item from the agent's vault to the Bitwarden collection it shares with its people, so more than one place holds it. Safe to run again: the same values are left alone, and changed ones are updated in place. A sign-in arrives as a login their password manager offers on its website, with a plain name such as Starlink; --website and --name set those when the item doesn't say, and never replace what a person chose. Checks the copy by reading it back. Secret values are not printed.",
     usage: "ouro vault share [--agent <name>] --item <path> [--website <url>] [--name <name>]",
-    example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
+    example: 'ouro vault share --agent <agent> --item ops/porkbun/you@example.com --why "Ada asked for the registrar sign-in"',
   },
   "vault shared-login": {
     description: "Read the logins, payment cards and identities people share with the agent in Bitwarden. Alone it lists them without secrets (a card shows its brand and last 4 digits), with the organization and its members; --item gives one as JSON: a login with its password, a card or identity with its fields. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",
