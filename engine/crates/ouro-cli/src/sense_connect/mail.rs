@@ -70,11 +70,11 @@ const LONGEST: usize = 3800;
 
 /// The service's host is part of the name, so a token only ever goes to the service it was given
 /// for. `sense-mail` reads it under the same name.
-fn token_account(server: &str) -> String {
+pub(super) fn token_account(server: &str) -> String {
     format!("senses/mail@{}", parts(server).1.to_ascii_lowercase())
 }
 
-fn key_account(id: &str) -> String {
+pub(super) fn key_account(id: &str) -> String {
     format!("senses/mail-key/{id}")
 }
 
@@ -378,7 +378,7 @@ impl Connect<'_> {
         Ok(ids)
     }
 
-    fn policy_file(&self) -> PathBuf {
+    pub(super) fn policy_file(&self) -> PathBuf {
         self.own().join("may-write.json")
     }
 

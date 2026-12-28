@@ -7,7 +7,7 @@ const PEM: &str = "-----BEGIN PRIVATE KEY-----\nabc\ndef\n-----END PRIVATE KEY--
 const ON_ONE_LINE: &str = r"-----BEGIN PRIVATE KEY-----\nabc\ndef\n-----END PRIVATE KEY-----";
 
 /// A mail service that takes `SERVICE_TOKEN` and gives each new key once.
-struct Service {
+pub(super) struct Service {
     at: String,
     /// What was asked of it, with a change's body.
     asked: Arc<Mutex<Vec<String>>>,
@@ -16,7 +16,7 @@ struct Service {
 }
 
 impl Service {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let at = format!("http://{}", server.server_addr().to_ip().unwrap());
         let asked = Arc::new(Mutex::new(vec![]));
@@ -69,7 +69,7 @@ impl Service {
         Self { at, asked, key }
     }
 
-    fn mac(&self) -> Mac {
+    pub(super) fn mac(&self) -> Mac {
         let mut mac = Mac::new();
         mac.api = self.at.clone();
         mac
@@ -79,7 +79,7 @@ impl Service {
         format!("senses/mail@{}", self.at.replace("http://", ""))
     }
 
-    fn asked_for(&self, what: &str) -> bool {
+    pub(super) fn asked_for(&self, what: &str) -> bool {
         let asked = self.asked.lock().unwrap();
         asked.iter().any(|a| a.contains(what))
     }
@@ -107,7 +107,7 @@ impl Mac {
         self.keychain.get("ouroboros-v2.ada", account).unwrap()
     }
 
-    fn may_write(&self) -> Value {
+    pub(super) fn may_write(&self) -> Value {
         let file = self.bundle().join("state/senses/mail/may-write.json");
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
     }
