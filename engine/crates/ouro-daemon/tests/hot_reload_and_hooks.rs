@@ -159,13 +159,14 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
     assert!(!model.system().contains("expenses"));
 }
 
-/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what it was sent.
+/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what the habit was sent.
 #[derive(Default)]
 struct LoadsExpenses(Mutex<String>);
 
 impl ModelExecutor for LoadsExpenses {
     fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
         let mut r = r.clone();
+        let habit = (r.messages.iter()).any(|m| m.text().contains("File expenses."));
         let asked = r
             .messages
             .last()
@@ -175,10 +176,10 @@ impl ModelExecutor for LoadsExpenses {
                 r#"/tool load_skill {"name":"expenses"}"#,
             )];
         }
-        self.0
-            .lock()
-            .unwrap()
-            .push_str(&format!("{:?}{:?}", r.system, r.messages));
+        if habit {
+            let sent = format!("{:?}{:?}", r.system, r.messages);
+            self.0.lock().unwrap().push_str(&sent);
+        }
         SyntheticModel.complete(&r, c)
     }
 }

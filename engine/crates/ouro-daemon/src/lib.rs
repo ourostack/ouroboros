@@ -715,7 +715,7 @@ impl BundleVersion {
     }
 
     /// The lines for skills the instructions don't list and no block of `told` names, under
-    /// [`LATE_SKILLS`]. Empty when there are none. One whose block was trimmed is told again.
+    /// [`LATE_SKILLS`]. Empty when there are none.
     fn late_skills(&self, told: &[&str]) -> String {
         let listed = &self.prompt.extensions.skills;
         let late = self.extensions.skills.list();
@@ -772,6 +772,20 @@ impl BundleVersion {
     }
 }
 
+/// The evidence of earlier turns that this turn's model will be sent. A guest's turn gets no other
+/// trust's, a clean one gets no history and nobody gets a removed message, so what only those
+/// said has to be said again.
+fn evidence_sent<'h>(req: &TurnRequest, history: &'h [Message]) -> Vec<&'h str> {
+    let mine = format!("trust: {} (", format_trust(req.trust));
+    history
+        .iter()
+        .filter(|m| !req.clean_context && m.removed.is_none())
+        .filter_map(turn_context_of)
+        .filter(|block| !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine)))
+        .collect()
+}
+
+/// `instructions`, then what each of `skills` is and when it is for.
 fn with_skills(instructions: &str, skills: &ouro_hands::skills::SkillRegistry) -> String {
     let told = [instructions, &skills.for_prompt()].join("\n\n");
     told.trim_end().into()
@@ -6664,18 +6678,6 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
-        // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
-        // a clean one gets no history, so what only they left out has to be said again.
-        let mine = format!("trust: {} (", format_trust(req.trust));
-        let told: Vec<&str> = history
-            .iter()
-            .filter(|_| !req.clean_context)
-            .filter_map(turn_context_of)
-            .filter(|block| {
-                !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
-            })
-            .collect();
-        let late_skills = self.versions.latest().late_skills(&told);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -6683,6 +6685,7 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
+            let told = evidence_sent(req, &history);
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -6877,14 +6880,19 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
-        if !private_notice {
-            push_line(&mut evidence, &late_skills);
-        }
-        let user_message = attach_turn_context(&user_message, &evidence);
+        let with_evidence = |history: &[Message]| {
+            let mut evidence = evidence.clone();
+            if !private_notice {
+                let told = evidence_sent(req, history);
+                push_line(&mut evidence, &self.versions.latest().late_skills(&told));
+            }
+            attach_turn_context(&user_message, &evidence)
+        };
+        let mut opening_message = with_evidence(&history);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
-        let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let new_message = estimate_tokens(std::slice::from_ref(&opening_message));
         let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
             Some(prompt) => (
                 usize::try_from(prompt)
@@ -6904,6 +6912,8 @@ impl Daemon {
         let unseen = TrimNotice::unseen(&mut history, req.trust);
         let trim = trim_messages(&mut history, &budget, measured, own);
         if trim.trimmed() {
+            // The trim may have dropped the message that told of the late skills.
+            opening_message = with_evidence(&history);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7022,7 +7032,7 @@ impl Daemon {
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
-        let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, opening_message, observer);
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))

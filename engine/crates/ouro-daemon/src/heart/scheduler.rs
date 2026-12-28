@@ -1989,10 +1989,10 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        let instructions = version.instructions(&self.instructions);
+        let instructions = crate::with_skills(&self.instructions, &version.extensions.skills);
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,
-            instructions,
+            &instructions,
             tools.descriptors(),
             &history,
             budget.clone(),
@@ -2003,7 +2003,7 @@ impl HabitRunner for LiveHabitRunner {
             cfg.system
                 .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
                     bundle,
-                    instructions,
+                    &instructions,
                     trust,
                 )));
         }
