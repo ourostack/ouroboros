@@ -522,6 +522,19 @@ fn a_reply_goes_out_whole_with_what_a_second_look_adds() {
 }
 
 #[test]
+fn a_reply_written_again_in_a_second_look_goes_out_once() {
+    for (again, whole) in [
+        ("Yes. ", "Yes."),
+        ("Yes.\n\nMarek has the key.", "Yes.\n\nMarek has the key."),
+        ("Yes. And no.", "Yes.\n\nYes. And no."),
+    ] {
+        let (text, history, ..) = Look::new(vec![Ok(says("Yes.")), Ok(says(again))]).run();
+        assert_eq!(text, whole);
+        assert_eq!(finished_reply(&history).as_deref(), Some(whole));
+    }
+}
+
+#[test]
 fn a_rest_that_also_does_something_still_runs_after_a_reply() {
     let react = ("r", "rest", json!({"reason": "answered", "react": "heart"}));
     let steps = vec![Ok(says("Lovely.")), Ok(calls("", &[react]))];

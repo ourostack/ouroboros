@@ -6369,13 +6369,21 @@ pub fn held_reply(history: &[Message]) -> Option<String> {
     None
 }
 
-/// The whole reply: the one `held`, then what a second look added.
+/// The whole reply: the one `held`, then what a second look added. A model that writes its reply
+/// again there, alone or with more under it, isn't quoted twice.
 fn with_held(held: Option<String>, added: String) -> String {
-    match held {
-        Some(held) if crate::is_silent_reply(&added) => held,
-        Some(held) => format!("{held}\n\n{}", added.trim_start()),
-        None => added,
+    let Some(held) = held else {
+        return added;
+    };
+    let new = added.trim();
+    let new = match new.strip_prefix(held.trim()) {
+        Some(more) if more.is_empty() || more.starts_with('\n') => more.trim_start(),
+        _ => new,
+    };
+    if new.is_empty() || crate::is_silent_reply(new) {
+        return held;
     }
+    format!("{held}\n\n{new}")
 }
 
 /// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when

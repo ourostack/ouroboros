@@ -1308,7 +1308,11 @@ mod tests {
         turn.push(Message::user_text(CONTINUE_PROMPT));
         assert_eq!(
             their_words(&turn, &req),
-            ["Is the van back? and milk?", "Kit is here too"]
+            [
+                "Is the van back? and milk?",
+                "and pears?",
+                "Kit is here too"
+            ]
         );
         // Beside the look itself, only what came after it is new.
         turn.push(result(&["before", &look, "and Marek?"]));

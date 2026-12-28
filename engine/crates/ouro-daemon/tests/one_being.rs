@@ -4239,7 +4239,7 @@ fn promises(d: &Daemon) -> u64 {
 #[test]
 fn two_questions_in_a_burst_both_get_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
     let burst = "[message m1]\nWhen is the van back?\n[message m2]\nand who has the spare key?";
     let steps = vec![text("The van is back at 10."), text("Marek has the key.")];
     let (report, seen) = answers(&d, burst, steps);
@@ -4254,7 +4254,7 @@ fn two_questions_in_a_burst_both_get_answers() {
 #[test]
 fn a_thing_already_saved_is_not_saved_twice() {
     let dir = tempfile::tempdir().unwrap();
-    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
     let save = json!({"action": "open", "friend": "Pat", "words": "book the boat", "steps": ["book the boat"]});
     let rest = json!({"reason": "answered"});
     let steps = vec![
@@ -4276,7 +4276,7 @@ fn a_thing_already_saved_is_not_saved_twice() {
 #[test]
 fn thinking_aloud_saves_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
     let steps = vec![text("It would suit you."), text("NO_REPLY")];
     let (report, seen) = answers(&d, "maybe I should learn the cello one day", steps);
     assert!(seen[1].contains("Thinking aloud"), "{}", seen[1]);
@@ -4287,7 +4287,7 @@ fn thinking_aloud_saves_nothing() {
 #[test]
 fn a_failed_check_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
     let steps = vec![
         text("The van is back at 10."),
         Err(ModelError::Refused("safety".into())),
