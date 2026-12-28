@@ -407,14 +407,21 @@ impl Host {
         }
         if let Some(to) = &request.reply_to {
             let receipt = receipt.unwrap_or_default();
-            self.told_arrived(to, request.group.as_ref(), &text, &receipt, None);
+            let read = self.read_by(&errand.key(), &first.key);
+            self.told_arrived(to, request.group.as_ref(), &text, &receipt, read.as_deref());
         }
         "said"
     }
 
-    /// Journals what `errand` took, to come in again once its side turn ends. Active until then,
-    /// so a sense that reconnects leaves it alone.
+    /// Journals what `errand` answers, and what it took to come in again once its side turn ends.
+    /// The latter is active until then, so a sense that reconnects leaves it alone.
     fn keep_back(&self, errand: &Errand) {
+        for job in &errand.jobs {
+            let kept = (self.inner.store).answer_beside(&errand.key(), &job.key, self.now());
+            if let Err(e) = kept {
+                self.alert("side_turn_unrecorded", &job.key, &e.to_string());
+            }
+        }
         for job in &errand.jobs[..errand.taken] {
             let key = back_key(&job.key);
             let payload = json!({
