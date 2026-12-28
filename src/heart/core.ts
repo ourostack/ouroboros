@@ -1271,16 +1271,29 @@ function claimsPrivateReturnQueued(answer: string | undefined): boolean {
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
 
+/** For a turn with no `ponder`, as every guest's is: nothing it says is queued will ever run, so it must answer now. */
+function nothingQueuedThisTurn(canAwait: boolean): string {
+  const wait = canAwait ? " or file await_condition if something has to happen first;" : ""
+  return `this turn can't queue private work, so nothing was queued. say what you can do for them now, or plainly that you can't do it;${wait} then settle without saying it is queued.`
+}
+
+/** "(or a, b)" from the ways to end this turn that it was really offered, or nothing when there are none. */
+function otherWaysToEnd(names: readonly string[], offered: ReadonlySet<string>, separator: string): string {
+  const usable = names.filter((name) => offered.has(name))
+  return usable.length > 0 ? ` (or ${usable.join(separator)})` : ""
+}
+
 function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
-  guestTurn: boolean
+  /** What a turn with no `ponder` is told, or null for a turn that has it. */
+  withoutPonder: string | null
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
-  if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
+  if (input.withoutPonder !== null) return input.withoutPonder
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
 
@@ -1373,13 +1386,15 @@ export function getSettleRetryError(
   currentObligation?: string | null,
   innerJob?: InnerJob,
   _sawExternalStateQuery?: boolean,
+  offersPonder = true,
 ): string | null {
   // Delegation adherence removed: the delegation decision is surfaced in the
   // system prompt as a suggestion. Hard-gating settle caused infinite
   // rejection loops where the agent couldn't respond to the user at all.
   // The agent is free to follow or ignore the delegation hint.
-  // 2. Pending obligation not addressed
-  if (innerJob?.obligationStatus === "pending" && !sawSendMessageSelf && !sawPonder) {
+  // 2. Pending obligation not addressed. The work is the agent's own, maybe nothing to do with this person, so a turn
+  // without ponder answers them: refused, it could only burn its steps and leave them with nothing.
+  if (offersPonder && innerJob?.obligationStatus === "pending" && !sawSendMessageSelf && !sawPonder) {
     return "you're still holding something from an earlier conversation -- someone is waiting for your answer. finish the thought first, or ponder to keep working on it privately.";
   }
   // 3. mustResolveBeforeHandoff + missing intent
@@ -2118,6 +2133,13 @@ async function runCountedTurn(
   // a hard no-tool guard: a text-only "queued" acknowledgement is false unless
   // a ponder packet created the return obligation in this turn.
   let noToolCallRetries = 0;
+  // A turn without ponder can't do what the private-return refusal is for, and its wording match is loose ("later" is
+  // enough), so it is told once and never on the last step: after that the person gets the answer as written.
+  let toldNothingQueued = false;
+  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null =>
+    withoutPonder !== null && (toldNothingQueued || stepReportIteration !== null)
+      ? null
+      : privateReturnMissingPonderError({ latestUserRequest: latestUserMessageText(messages), answer, sawPonder, withoutPonder })
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
@@ -2442,6 +2464,10 @@ async function runCountedTurn(
       ? []
       : ordinaryActiveTools;
     const candidateToolNames = new Set(candidateActiveTools.map((tool) => tool.function.name))
+    const offersPonder = candidateToolNames.has("ponder")
+    // await_condition usually waits behind find_tools, but calling it by name works, so ask the full list.
+    const nothingQueued = nothingQueuedThisTurn(scopedOrdinaryActiveTools.some((tool) => tool.function.name === "await_condition"))
+    const withoutPonder = offersPonder ? null : nothingQueued
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
@@ -2806,12 +2832,7 @@ async function runCountedTurn(
         && stripThinkBlocksForViolationCheck(result.content).length === 0
         && result.content.length > 0;
       const privateReturnTextAckRetryError = !result.toolCalls.length
-        ? privateReturnMissingPonderError({
-            latestUserRequest: latestUserMessageText(messages),
-            answer: stripThinkBlocksForViolationCheck(result.content),
-            sawPonder,
-            guestTurn,
-          })
+        ? privateReturnRefusal(stripThinkBlocksForViolationCheck(result.content), withoutPonder)
         : null;
 
       if (!result.toolCalls.length) {
@@ -2877,7 +2898,8 @@ async function runCountedTurn(
           emitNervesEvent({ level: "warn", component: "engine", event: "engine.required_tool_answer_rejected", message: "unsupported terminal answer rejected after required reads", meta: { answerLength: String(msg.content ?? "").length } })
           continue
         }
-        if (privateReturnTextAckRetryError) {
+        if (privateReturnTextAckRetryError && (offersPonder || noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES)) {
+          toldNothingQueued ||= !offersPonder
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
           if (noToolCallRetries < NO_TOOL_CALL_MAX_RETRIES) {
@@ -2898,7 +2920,9 @@ async function runCountedTurn(
             });
             rejectAttempt(msg, [{
               role: "user",
-              content: `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`,
+              content: offersPonder
+                ? `${privateReturnTextAckRetryError} Emit the ponder(action=create, ...) tool call now, or ask a blocking clarification without saying the private work is queued.`
+                : privateReturnTextAckRetryError,
             }]);
             continue;
           }
@@ -2949,8 +2973,8 @@ async function runCountedTurn(
             content: isPrivateRuntimeChannel
               ? augmentedToolContext?.noSend === true
                 ? "no tool was called this turn. this is an immutable no-send turn; call rest now without creating a continuation."
-                : "no tool was called this turn. you must end every turn by calling rest (or surface, ponder, observe). emit the tool call now."
-              : "no tool was called this turn. you must end every turn by calling settle with your answer (or ponder/observe). emit the tool call now.",
+                : `no tool was called this turn. you must end every turn by calling rest${otherWaysToEnd(["surface", "ponder"], activeToolNames, ", ")}. emit the tool call now.`
+              : `no tool was called this turn. you must end every turn by calling settle with your answer${otherWaysToEnd(["ponder", "observe"], activeToolNames, "/")}. emit the tool call now.`,
           }]);
           continue;
         }
@@ -3251,12 +3275,7 @@ async function runCountedTurn(
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
-            ?? privateReturnMissingPonderError({
-              latestUserRequest: latestUserMessageText(messages),
-              answer: deliveredAnswer,
-              sawPonder,
-              guestTurn,
-            })
+            ?? privateReturnRefusal(deliveredAnswer, withoutPonder)
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
               intent,
@@ -3266,10 +3285,12 @@ async function runCountedTurn(
               sawPonder,
               sawQuerySession,
               options?.currentObligation ?? null,
-              // A guest's turn can't take up what I still hold, so it isn't kept from answering for it.
-              guestTurn ? undefined : options?.activeWorkFrame?.inner?.job,
+              options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
+              // This step's tools: the last step offers only settle, so nobody could act on being told to ponder there.
+              activeToolNames.has("ponder"),
             )
+          toldNothingQueued ||= retryError === nothingQueued
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;
 
           // A check-back is filed only once every gate has passed, through await_condition itself, so it is bound and
@@ -3506,7 +3527,7 @@ async function runCountedTurn(
           if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
             refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
-            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
+            refusals.set(entry.call, { reason: "inadmissible", text: !activeToolNames.has("ponder") ? nothingQueued : "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {
