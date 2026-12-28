@@ -1,8 +1,9 @@
 //! Scripts that are still being changed stay on this machine: another copy of the agent runs what
 //! the shared branch has, so half an edit there breaks it. A changed script joins the branch once
 //! nobody has touched it for [`QUIET_MS`], or when someone commits it. There is no lock: only when
-//! a file last changed counts. That is a delay: an edit left alone for longer still goes. Until then each pass pushes the script to this machine's own ref,
-//! which no copy checks out, so losing the disk doesn't lose the work.
+//! a file last changed counts. That is a delay: an edit left alone for longer still goes. Until
+//! then each pass pushes the script to this machine's own ref, which no copy checks out, so losing
+//! the disk doesn't lose the work.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -243,7 +244,7 @@ impl Repo<'_> {
             return Ok(());
         }
         Err(format!(
-            "{} changed on the remote while being changed here. Sync takes both in {} minutes after the last change here, or once the one here is committed",
+            "{} changed on the remote while being changed here. Sync tries to merge them {} minutes after the last change here, or once the one here is committed",
             both.join(", "),
             QUIET_MS / 60_000
         ))
@@ -409,20 +410,20 @@ mod tests {
     fn a_script_deleted_on_both_machines_stops_nothing() {
         let w = World::new();
         w.sh("cd other && echo x > run.py && echo x > two.py && git add -A && git commit -qm n && git push -q
-              cd ../twin.ouro && git pull -q origin main && rm run.py two.py
+              cd ../twin.ouro && git pull -q origin main && rm run.py
               cd ../other && git rm -q run.py && git commit -qm gone && git push -q");
         assert!(w.sync(), "{:?}", w.line());
-        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "D two.py");
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
 
-        // One that changed there waits, from when the deletion was first seen.
-        w.sh("cd other && echo new > two.py && git commit -qam new && git push -q");
+        // One that changed there waits, from when a pass first saw the deletion, though it failed.
+        w.sh("rm twin.ouro/two.py
+              cd other && echo new > two.py && git commit -qam new && git push -q");
         let since = |w: &World| super::super::last(&w.bundle())["unfinished"]["two.py"].clone();
+        assert!(!w.sync());
         let first = since(&w);
         assert!(first.is_u64());
-        for _ in 0..2 {
-            assert!(!w.sync());
-            assert_eq!(since(&w), first);
-        }
+        assert!(!w.sync());
+        assert_eq!(since(&w), first);
     }
 
     #[cfg(unix)]
