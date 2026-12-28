@@ -151,6 +151,8 @@ impl Host {
         let Some((came, first)) = due.first().cloned() else {
             return;
         };
+        // Looked for before what arrived, or its receipt could come between the two.
+        let sending = self.is_sending(&first.params, came);
         // Whoever wrote since is looked at next time.
         if let Some(at) = self.reached(&first.params, came) {
             self.on_conv(ck, |conv| conv.unheard.heard(at));
@@ -164,6 +166,10 @@ impl Host {
         let before = keys
             .iter()
             .any(|key| self.side_words(&key_for(key)).is_some());
+        // An answer on its way needs no line. One that fails is looked at next time.
+        if sending && !before {
+            return;
+        }
         let (stop, beside) = (CancelToken::new(), Arc::<AtomicBool>::default());
         let word = EarlyWord {
             keys,
@@ -206,6 +212,12 @@ impl Host {
             );
             host.release(&slot);
         });
+    }
+
+    /// Whether something but an early word, tried since `since_ms`, is on its way to that chat.
+    fn is_sending(&self, p: &InboundParams, since_ms: u64) -> bool {
+        let sending = self.inner.store.is_sending(&p.conversation_id, since_ms);
+        sending.unwrap_or(false)
     }
 
     /// Writes the line for `jobs`, the first of which came at `came`, and sends it if they still
@@ -264,12 +276,8 @@ impl Host {
         let still = still.unwrap_or(beside.load(Ordering::SeqCst));
         // One on its way would land above the line. Looked for first, or its receipt could come
         // between the two.
-        let sending = self.inner.store.is_sending(&p.conversation_id, came);
-        if stop.is_cancelled()
-            || !still
-            || sending.unwrap_or(false)
-            || self.reached(p, came).is_some()
-        {
+        let sending = self.is_sending(p, came);
+        if stop.is_cancelled() || !still || sending || self.reached(p, came).is_some() {
             return "overtaken";
         }
         let handed = Handed {
