@@ -25,3 +25,17 @@ P
 }
 run() { echo "\$ $*"; perl -e 'alarm shift; exec @ARGV' "${T:-90}" "$@" 2>&1; echo "[exit $?]"; }
 daemons() { ps -axo pid,ppid,pgid,tty,command | grep "[o]uro-v2" | cut -c1-260; }
+keys() { # a keychain of this home's own
+  if [ "$(uname)" = Darwin ]; then
+    K="$HOME/Library/Keychains/login.keychain-db"; [ -e "$K" ] || { mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"; security create-keychain -p x "$K"; security default-keychain -s "$K"; security login-keychain -s "$K"; security list-keychains -s "$K"; security set-keychain-settings "$K"; }
+    security unlock-keychain -p x "$K"; security default-keychain
+  else
+    which gnome-keyring-daemon >/dev/null || sudo apt-get install -qqy gnome-keyring libsecret-tools >/dev/null 2>&1
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    pgrep -u "$(id -u)" gnome-keyring-d >/dev/null || echo -n x | HOME="$REAL_HOME" perl -MPOSIX -e 'setsid; exec @ARGV' gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
+  fi
+}
+cred() { ouro-v2 auth --provider github-copilot --bundle "$HOME/AgentBundles/$1.ouro" --credential-file "$HOME/cred.json"; }
+pidof_() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$HOME/AgentBundles/$1.ouro/state/daemon.json" 2>/dev/null || echo none; }
+alive() { kill -0 "$(pidof_ $1)" 2>/dev/null && echo "daemon $(pidof_ $1) RUNNING" || echo "daemon $(pidof_ $1) GONE"; }
+jobs_() { if [ "$(uname)" = Darwin ]; then launchctl list | grep -i ouro; ls "$HOME/Library/LaunchAgents" 2>/dev/null; else systemctl --user list-units --all --no-legend 2>/dev/null | grep -i ouro; ls "$HOME/.config/systemd/user" 2>/dev/null; fi; true; }
