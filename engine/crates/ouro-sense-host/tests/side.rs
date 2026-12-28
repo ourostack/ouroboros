@@ -1522,7 +1522,9 @@ fn someone_else_in_the_group_is_told_that_the_turn_is_paused() {
     say("alice-ext", "k2", "testagent, stop");
     wait_for("the pause", || turns.lock().unwrap()[0].is_paused());
     assert!(!chat.side(1).contains("someone else in this chat"));
-    wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    wait_for("its end", || ended(&chat.rig) == ["said"]);
+    // Later than the words she got, or those would count as his answer.
+    chat.pass(1);
     say("bob-ext", "k3", "testagent, book the van");
     assert_eq!(chat.asked().len(), 1);
     chat.pass(31);
