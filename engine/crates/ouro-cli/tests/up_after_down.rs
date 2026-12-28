@@ -62,7 +62,8 @@ fn up_waits_for_a_stopping_daemon_to_close_its_socket() {
     let old = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
         drop(closing);
-        let _ = std::fs::remove_file(&sock);
+        #[cfg(windows)]
+        std::fs::remove_file(&sock).unwrap();
     });
     let up = agent.cli(&["up", "--synthetic"]);
     assert_eq!(up["data"]["already_running"], false, "{up}");
