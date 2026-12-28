@@ -1,0 +1,32 @@
+name: probe-4336
+on:
+  push:
+    branches: [probe/4336-health-trial]
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - run: npm run build
+      - run: node trial/trial.mjs
+      - if: always()
+        run: |
+          mkdir -p trial-out
+          cp -R "$HOME/AgentBundles/stand-in.ouro/state" trial-out/state || true
+          cp -R "$HOME/.ouro-cli" trial-out/ouro-cli || true
+          tail -c 6000 trial-out/daemon.log || true
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trial
+          path: trial-out
+          include-hidden-files: true
+          retention-days: 7
