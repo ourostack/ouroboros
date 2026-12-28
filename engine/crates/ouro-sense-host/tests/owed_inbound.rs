@@ -11,7 +11,7 @@
 //! at 17:00, and the owed messages answered by the new build without any new message from the group.
 
 use crate::common::*;
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::HostConfig;
@@ -662,6 +662,52 @@ fn a_replay_its_sense_left_for_an_hour_in_an_outage_is_answered_when_it_returns(
     assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."]);
     assert!(owed(&d).is_empty());
     stop(d, client);
+}
+
+#[test]
+fn a_replay_too_old_to_go_on_with_is_tried_again_only_if_it_was_cut_off() {
+    for failed in [None, Some("could not save the history")] {
+        let down = Arc::new(Mutex::new(true));
+        let d2 = down.clone();
+        let (runner, _) = model(move |_| match *d2.lock().unwrap() {
+            true => unreachable_model(),
+            false => TurnReply::Text("Back now: yes.".into()),
+        });
+        let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 2);
+        let (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+        send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
+        d.clock.advance(10 * 60 * 1000);
+        assert_eq!(d.rig.host.poll_outage_replays(), 1);
+        assert!(d.rig.host.wait_idle(T));
+        client.shutdown();
+
+        // The daemon stopped during the replay's first try, or just after it failed.
+        let chats = d.rig.store.owed_inbound(T15 - HOUR).unwrap();
+        let message = chats[0].newest().unwrap();
+        let key = format!("owed:v1:{}", message.inbound_key);
+        let mut payload = message.payload.clone();
+        payload["key"] = json!(key);
+        let replay = InboundEvent {
+            transport: &chats[0].transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let now = d.clock.now_ms();
+        d.rig.store.record_inbound(&replay, now).unwrap();
+        d.rig.store.begin_turn(&key, 2, now).unwrap();
+        if let Some(why) = failed {
+            d.rig.store.fail_turn(&key, why, 2).unwrap();
+        }
+        d.clock.advance(HOUR);
+
+        *down.lock().unwrap() = false;
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        let answers = sent_to(&rec, GROUP).len();
+        assert_eq!(answers, usize::from(failed.is_none()), "{failed:?}");
+        stop(d, client);
+    }
 }
 
 #[test]

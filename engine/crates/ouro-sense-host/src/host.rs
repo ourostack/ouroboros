@@ -6629,8 +6629,11 @@ impl Host {
                 }
                 // However late, a handed line is sent or told about, never dropped unsaid.
                 if !handed && self.is_stale_unanswered(&t, stale_before) {
-                    // An owed message outlives this: `replay_owed` runs it again as of now.
-                    self.note_outage(&t.inbound_key, true);
+                    // Cut off with nothing wrong, an owed message is still worth its answer:
+                    // `replay_owed` runs it again as of now.
+                    if t.last_error.is_none() {
+                        self.note_outage(&t.inbound_key, true);
+                    }
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;
