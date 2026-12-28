@@ -42,8 +42,10 @@ jobs:
           done
       - name: v2-2.0.35
         working-directory: previous/engine
-        run: cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
+        run: |
+          cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
       - name: v2-2.0.36
         if: ${{ !cancelled() }}
         working-directory: released/engine
-        run: cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
+        run: |
+          cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
