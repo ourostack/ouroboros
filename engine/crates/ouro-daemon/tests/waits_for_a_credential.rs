@@ -8,15 +8,15 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::{CancelToken, Clock, ManualClock, ModelExecutor, SystemClock, Trust};
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use ouro_daemon::{
-    ControlConfig, ControlServer, Daemon, DaemonError, DaemonTurnRunner, KeychainBackend,
-    MemoryKeychain, TurnRequest, VaultSecretBackend,
+    ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, DaemonTurnRunner,
+    KeychainBackend, MemoryKeychain, TurnRequest, VaultSecretBackend,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::runner::TurnRunner;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -884,4 +884,121 @@ fn a_command_hears_of_a_refused_sign_in_at_once() {
     let turn = TurnRequest::new("desk", "are you there?");
     let error = r.w.daemon.run_turn(&turn, r.w.model.as_ref()).unwrap_err();
     assert!(error.to_string().contains("HTTP 401"), "{error}");
+}
+
+/// A throwaway agent whose vault, once `stalls` is set, answers `slow` with nothing until it is
+/// cleared, and otherwise fails. Counts the reads since.
+fn with_a_bad_vault(
+    clock: Arc<ManualClock>,
+    slow: bool,
+) -> (Revoked, Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let mut r = Revoked::new();
+    let (bad, reads) = (Arc::new(AtomicBool::new(false)), Arc::default());
+    let (stalls, count): (_, Arc<AtomicUsize>) = (Arc::clone(&bad), Arc::clone(&reads));
+    let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
+        .with_keychain(r.keychain.clone())
+        .with_provider_vault(Arc::new(move |_| {
+            if !stalls.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            if !slow {
+                return Err("the vault is away".into());
+            }
+            until("the vault answers", || {
+                (!stalls.load(Ordering::SeqCst)).then_some(())
+            });
+            Ok(None)
+        }));
+    r.start_with(clock, creds);
+    (r, bad, reads)
+}
+
+/// Ends the turn that a failed check leaves waiting, so the test fails instead of hanging.
+struct Cancels<'a>(&'a ControlClient);
+
+impl Drop for Cancels<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.cancel_turn("desk");
+    }
+}
+
+/// `name` is repaired in the keychain while the vault is asked for a sign-in the machine doesn't
+/// keep, and the vault answers, with nothing, only after the turn or as soon as it is repaired.
+fn repaired_while_the_vault_stalls(name: &str, answers_first: bool) {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let (r, stalls, reads) = with_a_bad_vault(clock.clone(), true);
+    if name == SECOND_COPILOT {
+        let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot");
+        r.keychain.set(service, item, "").unwrap();
+        r.store_as(SECOND_COPILOT, "revoked-spare");
+    }
+    let server = serve(&r.w);
+    let client = server.client();
+    let (sent, reply) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = sent.send(client.post_message("desk", &message(MESSAGE)));
+        });
+        let _cancels = Cancels(&client);
+        waiting(&r.w.daemon, 3);
+        stalls.store(true, Ordering::SeqCst);
+        clock.advance(60_000);
+        until("the vault is read", || {
+            (reads.load(Ordering::SeqCst) > 0).then_some(())
+        });
+        r.store_as(name, WORKS);
+        if answers_first {
+            stalls.store(false, Ordering::SeqCst);
+        }
+        // Less than the vault takes, and than a turn waits before it looks again.
+        let answer = reply.recv_timeout(PATIENCE / 2);
+        let stalled = stalls.swap(false, Ordering::SeqCst);
+        assert_eq!(answer.unwrap().unwrap()["text"], "Here now.");
+        assert_eq!(stalled, !answers_first);
+        let reads = reads.load(Ordering::SeqCst);
+        assert_eq!(reads, 1, "the three turns share one read");
+    });
+}
+
+#[test]
+fn a_sign_in_repaired_in_the_keychain_is_used_while_the_vault_stalls() {
+    repaired_while_the_vault_stalls("github-copilot", false);
+}
+
+#[test]
+fn a_repaired_spare_is_used_while_the_vault_stalls_over_the_missing_primary() {
+    repaired_while_the_vault_stalls(SECOND_COPILOT, false);
+}
+
+#[test]
+fn a_sign_in_repaired_just_before_the_vault_answers_nothing_is_used_at_once() {
+    repaired_while_the_vault_stalls("github-copilot", true);
+}
+
+#[test]
+fn turns_waiting_for_one_sign_in_read_a_failing_vault_and_say_so_once() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let (r, fails, reads) = with_a_bad_vault(clock.clone(), false);
+    let server = serve(&r.w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = client.post_message("desk", &message(MESSAGE));
+        });
+        let _cancels = Cancels(&client);
+        waiting(&r.w.daemon, 3);
+        fails.store(true, Ordering::SeqCst);
+        let asked = r.asked.lock().unwrap().len();
+        clock.advance(60_000);
+        until("every turn asks again", || {
+            (r.asked.lock().unwrap().len() >= asked + 3).then_some(())
+        });
+        let telemetry = r.w.daemon.telemetry();
+        let unread = telemetry
+            .iter()
+            .filter(|e| e.name.ends_with("sign_in_unread"));
+        assert_eq!(unread.count(), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    });
 }
