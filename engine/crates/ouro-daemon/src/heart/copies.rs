@@ -973,8 +973,8 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
-        // A monitor watches a job on its own machine.
-        tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
+        // A watch or a handed-off job is told of only by its own machine.
+        tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();
@@ -1594,7 +1594,7 @@ impl Copies {
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
             };
-            if crate::heart::monitors::of(&self.store, &task.id).is_some() {
+            if crate::heart::hand_off::stays(&self.store, &task.id) {
                 continue;
             }
             let key = task_run(&task.id, due);
@@ -1638,7 +1638,7 @@ impl Copies {
             let on = task.enabled && task.status == "active";
             if on
                 && task.next_run_ms.is_some_and(|at| at <= now)
-                && crate::heart::monitors::of(&self.store, &task.id).is_none()
+                && !crate::heart::hand_off::stays(&self.store, &task.id)
             {
                 let from = elsewhere(task.machine_id.as_deref());
                 waits.extend(from.map(|(home, why)| ("task", task.title, home, why)));

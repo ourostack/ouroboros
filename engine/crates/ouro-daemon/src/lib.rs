@@ -30,6 +30,7 @@ pub mod synthetic;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
+use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -176,6 +177,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Keep a note of where to look, not of how it works. \
     That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
+    Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
     When something is late, broken, stuck or getting out of hand, or you slipped up yourself, first change what should have noticed it, picked it up or got it right without you, before you list fixes or push it through by hand, or tell another agent to. \
@@ -7161,6 +7163,7 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
+        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7181,6 +7184,7 @@ impl Daemon {
             let mut news = waiting(history)?;
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
+            news.extend(handed_off.news(history));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
             Ok(news)
@@ -7205,6 +7209,7 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -7796,6 +7801,7 @@ impl Daemon {
             }
         };
         let desk = Desk::seen_by(&view, self.clock.now_ms());
+        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7820,6 +7826,7 @@ impl Daemon {
                     .into_iter()
                     .flatten(),
             );
+            news.extend(handed_off.news(history));
             Ok(news)
         };
         let answering = self
@@ -7891,6 +7898,7 @@ impl Daemon {
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
+        handed_off.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
