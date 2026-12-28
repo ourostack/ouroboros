@@ -179,8 +179,10 @@ fn panic_and_recover(phase: &str) {
         back["downtime_ms"],
         back["restarted_at_ms"].as_u64().unwrap() - stopped
     );
+    let summary = back["summary"].as_str().unwrap();
+    assert!(summary.contains("down for at most "), "{summary}");
     let (_, text) = crate::cli::status_process(&root, false);
-    assert!(text.contains(back["summary"].as_str().unwrap()) && !text.contains("private"));
+    assert!(text.contains(summary) && !text.contains("private"));
     eprintln!("{phase}: {}", back["summary"]);
     client.shutdown().unwrap();
     assert!(wait_for("recovered daemon exits", || next.0.try_wait().unwrap()).success());
