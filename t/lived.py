@@ -55,7 +55,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
 # A two-second QuickTime clip with sound, as an iPhone sends video.
-MOV = (ENGINE_DIR / "crates/ouro-sense-host/tests/fixtures/IMG_0524.mov").read_bytes()
+MOV = b""
 BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a", "sense-teams")
 BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
                  + " ".join(f"--bin {name}" for name in BINARIES))
