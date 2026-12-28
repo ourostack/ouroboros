@@ -4,7 +4,7 @@
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    Alive, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
 };
 use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -191,6 +191,8 @@ pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) 
 
 impl FailoverStream {
     fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
+        // The next model can think as long before its first words as the first one did.
+        let _open = self.cancel.alive_while(Alive::ModelOpen);
         let failed_entry = &self.state.entries[self.index];
         self.state.record(
             failed_entry,

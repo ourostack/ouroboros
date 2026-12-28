@@ -45,8 +45,10 @@ impl Host {
                     let _ = shown.send(());
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    // In this order: what ends just now says so before it goes.
+                    let dead = cancel.alive_inside() == Alive::Nothing;
                     let still = cancel.still();
-                    if still >= limit && cancel.alive_inside() == Alive::Nothing {
+                    if dead && still >= limit {
                         return Err(still);
                     }
                 }
