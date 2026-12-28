@@ -1017,7 +1017,7 @@ pub(crate) fn watched(
         cards.retain(|c| obligations::is_card(arc, root, c));
         Some(Watched {
             id: t.id.clone(),
-            what: ouro_mind::now::gist(&t.prompt),
+            what: ouro_mind::now::gist(&ouro_core::redact::hide_link_keys(&t.prompt)),
             cards,
             steps: assigned_steps(t)
                 .filter(|_| live)

@@ -10,6 +10,7 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
+use ouro_core::redact::{LINK_KEY, hide_link_keys};
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
@@ -25,6 +26,16 @@ pub const RECENT_INBOUND: usize = 3;
 pub const RECENT_OUTBOUND: usize = 3;
 /// The most characters of one message that are shown; longer ones are cut and end in `…`.
 pub const RECENT_TEXT_CHARS: usize = 280;
+
+/// How the agent gets a link another session sees without its key.
+pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone \
+    in; `ouro-v2 sessions --message <id>` prints that message whole.";
+
+/// [`WHOLE_LINK`] for a list that holds more than messages.
+pub(crate) const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
+    lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`; for a \
+    scheduled task, `list_scheduled_tasks` with its `id`; for anything else, find the message it \
+    came from with `peek_session`.";
 
 /// A one-to-one chat is a conversation when each side said at least this much within
 /// [`LIVE_WINDOW_MS`]; fewer is a question and its answer.
@@ -47,6 +58,31 @@ struct Said {
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
 pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
+    exchange(daemon, session, viewer, now_ms, str::to_string)
+}
+
+/// [`recent_exchange`] for a turn that runs outside the chat: the keys in its links are hidden.
+pub(crate) fn recent_exchange_elsewhere(
+    daemon: &Daemon,
+    session: &str,
+    viewer: Trust,
+    now_ms: u64,
+) -> String {
+    let mut text = exchange(daemon, session, viewer, now_ms, hide_link_keys);
+    if viewer >= Trust::Family && text.contains(LINK_KEY) {
+        text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
+    }
+    text
+}
+
+/// `shown` is what the viewer reads of each message, before a long one is cut.
+fn exchange(
+    daemon: &Daemon,
+    session: &str,
+    viewer: Trust,
+    now_ms: u64,
+    shown: impl Fn(&str) -> String,
+) -> String {
     let history = daemon
         .arc_store()
         .map_err(|e| e.to_string())
@@ -61,6 +97,12 @@ pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u6
                 messages.len(),
                 &TakenSends::of(&messages),
             );
+            let mut heard = heard.to_vec();
+            for block in heard.iter_mut().flat_map(|m| &mut m.content) {
+                if let ContentBlock::Text { text, .. } = block {
+                    *text = shown(text);
+                }
+            }
             render_recent_exchange(session, &heard, now_ms)
         }
         Err(error) => format!("Recent exchange in this chat ({session}): unreadable ({error})."),
