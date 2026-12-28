@@ -87,13 +87,6 @@ pub(crate) fn steps_left(body: &Value) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn unfinished_ask(body: &Value) -> bool {
-    body["status"] == ASKED
-        && body["steps"]
-            .as_array()
-            .is_some_and(|steps| steps.iter().any(|s| s["done"].is_null()))
-}
-
 /// How the work a promise names in `keptBy` stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Keeper {
@@ -220,16 +213,13 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
             Keeper::Done(work) => {
                 let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
                 let next = if steps.iter().any(|s| s["done"].is_null()) {
-                    "check each step left before marking it with `step`"
+                    "finish each step left and mark it with `step`"
                 } else if body["origin"]["friendId"].is_string() {
                     "tell them if you haven't, then `close` it"
                 } else {
                     "`close` it with how it ended"
                 };
                 Some(format!("{work}: {next}"))
-            }
-            Keeper::Told(evidence) if unfinished_ask(body) => {
-                Some(format!("{evidence}; check each step left"))
             }
             Keeper::Told(_) | Keeper::Working => None,
         },
