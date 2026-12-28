@@ -1426,7 +1426,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
 }
 
 #[test]
-fn send_text_timeouts_leave_delivery_unknown_and_flip_health_without_leaking_secrets() {
+fn send_text_timeouts_leave_delivery_unknown_without_counting_as_failures_or_leaking_secrets() {
     let password = "ultra-secret-bb-password-999";
     let (bb_addr, posts) = start_scripted_bb(vec![
         ScriptedReply::Delay(
@@ -1478,7 +1478,8 @@ fn send_text_timeouts_leave_delivery_unknown_and_flip_health_without_leaking_sec
     assert!(!err1.message.contains(password));
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 200);
-    assert_eq!(body["consecutive_send_failures"], 1);
+    assert_eq!(body["consecutive_send_failures"], 0);
+    assert_eq!(body["unanswered_sends"], 1);
 
     let err2 = send_outbound(&host, &sense, &posts, 202, "to-2", "second timeout")
         .unwrap()
@@ -1486,12 +1487,10 @@ fn send_text_timeouts_leave_delivery_unknown_and_flip_health_without_leaking_sec
     assert_eq!(err2.code, code::UNCONFIRMED);
     assert!(!err2.message.contains(password));
     let (status, body) = get_health(listen).unwrap();
-    assert_eq!(status, 503);
-    assert_eq!(body["ok"], false);
-    assert_eq!(body["consecutive_send_failures"], 2);
-    let last_err = body["last_error"].as_str().unwrap();
-    assert!(last_err.contains("timed out"), "got: {last_err}");
-    assert!(!last_err.contains(password));
+    assert_eq!(status, 200, "nobody has looked for them in the chat yet");
+    assert_eq!(body["consecutive_send_failures"], 0);
+    assert_eq!(body["unanswered_sends"], 2);
+    assert!(!body.to_string().contains(password));
 
     let ok = send_outbound(&host, &sense, &posts, 203, "to-3", "recovered")
         .unwrap()
@@ -1503,9 +1502,146 @@ fn send_text_timeouts_leave_delivery_unknown_and_flip_health_without_leaking_sec
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     assert_eq!(body["consecutive_send_failures"], 0);
+    assert_eq!(body["unanswered_sends"], 0);
     assert!(body.get("last_error").is_none());
 
     sense.stop();
+}
+
+type Rows = Arc<Mutex<Vec<Value>>>;
+
+/// A handler whose every text send gets no answer in time. The chat holds `rows`.
+fn unanswered_sends(
+    health: Arc<sense_imessage::SendHealth>,
+) -> (sense_imessage::IMessageHandler, Rows) {
+    let rows = Rows::default();
+    let chat = Arc::clone(&rows);
+    let (addr, _, _) = mock_with(move |path, _| match path {
+        "/api/v1/message/text" => Some(json!({"status": 504, "message": "Timeout"})),
+        path if path.starts_with("/api/v1/chat/") && path.ends_with("/message") => {
+            Some(json!({"status": 200, "data": *chat.lock().unwrap()}))
+        }
+        _ => None,
+    })
+    .unwrap();
+    let api = sense_imessage::BlueBubblesApi::with_send_health(
+        sense_imessage::BlueBubblesConfig {
+            base_url: format!("http://{addr}"),
+            password: "pass".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        },
+        health,
+    )
+    .unwrap();
+    let handler = sense_imessage::IMessageHandler::new(
+        Arc::new(api),
+        sense_imessage::OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    (handler, rows)
+}
+
+/// Sends a text that gets no answer, and returns its row as Messages would keep it.
+fn send_unanswered(handler: &sense_imessage::IMessageHandler, key: &str, text: &str) -> Value {
+    use ouro_sense_sdk::SenseHandler;
+    let mut out = stream_frame(OutboundKind::Message, key, text);
+    out.stream_id = None;
+    let error = handler.outbound(out).unwrap_err();
+    assert_eq!(error.code, code::UNCONFIRMED);
+    json!({"guid": format!("row-{key}"), "isFromMe": true, "text": text,
+        "attachments": [], "error": 0, "isSent": true})
+}
+
+#[test]
+fn a_slow_send_that_was_delivered_is_unproven_until_its_own_receipt() {
+    let kept = tempfile::tempdir().unwrap();
+    let file = kept.path().join("send-health.json");
+    let health = Arc::new(sense_imessage::SendHealth::kept_in(file.clone()));
+    let (handler, rows) = unanswered_sends(Arc::clone(&health));
+    let began = ouro_sense_sdk::now_ms();
+    let mut row = send_unanswered(&handler, "slow", "Dinner is at seven");
+    row["dateCreated"] = json!(began);
+    let sent = health.snapshot();
+    assert!(sent.ok);
+    assert_eq!(
+        (sent.consecutive_send_failures, sent.unanswered_sends),
+        (0, 1)
+    );
+    assert!(sent.unproven_since_ms >= Some(began));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("Dinner"), "the words aren't kept: {saved}");
+    let restarted = sense_imessage::SendHealth::kept_in(file.clone()).snapshot();
+    assert_eq!(restarted.unanswered_sends, 1, "a restart forgets nothing");
+
+    // The same words in the chat before and after it aren't this send.
+    let again = |guid: &str, at: u64| {
+        let mut other = row.clone();
+        other["guid"] = json!(guid);
+        other["dateCreated"] = json!(at);
+        other["dateDelivered"] = json!(at + 60_000);
+        other
+    };
+    let later = ouro_sense_sdk::now_ms() + 1_000;
+    *rows.lock().unwrap() = vec![again("before", began - 60_000), again("after", later)];
+    handler.tick(began + 61_000);
+    let missing = health.snapshot();
+    assert_eq!(missing.unanswered_sends, 1);
+    assert!(missing.ok, "one alone is never red");
+
+    // Its own receipt, seventeen seconds on, with no later text. The receipt's id is news here,
+    // so the next tick looks in the chat again.
+    row["dateDelivered"] = json!(began + 17_000);
+    rows.lock().unwrap().push(row);
+    handler.tick(began + 62_000);
+    assert_eq!(health.snapshot().unanswered_sends, 1, "no look is due yet");
+    health.record_verdict("row-slow", &Ok(began + 17_000));
+    handler.tick(began + 63_000);
+    let settled = health.snapshot();
+    assert!(settled.ok);
+    assert_eq!(
+        (settled.consecutive_send_failures, settled.unanswered_sends),
+        (0, 0)
+    );
+    assert_eq!(settled.unproven_since_ms, None);
+    let restarted = sense_imessage::SendHealth::kept_in(file).snapshot();
+    assert_eq!(restarted.unanswered_sends, 0);
+}
+
+#[test]
+fn slow_sends_that_failed_or_never_show_up_turn_health_red() {
+    let health = Arc::new(sense_imessage::SendHealth::new());
+    let (handler, _) = unanswered_sends(Arc::clone(&health));
+    send_unanswered(&handler, "one", "First");
+    send_unanswered(&handler, "two", "Second");
+    assert!(health.snapshot().ok, "nobody has looked yet");
+    handler.tick(ouro_sense_sdk::now_ms() + 61_000);
+    let missing = health.snapshot();
+    assert!(!missing.ok);
+    assert_eq!(
+        (missing.consecutive_send_failures, missing.unanswered_sends),
+        (0, 2)
+    );
+
+    let health = Arc::new(sense_imessage::SendHealth::new());
+    let (handler, rows) = unanswered_sends(Arc::clone(&health));
+    for key in ["three", "four"] {
+        let began = ouro_sense_sdk::now_ms();
+        let mut row = send_unanswered(&handler, key, key);
+        row["dateCreated"] = json!(began);
+        row["error"] = json!(22);
+        row["isSent"] = json!(false);
+        rows.lock().unwrap().push(row);
+    }
+    handler.tick(ouro_sense_sdk::now_ms() + 61_000);
+    let failed = health.snapshot();
+    assert!(!failed.ok);
+    assert_eq!(
+        (failed.consecutive_send_failures, failed.unanswered_sends),
+        (2, 0)
+    );
+    assert!(failed.last_error.unwrap().contains("(Messages error 22)"));
 }
 
 #[test]
