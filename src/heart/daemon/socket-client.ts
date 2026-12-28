@@ -96,7 +96,7 @@ export function sendDaemonCommand(
     meta: { socketPath, kind: command.kind },
   })
 
-  return new Promise((resolve, reject) => {
+  const send = (): Promise<DaemonResponse> => new Promise((resolve, reject) => {
     const client = net.createConnection(socketPath)
     let raw = ""
     let settled = false
@@ -243,6 +243,12 @@ export function sendDaemonCommand(
         rejectOnce(error)
       }
     })
+  })
+  if (command.kind !== "daemon.stop") return send()
+  // Loaded only here, so other commands start without it.
+  return import("../../repertoire/habit-commands").then(({ keepHabitCommandAroundUs }) => {
+    keepHabitCommandAroundUs()
+    return send()
   })
 }
 

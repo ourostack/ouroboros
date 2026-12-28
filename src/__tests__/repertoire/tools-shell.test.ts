@@ -37,6 +37,13 @@ vi.mock("../../repertoire/stop-process-tree", () => ({
   stopProcessTree: vi.fn(async () => undefined),
 }))
 
+const habitOver = vi.hoisted(() => vi.fn())
+// habit-commands.test.ts covers it, with real processes.
+vi.mock("../../repertoire/habit-commands", () => ({
+  habitCommandStarted: vi.fn(() => habitOver),
+  habitCommandsHaveEnded: vi.fn(() => false),
+}))
+
 vi.mock("../../repertoire/skills", () => ({
   listSkills: vi.fn(),
   loadSkill: vi.fn(),
@@ -98,6 +105,7 @@ import { EventEmitter } from "events"
 import { getEventListeners } from "node:events"
 import { PassThrough } from "node:stream"
 import { resetShellSessions } from "../../repertoire/shell-sessions"
+import { habitCommandStarted, habitCommandsHaveEnded } from "../../repertoire/habit-commands"
 import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const SHELL_OWNER = { agentName: "testagent", agentRoot: "/mock/repo/testagent" }
@@ -333,6 +341,32 @@ describe("shell tool", () => {
       child.emit("close", 0, null)
       expect(await result).toBe("replaced it")
       expect(kill).not.toHaveBeenCalled()
+    })
+
+    it("stops a habit's command when asked, and keeps its record when that fails", async () => {
+      const { shellToolDefinitions } = await import("../../repertoire/tools-shell")
+      const { child, controller, result } = await fixture()
+      child.emit("close", 0, null)
+      await result
+      expect(habitCommandStarted).not.toHaveBeenCalled()
+      controller.abort()
+
+      const habit = { signin: async () => undefined, habitSession: { habitName: "daily" } } as never
+      for (const [stopError, ended] of [[undefined, true], [new Error("denied"), false]] as const) {
+        const { ChildProcess } = await vi.importActual<typeof import("child_process")>("child_process")
+        vi.mocked(spawn).mockReturnValueOnce(Object.assign(new ChildProcess(), { pid: 43, stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, unref: vi.fn() }) as never)
+        if (stopError) vi.mocked(stopProcessTree).mockRejectedValueOnce(stopError)
+        const run = shellToolDefinitions[0].handler({ command: "fixture" }, habit)
+        expect(habitCommandStarted).toHaveBeenLastCalledWith("testagent", "daily", 43, expect.any(Function))
+        vi.mocked(habitCommandStarted).mock.lastCall![3]()
+        await expect(run).rejects.toThrow(stopError ? "could not stop the command" : "command-cancelled")
+        expect(habitOver).toHaveBeenLastCalledWith(ended)
+      }
+
+      vi.mocked(spawn).mockClear()
+      vi.mocked(habitCommandsHaveEnded).mockReturnValueOnce(true)
+      await expect(shellToolDefinitions[0].handler({ command: "fixture" }, habit)).rejects.toThrow("did not start")
+      expect(spawn).not.toHaveBeenCalled()
     })
 
     it("still accepts a stop when the owner's default disables the timeout", async () => {
