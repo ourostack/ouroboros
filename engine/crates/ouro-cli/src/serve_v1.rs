@@ -1300,6 +1300,8 @@ mod tests {
                 token: "stale".into(),
                 agent: "keeper".into(),
                 started_at_ms: 1,
+                #[cfg(windows)]
+                windows_process: None,
                 sense_socket: None,
                 sense_socket_id: None,
             },
@@ -1401,6 +1403,8 @@ mod tests {
                 token: "t".into(),
                 agent: "keeper".into(),
                 started_at_ms: 1,
+                #[cfg(windows)]
+                windows_process: None,
                 sense_socket: None,
                 sense_socket_id: None,
             },

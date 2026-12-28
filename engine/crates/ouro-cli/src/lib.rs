@@ -2016,6 +2016,10 @@ impl Reached {
         let Some(desc) = read_descriptor(root) else {
             return Self::Gone;
         };
+        #[cfg(windows)]
+        if desc.windows_process.is_some() && desc.windows_process_gone() {
+            return Self::Gone;
+        }
         let client = ControlClient::from_descriptor(&desc);
         match client.clone().with_read_timeout(wait).health() {
             Ok(_) => Self::Live(desc, client),
@@ -2041,7 +2045,15 @@ impl Reached {
 /// Whether the daemon `desc` names is still there. One that is only slow doesn't refuse a
 /// connection; where one is refused, its process id may be another program's by now.
 pub(crate) fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
-    ouro_core::turn::is_os_pid_alive(desc.pid) && !nobody_listens(&desc.addr)
+    !process_exited(desc) && !nobody_listens(&desc.addr)
+}
+
+fn process_exited(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+    #[cfg(windows)]
+    if desc.windows_process.is_some() {
+        return desc.windows_process_gone();
+    }
+    !ouro_core::turn::is_os_pid_alive(desc.pid)
 }
 
 pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
@@ -2379,7 +2391,7 @@ fn refused(outcome: Box<OutcomeBuilder>) -> ExecResult {
 
 /// After a crash another listener can take the port before the old descriptor is replaced.
 fn previous_daemon_exited(root: &Path) -> bool {
-    read_descriptor(root).is_some_and(|desc| !ouro_core::turn::is_os_pid_alive(desc.pid))
+    read_descriptor(root).is_some_and(|desc| process_exited(&desc))
 }
 
 fn starting_status(agent: String) -> ExecResult {
@@ -3193,6 +3205,9 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         };
     };
     let client = ControlClient::from_descriptor(&desc);
+    #[cfg(windows)]
+    let shut_ok = !process_exited(&desc) && client.shutdown().is_ok();
+    #[cfg(not(windows))]
     let shut_ok = client.shutdown().is_ok();
     let deadline = Instant::now() + Duration::from_secs(3);
     while (shut_ok || !by_service) && Instant::now() < deadline && read_descriptor(root).is_some() {
@@ -3208,9 +3223,28 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
     }
-    // A daemon that crashed left its sense socket, and only its record shows whose it is.
-    if let Some(socket) = desc.sense_socket.as_deref() {
-        ouro_daemon::clear_dead_sense_socket(daemon, Path::new(socket));
+    // A copied record can point to another bundle. Only use the path we can derive here.
+    #[cfg(windows)]
+    if let Some(socket) = desc.sense_socket.as_deref()
+        && read_descriptor(root).as_ref() == Some(&desc)
+    {
+        let expected = default_sense_socket_path(root);
+        if Path::new(socket) != expected
+            || (!ouro_daemon::clear_dead_sense_socket(daemon, &expected)
+                && !matches!(std::fs::symlink_metadata(&expected), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        {
+            return refused(Box::new(failure(
+                "down",
+                "sense_socket_unconfirmed",
+                format!(
+                    "kept the daemon record: cannot confirm and remove `{socket}` for `{agent}`"
+                ),
+                format!(
+                    "check the bundle and socket path before retrying `{TOOL_NAME} down --bundle {}`; for a custom socket, start with the original `--sense-socket` path",
+                    root.display()
+                ),
+            )));
+        }
     }
     remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(

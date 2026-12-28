@@ -119,6 +119,8 @@ fn listen(root: &Path) -> TcpListener {
             token: "t".into(),
             agent: "stop".into(),
             started_at_ms: 0,
+            #[cfg(windows)]
+            windows_process: None,
             sense_socket: None,
             sense_socket_id: None,
         },

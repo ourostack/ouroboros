@@ -100,9 +100,9 @@ fn startup_records() -> Option<(u64, u64)> {
     })
 }
 
-#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
-struct Boot {
+pub(crate) struct Boot {
     host: String,
     sequence: u32,
     uptime: u64,
@@ -110,7 +110,7 @@ struct Boot {
 }
 
 impl Boot {
-    fn current(host: &str) -> Option<Self> {
+    pub(crate) fn current(host: &str) -> Option<Self> {
         if host.is_empty() {
             return None;
         }
@@ -167,7 +167,7 @@ impl Boot {
         }
     }
 
-    fn replaced_by(&self, now: &Self) -> bool {
+    pub(crate) fn replaced_by(&self, now: &Self) -> bool {
         // A loader attempt is not a reboot. Require either reset interrupt time
         // or both a newer OS start and a full boot (not hibernation or hybrid start).
         let restarted =

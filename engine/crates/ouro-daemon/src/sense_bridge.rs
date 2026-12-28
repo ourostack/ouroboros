@@ -865,10 +865,7 @@ pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
         let recorded = desc.agent == daemon.bundle().agent.name
             && desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
             && desc.sense_socket_id.as_deref() == Some(found.id_text().as_str());
-        // After a reboot another process often has the dead daemon's id.
-        let gone = ouro_sandbox::windows_process_from(desc.pid, desc.started_at_ms)
-            == ouro_sandbox::WindowsProcess::Gone;
-        if !found.af_unix_socket || !recorded || !gone {
+        if !found.af_unix_socket || !recorded || !desc.windows_process_gone() {
             return false;
         }
         match uds_windows::UnixStream::connect(path) {
