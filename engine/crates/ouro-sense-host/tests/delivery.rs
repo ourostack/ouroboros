@@ -235,6 +235,8 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
         _ => Ok(()),
     });
     let client = connect_scripted(&rig, sense.clone());
+    // Or the end of connecting could answer t1 again, and that turn hear it instead of t2's.
+    assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "tell me")).unwrap();
     assert!(rig.host.wait_idle(T));
     let finals = sense.whole(OutboundKind::StreamFinal);
