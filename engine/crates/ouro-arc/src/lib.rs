@@ -49,7 +49,7 @@ pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
     export_snapshots_with_options, rebuild_from_snapshots,
 };
-pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview};
+pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview, TargetSession};
 pub use fts::{
     DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
     MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,

@@ -471,6 +471,8 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     );
     assert_eq!(seen["status"], "pending");
     let supplied = &seen["untrusted_request"];
+    assert!(supplied.get("target_session").is_none());
+    assert!(seen.get("missing_target_fields").is_none());
     assert_eq!(supplied["trust"], "friend");
     assert_eq!(supplied["session"], doctor);
     assert_eq!(supplied["step"], ask["step"]);
