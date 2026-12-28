@@ -18,6 +18,11 @@ on:
 permissions:
   contents: read
 
+# A stalled checkout is tried again; coverage.yml says why these numbers.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 30
+
 jobs:
   xray:
     runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}

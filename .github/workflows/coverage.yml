@@ -27,6 +27,14 @@ defaults:
   run:
     shell: bash
 
+# Git gives up on a transfer that stays under 1000 bytes a second for 30 seconds, and actions/checkout then tries again.
+# Without it, a fetch that printed nothing for almost 13 minutes left a 15-minute job too little time, and a pull
+# request was dropped from the queue (#4654).
+# 30 s: harness-small-fixes 12-28, over twice the slowest of 133 normal checkouts (13 s); measured
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 30
+
 # Merge queue builds ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed out in a separate
 # line for each name, so the queue doesn't wait behind pull requests: a queue job waited 34 minutes in theirs (28 Dec, #3074).
 # Keep pull requests off that name. The other workflows the queue runs do the same.
