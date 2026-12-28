@@ -14,6 +14,7 @@
 //! the newest `keep` of them.
 
 use crate::error::{ArcError, Result, io_err};
+use crate::retention::disown;
 use crate::schedule::utc_from_ms;
 use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
@@ -146,6 +147,7 @@ impl ArcStore {
             Pending::new(dir.join(format!(".{name}{TEMP_MARKER}{}", random_hex(&OsRng, 8))));
         copy_live(self.path(), pending.path())?;
         check_integrity(pending.path())?;
+        disown(pending.path())?;
         flush(pending.path())?;
         let (bytes, sha256) = digest(pending.path())?;
         pending.persist(&dest)?;

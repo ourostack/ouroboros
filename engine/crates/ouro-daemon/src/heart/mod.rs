@@ -39,13 +39,8 @@ impl crate::Daemon {
     ) -> crate::Result<()> {
         let store = self.arc_store()?;
         let now_ms = self.clock().now_ms();
-        match store.create_scheduled_task(&store.wake_task(
-            id,
-            title,
-            prompt,
-            trust.as_str(),
-            now_ms,
-        )) {
+        let task = store.wake_task(id, title, prompt, trust.as_str(), now_ms);
+        match store.create_local_task(&task, None) {
             Err(ArcError::AlreadyExists { .. }) => return Ok(()),
             made => made?,
         };

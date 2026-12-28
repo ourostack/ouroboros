@@ -649,7 +649,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "db compact",
         aliases: &[],
-        summary: "Prune old flight_events rows by retention window or row cap and VACUUM state/ouro.db",
+        summary: "Remove old flight events. With --dry-run, show which finished scheduled tasks' saved histories could be shortened",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -665,9 +665,11 @@ const COMMANDS: &[Command] = &[
                 "max-rows",
                 "Optional maximum number of flight_events rows to retain after age pruning",
             ),
+            Flag::bool_opt("dry-run", "Show what would go from finished scheduled tasks' histories, and change nothing. With --retain-days or --max-rows, show flight events instead"),
+            Flag::str_opt("apply-history", "Shorten exactly the histories a --dry-run listed, using the token it gave, with the agent stopped. Leaves flight events alone"),
         ],
         refusals: &["bundle_unreadable", "arc_store_error"],
-        example: "ouro-v2 db compact --bundle ~/AgentBundles/me.ouro --retain-days 30 --json",
+        example: "ouro-v2 db compact --bundle ~/AgentBundles/me.ouro --dry-run --json",
     },
     Command {
         name: "senses",
@@ -5341,8 +5343,45 @@ fn execute_for_bundle(
                     valid: vec!["1000".into(), "10000".into(), "50000".into()],
                 })?),
             };
-            let db_path = bundle_db_path(daemon.bundle().root());
-            if !db_path.is_file() {
+            let preview = has(p, "dry-run");
+            let confirmation = flag(p, "apply-history");
+            let flight_options = has(p, "retain-days") || has(p, "max-rows");
+            if (preview || flight_options) && confirmation.is_some() {
+                return Err(Usage {
+                    thing: "--apply-history".into(),
+                    problem:
+                        "history confirmation cannot include a preview or flight-event options"
+                            .into(),
+                    fix: "use --apply-history with just the preview token and the same bundle"
+                        .into(),
+                    valid: vec!["--dry-run".into()],
+                });
+            }
+            let root = daemon.bundle().root();
+            let db_path = bundle_db_path(root);
+            let scope = memory_cli::shell_word(&root.display().to_string());
+            let cap = max_rows.map_or_else(String::new, |n| format!(" --max-rows {n}"));
+            let command = format!("{TOOL_NAME} db compact --bundle {scope}");
+            let fail = |problem: String| {
+                refused(Box::new(failure(
+                    "db compact",
+                    "arc_store_error",
+                    problem,
+                    format!(
+                        "check the database and its session files, then look again with `{command} --dry-run`"
+                    ),
+                )))
+            };
+            let present = match std::fs::symlink_metadata(&db_path) {
+                Ok(meta) if meta.is_file() => true,
+                Ok(_) => return Ok(fail("expected a regular state/ouro.db file".into())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Ok(fail(e.to_string())),
+            };
+            if !present {
+                if confirmation.is_some() {
+                    return Ok(fail("the previewed database is gone".into()));
+                }
                 let text = format!("db compact {agent}: no state/ouro.db present");
                 let mut out = OutcomeBuilder::done("db compact", &text);
                 out.target = Some(AxRef {
@@ -5357,6 +5396,9 @@ fn execute_for_bundle(
                 };
                 out.data = Some(json!({
                     "db_present": false,
+                    "dry_run":preview,
+                    "would_delete_flight_events":0,
+                    "history":ouro_arc::HistoryCompaction::default(),
                     "retain_days": retain_days,
                     "max_rows": max_rows,
                     "before_rows": 0,
@@ -5374,20 +5416,205 @@ fn execute_for_bundle(
                     text,
                 });
             }
+            let now = daemon.clock().now_ms();
+            let (before, _) = match ouro_arc::database_footprint(&db_path) {
+                Ok(size) => size,
+                Err(e) => return Ok(fail(e.to_string())),
+            };
+            let history = if preview && !flight_options || confirmation.is_some() {
+                let machine = ouro_core::turn::read_local_machine_id();
+                match ouro_arc::scheduled_history(root, machine.as_deref(), now, confirmation) {
+                    Ok(report) => report,
+                    Err(e) => return Ok(fail(e.to_string())),
+                }
+            } else {
+                ouro_arc::HistoryCompaction::default()
+            };
+            let unfinished = |text: &mut String| {
+                if history.conflicts != 0 {
+                    text.push_str(&format!(
+                        " {} couldn't be read, or changed meanwhile, and stay whole.",
+                        history.conflicts
+                    ));
+                }
+                if history.pending_mirrors != 0 {
+                    text.push_str(&format!(
+                        " Session files not shortened yet: {}.",
+                        history.pending_mirrors
+                    ));
+                }
+            };
+            // What went wrong, and what an interrupted run left, in the plain answer too.
+            let details = |text: &mut String| {
+                for error in &history.mirror_errors {
+                    text.push_str(&format!(" {error}."));
+                }
+                for path in &history.leftovers {
+                    text.push_str(&format!(
+                        " An interrupted run left an old session file in {}: check that the session's own file is there, then delete that folder.",
+                        path.display()
+                    ));
+                }
+            };
+            if preview {
+                let flight = if flight_options {
+                    match ouro_arc::preview_flight_events(&db_path, now, retain_days, max_rows) {
+                        Ok(n) => n,
+                        Err(e) => return Ok(fail(e.to_string())),
+                    }
+                } else {
+                    0
+                };
+                let mut text = if flight_options {
+                    format!(
+                        "Preview: {flight} flight events would be removed. No scheduled histories selected. Nothing changed."
+                    )
+                } else {
+                    let mut text = format!(
+                        "Nothing changed. {} of {} saved histories of scheduled tasks and watches can be shortened",
+                        history.eligible,
+                        history.eligible + history.protected,
+                    );
+                    if history.eligible > 0 {
+                        text.push_str(&format!(
+                            ", which removes {} from the database and {} from their session files. Those tasks and watches ended more than 14 days ago. Only what the agent's own reading and searching printed goes: messages, everything it sent, receipts and outcomes stay",
+                            backup_cli::size(history.payload_bytes),
+                            backup_cli::size(history.mirror_bytes),
+                        ));
+                    }
+                    text.push('.');
+                    unfinished(&mut text);
+                    text
+                };
+                if history.custody_unverified {
+                    text.push_str(" Nothing shows that this database's histories are this Mac's own work rather than a restored copy, so they all stay whole.");
+                }
+                details(&mut text);
+                let mut out = OutcomeBuilder::done("db compact", &text);
+                if let Some(token) = &history.confirmation {
+                    let apply = format!("{command} --apply-history {token}");
+                    text.push_str(&format!(
+                        " To shorten them, stop the agent and run `{apply}`."
+                    ));
+                    out.next.push(next_step(
+                        apply,
+                        "shorten these histories, with the agent stopped",
+                    ));
+                }
+                if flight_options {
+                    out.next.push(next_step(
+                        format!("{command} --retain-days {retain_days}{cap}"),
+                        "prune flight events only using these options",
+                    ));
+                }
+                out.postcondition.how = "read the selected records without modifying them".into();
+                out.data = Some(
+                    json!({"db_present":true,"dry_run":true,"would_delete_flight_events":flight,
+                    "history":history,"before_bytes":before,"reclaimed_bytes":0,"vacuumed":false}),
+                );
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                });
+            }
+            if confirmation.is_some() {
+                let change = |n: Option<i128>| match n {
+                    Some(n) if n < 0 => {
+                        format!("grew by {}", backup_cli::size(n.unsigned_abs() as u64))
+                    }
+                    Some(n) => format!("shrank by {}", backup_cli::size(n as u64)),
+                    None => "changed by an unknown amount".into(),
+                };
+                let mut text = format!(
+                    "Shortened {} saved histories of scheduled tasks and watches. On disk the database {}, and the session files {}.",
+                    history.eligible,
+                    change(history.allocated_database_change),
+                    change(history.allocated_mirror_change),
+                );
+                unfinished(&mut text);
+                if let Some(error) = &history.reclamation_error {
+                    text.push_str(&format!(
+                        " The freed space wasn't all given back to the disk: {error}."
+                    ));
+                }
+                if history.checkpoint_busy {
+                    text.push_str(" Something else had the database open, so the freed space isn't all given back yet.");
+                }
+                details(&mut text);
+                let partial = history.pending_mirrors != 0
+                    || !history.mirror_errors.is_empty()
+                    || history.conflicts != 0
+                    || history.reclamation_error.is_some()
+                    || history.checkpoint_busy;
+                let mut out = if partial {
+                    failure(
+                        "db compact",
+                        "arc_store_error",
+                        text.clone(),
+                        if history.checkpoint_busy {
+                            format!(
+                                "close whatever has the database open, then run `{command} --dry-run` to see what is left"
+                            )
+                        } else {
+                            format!("run `{command} --dry-run` to see what is left")
+                        },
+                    )
+                } else {
+                    OutcomeBuilder::done("db compact", &text)
+                };
+                out.postcondition=Postcondition {checked:true,holds:Some(!partial),how:"read the shortened histories and their session files back, and measured the space, with nothing else using the database".into()};
+                out.data = Some(
+                    json!({"db_present":true,"history":history,"deleted_total":0,"history_requested":true,
+                    "before_bytes":history.database_before,"after_bytes":history.database_after,
+                    "allocated_bytes_saved":history.allocated_database_change.zip(history.allocated_mirror_change).map(|(a,b)|a+b),
+                    "vacuumed":history.vacuumed,"checkpoint_busy":history.checkpoint_busy}),
+                );
+                if partial {
+                    return Ok(refused(Box::new(out)));
+                }
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                });
+            }
             match ArcStore::open(&db_path)
-                .and_then(|store| store.compact_flight_events(retain_days, max_rows))
+                .and_then(|store| store.compact_flight_events_at(now, retain_days, max_rows))
             {
                 Ok(receipt) => {
-                    let reclaimed = receipt.before_bytes.saturating_sub(receipt.after_bytes);
+                    let (after, _) = match ouro_arc::database_footprint(&db_path) {
+                        Ok(size) => size,
+                        Err(e) => {
+                            return Ok(fail(format!(
+                                "{} flight events removed; final size unknown: {e}",
+                                receipt.deleted_total
+                            )));
+                        }
+                    };
+                    let reclaimed = before.saturating_sub(after);
                     let text = format!(
-                        "compacted flight_events: deleted {} row(s) ({} -> {}), size {} -> {} bytes",
+                        "compacted flight_events: deleted {} row(s) ({} -> {}); observed database, WAL and SHM {before} -> {after} bytes including concurrent activity; {}",
                         receipt.deleted_total,
                         receipt.before_rows,
                         receipt.after_rows,
-                        receipt.before_bytes,
-                        receipt.after_bytes,
+                        if receipt.checkpoint_busy {
+                            "WAL checkpoint busy"
+                        } else {
+                            "WAL checkpoint complete"
+                        },
                     );
-                    let mut out = OutcomeBuilder::done("db compact", &text);
+                    let partial = receipt.checkpoint_busy;
+                    let mut out = if partial {
+                        failure(
+                            "db compact",
+                            "arc_store_error",
+                            text.clone(),
+                            format!(
+                                "retry `{command} --retain-days {retain_days}{cap} --dry-run` after writers and readers finish"
+                            ),
+                        )
+                    } else {
+                        OutcomeBuilder::done("db compact", &text)
+                    };
                     out.target = Some(AxRef {
                         kind: "bundle".into(),
                         id: agent,
@@ -5395,8 +5622,8 @@ fn execute_for_bundle(
                     });
                     out.postcondition = Postcondition {
                         checked: true,
-                        holds: Some(receipt.vacuumed),
-                        how: "pruned flight_events in SQLite transaction, ran VACUUM, and truncated WAL".into(),
+                        holds: Some(!partial),
+                        how: "checked flight counts, VACUUM and the WAL checkpoint result".into(),
                     };
                     out.data = Some(json!({
                         "db_present": true,
@@ -5408,11 +5635,21 @@ fn execute_for_bundle(
                         "deleted_by_cap": receipt.deleted_by_cap,
                         "deleted_total": receipt.deleted_total,
                         "cutoff_day": receipt.cutoff_day,
-                        "before_bytes": receipt.before_bytes,
-                        "after_bytes": receipt.after_bytes,
+                        "before_bytes": before,
+                        "after_bytes": after,
                         "reclaimed_bytes": reclaimed,
+                        "growth_bytes":after.saturating_sub(before),
+                        "allocated_bytes_saved":null,
+                        "measurement_includes_concurrent_activity":true,
+                        "reusable_bytes_before_vacuum":receipt.reusable_bytes_before_vacuum,
+                        "checkpoint_busy":receipt.checkpoint_busy,
+                        "history":history,
+                        "history_requested":confirmation.is_some(),
                         "vacuumed": receipt.vacuumed,
                     }));
+                    if partial {
+                        return Ok(refused(Box::new(out)));
+                    }
                     out.next = vec![next_step(
                         format!("{TOOL_NAME} status --json"),
                         "verify updated bundle and database status",
@@ -5422,33 +5659,7 @@ fn execute_for_bundle(
                         text,
                     }
                 }
-                Err(e) => {
-                    let o = OutcomeBuilder::failed(
-                        "db compact",
-                        AxErrorShape {
-                            code: "arc_store_error".into(),
-                            exit: EXIT_ERROR,
-                            thing: "db compact".into(),
-                            problem: e.to_string(),
-                            fix: Some(format!(
-                                "confirm no other process holds an exclusive lock on `{}` and retry",
-                                db_path.display()
-                            )),
-                            actor: Some("agent-runnable".into()),
-                            valid: None,
-                            detail: None,
-                        },
-                    );
-                    let text = o
-                        .error
-                        .as_ref()
-                        .map(|s| error_line(TOOL_NAME, s))
-                        .unwrap_or_default();
-                    ExecResult::Outcome {
-                        outcome: Box::new(o),
-                        text,
-                    }
-                }
+                Err(e) => fail(e.to_string()),
             }
         }
         "senses" => {

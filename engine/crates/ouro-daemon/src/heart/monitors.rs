@@ -760,6 +760,9 @@ pub(super) fn save(
                 &serde_json::to_value(task)?,
             )?;
         }
+        if monitor.done {
+            tx.note_scheduled_end(id)?;
+        }
         Ok(())
     })
 }

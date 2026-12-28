@@ -1344,7 +1344,7 @@ impl BackgroundScheduler {
             summary,
             paid_turn,
         );
-        if let Err(e) = arc.record_habit_receipt(&receipt) {
+        if let Err(e) = arc.record_scheduled_receipt(&key, &receipt) {
             report.errors.push(e.to_string());
         }
         let (target_sense, target_conv) = target.clone().unwrap_or_default();

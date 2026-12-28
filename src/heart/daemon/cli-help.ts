@@ -576,8 +576,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro mcp updates friends --mode pinned",
   },
   "db compact": {
-    description: "Remove an ouro-v2 agent's old activity records for good and give the disk space back; keeps 30 days unless --retain-days says otherwise",
-    usage: "ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--json]",
+    description: "Remove an ouro-v2 agent's old activity records for good and give the disk space back; keeps 30 days unless --retain-days says otherwise. With --dry-run, show instead how much finished scheduled tasks' saved histories could shrink; --apply-history with the token it gives shortens them",
+    usage: "ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--dry-run] [--apply-history <token>] [--json]",
     example: "ouro db compact --retain-days 30",
   },
   "memory search": {
