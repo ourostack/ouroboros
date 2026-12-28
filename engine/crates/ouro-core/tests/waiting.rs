@@ -494,7 +494,10 @@ impl Look {
         let TurnOutcome::Completed { text, .. } = out else {
             panic!("{out:?}");
         };
-        assert!(model.0.lock().unwrap().is_empty(), "a step was not used");
+        assert!(
+            model.steps.lock().unwrap().is_empty(),
+            "a step was not used"
+        );
         let ran = tools.ran.lock().unwrap().clone();
         (text, history, ran, shown)
     }
