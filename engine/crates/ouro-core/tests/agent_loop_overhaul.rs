@@ -2224,6 +2224,20 @@ fn a_chosen_effort_lasts_through_a_cut_off_and_a_pickup() {
     ]));
     assert_eq!(chosen_effort(&cut_call, 0), high);
 
+    // A turn picked up after another one ran goes on with its own choice, not that one's.
+    let opens = |text: &str, id: &str| Message::user_text(text).with_id(id);
+    let mut between = history.clone();
+    between[0] = opens("Nora's puzzle", "turn:nora");
+    between.push(opens("Kit's question", "turn:kit"));
+    between.extend(set("c", json!({"effort": "low", "for": "turn"})));
+    between.push(Message::assistant_text("done"));
+    between.push(opens(GO_ON, "turn:nora"));
+    assert_eq!(chosen_effort(&between, between.len() - 1), high);
+    between.extend(looked.clone());
+    assert_eq!(chosen_effort(&between, between.len() - 3), medium);
+    between.push(opens(GO_ON, "turn:frank"));
+    assert_eq!(chosen_effort(&between, between.len() - 1), None);
+
     // Handing an answer back is a new step of the same turn.
     history.push(Message::assistant_text("four"));
     history.push(Message::user_text(ouro_core::waiting::NOT_SENT));

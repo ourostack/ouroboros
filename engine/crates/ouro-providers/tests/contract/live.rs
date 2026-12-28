@@ -241,13 +241,16 @@ pub fn effort_change(
             .complete(req, &CancelToken::new())
             .and_then(collect_response);
         let refused = refused_status(&recording.take());
+        let repaired = refused.is_some()
+            && send(exec.as_ref(), &req.repaired()).is_ok()
+            && refused_status(&recording.take()).is_none();
         answer.map_err(|e| {
             let detail = format!("{step}: {}", redact(&e.to_string(), &target.credential));
             match refused {
                 Some(status) => Outcome::Refused {
                     status,
                     detail,
-                    repaired: false,
+                    repaired,
                 },
                 None => Outcome::Unchecked(detail),
             }
