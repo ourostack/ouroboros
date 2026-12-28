@@ -742,7 +742,8 @@ pub fn needs_person(problem: &str) -> bool {
 pub fn install(run: Runner<'_>, home: &Path, kvm: Kvm, now_ms: u64) -> Result<String, String> {
     let _updating = lock(home)?;
     let ours = read_version(VERSION)?;
-    if !installed(run, home).is_ok_and(|version| version > ours) {
+    let set_up = folder(home).join("imsg").exists();
+    if !set_up || !installed(run, home).is_ok_and(|version| version > ours) {
         fetch(run, &folder(home), RELEASE_SHA256)?;
     }
     start(run, home)?;
@@ -1429,6 +1430,8 @@ mod tests {
     #[test]
     fn setting_messages_up_keeps_a_newer_imsg() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder(home.path())).unwrap();
+        std::fs::write(folder(home.path()).join("imsg"), "").unwrap();
         let run = |name: &str, _: &[&str]| match name {
             "curl" => panic!("a newer imsg was replaced"),
             "plutil" => Err("got as far as starting it".to_string()),
