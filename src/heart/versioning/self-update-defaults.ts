@@ -20,7 +20,7 @@ import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpF
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { refreshInstalledLauncher } from "./ouro-path-installer"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
-import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, ReleaseTimeout, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
+import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, ReleaseTarballMissing, ReleaseTimeout, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
 import { macUpdates, type MacUpdates } from "./mac-updates"
@@ -72,6 +72,7 @@ async function fetchJson(url: string, timeoutMs: number, headers: Record<string,
 async function download(url: string, file: string, timeoutMs: number): Promise<void> {
   const signal = AbortSignal.timeout(timeoutMs)
   const response = await fetch(url, { signal, headers: { "user-agent": "ouro-self-update" } })
+  if (response.status === 404) throw new ReleaseTarballMissing(`HTTP 404 downloading the release from ${new URL(url).host}`)
   if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`)
   try {
     await pipeline(Readable.fromWeb(response.body as ReadableStream), fs.createWriteStream(file))
