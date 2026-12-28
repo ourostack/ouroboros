@@ -7566,7 +7566,8 @@ impl Daemon {
         };
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
-            news.append(&mut others);
+            let others = std::mem::take(&mut others).into_iter();
+            news.extend(others.map(|line| format!("{} {line}", ouro_mind::now::NEWS_PREFIX)));
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
