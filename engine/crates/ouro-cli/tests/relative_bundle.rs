@@ -199,7 +199,9 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
 #[test]
 fn up_synthetic_with_no_agent_makes_one_to_try_that_gives_way_to_a_real_one() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    // Not in a folder of its own: macOS allows 103 bytes for the path of the daemon's sense socket,
+    // and its temporary folder takes 59 of them.
+    let home = dir.path().to_path_buf();
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let tryout = home.join("AgentBundles/tryout.ouro");
