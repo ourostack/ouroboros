@@ -164,6 +164,22 @@ impl Replays {
         state.sweeping = waiting || state.sweep_requests != requests;
     }
 
+    /// Waits out `wait`; false as soon as the host stops.
+    pub(crate) fn pause(&self, wait: Duration) -> bool {
+        let state = lock(&self.shared.state);
+        let (state, _) = self
+            .shared
+            .wake
+            .wait_timeout_while(state, wait, |s| !s.stopped)
+            .unwrap_or_else(PoisonError::into_inner);
+        !state.stopped
+    }
+
+    /// Ends every [`Self::pause`] and lets the thread start nothing more, without waiting for it.
+    pub(crate) fn halt(&self) {
+        self.shared.halt();
+    }
+
     /// Stops the thread for good and waits for any poll it is running to finish.
     pub(crate) fn stop(&self) {
         self.shared.halt();

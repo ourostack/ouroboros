@@ -309,6 +309,8 @@ impl ServerState {
         if let Some(copies) = self.daemon.copies() {
             copies.stop_calls();
         }
+        // Before the scheduler, whose turn may be waiting for a sense to confirm a message.
+        self.stop_sense_socket();
         if let Some(sched) = self
             .scheduler
             .lock()
@@ -317,7 +319,6 @@ impl ServerState {
         {
             sched.stop();
         }
-        self.stop_sense_socket();
         let _ = self.daemon.flush_snapshots_now();
         self.daemon.detach_sense_host();
         self.events.publish(

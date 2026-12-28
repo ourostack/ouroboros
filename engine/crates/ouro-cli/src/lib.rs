@@ -2857,12 +2857,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     };
     let deadline = Instant::now() + UP_ANSWERS;
     let mut ended = None;
+    let mut alone_since = None;
     while Instant::now() < deadline {
-        // One that gave way to another `up`'s daemon isn't a failure, so that one is looked for last.
         ended = child
             .as_mut()
             .and_then(|c| c.try_wait().ok().flatten())
             .filter(|status| !status.success() && !Startup::in_progress(&root));
+        if ended.is_none() {
+            alone_since = None;
+        }
         if let Some((desc, _)) = live_client_for(&root) {
             let (setup, backup) = finish();
             let how = format!("{how}{setup}");
@@ -2911,7 +2914,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 outcome: Box::new(out),
             };
         }
-        if ended.is_some() {
+        if ended.is_some() && alone_since.get_or_insert_with(Instant::now).elapsed() > GAVE_WAY {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2919,7 +2922,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let problem = match ended {
         Some(status) => format!(
             "the daemon stopped while it was starting ({status}): {}",
-            last_line_since(&log, logged).unwrap_or_else(|| "it didn't say why".into())
+            reason_since(&log, logged).unwrap_or_else(|| "it didn't say why".into())
         ),
         None => format!(
             "daemon did not report healthy on loopback within {}s",
@@ -2953,13 +2956,57 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 }
 
-/// The last thing written to `log` after its first `from` bytes.
-fn last_line_since(log: &Path, from: u64) -> Option<String> {
+/// How long another `up`'s daemon is looked for once ours has ended: it takes the start-up lock a
+/// moment before it says who holds it. The lane for ourostack/ouroboros#4135 chose 1 second on
+/// 2026-12-28, a guess: that moment is a few file writes.
+const GAVE_WAY: Duration = Duration::from_secs(1);
+
+/// Why the daemon writing to `log` after its first `from` bytes ended: its panic, or the last
+/// thing it said.
+fn reason_since(log: &Path, from: u64) -> Option<String> {
     let bytes = std::fs::read(log).ok()?;
     let new = bytes.get(usize::try_from(from).ok()?..)?;
     let text = String::from_utf8_lossy(new);
-    let last = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    Some(last.trim().to_string())
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    if let Some(at) = lines
+        .iter()
+        .rposition(|l| l.starts_with("thread '") && l.contains(" panicked at "))
+    {
+        return Some(
+            lines[at..]
+                .iter()
+                .take(2)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    lines
+        .into_iter()
+        .rfind(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+#[test]
+fn a_panic_is_the_reason_a_daemon_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("daemon.log");
+    let before = "thread 'main' panicked at old.rs:1:1:\nlong ago\n";
+    let since = |said: &str| {
+        std::fs::write(&log, format!("{before}{said}")).unwrap();
+        reason_since(&log, before.len() as u64)
+    };
+    let panic = "\nthread 'main' (7) panicked at src/a.rs:2:3:\nno disk\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+    assert_eq!(
+        since(panic).unwrap(),
+        "thread 'main' (7) panicked at src/a.rs:2:3: no disk"
+    );
+    assert_eq!(
+        since("a warning\nit can't bind\n\n").unwrap(),
+        "it can't bind"
+    );
+    assert_eq!(since(""), None);
 }
 
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
