@@ -1,0 +1,1 @@
+A Friends server started with the full path to npx, such as `/opt/homebrew/bin/npx`, now updates itself like one started with plain `npx`, and so does one started with `npx.cmd` on Windows. Before, it stayed on its old version and doctor said nothing about it.
