@@ -508,9 +508,15 @@ impl Delivered {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let sense = field("sense")?;
+        let conversation_id = ouro_arc::with_thread(
+            &sense,
+            field("conversation_id")?,
+            receipt["thread_id"].as_str(),
+        );
         Some(Self {
-            sense: field("sense")?,
-            conversation_id: field("conversation_id")?,
+            sense,
+            conversation_id,
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string),
@@ -533,7 +539,15 @@ impl Delivered {
 
     /// Whether this delivery went to `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+        let conversation_id = if ouro_arc::split_thread(&self.sense, conversation_id)
+            .1
+            .is_some()
+        {
+            conversation_id
+        } else {
+            conversation_id.trim()
+        };
+        self.sense == sense.trim() && self.conversation_id == conversation_id
     }
 
     fn to_json(&self) -> Value {
@@ -6038,14 +6052,25 @@ impl Daemon {
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         cfg.waiting = waiting(req, self.asked_at(req));
         cfg.rest_enabled = true;
-        cfg.chat = req.reply_to.as_ref().map(|to| json!({
-            "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
-        })).or_else(|| {
-            let (sense, chat) = req.session.split_once(':')?;
-            let (id, thread) = chat.split_once('#').map_or((chat, None), |(id, t)| (id, Some(t)));
-            (req.transport.as_deref() == Some(sense) || matches!(sense, "imessage" | "telegram" | "teams"))
+        cfg.chat = req
+            .reply_to
+            .as_ref()
+            .map(|to| {
+                let (id, thread) = ouro_arc::split_thread(&to.sense, &to.conversation_id);
+                let mut chat =
+                    json!({"sense": to.sense, "conversation_id": id, "message_id": to.message_id});
+                if let Some(thread) = thread {
+                    chat["thread_id"] = json!(thread);
+                }
+                chat
+            })
+            .or_else(|| {
+                let (sense, chat) = req.session.split_once(':')?;
+                let (id, thread) = ouro_arc::split_thread(sense, chat);
+                (req.transport.as_deref() == Some(sense)
+                    || matches!(sense, "imessage" | "telegram" | "teams"))
                 .then(|| json!({"sense":sense,"conversation_id":id,"thread_id":thread}))
-        });
+            });
         let now = self.clock.now_ms();
         for (section, bytes) in self.prompt_sections(req.trust) {
             self.sink.emit(
@@ -6824,7 +6849,7 @@ impl Daemon {
         };
         let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
+            resume::restore_send_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;

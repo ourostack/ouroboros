@@ -148,9 +148,12 @@ fn judge_result(result: &Value) -> Direct {
     }
 }
 
-/// A2A carries whole messages only: no threads, typing, edits or media.
+/// A peer's conversation id travels as the thread on each whole message.
 pub fn capabilities() -> Capabilities {
-    Capabilities::default()
+    Capabilities {
+        threading: true,
+        ..Capabilities::default()
+    }
 }
 
 #[derive(Default)]

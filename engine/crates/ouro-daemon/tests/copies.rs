@@ -2541,11 +2541,23 @@ impl Reach {
 
     /// [`Self::peer_message`], with the peer's `board`.
     fn peer_message_with(&self, text: &str, board: Option<Value>) -> SealedEnvelope {
+        self.peer_message_in(text, board, None)
+    }
+
+    fn peer_message_in(
+        &self,
+        text: &str,
+        board: Option<Value>,
+        thread: Option<&str>,
+    ) -> SealedEnvelope {
         let (peer, to) = (&self.peer.key, &self.agent);
         let id = message_id(&peer.did, &to.did, text, text);
         let mut plain = message_envelope(&peer.did, text, now_ms());
         if let Some(board) = board {
             plain["board"] = board;
+        }
+        if let Some(thread) = thread {
+            plain["conversationId"] = json!(thread);
         }
         let kind = FriendsKind::Message;
         seal_envelope_as(&plain, kind, peer, &to.did, &to.x25519_public, &id).unwrap()
@@ -2588,6 +2600,172 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .into_iter()
         .map(|t| t.key)
         .find(|key| key.ends_with(id))
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_reaches_the_a2a_thread_named_by_peek_session() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let peer = &reach.peer.key.did;
+    let send = |to: &str| {
+        let input = json!({"sense":"a2a", "conversation_id":to, "text":"Ready to sail."});
+        tool_on(&a, "send_message", input)
+    };
+    for thread in ["default", "boat:one#weather"] {
+        reach.a2a_to(&a, &reach.peer_message_in(thread, None, Some(thread)));
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        let peek = tool_on(&a, "peek_session", json!({})).unwrap();
+        let received = peek["newest_first"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["kind"] == "received" && m["text"] == thread)
+            .unwrap();
+        let session = received["session"].as_str().unwrap();
+        assert_eq!(session, format!("a2a:{peer}#{thread}"));
+        let mut req = TurnRequest::new("cli:board", "Which chat was that?");
+        req.trust = Trust::Family;
+        req.inbound_key = Some(format!("look:{thread}"));
+        let next = a.model.asked.lock().unwrap().len();
+        let report = a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
+        assert_eq!(report.status, "completed");
+        let board = {
+            let calls = a.model.asked.lock().unwrap();
+            let prompt = calls[next].last.as_ref().unwrap();
+            ouro_mind::prompt::turn_context_of(prompt)
+                .unwrap()
+                .to_string()
+        };
+        let (_, address) = board.match_indices(session).next().unwrap();
+        let receipt = send(address).unwrap();
+        assert_eq!(receipt["delivered"], true, "{receipt}");
+        assert_eq!(receipt["conversation_id"], peer.as_str());
+        assert_eq!(receipt["thread_id"], thread);
+        assert_eq!(receipt["session"], session);
+        let (taken, refused) = reach.peer();
+        assert!(refused.is_empty());
+        assert!(taken.last().unwrap().text.starts_with("Ready to sail."));
+        assert_eq!(
+            reach.peer.opened.lock().unwrap().last().unwrap()["conversationId"],
+            thread
+        );
+        let history = a.daemon.read_conversation(session).unwrap();
+        assert!(
+            history["messages"].as_array().unwrap().last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("Ready to sail."),
+            "{history}"
+        );
+        assert!(send(session).unwrap_err().contains("these exact words"));
+    }
+    let main = send(peer).unwrap();
+    assert_eq!(main["session"], format!("a2a:{peer}"));
+    assert!(main.get("thread_id").is_none());
+    let unknown = send("a2a:did:key:unknown#default").unwrap_err();
+    assert!(
+        unknown.contains("peer `did:key:unknown` is unknown here"),
+        "{unknown}"
+    );
+    assert_eq!(reach.peer().0.len(), 5);
+}
+
+#[test]
+fn a_tool_answer_in_the_peers_own_thread_is_the_only_answer() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let friend = json!({"id":"biscuit", "name":"Biscuit", "kind":"agent", "trustLevel":"friend",
+        "externalIds":[{"provider":"a2a","externalId":reach.peer.key.did}]});
+    std::fs::write(
+        w.root("mini").join("friends/biscuit.json"),
+        friend.to_string(),
+    )
+    .unwrap();
+    let session = format!("a2a:{}#default ", reach.peer.key.did);
+    let input = json!({"sense":"a2a", "conversation_id":session, "text":"Aye."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    reach.a2a_to(&a, &reach.peer_message_in("Ready?", None, Some("default ")));
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let (answers, _) = reach.peer();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers[0].text.starts_with("Aye."), "{answers:?}");
+    assert_eq!(
+        reach.peer.opened.lock().unwrap()[0]["conversationId"],
+        "default "
+    );
+}
+
+#[test]
+fn a_threaded_send_cut_off_after_delivery_recovers_its_own_receipt() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let session = format!("a2a:{}#orders", reach.peer.key.did);
+    let input = json!({"sense":"a2a","conversation_id":session,"text":"Under way."});
+    let mut req = TurnRequest::new("cli:test", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("test:orders".into());
+    let run = || {
+        a.daemon
+            .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+            .unwrap()
+    };
+    let first = run();
+    assert_eq!(first.delivered.len(), 1);
+    // Leave the real journal intact and restore the checkpoint before the tool returned.
+    let saved = a
+        .store
+        .session_history_blob_with_generation(&req.session)
+        .unwrap()
+        .unwrap();
+    let mut history: Vec<ouro_core::Message> = serde_json::from_str(&saved.body).unwrap();
+    let step = history
+        .iter()
+        .rposition(ouro_core::Message::has_tool_use)
+        .unwrap();
+    history.truncate(step + 1);
+    a.store
+        .put_session_history_blob_cas(
+            &req.session,
+            &serde_json::to_string(&history).unwrap(),
+            saved.generation,
+        )
+        .unwrap()
+        .unwrap();
+    let again = run();
+    assert_eq!(again.delivered, first.delivered);
+    assert_eq!(reach.peer().0.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sense_without_threads_reports_the_main_chat_it_used() {
+    let w = World::new();
+    let a = w.start("mini");
+    let teams = w.teams_on(&a);
+    let input = json!({"sense":"teams", "conversation_id":"teams:a:chat#topic", "text":"Ready."});
+    let receipt = tool_on(&a, "send_message", input).unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+    assert_eq!(receipt["conversation_id"], "a:chat");
+    assert_eq!(receipt["session"], "teams:a:chat");
+    assert!(receipt.get("thread_id").is_none());
+    assert!(
+        receipt["thread_fallback"]
+            .as_str()
+            .unwrap()
+            .contains("main chat")
+    );
+    let peek = tool_on(&a, "peek_session", json!({})).unwrap();
+    let sent = peek["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["text"] == "Ready.")
+        .unwrap();
+    assert_eq!(sent["session"], "teams:a:chat");
 }
 
 /// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about

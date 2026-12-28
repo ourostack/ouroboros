@@ -193,7 +193,8 @@ impl Rest {
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
             return;
         };
-        if to.sense != chat.sense || to.conversation_id != chat.conversation_id {
+        let (conversation, thread) = ouro_arc::split_thread(&chat.sense, &chat.conversation_id);
+        if to.sense != chat.sense || to.conversation_id != conversation || to.thread_id != thread {
             return;
         }
         let confirmed = if error {

@@ -39,7 +39,7 @@ pub struct TurnRequest {
     /// Who else is in the conversation when the sense marked it a group.
     pub group: Option<GroupChat>,
     /// The `send_message` arguments that reach this conversation mid-turn, set only when a send
-    /// there lands in this same session (not a thread of it, not through another transport).
+    /// there lands in this same session, including a separately addressed thread.
     pub reply_to: Option<ReplyTo>,
     /// Run without the conversation's stored history, appending what the turn says to it: a
     /// recovery turn after a failure starts clean in case something stored caused it.
@@ -53,6 +53,7 @@ pub struct TurnRequest {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplyTo {
     pub sense: String,
+    /// The part of the session name after its transport, including `#thread` when separate.
     pub conversation_id: String,
     /// The platform id of the message the turn answers (the sense's `transport_meta.message_id`),
     /// which `in_reply_to` takes to answer it inline.
@@ -66,6 +67,12 @@ impl ReplyTo {
     /// The exact `send_message` arguments for a word there.
     pub fn arguments(&self) -> Value {
         let mut args = json!({"sense": self.sense, "conversation_id": self.conversation_id});
+        if ouro_arc::split_thread(&self.sense, &self.conversation_id)
+            .1
+            .is_some()
+        {
+            args["conversation_id"] = json!(format!("{}:{}", self.sense, self.conversation_id));
+        }
         if let Some(id) = &self.in_reply_to {
             args["in_reply_to"] = json!(id);
         }
