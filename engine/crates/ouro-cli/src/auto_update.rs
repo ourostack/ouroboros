@@ -384,8 +384,8 @@ fn restart_one(
     }
 }
 
-/// Whether `agent` is down or says it runs another build than `commit`; `None` when it never
-/// answers. One that doesn't answer may be doing its work on the right build.
+/// Whether `agent` is down, or it or a sense of it says it runs another build than `commit`;
+/// `None` when it never answers.
 fn needs(host: &dyn Host, agent: &Agent, commit: &str) -> Option<bool> {
     for look in 0..SETTLE_LOOKS {
         if look > 0 {
@@ -395,7 +395,8 @@ fn needs(host: &dyn Host, agent: &Agent, commit: &str) -> Option<bool> {
             Live::Down => return Some(true),
             Live::Up(status) => {
                 let on = status["engine"]["commit"].as_str();
-                return Some(on.is_some_and(|on| on != commit));
+                let senses = crate::doctor_build::behind(&status, commit);
+                return Some(on.is_some_and(|on| on != commit) || !senses.is_empty());
             }
             Live::Unsure(_) => {}
         }
@@ -568,12 +569,6 @@ fn update(host: &dyn Host) -> Done {
             "{other} was installed over {tag} while the job checked it, so the job left it there"
         ));
     }
-    // The rest still run the old build, unless a restart of their own put them on the new one.
-    let restarted: Vec<(Agent, BTreeSet<String>)> = running
-        .iter()
-        .take(halt.restarted)
-        .map(|(a, _)| (a.clone(), BTreeSet::new()))
-        .collect();
     let mut left = Vec::new();
     let back = host
         .put_back()
@@ -584,17 +579,21 @@ fn update(host: &dyn Host) -> Done {
         .and_then(|()| {
             // A build that failed is not left running until its turns end.
             let cut = cut || !halt.busy;
-            restart_onto(host, &restarted, &from_commit, cut).map_err(|h| h.why)?;
-            // One whose own restart ended meanwhile may have started on the new build. A late one
-            // that still doesn't start is as it was before.
-            let rest = running.iter().skip(halt.restarted).map(|(a, _)| (a, false));
-            for (agent, late) in rest.chain(late.iter().map(|a| (a, true))) {
-                match needs(host, agent, &from_commit) {
-                    Some(true) => {}
-                    Some(false) => continue,
-                    None => {
-                        left.push(format!("{} didn't say which build it runs", agent.name));
-                        continue;
+            let ran = running.iter().map(|(agent, _)| (agent, false));
+            let all = ran.chain(late.iter().map(|agent| (agent, true)));
+            for (at, (agent, late)) in all.enumerate() {
+                // The rest still run the old build, unless a restart of their own put them on the
+                // new one. One that never answers may hang because of a build that failed; else it
+                // may be at work on the old one.
+                if at >= halt.restarted {
+                    match needs(host, agent, &from_commit) {
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None if !halt.busy => {}
+                        None => {
+                            left.push(format!("{} didn't say which build it runs", agent.name));
+                            continue;
+                        }
                     }
                 }
                 let down = || matches!(host.live(agent), Live::Down);
@@ -604,6 +603,7 @@ fn update(host: &dyn Host) -> Done {
                     Err(halt) if halt.busy => {
                         left.push(format!("{}, so it was left on {tag}", halt.why));
                     }
+                    // A late one that still doesn't start is as it was before.
                     Err(halt) if !(late && was_down && down()) => return Err(halt.why),
                     _ => {}
                 }
@@ -1133,8 +1133,9 @@ mod tests {
         /// Whether a second agent starts a turn once the new build is installed, and the first
         /// one when the old build is back.
         busy_neighbour: bool,
-        /// What that second agent does once the old build is back: "silent", or "on the new
-        /// build" with a turn that doesn't end, instead of being idle.
+        /// What happens once the old build is back, instead of that second agent being idle: it is
+        /// "silent" until restarted, or "on the new build" with a turn that doesn't end, or its
+        /// "sense" is on that build; or the "first" agent has a turn that doesn't end.
         then: Option<&'static str>,
         /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
         /// it and then `up --foreground`.
@@ -1250,10 +1251,14 @@ mod tests {
                 if then == Some("silent") {
                     return Live::Unsure("timed out".into());
                 }
-                let turns = usize::from(*self.installed.borrow() != OLD || then.is_some());
-                let on = if then.is_some() { NEW } else { OLD };
+                let stays = then == Some("on the new build");
+                let turns = usize::from(*self.installed.borrow() != OLD || stays);
+                let commit = |new| format!("commit-of-{}", if new { NEW } else { OLD });
                 return Live::Up(json!({"active_turns": vec![json!({}); turns],
-                    "last_inbound_ms": null, "engine": {"commit": format!("commit-of-{on}")}}));
+                    "last_inbound_ms": null, "engine": {"commit": commit(stays)},
+                    "installed_engine": {"commit": self.installed().unwrap().1},
+                    "senses": {"senses": [{"id": "teams", "connected": true,
+                        "health": {"commit": commit(then == Some("sense"))}}]}}));
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
             if twin_at.is_some_and(|at| self.now.get() < at) {
@@ -1298,7 +1303,8 @@ mod tests {
             self.step("put back");
             *self.installed.borrow_mut() = OLD;
             if self.busy_neighbour {
-                *self.turns.borrow_mut() = vec![1, 1, 0];
+                let ends = self.then != Some("first");
+                *self.turns.borrow_mut() = if ends { vec![1, 1, 0] } else { vec![1] };
             }
             Ok(())
         }
@@ -1763,9 +1769,14 @@ mod tests {
 
     #[test]
     fn a_busy_agent_that_cannot_be_put_back_does_not_make_the_release_a_failed_one() {
-        for (then, says) in [
-            ("silent", "neighbour didn't say which build it runs"),
-            ("on the new build", "so it was left on v2-alpha.48"),
+        for (then, says, steps) in [
+            ("silent", "neighbour didn't say which build it runs", 4),
+            ("on the new build", "hour, so it was left on v2-alpha.48", 4),
+            (
+                "first",
+                "slugger kept running a turn for an hour, so it was",
+                3,
+            ),
         ] {
             let mut world = World::new(true);
             world.busy_neighbour = true;
@@ -1776,7 +1787,22 @@ mod tests {
             };
             assert!(why.contains(says), "{why}");
             assert!(world.state().failed.is_none(), "{then}");
-            assert_eq!(world.steps.borrow().len(), 4, "only the first agent");
+            assert_eq!(world.steps.borrow().len(), steps, "{then}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_restarts_an_agent_that_hangs_or_has_a_sense_on_the_failed_build() {
+        for (then, restarts) in [("silent", 3), ("sense", 3), ("idle", 2)] {
+            let mut world = World::new(false);
+            world.busy_neighbour = true;
+            world.may_cut = true;
+            world.then = Some(then);
+            let done = run(&world);
+            assert!(matches!(done, Done::RolledBack { .. }), "{then}: {done:?}");
+            let steps = world.steps.borrow();
+            let count = steps.iter().filter(|s| s.starts_with("restart")).count();
+            assert_eq!(count, restarts, "{then}");
         }
     }
 
