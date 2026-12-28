@@ -5808,7 +5808,9 @@ impl Daemon {
     /// haven't spoken. A friends from before 0.1.0-alpha.68 has no way to hear it without raising
     /// strangers' trust, so it isn't told.
     fn tell_roster(&self, req: &TurnRequest, room: &str) {
-        let Some(args) = friends_living::roster(req, room) else {
+        use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+        let friends = BundleFriends::new(self.bundle().root()).records();
+        let Some(args) = friends_living::roster(req, room, &friends) else {
             return;
         };
         let replaces = self.mcp_tools.listed_tools().iter().any(|tool| {

@@ -2860,11 +2860,22 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
         200
     );
 
+    let joined = json!({"type": "new-message", "data": {
+        "guid":"m6", "text":"hi", "handle":{"address":"new@example.test"},
+        "chats":[{"guid":"any;+;trip", "participants": []}],
+    }});
+    assert_eq!(
+        webhook
+            .handle(Some("s"), joined.to_string().as_bytes())
+            .status,
+        200
+    );
+
     let lookups = lookups.lock().unwrap().clone();
     assert_eq!(
         lookups.len(),
-        2,
-        "one lookup per group, cached: {lookups:?}"
+        3,
+        "one lookup per group, cached until someone new writes: {lookups:?}"
     );
     assert!(lookups[0].contains("with=participants"), "{lookups:?}");
     let forwarded = sink.0.lock().unwrap().clone();
@@ -2883,6 +2894,7 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     assert_eq!(meta[3]["is_group"], false);
     assert_eq!(meta[4]["participant_count"], 3);
     assert_eq!(meta[4]["participants"][2], "new@example.test");
+    assert_eq!(meta[5]["participants"][2], "new@example.test");
     let failed: Vec<_> = telemetry
         .events()
         .into_iter()

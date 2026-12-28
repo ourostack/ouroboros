@@ -11,6 +11,7 @@
 //! server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
+use ouro_sense_host::friends::FriendRecord;
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
@@ -298,16 +299,31 @@ pub fn outbound_observation(
 }
 
 /// `upsert_group`'s arguments for everyone in the group `req` came from. Only iMessage says who is in
-/// a group; an empty list means it couldn't say.
-pub fn roster(req: &TurnRequest, room: &str) -> Option<Value> {
+/// a group; an empty list means it couldn't say. friends finds someone only by the exact handle on
+/// their record, so a friend goes by that one. If a friend's record has none it can look up, there is
+/// no roster, because friends would call them a stranger.
+pub fn roster(req: &TurnRequest, room: &str, friends: &[FriendRecord]) -> Option<Value> {
+    const PROVIDER: &str = "imessage-handle";
     let people = &req.group.as_ref()?.participants;
     if req.reply_to.as_ref()?.sense != "imessage" || people.is_empty() {
         return None;
     }
     let people: Vec<Value> = people
         .iter()
-        .map(|p| json!({ "provider": "imessage-handle", "externalId": p.handle }))
-        .collect();
+        .map(|p| {
+            let handle = match &p.friend {
+                None => &p.handle,
+                Some((_, id)) => {
+                    let known = friends.iter().find(|f| f.id == *id)?.external_ids.iter();
+                    let mut known = known.filter(|e| e.provider == PROVIDER);
+                    &known
+                        .find(|e| e.matches("imessage", &p.handle, None))?
+                        .external_id
+                }
+            };
+            Some(json!({ "provider": PROVIDER, "externalId": handle }))
+        })
+        .collect::<Option<_>>()?;
     Some(json!({ "groupExternalId": room, "participants": people, "replaceMembers": true }))
 }
 

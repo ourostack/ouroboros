@@ -1120,13 +1120,22 @@ fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
     host.shutdown();
 }
 
-/// friends knew only who had spoken in a group (friends#1087).
+/// friends knew only who had spoken in a group (friends#1087). It looks a friend up by the exact
+/// handle on their record, and would call one it can't find a stranger.
 #[test]
 fn friends_hears_who_is_in_a_group_before_its_picture() {
-    for old in [false, true] {
+    let kept = "+1 (555) 010-0100";
+    for (old, provider, hears) in [
+        (false, "imessage-handle", true),
+        (false, "bluebubbles", false),
+        (true, "imessage-handle", false),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = chat_bundle(dir.path());
         listened(&root);
+        let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
+            "externalIds": [{"provider": provider, "externalId": kept}]});
+        std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
         if old {
             std::fs::write(root.join("old-friends"), "").unwrap();
         }
@@ -1143,8 +1152,8 @@ fn friends_hears_who_is_in_a_group_before_its_picture() {
         let told = told.map(|t| serde_json::from_slice::<Value>(&t).unwrap());
         let person = |handle| json!({"provider": "imessage-handle", "externalId": handle});
         let everyone = json!({"groupExternalId": "imessage:club", "replaceMembers": true,
-            "participants": [person(SAM), person(JO)]});
-        assert_eq!(told, (!old).then_some(everyone));
+            "participants": [person(kept), person(JO)]});
+        assert_eq!(told, hears.then_some(everyone), "{provider}, old: {old}");
         sense.shutdown();
         host.shutdown();
     }

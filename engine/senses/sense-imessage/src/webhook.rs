@@ -381,7 +381,7 @@ impl Webhook {
         if known || meta.get("is_group").and_then(Value::as_bool) != Some(true) {
             return;
         }
-        let Some(info) = self.chat_info(&params.conversation_id) else {
+        let Some(info) = self.chat_info(&params.conversation_id, &params.sender_external_id) else {
             return;
         };
         if let Some(meta) = params.transport_meta.as_object_mut() {
@@ -395,11 +395,13 @@ impl Webhook {
         }
     }
 
-    fn chat_info(&self, chat_guid: &str) -> Option<ChatInfo> {
+    /// The chat's members and name, asked for again when `sender` isn't among those kept.
+    fn chat_info(&self, chat_guid: &str, sender: &str) -> Option<ChatInfo> {
         let now = now_ms();
         let fresh = |at: u64| now.saturating_sub(at) < CHAT_INFO_TTL_MS;
         if let Some((at, info)) = lock(&self.chats).get(chat_guid)
             && fresh(*at)
+            && info.participants.iter().any(|p| p == sender)
         {
             return Some(info.clone());
         }
@@ -423,7 +425,9 @@ impl Webhook {
                     TelemetryEvent::new("sense_imessage", "chat_info_failed", Level::Warn, now)
                         .attr("error", e.message),
                 );
-                None
+                let chats = lock(&self.chats);
+                let kept = chats.get(chat_guid).filter(|(at, _)| fresh(*at));
+                kept.map(|(_, info)| info.clone())
             }
         }
     }
