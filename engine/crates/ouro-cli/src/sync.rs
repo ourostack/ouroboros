@@ -306,9 +306,13 @@ impl Repo<'_> {
         let changed = self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?;
         let mut maybe = self.list(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
         maybe.extend(changed.iter().cloned());
-        for path in self.find_unfinished(&maybe).keys() {
+        let waiting = self.find_unfinished(&maybe);
+        for path in waiting.keys() {
             add.push(format!(":(exclude,literal){path}"));
         }
+        // Only added to until the commit is made: one tried again, now or in a later pass, still
+        // has to know when a deletion was first seen.
+        self.unfinished.borrow_mut().extend(waiting);
         for path in changed {
             // Listed as a folder: a git repository of its own, of which git would keep a link.
             let nested = path.ends_with('/');
@@ -383,7 +387,6 @@ impl Repo<'_> {
             }
         }
         let unstaged = unstage.len() - paths;
-        self.unfinished.replace(unfinished);
         if self.git(&["write-tree"])? != tree {
             return Err("the staged files changed during sync; check `git status`".into());
         }
@@ -405,6 +408,7 @@ impl Repo<'_> {
             tree = kept;
         }
         if staged.len() == unstaged {
+            self.unfinished.replace(unfinished);
             return Ok(left_out);
         }
         // Bind the tree to the parent we inspected. `git commit` would choose its own, possibly
@@ -417,6 +421,7 @@ impl Repo<'_> {
         let commit = self.git(&args)?;
         self.ready()?;
         let Err(why) = self.git(&["update-ref", &branch, &commit, &before]) else {
+            self.unfinished.replace(unfinished);
             return Ok(left_out);
         };
         let Some(now) = self.moved_head(&before)? else {
@@ -1693,6 +1698,23 @@ exec git "$@"
             w.sh("echo daemon > twin.ouro/arc.md");
             assert!(w.sync(), "{:?}", w.line());
             assert_saves_synced(&w, "writer\nwriter");
+        }
+
+        #[test]
+        fn a_deletion_that_waited_long_enough_leaves_though_the_commit_is_tried_again() {
+            let Some(w) = saved_during_the_commit(1) else {
+                return;
+            };
+            w.sh("cd twin.ouro && echo x > gone.py && git add gone.py
+                  git -c user.name=o -c user.email=o@x commit -qm first
+                  git push -q origin HEAD:main && rm gone.py");
+            fs::create_dir_all(w.bundle().join("state")).unwrap();
+            let seen = json!({"unfinished": {"gone.py": 1}});
+            fs::write(record_path(&w.bundle()), seen.to_string()).unwrap();
+            assert!(w.sync(), "{:?}", w.line());
+            let main = w.sh("git -C remote.git ls-tree --name-only main");
+            assert!(!main.contains("gone.py"), "{main}");
+            assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
         }
 
         #[test]
