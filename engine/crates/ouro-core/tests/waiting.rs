@@ -565,6 +565,49 @@ fn a_rest_that_also_does_something_still_runs_after_a_reply() {
 }
 
 #[test]
+fn a_second_look_that_adds_nothing_leaves_nothing_in_the_conversation() {
+    let looked = |history: &[Message]| history.iter().any(|m| m.text().contains(LOOK_AGAIN));
+    let failed = || Err(ModelError::Invalid("down".into()));
+    for end in [
+        Ok(calls("", &[rest("r")])),
+        Ok(says("NO_REPLY")),
+        Ok(says("Yes.")),
+        failed(),
+    ] {
+        let (text, history, ..) = Look::new(vec![Ok(says("Yes.")), end]).run();
+        assert_eq!(text, "Yes.");
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(finished_reply(&history), Some(text));
+    }
+    // A put-off rest leaves only the one that ran, with what it did.
+    let react = (
+        "r2",
+        "rest",
+        json!({"reason": "answered", "react": "heart"}),
+    );
+    let steps = vec![Ok(calls("", &[rest("r1")])), Ok(calls("", &[react]))];
+    let (_, history, ran, _) = Look::new(steps).run();
+    assert_eq!((history.len(), ran), (3, vec!["r2".to_string()]));
+    assert_eq!(history[1].tool_uses()[0].0, "r2");
+    // One that did something stays, as does a rest beside a call that ran.
+    for steps in [
+        vec![
+            Ok(says("Yes.")),
+            Ok(calls("", &[shell("save")])),
+            Ok(calls("", &[rest("r")])),
+        ],
+        vec![
+            Ok(calls("", &[shell("save"), rest("r1")])),
+            Ok(calls("", &[rest("r2")])),
+        ],
+    ] {
+        let (_, history, ran, _) = Look::new(steps).run();
+        assert!(looked(&history), "{history:?}");
+        assert!(ran.contains(&"save".to_string()));
+    }
+}
+
+#[test]
 fn a_rest_waits_for_one_second_look() {
     let steps = vec![
         Ok(calls("", &[word("w", false), rest("r1")])),
@@ -723,7 +766,7 @@ fn a_failed_second_look_changes_nothing() {
 fn a_restart_during_the_second_look_keeps_the_reply() {
     let (_, mut history, ..) = Look::new(vec![
         Ok(says("The van is back at 10.")),
-        Ok(says("NO_REPLY")),
+        Ok(says("Marek comes Friday.")),
     ])
     .run();
     // Stopped before the second look's answer was saved.

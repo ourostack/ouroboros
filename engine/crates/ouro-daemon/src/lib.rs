@@ -1340,6 +1340,7 @@ fn spoken_text(message: &Message) -> String {
             _ => None,
         })
         .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
+        .filter(|text| message.role != Role::User || !ouro_core::waiting::is_line(text))
         .collect::<Vec<_>>()
         // Each of a user turn's blocks is a message of its own.
         .join(if message.role == Role::User { "\n" } else { "" })
