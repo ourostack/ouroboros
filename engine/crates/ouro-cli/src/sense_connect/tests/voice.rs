@@ -102,7 +102,13 @@ impl Phones {
     }
 
     fn connect(&self, given: &str, line: &Line) -> (&'static str, String) {
-        let (state, said) = self.mac.set_up(&VOICE, |here| here.voice(given, line));
+        let (state, said) = self.mac.set_up(&VOICE, |here| {
+            let here = Connect {
+                asked: line.flags(),
+                ..*here
+            };
+            here.voice(given, line)
+        });
         for secret in [AUTH, KEY] {
             assert!(!said.contains(secret), "{said}");
         }
@@ -237,6 +243,12 @@ fn a_number_that_rings_elsewhere_is_only_taken_when_named() {
     };
     let (_, said) = phones.connect(&both(), &named("+15559999999"));
     assert!(said.contains("no number +15559999999"), "{said}");
+    let out: Value = serde_json::from_str(&said).unwrap();
+    let fix = out["error"]["fix"].as_str().unwrap();
+    assert_eq!(fix.matches("--number").count(), 1, "{fix}");
+    assert!(!fix.contains("+1555"), "{fix}");
+    assert!(!fix.contains("ouro connect") && !fix.contains('<'), "{fix}");
+    assert!(fix.contains("stop ringing"), "{fix}");
     phones.mac.untouched();
 
     let (state, said) = phones.connect(&both(), &named("+1 (555) 000-0002"));
@@ -255,6 +267,141 @@ fn a_number_that_rings_elsewhere_is_only_taken_when_named() {
             .unwrap()
             .contains("shop")
     );
+}
+
+#[test]
+fn a_wrong_number_can_be_replaced_by_the_accounts_free_number() {
+    let phones = Phones::new(vec![
+        number(1, json!({})),
+        number(2, json!({"trunk_sid": "TK2"})),
+    ]);
+    let listen = free();
+    let wrong = Line {
+        number: Some("+15559999999"),
+        voice: Some("marin"),
+        ..line(&listen)
+    };
+    let port = listen.parse::<SocketAddr>().unwrap().port();
+    let (state, said) = phones.connect(&both(), &wrong);
+    assert_eq!(state, "failed");
+    phones.mac.untouched();
+    let out: Value = serde_json::from_str(&said).unwrap();
+    let fix = out["error"]["fix"].as_str().unwrap();
+    let retry = fix.split('`').nth(1).unwrap();
+    assert_eq!(
+        retry,
+        format!(
+            "ouro connect voice --agent ada --account-sid {SID} --public-url {PUBLIC} --port {port} --voice marin --number +15550000001 --api-key-file /dev/stdin"
+        )
+    );
+    let replacement = retry
+        .split_once("--number ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let corrected = Line {
+        number: Some(replacement),
+        ..wrong
+    };
+    assert_eq!(phones.connect(&both(), &corrected).0, "done");
+    assert_eq!(phones.now(0)["voice_url"], ANSWER);
+    assert_eq!(phones.now(1)["trunk_sid"], "TK2");
+
+    *phones.numbers.lock().unwrap() = vec![number(3, json!({}))];
+    let (_, said) = phones.connect("", &wrong);
+    assert!(said.contains("--number +15550000003`"), "{said}");
+    assert!(!said.contains("--api-key-file"), "{said}");
+}
+
+#[test]
+fn the_caller_chooses_between_runnable_retries_for_free_numbers_only() {
+    let phones = Phones::new(vec![
+        number(1, json!({})),
+        number(2, json!({"trunk_sid": "TK2"})),
+        number(
+            3,
+            json!({"voice_url": "https://demo.twilio.com/welcome/voice/"}),
+        ),
+        number(4, json!({"capabilities": {"voice": false}})),
+    ]);
+    let listen = free();
+    for number in [Some("+15559999999"), None] {
+        let wrong = Line {
+            number,
+            ..line(&listen)
+        };
+        let (state, said) = phones.connect(&both(), &wrong);
+        assert_eq!(state, "failed");
+        let out: Value = serde_json::from_str(&said).unwrap();
+        let fix = out["error"]["fix"].as_str().unwrap();
+        let commands: Vec<_> = fix.split('`').filter(|s| s.starts_with("ouro ")).collect();
+        assert_eq!(commands.len(), 2, "{fix}");
+        for (command, choice) in commands.iter().zip(["+15550000001", "+15550000003"]) {
+            assert!(
+                command.contains(&format!("--number {choice} ")),
+                "{command}"
+            );
+            assert_eq!(command.matches("--number").count(), 1, "{command}");
+            assert!(command.ends_with("--api-key-file /dev/stdin"), "{command}");
+            assert!(!command.contains(['<', '>']), "{command}");
+        }
+        phones.mac.untouched();
+        assert_eq!(phones.now(0)["voice_url"], "");
+        assert_eq!(phones.now(1)["trunk_sid"], "TK2");
+        assert!(
+            phones.now(2)["voice_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://demo.twilio.com/")
+        );
+    }
+}
+
+struct CannotSave(&'static str);
+
+impl KeychainBackend for CannotSave {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Err(self.0.into())
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn backend_name(&self) -> &'static str {
+        "macos-keychain"
+    }
+}
+
+#[test]
+fn a_missing_default_keychain_is_not_a_locked_keychain() {
+    use ouro_core::macos_keychain as mac;
+    for reason in [mac::NO_DEFAULT, mac::MISSING_FILE, "it is locked"] {
+        let phones = Phones::new(vec![number(1, json!({}))]);
+        let (state, said) = phones.mac.set_up(&VOICE, |here| {
+            let here = Connect {
+                keychain: &CannotSave(reason),
+                asked: String::new(),
+                ..*here
+            };
+            here.voice(&both(), &line(&free()))
+        });
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains(reason), "{said}");
+        let locked = reason == "it is locked";
+        assert_eq!(said.contains(mac::CHOOSE_DEFAULT), !locked, "{said}");
+        assert_eq!(said.contains("unlock the login keychain"), locked, "{said}");
+        let out: Value = serde_json::from_str(&said).unwrap();
+        if !locked {
+            assert_eq!(out["error"]["repair"]["actor"], "human-required");
+            assert_eq!(out["error"]["repair"]["action"], mac::CHOOSE_DEFAULT);
+        }
+        phones.mac.untouched();
+        assert_eq!(phones.now(0)["voice_url"], "");
+    }
 }
 
 #[test]
@@ -330,7 +477,8 @@ fn an_address_v1_agents_shared_comes_second() {
     let unclear = Phones::new(vec![rings(1, shared), rings(2, shared)]);
     let (_, said) = unclear.connect(&given, &line(&free()));
     assert!(said.contains("isn't clear"), "{said}");
-    assert!(said.contains("--api-key-file <path> --number"), "{said}");
+    assert!(said.contains("--number"), "{said}");
+    assert!(!said.contains("<one of them>"), "{said}");
     unclear.mac.untouched();
 }
 

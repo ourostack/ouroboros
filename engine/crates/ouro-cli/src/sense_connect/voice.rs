@@ -4,6 +4,7 @@
 use super::*;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ouro_daemon::credentials::CredentialError;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
@@ -51,6 +52,26 @@ pub(crate) struct Line<'a> {
     pub voice: Option<&'a str>,
 }
 
+impl Line<'_> {
+    pub(super) fn flags(&self) -> String {
+        let mut asked = String::new();
+        let port = self.listen.parse::<SocketAddr>().ok();
+        let port = port.map(|at| at.port().to_string());
+        for (flag, value) in [
+            ("--account-sid", self.account),
+            ("--public-url", self.public),
+            ("--port", port.as_deref()),
+            ("--number", self.number),
+            ("--voice", self.voice),
+        ] {
+            if let Some(value) = value {
+                asked = format!("{asked} {flag} {}", shell_word(value));
+            }
+        }
+        asked
+    }
+}
+
 /// Lets people phone the agent. `given` is JSON with `twilioToken` and `openaiKey`, each empty or
 /// left out for the one saved here; `v1`, the same two from v1, for when none is saved; and `was`,
 /// the addresses v1 answered this agent's calls at, its own before the one agents shared.
@@ -59,22 +80,7 @@ pub(crate) fn voice(
     given: Result<impl AsRef<str>, String>,
     line: &Line,
 ) -> ExecResult {
-    let mut asked = String::new();
-    let port = line.listen.parse::<SocketAddr>().ok();
-    let port = port.map(|at| at.port().to_string());
-    let flags = [
-        ("--account-sid", line.account),
-        ("--public-url", line.public),
-        ("--port", port.as_deref()),
-        ("--number", line.number),
-        ("--voice", line.voice),
-    ];
-    for (flag, value) in flags {
-        if let Some(value) = value {
-            asked = format!("{asked} {flag} {}", shell_word(value));
-        }
-    }
-    set_up(daemon, &VOICE, asked, |here| match given {
+    set_up(daemon, &VOICE, line.flags(), |here| match given {
         Ok(given) => here.voice(given.as_ref().trim(), line),
         Err(problem) => Err((problem, here.again())),
     })
@@ -329,14 +335,7 @@ impl Connect<'_> {
                 left.join(" or ")
             ),
         };
-        let new = anew.then_some(" --api-key-file <path>");
-        let mut numbers = self.numbers(
-            &all,
-            line.number,
-            &own,
-            &words(&given["was"]),
-            new.unwrap_or_default(),
-        )?;
+        let mut numbers = self.numbers(&all, line, &own, &words(&given["was"]), anew)?;
         // One that only rings the address given now may be another agent's, if that is mistyped.
         let settled = |n: &&Number| line.number.is_some() || !n.leads_to(&answer) || own.knows(n);
         let settled = numbers[..1].iter().filter(settled);
@@ -395,12 +394,28 @@ impl Connect<'_> {
         };
         note(&halfway, again.clone()).map_err(unchanged)?;
         for (item, value) in [(TWILIO_ACCOUNT, &token), (OPENAI_ACCOUNT, &key)] {
-            self.save(&service, item, value).map_err(|e| {
-                (
-                    format!("the login keychain can't be used, so the Twilio token and OpenAI key are not both saved: {e}"),
+            if let Err(e) = self.save(&service, item, value) {
+                let error = CredentialError::Backend {
+                    backend: self.keychain.backend_name(),
+                    detail: e.clone(),
+                };
+                if let Some((why, fix)) = error.macos_save_repair() {
+                    let mut out = self.refusal((
+                        format!("couldn't confirm both the Twilio token and OpenAI key were saved: {why}"),
+                        fix.into(),
+                    ));
+                    if let Some(error) = out.error.as_mut() {
+                        error.actor = Some("human-required".into());
+                    }
+                    return Ok(reply(out, String::new()));
+                }
+                return Err((
+                    format!(
+                        "the login keychain can't be used, so the Twilio token and OpenAI key are not both saved: {e}"
+                    ),
                     format!("unlock the login keychain, then {}", self.give_again()),
-                )
-            })?;
+                ));
+            }
         }
         let half = |problem: String| {
             (
@@ -573,11 +588,12 @@ impl Connect<'_> {
     fn numbers<'v>(
         &self,
         all: &'v Value,
-        asked: Option<&str>,
+        line: &Line,
         own: &Own,
         was: &[String],
-        keys: &str,
+        anew: bool,
     ) -> Result<Vec<Number<'v>>, Stop> {
+        let asked = line.number;
         let all = all["incoming_phone_numbers"].as_array();
         let mut all: Vec<Number> = all.into_iter().flatten().map(Number).collect();
         all.retain(|n| n.0["capabilities"]["voice"] == true);
@@ -612,15 +628,44 @@ impl Connect<'_> {
                 }
                 None => "which number people should call isn't clear".into(),
             };
-            return Err((
-                format!("{problem}; nothing was changed. It has {list}"),
+            let problem = format!("{problem}; nothing was changed. It has {list}");
+            let flags = Line {
+                number: None,
+                ..*line
+            }
+            .flags();
+            let retry = format!("{}{flags}", self.command());
+            let keys = if anew {
+                " --api-key-file /dev/stdin"
+            } else {
+                ""
+            };
+            // Never put a number that rings elsewhere into a command someone may paste.
+            let choices: Vec<_> = all
+                .iter()
+                .filter(|n| n.rings().is_none())
+                .map(|n| format!("`{retry} --number {}{keys}`", shell_word(n.name())))
+                .collect();
+            let fix = if choices.is_empty() {
                 format!(
-                    "run `{}{}{keys} --number <one of them>`; a number that rings somewhere else then rings `{}` instead",
-                    self.command(),
-                    self.asked,
+                    "no number is free. To move one to `{}`, run your command again with just that number after --number. It will stop ringing its current destination",
                     self.agent
-                ),
-            ));
+                )
+            } else {
+                let how = if anew {
+                    "pipe the Twilio auth token and OpenAI key, one per line, into"
+                } else {
+                    "run"
+                };
+                match choices.as_slice() {
+                    [one] => format!("to use the free number, {how} {one}"),
+                    _ => format!(
+                        "choose a free number and {how} just one command: {}",
+                        choices.join(" or ")
+                    ),
+                }
+            };
+            return Err((problem, fix));
         };
         let mut numbers = vec![all.swap_remove(pick)];
         // Naming one leaves alone those a run that stopped halfway had only picked.

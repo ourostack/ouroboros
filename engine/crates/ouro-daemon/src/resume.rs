@@ -523,6 +523,24 @@ mod tests {
     }
 
     #[test]
+    fn a_message_another_copy_handed_to_a_turn_is_not_called_delivered() {
+        let (_dir, store) = store();
+        let send = json!({"sense": "teams", "conversation_id": "sam", "text": "On my way"});
+        let key = tools::sent_key("desk", "call_0", &send).unwrap();
+        let handed = json!({"handed": true, "sense": "teams", "conversation_id": "sam",
+            "via": "mini", "external_message_id": null});
+        store.record_sent_elsewhere(&key, &handed, 1).unwrap();
+        let mut history = vec![
+            opening("book it", "k"),
+            call("call_0", "send_message", send),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert!(delivered(&history, "k").is_empty(), "{:?}", history[2]);
+        let result = serde_json::to_string(&history[2].content[0]).unwrap();
+        assert!(result.contains("handed"), "{result}");
+    }
+
+    #[test]
     fn an_identical_call_in_another_step_cannot_borrow_an_imessage_receipt() {
         let (_dir, store) = store();
         let send = json!({"sense":"imessage","conversation_id":"sam","text":"Here"});

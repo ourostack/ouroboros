@@ -338,7 +338,7 @@ fn schedule_task_refuses_an_event_monitor_it_cannot_keep() {
     );
     let (body, is_error) = w.call(
         "schedule_task",
-        json!({"title": "t", "prompt": "p", "on_event": "("}),
+        json!({"title": "t", "prompt": "p", "on_event": "(", "in_minutes": 0, "every_minutes": 0}),
     );
     assert!(
         is_error && body.to_string().contains("`on_event` is not a regex"),

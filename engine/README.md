@@ -101,6 +101,8 @@ Every `ouro-v2 update`, including one that finds nothing new to install, ends by
 
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
 
+After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready.
+
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
@@ -232,6 +234,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
 
+When a turn changes machines, the copy checks both the original send and the key it would have used to send for the other machine. An outstanding call is not permission to try a message already attempted here. If the records disagree, the key was used for a different message, or an earlier attempt has no receipt, check the chat with `peek_session` before sending again. The 20-hour window is for new calls with the same words; it does not settle the original call.
+
 `voice_call` goes the same way: the machine with the voice sense phones, and the call's session is there. It writes each call down before it dials, so a repeat of one brings its result and never rings twice, even after a restart. The answer says "Nobody was called" only when that is certain. A pause stops messages, not phone calls, on every machine.
 
 `cancel_scheduled_task` goes the same way for a watch another machine runs: that machine stops the job, and the answer says so. When it can't be reached, the watch isn't cancelled and the answer says which machine it may still be running on. A watch this machine has no record of is found through the other machines' notes, or by asking them. `list_scheduled_tasks` lists the other machines' watches too, as `watching`, or `ended` once that machine's notes no longer list one that was copied here, or `unknown` while that can't be told.
@@ -273,9 +277,11 @@ The other copies fetch the new key within about 20 minutes. Until then `ouro-v2 
 
 #### Teams on several copies
 
-A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. An agent with one copy that is not set up for handoffs has no such line. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and another live copy is ready for a handoff for the same bot.
+A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. An agent with one copy that is not set up for handoffs has no such line unless launchd there has a tunnel job loaded (below) or its setup file is there but refused. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and either another live copy is ready for a handoff for the same bot or no other copy is set up for that bot. It is never green while another copy's note can't be read, since that copy may offer the same address, nor while a live copy's machine has a tunnel job loaded or its launchd can't be asked, since such a job may move the bot. A copy set up for another bot doesn't count here: a tunnel job there is taken to be that bot's, and the line says so. The copies need the bundle to sync, even for one machine: without it there is no such line.
 
 A holder counts as lost only on proof. Its address must fail outright 3 looks in a row, 30 seconds apart: its name doesn't resolve, nothing takes the connection, or the tunnel in front of it says its machine is gone. The copy that sees this must prove its own address, read the bot and hear the other copies, the holder must not be heard proving its own address, and no other copy may reach it. A timeout, a silent copy or a copy's note is never proof. Doctor then names the copy first in the copies' order that is ready to take Teams for that bot. In the simulation a dead holder is found lost 3 minutes after its last note; on real machines the reads and answers add their own time.
+
+**One stable address with one copy behind it** is supported: set up one machine as below and point the bot at its address. The line is green while that copy holds the bot and proves its address, and says no copy can take Teams over if it goes down. If two copies offer the address the bot points at, nobody can tell which one gets a message, and the line says so; a second copy needs an address of its own (ourostack/ouroboros#2996).
 
 **No copy moves the bot.** The interfaces that could move it document no conditional write: the Bot Service API's `Bots_Update` (2022-09-15) takes no `If-Match`, and `az bot update` reads the bot and then writes it whole, so a move could undo another made in between. Pointing the bot at the copy doctor names stays a person's decision, and automatic failover waits for a conditional write (ourostack/ouroboros#2996).
 
@@ -291,7 +297,15 @@ A holder counts as lost only on proof. Its address must fail outright 3 looks in
 
 It must be a regular file, in a folder, both owned by you and writable by nobody else; on Windows it isn't trusted yet. The machine's Azure CLI must be signed in to read the bot (`az bot show`), and the address must reach this machine's sense-teams: a copy proves it by sending a fresh nonce through it and finding the nonce in sense-teams' loopback `/health`, so sense-teams must be a build that reports probe nonces. The copies' notes carry digests of the addresses and the app id, never the addresses or Azure names.
 
-**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why.
+**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why. When no copy is set up yet and launchd on a live copy's machine has that job loaded, the `teams bot` line says so. A loaded job shows v1 can point the bot from there, not that the bot points there now or that Teams works; the `teams` line checks sense-teams. To move such a machine to the copies, leave v1's job as it is while you prepare, in this order:
+
+1. Give the machine a stable public address that reaches its sense-teams. v1's quick tunnel gets a new address each time it starts, so it can't be that address.
+2. Its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` with that address. The copy still can't report ready while v1's job is loaded, but it checks the address anyway, and the `teams bot` line says whether the address reaches sense-teams.
+3. Cut over in one sitting: point the bot at the stable address, check that a message arrives through it, then retire v1's job, once you know it moves this bot and not another agent's on the same machine. Only then does the copy report ready.
+
+The cutover isn't seamless. Messages sent while the bot is switched can be missed. Stopping the job first takes Teams down while the bot still points at its tunnel, and until the job is retired it may point the bot back at its own tunnel when it restarts.
+
+The line follows a move only for a copy set up for the same bot as the copy that read the bot, and only when that read has the bot on the moving copy or on no copy of that bot. A read that failed, a bot pointing at something that isn't a Teams address, an address two copies offer, a setup file that is refused, another copy's note that can't be read, or a setup that changed since the read is shown as such, never as a move in progress or as ready.
 
 **Not proved live yet**: no real bot, tunnel or second machine has run this. The tests use a made-up registration and made-up addresses.
 

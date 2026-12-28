@@ -153,10 +153,13 @@ impl ShellTools {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
-        let cwd = match a.get("cwd").and_then(Value::as_str) {
+        let named = a.get("cwd").and_then(Value::as_str);
+        let cwd = match named.filter(|c| !c.trim().is_empty()) {
             Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, ctx, Access::Read)?)
                 .map_err(|e| format!("`cwd` {c}: {e}"))?,
-            None => self.place.root(ctx.trust)?,
+            None => {
+                ouro_sandbox::canonical(&self.place.root(ctx.trust)?).map_err(|e| e.to_string())?
+            }
         };
         let mut spec = self.effective_spec(ctx);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {

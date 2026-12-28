@@ -837,9 +837,13 @@ impl DaemonTools {
         let sender = required_str(input, "sender")?;
         // The mail service keeps one with every decision.
         let reason = match &input["reason"] {
-            Value::Null => "No reason given.",
-            _ => required_str(input, "reason")?,
+            Value::Null => "",
+            Value::String(reason) => reason.trim(),
+            _ => return Err("`reason` must be a string".into()),
         };
+        let reason = Some(reason)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("No reason given.");
         let (action, next) = match required_str(input, "decision")? {
             "let_in" => (
                 "allow",
@@ -1775,16 +1779,24 @@ impl DaemonTools {
             .filter(|_| whole)
             .and_then(|s| s.machine());
         let now = self.clock.now_ms();
-        if input.get("check").is_some() || input.get("accept").is_some() {
+        let text = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(id) = text("accept").or(text("check")) {
             let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
-            if !input.as_object().is_some_and(|args| args.len() == 1) {
+            let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+            let given = input.as_object().into_iter().flatten();
+            if given.filter(|(_, value)| !blank(value)).count() != 1 {
                 return Err(
                     "Send only `check` or `accept` with the offer id, separate from a new report."
                         .into(),
                 );
             }
-            let taking = input.get("accept").is_some();
-            let id = required_str(input, if taking { "accept" } else { "check" })?;
+            let taking = text("accept").is_some();
             let result = crate::nerves::friction::respond(
                 &self.bundle_root,
                 &machine,
@@ -1794,13 +1806,6 @@ impl DaemonTools {
             )?;
             return Ok(self.friction_receipt(result));
         }
-        let text = |key: &str| {
-            input
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
         let severity = text("severity")
             .map(str::to_ascii_lowercase)
@@ -2401,11 +2406,15 @@ fn phoned(to: &str, purpose: &str) -> String {
     format!("{to}\0{purpose}")
 }
 
+/// What the `voice_call` with `input` does, as its key and its journal digest it.
+pub(crate) fn phoned_by(input: &Value) -> String {
+    let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
+    phoned(word("to"), word("purpose"))
+}
+
 /// The key a `voice_call` made for another machine is journaled under.
 pub(crate) fn phone_key(session_id: &str, call_id: &str, input: &Value) -> String {
-    let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
-    let content = phoned(word("to"), word("purpose"));
-    retry_key("voice_call", session_id, call_id.trim(), &content)
+    retry_key("voice_call", session_id, call_id.trim(), &phoned_by(input))
 }
 
 /// The key `send_message` call `call_id` sends under, its files being those `input` names by what
@@ -2508,16 +2517,9 @@ pub(crate) fn sent_receipt(
         let (Some(record), Some(sent)) = store.get_side_effect_and_payload(&key)? else {
             return Ok(None);
         };
-        let payload = &sent.payload;
-        let digest = Sha256::digest(ouro_sense_sdk::canonical_json(payload).as_bytes());
-        if record.action != ouro_sense_sdk::method::OUTBOUND
-            || record.status != ouro_arc::SideEffectStatus::Receipt
-            || record.digest != format!("{digest:x}")
-            || payload["idempotency_key"] != key
-            || payload["transport"] != IMESSAGE_SENSE
-            || payload["conversation_id"] != to.conversation_id
-            || payload["in_reply_to"] != json!(to.in_reply_to)
-            || payload["text"] != input["text"].as_str().unwrap_or_default()
+        let address = (IMESSAGE_SENSE.into(), to.conversation_id.into());
+        if record.status != ouro_arc::SideEffectStatus::Receipt
+            || !is_same_message(&record, &sent.payload, &to, &address, input)
             || record
                 .receipt
                 .as_ref()
@@ -2531,8 +2533,77 @@ pub(crate) fn sent_receipt(
     let Some(key) = sent_key(session_id, call_id, input) else {
         return Ok(None);
     };
-    let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
-    Ok(receipt.map(delivered))
+    let row = store.get_side_effect(&key)?;
+    Ok(row.and_then(|row| {
+        let receipt = row.receipt?;
+        // Another copy's says whether it delivered the message or handed it to a turn.
+        Some(match row.action == ouro_arc::SENT_ELSEWHERE {
+            true => replayed_elsewhere(receipt),
+            false => delivered(receipt),
+        })
+    }))
+}
+
+/// The receipt another copy gave, as said when it is found again.
+pub(crate) fn replayed_elsewhere(mut receipt: Value) -> String {
+    if receipt["delivered"] == true {
+        receipt["replayed"] = json!(true);
+    }
+    receipt.to_string()
+}
+
+/// Whether `key` was made for the message `input` sends. `None` when a caller chose the key, so
+/// that it says nothing of the message.
+pub(crate) fn key_is_of(key: &str, input: &Value) -> Option<bool> {
+    let (_, content) = key.strip_prefix("tool:send_message:")?.rsplit_once(':')?;
+    // The parts are joined by NULs, so one inside a part could pass for another message.
+    let parts = ["sense", "conversation_id", "in_reply_to", "text"];
+    if parts
+        .iter()
+        .any(|part| input[part].as_str().is_some_and(|v| v.contains('\0')))
+    {
+        return None;
+    }
+    let own = sent_key("", "", input)?;
+    Some(own.rsplit(':').next() == Some(content))
+}
+
+/// Whether `record`, which journaled `payload`, is of the message `input` sends `to` a
+/// destination whose transport and chat are `address` now. Its files are the caller's to compare.
+pub(crate) fn is_same_message(
+    record: &ouro_arc::SideEffectRecord,
+    payload: &Value,
+    to: &Destination<'_>,
+    address: &(String, String),
+    input: &Value,
+) -> bool {
+    let digest = Sha256::digest(ouro_sense_sdk::canonical_json(payload).as_bytes());
+    // The Control API sends to the id as it is given, prefix and all.
+    let given = input["conversation_id"].as_str().unwrap_or_default();
+    record.action == ouro_sense_sdk::method::OUTBOUND
+        && record.digest == format!("{digest:x}")
+        && payload["idempotency_key"] == record.idempotency_key
+        && payload["transport"] == address.0
+        && payload.get("thread_id").is_none_or(Value::is_null)
+        && payload.get("composed_ui").is_none_or(Value::is_null)
+        && [to.conversation_id, &address.1, given]
+            .iter()
+            .any(|chat| payload["conversation_id"] == *chat)
+        && says_the_same(payload, to, input)
+}
+
+/// Whether the message journaled as `payload` has the words of `input` and answers the same one.
+pub(crate) fn says_the_same(payload: &Value, to: &Destination<'_>, input: &Value) -> bool {
+    let text = input["text"].as_str().unwrap_or_default();
+    let went = payload["text"].as_str().unwrap_or_default();
+    // A message to another agent went with what its turn had run (see `receipts::with`).
+    let marked = to.sense == receipts::PEERS && went.contains(receipts::RAN_MARK);
+    let written = |text: &str| {
+        let words = text.split(receipts::RAN_MARK).next();
+        words.unwrap_or_default().trim_end().to_string()
+    };
+    payload["in_reply_to"] == json!(to.in_reply_to)
+        && (went == text || marked && written(went) == written(text))
 }
 
 /// What a `send_message` with `input` says when it went out before, with `receipt`.

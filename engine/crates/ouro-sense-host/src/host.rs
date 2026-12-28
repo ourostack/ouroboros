@@ -5596,6 +5596,13 @@ impl Host {
             .unwrap_or_else(|| conversation_id.into())
     }
 
+    /// The transport and the chat a message through `sense_id` for `conversation_id` goes to now.
+    pub fn goes_to(&self, sense_id: &str, conversation_id: &str) -> (String, String) {
+        let transport = self.unprompted_transport(sense_id);
+        let chat = self.address_now(&transport, conversation_id);
+        (transport, chat)
+    }
+
     /// The transport a message the agent sends unprompted through `sense_id` goes out on: the
     /// first its binding names.
     fn unprompted_transport(&self, sense_id: &str) -> String {

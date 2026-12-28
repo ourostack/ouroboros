@@ -291,10 +291,15 @@ pub struct OutboundMedia {
 }
 
 impl OutboundMedia {
+    /// What a sense knows a file by, from the SHA-256 of its content.
+    pub fn handle_of(sha256: &str) -> Option<String> {
+        Some(format!("attachment:outbound:{}", sha256.get(..16)?))
+    }
+
     /// The attachment a sense receives: the staged copy, never the agent's original path.
     pub fn attachment_ref(&self) -> AttachmentRef {
         AttachmentRef {
-            handle: format!("attachment:outbound:{}", &self.sha256[..16]),
+            handle: Self::handle_of(&self.sha256).unwrap_or_default(),
             mime: self.mime.clone(),
             bytes: self.bytes,
             name: Some(self.name.clone()),
