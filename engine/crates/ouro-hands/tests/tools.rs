@@ -586,7 +586,9 @@ fn shell_commands_get_normal_modes_but_state_stays_private() {
         let shell = ShellTools::new(work.path(), spec(), sandbox.clone(), jobs.clone());
         let checkout = work.path().join("checkout");
         let command = r#"set -e
-test "$0" = /bin/sh
+test "$0" = /bin/bash
+out='C:\data\cache running'
+test "$(echo "$out" | grep -c running)" -eq 1
 test "$#" -eq 0
 umask -S
 mkdir checkout
