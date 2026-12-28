@@ -1,8 +1,8 @@
 //! Coding tools that can do a handed-off job ([`crate::heart::hand_off`]): each is four commands
 //! under `codingTools` in `agent.json`, so the engine knows none of them by name.
 //!
-//! The commands run in the job's folder as the owner's own terminal would run them, which is why
-//! only a Family turn may use one. `start`, `say` and `stop` run in the tool call that wants them,
+//! The commands run in the job's folder with the daemon's own rights, which is why only a Family
+//! turn may use one. `start`, `say` and `stop` run in the tool call that wants them,
 //! so whoever made it hears at once when one fails. `status` runs from the scan, on a thread of
 //! its own.
 
@@ -10,9 +10,11 @@ use crate::Daemon;
 use crate::heart::hand_off;
 use crate::heart::monitors::scanning;
 use ouro_core::CancelToken;
+use ouro_core::redact::SecretRedactor;
 use ouro_hands::JobManager;
 use ouro_mind::bundle::CodingTool;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,10 +33,15 @@ const SAID_CHARS: usize = 1_500;
 pub(crate) struct Run {
     pub name: String,
     pub cwd: PathBuf,
-    /// What `start` printed; `None` until it has.
+    /// What `start` printed, or the job's id when it printed nothing; `None` until it has ended.
     pub handle: Option<String>,
     /// What `status` last printed. The job has moved when it prints something else.
     pub shown: String,
+    /// The last thing it wrote, as `status` showed it.
+    pub text: String,
+    /// The question or result it showed last, so one that is still shown isn't taken for new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Value>,
     /// How many things it has been told since it started.
     pub told: u32,
 }
@@ -46,6 +53,14 @@ pub(crate) enum Do<'a> {
     Status,
     Say(&'a str),
     Stop,
+}
+
+/// Why a command didn't do what it is for.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    pub why: String,
+    /// It was cut off, so it may have done it all the same.
+    pub cut_off: bool,
 }
 
 /// Runs the commands of the coding tools set up in one bundle.
@@ -67,8 +82,12 @@ impl Tools {
         run: &Run,
         what: Do<'_>,
         cancel: &CancelToken,
-    ) -> Result<String, String> {
-        let tool = self.find(&run.name)?;
+    ) -> Result<String, Failed> {
+        let no = |why: String| Failed {
+            why,
+            cut_off: false,
+        };
+        let tool = self.find(&run.name).map_err(no)?;
         let (which, command, text) = match what {
             Do::Start(text) => ("start", &tool.start, Some(text)),
             Do::Status => ("status", &tool.status, None),
@@ -83,7 +102,7 @@ impl Tools {
         let out = self
             .jobs
             .run_as_owner(command, &run.cwd, &session, env, cancel)
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(|e| no(failed(e.to_string())))?;
         if out.exit_code == Some(0) && !out.timed_out && !out.cancelled {
             return Ok(out.stdout);
         }
@@ -95,10 +114,29 @@ impl Tools {
         };
         let said = [out.stderr.trim(), out.stdout.trim()];
         let said = said.into_iter().find(|s| !s.is_empty());
-        Err(failed(match said {
+        let why = failed(match said {
             Some(said) => format!("{how}: {}", tail(said)),
             None => format!("{how}, and it printed nothing"),
-        }))
+        });
+        Err(Failed {
+            why,
+            cut_off: out.timed_out || out.cancelled || out.exit_code.is_none(),
+        })
+    }
+
+    /// What `status` shows of job `id`, without secrets, or why it can't be read.
+    pub(super) fn status(
+        &self,
+        id: &str,
+        run: &Run,
+        redactor: &SecretRedactor,
+        cancel: &CancelToken,
+    ) -> Result<Status, String> {
+        let printed = self.run(id, run, Do::Status, cancel);
+        printed
+            .map_err(|failed| failed.why)
+            .and_then(|printed| Status::read(&printed, redactor))
+            .map_err(|why| redactor.redact(&why))
     }
 }
 
@@ -118,9 +156,15 @@ pub(crate) struct Status {
     /// Why it stopped before it was done.
     #[serde(default)]
     pub why: Option<String>,
+    /// Which of its turns this is, when the tool can tell.
+    #[serde(default)]
+    pub turn: Option<Value>,
+    /// All that was printed.
+    #[serde(skip)]
+    pub printed: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
     Working,
@@ -129,14 +173,31 @@ pub(crate) enum State {
 }
 
 impl Status {
-    pub(super) fn read(printed: &str) -> Result<Self, String> {
-        serde_json::from_str(printed.trim()).map_err(|e| {
+    /// Secrets are hidden once it is parsed, since JSON may spell them another way.
+    fn read(printed: &str, redactor: &SecretRedactor) -> Result<Self, String> {
+        let read = serde_json::from_str(printed.trim()).and_then(|all: Value| {
+            let all = redactor.redact_value(&all);
+            let mut status: Self = serde_json::from_value(all.clone())?;
+            status.why = status.why.filter(|why| !why.trim().is_empty());
+            status.printed = all.to_string();
+            Ok(status)
+        });
+        read.map_err(|e| {
             format!(
                 "`status` must print {{\"state\": \"working\", \"asking\" or \"stopped\", \"text\": \
                  \"...\"}} ({e}), and printed: {}",
                 tail(printed.trim())
             )
         })
+    }
+
+    /// What tells this question or result from another. Without `turn`, the same words are the
+    /// same reply.
+    pub(super) fn reply(&self) -> Value {
+        match &self.turn {
+            Some(turn) => json!([self.state, turn]),
+            None => json!([self.state, self.text, self.why]),
+        }
     }
 }
 
@@ -180,12 +241,7 @@ pub(crate) fn look(
         let Some(since_ms) = since_ms else { continue };
         let (tools, redactor) = (tools.clone(), daemon.redactor());
         std::thread::spawn(move || {
-            let printed = tools.run(&id, &run, Do::Status, &CancelToken::new());
-            let found = printed.and_then(|p| {
-                let printed = redactor.redact(p.trim());
-                Status::read(&printed).map(|status| (printed, status))
-            });
-            let found = found.map_err(|why| redactor.redact(&why));
+            let found = tools.status(&id, &run, &redactor, &CancelToken::new());
             let goes_on = {
                 let _scanning = scanning();
                 let store = tools.jobs.store();

@@ -166,8 +166,9 @@ impl JobManager {
         Ok(cmd)
     }
 
-    /// Runs `command` to its end as the owner's own terminal would, with `env` added. No sandbox
-    /// confines it, so it must be one the owner set up.
+    /// Runs `command` to its end with the daemon's own rights and environment, and `env` added. No
+    /// sandbox confines it, so it must be one the owner set up. What it leaves running can't hold
+    /// this up by keeping its output open.
     pub fn run_as_owner(
         &self,
         command: &str,
@@ -176,12 +177,44 @@ impl JobManager {
         env: Vec<(String, String)>,
         cancel: &CancelToken,
     ) -> Result<RunOutput, JobError> {
-        let mut cmd = self.shell_command(session, command, cwd, None)?;
-        cmd.env.extend(env);
         let mut spec = SandboxSpec::unsandboxed("owner");
         // The caller reads the output whole, or it couldn't parse it.
         spec.limits.max_output_chars = spec.limits.max_capture_bytes;
-        Ok(self.sandbox.run(&spec, &cmd, cancel, None)?)
+        if cfg!(windows) {
+            let mut cmd = self.shell_command(session, command, cwd, None)?;
+            cmd.env.extend(env);
+            return Ok(self.sandbox.run(&spec, &cmd, cancel, None)?);
+        }
+        let kept = self.dir.join(format!("run-{}", random_hex(&OsRng, 6)));
+        std::fs::create_dir_all(&kept).map_err(|e| JobError::Io(e.to_string()))?;
+        let (out, err) = (kept.join("out"), kept.join("err"));
+        let to_files =
+            format!("exec >\"$OURO_OUT\" 2>\"$OURO_ERR\"; unset OURO_OUT OURO_ERR\n{command}");
+        let ran = self
+            .shell_command(session, &to_files, cwd, None)
+            .and_then(|mut cmd| {
+                cmd.env.extend(env);
+                for (key, file) in [("OURO_OUT", &out), ("OURO_ERR", &err)] {
+                    cmd.env.push((key.into(), file.to_string_lossy().into()));
+                }
+                Ok(self.sandbox.run(&spec, &cmd, cancel, None)?)
+            });
+        let most = spec.limits.max_capture_bytes as u64;
+        let read = |file: &Path| {
+            let mut bytes = Vec::new();
+            if let Ok(file) = std::fs::File::open(file) {
+                let _ = file.take(most).read_to_end(&mut bytes);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let ran = ran.map(|ran| RunOutput {
+            stdout: read(&out),
+            // The shell's own words come after, when it couldn't open the files.
+            stderr: read(&err) + &ran.stderr,
+            ..ran
+        });
+        let _ = std::fs::remove_dir_all(&kept);
+        ran
     }
 
     /// Starts `command` in the background under `spec` and returns its job id. Of the job's

@@ -14,7 +14,7 @@
 //! place of a history.
 
 use crate::TurnRequest;
-use crate::heart::coding_tools::{Do, Run, State, Status, Tools};
+use crate::heart::coding_tools::{Do, Failed, Run, State, Status, Tools};
 use crate::heart::monitors::{Scan, turn_that_may_hear};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -74,7 +74,7 @@ pub(crate) struct HandOff {
     pub(crate) done: bool,
     /// The coding tool that does it, when no strand does.
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool: Option<Run>,
+    pub(crate) tool: Option<Run>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,11 +166,20 @@ impl HandOff {
                      something, and `cancel_scheduled_task` stops it."
                 )
             }
-            Kind::Ended => format!(
-                "Check this against what done means, then give them the result. `hand_off` {} has \
-                 it go on from here, with all it has learned.",
-                json!({"id": id, "say": "<what is still to do>"})
-            ),
+            Kind::Ended if self.tool.as_ref().is_some_and(|t| t.handle.is_none()) => {
+                "It can't go on from here: to try again, hand it off again with `job`.".into()
+            }
+            Kind::Ended => {
+                let close = match self.tool {
+                    Some(_) => " Once nothing is left, `cancel_scheduled_task` closes it.",
+                    None => "",
+                };
+                format!(
+                    "Check this against what done means, then give them the result. `hand_off` {} \
+                     has it go on from here, with all it has learned.{close}",
+                    json!({"id": id, "say": "<what is still to do>"})
+                )
+            }
         });
         body
     }
@@ -259,7 +268,7 @@ pub(crate) fn call(
     let given = |key: &str| input.get(key).is_some_and(|v| !v.is_null());
     match (given("job"), given("say") || given("id"), given("ask")) {
         (true, false, false) => start(store, now_ms, input, ctx, tools, cancel),
-        (false, true, false) => say(store, now_ms, input, ctx, tools, cancel),
+        (false, true, false) => say(store, redactor, now_ms, input, ctx, tools, cancel),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
             "pass one of these: `job` with `done_when` to hand a job off, `id` with `say` to tell \
@@ -448,31 +457,42 @@ fn start_tool(
     briefs: &[String],
     cancel: &CancelToken,
 ) -> Result<Vec<String>, String> {
-    let started: Vec<Result<String, String>> = std::thread::scope(|threads| {
+    let started: Vec<Result<String, Failed>> = std::thread::scope(|threads| {
         let each: Vec<_> = ids
             .iter()
             .zip(briefs)
             .map(|(id, brief)| threads.spawn(|| tools.run(id, run, Do::Start(brief), cancel)))
             .collect();
         let end = |t: std::thread::ScopedJoinHandle<'_, _>| {
-            t.join().unwrap_or_else(|_| Err("`start` crashed".into()))
+            t.join().unwrap_or_else(|_| {
+                Err(Failed {
+                    why: "`start` crashed".into(),
+                    cut_off: true,
+                })
+            })
         };
         each.into_iter().map(end).collect()
     });
     let none = started.iter().all(Result::is_err);
     let mut why = Vec::new();
     for (id, started) in ids.iter().zip(started) {
-        update(store, id, |job, task| {
+        let unwanted = update(store, id, |job, task| {
+            let cancelled = task.status == "cancelled";
             match started {
                 Ok(printed) => {
                     let first = printed.lines().map(str::trim).find(|l| !l.is_empty());
                     if let Some(tool) = &mut job.tool {
-                        tool.handle = Some(first.unwrap_or_default().into());
+                        tool.handle = Some(first.unwrap_or(id).into());
                     }
+                    return Ok(job.tool.clone().filter(|_| cancelled));
                 }
-                Err(e) => {
+                Err(failed) => {
+                    let mut e = failed.why;
+                    if failed.cut_off {
+                        e.push_str(&maybe_runs(run));
+                    }
                     why.push(format!("`{id}`: {e}"));
-                    if none {
+                    if none || cancelled {
                         task.status = "cancelled".into();
                         (job.done, job.group) = (true, None);
                     } else {
@@ -481,13 +501,32 @@ fn start_tool(
                     task.enabled = false;
                 }
             }
-            Ok(())
+            Ok(None)
         })?;
+        // It was cancelled while it started, when there was nothing to stop yet.
+        if let Some(run) = unwanted {
+            why.push(match tools.run(id, &run, Do::Stop, &CancelToken::new()) {
+                Ok(_) => format!("`{id}`: it was cancelled while it started, and is stopped"),
+                Err(e) => format!(
+                    "`{id}`: it was cancelled while it started, and may still be running, because \
+                     it couldn't be stopped: {}",
+                    e.why
+                ),
+            });
+        }
     }
     if none {
         return Err(format!("Nothing was handed off. {}", why.join("\n")));
     }
     Ok(why)
+}
+
+/// What to add when nobody can tell whether `start` did its work.
+fn maybe_runs(run: &Run) -> String {
+    format!(
+        ". It may be running all the same: look in {} before you start another",
+        run.cwd.display()
+    )
 }
 
 /// A coding tool's job is over: `stopped` is why, unless it finished.
@@ -498,14 +537,13 @@ fn end(job: &mut HandOff, task: &mut ScheduledTask, stopped: Option<String>, tex
     task.enabled = false;
 }
 
-/// Keeps what `status` of job `id`'s coding tool showed: what it printed and what that says, or
-/// why it can't be read. `asked` is the job as it was when `status` began, and `since_ms` when
+/// Keeps what `status` of job `id`'s coding tool showed, or why it can't be read. `asked` is the job as it was when `status` began, and `since_ms` when
 /// this process first looked. Says whether to look again.
 pub(crate) fn looked(
     arc: &ArcStore,
     id: &str,
     asked: &Run,
-    found: Result<(String, Status), String>,
+    found: Result<Status, String>,
     now_ms: u64,
     since_ms: u64,
     quiet_after_ms: u64,
@@ -523,11 +561,20 @@ pub(crate) fn looked(
         }
         match found {
             Err(why) => job.stuck = Some(why),
-            Ok((printed, _)) if printed == tool.shown => job.stuck = None,
-            Ok((printed, status)) => {
-                tool.shown = printed;
+            Ok(status) if status.printed == tool.shown => job.stuck = None,
+            Ok(status) => {
+                let reply = status.reply();
+                let known = tool.reply.as_ref() == Some(&reply);
+                match status.state {
+                    // Without a turn to tell them apart, the same words after this are new ones.
+                    State::Working if status.turn.is_none() => tool.reply = None,
+                    State::Working => {}
+                    State::Asking | State::Stopped => tool.reply = Some(reply),
+                }
+                (tool.shown, tool.text) = (status.printed, status.text.clone());
                 (job.moved_ms, job.quiet, job.stuck) = (now_ms, false, None);
                 match status.state {
+                    State::Asking | State::Stopped if known => {}
                     State::Asking => {
                         job.tell(Kind::Asks, format!("It asks: {}", status.text));
                         job.question = Some(status.text);
@@ -548,12 +595,9 @@ pub(crate) fn looked(
                 Some(why) => format!("Where it stands can't be read: {why}"),
                 None => "It may be in one long step, or stuck.".into(),
             };
-            let shown = job.tool.as_ref().map(|t| Status::read(&t.shown));
-            let wrote = match shown {
-                Some(Ok(last)) if !last.text.trim().is_empty() => {
-                    format!(" The last thing it showed:\n{}", last.text)
-                }
-                _ => String::new(),
+            let wrote = match job.tool.as_ref().map_or("", |t| t.text.trim()) {
+                "" => String::new(),
+                last => format!(" The last thing it showed:\n{last}"),
             };
             let minutes = still_ms / 60_000;
             job.tell(
@@ -567,24 +611,38 @@ pub(crate) fn looked(
     })
 }
 
-/// Stops the coding tool that does job `id`. `None` when none does or it has ended.
+/// Stops the coding tool of job `id`, which has just been cancelled, and says how that went.
+/// `None` when no coding tool does it. `was_over` is whether it had ended before that.
 pub(crate) fn stop(
     arc: &ArcStore,
     id: &str,
+    was_over: bool,
     tools: Option<&Tools>,
     cancel: &CancelToken,
-) -> Option<Result<(), String>> {
+) -> Option<String> {
     let run = of(arc, id)?.tool?;
-    let task = arc.get_scheduled_task(id).ok()??.body;
-    if task.status == "completed" {
-        return None;
+    if run.handle.is_none() {
+        return Some(match was_over {
+            true => "never got going".into(),
+            false => "was still starting, and is stopped as soon as it has".into(),
+        });
     }
-    let tools = tools.ok_or_else(|| "it can't be reached from here".to_string());
-    Some(tools.and_then(|tools| tools.run(id, &run, Do::Stop, cancel).map(drop)))
+    let stopped = match tools {
+        Some(tools) => tools.run(id, &run, Do::Stop, cancel).map_err(|e| e.why),
+        None => Err("it can't be reached from here".into()),
+    };
+    Some(match stopped {
+        Ok(_) => "stopped".into(),
+        Err(e) => format!(
+            "may still be running, because it couldn't be stopped: {e}. Cancel it again to try \
+             once more."
+        ),
+    })
 }
 
 fn say(
     store: &ArcStore,
+    redactor: &SecretRedactor,
     now_ms: u64,
     input: &Value,
     ctx: &ToolContext,
@@ -615,18 +673,28 @@ fn say(
                 "job `{id}` was cancelled; hand it off again with `job`"
             ));
         }
-        Ok(job.tool.clone())
+        Ok(())
     };
-    let tool = update(store, id, |job, task| may(job, task))?;
-    if let Some(run) = &tool {
-        if run.handle.is_none() {
-            return Err(format!("job `{id}` hasn't started yet; say it once it has"));
+    let tool = update(store, id, |job, task| {
+        may(job, task)?;
+        let starts = job.tool.as_ref().is_some_and(|run| run.handle.is_none());
+        match task.status.as_str() {
+            "completed" if starts => Err(format!(
+                "job `{id}` never got going; hand it off again with `job`"
+            )),
+            _ if starts => Err(format!("job `{id}` hasn't started yet; say it once it has")),
+            _ => Ok(job.tool.clone()),
         }
+    })?;
+    if let Some(run) = &tool {
         let tools = tools.ok_or("its coding tool can't be reached from here")?;
-        let said = tools.run(id, run, Do::Say(words), cancel);
-        said.map_err(|e| format!("Not told. {e}"))?;
+        // What it has shown by now isn't its reply to this.
+        if let Ok(now) = tools.status(id, run, redactor, cancel) {
+            looked(store, id, run, Ok(now), now_ms, now_ms, u64::MAX)?;
+        }
     }
-    let (next, result) = update(store, id, |job, task| {
+    let ((next, result), was, set) = update(store, id, |job, task| {
+        let was = (job.clone(), task.clone());
         may(job, task)?;
         let next = match (&job.question, task.status.as_str()) {
             (Some(_), _) => "It has its answer and goes on.",
@@ -639,11 +707,13 @@ fn say(
         // It goes on, so its question and its silence are overtaken. A result nobody has heard
         // yet, which may be that of every try, is told here instead.
         job.question = None;
-        let result = job.news.take().filter(|n| n.kind == Kind::Ended);
+        let news = job.news.take().filter(|n| n.kind == Kind::Ended);
+        let mut result = news.map(|n| n.text);
         job.done = false;
         if let Some(tool) = &mut job.tool {
-            // It has it already. What it showed before is old news until it shows something else.
+            // Saved before it is told, so a restart in between can't leave it working unseen.
             tool.told += 1;
+            result = result.or(job.ended.as_ref().map(how_it_ended));
             (job.moved_ms, job.quiet, job.ended) = (now_ms, false, None);
             (task.status, task.enabled) = (TASK_WATCHING.into(), true);
         } else {
@@ -654,8 +724,28 @@ fn say(
                 tried: false,
             });
         }
-        Ok((next, result.map(|n| n.text)))
+        Ok(((next, result), was, (job.clone(), task.clone())))
     })?;
+    if let Some((run, tools)) = tool.as_ref().zip(tools)
+        && let Err(e) = tools.run(id, run, Do::Say(words), cancel)
+    {
+        if e.cut_off {
+            return Err(format!(
+                "It may have been told or not: {}. You are woken when it has news. \
+                 `list_scheduled_tasks` with this `id` has what it shows, so look there before \
+                 you say it again.",
+                e.why
+            ));
+        }
+        update(store, id, |job, task| {
+            // Unless it has moved on by itself since.
+            if *job == set.0 && *task == set.1 {
+                (*job, *task) = was;
+            }
+            Ok(())
+        })?;
+        return Err(format!("Not told. {}", e.why));
+    }
     let mut told = json!({
         "told": id,
         "next": format!("{next} You are woken again when it has news."),
@@ -941,12 +1031,13 @@ fn step(
             return Ok(());
         }
         let why = format!(
-            "the daemon stopped while `{}` was starting, so it may or may not be running in {}",
+            "the daemon stopped while `{}` was starting{}",
             run.name,
-            run.cwd.display()
+            maybe_runs(run)
         );
         end(job, task, Some(why), String::new());
-        return save_step(arc, row, Some(rec.generation));
+        let generation = rec.generation;
+        return save_step(arc, row, Some(generation));
     }
     let mut starts = false;
     match task.status.as_str() {

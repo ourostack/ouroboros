@@ -187,6 +187,7 @@ impl ScheduleTools {
     ) -> Value {
         let (title, prompt) = (self.brief(&task.title), self.brief(&task.prompt));
         let last = self.store.latest_habit_receipt(&task.id).ok().flatten();
+        let job = hand_off::of(&self.store, &task.id);
         said(json!({
             "id": task.id,
             "prompt": (prompt != title).then_some(prompt),
@@ -200,7 +201,12 @@ impl ScheduleTools {
             "target_sense": task.target_sense,
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
-            "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+            "asks": job.as_ref().and_then(|job| job.question.as_ref()),
+            "coding_tool": job.as_ref().and_then(|job| job.tool.as_ref()).map(|run| said(json!({
+                "name": run.name,
+                "cwd": run.cwd,
+                "shows": (!run.text.is_empty()).then(|| self.brief(&run.text)),
+            }))),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -530,6 +536,7 @@ impl ScheduleTools {
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
+            let job = hand_off::of(&self.store, &task.id);
             scheduled_tasks.push(json!({
                 "id": task.id,
                 "title": task.title,
@@ -548,7 +555,12 @@ impl ScheduleTools {
                 "runs_as": runs_as,
                 "machine": machine,
                 "last_receipt": last_receipt,
-                "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+                "asks": job.as_ref().and_then(|job| job.question.as_ref()),
+                "coding_tool": job.as_ref().and_then(|job| job.tool.as_ref()).map(|run| json!({
+                    "name": run.name,
+                    "cwd": run.cwd,
+                    "shows": run.text,
+                })),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -867,20 +879,18 @@ impl ScheduleTools {
                 });
             }
         }
-        if let Some(stopped) = hand_off::stop(&self.store, id, self.coding_tools().as_ref(), cancel)
-        {
-            job = Some(match stopped {
-                Ok(()) => "stopped".into(),
-                Err(e) => format!("may still be running, because it couldn't be stopped: {e}"),
-            });
-        }
+        let was_over = task.body.status == "completed";
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
-        let _scanning = monitors::scanning();
+        let scanning = monitors::scanning();
         let task = self
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
+        drop(scanning);
+        // Only now, or its end would be told as news.
+        let tools = self.coding_tools();
+        job = hand_off::stop(&self.store, id, was_over, tools.as_ref(), cancel).or(job);
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -1126,7 +1136,7 @@ impl ToolExecutor for ScheduleTools {
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "to": {"type": "string", "description": format!("With job: a coding tool to do it instead of you ({to}). Needs Family trust and cwd.")},
-                        "cwd": {"type": "string", "description": "With to: the full path of the folder it works in, such as a repository of its own copy."},
+                        "cwd": {"type": "string", "description": "With to: the full path of the folder it works in, such as its own copy of a repository."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
                         "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},

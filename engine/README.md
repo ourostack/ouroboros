@@ -209,16 +209,53 @@ A background job, a watch, a handed-off job (`hand_off`) and an unfinished turn 
 
 ```json
 "codingTools": {
-  "kit": {"start": "kit-start", "status": "kit-status", "say": "kit-say", "stop": "kit-stop"}
+  "kit": {
+    "start": "~/bin/kit-job start",
+    "status": "~/bin/kit-job status",
+    "say": "~/bin/kit-job say",
+    "stop": "~/bin/kit-job stop"
+  }
 }
 ```
 
-- Each command runs in `cwd` with the job's id in `OURO_JOB`, and has two minutes. It fails by exiting with anything but 0, and what it printed last goes back to the agent as the reason.
-- `start` gets the whole brief in `OURO_TEXT` and prints a name for the session it started, which the other three get as `OURO_HANDLE`. What it leaves in its own process group is ended with it, so have the tool run somewhere that lasts, such as `tmux` or the tool's own service.
-- `status` prints `{"state": "working", "text": "..."}`. `asking` puts the question in `text`. `stopped` puts the result there, and a `why` when it stopped early. It runs about every 10 seconds, and the job counts as moving when it prints something new, so add any key that changes as the tool works.
-- `say` gets an answer, or more to do after it stopped, in `OURO_TEXT`. `stop` ends the session when the job is cancelled.
+This `~/bin/kit-job` works for any tool that reads a prompt from its input, writes its answer to its output and can go on in a session it had before. It needs `tmux` and `jq`. Put your tool's own command where it says `kit --session`:
 
-The agent is woken as it is for its own jobs. No sandbox confines these commands, so only a turn with Family trust can use them.
+```sh
+#!/bin/sh
+# kit-job start|status|say|stop
+dir="$HOME/.kit-jobs/$OURO_JOB"
+works() { tmux has-session -t "=$OURO_JOB" 2>/dev/null; }
+case "$1" in
+start | say)
+  if works; then echo "it is still working; say it when it stops" >&2; exit 1; fi
+  mkdir -p "$dir" && cd "$dir" || exit 1
+  echo x >> turns
+  printf '%s' "$OURO_TEXT" > in
+  rm -f code
+  tmux new-session -d -s "$OURO_JOB" -c "$OLDPWD" \
+    "kit --session $OURO_JOB < '$dir/in' > '$dir/out' 2> '$dir/log'; echo \$? > '$dir/code'"
+  ;;
+status)
+  cd "$dir" || exit 1
+  if works; then
+    tail -n 5 log | jq -Rs '{state: "working", text: .}'
+  else
+    code=$(cat code 2>/dev/null || echo "no code: it was killed")
+    jq -Rs --arg code "$code" --arg turn "$(wc -l < turns)" \
+      '{state: "stopped", text: ., turn: $turn} + if $code == "0" then {} else {why: "exit \($code)"} end' out
+  fi
+  ;;
+stop) if works; then tmux kill-session -t "=$OURO_JOB"; fi ;;
+esac
+```
+
+- Every command runs in `cwd` with the job's id in `OURO_JOB`, and has two minutes. It fails by exiting with anything but 0, and what it printed last goes back to the agent as the reason. It gets the daemon's environment, so a program your login shell finds may need its full path.
+- `start` gets the whole brief in `OURO_TEXT`. Pass that on in a file, as above: inside a `tmux` command line it would be run as shell code. The tool is ended with the command unless it runs somewhere that lasts, such as `tmux` or the tool's own service. If the first line `start` prints is a name for the session, the other three get it as `OURO_HANDLE`; without one they get the job's id there.
+- `status` prints `{"state": "working", "text": "..."}` until the tool has replied to what it was told last. `stopped` then puts the reply in `text`, and a `why` when it stopped early. `asking` puts a question there, if your tool can tell one from a result; otherwise the agent reads it in the reply. `turn` is anything that changes with each reply, so the same words twice are told twice.
+- `status` runs about every 10 seconds. The job counts as moving when it prints something new, and any other key may be in there for that.
+- `say` gets an answer, or more to do after a reply, in `OURO_TEXT`. `stop` ends the session. It runs when the job is cancelled, which is also how the agent closes one that is finished.
+
+With `tries`, all copies start in the same `cwd`, so for work on code have `start` give each a worktree named after `OURO_JOB`. The agent is woken as it is for its own jobs, and `list_scheduled_tasks` shows the last thing each tool showed. No sandbox confines these commands, so only a turn with Family trust can use them.
 
 **Pause a watch without cancelling it.** On the machine shown by `list_scheduled_tasks`, use `tune_watch {"id":"<watch-id>","status":"paused"}`. The scheduler saves the pause, stops the job and holds even an already queued wake across restarts. If a wake is running, wait for that turn to finish and try again. The board and task list say `paused`. Stopping a process by hand does not save a pause.
 
