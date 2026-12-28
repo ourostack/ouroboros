@@ -16,8 +16,9 @@ const mockCredentialStore = vi.hoisted(() => {
         if (!item) throw new Error(`missing ${domain}`)
         return item.password
       }),
-      store: vi.fn(async (domain: string, data: { username?: string; password: string; notes?: string }) => {
-        items.set(domain, { ...data, createdAt: "2026-04-13T00:00:00.000Z" })
+      store: vi.fn(async (domain: string, { combine, ...data }: { username?: string; password: string; notes?: string; combine?: (held: string) => string }) => {
+        const held = items.get(domain)
+        items.set(domain, { ...data, ...(held && combine ? { password: combine(held.password) } : {}), createdAt: "2026-04-13T00:00:00.000Z" })
       }),
       list: vi.fn(async () => [...items.entries()].map(([domain, item]) => ({
         domain,
@@ -56,6 +57,7 @@ import {
   summarizeProviderCredentialPool,
   upsertProviderCredential,
 } from "../../heart/provider-credentials"
+import { refreshOpenAICodexProviderCredentials } from "../../heart/providers/openai-codex-token"
 import type { AgentProvider } from "../../heart/identity"
 
 function emitTestEvent(testName: string): void {
@@ -362,6 +364,63 @@ describe("provider credentials vault store", () => {
       ok: false,
       reason: "missing",
       poolPath: "vault:slugger:providers/*",
+    })
+  })
+
+  describe("an OpenAI API key and a ChatGPT sign-in in one record", () => {
+    const itemName = providerCredentialItemName("openai-codex")
+    const oldSignIn = { oauthAccessToken: "old-access", refreshToken: "old-refresh", expiresAt: 5 }
+    const newSignIn = { oauthAccessToken: "new-access", refreshToken: "new-refresh" }
+    const hold = (credentials: Record<string, unknown>) => mockCredentialStore.items.set(itemName, {
+      password: validPayload("openai-codex", { credentials }),
+      createdAt: "2026-04-13T00:00:00.000Z",
+    })
+    const held = () => JSON.parse(mockCredentialStore.items.get(itemName)!.password).credentials
+    const save = (credentials: Record<string, string | number>) => upsertProviderCredential({
+      agentName: "slugger", provider: "openai-codex", credentials, config: {}, provenance: { source: "auth-flow" },
+    })
+
+    it.each([
+      ["a sign-in keeps the key", { ...oldSignIn, apiKey: "made-up-key" }, newSignIn, { ...newSignIn, apiKey: "made-up-key" }],
+      ["a sign-in adds no key", oldSignIn, newSignIn, newSignIn],
+      ["a key keeps the sign-in", { ...oldSignIn, apiKey: "made-up-old" }, { apiKey: "made-up-new" }, { ...oldSignIn, apiKey: "made-up-new" }],
+      ["both replace both", { ...oldSignIn, apiKey: "made-up-old" }, { ...newSignIn, apiKey: "made-up-new" }, { ...newSignIn, apiKey: "made-up-new" }],
+    ])("%s", async (_name, before, saving, after) => {
+      emitTestEvent("openai credentials kept together")
+      hold(before)
+      const record = await save(saving)
+      expect(held()).toEqual(after)
+      expect(record.credentials).toEqual(after)
+      expect(record.revision).toBe((await readProviderCredentialRecord("slugger", "openai-codex") as { record: { revision: string } }).record.revision)
+    })
+
+    it.each([
+      ["added", {}, { apiKey: "made-up-added" }],
+      ["changed", { apiKey: "made-up-old" }, { apiKey: "made-up-changed" }],
+      ["removed", { apiKey: "made-up-old" }, {}],
+    ])("a refresh keeps to a key another process %s while it waited", async (_name, before, since) => {
+      emitTestEvent("openai key changed during a refresh")
+      hold({ ...oldSignIn, ...before })
+      await readProviderCredentialRecord("slugger", "openai-codex")
+      const result = await refreshOpenAICodexProviderCredentials("slugger", {
+        force: true,
+        homeDir: "/nonexistent-codex-home",
+        fetchImpl: (async () => {
+          hold({ ...oldSignIn, ...since })
+          return new Response(JSON.stringify({ access_token: "new-access", refresh_token: "new-refresh" }), { status: 200 })
+        }) as typeof fetch,
+      })
+      expect(result).toMatchObject({ ok: true, refreshed: true })
+      expect(held()).toEqual({ ...newSignIn, ...since })
+    })
+
+    it("saves nothing over a record it can't read, and doesn't quote it", async () => {
+      emitTestEvent("unreadable openai record")
+      mockCredentialStore.items.set(itemName, { password: "made-up-secret{", createdAt: "2026-04-13T00:00:00.000Z" })
+      const error = await save(newSignIn).catch((thrown: Error) => thrown)
+      expect(String(error)).toContain("nothing was saved over it")
+      expect(String(error)).not.toContain("made-up-secret")
+      expect(mockCredentialStore.items.get(itemName)!.password).toBe("made-up-secret{")
     })
   })
 
