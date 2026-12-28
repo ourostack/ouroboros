@@ -168,8 +168,14 @@ impl TurnDriver for LiveMcpDriver {
     }
 
     fn obligations(&self) -> Value {
-        self.call(Resend::Safe, ControlClient::obligations)
-            .unwrap_or_else(|e| json!({"outward": [], "inner": [], "total": 0, "error": e}))
+        let mut open = self
+            .call(Resend::Safe, ControlClient::obligations)
+            .unwrap_or_else(|e| json!({"outward": [], "inner": [], "total": 0, "error": e}));
+        // The agent's own page is for its companions, not for every tool that asks what it owes.
+        if let Some(fields) = open.as_object_mut() {
+            fields.remove("cares_page");
+        }
+        open
     }
 
     fn senses(&self) -> Value {
@@ -579,6 +585,17 @@ mod tests {
         for r in &seen {
             assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/v1/status"));
         }
+    }
+
+    #[test]
+    fn what_an_agent_owes_does_not_bring_its_own_page_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let owed = json!({"outward": [], "inner": [], "total": 0});
+        let mut sent = owed.clone();
+        sent["cares_page"] = json!({"text": "the bees"});
+        let mock = MockDaemon::start("tok", vec![Reply::Json(200, sent)]);
+        assert_eq!(driver(&root, &mock, &mock).obligations(), owed);
     }
 
     #[test]

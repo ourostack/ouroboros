@@ -1462,7 +1462,7 @@ public sealed partial class MainWindow : Window
 
         RenderContinuityGroup(HabitsGroup, HabitsNote, model.Habits, model.HabitsCount, "habit");
         RenderContinuityGroup(ScheduledTasksGroup, ScheduledNote, model.ScheduledTasks, model.ScheduledTasksCount, "scheduled task");
-        var caresNote = model.CaresPage is { } page ? page.Note : "Ouro hasn't sent this page yet.";
+        var caresNote = model.CaresPage is { } page ? page.Note : "This page didn't load. Refresh to try again.";
         CaresNote.Text = caresNote ?? "";
         CaresNote.Visibility = Vis(caresNote is not null);
         var cares = caresNote is null ? OuroMarkdownFormatter.ToReadableText(model.CaresPage?.Text) : "";

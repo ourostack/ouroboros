@@ -386,7 +386,7 @@ final class OuroDaemonClientTests: XCTestCase {
         func page(_ json: String) async throws -> OuroCaresPage {
             try await makeClient(routed(["/v1/obligations": #"{"outward":[],"inner":[],"total":0\#(json)}"#])).continuity().caresPage
         }
-        let written = try await page(#","cares_page":{"text":"# Bikes\n\n- The blue one"}"#)
+        let written = try await page(##","cares_page":{"text":"# Bikes\n\n- The blue one"}"##)
         XCTAssertEqual(written.text, "# Bikes\n\n- The blue one")
         XCTAssertNil(written.note)
         let empty = try await page(#","cares_page":{"text":""}"#)
