@@ -45,7 +45,7 @@ vi.mock("../../../heart/provider-ping-child", () => ({
 
 // Keep Sentinel receipt atomic-file writes (fsync) and real background timers out of this error-boundary test.
 vi.mock("../../../heart/context-loss-sentinel", () => ({
-  refreshContextLossSentinel: vi.fn(async () => ({ verdict: "ready", summary: "ok" })),
+  refreshContextLossSentinel: vi.fn(async () => ({ verdict: "ready", signals: [], summary: "ok" })),
 }))
 
 vi.mock("../../../heart/daemon/daemon-health", () => ({

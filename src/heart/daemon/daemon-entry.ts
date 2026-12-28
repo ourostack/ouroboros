@@ -11,6 +11,7 @@ import { registerGlobalLogSink } from "../../nerves/index"
 import { FileMessageRouter } from "./message-router"
 import { HealthMonitor, readDiskFreeBytes, readDiskUsagePercent } from "./health-monitor"
 import { OwnerChannelOutageWatcher, lazyOwnerAlertRoutes } from "./owner-channel-outage"
+import { contextLossSentinelRepeatsHealth, CriticalHealthNotices } from "./critical-health-notices"
 import {
   DaemonHealthWriter,
   createHealthNervesSink,
@@ -222,6 +223,7 @@ async function refreshDaemonSentinel(
       name: `context-loss-sentinel:${agent}`,
       status: sentinelHealthStatus(receipt),
       message: `Sentinel ${receipt.verdict}: ${receipt.summary}`,
+      ...(contextLossSentinelRepeatsHealth(receipt) ? { repeatsOthers: true as const } : {}),
     }
   } catch (error) {
     return {
@@ -500,8 +502,22 @@ const mcpCanaryProbes = managedAgents.map((agent) => createMcpStatusCanaryProbe(
   .map((row) => `${row.sense}:${row.enabled ? row.status : "disabled"}`)
   .join(",")))
 
+// Agents stopped here because another machine runs them; nothing here should wake them.
+const displacedAgents = new Set<string>()
+const agentsHere = (): string[] => managedAgents.filter((agent) => !displacedAgents.has(agent))
+
+// Tells the agent when a health result stays critical, and when it clears (critical-health-notices.ts).
+const criticalHealthNotices = new CriticalHealthNotices({
+  agents: agentsHere,
+  machineAgent: () => schedulerAgentAmong(agentsHere()),
+  agentRoot: (agent) => path.join(getAgentBundlesRoot(), `${agent}.ouro`),
+  wake: (command) => sendDaemonCommand(socketPath, command),
+})
+
 const healthMonitor = new HealthMonitor({
-  afterChecks: (results) => ownerChannelOutageWatcher.check(results),
+  afterChecks: async (results) => {
+    await Promise.all([ownerChannelOutageWatcher.check(results), criticalHealthNotices.check(results)])
+  },
   processManager,
   scheduler,
   diskUsagePercent: () => readDiskUsagePercent(getAgentBundlesRoot()),
@@ -517,6 +533,7 @@ const healthMonitor = new HealthMonitor({
       bundlesRoot: getAgentBundlesRoot(),
     })
     for (const agent of homes.displaced) {
+      displacedAgents.add(agent)
       void processManager.displaceAgent(agent, `${agent} is homed on another machine`).catch(() => undefined)
     }
     // Presence: follow the roster's owners for shared senses, habits and awaits.
