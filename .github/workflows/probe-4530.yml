@@ -13,11 +13,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
-      - run: bash scripts/ci-install.sh
-      - run: npm run build
       - run: mkdir -p "$RUNNER_TEMP/old" && npm install --prefix "$RUNNER_TEMP/old" --no-audit --no-fund @ouro.bot/cli@0.1.0-alpha.3317
-      - run: node trial/trial.mjs "$RUNNER_TEMP/old/node_modules/@ouro.bot/cli/dist" dist
+      - run: mkdir -p "$RUNNER_TEMP/new" && npm install --prefix "$RUNNER_TEMP/new" --no-audit --no-fund @ouro.bot/cli@0.1.0-alpha.3342
+      - run: node trial/trial.mjs "$RUNNER_TEMP/old/node_modules/@ouro.bot/cli/dist" "$RUNNER_TEMP/new/node_modules/@ouro.bot/cli/dist"
       - if: always()
         run: |
           mkdir -p trial-out
