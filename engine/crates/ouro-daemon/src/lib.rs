@@ -555,11 +555,7 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
 /// What the turn answering `req` is told of each call in its session that still waits for a
 /// person's approval, so it neither makes the call again nor takes it for dropped. A guest hears
 /// only of calls asked for with no more trust than theirs.
-fn still_waiting(
-    store: &ArcStore,
-    req: &TurnRequest,
-    now_ms: u64,
-) -> Result<Vec<String>, DaemonError> {
+fn still_waiting(store: &ArcStore, req: &TurnRequest, now_ms: u64) -> Result<Vec<String>> {
     Ok(store
         .list_approvals(Some(now_ms))?
         .iter()
