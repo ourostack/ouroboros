@@ -550,6 +550,9 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
   }
 
+  const settleAnswered = (inboundId: string, record: A2AInboundRecord) =>
+    journal.settle(inboundId, "answered") ? recordChatAnswer(inboundId, record) : undefined
+
   // The inbound friends-DataPart bridge is available only when the agent has a
   // cryptographic identity (its did:key + X25519 unseal keys). Build its durable
   // stores once at start; without an identity, inbound stays on the text path.
@@ -788,7 +791,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       }
       // The turn is done and its task holds the answer. What failed is telling the sender, so the task stays as it is.
       if (!res.writableFinished) journal.settle(inboundId, "failed", REPLY_LOST)
-      else if (journal.settle(inboundId, "answered")) await recordChatAnswer(inboundId, record)
+      else await settleAnswered(inboundId, record)
       return
     }
     // Taken: the sender hears so now, and the turn runs off the request. Its outcome is journaled and on the task.
@@ -1007,14 +1010,14 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
     const task = taskFor({ taskId: record.taskId, accessTokenHash: record.accessTokenHash, contextId: record.contextId, inbound: record.inbound, state: "TASK_STATE_COMPLETED", response, responseParts, clientTaskId: record.clientTaskId, previousTask: record.previousTask })
     taskStore.put(task, tokenScope)
-    const answered = record.origin !== "direct" && journal.settle(inboundId, "answered")
+    const recorded = record.origin === "direct" ? undefined : settleAnswered(inboundId, record)
     // A sender that did not wait and serves its own card hears the reply as a message of its own. An empty turn says nothing.
     const friendId = record.verifiedChat?.friendId
     if (record.origin === "accepted" && friendId && response.trim() && pushTarget(friend)) {
       new FileOutboxStore(agentRoot).append(friendId, { kind: "reply", body: response, meta: { conversationId: record.verifiedChat!.conversationId ?? record.contextId } })
       pushPeerOutboxes()
     }
-    if (answered) await recordChatAnswer(inboundId, record)
+    await recorded
     return respondWith(task)
   }
 
@@ -1035,7 +1038,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     if (state === "TASK_STATE_COMPLETED") {
       // A finished direct task can't tell us the HTTP reply got out before the process died.
       if (record.origin === "direct") journal.settle(entry.id, "failed", "the turn finished, but the agent stopped before it could confirm the reply was sent")
-      else if (journal.settle(entry.id, "answered")) await recordChatAnswer(entry.id, record)
+      else await settleAnswered(entry.id, record)
       return
     }
     if (record.origin === "direct") {
