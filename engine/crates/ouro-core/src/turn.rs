@@ -5945,7 +5945,7 @@ fn drive(
         request.tools = tools;
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
-        request.effort = cfg.effort;
+        request.effort = chosen_effort(&history[dctx.turn_start..]).or(cfg.effort);
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -6264,6 +6264,52 @@ fn loop_broken(
     deps.telemetry
         .emit(event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()));
     TurnOutcome::LoopBroken { reason, usage }
+}
+
+/// The tool an agent chooses its effort with. The host provides it.
+pub const SET_EFFORT: &str = "set_effort";
+
+/// The effort `turn`, the running turn's messages, asked its next request to have: the last
+/// [`SET_EFFORT`] call that worked, while it lasts. `None` leaves the lane's setting.
+pub fn chosen_effort(turn: &[Message]) -> Option<Effort> {
+    let (mut step, mut rest) = (None, None);
+    let mut calls = Vec::new();
+    for message in turn {
+        if message.role == Role::Assistant {
+            // A reply cut off by the token limit goes on in the same step.
+            if message.has_tool_use() {
+                step = None;
+                calls = message.tool_uses();
+            }
+            continue;
+        }
+        if !is_tool_result_message(message) {
+            step = None;
+        }
+        for block in &message.content {
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            let Some((_, _, input)) = calls
+                .iter()
+                .find(|(id, name, _)| *name == SET_EFFORT && tool_use_id == id)
+            else {
+                continue;
+            };
+            let effort = input["effort"].as_str().and_then(Effort::parse);
+            if input["for"] == "turn" {
+                (step, rest) = (None, effort);
+            } else {
+                step = effort;
+            }
+        }
+    }
+    step.or(rest)
 }
 
 /// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when
