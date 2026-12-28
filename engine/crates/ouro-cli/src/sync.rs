@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
 use ouro_arc::not_live_db;
@@ -49,13 +49,16 @@ struct Settings {
     branch: String,
 }
 
+/// What a git step says when another git command holds the index. It changed nothing then.
+const HELD: &str = "index.lock': File exists";
+
 /// What `git merge --ff-only` says when it stops before it changes any file or the index.
 const UNTOUCHED: [&str; 5] = [
     "would be overwritten by merge",
     "would be removed by merge",
     "would lose untracked files in them",
     "Not possible to fast-forward",
-    "index.lock': File exists",
+    HELD,
 ];
 
 fn settings(root: &Path) -> Option<Settings> {
@@ -152,6 +155,29 @@ impl Repo<'_> {
         c.env("LC_ALL", "C");
         c.envs(env.iter().copied());
         run_until(c, stdin, limit, stop)
+    }
+
+    /// Runs `step`, which changes the index, again until no other git command holds it. That
+    /// command may commit, so `step` looks at what it relies on itself.
+    fn unheld<T>(&self, mut step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        let since = Instant::now();
+        loop {
+            match step() {
+                Err(why)
+                    if why.contains(HELD)
+                        && since.elapsed() < INDEX_WAIT
+                        && !self.stopped.load(Ordering::SeqCst) =>
+                {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// The tree of what is staged. Git takes the index for this too.
+    fn staged_tree(&self) -> Result<String, String> {
+        self.unheld(|| self.git(&["write-tree"]))
     }
 
     /// A short step, always let finish.
@@ -370,9 +396,9 @@ impl Repo<'_> {
         self.clear()
     }
 
-    /// Commits what changed. Returns what it left out, each with why.
-    fn commit(&self, again: &mut u8) -> Result<Vec<String>, String> {
-        let big = |bytes: u64| bytes > FILE_LIMIT;
+    /// Stages what changed. Returns the commit it was staged on, what it left out, each with why,
+    /// and whether agent.json is among those.
+    fn stage(&self) -> Result<(String, Vec<String>, bool), String> {
         let mut left_out = Vec::from_iter(self.new_limits());
         let unowned = !left_out.is_empty();
         let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
@@ -381,7 +407,9 @@ impl Repo<'_> {
             let nested = path.ends_with('/');
             if unowned && path == "agent.json" {
                 add.push(":(exclude,literal)agent.json".into());
-            } else if nested || fs::metadata(self.root.join(&path)).is_ok_and(|m| big(m.len())) {
+            } else if nested
+                || fs::metadata(self.root.join(&path)).is_ok_and(|m| m.len() > FILE_LIMIT)
+            {
                 add.push(format!(":(exclude,literal){}", path.trim_end_matches('/')));
                 left_out.push(why_out(&path, nested));
             }
@@ -392,7 +420,16 @@ impl Repo<'_> {
         let before = self.git(&["rev-parse", "--revs-only", &branch])?;
         self.settled()?;
         self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let mut tree = self.git(&["write-tree"])?;
+        Ok((before, left_out, unowned))
+    }
+
+    /// Commits what changed. Returns what it left out, each with why.
+    fn commit(&self, again: &mut u8) -> Result<Vec<String>, String> {
+        const RESTAGED: &str = "the staged files changed during sync; check `git status`";
+        let big = |bytes: u64| bytes > FILE_LIMIT;
+        let branch = format!("refs/heads/{}", self.to.branch);
+        let (before, mut left_out, unowned) = self.unheld(|| self.stage())?;
+        let mut tree = self.staged_tree()?;
 
         // What is staged now is what counts: a file can grow, or have been staged before.
         let base = if before.is_empty() {
@@ -447,13 +484,23 @@ impl Repo<'_> {
             }
         }
         let unstaged = unstage.len() - paths;
-        if self.git(&["write-tree"])? != tree {
-            return Err("the staged files changed during sync; check `git status`".into());
+        if self.staged_tree()? != tree {
+            return self.start_over(&before, again, RESTAGED.into());
         }
         if unstaged > 0 {
-            self.ready()?;
-            self.git(&unstage)?;
-            let kept = self.git(&["write-tree"])?;
+            let same = self.unheld(|| {
+                self.ready()?;
+                let same = self.git(&["rev-parse", "--revs-only", &branch])? == before
+                    && self.git(&["write-tree"])? == tree;
+                if same {
+                    self.git(&unstage)?;
+                }
+                Ok(same)
+            })?;
+            if !same {
+                return self.start_over(&before, again, RESTAGED.into());
+            }
+            let kept = self.staged_tree()?;
             // Compare complete entries, including modes and blob IDs. Even an
             // excluded path could have been staged again after the reset.
             let expected = raw
@@ -463,7 +510,7 @@ impl Repo<'_> {
                 .filter(|[_, path]| !unstage[paths..].contains(&path.as_str()))
                 .flatten();
             if !changes(&kept)?.iter().eq(expected) {
-                return Err("the staged files changed during sync; check `git status`".into());
+                return self.start_over(&before, again, RESTAGED.into());
             }
             tree = kept;
         }
@@ -479,20 +526,29 @@ impl Repo<'_> {
         }
         let commit = self.git(&args)?;
         self.ready()?;
-        let Err(why) = self.git(&["update-ref", &branch, &commit, &before]) else {
-            return Ok(left_out);
-        };
-        let Some(now) = self.moved_head(&before)? else {
-            return Err(why);
-        };
-        // The index still has the paths of that commit as they were. Staging the files leaves out
-        // big and ignored ones, so the next commit would take those away again.
-        let theirs = self.list(&["diff", "--name-only", "-z", "--no-renames", &before, &now])?;
-        let mut reset = vec!["--literal-pathspecs", "reset", "--quiet", &now, "--"];
-        reset.extend(theirs.iter().map(String::as_str));
-        self.ready()?;
-        self.git(&reset)?;
-        if *again == 0 {
+        match self.git(&["update-ref", &branch, &commit, &before]) {
+            Ok(_) => Ok(left_out),
+            Err(why) => self.start_over(&before, again, why),
+        }
+    }
+
+    /// Commits again, from the files, when a commit moved the branch from `before` meanwhile.
+    /// Fails with `why` when none did, or no try is left.
+    fn start_over(&self, before: &str, again: &mut u8, why: String) -> Result<Vec<String>, String> {
+        let moved = self.unheld(|| {
+            let Some(now) = self.moved_head(before)? else {
+                return Ok(false);
+            };
+            // The index still has the paths of that commit as they were. Staging the files leaves
+            // out big and ignored ones, so the next commit would take those away again.
+            let theirs = self.list(&["diff", "--name-only", "-z", "--no-renames", before, &now])?;
+            let mut reset = vec!["--literal-pathspecs", "reset", "--quiet", &now, "--"];
+            reset.extend(theirs.iter().map(String::as_str));
+            self.ready()?;
+            self.git(&reset)?;
+            Ok(true)
+        })?;
+        if !moved || *again == 0 {
             return Err(why);
         }
         *again -= 1;
@@ -820,22 +876,35 @@ impl Repo<'_> {
         };
         self.mark(ours)?;
         let started = Cell::new(false);
-        let Err(why) = self.checkout(ours, &to, || {
-            self.still_at(ours)?;
-            started.set(true);
-            self.whole(&[
-                "merge",
-                "--quiet",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                &to,
-            ])
-        }) else {
+        let merged = self.unheld(|| {
+            started.set(false);
+            self.checkout(ours, &to, || {
+                self.still_at(ours)?;
+                started.set(true);
+                self.whole(&[
+                    "merge",
+                    "--quiet",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
+                    &to,
+                ])
+            })
+        });
+        let Err(why) = merged else {
             return self.clear();
         };
         // Nothing was changed: git never ran, or it says so. Something here, as the running daemon
         // does all day, wrote or committed after sync's commit. What it wrote is the next one's.
         let refused = !started.get() || UNTOUCHED.iter().any(|said| why.contains(said));
+        if refused && self.stopped.load(Ordering::SeqCst) {
+            // No git step runs any more. A marker left here would have the next daemon take
+            // edits made meanwhile for half a merge.
+            let head = format!(".git/refs/heads/{}", self.to.branch);
+            if fs::read_to_string(self.root.join(head)).is_ok_and(|at| at.trim() == ours) {
+                self.clear()?;
+            }
+            return Err(why);
+        }
         match self.moved_head(ours)? {
             Some(now) => self.recover(ours, &to, &now, theirs, refused)?,
             None if refused => self.clear()?,
@@ -864,7 +933,7 @@ impl Repo<'_> {
         refused: bool,
     ) -> Result<(), String> {
         let tree = |rev: &str| self.git(&["rev-parse", &format!("{rev}^{{tree}}")]);
-        let index = self.git(&["write-tree"])?;
+        let index = self.staged_tree()?;
         if index == tree(target)? && !refused {
             // The writer's separate index may make its files look like edits.
             if !self
@@ -874,20 +943,20 @@ impl Repo<'_> {
                 if self.needs_handoff(target, local, theirs)? {
                     return self.handoff(target, local, theirs);
                 }
-                self.still_at(local)?;
-                self.whole(&["read-tree", "-m", "-i", old, local])?;
+                self.read_index(local, old, local)?;
             }
-            self.still_at(local)?;
-            self.checkout(target, local, || {
-                // The hard links changed ctime. Refresh before checking for edits.
+            self.unheld(|| {
                 self.still_at(local)?;
-                self.whole(&["update-index", "--refresh"])?;
-                self.still_at(local)?;
-                self.whole(&["read-tree", "-m", "-u", target, local])
+                self.checkout(target, local, || {
+                    // The hard links changed ctime. Refresh before checking for edits.
+                    self.still_at(local)?;
+                    self.whole(&["update-index", "--refresh"])?;
+                    self.still_at(local)?;
+                    self.whole(&["read-tree", "-m", "-u", target, local])
+                })
             })?;
         } else if index == tree(old)? {
-            self.still_at(local)?;
-            self.whole(&["read-tree", "-m", "-i", old, local])?;
+            self.read_index(local, old, local)?;
         } else if index != tree(local)? {
             return Err("the staged files changed during sync; check `git status`".into());
         }
@@ -896,6 +965,14 @@ impl Repo<'_> {
             return self.clear();
         }
         self.settled()
+    }
+
+    /// Moves only the index from one commit to another, while the branch is at `local`.
+    fn read_index(&self, local: &str, from: &str, to: &str) -> Result<(), String> {
+        self.unheld(|| {
+            self.still_at(local)?;
+            self.whole(&["read-tree", "-m", "-i", from, to])
+        })
     }
 
     /// A scratch merge can leave a cleanly merged file in the index only.
@@ -940,23 +1017,24 @@ impl Repo<'_> {
         let work = work
             .to_str()
             .ok_or("the temporary merge path is not UTF-8")?;
+        self.read_index(local, target, local)?;
         self.still_at(local)?;
-        self.whole(&["read-tree", "-m", "-i", target, local])?;
-        self.still_at(local)?;
-        let result = self.whole(&[
-            "--git-dir=.git",
-            &format!("--work-tree={work}"),
-            "merge",
-            "--no-commit",
-            "--no-ff",
-            "--no-overwrite-ignore",
-            theirs,
-        ]);
+        let result = self.unheld(|| {
+            self.still_at(local)?;
+            self.whole(&[
+                "--git-dir=.git",
+                &format!("--work-tree={work}"),
+                "merge",
+                "--no-commit",
+                "--no-ff",
+                "--no-overwrite-ignore",
+                theirs,
+            ])
+        });
         // No MERGE_HEAD and no unmerged entries: Git refused the handoff (for
         // example a required filter could not run outside the bundle). Reverse
         // only our index transition. The working files never moved.
-        self.still_at(local)?;
-        self.whole(&["read-tree", "-m", "-i", local, target])?;
+        self.read_index(local, local, target)?;
         result?;
         Err("the bundle changed while starting the merge; check `git status`".into())
     }
@@ -1310,7 +1388,6 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     struct World {
         dir: tempfile::TempDir,
