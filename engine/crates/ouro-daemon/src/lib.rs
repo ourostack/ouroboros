@@ -4133,7 +4133,8 @@ impl Daemon {
             "Messages were left unanswered".into(),
             self.redactor.redact(&format!(
                 "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
-                 `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
+                 `inbound_journal` under its key: read it with `arc_query`, or with \
+                 `ouro-v2 sessions --message <key>` where a link's key is hidden. A turn may have acted \
                  before it failed, so check before you repeat anything. Answer what still matters, \
                  leave what was replaced or is out of date, and tell a sender who still waits if \
                  you won't do what they asked.",
@@ -5989,7 +5990,7 @@ impl Daemon {
         self.view(req, arc, &req.session)
             .for_board(req)
             .news(self.clock.now_ms())
-            .map(|text| self.redactor.redact(&text))
+            .map(|text| self.redactor.redact_elsewhere(&text))
     }
 
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
@@ -6969,7 +6970,7 @@ impl Daemon {
                 board.family_requests_unknown = false;
             }
             if let Some(text) = board.render() {
-                push_line(&mut evidence, &self.redactor.redact(&text));
+                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
             }
         }
         let rest = Arc::new(rest::Rest::new(
@@ -7095,7 +7096,7 @@ impl Daemon {
                 self.clock.now_ms(),
                 desk.as_ref(),
             ) {
-                push_line(&mut evidence, &self.redactor.redact(&text));
+                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
             }
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
@@ -7874,7 +7875,7 @@ impl Daemon {
             let mut news = waiting(history)?;
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
-            news.extend(said.map(|text| self.redactor.redact(&text)));
+            news.extend(said.map(|text| self.redactor.redact_elsewhere(&text)));
             news.extend(
                 desk.as_ref()
                     .map(|desk| desk.news(history, &self.redactor))

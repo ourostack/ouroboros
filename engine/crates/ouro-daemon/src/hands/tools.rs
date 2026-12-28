@@ -31,6 +31,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
+use crate::recent_exchange::{WHOLE_LINK, WHOLE_LINK_IN_RECORD};
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
@@ -43,7 +44,7 @@ use ouro_arc::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
-use ouro_core::redact::SecretRedactor;
+use ouro_core::redact::{LINK_KEY, SecretRedactor};
 use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
@@ -1101,6 +1102,7 @@ impl DaemonTools {
         }
         let now = self.clock.now_ms();
         let older = more.then(|| moments.last().map(|m| m.key.clone()));
+        let mut hidden = false;
         let entries: Vec<Value> = moments
             .into_iter()
             .map(|m| {
@@ -1125,6 +1127,10 @@ impl DaemonTools {
                         (kind, Some(from.to_string()))
                     }
                     MomentKind::Rested => ("rested", None),
+                    MomentKind::Handed => (
+                        "handed",
+                        m.sender.map(|from| labels.session(&from).to_string()),
+                    ),
                     MomentKind::Received => (
                         "received",
                         m.sender.map(|ext| {
@@ -1133,11 +1139,17 @@ impl DaemonTools {
                         }),
                     ),
                 };
+                // The chat itself keeps its working links.
+                let text = match m.session == ctx.session_id {
+                    true => self.redactor.redact(&m.text),
+                    false => self.redactor.redact_elsewhere(&m.text),
+                };
+                hidden |= text.contains(LINK_KEY);
                 let mut entry = json!({
                     "at": crate::format_utc_iso8601(m.at_ms),
                     "kind": kind,
                     "id": m.message_id.unwrap_or(m.key),
-                    "text": self.redactor.redact(&m.text),
+                    "text": text,
                 });
                 if let Some(by) = by {
                     entry["by"] = json!(by);
@@ -1152,6 +1164,9 @@ impl DaemonTools {
             })
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
+        if hidden {
+            out["hidden"] = json!(WHOLE_LINK);
+        }
         if let Some(why) = &out_of_date {
             out["out_of_date"] = json!(format!(
                 "This is only what this machine has, so newer messages and notes may be missing: {why}."
@@ -1712,7 +1727,14 @@ impl DaemonTools {
 
         let raw_json = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         let scrubbed = self.redactor.redact_value(&raw_json);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        let mut shown = self.redactor.redact_elsewhere(&scrubbed.to_string());
+        if shown.contains(LINK_KEY)
+            && let Ok(Value::Object(mut out)) = serde_json::from_str(&shown)
+        {
+            out.insert("hidden".into(), json!(WHOLE_LINK_IN_RECORD));
+            shown = Value::Object(out).to_string();
+        }
+        Ok(shown)
     }
 
     fn sense_status(&self, ctx: &ToolContext) -> Result<String, String> {
@@ -1929,7 +1951,7 @@ impl DaemonTools {
             board: machine.map(|machine| crate::nerves::friction::BoardOffer {
                 machine,
                 title: match text("board_title") {
-                    Some(title) => ouro_mind::now::gist(&self.redactor.redact(title)),
+                    Some(title) => ouro_mind::now::gist(&self.redactor.redact_elsewhere(title)),
                     None => match component.split(':').next() {
                         Some("tool") => "Tool problem",
                         Some("mcp") => "MCP problem",
@@ -2034,7 +2056,12 @@ impl DaemonTools {
             .into_iter()
             .take(MAX_SEARCH_MATCHES)
             .map(|(day, source, line, text)| {
-                let snippet: String = self.redactor.redact(&text).chars().take(240).collect();
+                // A record can quote what another session said; the desk is the agent's own words.
+                let text = match source.starts_with("arc/") {
+                    true => self.redactor.redact_elsewhere(&text),
+                    false => self.redactor.redact(&text),
+                };
+                let snippet: String = text.chars().take(240).collect();
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
                     found["line"] = json!(line);
@@ -2042,7 +2069,16 @@ impl DaemonTools {
                 found
             })
             .collect();
-        json!({"query": query, "matches": matches, "truncated": truncated})
+        let hidden = matches.iter().any(|m| {
+            m["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains(LINK_KEY))
+        });
+        let mut out = json!({"query": query, "matches": matches, "truncated": truncated});
+        if hidden {
+            out["hidden"] = json!(WHOLE_LINK_IN_RECORD);
+        }
+        out
     }
 }
 
@@ -2094,11 +2130,11 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
+                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what reached each chat). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
+                        "sql": {"type": "string", "description": "One read-only statement. In `inbound_journal`, a `text` that starts `[from your session` is your own, handed to that chat's turn; people wrote the rest. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
                         "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings and turn boundaries, read `daemon_events` (newest first, paired by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
@@ -2254,7 +2290,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
