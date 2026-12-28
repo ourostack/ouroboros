@@ -196,7 +196,8 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     let Some(model) = &cfg.speech_model else {
         return Ok(());
     };
-    let speech = ureq::post(&cfg.api("audio/speech"))
+    let speech = speech_agent()
+        .post(&cfg.api("audio/speech"))
         .set(header, &key)
         .set("Content-Type", "application/json")
         .timeout(REST_TIMEOUT)
@@ -212,10 +213,21 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
             )),
             _ => Err(cfg.turned_down(model, 400)),
         },
+        Ok(answer) if answer.status() >= 300 => Err(cfg.turned_down(model, answer.status())),
         other => check(other, "Azure OpenAI", |status| {
             cfg.turned_down(model, status)
         }),
     }
+}
+
+/// Keeps its connection between replies, so the next one starts sooner. It follows no redirect: one
+/// would take Azure's key, which is not in the header `ureq` strips, along to another host.
+fn speech_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(REST_TIMEOUT)
+        .redirects(0)
+        .build()
 }
 
 /// The field a refused request got wrong, when the answer names one.
@@ -383,10 +395,7 @@ impl TwilioRealtimeBridge {
                 cfg,
                 legs: Mutex::new(HashMap::new()),
                 telemetry,
-                speech: ureq::AgentBuilder::new()
-                    .timeout_connect(CONNECT_TIMEOUT)
-                    .timeout_read(REST_TIMEOUT)
-                    .build(),
+                speech: speech_agent(),
             }),
         }
     }
@@ -595,7 +604,7 @@ impl CallControlSink for TwilioRealtimeBridge {
 
 /// Has the speech model read a reply to the caller, unless it is cancelled first, and marks where
 /// it ends. If the model fails before the caller hears anything, it gets one more go. If it still
-/// fails, the reply is cut short there, so the agent knows and the floor is free.
+/// fails, the reply is cut short there, which frees the floor.
 fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
     let asked = Instant::now();
     let mut first_sound = None;
@@ -626,7 +635,8 @@ fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
     );
 }
 
-/// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled.
+/// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled,
+/// and then nothing is asked if it wasn't yet.
 fn read_once(
     inner: &Inner,
     leg: &Leg,
@@ -634,6 +644,9 @@ fn read_once(
     reading: &Arc<Reading>,
     first_sound: &mut Option<Instant>,
 ) -> Result<(), String> {
+    if leg.while_reading(reading).is_none() {
+        return Ok(());
+    }
     let cfg = &inner.cfg;
     let (header, key) = cfg.auth();
     let ask = json!({
@@ -642,6 +655,7 @@ fn read_once(
         "input": reading.text,
         "response_format": "pcm",
     });
+    let asked = Instant::now();
     let answer = inner
         .speech
         .post(&cfg.api("audio/speech"))
@@ -652,7 +666,14 @@ fn read_once(
             ureq::Error::Status(status, _) => format!("the speech model answered HTTP {status}"),
             e => format!("could not reach the speech model: {e}"),
         })?;
+    if answer.status() >= 300 {
+        return Err(format!(
+            "the speech model answered HTTP {}",
+            answer.status()
+        ));
+    }
     let mut pcm = answer.into_reader();
+    let mut said = Duration::ZERO;
     let mut to_phone = ToPhone::default();
     // 100 ms at a time.
     let mut piece = [0; 4_800];
@@ -660,6 +681,12 @@ fn read_once(
         let n = pcm
             .read(&mut piece)
             .map_err(|e| format!("the speech model broke off: {e}"))?;
+        // 24,000 samples a second, two bytes each.
+        said += Duration::from_secs(n as u64) / 48_000;
+        // A trickle never trips the read timeout, but the caller hears as little as from a stall.
+        if n > 0 && asked.elapsed() > said + REST_TIMEOUT {
+            return Err("the speech model fell too far behind".into());
+        }
         let mulaw = match n {
             0 => to_phone.finish(),
             n => to_phone.feed(&piece[..n]),
