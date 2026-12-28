@@ -1443,6 +1443,45 @@ fn a_resumed_turn_is_heard_on(name: &str) {
     }
 }
 
+/// What another turn wrote while this one waited for an approval counted as this one's, so friends
+/// never heard its reply and went on counting the message that approved it (ouroboros#4529).
+#[test]
+fn friends_hears_an_approved_turn_after_another_turn_wrote_while_it_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    let steps = vec![vec![("sign", json!({}))], vec![sends("sam", ANSWER)]];
+    let model = Script::new(steps, Ok(REPLY));
+    model.let_on(usize::MAX);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    // The second turn is asked once more after its send, since its last text goes nowhere.
+    for (id, text, asked) in [
+        ("m1", "note it", 1),
+        ("m2", READ[0], 4),
+        ("m3", "approve", 5),
+    ] {
+        say(&sense, id, text, NOON);
+        until(id, &root, || model.asked.load(Ordering::SeqCst) == asked);
+        assert!(host.wait_idle(PATIENCE));
+    }
+    let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap();
+    let events = heard
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let ours = events.filter(|e| e["from"] == "agent" && e["type"] == "message");
+    let ours: Vec<_> = ours.map(|e| json!([e["text"], e["replyTo"]])).collect();
+    assert_eq!(ours, [json!([ANSWER, "m2"]), json!([REPLY, "m3"])]);
+    let got = outbox.0.lock().unwrap().clone();
+    assert_eq!(
+        got.iter().filter(|text| *text == REPLY).count(),
+        1,
+        "{got:?}"
+    );
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// One message to Sam that arrives, one that may not have, and one to another chat.
 fn some_sends() -> Vec<(&'static str, Value)> {
     vec![
