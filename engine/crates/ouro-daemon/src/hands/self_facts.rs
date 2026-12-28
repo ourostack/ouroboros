@@ -3,6 +3,7 @@
 //! the rule that decides it. What this machine can't see is listed as not known, so nobody has to
 //! guess it.
 
+use crate::credentials::is_copilot;
 use crate::heart::git::{SYNC_STALE_MS, git_in, run_until};
 use crate::providers::{LiveLanes, parse_lane_fallbacks};
 use ouro_arc::format_iso8601_utc;
@@ -72,11 +73,11 @@ impl LanesNow {
     }
 }
 
-/// A provider with its company first where its id doesn't make plain whose it is.
+/// The company behind a provider, one name for every id a lane may give it.
 fn company(provider: String) -> String {
     match provider.as_str() {
-        "github-copilot" => "GitHub (github-copilot)".into(),
-        "openai-codex" => "OpenAI (openai-codex)".into(),
+        id if is_copilot(id) => "GitHub (Copilot)".into(),
+        "openai" | "openai-compat" | "openai-codex" => "OpenAI".into(),
         _ => provider,
     }
 }
@@ -91,7 +92,7 @@ pub(crate) fn carried_by(sense: &str, bundle: &Path) -> Option<Vec<&'static str>
         "teams" => vec!["Microsoft"],
         "telegram" => vec!["Telegram"],
         "voice" => vec!["Twilio (the phone line)", "OpenAI (the voice)"],
-        "mail" => vec!["the agent's mail service"],
+        "mail" => vec!["the agent's mail service, which keeps the mailbox"],
         "a2a" if json_file(&bundle.join("state/senses/a2a/peers.json"))["relay"].is_string() => {
             vec!["a relay between agents, which sees only sealed messages"]
         }
@@ -168,7 +169,7 @@ pub(crate) fn where_it_goes(
             "names": lanes.map(LanesNow::providers),
             "get": "the chat, the agent's instructions and what its tools return, on every turn; which provider and model each lane uses, and what it falls back to, is in `lanes`",
         },
-        "messaging": "`carried_by` on the entry in `senses.entries` for the sense this chat came in on; null means not known. They pass messages on; whether they keep copies isn't known",
+        "messaging": "`carried_by` on the entry in `senses.entries` for the sense this chat came in on; null means not known. Whether they keep copies isn't known unless the entry says so",
         "also": [
             "a web search or a fetched page tells that search service or site what was asked for",
             "a tool server in `mcp_servers` gets what the agent sends it",
@@ -179,7 +180,7 @@ pub(crate) fn where_it_goes(
         "sync": sync(bundle, now_ms, guest),
         "other_machines": other_machines(bundle, now_ms),
         "not_known": [
-            "what each provider and messaging service keeps, for how long, and which other companies they use",
+            "what each provider and messaging service keeps beyond what is said here, for how long, and which other companies they use",
             "what the other people in a chat keep or pass on",
             "who can open the git repository that sync uses",
             "copies kept elsewhere: a backup saved with `--out`, Time Machine or a cloud drive",
@@ -310,6 +311,20 @@ fn other_machines(bundle: &Path, now_ms: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_id_of_one_company_counts_once() {
+        let ids = [
+            "github-copilot",
+            "copilot",
+            "openai",
+            "openai-codex",
+            "minimax",
+        ];
+        let names: BTreeSet<String> = ids.map(|id| company(id.into())).into();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(names, ["GitHub (Copilot)", "OpenAI", "minimax"]);
+    }
 
     #[test]
     fn a_git_address_tells_only_the_kind_of_host() {
