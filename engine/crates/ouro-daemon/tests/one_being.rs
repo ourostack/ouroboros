@@ -1043,9 +1043,9 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         .unwrap();
     assert_eq!(saved.body, ask);
 
-    // The next turn reads the card again. Only a prompt naming this exact row covers it.
+    // The next turn reads the card again. Only a prompt naming this step covers it.
     card("merged");
-    let task = json!({"id":"sam", "title":"Call Sam", "prompt":"Check trips/boat#tell",
+    let task = json!({"id":"sam", "title":"Call Sam", "prompt":"Call Sam\nPromise-Step: boat#2",
         "schedule":"once", "status":"active", "enabled":true, "one_shot":true,
         "next_run_ms": T1430 + MIN});
     arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "sam", &task)
@@ -1066,7 +1066,7 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         "---\nstatus: paused\n---\n## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
          |---|---|---|---|---|\n| tell | - | - | pending | - |\n",
     );
-    watch["prompt"] = json!("Check trips/boat#tell");
+    watch["prompt"] = json!("Call Sam\nPromise-Step: boat#2");
     arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, "crew", generation, &watch)
         .unwrap();
     let seen = board();
@@ -1076,6 +1076,47 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         "{seen}"
     );
     assert!(!seen.contains("- on trips/boat"), "{seen}");
+
+    // A step on another card goes by that card, whichever of the two is paused.
+    let table = "## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
+                 |---|---|---|---|---|\n| hire | - | - | pending | - |\n";
+    write(
+        &root,
+        "desk/trips/crew/task.md",
+        &format!("---\nstatus: processing\n---\n{table}"),
+    );
+    let ask = |on: &str, step: &str| {
+        json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+            "words":"hire a crew", "keptBy":on,
+            "steps":[{"step":"hire", "keptBy":format!("{step}#hire")}]})
+    };
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "hire",
+        &ask("trips/boat", "trips/crew"),
+    )
+    .unwrap();
+    write(
+        &root,
+        "desk/trips/rest/task.md",
+        &format!("---\nstatus: paused\n---\n{table}"),
+    );
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "rest",
+        &ask("trips/crew", "trips/rest"),
+    )
+    .unwrap();
+    let seen = board();
+    assert!(
+        seen.contains("trips/crew#hire: pending; nobody linked"),
+        "{seen}"
+    );
+    assert!(seen.contains("trips/rest#hire: pending"), "{seen}");
+    assert!(
+        !seen.contains("trips/rest#hire: pending; nobody linked"),
+        "{seen}"
+    );
 }
 
 /// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
@@ -1113,9 +1154,13 @@ fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
         "words":"fix the boat tool", "keptBy":"trips/boat", "steps":steps});
     arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
         .unwrap();
-    for (id, status) in [("fix", "active"), ("answer", "running"), ("ship", "active")] {
+    for (id, step, status) in [
+        ("fix", 1, "active"),
+        ("answer", 3, "running"),
+        ("ship", 4, "active"),
+    ] {
         let task = json!({"id":format!("see-{id}"), "title":"Look again",
-            "prompt":format!("Check trips/boat#{id}"), "schedule":"once", "status":status,
+            "prompt":format!("Look\nPromise-Step: boat#{step}"), "schedule":"once", "status":status,
             "enabled":true, "one_shot":true, "next_run_ms": T1430 + 1440 * MIN});
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("see-{id}"), &task)
             .unwrap();
