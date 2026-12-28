@@ -1283,8 +1283,11 @@ fn a_gone_job_is_missing_on_the_board_and_both_lists_without_running_the_watch()
         board.contains("not looking: job gone") && !board.contains("wakes me"),
         "{board}"
     );
-    let uncovered = format!("watch {id} (not looking): #1 cut it");
-    assert!(board.contains(&uncovered), "{board}");
+    // It ended by itself, so the next scan wakes the agent for the step.
+    assert!(
+        board.contains(&covered) && board.contains("the next scan deals with"),
+        "{board}"
+    );
     assert!(
         board.contains(&ouro_arc::format_iso8601_utc(checked)),
         "{board}"
@@ -1298,6 +1301,47 @@ fn a_gone_job_is_missing_on_the_board_and_both_lists_without_running_the_watch()
     assert_eq!(w.status(&id), TASK_WATCHING);
     assert_eq!(w.record(&id), monitor);
     assert_eq!(arc.list_jobs(None).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_stopped_by_hand_covers_its_step_only_while_a_match_waits() {
+    for matched in [false, true] {
+        let w = world();
+        w.card(false);
+        let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+            "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+            "steps":[{"step":"cut it"}]});
+        w.arc()
+            .put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+            .unwrap();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "max_wakes":3, "debounce_seconds":600,
+                    "prompt":"Read site/film-day.\nPromise-Step: cut#1"}),
+            )
+            .unwrap();
+        let job = w.record(&id).job_id;
+        jobs.keep(&job);
+        w.wait_output(&id, "news");
+        assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        assert_eq!(w.record(&id).matched.is_empty(), !matched);
+        w.daemon.job_manager().unwrap().kill(&job).unwrap();
+        let board = w.board();
+        let looks = if matched { "" } else { " (not looking)" };
+        assert!(
+            board.contains(&format!("watch {id}{looks}: #1 cut it"))
+                && board.contains("not looking: job gone"),
+            "{board}"
+        );
+        assert_eq!(board.contains("- on site/film-day ("), matched, "{board}");
+        // What the board said is what happens.
+        let fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+        assert_eq!(fired.len(), usize::from(matched));
+    }
 }
 
 #[cfg(unix)]

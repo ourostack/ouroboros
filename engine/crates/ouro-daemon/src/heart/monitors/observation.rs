@@ -1,6 +1,6 @@
 //! Evidence from the machine keeping a watch. Reading it never runs the monitor.
 
-use ouro_arc::{ArcStore, JobMonitor, WakeOn, format_iso8601_utc};
+use ouro_arc::{ArcStore, JobMonitor, JobStatus, WakeOn, format_iso8601_utc};
 use ouro_hands::jobs::{JobGroups, JobProcess};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,9 +31,14 @@ fn known_source<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Wake
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Observation {
     state: State,
-    /// A wake it fired hasn't been dealt with, so it still covers its work even if its job is over.
+    /// A wake it fired hasn't been dealt with, or a line it matched will wake the agent. It covers
+    /// its work even if its job is over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake_due: bool,
+    /// Its job ended by itself or waits to be resumed: the next scan wakes the agent or starts the
+    /// job again, so it covers its work until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    next_scan_acts: bool,
     #[serde(
         default,
         deserialize_with = "known_source",
@@ -55,12 +60,13 @@ impl Observation {
     pub(crate) fn here(arc: &ArcStore, groups: &JobGroups, id: &str, m: &JobMonitor) -> Self {
         let mut result = Self {
             source: Some(m.wake_on),
-            wake_due: m.wake.is_some(),
+            wake_due: m.wake.is_some() || !m.matched.is_empty(),
             last_scan_ms: arc.last_monitor_scan(id).or(m.last_scan_ms),
             ..Self::default()
         };
         if m.paused_from.is_some() {
             result.state = State::Paused;
+            result.wake_due = false;
             result.last_event_seen_ms = m.last_event_seen_ms;
             return result;
         }
@@ -88,7 +94,11 @@ impl Observation {
         } else {
             let process = match arc.get_job(&m.job_id) {
                 Ok(Some(job)) if !arc.elsewhere()(job.machine_id.as_deref()) => {
-                    groups.observe(&job)
+                    let process = groups.observe(&job);
+                    // One stopped by hand wakes nobody.
+                    result.next_scan_acts = process == JobProcess::Missing
+                        && (job.status != JobStatus::Killed || m.resume_job);
+                    process
                 }
                 Ok(None) => JobProcess::Missing,
                 _ => JobProcess::Unknown,
@@ -121,9 +131,9 @@ impl Observation {
         matches!(self.state, State::Frozen | State::Missing)
     }
 
-    /// It has stopped looking and owes no wake, so it covers nothing.
+    /// It has stopped looking and won't act again without somebody, so it covers nothing.
     pub(crate) fn stopped(self) -> bool {
-        self.job_stopped() && !self.wake_due
+        self.job_stopped() && !self.wake_due && !self.next_scan_acts
     }
 
     pub(crate) fn wake_due(self) -> bool {
@@ -148,6 +158,9 @@ impl Observation {
                     |at| format!("first seen stopped {}", format_iso8601_utc(at)),
                 );
                 parts.push(format!("not looking: job frozen, {since}"));
+            }
+            State::Missing if self.next_scan_acts && !self.wake_due => {
+                parts.push("not looking: job gone, which the next scan deals with".into());
             }
             State::Missing => parts.push("not looking: job gone".into()),
             State::Unknown => parts.push("watch state unknown".into()),
