@@ -2578,14 +2578,13 @@ impl ControlClient {
     fn url(&self, path: &str) -> std::result::Result<String, String> {
         let url = format!("{}{path}", self.base_url);
         // ureq 3 sends the request, token included, to port 80 when it can't read the port.
-        if let Ok(uri) = url.parse::<control_ureq::http::Uri>()
-            && let Some(authority) = uri.authority()
-            && authority.port().is_none()
-            && !authority.as_str().ends_with(authority.host())
-        {
-            return Err(format!("`{}` is not an address: bad port", self.base_url));
+        match url.parse::<control_ureq::http::Uri>() {
+            Ok(uri) if uri.port().is_some() => Ok(url),
+            _ => Err(format!(
+                "`{}` is not a daemon's address: it needs a host and a port",
+                self.base_url
+            )),
         }
-        Ok(url)
     }
 
     pub fn get(&self, path: &str) -> std::result::Result<(u16, Value), String> {
