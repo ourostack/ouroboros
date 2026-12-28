@@ -1,0 +1,1 @@
+Preview finished scheduled histories with `ouro-v2 db compact --dry-run`. Confirm the preview offline to shorten eligible working output after 14 days while keeping messages, receipts and outcomes. The report separates smaller histories from space reclaimed on disk.

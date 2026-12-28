@@ -26,6 +26,7 @@ mod machine;
 mod now;
 mod owed;
 mod query;
+mod retention;
 mod runtime;
 mod schedule;
 mod schema;
@@ -78,9 +79,10 @@ pub use owed::{
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,
     MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, ReadOnlyQueryResult, TABLES_IN_WORDS,
-    TableLookupFilter, inspect_db_stats, query_readonly_sql, query_readonly_table,
-    resolve_queryable_table,
+    TableLookupFilter, database_footprint, inspect_db_stats, preview_flight_events,
+    query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
+pub use retention::{HistoryCompaction, history_writer, scheduled_history, session_file_stem};
 pub use runtime::{
     FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit, SessionHistoryTail,
     StoredSessionHistory,

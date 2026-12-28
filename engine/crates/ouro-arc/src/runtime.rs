@@ -81,12 +81,12 @@ pub enum OutboundHistoryCommit {
     StaleGeneration,
 }
 
-enum HistoryCasOutcome {
+pub(crate) enum HistoryCasOutcome {
     Committed(u64),
     Stale,
 }
 
-fn apply_session_history_cas_in_tx(
+pub(crate) fn apply_session_history_cas_in_tx(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
     blob_key: &str,

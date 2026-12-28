@@ -369,7 +369,7 @@ impl ScheduleTools {
         };
 
         self.store
-            .create_scheduled_task(&task)
+            .create_local_task(&task)
             .map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();

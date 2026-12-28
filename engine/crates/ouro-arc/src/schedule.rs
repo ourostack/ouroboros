@@ -1163,6 +1163,7 @@ impl ArcStore {
                 rec.generation,
                 &serde_json::to_value(&task)?,
             )?;
+            tx.note_scheduled_end(id)?;
             Ok(task)
         })
     }
@@ -1309,6 +1310,9 @@ impl ArcStore {
                 rec.generation,
                 &serde_json::to_value(&task)?,
             )?;
+            if !task.enabled {
+                tx.note_scheduled_end(id)?;
+            }
             Ok(Some(task))
         })
     }
@@ -1391,12 +1395,35 @@ impl ArcStore {
 
     /// Persists one durable execution receipt in `habit_receipts`.
     pub fn record_habit_receipt(&self, receipt: &HabitReceipt) -> Result<u64> {
+        self.save_receipt(receipt, None)
+    }
+
+    /// Bind the receipt to the scheduler's actual occurrence, including a resumed
+    /// occurrence whose due time moved. Imported receipts do not acquire this evidence.
+    pub fn record_scheduled_receipt(&self, key: &str, receipt: &HabitReceipt) -> Result<u64> {
+        if receipt.kind != "scheduled_task"
+            || !key.rsplit_once(':').is_some_and(|(session, due)| {
+                session == format!("scheduled:{}", receipt.habit_id) && due.parse::<u64>().is_ok()
+            })
+        {
+            return Err(ArcError::Invalid {
+                what: "scheduled receipt",
+                detail: "occurrence does not match task".into(),
+            });
+        }
+        self.save_receipt(receipt, Some(key))
+    }
+
+    fn save_receipt(&self, receipt: &HabitReceipt, key: Option<&str>) -> Result<u64> {
         validate_id("habit receipt id", &receipt.id)?;
         let mut stored = receipt.clone();
         if stored.day_utc.is_empty() {
             stored.day_utc = day_from_ms(stored.ran_at_ms);
         }
-        let body = serde_json::to_value(&stored)?;
+        let mut body = serde_json::to_value(&stored)?;
+        if let Some(key) = key {
+            body["scheduled_key"] = Value::String(key.to_owned());
+        }
         self.put_record(KIND_HABIT_RECEIPTS, &stored.id, &body)
     }
 

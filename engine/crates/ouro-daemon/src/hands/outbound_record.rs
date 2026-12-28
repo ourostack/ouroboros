@@ -474,6 +474,8 @@ fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
 }
 
 fn write_pending(bundle_root: &Path, pending: &PendingRecord) -> Result<(), String> {
+    let _writer =
+        ouro_arc::history_writer(&bundle_root.join("state")).map_err(|e| e.to_string())?;
     let digest = Sha256::digest(pending.delivery_id.as_bytes());
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     let dir = pending_dir(bundle_root, &pending.session);

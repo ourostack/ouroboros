@@ -165,6 +165,7 @@ fn parse_body<T: DeserializeOwned>(table: &str, id: &str, text: &str) -> Result<
 /// Operations inside one open transaction. Obtained from [`ArcStore::transaction`].
 pub struct Tx<'a> {
     conn: &'a Connection,
+    pub(crate) lineage: Option<&'a crate::retention::Lineage>,
 }
 
 impl<'a> Tx<'a> {
@@ -464,6 +465,8 @@ pub struct ArcStore {
     /// WAL away as the last one closes.
     readers: Arc<Mutex<Vec<Connection>>>,
     conn: Arc<Mutex<Connection>>,
+    // Must outlive all of this handle's connections: closing SQLite can checkpoint the WAL.
+    lineage: Option<Arc<crate::retention::Lineage>>,
     path: PathBuf,
     snapshot_read_failures: Arc<AtomicUsize>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
@@ -474,6 +477,7 @@ impl Clone for ArcStore {
         Self {
             readers: Arc::clone(&self.readers),
             conn: Arc::clone(&self.conn),
+            lineage: self.lineage.clone(),
             path: self.path.clone(),
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
             direct_approval: self.direct_approval.clone(),
@@ -640,6 +644,7 @@ impl ArcStore {
         LIVE.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf());
+        let lineage = crate::retention::Lineage::writer(path);
         let mut wait = OpenWait::new(budget);
         let mut conn = wait
             .retry(|_| Connection::open(path).map_err(ArcError::from))
@@ -647,7 +652,9 @@ impl ArcStore {
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, schema::migrate)?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        Ok(Self::connected(path, conn))
+        let mut store = Self::connected(path, conn);
+        store.lineage = lineage.map(Arc::new);
+        Ok(store)
     }
 
     /// A separate `status` process must never set up the store or queue behind a writer.
@@ -671,6 +678,7 @@ impl ArcStore {
         Self {
             readers: Arc::default(),
             conn: Arc::new(Mutex::new(conn)),
+            lineage: None,
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
             direct_approval: None,
@@ -713,7 +721,10 @@ impl ArcStore {
     pub fn transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&Tx { conn: &tx })?;
+        let out = f(&Tx {
+            conn: &tx,
+            lineage: self.lineage.as_deref(),
+        })?;
         tx.commit()?;
         Ok(out)
     }
@@ -725,7 +736,10 @@ impl ArcStore {
         let idle = self.readers().pop();
         let mut conn = idle.map_or_else(|| open_readonly_connection(&self.path), Ok)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let out = f(&Tx { conn: &tx })?;
+        let out = f(&Tx {
+            conn: &tx,
+            lineage: None,
+        })?;
         tx.commit()?;
         self.readers().push(conn);
         Ok(out)
