@@ -845,14 +845,16 @@ impl Repo<'_> {
         let (Some(old), Some(target)) = (old.get(path), target.get(path)) else {
             return Ok(false);
         };
+        // All three as git stores them. On disk the line endings can differ, as on Windows, and
+        // then every line would look changed.
+        let has = self.git(&["hash-object", "-w", "--", path])?;
+        let id = |entry: &str| entry.get(7..).unwrap_or_default().to_string();
         let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
-        let mut files = vec![self.root.join(path)];
-        for (name, entry) in [("old", old), ("target", target)] {
-            let id = entry.get(7..).unwrap_or_default();
-            let as_file = ["cat-file", "--filters", &format!("--path={path}"), id];
+        let mut files = Vec::new();
+        for (name, id) in [("has", has), ("old", id(old)), ("target", id(target))] {
             let file = scratch.path().join(name);
-            fs::write(&file, self.run(&as_file, None, SHORT, self.stopped)?)
-                .map_err(|e| e.to_string())?;
+            let text = self.run(&["cat-file", "blob", &id], None, SHORT, self.stopped)?;
+            fs::write(&file, text).map_err(|e| e.to_string())?;
             files.push(file);
         }
         let mut merge = vec!["merge-file", "-p", "-q"];
@@ -1811,7 +1813,12 @@ exec cat
 
     #[test]
     fn a_record_written_over_one_the_merge_had_not_reached_is_merged_with_the_remotes() {
-        for staged in ["", "git read-tree $to"] {
+        // The last is what Windows does: git's line endings aren't the daemon's.
+        for staged in [
+            "",
+            "git read-tree $to",
+            "git config core.autocrlf true && git read-tree $to",
+        ] {
             unreached_record(staged);
         }
     }
