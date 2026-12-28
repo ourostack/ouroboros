@@ -336,7 +336,7 @@ mod tests {
         );
         let caller = Caller {
             method: "POST".into(),
-            user_agent: health.redact("curl/8 password=bb-pass-topsecret", "none given"),
+            user_agent: health.redact("curl/8 bb-pass-topsecret", "none given"),
             peer: "127.0.0.1:50000".into(),
         };
         let line = format_refusal_log("webhook_rejected", Level::Warn, &caller, &rej);
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(parsed["attrs"]["status"], 404);
         assert_eq!(parsed["attrs"]["path"], "/wrong");
         assert_eq!(parsed["attrs"]["reason"], "unknown webhook path");
-        assert_eq!(parsed["attrs"]["user_agent"], "curl/8 password=[REDACTED]");
+        assert_eq!(parsed["attrs"]["user_agent"], "curl/8 [REDACTED]");
         assert_eq!(parsed["attrs"]["peer"], "127.0.0.1:50000");
     }
 
