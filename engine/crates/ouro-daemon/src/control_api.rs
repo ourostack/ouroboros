@@ -2509,12 +2509,15 @@ fn handle_websocket(
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn build_control_agent(read_timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(CONTROL_CONNECT_TIMEOUT)
-        .timeout_read(read_timeout)
-        .timeout_write(CONTROL_WRITE_TIMEOUT)
+fn build_control_agent(read_timeout: Duration) -> control_ureq::Agent {
+    control_ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(CONTROL_CONNECT_TIMEOUT))
+        .timeout_per_read(Some(read_timeout))
+        .timeout_per_write(Some(CONTROL_WRITE_TIMEOUT))
         .build()
+        .into()
 }
 
 #[derive(Debug, Clone)]
@@ -2523,8 +2526,8 @@ pub struct ControlClient {
     token: String,
     read_timeout: Duration,
     turn_timeout: Duration,
-    agent: ureq::Agent,
-    turn_agent: ureq::Agent,
+    agent: control_ureq::Agent,
+    turn_agent: control_ureq::Agent,
 }
 
 impl ControlClient {
@@ -2575,23 +2578,23 @@ impl ControlClient {
         let resp = self
             .agent
             .get(&url)
-            .set("Authorization", &format!("Bearer {}", self.token))
+            .header("Authorization", format!("Bearer {}", self.token))
             .call();
         parse_client_resp(resp)
     }
 
     fn post_with_agent(
         &self,
-        agent: &ureq::Agent,
+        agent: &control_ureq::Agent,
         path: &str,
         body: &Value,
     ) -> std::result::Result<(u16, Value), String> {
         let url = format!("{}{path}", self.base_url);
         let resp = agent
             .post(&url)
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .send(body.to_string());
         parse_client_resp(resp)
     }
 
@@ -2646,22 +2649,24 @@ impl ControlClient {
         let resp = self
             .turn_agent
             .post(&url)
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .set("Content-Type", "application/json")
-            .set("Accept", "text/event-stream")
-            .send_string(&body.to_string());
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .send(body.to_string());
         match resp {
-            Ok(r) if r.content_type() == "text/event-stream" => {
+            Ok(r)
+                if r.status().is_success() && response_content_type(&r) == "text/event-stream" =>
+            {
                 Ok(TurnStream::Events(TurnEvents {
-                    reader: BufReader::new(r.into_reader()),
+                    reader: BufReader::new(Box::new(r.into_body().into_reader())),
                     ended: false,
                 }))
             }
-            Ok(r) => Err(format!(
+            Ok(r) if r.status().is_success() => Err(format!(
                 "the daemon answered a streamed turn with `{}`, not an event stream",
-                r.content_type()
+                response_content_type(&r)
             )),
-            Err(e) => match parse_client_resp(Err(e))? {
+            other => match parse_client_resp(other)? {
                 (404, val)
                     if val.pointer("/error/code").and_then(Value::as_str) == Some("not_found") =>
                 {
@@ -2802,23 +2807,39 @@ fn percent_encode_segment(s: &str) -> String {
     out
 }
 
+fn response_content_type(response: &control_ureq::http::Response<control_ureq::Body>) -> &str {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .unwrap_or("text/plain")
+}
+
 fn parse_client_resp(
-    resp: std::result::Result<ureq::Response, ureq::Error>,
+    resp: std::result::Result<
+        control_ureq::http::Response<control_ureq::Body>,
+        control_ureq::Error,
+    >,
 ) -> std::result::Result<(u16, Value), String> {
-    let response = match resp {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-        Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
-    };
-    let status = response.status();
-    let text = response.into_string().map_err(|e| {
-        let problem = format!("could not read the daemon's reply: {e}");
-        // Callers distinguish a refusal from a lost answer by the HTTP prefix.
-        if (200..300).contains(&status) {
-            problem
-        } else {
-            format!("HTTP {status}: {problem}")
-        }
-    })?;
+    let response = resp.map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            let problem = format!("could not read the daemon's reply: {e}");
+            // Callers distinguish a refusal from a lost answer by the HTTP prefix.
+            if (200..300).contains(&status) {
+                problem
+            } else {
+                format!("HTTP {status}: {problem}")
+            }
+        })?;
+    let text = String::from_utf8_lossy(&bytes);
     let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
     Ok((status, value))
 }

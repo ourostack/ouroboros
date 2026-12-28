@@ -1,7 +1,7 @@
 name: rust-v2
 
 # Ouroboros v2 engine (engine/): format, lint and test on every OS before a change to it merges. Pull requests
-# run Linux and Windows; the merge queue adds macOS.
+# run Linux and Windows and the control-client regression on macOS; the merge queue adds all macOS tests.
 # Uses a fast path-detection job (`changes`) and an always-reporting summary gate
 # (`rust-v2`) so the check can be required on main without stalling non-engine PRs
 # or merge-queue builds.
@@ -251,6 +251,34 @@ jobs:
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
+  macos-control-client:
+    name: macOS control-client regression
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.engine == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}-control-client
+          restore-keys: rust-v2-macos-latest-
+      - name: Exercise unread-request resets and truncated replies
+        run: |
+          cargo test -p ouro-daemon --locked control_client_keeps_replies_when_peer_closes_with_request_unread
+          cargo test -p ouro-daemon --locked control_client_does_not_follow_a_redirect_after_a_command
+          cargo test -p ouro-daemon --locked cancel_reply_needs_the_whole_body_but_not_a_clean_close
+          cargo test -p ouro-cli --locked --test ouro-cli cancel_reports_an_early_refusal_even_when_the_peer_leaves_the_request_unread
+
   # Apart from `rust`, whose Linux job was close to its limit with these 8 minutes in it. It runs
   # without the `rust` job's cache; its slowest build starts fresh anyway.
   install:
@@ -326,7 +354,7 @@ jobs:
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
     name: rust-v2
-    needs: [changes, rust, install, audit]
+    needs: [changes, rust, install, audit, macos-control-client]
     if: always()
     runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
@@ -342,6 +370,8 @@ jobs:
           RUST_RESULT: ${{ needs.rust.result }}
           INSTALL_RESULT: ${{ needs.install.result }}
           AUDIT_RESULT: ${{ needs.audit.result }}
+          MACOS_CONTROL_RESULT: ${{ needs.macos-control-client.result }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} install=${INSTALL_RESULT} audit=${AUDIT_RESULT}"
 
@@ -357,6 +387,11 @@ jobs:
 
           if [ "$ENGINE_CHANGED" != "true" ]; then
             echo "::error::rust-v2 gate failed: unexpected changes.outputs.engine='${ENGINE_CHANGED}'"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$MACOS_CONTROL_RESULT" != "success" ]; then
+            echo "::error::rust-v2 gate failed: macOS control-client regression result=${MACOS_CONTROL_RESULT}"
             exit 1
           fi
 

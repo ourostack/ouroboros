@@ -373,8 +373,8 @@ fn cancel_keeps_a_complete_reply_when_the_daemon_closes_immediately() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cancel_reports_an_early_refusal_even_when_the_peer_leaves_the_request_unread() {
-    // A reset can reach the client before the refusal. Neither may abort the process.
-    cancel_with_reply(NOT_FOUND, true, EXIT_ERROR);
+    let refused = cancel_with_reply(NOT_FOUND, true, EXIT_ERROR);
+    assert_eq!(refused["error"]["problem"], "HTTP 404: request failed");
 }
 
 #[test]

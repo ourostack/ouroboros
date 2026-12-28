@@ -39,6 +39,7 @@ tempfile.workspace = true
 ureq.workspace = true
 url = "2"
 zeroize.workspace = true
+control-ureq = { version = "3.6.1", package = "ureq", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 uds_windows.workspace = true
