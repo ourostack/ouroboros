@@ -2323,6 +2323,11 @@ fn previous_daemon_exited(root: &Path) -> bool {
     read_descriptor(root).is_some_and(|desc| !ouro_core::turn::is_os_pid_alive(desc.pid))
 }
 
+/// Only what `ouro-v2` does: a service of the person's own may start it all the same.
+fn wont_start_again(why: &str) -> String {
+    format!("`{TOOL_NAME}` won't start it again after the computer restarts: {why}.")
+}
+
 fn starting_status(agent: String) -> ExecResult {
     let text = format!("agent {agent}: daemon is starting");
     let mut out = OutcomeBuilder::done("status", &text);
@@ -2366,17 +2371,24 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let minded = |plain: Option<bool>| {
         let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
         let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        let wanted = kept && !uses_synthetic && !has(p, "foreground");
-        let kept = match wanted {
-            true => minder::for_up(&root, &agent, plain),
-            false => Ok(None),
+        let by_launchd =
+            || launchd::starts(&launchd::system, &launchd::agents_dir(), &agent, &root) == Ok(true);
+        let kept = if uses_synthetic || has(p, "foreground") {
+            Ok(None)
+        } else if kept {
+            minder::for_up(&root, &agent, plain)
+        } else if by_launchd() {
+            Ok(None)
+        } else {
+            let folders: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+            Err(format!(
+                "it does that only for agents kept in {}",
+                folders.join(" or ")
+            ))
         };
         match kept {
             Ok(said) => (said.map_or(String::new(), |said| format!(" {said}.")), None),
-            Err(why) => (
-                format!(" It won't come back by itself after the computer restarts: {why}."),
-                Some(why),
-            ),
+            Err(why) => (format!(" {}", wont_start_again(&why)), Some(why)),
         }
     };
     // Never a second daemon beside one that is only slow.
@@ -2739,10 +2751,12 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             text,
         };
     }
+    // Before it answers, because one slower than this waits still has to come back.
+    let at_sign_in = cfg!(windows).then(|| minded(Some(plain)));
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
-            let (minder, stays_down) = minded(Some(plain));
+            let (minder, stays_down) = at_sign_in.unwrap_or_else(|| minded(Some(plain)));
             let how = format!("{how}{minder}");
             let mut out = OutcomeBuilder::done(
                 "up",
@@ -3087,6 +3101,19 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         && let Err(why) = sign_in::stop(&launchd::system, agent, root)
     {
         stays = format!(" It still starts at the next sign-in: {why}.");
+    }
+    // A starting daemon has no record of its own yet to stop it by.
+    let starting = Instant::now() + UP_ANSWERS;
+    while Startup::in_progress(root) {
+        if Instant::now() > starting {
+            let problem = format!("the daemon for `{agent}` is still starting.{stays}");
+            let fix = format!(
+                "run `{TOOL_NAME} down --bundle {0}` again once `{TOOL_NAME} status --bundle {0}` no longer says it is starting",
+                root.display()
+            );
+            return refused(Box::new(failure("down", "still_starting", problem, fix)));
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
@@ -3833,7 +3860,8 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
 
 /// How long a starting daemon waits for Node and its Desk.
 const DESK_AT_START: Duration = Duration::from_secs(10);
-/// How long `up` waits for the daemon it started: those, then 15 seconds to start.
+/// How long `up` waits for the daemon it started, and `down` for one that is starting: those, then
+/// 15 seconds to start.
 const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
 
 /// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's

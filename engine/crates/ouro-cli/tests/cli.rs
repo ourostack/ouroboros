@@ -353,6 +353,54 @@ fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
 }
 
 #[test]
+fn down_stops_a_daemon_that_is_still_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    std::fs::create_dir(root.join("state")).unwrap();
+    // The one before a restart, which left its record.
+    write(
+        &root,
+        "state/daemon.json",
+        &json!({"pid": 0, "addr": "127.0.0.1:1", "token": "test", "agent": "synthetic",
+                "started_at_ms": 1})
+        .to_string(),
+    );
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let ouro = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .arg("--bundle")
+            .arg(&root)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut up = ouro(&["up", "--foreground", "--synthetic"]);
+    while !root.join("state/daemon.starting.owner").exists() {
+        assert!(up.try_wait().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let down = ouro(&["down", "--json"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    writer.execute_batch("ROLLBACK;").unwrap();
+    let down = down.wait_with_output().unwrap();
+    // One that `down` missed would run on past the end of this test.
+    let asked = std::time::Instant::now();
+    while up.try_wait().unwrap().is_none() && asked.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = up.kill();
+    assert!(up.wait().unwrap().success());
+    assert!(down.status.success(), "{down:?}");
+    let down: Value = serde_json::from_slice(&down.stdout).unwrap();
+    assert_eq!(down["data"]["was_running"], true, "{down}");
+}
+
+#[test]
 fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");
@@ -1544,6 +1592,12 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
     #[cfg(unix)]
     assert!(Path::new(no_cred_json["data"]["sense_socket"].as_str().unwrap()).exists());
     assert_eq!(no_cred_json["data"]["already_running"], false);
+    // It isn't where agents live, so nothing was set up to start it again.
+    let stays_down = no_cred_json["data"]["wont_come_back"].as_str().unwrap();
+    assert!(
+        stays_down.contains("only for agents kept in"),
+        "{stays_down}"
+    );
     let desc = ouro_daemon::read_descriptor(&degraded).unwrap();
     let client = ouro_daemon::ControlClient::from_descriptor(&desc);
     let send = |lane: &str| {

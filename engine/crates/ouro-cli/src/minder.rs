@@ -471,7 +471,7 @@ impl Host for Here<'_> {
                 .err()
                 .map_or(String::new(), |e| format!(" ({e})"));
             return Err(format!(
-                "nothing would start `{command}` again{why}, so restart it with what started it"
+                "nothing would start `{command}` again once it stopped{why}, so restart it with what started it"
             ));
         };
         Ok(Frozen {

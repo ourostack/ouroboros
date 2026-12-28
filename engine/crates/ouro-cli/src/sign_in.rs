@@ -36,8 +36,8 @@ fn starts(command: &str) -> Option<PathBuf> {
     rest.strip_suffix('"').map(PathBuf::from)
 }
 
-/// What `up` does about it: only a plain `up` can be started again with nothing lost, and who
-/// started one that already ran may start it again themselves.
+/// What `up` does about it: only a plain `up` can be started again with nothing lost, and what
+/// started one that already ran isn't known.
 pub(crate) fn for_up(
     run: Runner<'_>,
     agent: &str,
@@ -45,12 +45,14 @@ pub(crate) fn for_up(
     exe: &Path,
     plain: Option<bool>,
 ) -> Result<Option<String>, String> {
-    match plain {
-        Some(true) => keep(run, agent, bundle, exe),
-        Some(false) if now(run, &name(agent))?.is_none() => {
-            Err("Windows starts only a plain `ouro-v2 up` again, one without other flags".into())
-        }
-        _ => Ok(None),
+    if plain == Some(true) {
+        return keep(run, agent, bundle, exe);
+    }
+    let name = name(agent);
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    match now(run, &name)?.as_deref().and_then(starts) {
+        Some(kept) if real(&kept) == real(bundle) => Ok(None),
+        _ => Err("Windows starts only a plain `ouro-v2 up` again, one without other flags; run `ouro-v2 down`, then that, to have it do so".into()),
     }
 }
 
@@ -141,11 +143,12 @@ mod tests {
         let entry = RefCell::new(None);
         let run = reg(&entry);
         let up = |plain| for_up(&run, "me", Path::new("me.ouro"), Path::new("v2.exe"), plain);
-        assert_eq!(up(None), Ok(None));
+        assert!(up(None).unwrap_err().contains("plain"));
         assert!(up(Some(false)).unwrap_err().contains("plain"));
         assert!(entry.borrow().is_none());
         assert!(up(Some(true)).unwrap().is_some());
         assert_eq!(up(Some(false)), Ok(None));
+        assert_eq!(up(None), Ok(None));
     }
 
     #[test]

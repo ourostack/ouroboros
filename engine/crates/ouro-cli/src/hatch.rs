@@ -362,7 +362,7 @@ fn stays_down(up: &ExecResult) -> String {
     let why = outcome.data.as_ref();
     why.and_then(|d| d["wont_come_back"].as_str())
         .map_or(String::new(), |why| {
-            format!(" It won't come back by itself after the computer restarts: {why}.")
+            format!(" {}", crate::wont_start_again(why))
         })
 }
 
