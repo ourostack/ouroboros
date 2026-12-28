@@ -2,6 +2,7 @@
 R="$PWD"; REAL_HOME="${REAL_HOME:-$HOME}"; export PORT=18081; unset GITHUB_TOKEN GH_TOKEN
 NEWV=v2-2.0.33; NEWN=0.1.0-alpha.3340; BASEPATH="${BASEPATH:-$PATH}"
 use() { # each copy has its own home, npm folder and programs
+  [ "$(uname)-${3##*.}" = Darwin-3340 ] && { SAMEHOME=1; export HOME="$REAL_HOME"; } # launchd's own home is the machine's
   W="$(dirname "$R")/w/$1"; mkdir -p "$W/home"; [ "${SAMEHOME:-}" ] || export HOME="$W/home"
   export NPM_CONFIG_PREFIX="$W/npm" PATH="$W/npm/bin:$HOME/.local/bin:$BASEPATH"
   [ -e "$W/ok" ] || (cd "$W" && bash "$R/t/setup.sh" "$2" "0.1.0-alpha.${3#0.1.0-alpha.}" && touch ok) 2>&1 | grep -v '^sense-'
@@ -25,7 +26,8 @@ P
 }
 run() { echo "\$ $*"; perl -e 'alarm shift; exec @ARGV' "${T:-90}" "$@" 2>&1; echo "[exit $?]"; }
 daemons() { ps -axo pid,ppid,pgid,tty,command | grep "[o]uro-v2" | cut -c1-260; }
-keys() { # a keychain of this home's own
+keys() { # a keychain of this home's own; the newest release on a Mac uses the machine's real login keychain
+  [ "${SAMEHOME:-}" ] && { security default-keychain; return; }
   if [ "$(uname)" = Darwin ]; then
     K="$HOME/Library/Keychains/login.keychain-db"; [ -e "$K" ] || { mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"; security create-keychain -p x "$K"; security default-keychain -s "$K"; security login-keychain -s "$K"; security list-keychains -s "$K"; security set-keychain-settings "$K"; }
     security default-keychain
