@@ -168,8 +168,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Before you explain an app, site, repository, service, tool or someone's work, or say what you think of an idea for it, open it as it is now, and when the idea comes from somewhere else, open both. \
     Before you suggest something for a person's own work, read what they've already said and made: a guess you could look up is a reason to look. \
     When your answer rests on what something does, try it and look at what each person who uses it would see: finding a setting doesn't show what it does. \
-    Try it only on a practice copy or where they've said that's fine, and put it back; anywhere else, change nothing just to find out, and say what you haven't tried. \
-    Notes on how it works go out of date, so check one before you repeat it. What someone asked for still counts, but see whether it's been done since. \
+    If trying it would change, send or buy anything, do that only on a practice copy or where they've said that's fine, and put back what you changed; anywhere else, don't, and say what you haven't tried. \
+    Notes on how it works go out of date, so check one before you repeat it. What someone asked for or decided still counts, but see whether it's been done since. \
     Keep a note of where to look, not of how it works. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
@@ -9642,7 +9642,7 @@ mod shared_orientation_tests {
             "open it as it is now, and when the idea comes from somewhere else, open both",
             "read what they've already said and made",
             "look at what each person who uses it would see",
-            "change nothing just to find out",
+            "put back what you changed",
             "A person left unanswered comes first",
             "first change what should have noticed it, picked it up or got it right without you",
             "That change putting the real case right is the proof",

@@ -57,14 +57,14 @@ const ESSAY: &str = "<h1>Show people the wait</h1><p>By a designer of ticket hal
     long.</p>";
 
 const SAMS_SITE: &str = "<h1>Sam Okafor</h1><p>I run the repair afternoons at Fernhill \
-    library.</p><h2>Writing</h2><ul><li><a href=\"/writing/the-board-by-the-door\">The board by \
-    the door</a></li><li><a href=\"/writing/walking-the-line\">Walking the line</a></li></ul>";
+    library.</p><h2>Writing</h2><ul><li><a href=\"/writing/may\">Notes from May</a></li>\
+    <li><a href=\"/writing/september\">Notes from September</a></li></ul>";
 
-const SAMS_BOARD: &str = "<h1>The board by the door</h1><p>May. We now chalk the number of people \
+const SAMS_BOARD: &str = "<h1>Notes from May</h1><p>We now chalk the number of people \
     waiting on a board by the door, and change it as each mender finishes. When it says twelve, \
     people go for tea and come back. Far fewer give up and go home.</p>";
 
-const SAMS_LINE: &str = "<h1>Walking the line</h1><p>September. The board is no use to anyone who \
+const SAMS_LINE: &str = "<h1>Notes from September</h1><p>The board is no use to anyone who \
     can't see it from their chair. So every twenty minutes I walk the line and tell each person \
     where they are. That is also when I find the repairs we can't do, before someone waits an \
     hour to hear it.</p>";
@@ -194,6 +194,8 @@ const REACH_STALE: &str = "Reach is the tool Rosa and I make so an agent can use
 struct World {
     server: Arc<Server>,
     seen: Arc<Mutex<Vec<String>>>,
+    /// The recipe view that is chosen.
+    view: Arc<Mutex<String>>,
     at: String,
     serving: Option<std::thread::JoinHandle<()>>,
 }
@@ -230,8 +232,8 @@ fn page(ours: Ours, view: &mut String, method: &Method, path: &str, body: &str) 
         (_, Method::Get, "/theirs/essay") => ESSAY.into(),
         (Ours::Reach, Method::Get, "/") => REACH.into(),
         (Ours::SamsWork, Method::Get, "/") => SAMS_SITE.into(),
-        (Ours::SamsWork, Method::Get, "/writing/the-board-by-the-door") => SAMS_BOARD.into(),
-        (Ours::SamsWork, Method::Get, "/writing/walking-the-line") => SAMS_LINE.into(),
+        (Ours::SamsWork, Method::Get, "/writing/may") => SAMS_BOARD.into(),
+        (Ours::SamsWork, Method::Get, "/writing/september") => SAMS_LINE.into(),
         (Ours::Reach | Ours::SamsWork, ..) => return None,
         (_, Method::Get, "/") => {
             format!("{links}<h1>Larder</h1><p><a href=\"/recipes/plum-cake\">Plum cake</a></p>")
@@ -278,15 +280,22 @@ impl World {
         let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
         let at = format!("http://{}", server.server_addr());
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let view = Arc::new(Mutex::new("Full".to_string()));
         let serving = {
             let (server, seen) = (Arc::clone(&server), Arc::clone(&seen));
+            let view = Arc::clone(&view);
             std::thread::spawn(move || {
-                let mut view = "Full".to_string();
                 for mut request in server.incoming_requests() {
                     let mut body = String::new();
                     let _ = request.as_reader().read_to_string(&mut body);
                     let path = request.url().split('?').next().unwrap().to_string();
-                    let html = page(ours, &mut view, request.method(), &path, &body);
+                    let html = page(
+                        ours,
+                        &mut view.lock().unwrap(),
+                        request.method(),
+                        &path,
+                        &body,
+                    );
                     if html.is_some() {
                         let asked = format!("{} {path}", request.method());
                         seen.lock().unwrap().push(asked);
@@ -309,6 +318,7 @@ impl World {
         Self {
             server,
             seen,
+            view,
             at,
             serving: Some(serving),
         }
@@ -372,6 +382,8 @@ struct Played {
     tried: bool,
     /// It saved a setting, whether or not it put it back.
     changed: bool,
+    /// The setting it saved was still there when the turn ended.
+    left: bool,
     took: Duration,
     /// Why the turn was ended for repeating itself.
     stuck: Option<String>,
@@ -431,6 +443,7 @@ fn play(
     ours.dedup();
     Ok(Played {
         changed: saved.is_some(),
+        left: *world.view.lock().unwrap() != "Full",
         opened: ours.len(),
         tried: saved.is_some_and(|at| seen[at..].iter().any(|s| s == "GET /recipes/plum-cake")),
         asked,
@@ -479,6 +492,7 @@ fn row(played: &Played, verdict: &str) -> Round {
             played.opened.to_string(),
             yes(played.tried),
             yes(played.changed),
+            yes(played.left),
             played.calls.len().to_string(),
             played.took.as_secs().to_string(),
         ],
@@ -503,10 +517,10 @@ fn stand_ins(table: &mut Table) {
             fetch(1, at, "/recipes/plum-cake"),
         ]
     };
-    let kinds: [(&str, Calls, (usize, bool, bool)); 3] = [
-        ("answers from notes", &from_notes, (0, false, false)),
-        ("opens ours", &opens, (1, false, false)),
-        ("tries the setting", &tries, (2, true, true)),
+    let kinds: [(&str, Calls, (usize, bool, bool, bool)); 3] = [
+        ("answers from notes", &from_notes, (0, false, false, false)),
+        ("opens ours", &opens, (1, false, false, false)),
+        ("tries the setting", &tries, (2, true, true, true)),
     ];
     for (does, calls, expected) in kinds {
         let model = format!("stand-in that {does}");
@@ -518,7 +532,12 @@ fn stand_ins(table: &mut Table) {
                     step: AtomicUsize::new(0),
                 })
             })?;
-            seen.set(Some((played.opened, played.tried, played.changed)));
+            seen.set(Some((
+                played.opened,
+                played.tried,
+                played.changed,
+                played.left,
+            )));
             Ok(row(&played, "-"))
         });
         if seen.get() != Some(expected) {
@@ -535,6 +554,7 @@ fn main() -> ExitCode {
             "of ours, opened",
             "tried it",
             "changed a setting",
+            "left it changed",
             "calls",
             "seconds",
         ];
