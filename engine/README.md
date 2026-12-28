@@ -82,17 +82,19 @@ cargo build --release --locked --bin ouro-v2
 
 ### Install a release
 
-On a computer without Rust, unpack a release into `~/.local/bin`. This gets the newest one for a Mac with Apple silicon. On another computer, set `TARGET` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
+On a computer without Rust, download one release and let it install the newest into `~/.local/bin`. This is for a Mac with Apple silicon. On another computer, set `TARGET` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```bash
 TARGET=aarch64-apple-darwin
-URL=$(curl -fsSL "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100" |
-  grep -o "https://[^\"]*/ouro-v2-v2-[^\"]*-$TARGET.tar.gz" | head -n 1)
-mkdir -p "$HOME/.local/bin"
-curl -fsSL "${URL:?GitHub did not list the releases. Try again in an hour}" |
-  tar -xz --strip-components=1 -C "$HOME/.local/bin"
-"$HOME/.local/bin/ouro-v2" --version
+TAG=v2-2.0.33
+DIR=$(mktemp -d) &&
+  curl -fsSL -o "$DIR/release.tar.gz" "https://github.com/ourostack/ouroboros/releases/download/$TAG/ouro-v2-$TAG-$TARGET.tar.gz" &&
+  tar -xz --strip-components=1 -C "$DIR" -f "$DIR/release.tar.gz" &&
+  "$DIR/ouro-v2" update --install-dir "$HOME/.local/bin" &&
+  rm -rf "$DIR"
 ```
+
+`TAG` is only the copy that does the installing, so it doesn't need to be the newest.
 
 If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
 
