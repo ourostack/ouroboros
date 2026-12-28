@@ -4193,7 +4193,14 @@ impl Host {
                 None,
             );
         }
-        if ctx.sender.effective < pending.prompt.min_trust {
+        // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
+        let needed = match (&pending.origin, decision) {
+            (Some(asker), Decision::Denied) => {
+                (pending.prompt.min_trust).min(asker.trust.max(Trust::Friend))
+            }
+            _ => pending.prompt.min_trust,
+        };
+        if ctx.sender.effective < needed {
             return self.deliver(
                 ctx,
                 OutboundKind::Message,
@@ -7560,12 +7567,17 @@ fn where_to_read(checkpoint_id: &str) -> String {
 }
 
 fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
+    // No person has `Own` trust, so in a chat only Family can answer.
+    let needs = match p.min_trust {
+        Trust::Own => Trust::Family,
+        level => level,
+    };
     ComposedUi {
         title: "Approval needed".into(),
         body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
-            label: "Needs".into(),
-            value: format!("{:?} trust or higher", p.min_trust),
+            label: "Approval needs".into(),
+            value: format!("{needs:?} trust or higher"),
         }],
         actions: vec![
             UiAction {
@@ -7657,6 +7669,19 @@ mod card_tests {
     fn a_message_gets_a_sends_time_for_each_file() {
         assert_eq!(receipt_timeout(0), SEND_TIMEOUT);
         assert_eq!(receipt_timeout(12), SEND_TIMEOUT * 12);
+    }
+
+    #[test]
+    fn a_card_names_a_trust_a_person_can_have() {
+        let prompt = ApprovalPrompt {
+            checkpoint_id: "c1".into(),
+            digest: "d1".into(),
+            summary: "Pay Robin".into(),
+            min_trust: Trust::Own,
+            expires_at_ms: u64::MAX,
+        };
+        let card = approval_card(&prompt, "");
+        assert_eq!(card.facts[0].value, "Family trust or higher");
     }
 
     #[test]
