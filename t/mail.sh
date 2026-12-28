@@ -1,0 +1,15 @@
+# mail.sh <copy> <v2> <npm>: ouro connect mail against the public mail service's own code (#3658)
+COPY=$1; . t/lib.sh; . t/common.sh; model; use $1 $2 $3; hosts mail.ouro.bot; patch; bash t/mailsvc.sh; keys; A=ml$1; CH=mail; bundle $A; cred $A; run ouro up --agent $A | tail -1
+if [ "${1#o}" != "$1" ]; then run ouro connect mail --agent $A </dev/null; PW=made-up-mail-token-1; con flag; run ouro account ensure --agent $A </dev/null; mine; which_; exit; fi
+M=http://127.0.0.1:18090; c() { curl -s -G "$M$1" "${@:2}"; echo; }
+sum; echo "--- nothing given"; run ouro connect mail --agent $A </dev/null; PW=wrong-token; con "wrong token"; sum; mine
+PW=made-up-mail-token-1; con "right token" --may-write robin@example.com; mine; grep -A3 '"mail"' $B/agent.json; ADDR=$(tr -d '\n' < /dev/null; ouro connect mail --agent $A </dev/null 2>&1 | grep -o '[a-z0-9-]*@ouro.bot' | head -1); echo "address $ADDR"
+echo "--- mail from a stranger"; c /_arrive -d from=stranger@example.org -d to=$ADDR --data-urlencode "subject=Hello" --data-urlencode "text=I am a stranger"; sleep 35; run ouro status --agent $A | tail -3; c /_sent
+echo "--- mail from a linked friend"; run ouro friend create --name Robin --trust family --agent $A | tail -2; F=$(basename $(grep -l Robin $B/friends/*.json | head -1) .json); run ouro friend link $A --friend $F --provider email-address --external-id robin@example.com
+c /_arrive -d from=robin@example.com -d to=$ADDR --data-urlencode "subject=Lunch" --data-urlencode "text=Lunch on Friday?"; sleep 45; tail -4 ../w/model.jsonl | python3 -c 'import json,sys
+for l in sys.stdin: r=json.loads(l); print("MODEL HEARD:",r["text"][-500:]); 
+print("mail tools:",[t for t in r["tools"] if "mail" in t])'; c /_sent
+echo "--- again; other port; other list; nobody"; run ouro connect mail --agent $A </dev/null | tail -6; run ouro connect mail --agent $A --port 18888 </dev/null | tail -6; run ouro connect mail --agent $A --may-write example.net </dev/null | tail -6; run ouro connect mail --agent $A --may-write nobody </dev/null | tail -6; run ouro connect mail --agent $A </dev/null | tail -6
+echo "--- the token changed at the service"; c /_token -d t=made-up-mail-token-2; run ouro connect mail --agent $A </dev/null | tail -6; PW=made-up-mail-token-2; con "new token" | tail -6
+echo "--- the key is gone"; security dump-keychain | grep -i 'svce\|acct' | grep -i mail; for i in 1 2 3; do S=$(security dump-keychain | grep '"svce"' | grep -i 'mail' | grep -i 'key' | head -1 | sed 's/.*="\(.*\)"/\1/'); [ "$S" ] && security delete-generic-password -s "$S" >/dev/null 2>&1 && echo "deleted $S"; done; run ouro connect mail --agent $A </dev/null | tail -6; run ouro connect mail --agent $A --rotate-missing-mail-keys </dev/null | tail -6
+c /_arrive -d from=robin@example.com -d to=$ADDR --data-urlencode "subject=Dinner" --data-urlencode "text=Dinner on Saturday?"; sleep 40; grep -c 'Dinner on Saturday' ../w/model.jsonl; run ouro doctor --agent $A | grep -i -A2 mail; run ouro stop --agent $A | tail -1; off; which_

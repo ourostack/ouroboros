@@ -8,7 +8,68 @@ def handle(r, host, m, path, body):
         if "dist-tags" in p: return 200, {"latest": v, "alpha": v}
         return 200, {"name": "@ouro.bot/cli", "dist-tags": {"latest": v, "alpha": v}, "versions": {v: {"name": "@ouro.bot/cli", "version": v}}}
     if host == "api.telegram.org": return telegram(p, {**q, **j})
+    if host == "mail.ouro.bot": return proxy(18090, r, m, path, body)
+    if host in ("phone.example.com", "bot.example.com"):
+        try: return proxy(int(open(W + "/tunnel").read()), r, m, path, body)
+        except (OSError, ValueError): return 502, {"error": "tunnel down"}
+    if host in ("login.microsoftonline.com", "login.botframework.com", "smba.trafficmanager.net"): return teams(host, p, {**q, **j}, m, j)
+    if host == "api.twilio.com": return twilio(r, p, {**q, **j}, m)
+    if host == "api.openai.com":
+        if "sk-made-up-key" not in str(dict(r.headers)): return 401, {"error": {"message": "Incorrect API key provided.", "type": "invalid_request_error", "code": "invalid_api_key"}}
+        if p.startswith("/v1/models"): n = p.split("/")[-1]; return 200, {"object": "list", "data": [{"id": x, "object": "model"} for x in ("gpt-realtime", "gpt-realtime-2", "gpt-4o-transcribe", "whisper-1")]} if n == "models" else {"id": n, "object": "model"}
     return 404, {"error": "no stand-in for " + host}
+import urllib.request, urllib.error, base64, sys
+sys.path.insert(0, os.path.dirname(H)); import lived
+def proxy(port, r, m, path, body):
+    q = urllib.request.Request(f"http://127.0.0.1:{port}{path}", body or None, {k: v for k, v in r.headers.items() if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")} | {"X-Forwarded-Proto": "https", "X-Forwarded-Host": r.headers.get("Host", "")}, method=m)
+    try: a = urllib.request.urlopen(q, timeout=30)
+    except urllib.error.HTTPError as e: a = e
+    return a.status if hasattr(a, "status") else a.code, a.read(), {"Content-Type": a.headers.get("Content-Type", "text/plain")}
+def twilio(r, p, j, m):
+    N = S.setdefault("nums", [{"sid": "PN%032d" % 1, "phone_number": "+12025550101", "friendly_name": "The shop", "voice_url": "https://shop.example.org/ring", "voice_method": "POST", "status_callback": "", "voice_application_sid": "", "trunk_sid": None, "capabilities": {"voice": True, "sms": True}}, {"sid": "PN%032d" % 2, "phone_number": "+12025550102", "friendly_name": "Free", "voice_url": "", "voice_method": "POST", "status_callback": "", "voice_application_sid": "", "trunk_sid": None, "capabilities": {"voice": True, "sms": True}}])
+    if p == "/_numbers": return 200, [(n["phone_number"], n["voice_url"]) for n in N]
+    a = r.headers.get("Authorization", ""); u = base64.b64decode(a[6:]).decode() if a.startswith("Basic ") else ""
+    if u != "AC00000000000000000000000000000001:0123456789abcdef0123456789abcdef": return 401, {"code": 20003, "message": "Authenticate", "more_info": "https://www.twilio.com/docs/errors/20003", "status": 401}
+    x = re.search(r"/IncomingPhoneNumbers/(PN\d+)\.json", p)
+    if x:
+        n = [n for n in N if n["sid"] == x[1]][0]
+        if m == "POST":
+            for k, v in (("VoiceUrl", "voice_url"), ("VoiceMethod", "voice_method"), ("StatusCallback", "status_callback"), ("VoiceApplicationSid", "voice_application_sid")):
+                if k in j: n[v] = j[k]
+        return 200, n
+    if "IncomingPhoneNumbers.json" in p: return 200, {"incoming_phone_numbers": N, "page": 0, "page_size": 50, "next_page_uri": None}
+    if re.fullmatch(r"/2010-04-01/Accounts/AC\d+\.json", p): return 200, {"sid": "AC00000000000000000000000000000001", "status": "active", "friendly_name": "Made up", "type": "Full"}
+    return 404, {"code": 20404, "message": "not found", "status": 404}
+def teams(host, p, j, m, raw):
+    APP, TEN = "11111111-2222-3333-4444-555555555555", "99999999-8888-7777-6666-555555555555"; SVC = "https://smba.trafficmanager.net/amer"
+    lived.TEAMS_APP_ID, lived.TEAMS_TENANT = APP, TEN
+    if "tm" not in S:
+        class T(lived.TeamsMock): url = SVC
+        S["tm"] = T(); S["tk"] = "right-secret"
+    t = S["tm"]
+    if p == "/_secret": S["tk"] = j["s"]; return 200, {}
+    if p == "/_chat": return 200, [[a, x[-160:], o] for a, x, o in t.on_screen()] + [{"refused": t.refused}]
+    if p == "/_deliver":
+        lived.TEAMS_USER = j["user"]; lived.FRIEND_NAME = j["name"]; lived.TEAMS_CHAT = S["tc"] = "a:chat-" + j["user"]; S["n"] = S.get("n", 0) + 1
+        a = t.activity("in-%d" % S["n"], j["text"]); b = t.bearer(); b = b[:-8] + "AAAAAAAA" if j.get("forged") else b
+        try: x = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{j['port']}/api/messages", json.dumps(a).encode(), {"Content-Type": "application/json", "Authorization": b}), timeout=25); return 200, {"sense said": x.status}
+        except urllib.error.HTTPError as e: return 200, {"sense said": e.code, "why": e.read().decode()[:200]}
+        except Exception as e: return 200, {"failed": str(e)}
+    if p.endswith("/oauth2/v2.0/token"):
+        if j.get("client_id") != APP: return 400, {"error": "unauthorized_client", "error_description": "AADSTS700016: Application with identifier was not found in the directory", "error_codes": [700016]}
+        if j.get("client_secret") == "expired-secret": return 401, {"error": "invalid_client", "error_description": "AADSTS7000222: The provided client secret keys for app are expired.", "error_codes": [7000222]}
+        if j.get("client_secret") != S["tk"]: return 401, {"error": "invalid_client", "error_description": "AADSTS7000215: Invalid client secret provided.", "error_codes": [7000215]}
+        return 200, {"access_token": "teams-token", "token_type": "Bearer", "expires_in": 3600}
+    if "openid" in p: return 200, {"issuer": "https://api.botframework.com", "jwks_uri": "https://login.botframework.com/v1/.well-known/keys", "id_token_signing_alg_values_supported": ["RS256"]}
+    if p.endswith("/keys"): return 200, {"keys": [{"kty": "RSA", "use": "sig", "kid": "k1", "e": "AQAB", "endorsements": ["msteams"], "n": lived._b64url(t.n.to_bytes((t.n.bit_length() + 7) // 8, "big"))}]}
+    lived.TEAMS_CHAT = S.get("tc", "")
+    class Hh:
+        path = p[len("/amer"):] if p.startswith("/amer") else p
+        def send_json(self, c, o): self.r = (c, o)
+    h = Hh(); lived.read_request_body, keep = (lambda _: json.dumps(raw).encode()), lived.read_request_body
+    try: t.handle(h, m)
+    finally: lived.read_request_body = keep
+    return h.r
 BOTS = {"700000001:AAmade-up-token-one-0000000000000000": ("ada_test_bot", 700000001), "700000002:AAmade-up-token-two-0000000000000000": ("bea_test_bot", 700000002)}
 def telegram(p, j):
     m = re.match(r"/(file/)?bot([^/]+)/(\w+)", p)

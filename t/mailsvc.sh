@@ -1,0 +1,3 @@
+# the public mail service's own code on 127.0.0.1:18090
+M=$PWD/../w/mailsvc; [ -e $M/server.js ] || { git clone -q --depth 1 https://github.com/ourostack/ouro-work-substrate $M; mkdir -p $M/t; cp t/mail/server.ts $M/t/; (cd $M; echo "mail service commit $(git rev-parse --short HEAD)"; npm ci --ignore-scripts --loglevel=error --no-audit --no-fund; npm run build -w packages/work-protocol 2>&1 | tail -3; npx --yes esbuild t/server.ts --bundle --platform=node --format=cjs --outfile=server.js 2>&1 | tail -3); }
+pkill -f mailsvc/server.js; perl -MPOSIX -e 'setsid; exec @ARGV' node $M/server.js >../w/mailsvc.out 2>&1 & sleep 3; cat ../w/mailsvc.out
