@@ -15,7 +15,6 @@ on:
     paths:
       - "engine/**"
       - ".github/workflows/rust-v2.yml"
-      - "scripts/ci-install-ffmpeg.sh"
   workflow_dispatch:
 
 permissions:
@@ -63,7 +62,7 @@ jobs:
           MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           COMMIT_SHA: ${{ github.sha }}
-          WATCH_PATTERN: '^(engine/|scripts/ci-install-ffmpeg\.sh$|\.github/workflows/rust-v2\.yml$)'
+          WATCH_PATTERN: '^(engine/|\.github/workflows/rust-v2\.yml$)'
         run: |
           emit() {
             echo "engine=$1" >> "$GITHUB_OUTPUT"
@@ -215,7 +214,7 @@ jobs:
       # Tests of what an agent on Linux sees of a phone's photos and videos skip without it.
       - name: Install ffmpeg
         if: matrix.os == 'ubuntu-latest'
-        run: ${{ github.workspace }}/scripts/ci-install-ffmpeg.sh
+        run: ${{ github.workspace }}/engine/tools/ci-install-ffmpeg.sh
 
       # Most of these tests wait for a clock, a retry or another process. At one per processor, the
       # default, Linux's 4 processors sat mostly idle and this step took 20 minutes.
