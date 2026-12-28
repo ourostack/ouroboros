@@ -1553,7 +1553,7 @@ fn a_failed_last_wake_covers_its_step_while_it_will_run_again() {
         assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
         assert_eq!(
             scan(&w.daemon, w.daemon.clock().now_ms()).fired,
-            [id.clone()]
+            [id.as_str()]
         );
         let arc = w.arc();
         let mut rec = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
@@ -1593,7 +1593,7 @@ fn a_job_that_ended_unseen_before_the_expiry_still_covers_its_step() {
     let board = w.board();
     assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
     let now = w.daemon.clock().now_ms();
-    assert_eq!(scan(&w.daemon, now).fired, [id.clone()]);
+    assert_eq!(scan(&w.daemon, now).fired, [id.as_str()]);
     assert_eq!(w.record(&id).wake.unwrap().reason, "exited");
 }
 
@@ -1652,7 +1652,7 @@ fn the_scan_that_finds_a_job_over_is_its_last_check() {
         assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
         w.clock.advance(3_600_000);
         let found = w.daemon.clock().now_ms();
-        assert_eq!(scan(&w.daemon, found).fired, [id.clone()]);
+        assert_eq!(scan(&w.daemon, found).fired, [id.as_str()]);
         for input in [json!({}), json!({"id":id})] {
             assert_eq!(w.listed(input)["observation"]["last_scan_ms"], found);
         }
