@@ -1,0 +1,31 @@
+name: try-4357 guest tools
+on:
+  push:
+    branches: [try/4357-guest-tools]
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      T: a_guests_turn_and_its_sub_agent_are_never_sent_a_tool_servers_name
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: With the fix
+        run: |
+          sed -i 's|^            assert_eq!(tools(&asked\[0\]), held.*|            println!("LISTS {} all={} server={}", trust.as_str(), serde_json::to_string(\&asked[0].tools).unwrap().len(), serde_json::to_string(\&asked[0].tools.iter().filter(\|t\| t.name.contains(SERVER)).collect::<Vec<_>>()).unwrap().len());\n&|' crates/ouro-daemon/tests/mcp_resilience.rs
+          cargo test -q -p ouro-daemon "$T" -- --nocapture 2>&1 | grep -v '^{' | cut -c1-600 | tee out.txt || true
+          { echo "### With the fix"; grep -E "LISTS|test result" out.txt; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Without the request's filter
+        run: |
+          sed -i 's|offered_tools(deps.tools, cfg.trust)|{ let _ = offered_tools; deps.tools.descriptors() }|' crates/ouro-core/src/turn.rs
+          cargo test -q -p ouro-daemon "$T" 2>&1 | cut -c1-600 | tee out.txt || true
+          { echo "### Request filter removed"; grep -E "test result" out.txt; } >> "$GITHUB_STEP_SUMMARY"
+          git checkout crates/ouro-core/src/turn.rs
+      - name: Without the sub-agent's filter
+        run: |
+          sed -i 's|offered_tools(self.inner.as_ref(), trust)|{ let _ = (trust, offered_tools); self.inner.descriptors() }|' crates/ouro-core/src/subagent.rs
+          cargo test -q -p ouro-daemon "$T" 2>&1 | cut -c1-600 | tee out.txt || true
+          { echo "### Sub-agent filter removed"; grep -E "test result" out.txt; } >> "$GITHUB_STEP_SUMMARY"
