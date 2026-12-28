@@ -53,7 +53,7 @@ import type { SyncConfig } from "../heart/config"
 import { readAgentHomeElsewhere } from "../heart/daemon/agent-discovery"
 import { describeSyncFailure, parseBundleSyncFailure } from "../heart/sync-health"
 import { getSyncConfig } from "../heart/config"
-import { describeCurrentSessionTiming, stampIngressTime, type SessionEvent } from "../heart/session-events"
+import { describeCurrentSessionTiming, stampIngressTime, STEP_LIMIT_AUTO_CONTINUE_PROMPT, type SessionEvent } from "../heart/session-events"
 import { describeSessionActivityTiming, selectFreshestFriendFacingActivity } from "../heart/session-activity"
 import { derivePresence, writePresence } from "../arc/presence"
 import { emitEpisode } from "../arc/episodes"
@@ -635,8 +635,7 @@ export interface InboundTurnResult {
 /** Default maximum automatic continuation turns after a turn hits the hard step ceiling with progress. */
 export const DEFAULT_MAX_AUTO_CONTINUATIONS = 2
 
-export const STEP_LIMIT_AUTO_CONTINUE_PROMPT =
-  "Continue your work in progress from where the previous turn reached its step limit."
+export { STEP_LIMIT_AUTO_CONTINUE_PROMPT }
 
 function shouldAutoContinueStepLimit(
   result: Awaited<ReturnType<InboundTurnInput["runAgent"]>>,
