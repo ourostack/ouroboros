@@ -102,6 +102,9 @@ pub fn bind_inbound(
 /// Who [`bind_inbound`] gives a turn to on this sense, in words for the agent. `vouches` when the
 /// connected sense answers `person.vouch`. A change to that rule changes these words too.
 pub fn let_in(sense_id: &str, vouches: bool) -> String {
+    if sense_id == "events" {
+        return "nobody: it takes no messages. An outside event starts a turn only when it matches a watch the agent set".into();
+    }
     let known = "people the agent has a friend record for, at acquaintance or above";
     let also = match sense_id {
         "mail" => {
@@ -110,7 +113,9 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
         "voice" => {
             "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
         }
-        "a2a" => "and, as an acquaintance at most, agents in its peers file",
+        "a2a" => {
+            "those not in its peers file as a friend at most; and, as an acquaintance at most, agents in its peers file"
+        }
         "ahp" => "and, as an acquaintance at most, a program that has this sense's access token",
         "imessage" | "telegram" | "cli" | "mcp" => "",
         _ if vouches => {
