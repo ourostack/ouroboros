@@ -850,6 +850,10 @@ class HelperTests(unittest.TestCase):
             ("text", "iMessage;+;picnic", None, "Green.", 200),
             ("react", li.CHAT_GUID, "news", "love", 401),
         ])
+        self.assertTrue(li.only_direct_answers([typing, answer], ["Green."]))
+        for calls in ([group], [{**answer, "status": 401}], [answer, group], [answer, heart],
+                      [{**answer, "body": {**answer["body"], "selectedMessageGuid": "news"}}]):
+            self.assertFalse(li.only_direct_answers(calls, ["Green."]))
 
     def test_read_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
