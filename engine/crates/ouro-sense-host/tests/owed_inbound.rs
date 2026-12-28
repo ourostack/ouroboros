@@ -75,6 +75,14 @@ fn model(
     (runner, seen)
 }
 
+fn unreachable_model() -> TurnReply {
+    TurnReply::Failed {
+        retryable: true,
+        outage: true,
+        detail: "provider unavailable: connection refused".into(),
+    }
+}
+
 struct Daemon {
     rig: Rig,
     clock: Arc<ManualClock>,
@@ -584,35 +592,78 @@ fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     stop(d, client);
 }
 
+/// The outage outlasts replays of the message too, each given up like the message itself.
 #[test]
 fn a_message_given_up_in_an_outage_is_answered_at_the_next_connect_on_the_same_build() {
+    for outages in [0, 1, 2] {
+        let down = Arc::new(Mutex::new(true));
+        let d2 = down.clone();
+        let (runner, seen) = model(move |req| {
+            if *d2.lock().unwrap() {
+                unreachable_model()
+            } else if req.text.contains("[harness: owed]") {
+                TurnReply::Text("Back now: yes.".into())
+            } else {
+                TurnReply::Text("ok".into())
+            }
+        });
+        let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 1);
+        let (mut client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+        send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
+        for n in 1..=outages {
+            client.shutdown();
+            (client, _) = connected(&d);
+            assert!(d.rig.host.wait_idle(T));
+            assert_eq!(owed_turns(&seen).len(), n, "one try at each connect");
+        }
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+
+        *down.lock().unwrap() = false;
+        client.shutdown();
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."], "{outages}");
+        assert!(owed(&d).is_empty());
+
+        client.shutdown();
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert!(sent_to(&rec, GROUP).is_empty(), "answered once");
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again() {
     let down = Arc::new(Mutex::new(true));
     let d2 = down.clone();
-    let (runner, _) = model(move |req| {
+    let (runner, seen) = model(move |_| {
         if *d2.lock().unwrap() {
-            TurnReply::Failed {
-                retryable: true,
-                outage: true,
-                detail: "provider unavailable: connection refused".into(),
-            }
-        } else if req.text.contains("[harness: owed]") {
-            TurnReply::Text("Back now: yes.".into())
+            unreachable_model()
         } else {
-            TurnReply::Text("ok".into())
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
         }
     });
-    let d = start_with(None, "v1", runner.clone(), T15, |c| c.max_turn_attempts = 1);
-    let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
-    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
-
-    *down.lock().unwrap() = false;
-    client.shutdown();
-    let (client, rec) = connected(&d);
-    wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
-    assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."]);
-    assert!(d.rig.host.wait_idle(T));
-    assert!(owed(&d).is_empty());
+    let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 1);
+    let (mut client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+    send(&d, &client, &in_group("e1", "juno-ext", "hello"));
+    let mut calls = Vec::new();
+    for still_down in [true, false, false, false] {
+        *down.lock().unwrap() = still_down;
+        client.shutdown();
+        (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        calls.push(seen.lock().unwrap().len());
+    }
+    assert!(calls[1] > calls[0], "tried once the outage was over");
+    assert_eq!(calls[1..], [calls[1]; 3], "and not again");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "for the next build");
     stop(d, client);
 }
 

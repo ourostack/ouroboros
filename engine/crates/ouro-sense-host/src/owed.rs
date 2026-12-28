@@ -8,14 +8,15 @@
 //!   build, often the one that fixed what failed), the host runs one turn per chat that owes,
 //!   on its newest owed message, with the earlier ones as context. The turn is journaled under
 //!   [`ouro_arc::OWED_REPLAY_PREFIX`] with the build in its key, so each build tries a chat
-//!   once and a restart on the same build never loops.
+//!   once and a restart on the same build never loops. One that an outage ended runs again at
+//!   the next connect.
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{Ctx, Host, conv_key, lock, sense_pause_flag};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    ReplayTurn,
+    ReplayTurn, TurnStatus,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -295,7 +296,8 @@ impl Host {
 
     /// Records that turn `inbound_key` failed on this build for a reason no retry fixes, so
     /// [`Self::replay_owed`] leaves it to a later build. An outage is not recorded: it passes
-    /// on its own, and the next connect tries again.
+    /// on its own, and the next connect tries again
+    /// ([`ouro_arc::ArcStore::reopen_after_outage`]).
     pub(super) fn note_failed_here(&self, inbound_key: &str) {
         let _ = self
             .inner
@@ -305,7 +307,7 @@ impl Host {
 
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
     /// owed message with the earlier ones as context, unless this build already tried that
-    /// chat. Returns how many it queued. Held while the agent or the sense is paused; a resume
+    /// chat and something other than an outage ended the try. Returns how many it queued. Held while the agent or the sense is paused; a resume
     /// calls it again.
     pub fn replay_owed(&self, sense_id: &str) -> usize {
         if !self.is_connected(sense_id) {
@@ -373,16 +375,27 @@ impl Host {
                 },
                 now,
             );
-            if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
-                continue;
-            }
+            let attempts = match recorded {
+                Ok(InboundOutcome::Fresh { .. }) => 0,
+                Ok(InboundOutcome::Duplicate {
+                    turn_status: TurnStatus::Abandoned,
+                }) => match store.reopen_after_outage(&key, now) {
+                    Ok(Some(attempts)) => attempts,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.alert("owed_replay_failed", sense_id, &e.to_string());
+                        continue;
+                    }
+                },
+                _ => continue,
+            };
             let Some(job) = self.replay_job(
                 sense_id,
                 ReplayTurn {
                     inbound_key: key.clone(),
                     transport: chat.transport.clone(),
                     payload,
-                    attempts: 0,
+                    attempts,
                     last_started_ms: None,
                     last_error: None,
                     machine_id: None,

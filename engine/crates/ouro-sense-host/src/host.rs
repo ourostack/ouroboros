@@ -3533,6 +3533,9 @@ impl Host {
             self.recover(ctx, &detail, streak);
             return finished;
         }
+        if owed::is_owed_replay(&ctx.job.key) {
+            let _ = self.inner.store.note_outage(&ctx.job.key, self.now());
+        }
         self.tell_owner_of_failure(ctx, owner.as_ref(), true, false, &detail);
         finished
     }

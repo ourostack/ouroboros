@@ -36,6 +36,11 @@ pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
 }
 
+/// The flag that says an outage ended the turn `inbound_key` after its last try.
+fn outage_flag(inbound_key: &str) -> String {
+    format!("owed-outage:{inbound_key}")
+}
+
 /// SQL that says whether the inbound turn whose key is `key` was answered though it may have
 /// failed: its recovery turn settled it, or an answer of its own has a receipt.
 pub fn answered_sql(key: &str) -> String {
@@ -306,6 +311,48 @@ impl ArcStore {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
     }
 
+    /// Records that an outage, and nothing else, ended the turn `replay_key` after its last try,
+    /// so [`Self::reopen_after_outage`] may run it again.
+    pub fn note_outage(&self, replay_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&outage_flag(replay_key), true, now_ms)
+    }
+
+    /// Puts the turn `replay_key` back to `pending` with all its tries, as if it arrived now, if
+    /// an outage ended it ([`Self::note_outage`]). Each outage allows this once, so a turn that
+    /// then ends another way stays ended. Its attempts count on, since what it sent is named by
+    /// them. Returns the attempts it has had, or `None` when it stays as it was.
+    pub fn reopen_after_outage(&self, replay_key: &str, now_ms: u64) -> Result<Option<u32>> {
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            let c = tx.conn();
+            let attempts: Option<u32> = c
+                .query_row(
+                    "UPDATE turn_attempts SET status = 'pending', last_started_ms = NULL, \
+                     generation = generation + 1 \
+                     WHERE inbound_key = ?1 AND status = 'abandoned' AND EXISTS ( \
+                       SELECT 1 FROM control_flags WHERE name = ?2 AND value = 1) \
+                     RETURNING attempts",
+                    params![replay_key, outage_flag(replay_key)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if attempts.is_some() {
+                c.execute(
+                    "DELETE FROM control_flags WHERE name = ?1",
+                    [outage_flag(replay_key)],
+                )?;
+                // The bound counts the attempts since the last step.
+                c.execute(
+                    "UPDATE inbound_journal SET received_at_ms = ?1, \
+                     payload = json_set(json_remove(payload, '$.alive_ms'), '$.stepped', ?2) \
+                     WHERE idempotency_key = ?3",
+                    params![now, attempts, replay_key],
+                )?;
+            }
+            Ok(attempts)
+        })
+    }
+
     /// Forgets answer tracking older than the debt window, not restart-group identities.
     /// Returns how many records it dropped.
     pub fn forget_answers(&self, before_ms: u64) -> Result<usize> {
@@ -325,6 +372,7 @@ impl ArcStore {
                 "DELETE FROM control_flags WHERE changed_at_ms < ?1 AND (\
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
+                 OR (name > 'owed-outage:' AND name < 'owed-outage;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
@@ -341,7 +389,7 @@ impl ArcStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journals::InboundEvent;
+    use crate::journals::{InboundEvent, TurnStatus};
     use rusqlite::StatementStatus;
     use serde_json::json;
 
@@ -371,6 +419,32 @@ mod tests {
         assert!(rows.next().unwrap().is_none(), "nothing failed");
         drop(rows);
         stmt.get_status(StatementStatus::VmStep)
+    }
+
+    #[test]
+    fn only_a_turn_an_outage_ended_is_reopened_and_once_for_each_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let key = "owed:v1:chat:1";
+        let ev = InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &json!({}),
+        };
+        store.record_inbound(&ev, 1_000).unwrap();
+        let give_up = || {
+            store.begin_turn(key, 1, 2_000).unwrap();
+            store.fail_turn(key, "it stopped", 1).unwrap()
+        };
+        assert_eq!(give_up(), TurnStatus::Abandoned);
+        assert_eq!(store.reopen_after_outage(key, 3_000).unwrap(), None);
+        store.note_outage(key, 3_000).unwrap();
+        assert_eq!(store.reopen_after_outage(key, 3_000).unwrap(), Some(1));
+        assert_eq!(store.reopen_after_outage(key, 3_000).unwrap(), None);
+        // It has its tries again, and another ending is final.
+        assert_eq!(give_up(), TurnStatus::Abandoned);
+        assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, 2);
+        assert_eq!(store.reopen_after_outage(key, 4_000).unwrap(), None);
     }
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them
