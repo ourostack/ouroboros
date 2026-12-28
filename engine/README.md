@@ -331,6 +331,10 @@ When a turn changes machines, the copy checks both the original send and the key
 
 `peek_session` and `steer_session` work on any session of any machine. A chat is read and steered where its sense is. Any other session, such as a scheduled, habit or MCP one, is looked for here first and then on each other machine, and `on` in the answer names the one that has it. If this machine and another both ran a session with the same id in about the last day, reading shows the one that was active last, with `last_active` and the others in `also_on`, and steering asks which is meant. Turns that only came with a copied database don't count. Pass `on` with a machine's name to choose. Part of an id, such as `stock` for `scheduled:stock`, steers a session only when it fits no other on any machine; otherwise no note is left, and the answer asks for the whole id. When a machine can't be asked, the answer says so.
 
+When a step needs Family trust, a Friend or Own turn can leave it with `family_request {"step":"Check the repeating alert","why":"It keeps waking a turn","evidence":"The last two checks reported the same line"}`. The request stays on this machine's Family-only board across restarts. The original session can check the receipt with `family_request {"id":"..."}`. Repeating a step there keeps the original evidence and decision.
+
+Family turns can list pending ids with `family_request {}` and read a request with `family_request {"id":"..."}`. Check the evidence and authority independently. A request grants no permission and runs nothing. To take it off the board, mark the work done with `family_request {"id":"...","status":"done"}` or decline with `family_request {"id":"...","status":"declined","reason":"..."}`. The requester sees the reason.
+
 #### One answer per message
 
 No copy answers for the agent as a whole: there is no lease, leader or standby, and two copies can be answering two people at the same moment. A deployment that needs exactly one machine answering at a time can't get it from the copies.

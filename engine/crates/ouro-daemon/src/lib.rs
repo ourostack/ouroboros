@@ -6763,11 +6763,16 @@ impl Daemon {
         let (cancel, mut listing) = self.open_mailbox(req, &req.message, mailbox);
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
-        if !private_notice
-            && inner_model.is_none()
-            && let Some(text) = view.board(now_ms, desk.as_ref()).render()
-        {
-            push_line(&mut evidence, &self.redactor.redact(&text));
+        if !private_notice && inner_model.is_none() {
+            let mut board = view.board(now_ms, desk.as_ref());
+            // A read-only side turn has no family_request tool. The next full turn still sees it.
+            if req.beside == Some(false) {
+                board.family_requests.clear();
+                board.family_requests_unknown = false;
+            }
+            if let Some(text) = board.render() {
+                push_line(&mut evidence, &self.redactor.redact(&text));
+            }
         }
         let rest = Arc::new(rest::Rest::new(
             self,
