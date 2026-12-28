@@ -37,8 +37,9 @@ pub(crate) struct Notice {
     sink: Arc<dyn TelemetrySink>,
     /// Whether this turn may mention it, settled by its first step on a backup.
     may_mention: Mutex<Option<bool>>,
-    /// The model a backup said or did something in place of, this turn.
-    stood_in_for: Mutex<Option<String>>,
+    /// The model a backup said or did something in place of in the answer that hasn't ended yet,
+    /// and whether that model has answered since.
+    stood_in_for: Mutex<Option<(String, bool)>>,
 }
 
 impl Notice {
@@ -122,8 +123,11 @@ impl OnBackup for Notice {
 
     fn answered(&self, main: &str, by_backup: bool) {
         if by_backup {
-            *lock(&self.stood_in_for) = Some(main.to_string());
+            *lock(&self.stood_in_for) = Some((main.to_string(), false));
             return;
+        }
+        if let Some((_, back)) = lock(&self.stood_in_for).as_mut() {
+            *back = true;
         }
         let mut told = self.read();
         if let Some(t) = told.get_mut(main).filter(|t| !t.over) {
@@ -132,10 +136,10 @@ impl OnBackup for Notice {
         }
     }
 
-    /// Any step may be the last a turn gets, so the mention counts as made only once the turn is
-    /// complete, however it ended. Two chats that start at once may both make it.
-    fn turn_completed(&self, spoke: bool) {
-        let Some(main) = lock(&self.stood_in_for).take().filter(|_| spoke) else {
+    /// The mention counts as made once a backup's own words reached them. Two chats that start at
+    /// once may both make it.
+    fn answer_ended(&self, reached: bool) {
+        let Some((main, over)) = lock(&self.stood_in_for).take().filter(|_| reached) else {
             return;
         };
         let mut told = self.read();
@@ -143,13 +147,7 @@ impl OnBackup for Notice {
             return;
         }
         let told_ms = self.clock.now_ms();
-        told.insert(
-            main,
-            Told {
-                told_ms,
-                over: false,
-            },
-        );
+        told.insert(main, Told { told_ms, over });
         self.write(&told);
     }
 }
@@ -167,5 +165,41 @@ fn cause(why: &ModelError) -> &'static str {
         ModelError::UnsupportedModel(_) => "not offered any more",
         ModelError::Unavailable(_) | ModelError::Unreachable(_) => "not reachable",
         _ => "it could not answer",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::ManualClock;
+    use ouro_core::telemetry::NullSink;
+
+    const BACKUP: bool = true;
+    const MAIN: bool = false;
+
+    /// One turn's answers, each by who wrote its parts and whether it reached them, and then what
+    /// is recorded: nothing, or whether the outage is over.
+    fn recorded(answers: &[(&[bool], bool)]) -> Option<bool> {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink));
+        for (parts, reached) in answers {
+            for by_backup in *parts {
+                notice.answered("first/big", *by_backup);
+            }
+            notice.answer_ended(*reached);
+        }
+        notice.read().get("first/big").map(|t| t.over)
+    }
+
+    #[test]
+    fn only_a_backups_own_words_count_as_the_mention() {
+        assert_eq!(recorded(&[(&[BACKUP], true)]), Some(false));
+        assert_eq!(recorded(&[(&[BACKUP], false), (&[MAIN], true)]), None);
+        assert_eq!(recorded(&[(&[MAIN], true), (&[BACKUP], false)]), None);
+        assert_eq!(recorded(&[(&[BACKUP], true), (&[MAIN], true)]), Some(true));
+        // The backup's words were cut off, and the main model finished them.
+        assert_eq!(recorded(&[(&[BACKUP, MAIN], true)]), Some(true));
+        assert_eq!(recorded(&[(&[MAIN, BACKUP], true)]), Some(false));
     }
 }

@@ -397,46 +397,70 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
 }
 
 #[derive(Default)]
-struct Spoke(Mutex<Vec<bool>>);
+struct Ended(Mutex<Vec<bool>>);
 
-impl OnBackup for Spoke {
+impl OnBackup for Ended {
     fn standing_in(&self, _: &StandIn) -> Option<String> {
         None
     }
 
     fn answered(&self, _: &str, _: bool) {}
 
-    fn turn_completed(&self, spoke: bool) {
-        self.0.lock().unwrap().push(spoke);
+    fn answer_ended(&self, reached: bool) {
+        self.0.lock().unwrap().push(reached);
     }
 }
 
-/// What a backup model told them counts however the turn ends, and a turn that told them nothing
-/// doesn't.
+/// Each answer says whether it reached them, as soon as it did: text beside a tool call only
+/// where they see it as it is written, and none once `send_message` is the turn's voice.
 #[test]
-fn a_finished_turn_says_whether_it_wrote_to_them() {
+fn an_answer_that_ends_says_whether_it_reached_them() {
     let rest = || calls("", &[("r", "rest", json!({"reason": "done"}))]);
-    for (steps, spoke) in [
-        (vec![done()], true),
-        (vec![calls("", &[word("w", false)]), says("")], true),
-        (vec![calls("", &[word("w", false)]), rest()], true),
-        (vec![calls("On it.", &[shell("s")]), rest()], true),
-        (vec![calls("", &[word("w", true)]), rest()], false),
-        (vec![calls("", &[shell("s")]), rest()], false),
-        (vec![says("NO_REPLY")], false),
+    let cut = || {
+        vec![
+            ModelEvent::TextDelta("The bus ".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ]
+    };
+    let whole: &[bool] = &[true];
+    for (steps, live, ended) in [
+        (vec![done()], false, whole),
+        (vec![says("NO_REPLY")], false, &[false]),
+        (
+            vec![calls("", &[word("w", false)]), rest()],
+            false,
+            &[true, false],
+        ),
+        (
+            vec![calls("", &[word("w", false)]), says("")],
+            false,
+            &[true, false],
+        ),
+        (
+            vec![calls("", &[word("w", true)]), rest()],
+            false,
+            &[false, false],
+        ),
+        (
+            vec![calls("On it.", &[shell("s")]), rest()],
+            false,
+            &[false, false],
+        ),
+        (
+            vec![calls("On it.", &[shell("s")]), rest()],
+            true,
+            &[true, false, false],
+        ),
+        (vec![cut(), says("is at 4.")], false, whole),
     ] {
-        let what = format!("{steps:?}");
-        let teller = Arc::new(Spoke::default());
+        let what = format!("{steps:?}, live: {live}");
+        let teller = Arc::new(Ended::default());
         let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
-        cfg.waiting = Some(ari(false));
+        cfg.waiting = Some(ari(live));
         cfg.rest_enabled = true;
         cfg.on_backup = Some(BackupTeller(teller.clone()));
-        run_with(
-            &cfg,
-            false,
-            steps.into_iter().map(|s| (0, s)).collect(),
-            &[],
-        );
-        assert_eq!(*teller.0.lock().unwrap(), [spoke], "{what}");
+        let steps = steps.into_iter().map(|s| (0, s)).collect();
+        run_with(&cfg, live, steps, &[]);
+        assert_eq!(*teller.0.lock().unwrap(), ended, "{what}");
     }
 }

@@ -241,7 +241,7 @@ impl OnBackup for Teller {
         self.0.lock().unwrap().push((main.to_string(), by_backup));
     }
 
-    fn turn_completed(&self, _: bool) {}
+    fn answer_ended(&self, _: bool) {}
 }
 
 /// The main model stops partway, the first backup's account has lost Copilot, the second finishes.

@@ -217,20 +217,20 @@ fn a_mention_in_a_reply_that_ends_blank_is_not_made_again() {
     assert!(!kit.backup.heard().contains(MENTION));
 }
 
-/// A turn that ends with `rest` told them if it wrote something first, and nobody if it didn't.
+/// Nothing a turn writes beside `rest` is sent here, so it leaves the mention for the next one.
 #[test]
-fn a_mention_before_a_rest_is_not_made_again_and_a_rest_alone_does_not_use_it_up() {
+fn a_turn_that_rests_does_not_use_up_the_mention() {
     let kit = kit();
-    let answers = |text| {
-        let mut next = kit.backup.next.lock().unwrap();
-        next.push_back((text, StopReason::ToolUse));
-        drop(next);
+    for text in ["", "Fine."] {
+        let rests = (text, StopReason::ToolUse);
+        kit.backup.next.lock().unwrap().push_back(rests);
         kit.answer("frank", Trust::Family);
-        kit.backup.heard().contains(MENTION)
-    };
-    assert!(answers(""));
-    assert!(answers("Fine."));
-    assert!(!answers(""));
+        assert!(kit.backup.heard().contains(MENTION));
+    }
+    kit.hears("frank", Trust::Family);
+    assert!(kit.backup.heard().contains(MENTION));
+    kit.hears("frank", Trust::Family);
+    assert!(!kit.backup.heard().contains(MENTION));
 }
 
 /// A mention that can't be recorded is a warning in the log, never a failed turn.

@@ -5884,7 +5884,11 @@ fn drive(
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
-    let mut spoke = false;
+    let answer_ended = |reached: bool| {
+        if let Some(teller) = &cfg.on_backup {
+            teller.0.answer_ended(reached);
+        }
+    };
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -6076,6 +6080,14 @@ fn drive(
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
         }
+        // They have already read it, whatever the turn does next.
+        if dctx.observer.on_delta.is_some()
+            && (cfg.waiting.as_ref()).is_none_or(|w| w.streams)
+            && !silent
+            && !text.trim().is_empty()
+        {
+            answer_ended(true);
+        }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
@@ -6134,6 +6146,7 @@ fn drive(
             let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
             if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
                 history.extend([message, Message::user_text(NOT_SENT)]);
+                answer_ended(false);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
                 commit_step(
@@ -6152,9 +6165,7 @@ fn drive(
                 dctx.ownership_fence,
             )?;
             let text = so_far.unwrap_or_default() + &text;
-            if let Some(teller) = &cfg.on_backup {
-                (teller.0).turn_completed(spoke || wrote || !crate::is_silent_reply(&text));
-            }
+            answer_ended(!wrote && !crate::is_silent_reply(&text));
             return Ok(TurnOutcome::Completed {
                 text,
                 steps: breaker.steps(),
@@ -6162,7 +6173,6 @@ fn drive(
             });
         }
         let said = continuing || !silent && !text.trim().is_empty();
-        spoke |= said;
         history.push(message);
         if let Some(w) = &cfg.waiting
             && w.streams
@@ -6190,7 +6200,18 @@ fn drive(
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
         };
-        match process_calls(deps, cfg, batch, &mut breaker).step {
+        let step = process_calls(deps, cfg, batch, &mut breaker).step;
+        let ran: &[ContentBlock] = match &step {
+            Step::Done(results)
+            | Step::Rested(results)
+            | Step::Steered(results)
+            | Step::Broken(_, results)
+            | Step::Cancelled(results) => results,
+            Step::Suspended(cp, _) => &cp.completed,
+            Step::OwnershipLost(_) => &[],
+        };
+        answer_ended((cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, ran)));
+        match step {
             Step::Rested(results) => {
                 history.push(Message::user(results));
                 commit_step(
@@ -6199,9 +6220,6 @@ fn drive(
                     dctx.commit_history,
                     dctx.ownership_fence,
                 )?;
-                if let Some(teller) = &cfg.on_backup {
-                    teller.0.turn_completed(spoke || wrote);
-                }
                 return Ok(TurnOutcome::Completed {
                     text: crate::SILENT_REPLY.into(),
                     steps: breaker.steps(),

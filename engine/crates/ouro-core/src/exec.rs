@@ -870,8 +870,10 @@ pub trait OnBackup: Send + Sync {
     /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
     /// not a blank one, or a backup wrote something or used a tool other than `rest`.
     fn answered(&self, main: &str, by_backup: bool);
-    /// The turn is complete. `spoke` when it wrote something to whoever it answers.
-    fn turn_completed(&self, spoke: bool);
+    /// The answer to a step has ended, along with the tools it called. One cut off by the token
+    /// limit ends with the steps that finish it. `reached` when it wrote something that got to
+    /// whoever the turn answers. Called as soon as it did, because the turn may still fail.
+    fn answer_ended(&self, reached: bool);
 }
 
 #[derive(Clone)]
