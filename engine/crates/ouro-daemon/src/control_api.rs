@@ -1067,6 +1067,8 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     "paused": state.daemon.is_paused(),
                     // A minder outside asks whether the timers still move (`ouro-v2 mind`).
                     "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
+                    // `ouro-v2 clone` restarts a daemon that started before `sync` was on.
+                    "meets_copies": state.daemon.copies().is_some(),
                 }),
             )
         }

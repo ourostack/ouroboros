@@ -13,6 +13,7 @@ use crate::{
     AgentResolveError, ExecResult, Parsed, Usage, absolute, agent_folders, arg, env_agent_home,
     execute, failure, flag, ouro_update, parse, resolve_agent_bundle, shortest_name, user_home_dir,
 };
+use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::heart::copies;
 use ouro_daemon::heart::git::{git_in, run_until};
 use ouro_vault::{AgentVault, VaultErrorKind};
@@ -243,10 +244,10 @@ impl Coming {
                     self.bundle.display(),
                     self.shown
                 ),
-                format!(
+                self.with_sign_in(format!(
                     "run `{TOOL_NAME} clone {} --agent <another name>`",
                     shell_word(&self.shown)
-                ),
+                )),
             );
         }
         let remote = self.look(folder, here)?;
@@ -272,10 +273,25 @@ impl Coming {
     fn once_more(&self) -> String {
         let run = format!("run `{}` again", self.again);
         // Once the agent is here, its own `origin` signs in.
-        if self.shown == self.remote || self.bundle.exists() {
+        if self.bundle.exists() {
+            return run;
+        }
+        self.with_sign_in(run)
+    }
+
+    /// `run`, which names the remote, and what is left out of it.
+    fn with_sign_in(&self, run: String) -> String {
+        if self.shown == self.remote {
             return run;
         }
         run + " (with the sign-in put back in the address; it is left out here)"
+    }
+
+    /// Whether the running daemon looks for the other computers' notes. `None` from a build
+    /// before `/v1/health` said.
+    fn meets_copies(&self) -> Option<bool> {
+        let client = ControlClient::from_descriptor(&read_descriptor(&self.bundle)?);
+        client.get("/v1/health").ok()?.1["meets_copies"].as_bool()
     }
 
     /// Without the mark, v1 on this computer would take the agent for its own until ouro-v2 has
@@ -537,7 +553,9 @@ impl Coming {
             return Ok(stopped(up, &what));
         }
         // The daemon looks for the other computers' notes only when `sync` was on as it started.
-        if here.changed && up.data.is_some_and(|up| up["already_running"] == true) {
+        // It is asked, because an earlier run may have turned `sync` on and stopped before this.
+        let running = up.data.is_some_and(|up| up["already_running"] == true);
+        if running && !self.meets_copies().unwrap_or(!here.changed) {
             let (again, _) = self.on_it(&["restart"])?;
             if again.error.is_some() {
                 let what = "is here, but its daemon didn't restart to take up `sync`";
