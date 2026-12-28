@@ -147,6 +147,25 @@ describe("BitwardenCredentialStore native reads", () => {
     expect(bwCalls).toEqual([])
   })
 
+  it("combines a write with the password the vault holds then, not the one it read before", async () => {
+    const { reader, vault } = memoryReader(ITEMS)
+    let synced: NativeVaultItem[] | null = null
+    const live = reader.items.getMockImplementation()!
+    reader.items.mockImplementation(async () => synced ??= await live())
+    reader.invalidate.mockImplementation(() => { synced = null })
+    const credentials = store(reader)
+    await credentials.getRawSecret("runtime/config", "password")
+    vault[1] = { ...vault[1]!, login: { password: "saved elsewhere" } }
+
+    await credentials.store("runtime/config", { password: "mine", combine: (held) => `${held} + mine` })
+    await expect(credentials.getRawSecret("runtime/config", "password")).resolves.toBe("saved elsewhere + mine")
+    await credentials.store("new/item", { password: "mine", combine: () => "unused" })
+    await expect(credentials.getRawSecret("new/item", "password")).resolves.toBe("mine")
+    const writes = reader.saveLogin.mock.calls.length
+    await expect(credentials.store("runtime/config", { password: "mine", combine: () => { throw new Error("can't combine") } })).rejects.toThrow("can't combine")
+    expect(reader.saveLogin).toHaveBeenCalledTimes(writes)
+  })
+
   it("refuses a native write that did not read back as written", async () => {
     const reader = fakeReader(async () => ITEMS)
     await expect(store(reader).store("runtime/config", { password: "different" })).rejects.toThrow("credential save verification failed for runtime/config")
