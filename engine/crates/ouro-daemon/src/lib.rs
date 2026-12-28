@@ -1055,33 +1055,7 @@ pub struct Daemon {
     newer_models: Mutex<Vec<models::Newer>>,
 }
 
-/// Maps a session id to a filesystem-safe filename. Pure ASCII `[A-Za-z0-9_-]` ids up to 64
-/// characters stay verbatim for compatibility; any sanitized or truncated id gets an 8-hex
-/// SHA-256 suffix so two distinct session ids can never collide.
-pub(crate) fn sanitize(session: &str) -> String {
-    let clean: String = session
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    if !session.is_empty() && clean == session {
-        return clean;
-    }
-    let prefix = if clean.is_empty() {
-        "session".to_string()
-    } else {
-        clean.chars().take(55).collect()
-    };
-    let hash = Sha256::digest(session.as_bytes());
-    let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{prefix}-{suffix}")
-}
+pub(crate) use ouro_arc::session_file_stem as sanitize;
 
 /// Per-session turn locks, shared by every path that reads or writes a session's history.
 pub type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
@@ -1191,6 +1165,8 @@ fn record_session_id(bundle_root: &Path, session: &str) -> std::result::Result<(
         return Ok(());
     }
     let path = session_id_record_path(bundle_root, &name);
+    let _writer =
+        ouro_arc::history_writer(&bundle_root.join("state")).map_err(|e| e.to_string())?;
     if path.exists() {
         return Ok(());
     }
@@ -1266,6 +1242,11 @@ pub(crate) fn write_session_history_raw(
     path: &Path,
     text: &str,
 ) -> std::result::Result<(), String> {
+    let state = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing session directory")?;
+    let _writer = ouro_arc::history_writer(state).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }

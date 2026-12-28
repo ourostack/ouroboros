@@ -178,6 +178,82 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
 }
 
 #[test]
+fn compact_preview_does_not_prune_or_turn_a_restored_history_into_local_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let preview = ["db", "compact", "--bundle", b, "--dry-run", "--json"];
+    let empty = call(&preview);
+    assert_eq!(empty.exit, EXIT_DONE);
+    assert!(!ouro_arc::bundle_db_path(&root).exists());
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store.append_flight_event("2020-01-01", &json!({})).unwrap();
+    let session = "scheduled:task-old";
+    let history =
+        json!([{"role":"user","content":[{"type":"text","text":"kept private"}]}]).to_string();
+    store
+        .put_session_history_blob_cas(session, &history, 0)
+        .unwrap();
+    store
+        .put_record(
+            "scheduled_tasks",
+            "task-old",
+            &json!({
+                "id":"task-old", "title":"old", "prompt":"old", "schedule":"1h",
+                "enabled":false, "one_shot":true, "status":"completed", "last_run_ms":1000
+            }),
+        )
+        .unwrap();
+    store.set_machine("synthetic").unwrap();
+    let out = call(&preview);
+    assert_eq!(out.exit, EXIT_DONE);
+    let data = &assert_valid_ax_outcome(&out)["data"];
+    assert_eq!(data["would_delete_flight_events"], 0);
+    assert_eq!(data["history"]["eligible"], 0);
+    assert_eq!(data["history"]["protected"], 1);
+    assert!(data["history"]["confirmation"].is_null());
+    assert!(!out.stdout.contains("kept private"));
+    assert_eq!(store.flight_events("2020-01-01").unwrap().len(), 1);
+    assert_eq!(store.session_history_blob(session).unwrap(), Some(history));
+    let flight = call(&[
+        "db",
+        "compact",
+        "--bundle",
+        b,
+        "--dry-run",
+        "--retain-days",
+        "30",
+        "--json",
+    ]);
+    let flight_data = &assert_valid_ax_outcome(&flight)["data"];
+    assert_eq!(flight_data["would_delete_flight_events"], 1);
+    assert!(flight_data["history"]["confirmation"].is_null());
+    let mixed = call(&[
+        "db",
+        "compact",
+        "--bundle",
+        b,
+        "--apply-history",
+        "example",
+        "--max-rows",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(mixed.exit, EXIT_USAGE);
+    let stale = call(&[
+        "db",
+        "compact",
+        "--bundle",
+        b,
+        "--apply-history",
+        "stale",
+        "--json",
+    ]);
+    assert_ne!(stale.exit, EXIT_DONE);
+    assert_eq!(store.flight_events("2020-01-01").unwrap().len(), 1);
+}
+
+#[test]
 fn every_standard_command_emits_valid_single_line_ax_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());

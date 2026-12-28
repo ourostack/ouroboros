@@ -11,8 +11,8 @@
 
 use crate::alarms::Names;
 use ouro_arc::{
-    ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
-    WakeOn, format_iso8601_utc,
+    ArcStore, JobMonitor, KIND_JOB_MONITORS, ScheduledTask, TASK_WATCHING, WakeOn,
+    format_iso8601_utc,
 };
 use ouro_core::{OsRng, ToolContext, random_hex};
 use serde_json::{Value, json};
@@ -216,12 +216,11 @@ impl Request {
             resume_job: false,
             done: false,
         };
-        let task_body = serde_json::to_value(&task).map_err(|e| e.to_string())?;
         let monitor_body = serde_json::to_value(&monitor).map_err(|e| e.to_string())?;
         let source = store.tool_source(ctx, now_ms).map_err(|e| e.to_string())?;
         store
             .transaction(|tx| {
-                tx.put_record_from(KIND_SCHEDULED_TASKS, &id, &task_body, &source)?;
+                tx.put_local_task(&task, Some(&source))?;
                 tx.put_record_from(KIND_JOB_MONITORS, &id, &monitor_body, &source)?;
                 Ok(())
             })
