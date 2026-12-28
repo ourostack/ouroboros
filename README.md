@@ -15,7 +15,7 @@
 | Engine | Where | Run it | Status |
 |---|---|---|---|
 | **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (Node 22.12+ on macOS, Linux or WSL2) | **Alpha**, for agents already on it: it takes survival fixes only during the move to v2 |
-| **v2 (Rust)** | `engine/`, `plugins/` | `ouro-v2` from a [`v2-*` release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) (macOS, Linux, Windows), from source or `engine/Dockerfile.v2` | **Beta**, and the one to pick if you're new: a 22-crate Rust workspace; the [cutover runbook](docs/migrations/v1-to-v2-cutover.md) moves a v1 bundle over, and back if needed |
+| **v2 (Rust)** | `engine/`, `plugins/` | `ouro-v2` from a [`v2-*` release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) (macOS, Linux, Windows), from source or `engine/Dockerfile.v2` | **Beta**, and the one to pick if you're new: a Rust workspace; the [cutover runbook](docs/migrations/v1-to-v2-cutover.md) moves a v1 bundle over, and back if needed |
 
 <!-- Every v2 release page opens with the text between these two markers (.github/workflows/rust-v2-release.yml), so its links are absolute. -->
 <!-- v2-state:start -->
@@ -75,9 +75,9 @@ Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offl
 
 - **Hearing people where they are.** Seven out-of-process senses (the GitHub Copilot app over AHP 1.0, Teams, iMessage, Telegram, mail, voice and signed agent-to-agent) share one turn pipeline, and the host decides how far to trust each sender. iMessage replies arrive once and whole, Teams and mail find their threads again after a restart, and voice answers phone calls through Twilio and OpenAI Realtime, or refuses them and names the missing credential.
 - **Taking a hint mid-thought.** Read-only tools run in parallel, a running turn picks up new guidance before its next step, and a sub-agent keeps working after the turn that started it ends.
-- **Remembering who it owes what.** Every conversation turn opens with what the agent owes the person it is talking to and the most relevant moments they have shared. `recall_memory` searches the rest, and long tool loops compact without losing track of the work.
+- **Remembering who it owes what.** A family member's turn opens with who they are, what the agent is looking after for them and the promises that need attention, and `recall_memory` searches its notes and past moments when it wants more. When a chat nears its limit, the oldest messages drop out and the agent is told so, with their dates when they're known.
 - **Minding the house.** For the owner and their family, the shell is the owner's own terminal. Everyone else's commands run in the OS sandbox (Seatbelt on macOS, Landlock with seccomp on Linux) and are refused on native Windows, which has none yet, and actions that need confirmation wait for a digest-bound approval.
-- **Checking its own work.** `ouro-v2 doctor` reports stuck turns, unconfirmed sends and failing habits. `ouro-eval` (11 benchmarks, 102 assertions) and `ouro-sim` (9 seeded fault scenarios) run on every pull request that touches the engine, and every release must pass the [lived-in gate](engine/tools/lived-in/README.md): a synthetic week in an agent's life, lived by the real binaries.
+- **Checking its own work.** `ouro-v2 doctor` reports stuck turns, unconfirmed sends and failing habits. `ouro-eval` (behavior checks and resource benchmarks) and `ouro-sim` (seeded faults, such as a crash halfway through a write) run on every pull request that touches the engine, and every release must pass the [lived-in gate](engine/tools/lived-in/README.md): a synthetic week in an agent's life, lived by the real binaries.
 
 How each piece works, and how v2 compares with OpenClaw, GitHub Copilot and Pi: [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md).
 
@@ -154,7 +154,7 @@ Repo map: `engine/` (v2: 16 crates in `engine/crates/`, 7 senses in `engine/sens
 - [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md): how v2 works, piece by piece, and how it compares.
 - [`docs/copilot-app-integration.md`](docs/copilot-app-integration.md): Ouroboros in the GitHub Copilot app and in ACP editors.
 - [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md): moving a v1 bundle, its senses and its plugins to v2, with rollback.
-- [`engine/README.md`](engine/README.md): the 22-crate workspace, measured budgets and the `ouro-v2` CLI.
+- [`engine/README.md`](engine/README.md): the Rust workspace, measured budgets and the `ouro-v2` CLI.
 - [`engine/tools/lived-in/README.md`](engine/tools/lived-in/README.md): the release gate that lives a synthetic week.
 - [`engine/apps/apple/README.md`](engine/apps/apple/README.md) and [`engine/apps/windows/README.md`](engine/apps/windows/README.md): the native macOS and Windows companions.
 - [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md) and [`docs/architecture/unhobbling-audit.md`](docs/architecture/unhobbling-audit.md): the v2 RFC and the harness audit.

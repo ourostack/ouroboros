@@ -1,6 +1,6 @@
 # Ouroboros v2 Rust Engine (`engine/`)
 
-`engine/` is the clean-sheet, 22-crate Rust Cargo workspace implementing the Ouroboros v2 personal and coding agent harness (`ouro-v2`). It coexists on `main` alongside the TypeScript v1 runtime (`src/`) while maintaining 100% `.ouro` bundle compatibility and an idempotent, reversible cutover path.
+`engine/` is the clean-sheet Rust Cargo workspace implementing the Ouroboros v2 personal and coding agent harness (`ouro-v2`). It coexists on `main` alongside the TypeScript v1 runtime (`src/`) while maintaining 100% `.ouro` bundle compatibility and an idempotent, reversible cutover path.
 
 - **Architecture RFC:** [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](../docs/rfc/0001-ouroboros-v2-rust-engine.md)
 - **v1 → v2 Cutover Runbook:** [`docs/migrations/v1-to-v2-cutover.md`](../docs/migrations/v1-to-v2-cutover.md)
@@ -19,10 +19,10 @@ Measured on Linux `x86_64` release builds (`lto = "thin"`, `strip = true`, Rust 
 | **Cold startup latency (p95)** | **15.5 ms** | `<= 150 ms` daemon / `<= 25 ms` CLI | `ouro-eval bench --iterations 7 --settle-ms 500` |
 | **Stripped `ouro-v2` release binary** | **20.6 MB** (x86-64 Linux) | Single static-SQLite binary | `cargo build --release --locked --bin ouro-v2` |
 | **Distroless OCI container** (`Dockerfile.v2`, `nonroot`, zero exposed ports) | **13.4 MB** | Minimal non-root image | `docker build -f engine/Dockerfile.v2 engine` |
-| **Deterministic fault injection (`ouro-sim`)** | **400 seeds × 6 scenarios = 2,400 runs** | 0 failures, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
-| **Workspace safety & DAG** | **22 acyclic crates** | `unsafe_code = "forbid"`, 0 production `unwrap`/`expect`/`panic`, `crates.io` lockfile only | `python3 engine/tools/check-dag.py` + `cargo clippy -- -D warnings` |
+| **Deterministic fault injection (`ouro-sim`)** | **400 seeds of every scenario** | 0 failures, 0 wall-clock sleeps | `OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked` |
+| **Workspace safety & DAG** | **Every crate, no cycles** | `unsafe_code = "forbid"`, 0 production `unwrap`/`expect`/`panic`, `crates.io` lockfile only | `python3 engine/tools/check-dag.py` + `cargo clippy -- -D warnings` |
 
-## Workspace Layout (23 Crates, Layers 0–5)
+## Workspace Layout (Layers 0–5)
 
 Most crates belong to one organ of the agent (senses in, mind between, hands out); `ouro-core`, `ouro-sandbox`, `ouro-daemon` and `ouro-cli` hold them together. See [Anatomy](../ARCHITECTURE.md#anatomy). Dependencies flow strictly downward and are enforced on every pull request by [`tools/check-dag.py`](tools/check-dag.py). Sense plugins speak **Sense Protocol v1** only and can never import `ouro-core`, `ouro-arc`, `ouro-mind`, `ouro-providers`, or `ouro-daemon`.
 
@@ -33,7 +33,7 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 0 | `ouro-core` | Canonical message IR (`CanonicalMessage`, typed `ContentBlock`, `Thinking`, `ToolReference`), Ouro AX descriptors, digest-bound approvals, secret redactor (17 token classes + live vault values), declarative turn hooks, deterministic `Clock`/`Rng` traits, `ModelExecutor`/`ToolExecutor`/`SubagentSpawner` traits |
 | 0 | `ouro-sandbox` | Fail-closed native OS process confinement (macOS Seatbelt, Linux Landlock + seccomp-bpf; native Windows has no launcher yet, so confined commands are refused there), verified OCI container fallback (the daemon has no setting for it yet), live host capability probes |
 | 1 | `ouro-arc` | Bundled SQLite WAL store (`state/ouro.db`), generation-checked CAS continuity records, inbound/turn/side-effect journals, approval ledger, notice dedup/rate limits, persistent background jobs, idempotent v1 `arc/` importer + rollback, deterministic git-synced `arc/` snapshots |
-| 1 | `ouro-mind` | `.ouro` bundle manifest validation, `psyche/` prompt assembly with explicit cache breakpoints, `desk/_record/` diary & notes, mandatory `beforeTrim` memory flush + LLM summarizing compaction with mechanical non-LLM outage fallback |
+| 1 | `ouro-mind` | `.ouro` bundle manifest validation, `psyche/` prompt assembly with explicit cache breakpoints, `desk/_record/` diary & notes, and a trim that drops the oldest messages as a chat nears `context.maxTokens` (at 80% of it by default) and never summarizes ([design](../docs/design/context.md)) |
 | 1 | `ouro-providers` | Provider-native streaming adapters (Anthropic, GitHub Copilot, OpenAI/Codex, Azure, MiniMax, generic OpenAI-compatible), dynamic `/models` discovery, adaptive thinking replay, `defer_loading`, opt-in `providerFallback` |
 | 1 | `ouro-vault` | v2's own client for an agent's Bitwarden-compatible vault: this machine's saved unlock (keychain, DPAPI, Secret Service, sealed or plain file, shared with `ouro`), login, sync, and the items v2 keeps there: the Copilot credential, the copies' key, the A2A key and logins people share |
 | 2 | `ouro-mcp` | MCP `2025-11-25` client & server (`stdio`, Streamable HTTP + SSE, `ui://` MCP App Views, OAuth 2.1 PKCE, vault secret injection), ACP server (`acp-serve`) |
@@ -44,8 +44,8 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 3 | `ouro-sense-host` | Universal turn invariants across all senses: single unified turn pipeline, per-conversation locks, durable inbound/turn/side-effect journals, deterministic outbound notice router + non-LLM `/pause`, host-owned trust ceilings (`min(friend_trust, transport_ceiling)`), mobile-safe media pipeline, Composed UI fallback |
 | 4 | `ouro-daemon` | Single long-lived daemon wiring bundle, mind, arc, sandboxed tools, sub-agents, senses, MCP/ACP, OS keychain/vault credentials, debounced git-sync snapshots, and the bearer-authenticated loopback HTTP + `WS /v1/events` Control API (`127.0.0.1`) |
 | 4 | `ouro-cli` | Thin Ouro AX-conformant `ouro-v2` CLI (`ax: "outcome/1"` `--json` envelopes, concrete error cards, deterministic exit codes `0`/`1`/`2`/`3`) |
-| 5 | `ouro-sim` | Seeded deterministic fault-injection simulator (6 real-crate scenarios: SQLite WAL/snapshot crash recovery, side-effect `attempted`/reconcile crash, 100% provider 429 outage + `/pause` + mechanical compaction, 1,000-notice storm, adversarial plugin spoofing, concurrent turn locks & sub-agent budgets) |
-| 5 | `ouro-eval` | Clean synthetic `.ouro` bundle fixtures, 5 behavioral cutover evals, counts-only telemetry healing, and controlled-runner resource budget benchmarks (`ouro-eval bench`) |
+| 5 | `ouro-sim` | Seeded deterministic fault-injection simulator (real-crate scenarios, among them: SQLite WAL/snapshot crash recovery, side-effect `attempted`/reconcile crash, 100% provider 429 outage + `/pause` + trimming a long chat without the model, 1,000-notice storm, adversarial plugin spoofing, concurrent turn locks & sub-agent budgets) |
+| 5 | `ouro-eval` | Clean synthetic `.ouro` bundle fixtures, behavioral cutover evals, counts-only telemetry healing, and controlled-runner resource budget benchmarks (`ouro-eval bench`) |
 
 ### Where a record came from
 
@@ -443,7 +443,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# Deterministic fault-injection simulator (16 seeds default; 400 seeds / 2,400 runs full matrix)
+# Deterministic fault-injection simulator (16 seeds default; 400 seeds for the full matrix)
 OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked
 # Replay any single seed deterministically:
 OURO_SIM_SEED=42 cargo test -p ouro-sim --locked -- --nocapture
