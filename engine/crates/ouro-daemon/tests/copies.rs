@@ -2828,6 +2828,12 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let hangs = w.hang_next();
     let now = w.clock.now_ms();
     reach.teams_to(&a, &reach.teams_message("one"), now);
+    // The turn counts its 45 seconds from when it starts, so time stands still until it has.
+    let give_up = std::time::Instant::now() + Duration::from_secs(30);
+    while a.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < give_up, "it never asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // Twice as long as a copy waits on work it knows another copy is stuck on.
     w.pass_for_chats_while_busy(6 * MINUTE, &[&a, &b]);
     // The stuck turn asked, and the one beside it.
