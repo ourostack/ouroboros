@@ -597,8 +597,8 @@ impl Repo<'_> {
             return Ok(commit.to_string());
         }
         let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
-        let index = scratch.path().canonicalize().map_err(|e| e.to_string())?;
-        let index = index.join("index");
+        // `canonicalize` gives a `\\?\` path on Windows, where git can't write.
+        let index = std::path::absolute(scratch.path().join("index")).map_err(|e| e.to_string())?;
         let index = index
             .to_str()
             .ok_or("the temporary index path is not UTF-8")?;
