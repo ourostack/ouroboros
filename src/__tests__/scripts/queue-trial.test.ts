@@ -12,9 +12,10 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-function green(head: string) {
+function green(head: string, event = "pull_request") {
   const names = ["coverage", "integration", "package-e2e", "xray", "actions", "rust-v2", "rust-v2-sim", "private-details / guard"]
-  return { head, rollup: "SUCCESS", checks: names.map(name => ({ name, app: 15368, head, conclusion: "success" })) }
+  const checks = names.map(name => ({ name, app: 15368, head, event, conclusion: "success" }))
+  return { head, rollup: "SUCCESS", checks }
 }
 
 function fixture(count: number) {
@@ -44,21 +45,24 @@ function fixture(count: number) {
   }
   write("changes/README.md", "Notes")
   write("shared", "start")
+  write("area/start", "unchanged on all branches except the directory rename")
   const base = commit("Initial release")
-  function branch(number: number, file = `engine/crates/trial/${number}.rs`, from = base): Pull {
-    git(["switch", "-qc", `change-${number}`, from])
-    write(file, `change ${number}`)
-    write(`changes/${number}.md`, `Note ${number}`)
-    const head = commit("Fixes #999; closes fake/repo#998", `--author=Writer ${number} <${number}@example.invalid>`)
+  function pull(number: number, head: string): Pull {
     return {
       number, ...green(head), open: true, draft: false, target: "main", waiting: false, autoMerge: true,
       position: number, lines: 2, owner: `worker-${number}`, consent: { number, owner: `worker-${number}`, head }, reserved: false,
       issues: [{ type: "Issue", number: number + 100, repository: "example/trial" }], issueCount: 1,
     }
   }
+  function branch(number: number, file = `engine/crates/trial/${number}.rs`, from = base): Pull {
+    git(["switch", "-qc", `change-${number}`, from])
+    write(file, `change ${number}`)
+    write(`changes/${number}.md`, `Note ${number}`)
+    return pull(number, commit("Fixes #999; closes fake/repo#998", `--author=Writer ${number} <${number}@example.invalid>`))
+  }
   const pulls = Array.from({ length: count }, (_, index) => branch(index + 1))
   git(["switch", "-q", "main"])
-  return { root, base, pulls, git, write, commit, branch, repository: "example/trial" }
+  return { root, base, pulls, git, write, commit, branch, pull, repository: "example/trial" }
 }
 
 describe("offline queue combination trial", { timeout: 30_000 }, () => {
@@ -99,9 +103,18 @@ describe("offline queue combination trial", { timeout: 30_000 }, () => {
     git(["rebase", "--onto", neighbour, base])
     write("docs/after", "Another queue entry")
     const after = commit("Behind")
-    const group = git(["commit-tree", `${after}^{tree}`, "-p", base, "-m", "Synthetic merge group"])
-    const landed = { ...green(group), before: base, after, number: 500, combinedHead: batch.head, merged: true, waiting: false }
-    const result = receipts(latest, checked, landed)
+    function evidence(tip: string, before = base) {
+      const head = git(["commit-tree", `${tip}^{tree}`, "-p", before, "-m", "Synthetic merge group"])
+      const group = { head, base: before, repository: f.repository, target: "refs/heads/main", number: 500, combinedHead: batch.head }
+      return { ...green(head, "merge_group"), before, after: tip, group, merged: true, waiting: false }
+    }
+    const landed = evidence(after)
+    const updated = { ...latest, base: after }
+    expect(() => receipts(updated, checked, landed)).toThrow(/main/)
+    git(["switch", "-q", "main"])
+    git(["merge", "--ff-only", after])
+    expect(() => receipts(latest, checked, landed)).toThrow(/main/)
+    const result = receipts(updated, checked, landed)
     expect(result).toHaveLength(12)
     for (const [index, row] of result.entries()) {
       const number = 12 - index
@@ -114,12 +127,23 @@ describe("offline queue combination trial", { timeout: 30_000 }, () => {
       expect(row.comment).toContain("#500")
       expect(row.comment).not.toMatch(/fixes|closes|resolves/i)
     }
-    for (const invalid of [{ merged: false }, { number: 501 }, { waiting: true }, { combinedHead: base }, { checks: [] }, green(base)]) {
-      expect(() => receipts(latest, checked, { ...landed, ...invalid })).toThrow(/landing evidence/)
+    for (const invalid of [{ merged: false }, { waiting: true }, { checks: [] }, green(landed.head)]) {
+      expect(() => receipts(updated, checked, { ...landed, ...invalid })).toThrow(/landing evidence/)
     }
-    expect(() => receipts({ ...latest, pulls: [] }, checked, landed)).toThrow(/#12/)
-    expect(() => receipts(latest, checked, { ...landed, before: result[0].commit })).toThrow(/#12/)
-    expect(() => receipts(latest, checked, { ...landed, before: batch.head })).toThrow(/first-parent/)
+    for (const invalid of [{ number: 501 }, { combinedHead: base }, { head: base }, { target: "refs/heads/topic" }, { repository: "other/repo" }, { base: after }]) {
+      expect(() => receipts(updated, checked, { ...landed, group: { ...landed.group, ...invalid } })).toThrow(/landing evidence/)
+    }
+    const unrelated = git(["commit-tree", `${after}^{tree}`, "-m", "Same tree without the group base"])
+    const wrongHeads = [base, unrelated, batch.head]
+    for (const head of wrongHeads) {
+      const wrongGroup = { ...landed, ...green(head, "merge_group"), group: { ...landed.group, head } }
+      expect(() => receipts(updated, checked, wrongGroup)).toThrow(/landing evidence/)
+    }
+    expect(() => receipts({ ...updated, pulls: [] }, checked, landed)).toThrow(/#12/)
+    expect(() => receipts(updated, checked, evidence(after, result[0].commit))).toThrow(/#12/)
+    expect(() => receipts(updated, checked, evidence(after, batch.head))).toThrow(/first-parent/)
+    const reordered = { ...checked, members: [...checked.members].reverse() }
+    expect(() => receipts(updated, reordered, landed)).toThrow(/consecutive/)
     const plan = planRelease({ root, before: base })
     expect(plan).toMatchObject({
       release: true, version: "1.0.12",
@@ -129,12 +153,11 @@ describe("offline queue combination trial", { timeout: 30_000 }, () => {
     expect(git(["diff", "--name-only", after])).toBe("changes/7.md\nengine/crates/trial/7.rs")
     expect(readFileSync(join(root, "changes/8.md"), "utf8")).toBe("Note 8\n")
     const reverted = git(["rev-parse", "HEAD"])
-    expect(() => receipts(latest, checked, { ...landed, ...green(reverted), after: reverted })).toThrow(/#7/)
-    git(["switch", "-q", "--detach", result[10].commit])
-    commit("Interleaved", "--allow-empty")
-    git(["cherry-pick", result[11].commit])
-    const interleaved = git(["rev-parse", "HEAD"])
-    expect(() => receipts(latest, checked, { ...landed, ...green(interleaved), after: interleaved })).toThrow(/consecutive/)
+    expect(() => receipts({ ...updated, base: reverted }, checked, evidence(reverted))).toThrow(/#7/)
+    commit("Another entry", "--allow-empty")
+    git(["cherry-pick", result[5].commit])
+    const duplicate = git(["rev-parse", "HEAD"])
+    expect(() => receipts({ ...updated, base: duplicate }, checked, evidence(duplicate))).toThrow(/uniquely/)
     git(["switch", "-q", "--detach", after])
     applyRelease({ root, plan })
     for (const path of ["package.json", "packages/ouro.bot/package.json", "package-lock.json", "npm-shrinkwrap.json"]) {
@@ -166,12 +189,14 @@ describe("offline queue combination trial", { timeout: 30_000 }, () => {
   it("rejects missing, stale and wrong-app checks, holds, absent consent and ambiguous issue data", () => {
     const f = fixture(1)
     const p = f.pulls[0]
+    const optional = { ...p.checks[0], name: "Optional packaging", conclusion: "skipped" }
+    expect(assemble({ ...f, pulls: [{ ...p, checks: [...p.checks, optional] }] }).members).toHaveLength(1)
     const invalid = [
       { consent: { number: 2, owner: p.owner, head: p.head } }, { consent: { number: 1, owner: p.owner, head: f.base } },
       { consent: null }, { reserved: true },
       { waiting: true }, { target: "release" }, { open: false }, { draft: true }, { autoMerge: false, position: null },
       { checks: [] }, { rollup: "FAILURE" }, { checks: p.checks.slice(1) },
-      ...[{ head: f.base }, { app: 42 }, { conclusion: "neutral" }].map(fields => ({
+      ...[{ head: f.base }, { app: 42 }, { event: "merge_group" }, { conclusion: "skipped" }, { conclusion: "failure" }].map(fields => ({
         checks: [{ ...p.checks[0], ...fields }, ...p.checks.slice(1)],
       })),
       { issueCount: 2 }, { issues: [{ ...p.issues[0], type: "PullRequest" }] },
@@ -190,6 +215,23 @@ describe("offline queue combination trial", { timeout: 30_000 }, () => {
     expect(assemble({ ...f, git: wrongTree }).skipped.get(1)).toMatch(/patch/)
   })
 
+  it("skips a real directory rename conflict, but surfaces a broken Git invocation", () => {
+    const f = fixture(1)
+    const add = f.branch(2, "area/child")
+    f.git(["switch", "-qc", "rename", f.base])
+    f.git(["mv", "area", "moved"])
+    const rename = f.pull(3, f.commit("Move area"))
+    const pulls = [...f.pulls, add, rename]
+    const result = assemble({ ...f, pulls })
+    expect(result.skipped.get(2)).toMatch(/conflict/)
+    expect(result.members.map(m => m.number)).toEqual([3, 1])
+    const brokenGit = (args: string[]) => {
+      if (args[0] === "merge-tree") throw Object.assign(new Error("Git unavailable"), { status: 128 })
+      return f.git(args)
+    }
+    expect(() => assemble({ ...f, git: brokenGit })).toThrow("Git unavailable")
+  })
+
   it("skips conflicting, stacked, merged, empty, multi-author and release changes, then continues", () => {
     const f = fixture(1)
     const { git, branch, commit, write } = f
@@ -199,10 +241,9 @@ describe("offline queue combination trial", { timeout: 30_000 }, () => {
     const stale = branch(5, "shared")
     const release = branch(6, "package.json")
     const workflow = branch(7, ".github/workflows/change.yml")
-    const make = (number: number, head: string) => ({ ...f.pulls[0], number, ...green(head), consent: { number, owner: "worker-1", head } })
-    const merged = make(8, git(["commit-tree", `${other.head}^{tree}`, "-p", other.head, "-p", stale.head, "-m", "merge"]))
-    const empty = make(9, git(["commit-tree", `${f.base}^{tree}`, "-p", f.base, "-m", "empty"]))
-    const pair = make(10, git(["commit-tree", `${other.head}^{tree}`, "-p", f.base, "-m", "Pair\n\nCo-authored-by: Pat <pat@example.invalid>"]))
+    const merged = f.pull(8, git(["commit-tree", `${other.head}^{tree}`, "-p", other.head, "-p", stale.head, "-m", "merge"]))
+    const empty = f.pull(9, git(["commit-tree", `${f.base}^{tree}`, "-p", f.base, "-m", "empty"]))
+    const pair = f.pull(10, git(["commit-tree", `${other.head}^{tree}`, "-p", f.base, "-m", "Pair\n\nCo-authored-by: Pat <pat@example.invalid>"]))
     git(["switch", "-q", "main"])
     write("shared", "advanced main")
     const base = commit("Moved")

@@ -3,7 +3,7 @@
 type Checks = {
   head: string
   rollup: string
-  checks: { name: string; app: number; head: string; conclusion: string }[]
+  checks: { name: string; app: number; head: string; event: string; conclusion: string }[]
 }
 
 export type Pull = Checks & {
@@ -43,10 +43,11 @@ const required = ["coverage", "integration", "package-e2e", "xray", "actions", "
 const oid = (s: string) => /^[0-9a-f]{40}$/.test(s)
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0
 
-function green({ head, checks, rollup }: Checks) {
+function green({ head, checks, rollup }: Checks, event: "pull_request" | "merge_group") {
   return oid(head) && rollup === "SUCCESS" && Array.isArray(checks) &&
-    checks.every(c => c.head === head && c.conclusion === "success") &&
-    required.every(name => checks.some(c => c.name === name && c.app === 15368))
+    checks.every(c => c.head === head && c.event === event &&
+      (c.conclusion === "success" || (c.conclusion === "skipped" && !required.includes(c.name)))) &&
+    required.every(name => checks.some(c => c.name === name && c.app === 15368 && c.conclusion === "success"))
 }
 
 function exclusion(p: Pull, repository: string) {
@@ -57,7 +58,7 @@ function exclusion(p: Pull, repository: string) {
   if (!p.owner || p.consent?.number !== p.number || p.consent.owner !== p.owner || p.consent.head !== p.head) {
     return "need owner agreement for this head"
   }
-  if (!green(p)) return "checks missing or not green for this head"
+  if (!green(p, "pull_request")) return "checks missing or not green for this head"
   if (!Array.isArray(p.issues) || p.issues.length !== p.issueCount ||
       p.issues.some(i => i.type !== "Issue" || i.repository !== repository || !positive(i.number)) ||
       new Set(p.issues.map(i => i.number)).size !== p.issueCount) return "need complete, distinct issue links"
@@ -93,7 +94,14 @@ function replay(git: Git, base: string, tip: string, p: Pull, claimed: string[])
   if (paths.some(a => touched.some(b => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)))) {
     return "paths overlap main or another change"
   }
-  const tree = git(["merge-tree", "--write-tree", tip, p.head])
+  let tree: string
+  try {
+    tree = git(["merge-tree", "--write-tree", tip, p.head])
+  } catch (error) {
+    // A directory move can conflict with a new file even when no literal paths overlap.
+    if (error instanceof Error && "status" in error && error.status === 1) return "merge conflict; leave this change on its original"
+    throw error
+  }
   if (change(git, tip, tree) !== delta) return "replay changed the patch"
   const commit = git(["commit-tree", tree, "-p", tip, "-m", message(p.number, p.head)], {
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date,
@@ -149,7 +157,7 @@ export function checkBeforeQueue(snapshot: Snapshot, batch: Batch, combined: Com
   if (batch.members.length < 10) throw new Error("Need at least ten changes for the trial; smaller groups are diagnostic")
   if (snapshot.base !== batch.base) throw new Error("Main moved; rebuild on the new base")
   recheck(snapshot, batch, combined.number)
-  if (!positive(combined.number) || combined.waiting !== false || combined.head !== batch.head || !green(combined)) {
+  if (!positive(combined.number) || combined.waiting !== false || combined.head !== batch.head || !green(combined, "pull_request")) {
     throw new Error("Need an unheld combined head with passing checks")
   }
   return { ...batch, number: combined.number, checkedHead: combined.head }
@@ -163,16 +171,28 @@ export function retryGroups(batch: Batch, failedPull?: number) {
   return [numbers.slice(0, middle), numbers.slice(middle)]
 }
 
-// A REBASE push can include other queue entries. Only credit a unique, intact run of our changes.
-type Landing = Combined & { before: string; after: string; combinedHead: string; merged: boolean }
+type Landing = Checks & {
+  before: string
+  after: string
+  merged: boolean
+  waiting: boolean
+  group: { repository: string; target: string; base: string; head: string; number: number; combinedHead: string }
+}
 
+// A REBASE push can include other queue entries. Only credit a unique, intact run of our changes.
 export function receipts(snapshot: Snapshot, batch: CheckedBatch, landing: Landing) {
   const { git } = snapshot
   recheck(snapshot, batch, batch.number)
-  const { before, after } = landing
-  if (landing.merged !== true || landing.number !== batch.number || landing.waiting !== false || landing.combinedHead !== batch.checkedHead ||
-      batch.checkedHead !== batch.head || !green(landing) || !oid(before) || !oid(after) || before === after ||
-      git(["rev-parse", `${landing.head}^{tree}`]) !== git(["rev-parse", `${after}^{tree}`])) {
+  const { before, after, group } = landing
+  if (snapshot.base !== after || git(["rev-parse", "--verify", "refs/heads/main"]) !== after) {
+    throw new Error("Refresh main and the original pull requests for this landing")
+  }
+  if (landing.merged !== true || landing.waiting !== false || group?.repository !== batch.repository ||
+      group.target !== "refs/heads/main" || group.base !== before || group.head !== landing.head ||
+      group.number !== batch.number || group.combinedHead !== batch.checkedHead || batch.checkedHead !== batch.head ||
+      !green(landing, "merge_group") || group.head === batch.checkedHead || !oid(before) || before === after ||
+      git(["rev-list", "--count", `${group.head}..${before}`]) !== "0" ||
+      git(["rev-parse", `${group.head}^{tree}`]) !== git(["rev-parse", `${after}^{tree}`])) {
     throw new Error("Missing protected landing evidence")
   }
   const fields = git(["log", "--first-parent", "--reverse", "-z", "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%B", `${before}..${after}`]).split("\0")
