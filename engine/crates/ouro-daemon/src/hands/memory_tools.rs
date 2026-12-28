@@ -10,7 +10,7 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
     unfinished_ask, unkept,
 };
 use ouro_arc::{
@@ -461,7 +461,7 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
 
-        let payload = json!({
+        let mut payload = json!({
             "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), now_ms),
             "id": id,
             "friend": friend_json(&friend),
@@ -471,7 +471,24 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
+        self.card_updates(&mut payload, &body);
         Ok(self.redacted_json(&payload))
+    }
+
+    fn card_updates(&self, reply: &mut Value, body: &Value) {
+        if !unfinished_ask(body) {
+            return;
+        }
+        let updates = rows::Cards::default().updates(&self.bundle_root, body);
+        if !updates.is_empty() {
+            let next = reply["next"]
+                .as_str()
+                .map_or_else(String::new, |s| format!("{s}. "));
+            reply["next"] = json!(format!(
+                "{next}Run the card_updates through Desk so whoever reads the card knows to tell the requester. The card hasn't changed yet."
+            ));
+        }
+        reply["card_updates"] = json!(updates);
     }
 
     /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
@@ -608,10 +625,9 @@ impl MemoryTools {
         }
     }
 
-    /// Names what keeps an open promise, and closes it at once when that has already told them.
+    /// Names the work keeping a promise or one of its steps.
     fn link_promise(&self, input: &Value) -> Result<String, String> {
-        required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
-        let kept_by = self.kept_by(input)?.unwrap_or_default();
+        let kept_by = required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
         if ouro_arc::lifecycle_open(kind, &record.body) != Some(true) {
@@ -619,22 +635,54 @@ impl MemoryTools {
                 "promise `{id}` is closed, and `link` is for open ones; `close` corrects its outcome"
             ));
         }
-        if !unfinished_ask(&record.body)
-            && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by)
-        {
-            return self.close_promise(&json!({
-                "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
-            }));
-        }
         let mut body = record.body;
-        body["keptBy"] = json!(kept_by);
+        let mut reply = json!({"linked": id, "kept_by": kept_by});
+        if !input["step_number"].is_null()
+            || optional_str(input, "step")?.is_some()
+            || (kept_by.contains('/') && kept_by.contains('#'))
+        {
+            let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+            let number = step_number(input, &id, steps)?;
+            let Some((card, _)) = kept_by
+                .split_once('#')
+                .filter(|(card, row)| card.contains('/') && rows::row_id(row))
+            else {
+                return Err("link a step with `kept_by` as track/slug#row, using the card's kebab-case row id".into());
+            };
+            match keeper(&self.store, &self.bundle_root, card) {
+                Keeper::Gone(why) => {
+                    return Err(format!(
+                        "`kept_by`: {why}; link a row on an existing card as track/slug#row"
+                    ));
+                }
+                Keeper::Done(_) => {
+                    reply["next"] = json!(format!(
+                        "{card} is done, so there is no card edit. Check the result and tell the requester"
+                    ));
+                }
+                Keeper::Working | Keeper::Told(_) => {}
+            }
+            body["steps"][number - 1]["keptBy"] = json!(kept_by);
+            reply["step_number"] = json!(number);
+        } else {
+            self.kept_by(input)?;
+            if !unfinished_ask(&body)
+                && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, kept_by)
+            {
+                return self.close_promise(&json!({
+                    "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
+                }));
+            }
+            body["keptBy"] = json!(kept_by);
+            reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
+        }
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        let next = unkept(&self.store, &self.bundle_root, &body);
-        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by, "next": next})))
+        self.card_updates(&mut reply, &body);
+        Ok(self.redacted_json(&reply))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -888,7 +936,7 @@ impl MemoryTools {
     }
 }
 
-/// Resolve a completion against the original list. Retrying a label after one of two
+/// Resolve a step against the original list. Retrying a label after one of two
 /// identical steps was ticked must not silently finish the other one.
 fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String> {
     let label = optional_str(input, "step")?;
@@ -1004,7 +1052,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Use the card's row ids and run any returned `card_updates` through Desk. Check the actual result, then finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
@@ -1013,11 +1061,11 @@ impl ToolExecutor for MemoryTools {
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
-                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
-                        "step_number": {"type": "integer", "minimum": 1, "description": "For `step`: its original number, starting at 1, not its place among the steps left. Give the promise `id` and a `note` saying what was done."},
-                        "step": {"type": "string", "description": "For `step`, instead of `step_number`: the exact words of a step with a unique name."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. With a card in `kept_by`, use its exact Steps row ids, e.g. [\"book-boat\", \"tell-sam\"]; otherwise a few words each. To show who has a step, name its row, track/slug#row, in the session brief or task/watch prompt, or put `Promise-Step: id#number` there on its own line."},
+                        "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
+                        "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. A task that sends to their chat closes it on delivery. One that only wakes you doesn't: tell them, then `close` it."},
+                        "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, its Evidence says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
