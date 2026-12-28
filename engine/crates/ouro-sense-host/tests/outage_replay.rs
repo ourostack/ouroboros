@@ -677,3 +677,42 @@ fn separate_bursts_during_an_outage_get_separate_answers() {
     );
     client.shutdown();
 }
+
+#[test]
+fn stopping_a_turn_that_waits_ends_it_and_no_other() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    client.send_inbound(&dm("m2", "and later?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    let barge = |message: Option<&str>| {
+        let handled = host_events(&rig, "turn_barged_in").len();
+        client
+            .send_barge_in(&BargeIn {
+                transport: "chat-dm".into(),
+                call_id: "c1".into(),
+                message: message.map(String::from),
+            })
+            .unwrap();
+        wait_for("barge-in handled", || {
+            host_events(&rig, "turn_barged_in").len() > handled
+        });
+    };
+    barge(None);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Pending, "talked over");
+    barge(Some("m1"));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed, "stopped");
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+
+    provider.set_down(false);
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    let answers = rec.texts();
+    let answers: Vec<_> = answers.iter().filter(|t| t.starts_with("answer")).collect();
+    assert_eq!(answers, ["answer: and later?"]);
+    client.shutdown();
+}
