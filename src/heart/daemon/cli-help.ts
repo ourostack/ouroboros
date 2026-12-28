@@ -476,8 +476,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   senses: {
     category: "Agents",
-    description: "Show an ouro-v2 agent's senses, or pause and resume the notices it sends",
-    usage: "ouro senses [--agent <name>] [--pause | --resume] [--json]",
+    description: "Show an ouro-v2 agent's senses, pause and resume the notices it sends, or bring its channels from its vault to this Mac",
+    usage: "ouro senses [--agent <name>] [--pause | --resume | --bring] [--json]",
     example: "ouro senses --pause",
   },
   "run-turn": {
