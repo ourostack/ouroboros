@@ -37,7 +37,9 @@ loginctl enable-linger
 read -rsp "Keyring password: " pw && printf %s "$pw" | gnome-keyring-daemon --replace --unlock --components=secrets
 ```
 
-When the machine restarts, or Windows stops WSL2, the keyring locks again. Run the second command again with the same password, then `~/.local/bin/ouro-v2 restart --agent <agent>`. If your agent then says it needs a credential, the password was wrong: run both again.
+When the machine restarts, or Windows stops WSL2, the keyring locks again. Run the second command again with the same password, then `~/.local/bin/ouro-v2 restart --agent <agent>`. If your agent then says it needs a credential, the password was wrong: run the second command and the restart again.
+
+If no password works, you may have mistyped it the first time. Move that keyring aside with `mv ~/.local/share/keyrings/login.keyring ~/.local/share/keyrings/login.keyring.old` and run the second command with a new password. Then save your API key again, or sign in to GitHub Copilot again, with `npx ouro.bot@latest auth --agent <agent> --provider <provider>`. The provider is `anthropic`, `openai-codex`, `github-copilot` or `minimax`.
 
 1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it. A Mac with Apple silicon is `aarch64-apple-darwin` and an Intel Mac is `x86_64-apple-darwin`. Linux and WSL2 are `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu` on Arm. On Windows, take the Linux file and work inside WSL2: the Windows one can't save your agent's API key yet. From a terminal, copy the file's link and run `curl -LO <link>`, then `tar xzf <file>`.
 2. In the unpacked folder, put `ouro-v2` where `ouro` looks for it. This fetches the newest release and checks it:
