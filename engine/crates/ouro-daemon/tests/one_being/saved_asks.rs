@@ -595,9 +595,15 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
     c.track(json!({"action":"decide","id":id,"needs":[]}))
         .unwrap();
     assert!(sweep().is_empty());
-    assert!(
+    assert_eq!(
         c.track(json!({"action":"link","id":id,"kept_by":"result"}))
-            .is_err()
+            .unwrap()["linked"],
+        id
+    );
+    let before = c.next_turn();
+    assert!(
+        before.contains("the task didn't cover this agreement in the original chat"),
+        "{before}"
     );
     done("elsewhere");
     delivered(
@@ -619,9 +625,15 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
         "another task",
     );
     assert!(sweep().is_empty());
-    assert!(
+    assert_eq!(
         c.track(json!({"action":"link","id":id,"kept_by":"result"}))
-            .is_err()
+            .unwrap()["linked"],
+        id
+    );
+    let recovered = c.next_turn();
+    assert!(
+        recovered.contains("the task didn't cover this agreement in the original chat"),
+        "{recovered}"
     );
     delivered(
         &c.daemon,
@@ -629,5 +641,18 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
         "shop",
         "finished",
     );
-    assert_eq!(sweep().len(), 1);
+    assert!(sweep().is_empty());
+    let final_board = c.next_turn();
+    assert!(
+        final_board.contains("scheduled task result delivered; check the steps left")
+            && !final_board.contains("the task didn't cover this agreement"),
+        "{final_board}"
+    );
+    assert_eq!(
+        arc.get_record(ouro_arc::KIND_OBLIGATIONS, id.as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .body["status"],
+        "asked"
+    );
 }
