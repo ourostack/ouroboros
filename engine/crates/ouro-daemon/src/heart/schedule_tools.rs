@@ -6,6 +6,7 @@
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
+use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
@@ -17,16 +18,13 @@ use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
 };
+use ouro_hands::alarms;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
-/// How much of a prompt, command or title a list of tasks shows. Slugger chose about 120 on
-/// 2026-12-24 (ourostack/ouroboros#3509): enough to tell two tasks with similar titles apart, a
-/// guess to be changed if it isn't. `id` shows the whole.
-const BRIEF_CHARS: usize = 120;
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +87,15 @@ pub struct ScheduleTools {
     bundle_root: Option<std::path::PathBuf>,
     copies: CopiesSlot,
     jobs: Option<Arc<ouro_hands::JobManager>>,
+    is_card: IsCard,
+}
+
+/// Says whether a `track/slug` is a card on one of the agent's desks.
+pub type IsCard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Looks cards up on the desks of the agent in `root`.
+pub fn cards_of(store: Arc<ArcStore>, root: std::path::PathBuf) -> IsCard {
+    Arc::new(move |id| is_card(&store, &root, id))
 }
 
 /// `fields` without those that say nothing.
@@ -129,6 +136,7 @@ impl ScheduleTools {
             bundle_root: None,
             copies: CopiesSlot::default(),
             jobs: None,
+            is_card: Arc::new(|_| false),
         }
     }
 
@@ -143,8 +151,9 @@ impl ScheduleTools {
         self
     }
 
-    /// The bundle whose `habits/*.md` files `tune_habit` edits.
+    /// The bundle whose `habits/*.md` files `tune_habit` edits, and whose desks hold the cards.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
+        self.is_card = cards_of(Arc::clone(&self.store), root.clone());
         self.bundle_root = Some(root);
         self
     }
@@ -175,15 +184,16 @@ impl ScheduleTools {
         self.redactor.redact(&scrubbed.to_string())
     }
 
-    /// The start of `text` on one line, ending in `…` when cut. Secrets are hidden first, since
-    /// half of one isn't recognized.
-    fn brief(&self, text: &str) -> String {
-        let clean = self.redactor.redact(text);
-        let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-        match line.char_indices().nth(BRIEF_CHARS) {
-            Some((cut, _)) => format!("{}…", &line[..cut]),
-            None => line,
+    /// Reads which cards and GitHub items an alarm is for.
+    fn names(&self) -> alarms::Names<'_> {
+        alarms::Names {
+            redactor: &self.redactor,
+            is_card: &*self.is_card,
         }
+    }
+
+    fn brief(&self, text: &str) -> String {
+        alarms::brief(&self.redactor, text)
     }
 
     /// `task` as a list shows it: what it is, when it runs next and how it last went.
@@ -239,7 +249,8 @@ impl ScheduleTools {
             .as_deref()
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
-        let payload = watch.register_event(&self.store, ctx, self.clock.now_ms(), offset)?;
+        let now_ms = self.clock.now_ms();
+        let payload = watch.register_event(&self.store, ctx, &self.names(), now_ms, offset)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -248,8 +259,8 @@ impl ScheduleTools {
 
     /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
-        !ctx.trust.is_guest()
-            || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx))
+        alarms::visible_chat(&self.store, ctx)
+            .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
     }
 
     /// The machines the agent runs on, by id and name.
@@ -402,6 +413,15 @@ impl ScheduleTools {
             payload["next_run_local"] =
                 json!(crate::local_time::local_label(tz, next_run_ms, whose));
         }
+        alarms::add_related(
+            &self.store,
+            ctx,
+            &self.names(),
+            now_ms,
+            &task,
+            None,
+            &mut payload,
+        );
         Ok(self.scrub(&payload))
     }
 

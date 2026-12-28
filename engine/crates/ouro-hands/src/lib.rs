@@ -2,6 +2,7 @@
 //! restart-surviving background jobs, filesystem, web, search, vision, sub-agent tools) and the
 //! Agent Plugins 1.0 loader with its embedded skills.
 
+pub mod alarms;
 mod amazon;
 mod diagnose;
 pub mod fs;

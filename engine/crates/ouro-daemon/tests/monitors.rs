@@ -488,6 +488,602 @@ fn a_paused_watch_never_restarts_a_finished_or_expired_command() {
     assert_eq!(w.arc().list_jobs(None).unwrap().len(), 2);
 }
 
+mod related_alarms {
+    use super::*;
+    use ouro_arc::{ArcStore, InboundEvent};
+    use ouro_core::{Clock, ToolCall, ToolContext, ToolExecutor, redact::SecretRedactor};
+    use ouro_daemon::ScheduleTools;
+    use ouro_hands::{JobManager, ShellTools};
+    use ouro_sandbox::{Sandbox, SandboxSpec};
+
+    /// Puts `cards` on the desk of the bundle in `root`.
+    fn desk(root: &Path, cards: &[&str]) {
+        for card in cards {
+            let dir = root.join("desk").join(card);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        }
+    }
+
+    /// The schedule tools of the agent whose bundle is `root`.
+    fn tools_in(root: &Path, clock: Arc<ManualClock>) -> (Arc<ArcStore>, ScheduleTools) {
+        let store = Arc::new(ArcStore::open_bundle(root).unwrap());
+        let tools = ScheduleTools::new(store.clone(), clock).with_bundle_root(root.into());
+        (store, tools)
+    }
+
+    fn clock() -> Arc<ManualClock> {
+        Arc::new(ManualClock::new(
+            parse_iso8601_utc_ms("2026-12-27T10:00:00Z").unwrap(),
+        ))
+    }
+
+    fn caller(session: &str, trust: Trust) -> ToolContext {
+        ToolContext {
+            bundle_id: "fixture".into(),
+            session_id: session.into(),
+            trust,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        }
+    }
+
+    fn call(tools: &dyn ToolExecutor, ctx: &ToolContext, name: &str, input: Value) -> Value {
+        let outcome = tools.execute(
+            &ToolCall {
+                id: "call".into(),
+                name: name.into(),
+                input,
+            },
+            ctx,
+        );
+        assert!(!outcome.is_error, "{}", outcome.content);
+        println!("{name}: {}", outcome.content);
+        serde_json::from_str(&outcome.content).unwrap()
+    }
+
+    fn start(store: &ArcStore, id: &str, at: u64) -> String {
+        let key = format!("scheduled:{id}:{at}");
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: &key,
+                    payload: &json!({"session": format!("scheduled:{id}")}),
+                },
+                at,
+            )
+            .unwrap();
+        store.begin_turn(&key, 3, at).unwrap();
+        key
+    }
+
+    #[test]
+    fn a_new_deadline_shows_other_wakes_and_their_actual_turn_cost_but_sets_both() {
+        let dir = tempfile::tempdir().unwrap();
+        desk(dir.path(), &["ship/blue-boat"]);
+        let clock = clock();
+        let (store, tools) = tools_in(dir.path(), clock.clone());
+        let ctx = caller("cli", Trust::Own);
+        let set = |input| call(&tools, &ctx, "schedule_task", input);
+        let poll = set(
+            json!({"title":"Check the build", "prompt":"Check ship/blue-boat for changes", "every_minutes":5}),
+        );
+        assert!(poll.get("related_alarms").is_none());
+        let id = poll["task"]["id"].as_str().unwrap();
+        clock.advance(25 * 60 * 60 * 1000);
+        let now = clock.now_ms();
+        let since = now - 86_400_000;
+        for at in [since - 1, since, now + 1] {
+            let key = start(&store, id, at);
+            store
+                .record_rest(&key, &json!({"reason":"no change"}), at + 2)
+                .unwrap();
+            store.complete_turn(&key).unwrap();
+        }
+        let retried = start(&store, id, now - 600_000);
+        store.fail_turn(&retried, "interrupted", 3).unwrap();
+        store.begin_turn(&retried, 3, now - 500_000).unwrap();
+        store.complete_turn(&retried).unwrap();
+        let running = start(&store, id, now);
+        store.record_rest(&running, &json!({}), now).unwrap();
+        start(&store, &format!("{id}-longer"), now);
+
+        let deadline = set(
+            json!({"title":"Release deadline", "prompt":"At noon ship/blue-boat must be ready.", "in_minutes":60}),
+        );
+        assert_eq!(deadline["scheduled"], true);
+        let other = &deadline["related_alarms"];
+        assert_eq!(other.as_array().unwrap().len(), 1);
+        assert_eq!(other[0]["id"], id);
+        assert_eq!(other[0]["shared"], "ship/blue-boat");
+        assert_eq!(other[0]["purpose"], "Check the build");
+        assert_eq!(other[0]["prompt"], "Check ship/blue-boat for changes");
+        assert_eq!(other[0]["schedule"], "5m");
+        assert_eq!(other[0]["fired_24h"], 3);
+        assert_eq!(other[0]["rested_24h"], 1);
+        assert_eq!(
+            store
+                .list_scheduled_tasks()
+                .unwrap()
+                .iter()
+                .filter(|t| t.enabled)
+                .count(),
+            2
+        );
+        let failure_watch = set(json!({
+            "title":"Wake only on build failure", "prompt":"Read desk/ship/blue-boat/task.md",
+            "on_event":"ship/blue-boat build failed"
+        }));
+        let alarms = failure_watch["related_alarms"].as_array().unwrap();
+        assert_eq!(alarms.len(), 2);
+        assert!(
+            alarms
+                .iter()
+                .any(|a| a["id"] == deadline["task"]["id"] && a["fired_24h"] == 0)
+        );
+        assert!(alarms.iter().any(|a| a["id"] == id && a["fired_24h"] == 3));
+        let cancelled = call(
+            &tools,
+            &ctx,
+            "cancel_scheduled_task",
+            json!({"id":other[0]["id"]}),
+        );
+        assert_eq!(cancelled["task"]["id"], id);
+        assert_eq!(cancelled["cancelled"], true);
+        for keep in [&deadline["task"]["id"], &failure_watch["watch_id"]] {
+            let kept = store
+                .get_scheduled_task(keep.as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert!(kept.body.enabled);
+        }
+    }
+
+    #[test]
+    fn shell_and_event_watches_find_the_same_issue_or_pr_across_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        desk(dir.path(), &["build/check-tests", "deploy/ready"]);
+        let clock = clock();
+        let (store, tools) = tools_in(dir.path(), clock.clone());
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.add_vault_value("private-fixture-text");
+        let tools = tools.with_redactor(redactor.clone());
+        let sandbox = Arc::new(Sandbox::detect());
+        let jobs = Arc::new(JobManager::new(
+            store.clone(),
+            sandbox.clone(),
+            dir.path().join("jobs"),
+        ));
+        let shell = ShellTools::new(dir.path(), SandboxSpec::locked_down("test"), sandbox, jobs)
+            .with_clock(clock.clone())
+            .with_redactor(redactor)
+            .with_cards(Arc::new(|id| id == "deploy/ready"));
+        let ctx = caller("cli", Trust::Family);
+        let set = |input| call(&tools, &ctx, "schedule_task", input);
+        let run = |input| {
+            let watch = call(&shell, &ctx, "shell", input);
+            let job_id = watch["job_id"].as_str().unwrap();
+            assert!(wait_for(
+                || store.get_job(job_id).unwrap().unwrap().status == JobStatus::Exited
+            ));
+            println!(
+                "Fixture job {} exited",
+                store.get_job(job_id).unwrap().unwrap().pid
+            );
+            watch
+        };
+        let poll = set(
+            json!({"title":"Check tests private-fixture-text","prompt":"build/check-tests https://github.com/Boats/Dock/pull/42/files", "every_minutes":10}),
+        );
+        clock.advance(1_000);
+        let event = set(
+            json!({"title":"Issue closed","prompt":"ops/close-notice", "on_event":"github boats/dock#7 .*closed"}),
+        );
+        assert!(event.get("related_alarms").is_none());
+        clock.advance(1_000);
+        let watch = run(json!({
+            "command":"echo ready", "wake_on":"line", "match":"ready", "max_wakes":3,
+            "prompt":"Report deploy/ready for boats/dock#42 and https://github.com/boats/dock/issues/7#issuecomment-123"
+        }));
+        assert!(!watch.to_string().contains("private-fixture-text"));
+        let matches = watch["related_alarms"].as_array().unwrap();
+        assert_eq!(matches.len(), 2);
+        assert!(
+            matches
+                .iter()
+                .any(|a| a["id"] == poll["task"]["id"] && a["shared"] == "boats/dock#42")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|a| a["id"] == event["watch_id"] && a["shared"] == "boats/dock#7")
+        );
+        let id = watch["watch_id"].as_str().unwrap();
+        assert_eq!(
+            store.get_scheduled_task(id).unwrap().unwrap().body.status,
+            TASK_WATCHING
+        );
+        let key = start(&store, id, clock.now_ms());
+        store.record_rest(&key, &json!({}), clock.now_ms()).unwrap();
+        store.complete_turn(&key).unwrap();
+        let mut rec = store.get_record(KIND_JOB_MONITORS, id).unwrap().unwrap();
+        rec.body["wakes"] = json!(1);
+        // Earlier monitor records don't include `done`.
+        rec.body.as_object_mut().unwrap().remove("done");
+        store
+            .cas_update(KIND_JOB_MONITORS, id, rec.generation, &rec.body)
+            .unwrap();
+        let next =
+            set(json!({"title":"Publish", "prompt":"Check deploy/ready.", "on_event":"publish"}));
+        let related = &next["related_alarms"][0];
+        assert_eq!(related["id"], id);
+        assert_eq!(related["fired_24h"], 1);
+        assert_eq!(related["rested_24h"], 1);
+        assert_eq!(related["wakes_left"], 2);
+        assert!(!next.to_string().contains("echo ready"));
+        let stop = call(
+            &tools,
+            &ctx,
+            "cancel_scheduled_task",
+            json!({"id":related["id"]}),
+        );
+        assert_eq!(stop["cancelled"], true);
+        let unrelated = set(
+            json!({"title":"Separate", "prompt":"deploy/ready-soon boats/dock#420 other/dock#7", "in_minutes":1}),
+        );
+        assert_eq!(unrelated.as_object().unwrap().len(), 3);
+        let exit = run(
+            json!({"command":"echo finished", "wake_on":"exit", "prompt":"Check boats/dock#4"}),
+        );
+        assert_eq!(exit.as_object().unwrap().len(), 4);
+        assert!(exit.get("related_alarms").is_none());
+    }
+
+    #[test]
+    fn between_wakes_only_the_machine_keeping_an_unpaused_watch_can_count_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        store.set_machine("fixture-a").unwrap();
+        let tools = ScheduleTools::new(store.clone(), clock());
+        let ctx = caller("cli", Trust::Own);
+        let watch = call(
+            &tools,
+            &ctx,
+            "schedule_task",
+            json!({
+                "title":"Build finished", "prompt":"Check boats/dock#7", "on_event":"finished", "max_wakes":2
+            }),
+        );
+        let id = watch["watch_id"].as_str().unwrap();
+        let mut monitor = store.get_record(KIND_JOB_MONITORS, id).unwrap().unwrap();
+        monitor.body["wake"] = json!({"reason":"matched", "last":false, "at_ms":1});
+        monitor.body["wakes"] = json!(1);
+        store
+            .cas_update(KIND_JOB_MONITORS, id, monitor.generation, &monitor.body)
+            .unwrap();
+        let mut task = store.get_record(KIND_SCHEDULED_TASKS, id).unwrap().unwrap();
+        task.body["enabled"] = json!(false);
+        task.body["status"] = json!("completed");
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, id, task.generation, &task.body)
+            .unwrap();
+        let set = || {
+            call(
+                &tools,
+                &ctx,
+                "schedule_task",
+                json!({"title":"Check", "prompt":"Check boats/dock#7", "in_minutes":1}),
+            )
+        };
+        let here = set();
+        assert_eq!(here["related_alarms"][0]["id"], id);
+        store
+            .cancel_scheduled_task(here["task"]["id"].as_str().unwrap())
+            .unwrap();
+        store.set_machine("fixture-b").unwrap();
+        let there = set();
+        assert!(there.get("related_alarms").is_none());
+        store
+            .cancel_scheduled_task(there["task"]["id"].as_str().unwrap())
+            .unwrap();
+
+        // Back on the machine that keeps it, a paused watch wakes nobody, so it isn't listed.
+        store.set_machine("fixture-a").unwrap();
+        let mut task = store.get_record(KIND_SCHEDULED_TASKS, id).unwrap().unwrap();
+        task.body["status"] = json!("paused");
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, id, task.generation, &task.body)
+            .unwrap();
+        assert!(set().get("related_alarms").is_none());
+    }
+
+    #[test]
+    fn only_a_card_on_a_desk_links_alarms_and_a_hidden_reference_never_does() {
+        let dir = tempfile::tempdir().unwrap();
+        desk(dir.path(), &["release/v2.1", "release/v2.10"]);
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.add_vault_value("Hidden/Harbor");
+        let tools = tools_in(dir.path(), clock()).1.with_redactor(redactor);
+        let ctx = caller("cli", Trust::Own);
+        let set = |prompt: &str| {
+            call(
+                &tools,
+                &ctx,
+                "schedule_task",
+                json!({"title":"Check", "prompt":prompt, "in_minutes":5}),
+            )
+        };
+        let words = "CI/CD 12/24 and/or him/her origin/main src/main.rs state/ouro.db boats/dock \
+                     https://github.com/Hidden/Harbor/pull/8";
+        let first = set(&format!("{words} boats/dock#42 release/v2.1"));
+        let next = set(&format!("{words} boats/dock#43 release/v2.10"));
+        assert_eq!(next.as_object().unwrap().len(), 3);
+        for prompt in [
+            "Read task:release/v2.1.",
+            "Read card:release/v2.1",
+            "Read ~/desk/release/v2.1/",
+            "Read desk/release/v2.1/notes.md",
+        ] {
+            let same = set(prompt);
+            let related = same["related_alarms"].as_array().unwrap();
+            assert!(related.iter().any(|a| a["id"] == first["task"]["id"]));
+            assert!(related.iter().all(|a| a["shared"] == "release/v2.1"));
+            assert!(related.iter().all(|a| a["id"] != next["task"]["id"]));
+        }
+    }
+
+    #[test]
+    fn a_pull_request_is_known_however_an_agent_writes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tools) = tools_in(dir.path(), clock());
+        let ctx = caller("cli", Trust::Own);
+        let set = |prompt: &str| {
+            let input = json!({"title":"Check", "prompt":prompt, "in_minutes":5});
+            call(&tools, &ctx, "schedule_task", input)
+        };
+        let first = set("Look at https://github.com/Boats/Dock/pull/42 again");
+        for same in [
+            "Run `gh pr checks 42 -R boats/dock --watch`",
+            "gh pr checks --interval 30 42 --repo=boats/dock",
+            "until gh pr view --repo https://github.com/boats/dock 42; do sleep 60; done",
+            "gh -R boats/dock pr view 42",
+            "gh pr checks 42 \\\n  -R boats/dock",
+            "Run gh pr checks 42 -R boats/dock, then go on.",
+            "gh api repos/boats/dock/pulls/42",
+            "gh api /repos/boats/dock/pulls/42",
+            "PR 42 (boats/dock)",
+            "PR #42 on boats/dock.",
+            "boats/dock pull request 42",
+        ] {
+            let related = set(same);
+            let related = related["related_alarms"].as_array().unwrap();
+            assert!(related.iter().any(|a| a["id"] == first["task"]["id"]));
+            assert!(related.iter().all(|a| a["shared"] == "boats/dock#42"));
+        }
+        let event = json!({
+            "title":"Merged", "prompt":"Go on.", "on_event":"boats/dock#(41|42) .*merged"
+        });
+        let event = call(&tools, &ctx, "schedule_task", event);
+        assert_eq!(event["related_alarms"].as_array().unwrap().len(), 12);
+        for other in [
+            "gh pr checks --interval 42 7 -R boats/dock",
+            "gh run watch 42 -R boats/dock",
+            "gh pr view 42",
+            "PR 42 on boats/pier",
+            "REPO=boats/dock; gh pr view 42 -R \"$REPO\"",
+            "REPO=boats/pier; gh pr view 42 -R \"$REPO\"",
+        ] {
+            assert!(set(other).get("related_alarms").is_none(), "{other}");
+        }
+        set("boats/dock#60 boats/dock#0 boats/dock#1");
+        for other in [
+            "while true; do gh pr list -R boats/dock; sleep 60; done",
+            "for pr in $all; do gh pr checks $pr -R boats/dock\nsleep 60; done",
+            "until [ $(gh pr list -R boats/dock --json number | wc -l) -gt 0 ]; do sleep 60; done",
+            "gh pr checks $pr -R boats/dock 2>&1 | tee log",
+            "Run gh pr checks $pr -R boats/dock every 60 minutes",
+        ] {
+            assert!(set(other).get("related_alarms").is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn another_machines_alarm_says_its_turns_are_not_known_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, tools) = tools_in(dir.path(), clock());
+        store.set_machine("fixture-a").unwrap();
+        let ctx = caller("cli", Trust::Own);
+        let set = |title: &str, times: u64| {
+            let input = json!({"title":title, "prompt":"Check boats/dock#7", "every_minutes":5});
+            let set = call(&tools, &ctx, "schedule_task", input);
+            let id = set["task"]["id"].as_str().unwrap().to_string();
+            for n in 0..times {
+                let at = clock().now_ms() - n * 300_000;
+                let key = start(&store, &id, at);
+                store.record_rest(&key, &json!({}), at).unwrap();
+                store.complete_turn(&key).unwrap();
+            }
+            set
+        };
+        set("Seldom", 1);
+        set("Elsewhere", 0);
+        set("Often", 3);
+        let mut tasks = store.list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.title == "Elsewhere");
+        let task = store.get_scheduled_task(&tasks[0].id).unwrap().unwrap();
+        let mut body = json!(task.body);
+        body["machine_id"] = json!("fixture-b");
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, &task.id, task.generation, &body)
+            .unwrap();
+        // One that has run, or was cancelled, wakes nobody.
+        for (title, status) in [("Over", "completed"), ("Stopped", "cancelled")] {
+            let input = json!({"title":title, "prompt":"Check boats/dock#7", "in_minutes":5});
+            let over = call(&tools, &ctx, "schedule_task", input);
+            let id = over["task"]["id"].as_str().unwrap();
+            let task = store.get_scheduled_task(id).unwrap().unwrap();
+            let mut body = json!(task.body);
+            (body["status"], body["enabled"]) = (json!(status), json!(false));
+            store
+                .cas_update(KIND_SCHEDULED_TASKS, id, task.generation, &body)
+                .unwrap();
+        }
+        let input = json!({
+            "title":"Tell Sam", "prompt":"Check boats/dock#7", "in_minutes":5,
+            "target_sense":"imessage", "target_conversation_id":"sam"
+        });
+        call(&tools, &ctx, "schedule_task", input);
+        let reply = set("Again", 0);
+        let related = reply["related_alarms"].as_array().unwrap();
+        let order: Vec<_> = related.iter().map(|a| a["purpose"].as_str()).collect();
+        assert_eq!(
+            order,
+            ["Often", "Seldom", "Tell Sam", "Elsewhere"].map(Some)
+        );
+        assert_eq!(related[0]["rested_24h"], 3);
+        assert!(related[0].get("target_sense").is_none());
+        assert_eq!(related[2]["target_sense"], "imessage");
+        assert_eq!(related[2]["target_conversation_id"], "sam");
+        assert!(related[3].get("fired_24h").is_none());
+        assert!(related[3]["counts"].as_str().unwrap().contains("not known"));
+    }
+
+    #[test]
+    fn an_unreadable_alarm_is_left_out_and_hides_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, tools) = tools_in(dir.path(), clock());
+        store
+            .put_record(
+                KIND_SCHEDULED_TASKS,
+                "bad",
+                &json!({
+                    "status":"active", "enabled":true, "prompt":"broken fixture boats/dock#7",
+                }),
+            )
+            .unwrap();
+        let ctx = caller("cli", Trust::Own);
+        let input = json!({"title":"Check", "prompt":"Check boats/dock#7", "in_minutes":1});
+        let first = call(&tools, &ctx, "schedule_task", input.clone());
+        assert_eq!(first.as_object().unwrap().len(), 3);
+        let second = call(&tools, &ctx, "schedule_task", input);
+        assert_eq!(second["scheduled"], true);
+        assert_eq!(second["related_alarms"].as_array().unwrap().len(), 1);
+        assert_eq!(second["related_alarms"][0]["id"], first["task"]["id"]);
+        assert!(!second.to_string().contains("broken fixture"));
+    }
+
+    /// Calls `rest` on its first turn and answers on every later one.
+    #[derive(Default)]
+    struct RestsOnce(Mutex<bool>);
+
+    impl ModelExecutor for RestsOnce {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+                return SyntheticModel.complete(req, cancel);
+            }
+            let rest = json!({"reason": "nothing new"});
+            Ok(Box::new(
+                [
+                    ModelEvent::Block(ContentBlock::tool_use("call-rest", "rest", rest)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+                .into_iter()
+                .map(Ok),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_daemons_own_alarms_are_counted_as_the_scheduler_ran_them() {
+        let w = world();
+        desk(&w.root, &["ship/blue-boat"]);
+        let poll = json!({"title":"Look", "prompt":"Check ship/blue-boat", "every_minutes":5});
+        let (poll, _) = w.call("schedule_task", poll);
+        let model = Arc::new(RestsOnce::default());
+        let scheduler =
+            BackgroundScheduler::new(w.daemon.clone(), model, SchedulerConfig::default());
+        for _ in 0..3 {
+            w.clock.advance(5 * 60_000);
+            let ran = scheduler.tick();
+            assert_eq!(ran.tasks_ran.len(), 1, "{ran:?}");
+        }
+        let deadline = json!({"title":"Deadline", "prompt":"ship/blue-boat", "in_minutes":90});
+        let (deadline, _) = w.call("schedule_task", deadline);
+        let related = &deadline["related_alarms"];
+        assert_eq!(related.as_array().unwrap().len(), 1);
+        assert_eq!(related[0]["id"], poll["task"]["id"]);
+        assert_eq!(related[0]["fired_24h"], 3);
+        assert_eq!(related[0]["rested_24h"], 1);
+        if cfg!(windows) {
+            return;
+        }
+        let watch = json!({
+            "command":"echo ready # ship/blue-boat", "wake_on":"exit"
+        });
+        let (watch, _) = w.call("shell", watch);
+        assert_eq!(watch["related_alarms"].as_array().unwrap().len(), 2);
+        let again = json!({"title":"Again", "prompt":"ship/blue-boat", "in_minutes":90});
+        let (again, _) = w.call("schedule_task", again);
+        let related = again["related_alarms"].as_array().unwrap();
+        // The watch was set without a prompt, so its command says what it is for.
+        assert!(related.iter().any(|a| a["id"] == watch["watch_id"]
+            && a["purpose"].as_str().unwrap().contains("echo ready")));
+    }
+
+    #[test]
+    fn a_friend_only_sees_live_alarms_their_chat_can_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        desk(dir.path(), &["ship/blue-boat"]);
+        let (store, tools) = tools_in(dir.path(), clock());
+        let set = |session, trust, title| {
+            call(
+                &tools,
+                &caller(session, trust),
+                "schedule_task",
+                json!({"title":title, "prompt":"Check ship/blue-boat for boats/dock#7", "in_minutes":1}),
+            )
+        };
+        set("private", Trust::Own, "private");
+        set("other", Trust::Friend, "other");
+        let own = set("chat", Trust::Friend, "ours");
+        assert_eq!(own.as_object().unwrap().len(), 3);
+        let next = set("chat", Trust::Friend, "another");
+        let related = next["related_alarms"].as_array().unwrap();
+        assert_eq!(related.len(), 1);
+        assert_eq!(related[0]["id"], own["task"]["id"]);
+        // A match on a card would tell a guest who guessed its name that the card exists.
+        for _ in 0..2 {
+            let guess = json!({"title":"Guess", "prompt":"ship/blue-boat", "in_minutes":1});
+            let guess = call(
+                &tools,
+                &caller("chat", Trust::Friend),
+                "schedule_task",
+                guess,
+            );
+            assert!(guess.get("related_alarms").is_none());
+        }
+        store
+            .cancel_scheduled_task(own["task"]["id"].as_str().unwrap())
+            .unwrap();
+        store
+            .cancel_scheduled_task(next["task"]["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            set("chat", Trust::Friend, "last")
+                .as_object()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+}
+
 #[test]
 fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_waiting() {
     let w = world();

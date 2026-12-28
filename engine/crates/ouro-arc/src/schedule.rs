@@ -8,7 +8,7 @@
 //! - Durable execution ledger in `habit_receipts` with UTC-day paid-turn counting.
 
 use crate::error::{ArcError, Result};
-use crate::jobs::KIND_JOB_MONITORS;
+use crate::jobs::{JobMonitor, KIND_JOB_MONITORS, TASK_WATCHING};
 use crate::machine::remembered;
 use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
@@ -1148,6 +1148,87 @@ impl ArcStore {
             (None, None) => a.id.cmp(&b.id),
         });
         Ok(tasks)
+    }
+
+    /// Other alarms still kept here. Between wakes a recurring monitor can outlive its
+    /// completed one-shot task. A paused one wakes nobody. A copied watch's state is authoritative only on its keeper.
+    pub fn local_alarms(
+        &self,
+        except: &str,
+        chat: Option<&str>,
+    ) -> Result<Vec<(ScheduledTask, Option<JobMonitor>)>> {
+        let elsewhere = self.elsewhere();
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.body, m.body, j.machine_id FROM scheduled_tasks t
+                 LEFT JOIN arc_records m ON m.kind = ?1 AND m.id = t.id
+                 LEFT JOIN jobs j ON j.job_id = json_extract(m.body, '$.job_id')
+                 WHERE t.id != ?2
+                   AND (?3 IS NULL OR json_extract(t.body, '$.created_by_session') = ?3)
+                   AND json_extract(t.body, '$.status') NOT IN ('cancelled', 'paused')
+                   AND (json_extract(t.body, '$.enabled') OR json_extract(m.body, '$.wake.last') = 0)
+                 ORDER BY t.id",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![KIND_JOB_MONITORS, except, chat])?;
+            let mut alarms = Vec::new();
+            while let Some(row) = rows.next()? {
+                // One that can't be read is left out, as `list_scheduled_tasks` leaves it out.
+                let Ok(task) = serde_json::from_str::<ScheduledTask>(&row.get::<_, String>(0)?)
+                else {
+                    continue;
+                };
+                let monitor = row.get::<_, Option<String>>(1)?;
+                let Ok(monitor) = monitor
+                    .map(|s| serde_json::from_str::<JobMonitor>(&s))
+                    .transpose()
+                else {
+                    continue;
+                };
+                if let Some(m) = &monitor
+                    && (m.done || elsewhere(task.machine_id.as_deref())
+                        || elsewhere(row.get::<_, Option<String>>(2)?.as_deref()))
+                {
+                    continue;
+                }
+                let repeats = monitor.as_ref().and_then(|m| m.wake.as_ref()).is_some_and(|w| !w.last);
+                let live = match task.status.as_str() {
+                    "active" => task.next_run_ms.is_some(),
+                    TASK_WATCHING => monitor.is_some(),
+                    "running" => !task.one_shot,
+                    _ => false,
+                };
+                if (task.enabled && live) || repeats {
+                    alarms.push((task, monitor));
+                }
+            }
+            Ok(alarms)
+        })
+    }
+
+    /// Count started occurrences, not retries or matches delivered inside an existing turn.
+    /// A plain poll can end in `rest` without its task receipt saying `rested`.
+    pub fn scheduled_turns_24h(&self, id: &str, now_ms: u64) -> Result<(u64, u64)> {
+        self.read_transaction(|tx| {
+            // The primary-key range covers exactly the prefix `scheduled:<id>:` (the next
+            // character after ':' is ';'). The occurrence suffix is a millisecond timestamp.
+            let counts = tx.conn().query_row(
+                "SELECT count(*), count(r.idempotency_key)
+                 FROM turn_attempts t
+                 LEFT JOIN side_effect_journal r ON r.idempotency_key = 'rest:' || t.inbound_key
+                   AND t.status = 'completed' AND r.action = 'rest' AND r.status = 'receipt'
+                 WHERE t.inbound_key > ?1 AND t.inbound_key < ?2
+                   AND substr(t.inbound_key, length(?1) + 1) NOT GLOB '*[^0-9]*'
+                   AND t.last_started_ms BETWEEN ?3 AND ?4",
+                rusqlite::params![
+                    format!("scheduled:{id}:"),
+                    format!("scheduled:{id};"),
+                    now_ms.saturating_sub(MS_PER_DAY),
+                    now_ms
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(counts)
+        })
     }
 
     /// Cancels and disables a scheduled task by id atomically.

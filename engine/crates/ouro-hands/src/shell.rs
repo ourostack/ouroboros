@@ -3,6 +3,7 @@
 //! Everyone else's run in `ouro-sandbox`; when the host cannot enforce the profile the tool returns
 //! the typed refusal and runs nothing.
 
+use crate::alarms::Names;
 use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobError, JobManager, mode};
 use ouro_arc::JobRecord;
@@ -70,6 +71,7 @@ pub struct ShellTools {
     overflow_dir: Option<PathBuf>,
     cancel: CancelToken,
     clock: Arc<dyn Clock>,
+    is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl ShellTools {
@@ -90,6 +92,7 @@ impl ShellTools {
             overflow_dir: None,
             cancel: CancelToken::new(),
             clock: Arc::new(SystemClock),
+            is_card: Arc::new(|_| false),
         }
     }
 
@@ -109,6 +112,12 @@ impl ShellTools {
     /// The clock a monitored job's expiry is counted from.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Says which `track/slug`s are cards on the agent's desks, to find other alarms for one.
+    pub fn with_cards(mut self, is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+        self.is_card = is_card;
         self
     }
 
@@ -173,7 +182,18 @@ impl ShellTools {
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
-            return match monitor.register(self.jobs.store(), ctx, now_ms, &id, command, &cwd) {
+            return match monitor.register(
+                self.jobs.store(),
+                ctx,
+                &Names {
+                    redactor: &self.redactor,
+                    is_card: &*self.is_card,
+                },
+                now_ms,
+                &id,
+                command,
+                &cwd,
+            ) {
                 Ok(mut body) => {
                     body["sandbox"] = json!(self.sandbox_of(&id)?);
                     Ok(ToolOutcome::ok(body.to_string()))
