@@ -1,10 +1,13 @@
 import { approvalRelaySocketPath, forwardApprovalAnswer, RELAY_REFUSED } from "./approval-relay-forward"
+import { existsSync } from "node:fs"
 import * as http from "node:http"
 import { once } from "node:events"
 import { createHash, randomUUID } from "node:crypto"
 import { ready } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { getAgentRoot, loadAgentConfig } from "../heart/identity"
+import { getSenseSessionPath } from "../heart/session-path"
+import { readSessionTransaction, withSessionTurnLease, writeSessionTransaction } from "../mind/session-transaction"
 import { emitNervesEvent } from "../nerves/runtime"
 import { runSenseTurn } from "../senses/shared-turn"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, type PendingInbound } from "../senses/inbound-journal"
@@ -45,6 +48,8 @@ export interface A2ATurnRunnerInput {
   peerName: string
   sessionKey: string
   message: string
+  /** The journal's id, unique even when a sender repeats a message in the same chat. */
+  inboundId?: string
   /** For a verified friend's chat: the relationship that scopes this turn's tools. */
   relationshipAuthorization?: RelationshipAuthorizationEvaluator
   /** Present only when the server admitted a delegated principal command. */
@@ -244,6 +249,7 @@ export async function defaultTurnRunner(input: A2ATurnRunnerInput): Promise<A2AT
     friendId: a2aPeerSessionId(input.peerAgentId),
     sessionKey: input.sessionKey,
     userMessage: input.message,
+    ...(input.inboundId ? { ingressRelations: { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: `a2a:${input.inboundId}` } } : {}),
     latencyMode: "standard",
     // The server records the outcome of a turn it stops itself, so a stopped turn leaves the queue at once.
     ...(input.signal ? { signal: input.signal, stopQueueWaitOnAbort: true } : {}),
@@ -520,6 +526,32 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
   /* v8 ignore next -- default runner crosses into the full live agent pipeline; shared-turn covers that pipeline and server tests inject a deterministic runner @preserve */
   const turnRunner = options.turnRunner ?? defaultTurnRunner
 
+  // The session is saved before the transport knows the outcome. Keep its confirmation with the exact
+  // inbound, so a later message stays open and the answer survives expiry of the journal entry.
+  const settleAnswered = async (inboundId: string, record: A2AInboundRecord): Promise<void> => {
+    const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
+    const hasChat = existsSync(file)
+    if (!journal.settle(inboundId, "answered", undefined, hasChat) || !hasChat) return
+    try {
+      await withSessionTurnLease(file, async (lease) => {
+        const { value, revision } = readSessionTransaction(file, lease)
+        if (!value || typeof value !== "object" || !("version" in value) || value.version !== 2
+          || !("events" in value) || !Array.isArray(value.events)) throw new Error("expected a saved v2 chat")
+        const ingress = value.events.findLast((event) => event?.role === "user" && event.provenance?.inbound?.messageId === `a2a:${inboundId}`)
+        if (!ingress) throw new Error("the saved chat has no matching inbound")
+        ingress.provenance.inbound.answered = true
+        writeSessionTransaction(file, value, { lease, expectedRevision: revision })
+      })
+      journal.recordedInSession(inboundId)
+    } catch (error) {
+      emitNervesEvent({
+        level: "error", component: "channels", event: "channel.a2a_answer_record_error",
+        message: "the A2A answer remains in the journal because the chat could not record it",
+        meta: { inboundId, error: String(error) },
+      })
+    }
+  }
+
   // The inbound friends-DataPart bridge is available only when the agent has a
   // cryptographic identity (its did:key + X25519 unseal keys). Build its durable
   // stores once at start; without an identity, inbound stays on the text path.
@@ -757,8 +789,8 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
         ended.abort()
       }
       // The turn is done and its task holds the answer. What failed is telling the sender, so the task stays as it is.
-      if (res.writableFinished) journal.settle(inboundId, "answered")
-      else journal.settle(inboundId, "failed", REPLY_LOST)
+      if (!res.writableFinished) journal.settle(inboundId, "failed", REPLY_LOST)
+      else await settleAnswered(inboundId, record)
       return
     }
     // Taken: the sender hears so now, and the turn runs off the request. Its outcome is journaled and on the task.
@@ -893,6 +925,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
           peerName: record.peerName,
           sessionKey: record.contextId,
           message: turnText,
+          inboundId,
           signal: controller.signal,
           onTurnStart,
           onOutwardSend: (spoke) => journal.markSpoke(inboundId, spoke),
@@ -936,7 +969,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       activeTurns.delete(active)
     }
     try {
-      return finishAnswered(rpcId, inboundId, record, turn.response, respondWith, friend)
+      return await finishAnswered(rpcId, inboundId, record, turn.response, respondWith, friend)
     } catch (error) {
       // The turn ran but its answer could not be stored: a visible failure, not an entry left pending.
       const detail = error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error throw branch @preserve */ String(error)
@@ -945,14 +978,14 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
   }
 
-  const finishAnswered = (
+  const finishAnswered = async (
     rpcId: A2AJsonRpcRequest["id"],
     inboundId: string,
     record: A2AInboundRecord,
     response: string,
     respondWith: (task: A2ATask) => A2AJsonRpcResponse,
     friend?: FriendRecord,
-  ): A2AJsonRpcResponse => {
+  ): Promise<A2AJsonRpcResponse> => {
     const tokenScope = tokenHashScope(record.accessTokenHash)
     let responseParts: A2AMessage["parts"] | undefined
     if (record.verifiedChat) {
@@ -976,13 +1009,14 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
     const task = taskFor({ taskId: record.taskId, accessTokenHash: record.accessTokenHash, contextId: record.contextId, inbound: record.inbound, state: "TASK_STATE_COMPLETED", response, responseParts, clientTaskId: record.clientTaskId, previousTask: record.previousTask })
     taskStore.put(task, tokenScope)
-    if (record.origin !== "direct") journal.settle(inboundId, "answered")
+    const recorded = record.origin === "direct" ? undefined : settleAnswered(inboundId, record)
     // A sender that did not wait and serves its own card hears the reply as a message of its own. An empty turn says nothing.
     const friendId = record.verifiedChat?.friendId
     if (record.origin === "accepted" && friendId && response.trim() && pushTarget(friend)) {
       new FileOutboxStore(agentRoot).append(friendId, { kind: "reply", body: response, meta: { conversationId: record.verifiedChat!.conversationId ?? record.contextId } })
       pushPeerOutboxes()
     }
+    await recorded
     return respondWith(task)
   }
 
@@ -1003,7 +1037,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     if (state === "TASK_STATE_COMPLETED") {
       // A finished direct task can't tell us the HTTP reply got out before the process died.
       if (record.origin === "direct") journal.settle(entry.id, "failed", "the turn finished, but the agent stopped before it could confirm the reply was sent")
-      else journal.settle(entry.id, "answered")
+      else await settleAnswered(entry.id, record)
       return
     }
     if (record.origin === "direct") {
