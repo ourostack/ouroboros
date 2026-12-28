@@ -53,7 +53,7 @@ const REST_TIMEOUT: Duration = Duration::from_secs(10);
 /// by the agent on issue 3862 on 2026-12-28; fairly sure, from 80 answers to two such words.
 const GOES: usize = 3;
 /// How long the speech model may send nothing before it is asked again, or the reply is cut short.
-/// About 1 request in 14 from the phone's Mac took over 1 s to answer and one took 27 s. Requests
+/// About 1 request in 11 from the phone's Mac took over 1 s to answer and one took 27 s. Requests
 /// the model never saw were as slow, so it is the network, and asking again can get through. Chosen
 /// by the agent on issue 3862 on 2026-12-28; fairly sure, from 456 requests timed that day.
 const SPEECH_WAIT: Duration = Duration::from_secs(4);
@@ -623,8 +623,18 @@ fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
     for sentence in sentences(&reading.text) {
         let mut heard = None;
         let started = Instant::now();
+        let mut hold_off = Duration::ZERO;
         for _ in 0..GOES {
-            outcome = read_once(inner, leg, model, reading, sentence, &mut heard);
+            std::thread::sleep(std::mem::take(&mut hold_off));
+            outcome = read_once(
+                inner,
+                leg,
+                model,
+                reading,
+                sentence,
+                &mut heard,
+                &mut hold_off,
+            );
             if outcome.is_ok() || heard.is_some() || started.elapsed() > REST_TIMEOUT {
                 break;
             }
@@ -658,7 +668,8 @@ fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
 }
 
 /// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled,
-/// and then nothing is asked if it wasn't yet.
+/// and then nothing is asked if it wasn't yet. A model that is busy or down says in `hold_off` how
+/// long to leave it.
 fn read_once(
     inner: &Inner,
     leg: &Leg,
@@ -666,6 +677,7 @@ fn read_once(
     reading: &Arc<Reading>,
     sentence: &str,
     heard: &mut Option<Instant>,
+    hold_off: &mut Duration,
 ) -> Result<(), String> {
     if leg.while_reading(reading).is_none() {
         return Ok(());
@@ -686,7 +698,13 @@ fn read_once(
         .set("Content-Type", "application/json")
         .send_string(&ask.to_string())
         .map_err(|e| match e {
-            ureq::Error::Status(status, _) => format!("the speech model answered HTTP {status}"),
+            ureq::Error::Status(status, refused) => {
+                if status == 429 || status >= 500 {
+                    let asked_for = refused.header("Retry-After").and_then(|s| s.parse().ok());
+                    *hold_off = Duration::from_secs(asked_for.unwrap_or(1)).min(SPEECH_WAIT);
+                }
+                format!("the speech model answered HTTP {status}")
+            }
             e => format!("could not reach the speech model: {e}"),
         })?;
     if answer.status() >= 300 {
