@@ -161,7 +161,7 @@ for (const [index, entry] of report.entries.entries()) {
 fs.writeFileSync(path.join(out, "src", "index.ts"), `${lines.join("\n")}\n`)
 
 // A part is given as a page has it when the package's export of that name is the one the page's import leads to.
-if (guide) report.pages = writeGuide(guide, { out, shipped, resolve: resolvePage, gives: (from, name) => given.has(name) && exportedBy.get(from)?.get(name) === given.get(name) })
+if (guide) report.guide = writeGuide(guide, { out, shipped, resolve: resolvePage, gives: (from, name) => given.has(name) && exportedBy.get(from)?.get(name) === given.get(name) })
 
 // Dependencies: the kit's own versions of every package its shipped files import.
 const kitPackage = JSON.parse(fs.readFileSync(config.packageJson, "utf8"))
@@ -211,4 +211,4 @@ fs.writeFileSync(path.join(out, "package.json"), `${JSON.stringify({
   dependencies: report.dependencies, peerDependencies: { react: ">=18", "react-dom": ">=18" },
 }, null, 2)}\n`)
 fs.writeFileSync(config.report, `${JSON.stringify(report, null, 2)}\n`)
-console.log(JSON.stringify({ entries: report.entries.length, skipped: report.skippedEntries.length, files: report.files, exports: named.size, duplicates: report.duplicateExports.length, declarationErrors: report.declarationErrors, ...(guide && { pages: report.pages }) }))
+console.log(JSON.stringify({ entries: report.entries.length, skipped: report.skippedEntries.length, files: report.files, exports: named.size, duplicates: report.duplicateExports.length, declarationErrors: report.declarationErrors, ...(guide && { pages: report.guide.pages, cut: report.guide.cut.length }) }))
