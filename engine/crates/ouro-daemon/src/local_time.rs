@@ -7,6 +7,7 @@
 //! machine's, which is theirs; anyone else's is shown as not known rather than guessed.
 
 use jiff::Timestamp;
+use jiff::fmt::temporal::Pieces;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
@@ -217,8 +218,16 @@ pub(crate) fn local_time_ms(
         let at = tz.to_zoned_datetime(dt).map_err(|e| e.to_string())?;
         u64::try_from(at.timestamp().as_millisecond()).map_err(|e| e.to_string())
     };
-    if let Ok(dt) = text.parse::<jiff::civil::DateTime>() {
-        return to_ms(dt);
+    if let Ok(pieces) = Pieces::parse(text) {
+        // jiff's civil parser drops these, which would move the time without a word.
+        if pieces.offset().is_some() || pieces.time_zone_annotation().is_some() {
+            return Err(format!(
+                "`{field}` `{text}` names its own zone as well as `time_zone`: give a local time \
+                 like `2026-12-21T09:00`"
+            ));
+        }
+        let time = pieces.time().unwrap_or_else(jiff::civil::Time::midnight);
+        return to_ms(pieces.date().to_datetime(time));
     }
     let lower = text.to_ascii_lowercase();
     let (clock, pm) = match (lower.strip_suffix("am"), lower.strip_suffix("pm")) {
@@ -460,6 +469,13 @@ mod tests {
         );
         for bad in ["9", "13pm", "25:00", "soon"] {
             assert!(local_time_ms(&la, "run_at", bad, now).is_err(), "{bad}");
+        }
+        for zoned in [
+            "2026-07-01T09:00:00-05",
+            "2026-07-01T09:00[America/New_York]",
+        ] {
+            let err = local_time_ms(&la, "run_at", zoned, now).unwrap_err();
+            assert!(err.contains("names its own zone"), "{err}");
         }
         assert_eq!(
             local_label(&la, ms("2026-07-01T16:00:00Z"), "Sam's time"),

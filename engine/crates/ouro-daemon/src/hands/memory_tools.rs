@@ -94,11 +94,10 @@ fn due_in_zone(tz: &jiff::tz::TimeZone, raw: &str, now_ms: u64) -> Result<u64, S
     if let Ok(ms) = parse_iso8601_utc_ms(raw) {
         return Ok(ms);
     }
-    let end_of_day = raw
-        .parse::<jiff::civil::Date>()
+    let end_of_day = jiff::fmt::temporal::Pieces::parse(raw)
         .ok()
-        .filter(|_| raw.len() == 10)
-        .map(|_| format!("{raw}T23:59"));
+        .filter(|p| p.time().is_none() && p.time_zone_annotation().is_none())
+        .map(|p| format!("{}T23:59", p.date()));
     crate::local_time::local_time_ms(tz, "due", end_of_day.as_deref().unwrap_or(raw), now_ms)
 }
 
