@@ -991,7 +991,7 @@ fn count(n: u64, one: &str, many: &str) -> String {
 }
 
 /// A size as macOS shows one, in powers of 1000: `812 bytes`, `4.1 KB`, `12.5 MB`.
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1000 {
         return count(bytes, "byte", "bytes");

@@ -5423,6 +5423,20 @@ fn execute_for_bundle(
             } else {
                 ouro_arc::HistoryCompaction::default()
             };
+            let unfinished = |text: &mut String| {
+                if history.conflicts != 0 {
+                    text.push_str(&format!(
+                        " {} couldn't be read, or changed meanwhile, and stay whole.",
+                        history.conflicts
+                    ));
+                }
+                if history.pending_mirrors != 0 {
+                    text.push_str(&format!(
+                        " Session files not shortened yet: {}.",
+                        history.pending_mirrors
+                    ));
+                }
+            };
             // What went wrong, and what an interrupted run left, in the plain answer too.
             let details = |text: &mut String| {
                 for error in &history.mirror_errors {
@@ -5449,15 +5463,21 @@ fn execute_for_bundle(
                         "Preview: {flight} flight events would be removed. No scheduled histories selected. Nothing changed."
                     )
                 } else {
-                    format!(
-                        "{} of {} scheduled histories can be shortened: {} bytes in the database and {} bytes in their session files. {} couldn't be read or changed meanwhile, and {} session files still wait for an earlier shortening. Nothing changed.",
+                    let mut text = format!(
+                        "Nothing changed. {} of {} saved histories of scheduled tasks and watches can be shortened",
                         history.eligible,
                         history.eligible + history.protected,
-                        history.payload_bytes,
-                        history.mirror_bytes,
-                        history.conflicts,
-                        history.pending_mirrors
-                    )
+                    );
+                    if history.eligible > 0 {
+                        text.push_str(&format!(
+                            ", which removes {} from the database and {} from their session files. Those tasks and watches ended more than 14 days ago. Only what the agent's own reading and searching printed goes: messages, everything it sent, receipts and outcomes stay",
+                            backup_cli::size(history.payload_bytes),
+                            backup_cli::size(history.mirror_bytes),
+                        ));
+                    }
+                    text.push('.');
+                    unfinished(&mut text);
+                    text
                 };
                 if history.custody_unverified {
                     text.push_str(" Nothing shows that this database's histories are this Mac's own work rather than a restored copy, so they all stay whole.");
@@ -5492,20 +5512,19 @@ fn execute_for_bundle(
             }
             if confirmation.is_some() {
                 let change = |n: Option<i128>| match n {
-                    Some(n) if n < 0 => format!("grew by {} bytes", -n),
-                    Some(n) => format!("shrank by {n} bytes"),
+                    Some(n) if n < 0 => {
+                        format!("grew by {}", backup_cli::size(n.unsigned_abs() as u64))
+                    }
+                    Some(n) => format!("shrank by {}", backup_cli::size(n as u64)),
                     None => "changed by an unknown amount".into(),
                 };
                 let mut text = format!(
-                    "{} histories shortened: {} bytes removed in the database and {} bytes in their session files. On disk the database {}, and the session files {}. {} couldn't be read or changed meanwhile, and {} session files still wait. Flight events unchanged.",
+                    "Shortened {} saved histories of scheduled tasks and watches. On disk the database {}, and the session files {}.",
                     history.eligible,
-                    history.payload_bytes,
-                    history.mirror_bytes,
                     change(history.allocated_database_change),
                     change(history.allocated_mirror_change),
-                    history.conflicts,
-                    history.pending_mirrors
                 );
+                unfinished(&mut text);
                 if let Some(error) = &history.reclamation_error {
                     text.push_str(&format!(
                         " The freed space wasn't all given back to the disk: {error}."
