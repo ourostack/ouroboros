@@ -21,10 +21,13 @@ use ouro_daemon::nerves::sense_checks::copy_with;
 use ouro_daemon::sense_bridge::ensure_sense_token;
 use ouro_daemon::senses::teams_endpoint::{self, Controller, Unready};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod carry;
+pub(crate) use carry::{bring, keep};
 mod mail;
 pub(crate) use mail::{Mail, mail};
 mod voice;
@@ -120,7 +123,7 @@ const TEAMS: Channel = Channel {
 /// The Teams bot an agent gets. What isn't given stays as the job here has it.
 pub(crate) struct Bot<'a> {
     pub app_id: Option<&'a str>,
-    /// The organisation whose people it works with.
+    /// The organisation whose people it works with, or several with spaces between.
     pub tenant: Option<&'a str>,
     pub listen: &'a str,
     /// The https address that leads to `listen`.
@@ -200,6 +203,28 @@ fn set_up(
     asked: String,
     how: impl FnOnce(&Connect) -> Result<ExecResult, Stop>,
 ) -> ExecResult {
+    on_this(daemon, channel, asked, |here| {
+        if !cfg!(target_os = "macos") {
+            return here.failed((
+                "this sets up a launchd job, so it only works on a Mac".into(),
+                format!(
+                    "run `{}` under this system's own service manager; \
+                     docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros has its options",
+                    here.program()
+                ),
+            ));
+        }
+        how(here).unwrap_or_else(|stop| here.failed(stop))
+    })
+}
+
+/// Does `what` with `channel` on this computer.
+fn on_this<T>(
+    daemon: &Daemon,
+    channel: &Channel,
+    asked: String,
+    what: impl FnOnce(&Connect) -> T,
+) -> T {
     let bundle = daemon.bundle().root();
     let agent = daemon.bundle().agent.name.as_str();
     let bin = crate::updater::default_install_dir().unwrap_or_default();
@@ -241,18 +266,9 @@ fn set_up(
         limit: COMES_BACK,
         hears_limit: HEARS,
         holds: HOLDS,
+        bringing: None,
     };
-    if !cfg!(target_os = "macos") {
-        return here.failed((
-            "this sets up a launchd job, so it only works on a Mac".into(),
-            format!(
-                "run `{}` under this system's own service manager; \
-                 docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros has its options",
-                here.program()
-            ),
-        ));
-    }
-    how(&here).unwrap_or_else(|stop| here.failed(stop))
+    what(&here)
 }
 
 struct Connect<'a> {
@@ -287,9 +303,12 @@ struct Connect<'a> {
     limit: Duration,
     hears_limit: Duration,
     holds: Duration,
+    /// Set while [`bring`] sets up several channels: what the one restart they share needs.
+    bringing: Option<&'a RefCell<Option<Ready>>>,
 }
 
 /// What holds once nothing stands in the way of setting a channel up.
+#[derive(Clone, Copy)]
 struct Ready {
     /// The daemon has this sense already, so it needs no restart.
     bound: bool,
@@ -493,7 +512,7 @@ impl Connect<'_> {
         let app = given(bot.app_id).or_else(|| had.clone());
         let app = id("Application (client) ID", "--app-id", app)?;
         let tenants = match bot.tenant {
-            Some(tenant) => vec![tenant.to_string()],
+            Some(tenants) => tenants.split_whitespace().map(str::to_string).collect(),
             None => self.options_named("--allowed-tenant"),
         };
         let tenants = match tenants.is_empty() {
@@ -708,10 +727,7 @@ impl Connect<'_> {
                     .into(),
             ));
         }
-        let address = ["active_alias", "apple_id"]
-            .into_iter()
-            .find_map(|key| account[key].as_str().filter(|a| !a.is_empty()));
-        Ok(address.map_or_else(|| format!("{user}'s Messages account"), str::to_string))
+        Ok(address_of(&account).unwrap_or_else(|| format!("{user}'s Messages account")))
     }
 
     /// What BlueBubbles' refusal means, before anything was changed.
@@ -908,6 +924,15 @@ impl Connect<'_> {
         if ready.bound {
             return Ok(false);
         }
+        if let Some(later) = self.bringing {
+            later.replace(Some(*ready));
+            return Ok(true);
+        }
+        self.restarted(ready)
+    }
+
+    /// Restarts the daemon; whether that is still to come.
+    fn restarted(&self, ready: &Ready) -> Result<bool, String> {
         let old = (self.started)();
         (self.restart)(ready).map_err(|e| {
             format!(
@@ -938,8 +963,22 @@ impl Connect<'_> {
 
     /// Two copies could answer the same person, so another machine that has it keeps it.
     fn no_other_machine(&self) -> Result<(), Stop> {
+        match self.elsewhere()? {
+            None => Ok(()),
+            Some(machine) => Err((
+                format!(
+                    "`{}` is on {} from {machine}; nothing was changed",
+                    self.agent, self.channel.name
+                ),
+                format!("leave it off here, or run this on {machine} to change it"),
+            )),
+        }
+    }
+
+    /// The other machine that has this channel, when one does.
+    fn elsewhere(&self) -> Result<Option<String>, Stop> {
         if !(self.copies)().is_array() {
-            return Ok(());
+            return Ok(None);
         }
         let word = agent_word(self.bundle);
         let unknown = |why: &str, fix: String| {
@@ -984,13 +1023,7 @@ impl Connect<'_> {
             heard = hears();
         }
         if let Some(machine) = other() {
-            return Err((
-                format!(
-                    "`{}` is on {} from {machine}; nothing was changed",
-                    self.agent, self.channel.name
-                ),
-                format!("leave it off here, or run this on {machine} to change it"),
-            ));
+            return Ok(Some(machine));
         }
         let doctor = format!(
             "run `ouro doctor --agent {word}`, fix what it says about its copies, then run this again"
@@ -1001,7 +1034,7 @@ impl Connect<'_> {
         if lately().iter().any(|c| c["unreadable"] == true) {
             return unknown("can't read what another copy of it says", doctor);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether a restart brings back the daemon that runs now: through its LaunchAgent, or
@@ -1277,6 +1310,12 @@ impl Connect<'_> {
     }
 
     fn again(&self) -> String {
+        if self.bringing.is_some() {
+            return format!(
+                "run `{}` again; it goes on from here",
+                carry::command(self.bundle)
+            );
+        }
         format!(
             "run `{}{}` again; it goes on from here",
             self.command(),
@@ -1320,6 +1359,13 @@ impl Connect<'_> {
         out.next = vec![next_step(self.command(), "see whether it works")];
         reply(out, text)
     }
+}
+
+/// The address people text, in what BlueBubbles says of its account.
+fn address_of(account: &Value) -> Option<String> {
+    let mut known = ["active_alias", "apple_id"].iter();
+    let address = known.find_map(|key| account[key].as_str().filter(|a| !a.is_empty()));
+    address.map(str::to_string)
 }
 
 /// `here` is how this Mac itself reaches `at`.
@@ -1510,9 +1556,10 @@ fn ask(api: &str, token: &str, method: &str) -> Result<Value, (u16, String)> {
 mod tests {
     use super::*;
     use ouro_daemon::credentials::MemoryKeychain;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::sync::{Arc, Mutex};
 
+    mod carry;
     mod mail;
     mod voice;
 
@@ -1778,6 +1825,7 @@ mod tests {
                 pause: Duration::from_millis(1),
                 limit: Duration::from_millis(60),
                 holds: Duration::from_millis(5),
+                bringing: None,
             };
             let out = how(&here).unwrap_or_else(|stop| here.failed(stop));
             let ExecResult::Outcome { outcome, .. } = out else {

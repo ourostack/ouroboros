@@ -1,0 +1,217 @@
+use super::super::carry::*;
+use super::super::mail::{MAIL, Mail};
+use super::super::voice::{TWILIO_ACCOUNT, VOICE};
+use super::mail::Service;
+use super::voice::{ANSWER, Phones, both, line, number};
+use super::*;
+use ouro_vault::stand_in::StandIn;
+use std::collections::BTreeMap;
+
+impl Mac {
+    fn on<T>(&self, channel: &'static Channel, what: impl FnOnce(&Connect) -> T) -> T {
+        let mut did = None;
+        self.set_up(channel, |here| {
+            did = Some(what(here));
+            Err((String::new(), String::new()))
+        });
+        did.unwrap()
+    }
+
+    fn record(&self, channel: &'static Channel) -> Value {
+        let sense = json!({"connected": true, "health": null});
+        let (_, record) = self.on(channel, |here| here.due(&sense, None)).unwrap();
+        record.unwrap().unwrap()
+    }
+
+    /// Brings `channels` here from what `kept` holds: the text, and each one's state.
+    fn bring(&self, channels: &[&'static Channel], kept: &[Value]) -> (String, Vec<String>) {
+        let on = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
+            self.on(channel, |here| what(here));
+        };
+        let records = |wanted: Vec<&'static str>| {
+            let of = |sense| Some((sense, kept.iter().find(|r| r["sense"] == sense)?.clone()));
+            Ok(wanted
+                .into_iter()
+                .filter_map(of)
+                .collect::<BTreeMap<_, _>>())
+        };
+        let brought = bring_to(&on, channels, &records);
+        let out = told("ada", &self.bundle(), brought);
+        let ExecResult::Outcome { outcome, .. } = out else {
+            panic!("it answers an outcome")
+        };
+        let data = outcome.data.clone().unwrap();
+        let states = data["channels"].as_array().unwrap().iter();
+        let states = states.map(|c| format!("{} {}", c["sense"], c["state"]).replace('"', ""));
+        (outcome.to_json().to_string(), states.collect())
+    }
+
+    /// Not connected until the daemon was restarted.
+    fn needs_a_restart(&self, looks: usize) {
+        let mut says = vec![json!({}); looks];
+        says.push(working());
+        self.says.replace(says);
+    }
+}
+
+#[test]
+fn telegram_and_mail_come_along_with_one_restart() {
+    let service = Service::new();
+    let old = service.mac();
+    let telegram = Mac::new();
+    assert_eq!(telegram.connect(TOKEN).0, "done");
+    let listen = free();
+    let mail = Mail {
+        listen: Some(&listen),
+        server: None,
+        may_write: Some("sam@example.com"),
+        rotate: false,
+    };
+    assert_eq!(old.set_up(&MAIL, |h| h.mail("t-right", &mail)).0, "done");
+    let kept = [telegram.record(&TELEGRAM_BOT), old.record(&MAIL)];
+
+    // Each stand-in answers for one service, so this one is given the other's address by its job.
+    let new = Mac::new();
+    // One look before anything, one for each as it is set up.
+    new.needs_a_restart(4);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT, &MAIL], &kept);
+    assert_eq!(states[0], "mail needs_you", "{said}");
+    assert!(said.contains("only goes to an https address"), "{said}");
+    assert_eq!(states[1], "telegram here", "{said}");
+    assert_eq!(new.saved().as_deref(), Some(TOKEN));
+    assert_eq!(new.restarts.borrow().len(), 1);
+    assert!(!said.contains("ABC-def"), "{said}");
+
+    let new = service.mac();
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&MAIL], &kept);
+    assert_eq!(states, ["mail here"], "{said}");
+    assert!(!service.asked_for("rotate-keys"));
+    assert_eq!(new.may_write()["allowedRecipients"][0], "sam@example.com");
+    let key = "senses/mail-key/mail_k1";
+    assert_eq!(new.kept(key), old.kept(key));
+    assert!(new.kept(key).is_some());
+}
+
+#[test]
+fn what_another_computer_has_or_nobody_saved_is_left_alone() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let kept = [old.record(&TELEGRAM_BOT)];
+
+    let mut new = Mac::new();
+    new.says.replace(vec![json!({})]);
+    new.copies = json!([{"name": "Old Mac", "here": false, "senses": ["telegram", "teams"],
+        "seen_s_ago": 5, "alive": true}]);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT, &TEAMS], &kept);
+    assert_eq!(states, ["telegram elsewhere", "teams elsewhere"], "{said}");
+    assert!(said.contains("stays on Old Mac"), "{said}");
+    new.untouched();
+
+    new.copies = json!({"off": "sync_off"});
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &[]);
+    assert_eq!(states, ["telegram needs_you"], "{said}");
+    assert!(said.contains("ouro connect telegram"), "{said}");
+    new.untouched();
+
+    let here = Mac::new();
+    here.says.replace(vec![working()]);
+    let (_, states) = here.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram here"]);
+    here.untouched();
+}
+
+#[test]
+fn a_busy_agent_is_restarted_once_and_says_so() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let new = Mac::new();
+    new.says.replace(vec![json!({})]);
+    new.turns.set(Some(1));
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
+    assert_eq!(states, ["telegram restarting"], "{said}");
+    assert_eq!(*new.restarts.borrow(), [(false, true)]);
+}
+
+#[test]
+fn texts_only_come_to_the_same_apple_account() {
+    let texts = Texts::new(&[]);
+    let old = Mac::new();
+    let listen = free();
+    assert_eq!(old.imessage(&texts, "right one", &listen).0, "done");
+    let kept = [old.record(&MESSAGES)];
+    assert_eq!(kept[0]["account"], "ada@example.com");
+
+    let theirs = Texts::that_says(&[], json!({}), json!({"active_alias": "sam@example.com"}));
+    let new = Mac::new();
+    new.needs_a_restart(2);
+    let mut record = kept[0].clone();
+    let options = record["options"].as_array_mut().unwrap();
+    let server = options.iter_mut().find(|o| **o == texts.at).unwrap();
+    *server = json!(theirs.at);
+    let (said, states) = new.bring(&[&MESSAGES], &[record]);
+    assert_eq!(states, ["imessage needs_you"], "{said}");
+    assert!(said.contains("sam@example.com"), "{said}");
+    assert!(theirs.posts_to().is_empty());
+    new.untouched();
+
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&MESSAGES], &kept);
+    assert_eq!(states, ["imessage here"], "{said}");
+    assert!(!said.contains("right one"), "{said}");
+    let secret = new.webhook_secret().unwrap();
+    let post = format!("http://{listen}/webhook?secret={secret}");
+    assert_eq!(texts.posts_to(), [post], "{said}");
+}
+
+#[test]
+fn a_phone_number_still_rings_the_agent() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
+    let kept = [old.mac.record(&VOICE)];
+    let new = Phones::new(vec![
+        number(1, json!({"voice_url": ANSWER})),
+        number(2, json!({})),
+    ]);
+    new.mac.needs_a_restart(2);
+    let (said, states) = new.mac.bring(&[&VOICE], &kept);
+    assert_eq!(states, ["voice here"], "{said}");
+    assert!(said.contains("Call +15550000001"), "{said}");
+    assert_eq!(new.now(1)["voice_url"], "");
+    assert_eq!(new.mac.kept(TWILIO_ACCOUNT), old.mac.kept(TWILIO_ACCOUNT));
+    assert_eq!(new.mac.restarts.borrow().len(), 1);
+}
+
+#[test]
+fn only_a_channel_that_works_is_kept_and_an_older_one_never_wins() {
+    let mac = Mac::new();
+    mac.connect(TOKEN);
+    let good = json!({"connected": true, "health": null});
+    for bad in [json!({"connected": false}), broken()] {
+        assert!(mac.on(&TELEGRAM_BOT, |here| here.due(&bad, None)).is_none());
+    }
+    let (at, _) = mac.on(&TELEGRAM_BOT, |here| here.due(&good, None)).unwrap();
+    assert!(mac.on(&TELEGRAM_BOT, |h| h.due(&good, Some(at))).is_none());
+
+    let home = tempfile::tempdir().unwrap();
+    let server = StandIn::start("ada@example.com", "channels");
+    let vault = server.vault(home.path(), "ada");
+    let made = |changed: u64| json!({"version": 1, "changed": changed});
+    let kept = || {
+        let kept = vault.channel("telegram").unwrap().unwrap();
+        serde_json::from_str::<Value>(&kept).unwrap()
+    };
+    save(&vault, "telegram", &made(5)).unwrap();
+    save(&vault, "telegram", &made(4)).unwrap();
+    assert_eq!(kept(), made(5));
+    save(&vault, "telegram", &made(6)).unwrap();
+    assert_eq!(kept(), made(6));
+
+    // A job somebody set up by hand stays theirs.
+    let plist = std::fs::read_to_string(mac.plist()).unwrap();
+    let by_hand = plist.replace("--offset-file", "--other-file");
+    std::fs::write(mac.plist(), by_hand).unwrap();
+    let (_, record) = mac.on(&TELEGRAM_BOT, |here| here.due(&good, None)).unwrap();
+    assert!(record.unwrap().is_none());
+}

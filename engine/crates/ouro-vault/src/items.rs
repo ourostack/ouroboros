@@ -128,6 +128,23 @@ impl AgentVault {
         kept(self.item(COPIES_KEY)?).unwrap_or(Ok(key))
     }
 
+    /// What another machine needs to have the channel `sense`, as the machine that has it left it.
+    pub fn channel(&self, sense: &str) -> Result<Option<Secret>, VaultError> {
+        Ok(self.item(&channel_item(sense))?.map(|item| item.password))
+    }
+
+    /// Keeps `record` for the channel `sense`, in place of the one before.
+    pub fn save_channel(&self, sense: &str, record: &str) -> Result<(), VaultError> {
+        self.write(
+            &channel_item(sense),
+            "",
+            record,
+            &format!(
+                "This agent's {sense}: its secrets and settings. Saved by the machine that has it, so another one can take it with `ouro-v2 senses --bring`."
+            ),
+        )
+    }
+
     /// The seed the vault keeps for the A2A identity `did`. The caller checks that it makes it.
     pub fn a2a_seed(&self, did: &str) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
         let Some(item) = self.item(&a2a_item(did)?)? else {
@@ -185,6 +202,10 @@ pub(crate) fn item_in(items: &Items, name: &str) -> Result<Option<ItemText>, Vau
         username: login.and_then(|l| l.username.clone()).unwrap_or_default(),
         password: login.and_then(|l| l.password.clone()).unwrap_or_default(),
     }))
+}
+
+fn channel_item(sense: &str) -> String {
+    format!("runtime/senses/{sense}")
 }
 
 fn a2a_item(did: &str) -> Result<String, VaultError> {

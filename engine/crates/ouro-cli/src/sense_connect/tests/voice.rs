@@ -5,9 +5,9 @@ const SID: &str = "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const AUTH: &str = "t0k-right";
 const KEY: &str = "sk-right";
 const PUBLIC: &str = "https://voice.example.com";
-const ANSWER: &str = "https://voice.example.com/incoming";
+pub(super) const ANSWER: &str = "https://voice.example.com/incoming";
 
-fn line(listen: &str) -> Line<'_> {
+pub(super) fn line(listen: &str) -> Line<'_> {
     Line {
         account: Some(SID),
         listen,
@@ -17,11 +17,11 @@ fn line(listen: &str) -> Line<'_> {
     }
 }
 
-fn both() -> String {
+pub(super) fn both() -> String {
     json!({"twilioToken": AUTH, "openaiKey": KEY}).to_string()
 }
 
-fn number(last: u8, set: Value) -> Value {
+pub(super) fn number(last: u8, set: Value) -> Value {
     let mut number = json!({"sid": format!("PN{last}"), "phone_number": format!("+1555000000{last}"),
         "capabilities": {"voice": true}, "voice_url": "", "voice_method": "POST",
         "voice_application_sid": "", "trunk_sid": null});
@@ -32,13 +32,13 @@ fn number(last: u8, set: Value) -> Value {
 }
 
 /// Twilio and OpenAI, which take `AUTH` and `KEY`, and the account's numbers.
-struct Phones {
+pub(super) struct Phones {
     numbers: Arc<Mutex<Vec<Value>>>,
-    mac: Mac,
+    pub(super) mac: Mac,
 }
 
 impl Phones {
-    fn new(numbers: Vec<Value>) -> Self {
+    pub(super) fn new(numbers: Vec<Value>) -> Self {
         Self::that(numbers, true)
     }
 
@@ -101,7 +101,7 @@ impl Phones {
         Self { numbers, mac }
     }
 
-    fn connect(&self, given: &str, line: &Line) -> (&'static str, String) {
+    pub(super) fn connect(&self, given: &str, line: &Line) -> (&'static str, String) {
         let (state, said) = self.mac.set_up(&VOICE, |here| {
             let here = Connect {
                 asked: line.flags(),
@@ -115,7 +115,7 @@ impl Phones {
         (state, said)
     }
 
-    fn now(&self, at: usize) -> Value {
+    pub(super) fn now(&self, at: usize) -> Value {
         self.numbers.lock().unwrap()[at].clone()
     }
 
