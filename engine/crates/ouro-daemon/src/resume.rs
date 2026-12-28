@@ -355,7 +355,7 @@ pub(crate) fn find(
     {
         ask = format!("{ask}\n\n{}", relay::SEEN_TO);
     }
-    let changed = changed_files(steps);
+    let changed = changed_files(&history[start + 1..end]);
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
