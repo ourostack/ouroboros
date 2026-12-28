@@ -1,9 +1,12 @@
-//! Who is in a place, asked of the place itself. Nothing is shown or decided by it yet.
+//! Who is in a place, asked of the place itself. Only a send's receipt shows it, and nothing is
+//! decided by it yet.
 //!
 //! What a message said of its chat's members is no evidence: it may be replayed later, come from
 //! another copy of the agent, or leave them out, as BlueBubbles' webhooks do.
 
+use crate::friends::FriendRecord;
 use crate::host::{ActionError, Host};
+use crate::identity::Participant;
 use ouro_arc::Place;
 use ouro_sense_sdk::{ActionName, ActionStatus};
 use serde_json::{Value, json};
@@ -99,5 +102,28 @@ impl Host {
         .filter(|answer| answer.status == ActionStatus::Ok)
         .and_then(|answer| answer.result);
         People::of_chat(&answer.unwrap_or_default(), now_ms)
+    }
+
+    /// Everybody in `sense`'s chat `conversation_id` now, by name for a friend who was let in
+    /// and has the account to themselves, else by account. `None` when the chat can't name them all.
+    pub fn named_in(&self, sense: &str, conversation_id: &str, now_ms: u64) -> Option<Vec<String>> {
+        let place = Place::Chat(format!("{sense}:{conversation_id}"));
+        let Who::These(accounts) = self.people_in(&place, now_ms).who else {
+            return None;
+        };
+        let friends = self.inner.friends.records();
+        let named = |handle: String| {
+            let has = |f: &&FriendRecord| {
+                (f.external_ids.iter()).any(|e| e.matches(sense, &handle, None))
+            };
+            let mut having = friends.iter().filter(has);
+            let friend = (having.next())
+                .filter(|f| {
+                    f.admission_state.as_deref() == Some("active") && having.next().is_none()
+                })
+                .map(|f| (f.name.clone(), f.id.clone()));
+            Participant { handle, friend }.label()
+        };
+        Some(accounts.into_keys().map(named).collect())
     }
 }
