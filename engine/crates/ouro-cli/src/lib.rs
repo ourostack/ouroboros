@@ -2856,7 +2856,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
 }
 
-/// How long a new daemon waits for a stopping one to close its sense socket.
+/// How long `up`, and `down` on Windows, wait for an old daemon's sense socket to go.
 // 5 s: slugger-mini 12-28, far above the 0.07 s a stopping daemon took on Ubuntu; a guess at a busy machine
 const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
 
@@ -3192,11 +3192,27 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     // On Windows only that record shows whose the dead daemon's socket is, and `up` replaces no other.
     #[cfg(windows)]
     if let Some(sock) = desc.sense_socket.as_deref().map(Path::new) {
+        // Its own time, because a dead daemon never removes its record and so used up the wait above.
+        let give_up = Instant::now() + SOCKET_CLOSES_WITHIN;
         while !ouro_daemon::clear_dead_sense_socket(daemon, sock)
             && sock.symlink_metadata().is_ok()
-            && Instant::now() < deadline
+            && Instant::now() < give_up
         {
             std::thread::sleep(Duration::from_millis(25));
+        }
+        if sock.symlink_metadata().is_ok()
+            && read_descriptor(root).is_some_and(|now| now.pid == desc.pid)
+        {
+            let pid = desc.pid;
+            let problem = format!(
+                "the daemon for `{agent}` has stopped, but its socket `{}` couldn't be removed, so `up` would fail.{stays}",
+                sock.display()
+            );
+            let fix = format!(
+                "run `{TOOL_NAME} down --bundle {}` again. If that fails too, another program may now have the daemon's old process id ({pid}): run it once that program has ended",
+                root.display()
+            );
+            return refused(Box::new(failure("down", "socket_left", problem, fix)));
         }
     }
     remove_descriptor(root, desc.pid);

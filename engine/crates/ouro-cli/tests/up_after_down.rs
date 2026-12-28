@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 struct Agent {
     root: PathBuf,
@@ -23,8 +23,15 @@ impl Agent {
     }
 
     fn cli(&self, args: &[&str]) -> Value {
+        let out = self.run(args);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {errors}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
         let home = self.root.parent().unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(args)
             .args(["--json", "--bundle"])
             .arg(&self.root)
@@ -33,10 +40,7 @@ impl Agent {
             .env_remove("OURO_AGENT_HOME")
             .stdin(Stdio::null())
             .output()
-            .unwrap();
-        let errors = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{args:?}: {errors}");
-        serde_json::from_slice(&out.stdout).unwrap()
+            .unwrap()
     }
 
     /// Starts the daemon and returns its pid.
@@ -87,6 +91,41 @@ fn up_waits_for_a_stopping_daemon_to_close_its_socket() {
 fn up_works_after_a_crash_and_down() {
     let agent = Agent::new();
     kill(agent.up());
+    agent.cli(&["down"]);
+    agent.up();
+    agent.cli(&["down"]);
+}
+
+/// Another program can get a dead daemon's process id. The record has to stay until that program
+/// ends, because `up` can't replace the socket without it.
+#[cfg(windows)]
+#[test]
+fn down_keeps_the_record_while_the_dead_daemons_socket_stays() {
+    let agent = Agent::new();
+    let dead = agent.up();
+    kill(dead);
+    let record = agent.root.join("state/daemon.json");
+    let give_pid = |pid: u32| {
+        let mut desc: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        desc["pid"] = json!(pid);
+        std::fs::write(&record, desc.to_string()).unwrap();
+    };
+    let mut other = Command::new("ping")
+        .args(["-n", "300", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    give_pid(other.id());
+    let down = agent.run(&["down"]);
+    let kept = record.exists();
+    let _ = other.kill();
+    let _ = other.wait();
+    let said = String::from_utf8_lossy(&down.stdout) + String::from_utf8_lossy(&down.stderr);
+    assert!(
+        !down.status.success() && said.contains("socket_left") && kept,
+        "{said}"
+    );
+    give_pid(dead);
     agent.cli(&["down"]);
     agent.up();
     agent.cli(&["down"]);
