@@ -1981,9 +1981,7 @@ impl Reached {
             return Self::Gone;
         };
         #[cfg(windows)]
-        if !desc.belongs_to_bundle(root)
-            || (desc.windows_process.is_some() && desc.windows_process_gone())
-        {
+        if !desc.may_contact(root) {
             return Self::Gone;
         }
         let client = ControlClient::from_descriptor(&desc);
@@ -6577,7 +6575,7 @@ fn record_cli_use(p: &Parsed, exit: i32) {
         return;
     };
     #[cfg(windows)]
-    if !desc.belongs_to_bundle(root) || desc.windows_process_gone() {
+    if !desc.may_contact(root) || (p.command == "down" && !desc.belongs_to_bundle(root)) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
