@@ -20,11 +20,11 @@ jobs:
       - run: bash scripts/ci-install.sh
       - name: Synthetic updater, Mac status, CLI and release sources
         run: |
-          npm test -- --reporter=verbose src/__tests__/heart/versioning/{self-update,mac-updates,release-sources,update-state}.test.ts src/__tests__/heart/daemon/daemon-cli-self-update.test.ts
+          npm test -- --reporter=verbose src/__tests__/heart/versioning/{self-update,mac-updates,release-sources,update-state}.test.ts src/__tests__/heart/daemon/{daemon-cli-self-update,daemon-cli-up-progress}.test.ts
       - run: npm run check:cards
-      - run: npm run release:preflight -- --base-ref origin/main
       - run: node_modules/.bin/tsc --noEmit
       - run: node_modules/.bin/eslint src/heart/versioning/{release-sources,self-update,self-update-defaults,update-state,mac-updates}.ts src/heart/daemon/update-everything.ts
+      - run: npm run release:preflight -- --base-ref origin/main
   doctor:
     runs-on: ubuntu-latest
     timeout-minutes: 30
