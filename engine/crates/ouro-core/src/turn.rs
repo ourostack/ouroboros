@@ -105,6 +105,8 @@ pub struct TurnConfig {
     pub rest_enabled: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// The message the turn answers, for [`CancelToken::message`].
+    pub message: Option<Arc<crate::exec::Answering>>,
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -129,7 +131,7 @@ impl Cause {
 
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
-    fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
+    pub fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
         let call = format!("{}\0{tool}\0{}", self.key, deed(tool, input));
         let digest = Sha256::digest(call.as_bytes());
         let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -164,6 +166,7 @@ impl TurnConfig {
             chat: None,
             rest_enabled: false,
             cause: None,
+            message: None,
         }
     }
 }
@@ -6462,6 +6465,7 @@ fn execute_group(
 ) -> Result<Vec<Option<ToolOutcome>>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
+    cancel.asked_by(cfg.trust);
     let base = ToolContext {
         bundle_id: cfg.bundle_id.clone(),
         session_id: cfg.session_id.clone(),
@@ -6681,6 +6685,10 @@ fn process_calls(
         predecessor_disposition,
         ownership_fence,
     } = batch;
+    deps.cancel.next_reply();
+    if let Some(message) = &cfg.message {
+        deps.cancel.answers(Arc::clone(message));
+    }
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
@@ -6889,6 +6897,7 @@ fn process_calls(
             results.clone(),
         );
         cp.asker_trust = cfg.trust;
+        cp.answers = cfg.message.as_ref().map(|m| m.who().clone());
         // Answered by someone with at least the trust of the turn that asked.
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust);
         cp.assistant_message = assistant_message.cloned();
