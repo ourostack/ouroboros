@@ -158,7 +158,13 @@ impl Place {
             return false;
         };
         let own = self.bundle();
-        let is_checkout = |dir: &Path| dir.join(".git").exists();
+        // A repository of the whole home folder, or of all its agents, isn't a project.
+        let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+        let agents = home.as_ref().map(|home| home.join("AgentBundles"));
+        let is_checkout = |dir: &Path| {
+            let is_project = ![home.as_deref(), agents.as_deref()].contains(&Some(dir));
+            is_project && dir.join(".git").exists()
+        };
         let in_state = |bundle: &Path| {
             let state = bundle.join("state");
             there.starts_with(state.canonicalize().unwrap_or(state))
@@ -166,19 +172,23 @@ impl Place {
         if in_state(&own) {
             return false;
         }
-        // This agent's bundle or another's. One that a project ships, such as `SerpentGuide.ouro`,
-        // has no state or repository of its own: it's the project's.
+        // This agent's bundle or another's. One in a checkout with no state or repository of its own,
+        // such as `SerpentGuide.ouro`, is shipped by that project.
         let is_agents = |dir: &&Path| {
             let is_bundle = dir.extension().is_some_and(|e| e == "ouro");
-            *dir == own || is_bundle && (dir.join("state").exists() || is_checkout(dir))
+            let is_shipped = || {
+                !dir.join("state").exists()
+                    && !is_checkout(dir)
+                    && dir.ancestors().skip(1).any(is_checkout)
+            };
+            *dir == own || is_bundle && !is_shipped()
         };
         if let Some(bundle) = there.ancestors().find(is_agents) {
             let mut inside = there.ancestors().take_while(|dir| *dir != bundle);
             return !in_state(bundle) && inside.any(is_checkout);
         }
         // What the bundle links to is the agent's own too, such as a diary on another disk, unless
-        // it's in a checkout. A repository around the bundle itself, such as the home folder's,
-        // isn't one.
+        // it's in a checkout. A repository around the bundle itself isn't one.
         let entries = std::fs::read_dir(&own).into_iter().flatten().flatten();
         let links = entries.map(|e| e.path()).filter(|p| p.is_symlink());
         let mut targets = links.filter_map(|link| link.canonicalize().ok());

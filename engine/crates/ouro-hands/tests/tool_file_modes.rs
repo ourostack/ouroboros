@@ -26,14 +26,19 @@ fn run(tools: &dyn ToolExecutor, name: &str, input: Value) -> ToolOutcome {
     )
 }
 
-/// Runs the test `name` again in a process of its own with `umask`; true in that process.
+/// Runs the test `name` again in a process of its own with `umask` and a home folder made for it;
+/// true in that process.
 fn under_umask(umask: &str, name: &str) -> bool {
     const INSIDE: &str = "OURO_TEST_UMASK";
     if std::env::var(INSIDE).is_ok_and(|inside| inside == umask) {
         return true;
     }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
     let output = std::process::Command::new("/bin/sh")
         .env(INSIDE, umask)
+        .env("HOME", home)
         .args(["-c", r#"umask "$1" && exec "$2" --exact "$3""#, "ouro-test"])
         .arg(umask)
         .arg(std::env::current_exe().unwrap())
@@ -299,9 +304,11 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
         return;
     }
     // In a home folder that is a repository, on another disk, and in a project.
-    for home in ["home/me.ouro", "disk/me.ouro", "home/project/me.ouro"] {
-        let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+    let user = std::env::home_dir().unwrap().canonicalize().unwrap();
+    let top = user.parent().unwrap();
+    let homes = ["home/me.ouro", "disk/me.ouro", "home/project/me.ouro"];
+    // Each makes files of its own, since one that's there keeps its mode.
+    for (n, home) in homes.into_iter().enumerate() {
         let bundle = top.join(home);
         for made in [
             format!("{home}/.git").as_str(),
@@ -310,10 +317,15 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
             "home/other.ouro/state/repo/.git",
             "home/other.ouro/work/.git",
             "home/cloned.ouro/.git",
+            "home/new.ouro/psyche",
+            "home/AgentBundles/.git",
+            "home/AgentBundles/new.ouro/psyche",
+            "home/journal",
             "home/project/.git",
             "home/project/docs",
             "home/project/guide.ouro/psyche",
             "disk/diary",
+            "disk/new.ouro/psyche",
             "plain",
         ] {
             std::fs::create_dir_all(top.join(made)).unwrap();
@@ -322,10 +334,11 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
         let in_project = home == "home/project/me.ouro";
         for (link, to) in [
             ("diary", "disk/diary"),
+            ("journal", "home/journal"),
             ("repo", "home/project"),
             ("docs", "home/project/docs"),
         ] {
-            if link == "diary" || !in_project {
+            if !in_project || !to.starts_with("home/project") {
                 std::os::unix::fs::symlink(top.join(to), bundle.join(link)).unwrap();
             }
         }
@@ -337,6 +350,7 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
         let own = |path: &str| format!("{home}/{path}");
         for (path, mode) in [
             (own("diary/linked.md"), 0o600),
+            (own("journal/linked.md"), 0o600),
             (own("backup/old.ouro/note.md"), 0o600),
             (
                 own("repo/linked.rs"),
@@ -346,17 +360,22 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
                 own("docs/linked.md"),
                 if in_project { 0o600 } else { 0o644 },
             ),
-            (format!("plain/missing/../../{home}/note.md"), 0o600),
+            (format!("plain/missing{n}/../../{home}/note.md"), 0o600),
             ("home/other.ouro/note.md".into(), 0o600),
             ("home/other.ouro/state/token".into(), 0o600),
             ("home/other.ouro/state/repo/file".into(), 0o600),
             ("home/other.ouro/work/main.rs".into(), 0o644),
             ("home/cloned.ouro/note.md".into(), 0o600),
+            ("home/new.ouro/psyche/SOUL.md".into(), 0o600),
+            ("home/AgentBundles/new.ouro/psyche/SOUL.md".into(), 0o600),
+            ("disk/new.ouro/psyche/SOUL.md".into(), 0o600),
+            ("home/notes.md".into(), 0o644),
             ("home/project/docs/direct.md".into(), 0o644),
             ("home/project/guide.ouro/psyche/SOUL.md".into(), 0o644),
             ("disk/diary/direct.md".into(), 0o600),
             ("plain/file".into(), 0o644),
         ] {
+            let path = format!("{path}.{n}");
             let call = ToolCall {
                 id: "c".into(),
                 name: "write_file".into(),
@@ -378,7 +397,7 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
             let from = top.join("plain/open");
             std::fs::write(&from, "x\n").unwrap();
             std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let to = top.join(to);
+            let to = top.join(format!("{to}.{n}"));
             let patch = format!(
                 "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-x\n+y\n*** End Patch\n",
                 from.display(),
