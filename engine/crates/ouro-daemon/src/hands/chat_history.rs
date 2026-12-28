@@ -12,6 +12,7 @@ use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust, deed};
+use ouro_mind::context::OUTPUT_LEFT;
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -214,12 +215,35 @@ impl ChatHistory {
 }
 
 /// Where `message` is in `history`: at `near` when it is there, or else the same message
-/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out.
+/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out, nor
+/// what a call returned once that has left the chat.
 pub fn locate(history: &[Message], message: &Message, near: usize) -> Option<usize> {
+    let left = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { content, .. } if content.starts_with(OUTPUT_LEFT));
+    let same_block = |a: &ContentBlock, b: &ContentBlock| match (a, b) {
+        (
+            ContentBlock::ToolResult {
+                tool_use_id: a_id,
+                is_error: a_error,
+                ..
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: b_id,
+                is_error: b_error,
+                ..
+            },
+        ) if left(a) || left(b) => (a_id, a_error) == (b_id, b_error),
+        _ => a == b,
+    };
     let said = |m: &Message| -> Vec<ContentBlock> {
         (m.content.iter().filter(|b| !b.is_thinking()).cloned()).collect()
     };
-    let same = |m: &Message| m.role == message.role && said(m) == said(message);
+    let wanted = said(message);
+    let same = |m: &Message| {
+        let blocks = said(m);
+        m.role == message.role
+            && blocks.len() == wanted.len()
+            && blocks.iter().zip(&wanted).all(|(a, b)| same_block(a, b))
+    };
     if history.get(near).is_some_and(same) {
         return Some(near);
     }
@@ -379,5 +403,17 @@ mod tests {
         )])]);
         let said = t.run(&json!({})).unwrap();
         assert!(said.contains("0 user: [unknown block \"later\"]"), "{said}");
+    }
+
+    /// A provider can use a call's id again, so only output that has left matches any other.
+    #[test]
+    fn a_result_is_found_by_its_output_until_that_leaves() {
+        let result =
+            |said: &str| Message::user(vec![ContentBlock::tool_result("call-1", said, false)]);
+        let history = [result("barn"), result("shed")];
+        assert_eq!(locate(&history, &result("shed"), 0), Some(1));
+        assert_eq!(locate(&history, &result("loft"), 0), None);
+        let history = [result("barn"), result(OUTPUT_LEFT)];
+        assert_eq!(locate(&history, &result("shed"), 0), Some(1));
     }
 }
