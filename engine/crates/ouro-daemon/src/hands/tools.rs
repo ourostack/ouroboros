@@ -163,15 +163,25 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
+/// Adds who is in the chat a send went to, so one to the wrong chat is seen at once. Below Family
+/// that is private, and a chat that can't name everybody adds nothing.
+fn name_people(receipt: &mut Value, host: &Host, trust: Trust, now_ms: u64) {
+    let to = |key: &str| receipt[key].as_str().unwrap_or_default();
+    if trust >= Trust::Family
+        && let Some(people) = host.named_in(to("sense"), to("conversation_id"), now_ms)
+    {
+        receipt["people"] = json!(people);
+    }
+}
+
 /// What `send_message` says of a message the turn running in that chat was given to say.
-fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
+fn handed_over(sense: &str, conversation_id: &str, note: &str) -> Value {
     json!({
         "handed": true,
         "sense": sense,
         "conversation_id": conversation_id,
         "note": note,
     })
-    .to_string()
 }
 
 fn infer_session_sense(session_id: &str) -> String {
@@ -1216,7 +1226,11 @@ impl DaemonTools {
             let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
             let handed = handed.transpose();
             if handed.map_err(|e| e.to_string())? == Some(true) {
-                return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
+                let mut receipt = handed_over(sense, conversation_id, ALREADY_HANDED);
+                if let Some(host) = &host {
+                    name_people(&mut receipt, host, ctx.trust, self.clock.now_ms());
+                }
+                return Ok(receipt.to_string());
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
@@ -1313,7 +1327,9 @@ impl DaemonTools {
                 Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };
             if let Some(note) = note {
-                return Ok(handed_over(sense, conversation_id, note));
+                let mut receipt = handed_over(sense, conversation_id, note);
+                name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
+                return Ok(receipt.to_string());
             }
         }
         let sent = self
@@ -1351,6 +1367,7 @@ impl DaemonTools {
             host.turn_wrote(&ctx.session_id);
         }
         let mut receipt = sent.receipt(sense, conversation_id);
+        name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
         // From the journal, so a retry says when it first went.
         let journaled = host.store().get_side_effect(&idempotency_key);
         if let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt) {
@@ -2624,7 +2641,7 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
     // Another machine gave it to a turn there to say, so it may not have been sent.
     if receipt["handed"] == true {
         let to = |key: &str| input[key].as_str().unwrap_or_default();
-        return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
+        return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED).to_string();
     }
     json!({
         "delivered": true,
