@@ -1110,6 +1110,7 @@ dependencies = [
  "ouro-sense-host",
  "ouro-sense-sdk",
  "ouro-vault",
+ "pulldown-cmark",
  "regex",
  "rusqlite",
  "semver",

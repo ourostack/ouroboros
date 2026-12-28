@@ -20,6 +20,7 @@ use ouro_mind::now::NEWS_PREFIX;
 use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -388,6 +389,17 @@ fn first_sentence(text: &str) -> &str {
 /// are true. A block nobody closed is ordinary text.
 fn prose(text: &str) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    // Only a Markdown parser tells a block indented by four spaces from a list item's own text.
+    let blocks = Parser::new(text).into_offset_iter();
+    let mut indented = blocks
+        .filter(|(event, _)| matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Indented))))
+        .map(|(_, block)| block)
+        .peekable();
+    let ends = text.split_inclusive('\n').scan(0, |end, line| {
+        *end += line.len();
+        Some(*end)
+    });
+    let ends: Vec<usize> = ends.collect();
     let fence = |line: &str| {
         let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let long = line.chars().take_while(|c| *c == mark).count();
@@ -409,7 +421,11 @@ fn prose(text: &str) -> Vec<&str> {
         match end {
             Some(inside) => at += inside + 2,
             None => {
-                prose.push(*line);
+                let start = at.checked_sub(1).map_or(0, |last| ends[last]);
+                while indented.next_if(|block| block.end <= start).is_some() {}
+                if indented.peek().is_none_or(|block| block.start >= ends[at]) {
+                    prose.push(*line);
+                }
                 at += 1;
             }
         }
@@ -891,6 +907,43 @@ mod tests {
                 "four"
             ]
         );
+    }
+
+    #[test]
+    fn a_block_indented_by_four_spaces_is_left_out_and_a_lists_own_text_is_kept() {
+        let code = [
+            "Send this:\n\n    told\n\n    told\n\nthen",
+            "Send this:\n\n\ttold\n\nthen",
+            "## Monday\n    told\nthen",
+            "- Send this:\n\n      told\n\nthen",
+            "1. Send this:\n\n       told\n\nthen",
+            "- one\n\nSend this:\n\n    told\n\nthen",
+            "```\nsent\n```\n    told\nthen",
+            "> Send this:\n>\n>     told\n\nthen",
+            "- Ari said:\n  > Send this:\n  >\n  >     told\n\nthen",
+        ];
+        for text in code {
+            let kept = prose(text).join("\n");
+            assert!(!kept.contains("told") && kept.ends_with("then"), "{text}");
+        }
+        for text in [
+            "wrapped\n    on",
+            "- one\n    - two\n        - three",
+            "- one\n\n    - two\n\n        more of two",
+            "10. one\n\n    more of one",
+            "- one\n\n  more\n    wrapped",
+            "Ask about\n    #12, then\n    tell Sam",
+            "-\tone\n\n\tmore of one\n\n\t-\ttwo",
+        ] {
+            let all: Vec<_> = text.lines().map(str::trim).collect();
+            assert_eq!(prose(text), all);
+        }
+    }
+
+    #[test]
+    fn a_list_items_text_after_a_fence_is_kept() {
+        let text = "10. ```\n    sent\n    ```\n    Then tell Ari";
+        assert_eq!(prose(text), ["Then tell Ari"]);
     }
 
     #[test]
