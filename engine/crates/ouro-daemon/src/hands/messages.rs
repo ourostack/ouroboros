@@ -20,7 +20,7 @@ use crate::installation::give_access;
 use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
+use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor, given};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust};
 use ouro_sense_host::transcribe::{Transcriber, set_up_soon, voice_note_line};
 use serde_json::{Value, json};
@@ -515,7 +515,7 @@ impl MessagesTools {
             ));
         }
         // 50: Claude 12-22, imsg's own default page, and `before` pages on; judgment
-        let count = input["limit"].as_u64().unwrap_or(50).max(1);
+        let count = given(input, "limit").and_then(Value::as_u64).unwrap_or(50);
         let chats = Chats::read(&self.home, self.kvm)?;
         let fresh = chats.freshness(self.clock.now_ms());
         let wanted = match &input["chat"] {
@@ -1165,7 +1165,7 @@ mod tests {
         let chat = mac.call(json!({"chat": 7, "limit": 2})).unwrap();
         let blank = json!({"chat": 7, "limit": 2, "files": "", "before": ""});
         assert_eq!(mac.call(blank).unwrap(), chat);
-        let blank = json!({"chat": "", "files": "", "before": ""});
+        let blank = json!({"chat": "", "limit": 0, "files": "", "before": ""});
         assert_eq!(mac.call(blank).unwrap(), mac.call(json!({})).unwrap());
     }
 
