@@ -12,6 +12,7 @@ import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition } from "../repertoire/tools";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
+import { rehearsalMessageRefusal } from "../repertoire/rehearsal-messages";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
 import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
@@ -3625,6 +3626,8 @@ async function runCountedTurn(
             let success = false;
 
             try {
+              const rehearsal = rehearsalMessageRefusal("ponder", parsedArgs as Record<string, unknown>, augmentedToolContext)
+              if (rehearsal) throw new Error(withCode(rehearsal, "guardrail-blocked"))
               const action = parsedArgs.action ?? "create";
               const currentSession = augmentedToolContext?.currentSession;
               const currentOrigin = currentSession

@@ -16,6 +16,9 @@ const surfaceTarget: Target = (args, ctx) => {
   return held.find((item) => item.friendName.toLowerCase() === named)?.friendId ?? args.friendId
 }
 
+/** A shell command that messages someone or wakes an agent through a CLI he has. */
+const SHELL_MESSAGE = /\bouro(?:-v2|\.bot)?\b[^|;&\n]*\s(?:msg|poke|a2a\s+message)\b|\bshepherd\b[^|;&\n]*\s(?:send|create|answer|signal)\b/
+
 /** The tools that reach someone outside the conversation, and who each call is for. `null` is someone no rehearsal has a stand-in for. */
 const MESSAGE_TARGETS: Readonly<Record<string, Target>> = {
   send_message: (args) => args.friendId,
@@ -26,6 +29,17 @@ const MESSAGE_TARGETS: Readonly<Record<string, Target>> = {
   mail_send: () => null,
   teams_send_message: () => null,
   shepherd_send: () => null,
+  send_session_message: () => null,
+  create_session: () => null,
+  answer_session_input: () => null,
+  respond_to_session_plan_v2: () => null,
+  save_session_automation: () => null,
+  run_workflow: () => null,
+  coding_spawn: () => null,
+  coding_send_input: () => null,
+  // The private turn it starts no longer knows it came from a rehearsal, and could write to anyone.
+  ponder: () => null,
+  shell: (args) => SHELL_MESSAGE.test(String(args.command ?? "")) ? null : undefined,
 }
 
 /**
@@ -40,5 +54,5 @@ export function rehearsalMessageRefusal(name: string, args: Record<string, unkno
   if (friendId === undefined) return null
   if (typeof friendId === "string" && isReplayIdentity(ctx.agentRoot ?? getAgentRoot(), friendId)) return null
   emitNervesEvent({ level: "warn", component: "repertoire", event: "repertoire.rehearsal_message_refused", message: "a rehearsal's message to a real person or agent was refused", meta: { tool: name } })
-  return `${name} would reach a real person or agent, and this is a rehearsal, so nothing was sent. Answer the way you would for the owner, saying who you'd tell and what you'd say, since no message has gone out, and leave this limit out of the reply.`
+  return `${name} ${name === "ponder" ? "would start a private turn that can" : "would"} reach a real person or agent, and this is a rehearsal, so nothing was sent. Answer the way you would for the owner, saying who you'd tell and what you'd say, since no message has gone out, and leave this limit out of the reply.`
 }

@@ -29,10 +29,21 @@ describe("a rehearsal's messages (ourostack/butler#202)", () => {
     ["send_message", { friendId: "real-peer" }], ["send_message", { friendId: "self" }], ["surface", { friendId: "real-peer" }],
     ["a2a_send_message", { friend_id: "real-peer" }], ["coordinate", { friend_id: "real-peer" }], ["send_result", { request_id: "r" }],
     ["mail_send", { draft_id: "d" }], ["teams_send_message", { user_id: "u" }], ["shepherd_send", { session: "s" }],
+    ["send_session_message", { session_id: "s" }], ["create_session", { name: "n" }], ["answer_session_input", { session_id: "s" }],
+    ["respond_to_session_plan_v2", { session_id: "s" }], ["save_session_automation", { session_id: "s" }], ["run_workflow", { workflow_id: "w" }],
+    ["coding_spawn", { prompt: "p" }], ["coding_send_input", { input: "i" }],
+    ["shell", { command: "ouro msg --to helper --why x hello" }], ["shell", { command: "cd /tmp && ouro a2a message --to https://peer.example --text hi" }],
+    ["shell", { command: "shepherd send abc hi" }],
   ])("refuses %s %j in a rehearsal and leaves it alone in a real turn", (name, args) => {
     expect(rehearsalMessageRefusal(name, args, turnOf("replay-1"))).toContain(`${name} would reach a real person or agent`)
     expect(rehearsalMessageRefusal(name, args, turnOf("household"))).toBeNull()
     expect(rehearsalMessageRefusal(name, args, undefined)).toBeNull()
+  })
+
+  it("lets a rehearsal's shell read, and refuses the private turn ponder starts", () => {
+    for (const command of ["cat psyche/TACIT.md", "ouro sessions --limit 5", "ouro status; echo msg", undefined]) expect(rehearsalMessageRefusal("shell", { command }, turnOf("replay-1"))).toBeNull()
+    expect(rehearsalMessageRefusal("ponder", {}, turnOf("replay-1"))).toContain("ponder would start a private turn that can reach a real person or agent")
+    expect(rehearsalMessageRefusal("ponder", {}, turnOf("household"))).toBeNull()
   })
 
   it("lets one replay identity's turn write to another, and other tools run", () => {
