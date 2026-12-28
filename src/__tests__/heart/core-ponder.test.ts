@@ -1170,6 +1170,25 @@ describe("ponder packets in runAgent", () => {
     expectNoPonderWake()
   })
 
+  it("doesn't point a send_message(self) at ponder in a turn that has none", async () => {
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
+      { index: 0, id: "self_note", function: { name: "send_message", arguments: '{"friendId":"self","channel":"inner","key":"dialog","content":"paint"}' } },
+    ])]))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("Blue would suit it.")))
+    const execTool = vi.fn().mockResolvedValue("queued")
+
+    const result = await runAgent([{ role: "user", content: "Think about the paint and report back." }], makeCallbacks(), "mcp", undefined, {
+      execTool,
+      toolContext: { currentSession: { friendId: "sam", channel: "mcp", key: "session" }, allowedEngineTools: ["settle"] } as any,
+    })
+
+    const refusal = mockCreate.mock.calls[1][0].messages.find((message: any) => message.tool_call_id === "self_note").content
+    expect(refusal).toContain("nothing is queued")
+    expect(refusal).not.toContain("ponder")
+    expect(execTool).not.toHaveBeenCalled()
+    expect(result.completion?.answer).toBe("Blue would suit it.")
+  })
+
   it("rejects legacy send_message(self) for private-return requests so ponder owns the contract", async () => {
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
       { index: 0, id: "companion_before_private_rejection", function: { name: "read_file", arguments: '{"path":"safe.txt"}' } },

@@ -1,0 +1,1 @@
+Someone allowed in with fewer tools now gets an answer while the agent has private work pending. Before, the agent was told to think privately first, which it can't do in their chat, so it tried until it ran out of steps and they got only "I hit my step limit". The agent is no longer told to think privately in a chat where it can't.
