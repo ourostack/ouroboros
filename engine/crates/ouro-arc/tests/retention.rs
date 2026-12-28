@@ -86,8 +86,12 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
         Message::user_text("check").with_id(format!("turn:{key}")),
         Message::assistant(vec![
             ContentBlock::tool_use("a", "read_file", json!({"path":"fixture"})),
-            ContentBlock::tool_use("c", "shell", json!({"command":"make","repeatable":true})),
-            ContentBlock::tool_use("e", "shell", json!({"command":"post hello"})),
+            ContentBlock::tool_use("c", "grep", json!({"pattern":"fixture"})),
+            ContentBlock::tool_use(
+                "e",
+                "shell",
+                json!({"command":"post --key 1 hello","repeatable":true}),
+            ),
             ContentBlock::tool_use("d", "post__reply", json!({"text":"hello"})),
         ]),
         Message::user(vec![
