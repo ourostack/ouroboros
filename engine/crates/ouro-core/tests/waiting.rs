@@ -395,6 +395,8 @@ struct Look {
     history: Vec<Message>,
     steps: Vec<Result<Vec<ModelEvent>, ModelError>>,
     step_budget: Option<u32>,
+    /// The model call during which they write again.
+    wrote_again: Option<usize>,
 }
 
 impl Look {
@@ -404,20 +406,29 @@ impl Look {
             history: Vec::new(),
             steps,
             step_budget: None,
+            wrote_again: None,
         }
     }
 
     /// Its final text, history, the calls that ran and what streamed.
     fn run(self) -> (String, Vec<Message>, Vec<String>, String) {
-        struct Script(Mutex<VecDeque<Result<Vec<ModelEvent>, ModelError>>>);
+        struct Script {
+            steps: Mutex<VecDeque<Result<Vec<ModelEvent>, ModelError>>>,
+            until: Mutex<Option<usize>>,
+        }
         impl ModelExecutor for Script {
             fn complete(
                 &self,
                 _: &ModelRequest,
-                _: &CancelToken,
+                turn: &CancelToken,
             ) -> Result<ModelStream, ModelError> {
+                let mut until = self.until.lock().unwrap();
+                if *until == Some(0) {
+                    turn.steer_said("and milk?", Vec::new(), 1);
+                }
+                *until = until.and_then(|n| n.checked_sub(1));
                 let events = self
-                    .0
+                    .steps
                     .lock()
                     .unwrap()
                     .pop_front()
@@ -425,7 +436,10 @@ impl Look {
                 Ok(Box::new(events.into_iter().map(Ok)))
             }
         }
-        let model = Script(Mutex::new(self.steps.into()));
+        let model = Script {
+            steps: Mutex::new(self.steps.into()),
+            until: Mutex::new(self.wrote_again),
+        };
         let tools = Tools::default();
         let clock = ManualClock::new(0);
         let (hooks, policy, approvals, sink) = (
@@ -606,6 +620,24 @@ fn a_finished_reply_does_not_wait_for_an_approval() {
     let (text, _, ran, _) = Look::new(steps).run();
     assert_eq!(text, "Lovely.\n\nShall I pay Marek?");
     assert!(ran.is_empty());
+}
+
+#[test]
+fn someone_who_writes_again_gets_the_finished_reply_first() {
+    let save = || calls("", &[("p", "track_promise", json!({"words": "milk"}))]);
+    // While it wrote the reply, and while it looked: the look has its one step either way.
+    for wrote_again in [0, 1] {
+        let mut look = Look::new(vec![Ok(says("The van is back at 10.")), Ok(save())]);
+        look.wrote_again = Some(wrote_again);
+        let (text, history, ..) = look.run();
+        assert_eq!(text, "The van is back at 10.");
+        // Unread, so the host gives it a turn of its own.
+        assert!(!history.iter().any(|m| m.text().contains("and milk?")));
+    }
+    let failed = Err(ModelError::Invalid("down".into()));
+    let mut look = Look::new(vec![Ok(says("The van is back at 10.")), failed]);
+    look.wrote_again = Some(0);
+    assert_eq!(look.run().0, "The van is back at 10.");
 }
 
 #[test]

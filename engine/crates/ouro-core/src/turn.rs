@@ -5895,13 +5895,12 @@ fn drive(
         Ok(TurnOutcome::LoopBroken { reason, .. }) => reason.to_string(),
         _ => return outcome,
     };
-    // Someone who wrote again since the look is still owed an answer, so the turn is recovered.
+    // Someone it read since the look is still owed an answer, so the turn is recovered. A held
+    // reply goes out before any such message is read.
     let unread = |theirs: TheirWords<'_>| !theirs(history).is_empty();
-    if last_look(history, |_, _| ()).is_none() || dctx.observer.their_words.is_some_and(unread) {
-        return outcome;
-    }
     let text = match held_reply(history) {
         Some(text) => text,
+        None if dctx.observer.their_words.is_some_and(unread) => return outcome,
         None if rested_anyway(deps, cfg, history, dctx, &mut breaker)? => {
             crate::SILENT_REPLY.into()
         }
@@ -6005,6 +6004,19 @@ fn drive_steps(
         if deps.cancel.is_cancelled() {
             return Ok(TurnOutcome::Cancelled);
         }
+        // Someone who wrote again gets the finished reply first, and then a turn of their own, so
+        // nothing new is read while a reply is held. The look still has its one step.
+        let looking = history.last().is_some_and(|m| has_text(m, LOOK_AGAIN));
+        if let Some(reply) = &held
+            && !looking
+            && deps.cancel.has_steering()
+        {
+            return Ok(TurnOutcome::Completed {
+                text: reply.clone(),
+                steps: breaker.steps(),
+                usage: *usage,
+            });
+        }
         let now_ms = deps.clock.now_ms();
         if cfg.deadline_ms.is_some_and(|d| now_ms >= d) {
             return Ok(TurnOutcome::TimedOut { usage: *usage });
@@ -6018,7 +6030,9 @@ fn drive_steps(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
-        deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        if held.is_none() {
+            deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        }
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
@@ -6315,7 +6329,9 @@ fn drive_steps(
                     dctx.ownership_fence,
                 )?;
                 return Ok(TurnOutcome::Completed {
-                    text: finished_reply(history).unwrap_or_else(|| crate::SILENT_REPLY.into()),
+                    text: finished_reply(history)
+                        .or_else(|| held_reply(history))
+                        .unwrap_or_else(|| crate::SILENT_REPLY.into()),
                     steps: breaker.steps(),
                     usage: *usage,
                 });
@@ -6649,8 +6665,8 @@ const LOOK_FIRST: &str = "read this first. If nothing is missing, call rest agai
 
 /// Why a call that needs a person's yes doesn't run while a finished reply waits for the look.
 const REPLY_FIRST: &str = "this needs a person's approval and your finished reply would wait for \
-                           it, so it didn't run. Ask them for it in your reply, and call it once \
-                           they answer";
+                           it, so it didn't run. Say so in your reply, and call it again next \
+                           turn, which asks for the approval";
 
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
