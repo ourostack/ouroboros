@@ -186,6 +186,15 @@ impl Table {
         moment: &str,
         play: &dyn Fn(&str, &str, Model) -> Result<Round, String>,
     ) {
+        self.live_rounds(moment, None, play);
+    }
+
+    pub fn live_rounds(
+        &mut self,
+        moment: &str,
+        missing: Option<usize>,
+        play: &dyn Fn(&str, &str, Model) -> Result<Round, String>,
+    ) {
         let ctx = BuildContext {
             transport: Arc::new(UreqTransport::new(&TransportConfig::default())),
             clock: Arc::new(SystemClock),
@@ -193,7 +202,7 @@ impl Table {
         };
         let targets = std::mem::take(&mut self.targets);
         for target in &targets {
-            for _ in 0..self.rounds {
+            for _ in 0..missing.unwrap_or(self.rounds) {
                 self.round(moment, &target.model, &|| {
                     let model = build_executor(live::settings(target)?, &ctx);
                     play(&target.provider, &target.model, model)

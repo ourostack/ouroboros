@@ -16,10 +16,10 @@ on:
         options: [tools, wording-check, wording, opening]
         default: tools
       cases:
-        description: "Numbered wording cases, comma-separated or all"
+        description: "Numbered cases, comma-separated, all, or ungraded (only missing baseline rows)"
         default: all
       arm:
-        description: "before, combined, or remove:<source line of wake.inc>"
+        description: "before, combined, without:<case number> for trial notes, or remove:<wake.inc line>"
         default: before
       rounds:
         description: "How many times each model meets each moment"
