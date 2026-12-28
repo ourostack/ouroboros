@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
+/// Where a cancelled watch's answer has the matched lines no turn has had.
+const UNSENT_LINES: &str = "unsent_lines";
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -580,6 +582,15 @@ impl ScheduleTools {
                     if let Some((_, runs, _)) = theirs {
                         monitor["done"] = json!(runs.map(|runs| !runs));
                     }
+                    // What the job printed is for turns with the watch's trust, as in a cancel's
+                    // answer.
+                    if ctx.trust.is_guest()
+                        && resolve_task_trust(&task) > ctx.trust
+                        && let Some(fields) = monitor.as_object_mut()
+                    {
+                        fields.remove("matched");
+                        fields.remove("wake");
+                    }
                     monitor
                 }),
             }));
@@ -869,6 +880,8 @@ impl ScheduleTools {
             return Ok(self.scrub(&done));
         }
         let mut job = None;
+        let mut unsent = None;
+        let mut runs_here = false;
         if let Some(monitor) = monitor {
             // One that ended by itself may still have its wake to run.
             let how = if monitor.done || monitor.ended.is_some() {
@@ -884,24 +897,52 @@ impl ScheduleTools {
                         .to_string()
                 })?;
                 let watch = copies.watch(&by, id, task.body.created_at_ms);
-                job = Some(if watch.runs == Some(false) {
-                    format!("had already ended on {}", watch.on)
-                } else if task.body.status == "cancelled" && watch.runs.is_none() {
+                job = Some(if task.body.status == "cancelled" && watch.runs.is_none() {
                     format!("may still be running on {}", watch.on)
                 } else {
-                    let done =
-                        copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel)?;
-                    done["job"].as_str().unwrap_or_default().to_string()
+                    match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
+                        Ok(done) => {
+                            unsent = done.get(UNSENT_LINES).cloned();
+                            done["job"].as_str().unwrap_or_default().to_string()
+                        }
+                        // It is over there, as after a cancel whose answer was lost, but may
+                        // still keep lines no turn has had.
+                        Err(e) if watch.runs == Some(false) => {
+                            let why = e.split_once(". ").map_or(e.as_str(), |(_, why)| why);
+                            format!("had already ended on {}. {why}", watch.on)
+                        }
+                        Err(e) => return Err(e),
+                    }
                 });
+            } else {
+                runs_here = true;
             }
         }
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
-        let task = self
+        let (was, task) = self
             .store
-            .cancel_scheduled_task(id)
+            .cancel_scheduled_task_from(id)
             .map_err(|e| e.to_string())?;
+        if let Some(jobs) = self.jobs.as_deref().filter(|_| runs_here) {
+            let root = self.bundle_root.as_deref();
+            let now_ms = self.clock.now_ms();
+            let lines = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms);
+            let runs_with = resolve_task_trust(&was);
+            if ctx.trust.is_guest() && runs_with > ctx.trust && !lines.is_empty() {
+                unsent = Some(json!(format!(
+                    "{} matched lines no turn has had. This watch runs with {} trust, more than \
+                     this {}-trust turn has, so they can't be shown here; a turn with that trust \
+                     gets them by cancelling it again.",
+                    lines.len(),
+                    crate::format_trust(runs_with),
+                    crate::format_trust(ctx.trust)
+                )));
+            } else if !lines.is_empty() {
+                unsent = Some(json!(lines));
+            }
+        }
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -917,6 +958,9 @@ impl ScheduleTools {
             if let Some(on) = others.find(|o| task.machine_id.as_ref() == Some(&o.machine)) {
                 payload["machine"] = json!(on.name);
             }
+        }
+        if let Some(unsent) = unsent {
+            payload[UNSENT_LINES] = unsent;
         }
         Ok(self.scrub(&payload))
     }
@@ -1237,7 +1281,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it, and `unsent_lines` in the answer has the matched lines (the latest 1,000) that hadn't reached a turn yet: act on them, because nothing will wake you for them. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
