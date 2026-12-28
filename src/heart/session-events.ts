@@ -1399,6 +1399,8 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
   let lastActivityAt: string | null = null
   let unansweredInboundCount = 0
   let currentInbound: SessionEvent | undefined
+  let telegramRequest: string | undefined
+  const pendingTelegram = new Set<string>()
 
   for (const [index, event] of events.entries()) {
     if (event.role === "system") continue
@@ -1407,7 +1409,9 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     if (event.role === "user") {
       lastInboundAt = at
       currentInbound = event
-      unansweredInboundCount++
+      telegramRequest = event.relations.references.find((ref) => ref.startsWith("telegram-inbound:"))
+      if (telegramRequest) pendingTelegram.add(telegramRequest)
+      else unansweredInboundCount++
     }
     if (event.role !== "assistant") continue
     // A notice restarts the quiet period without answering a waiting sender.
@@ -1418,7 +1422,9 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     const response = event.toolCalls.length ? terminalResponse(event, events[index + 1]) : null
     if (response === "silent") {
       // Silence handles this message only. It cannot answer an earlier request.
-      if (currentInbound) unansweredInboundCount--
+      if (telegramRequest) pendingTelegram.delete(telegramRequest)
+      else if (currentInbound) unansweredInboundCount--
+      telegramRequest = undefined
       currentInbound = undefined
       continue
     }
@@ -1431,19 +1437,29 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     // acknowledgment proves delivery. Only a confirmed request can leave the waiting list.
     const inbound = currentInbound?.provenance.inbound
     const a2a = inbound?.messageId.startsWith("a2a:")
-    const telegram = currentInbound?.relations.references.find((ref) => ref.startsWith("telegram-inbound:"))
     if (response === "prepared" && !a2a) continue
     if (a2a && !inbound?.answered) continue
-    // An unasked Telegram notice also has an artifact. Only a grounded answer names the request it answered.
-    if (event.provenance.captureKind === "synthetic" && (!currentInbound
-      || (telegram && !event.relations.references.includes(`answer:${telegram}`)))) {
+    // A recovered reply can arrive after another request. A notice also has an artifact, but no answer binding.
+    const synthetic = event.provenance.captureKind === "synthetic"
+    const answerTo = synthetic
+      ? event.relations.references.find((ref) => ref.startsWith("answer:telegram-inbound:"))?.slice("answer:".length)
+      : telegramRequest
+    if (answerTo) {
+      if (!event.relations.references.some((ref) => ref.startsWith("telegram-artifact:")) || !pendingTelegram.delete(answerTo)) continue
+      lastOutboundAt = lastReplyAt = at
+      if (answerTo === telegramRequest) {
+        currentInbound = undefined
+        telegramRequest = undefined
+      }
+      continue
+    }
+    if (synthetic && (!currentInbound || telegramRequest)) {
       lastOutboundAt = at
       continue
     }
-    if (telegram && !event.relations.references.some((ref) => ref.startsWith("telegram-artifact:"))) continue
     lastOutboundAt = at
     lastReplyAt = at
-    unansweredInboundCount = a2a || telegram ? unansweredInboundCount - 1 : 0
+    unansweredInboundCount = a2a ? unansweredInboundCount - 1 : 0
     currentInbound = undefined
   }
 
@@ -1452,7 +1468,7 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     lastOutboundAt,
     lastReplyAt,
     lastActivityAt,
-    unansweredInboundCount,
+    unansweredInboundCount: unansweredInboundCount + pendingTelegram.size,
   }
 }
 

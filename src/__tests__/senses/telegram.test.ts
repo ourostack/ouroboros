@@ -1309,6 +1309,33 @@ describe("Telegram sense", () => {
     expect(deriveSessionChronology(events).unansweredInboundCount).toBe(0)
   })
 
+  it("does not count a recovered fragment as the whole grounded answer", async () => {
+    const api = deliveryApi({ message_id: 71 }, new Error("second chunk failed"))
+    const f = fixture({ agentName: "caretaker", api })
+    const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
+    const target = { kind: "approved_relationship" as const, friendId: `telegram-user:${subject}`, sessionKey: `telegram:${subject}` }
+    const file = getSenseSessionPath("caretaker", target.friendId, "telegram", target.sessionKey, f.agentRoot)
+    const reference = inboundReference(24, "25")
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ version: 2, projection: {}, events: [
+      { role: "user", content: "what's up?", relations: { references: [reference] } },
+    ] }))
+    const store = new FileTelegramEffectJournal(path.join(f.agentRoot, "state", "telegram", "effects"))
+    const prepared = prepareTelegramEffect(store, {
+      idempotencyKey: `turn:${subject}:24:delivery:0`, target, authorClass: "butler",
+      effect: { kind: "text", text: "x".repeat(7_000), groundedReplyTo: reference },
+      authorization: { allowed: true, receiptId: "test", expiresAt: "2099-01-01T00:00:00.000Z", transport: { chatId: "42" } },
+    })
+    try {
+      await f.app.run()
+      expect(sent(api.request)).toHaveLength(2)
+      expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+      expect(store.read(prepared.id).parts.map((part) => part.state)).toEqual(["accepted", "indeterminate"])
+    } finally {
+      store.close()
+    }
+  })
+
   it("records partial chunk delivery as an error without sending a duplicate fallback", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-partial-receipt-"))
     const api = deliveryApi({ message_id: 71 }, new Error("second chunk failed"))

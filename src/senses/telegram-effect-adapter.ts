@@ -892,6 +892,8 @@ export async function recordTelegramEffectsInSession(input: {
     for (const artifact of input.artifacts) {
       const unrecorded = artifact.parts.filter((part) => part.state === "accepted")
       if (unrecorded.length === 0) continue
+      // The outbox can recover a prefix of a split answer. Keep it there until the whole answer arrives.
+      if (artifact.effect.kind === "text" && artifact.effect.groundedReplyTo && unrecorded.length !== artifact.parts.length) continue
       if (isTransportOnlyControl(artifact)) {
         recordings.push({ artifact, eventIds: [] })
         continue
