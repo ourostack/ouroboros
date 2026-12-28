@@ -1374,11 +1374,17 @@ fn from_word_start(snip: &str, body: &str) -> String {
     let whole = || {
         let cut = snip.strip_prefix("...")?;
         let start = body.find(cut.strip_suffix("...").unwrap_or(cut))?;
-        let word = body[..start]
+        let last = |text: &str, ends: fn(char) -> bool| {
+            text.rfind(ends).map_or(0, |at| {
+                at + text[at..].chars().next().map_or(0, char::len_utf8)
+            })
+        };
+        let run = &body[last(&body[..start], char::is_whitespace)..start];
+        let word = match run.rfind("://") {
+            Some(at) => &run[last(&run[..at], |c| !c.is_ascii_alphanumeric())..],
             // Chinese and Japanese put no spaces between words, so a word there could be a page.
-            .rsplit(|c: char| !c.is_ascii_graphic())
-            .next()
-            .unwrap_or_default();
+            None => &run[last(run, |c| !c.is_ascii_graphic())..],
+        };
         Some(format!("...{word}{cut}"))
     };
     whole().unwrap_or_else(|| snip.to_string())
@@ -1782,6 +1788,15 @@ mod tests {
         );
         assert_eq!(from_word_start("note: see...", body), "note: see...");
         assert_eq!(from_word_start("...晚餐", "我们今天一起吃晚餐"), "...晚餐");
+
+        for page in [
+            "https://plans.example/équipe/s/",
+            "https://plans.example/会议/s/",
+        ] {
+            let body = format!("计划在这里（{page}abc 晚餐");
+            let whole = format!("...{page}abc 晚餐");
+            assert_eq!(from_word_start("...s/abc 晚餐", &body), whole);
+        }
 
         let (_dir, store) = temp_store();
         let words: Vec<String> = (0..60).map(|n| format!("word{n}")).collect();
