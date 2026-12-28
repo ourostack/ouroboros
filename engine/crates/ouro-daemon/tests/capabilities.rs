@@ -531,6 +531,14 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
         PolicyDecision::RequireApproval
     );
 
+    // A friend hears only of the call the owner can approve; anyone below hears of no server.
+    let offered = |trust| -> Vec<String> {
+        let tools = ouro_core::exec::offered_tools(&mcp, trust);
+        tools.into_iter().map(|d| d.name).collect()
+    };
+    assert_eq!(offered(Trust::Friend), ["mcp__payments__browser_tabs"]);
+    assert!(offered(Trust::Acquaintance).is_empty());
+
     // Even for `readOnlyHint: true` (Effect::Read), `McpClientTools::execute` keeps
     // its trust gate so Stranger cannot invoke MCP tools.
     let stranger_health = mcp.execute(&call("mcp__browser__health"), &tool_ctx(Trust::Stranger));

@@ -676,7 +676,18 @@ struct BundleVersion {
     /// The agent's instructions, then its skills. The same on every turn until a skill changes,
     /// so it stays in the cached prefix.
     instructions: OnceLock<String>,
+    /// The same for a guest's turn, which isn't told of Desk.
+    guest_instructions: OnceLock<String>,
     next: OnceLock<Box<BundleVersion>>,
+}
+
+/// The agent's own `instructions` say how to use Desk, whose tools a guest's turn doesn't have.
+fn instructions_for(instructions: &str, trust: Trust) -> &str {
+    if trust.is_guest() {
+        STATIC_INSTRUCTIONS
+    } else {
+        instructions
+    }
 }
 
 impl BundleVersion {
@@ -686,6 +697,7 @@ impl BundleVersion {
             extensions,
             skill_tools: OnceLock::new(),
             instructions: OnceLock::new(),
+            guest_instructions: OnceLock::new(),
             next: OnceLock::new(),
         }
     }
@@ -705,9 +717,15 @@ impl BundleVersion {
         Arc::clone(tools)
     }
 
-    /// `instructions`, then what the agent's skills are and when each is for.
-    fn instructions(&self, instructions: &str) -> &str {
-        self.instructions.get_or_init(|| {
+    /// [`instructions_for`] a turn at `trust`, then what the agent's skills are and when each is for.
+    fn instructions(&self, instructions: &str, trust: Trust) -> &str {
+        let kept = if trust.is_guest() {
+            &self.guest_instructions
+        } else {
+            &self.instructions
+        };
+        let instructions = instructions_for(instructions, trust);
+        kept.get_or_init(|| {
             [instructions, &self.extensions.skills.for_prompt()]
                 .join("\n\n")
                 .trim_end()
@@ -6021,7 +6039,7 @@ impl Daemon {
         let version = self.versions.latest();
         ouro_mind::PromptInput::new(
             &version.bundle,
-            version.instructions(&self.instructions),
+            version.instructions(&self.instructions, cfg.trust),
             Vec::new(),
             &[],
             self.budget(&cfg.model),
@@ -6069,7 +6087,10 @@ impl Daemon {
             .psyche_for(trust)
             .map(|f| (format!("psyche/{}", f.name), f.content.len()))
             .collect();
-        sections.push(("instructions".into(), self.instructions.len()));
+        sections.push((
+            "instructions".into(),
+            instructions_for(&self.instructions, trust).len(),
+        ));
         sections.push(("skills".into(), self.extensions().skills.for_prompt().len()));
         sections.push((
             "turn-context".into(),
