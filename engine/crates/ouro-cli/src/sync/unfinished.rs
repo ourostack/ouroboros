@@ -22,7 +22,6 @@ use super::{FILE_LIMIT, Repo};
 const QUIET_MS: u64 = 30 * 60 * 1000;
 
 const REFS: &str = "refs/ouro/unfinished/";
-const INDEX: &str = "state/bundle-sync-index";
 
 const SCRIPTS: [&str; 20] = [
     "bash", "cjs", "command", "cts", "fish", "js", "jsx", "ksh", "lua", "mjs", "mts", "php", "pl",
@@ -176,14 +175,17 @@ impl Repo<'_> {
         let machine = self.to.machine.as_deref();
         let machine = machine.ok_or("this machine has no id yet")?;
         let head = self.git(&["rev-parse", "--verify", "HEAD"])?;
-        // Its own index: the bundle's says what the agent staged.
-        let index = self.root.join(INDEX);
+        // Its own index: the bundle's says what the agent staged. In a new folder each time, since
+        // a git that was killed leaves a lock beside the index, and that would stop every later one.
+        let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
+        // `canonicalize` gives a `\\?\` path on Windows, where git can't write.
+        let index = std::path::absolute(scratch.path().join("index")).map_err(|e| e.to_string())?;
         let aside = Repo {
             root: self.root,
             to: self.to,
             stopped: self.stopped,
             email: self.email.clone(),
-            index: Some(index.clone()),
+            index: Some(index),
             unfinished: self.unfinished,
         };
         let held = self.unfinished.borrow();
@@ -192,9 +194,7 @@ impl Repo<'_> {
         let tree = aside
             .whole(&["read-tree", &head])
             .and_then(|()| aside.whole(&add))
-            .and_then(|()| aside.git(&["write-tree"]));
-        let _ = fs::remove_file(index);
-        let tree = tree?;
+            .and_then(|()| aside.git(&["write-tree"]))?;
         // The same work may be there already.
         if let Some(there) = there {
             let (its_tree, its_parent) = (format!("{there}^{{tree}}"), format!("{there}^"));
