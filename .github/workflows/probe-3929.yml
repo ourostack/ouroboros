@@ -1,0 +1,49 @@
+name: Foreground stop fixtures (3929)
+on:
+  push:
+    branches: [probe/3929-foreground-deadlines]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: 18a1f3b77a906575ee8b45473fb663d634ac8325
+          path: previous
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: 8dc14d9dff6cacaaeb6337752cb0265823f3a643
+          path: released
+          persist-credentials: false
+      - name: Put the same bounded fixtures on each released source tree
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = macOS ]; then
+            sw_vers
+            if ! test -x /opt/homebrew/bin/gtimeout && ! test -x /usr/local/bin/gtimeout; then
+              brew install coreutils
+            fi
+          fi
+          test -x /usr/bin/timeout || test -x /opt/homebrew/bin/gtimeout || test -x /usr/local/bin/gtimeout
+          for tree in previous released; do
+            git -C "$tree" rev-parse HEAD
+            cp engine/crates/ouro-sandbox/tests/{main,foreground}.rs "$tree/engine/crates/ouro-sandbox/tests/"
+          done
+      - name: v2-2.0.35
+        working-directory: previous/engine
+        run: cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
+      - name: v2-2.0.36
+        if: ${{ !cancelled() }}
+        working-directory: released/engine
+        run: cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
