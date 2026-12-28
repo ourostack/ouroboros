@@ -384,8 +384,9 @@ describe("edge-benchmark same-runner baseline", () => {
         const stack = bench.measureStacks(sides, {}, async (root: string) => ({ idle: reading(root === side ? left.shift()! : 1), stack: {}, turn: {} }))
         await expect(stack).rejects.toThrow(said(`${name} stack`, counts))
       }
-      expect(() => bench.idleMemory("current daemon", counts.map(reading), "linux")).toThrow(said("current daemon", counts))
-      expect(bench.idleMemory("current daemon", counts.map(reading), "darwin").processes).toBe(counts[0])
+      for (const platform of ["linux", "darwin"]) {
+        expect(() => bench.idleMemory("current daemon", counts.map(reading), platform)).toThrow(said("current daemon", counts))
+      }
     }
   })
 
