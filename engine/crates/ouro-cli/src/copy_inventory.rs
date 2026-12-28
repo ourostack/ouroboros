@@ -5,9 +5,10 @@
 use crate::doctor_report::Line;
 use ouro_arc::format_iso8601_utc;
 use ouro_core::ouro_cli::shell_word;
+use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{local_host_id, local_machine_id, read_local_machine_name};
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::copies::SILENT;
+use ouro_daemon::heart::copies::{CANT_FETCH, NO_KEY, SILENT};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, heart::launchd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -247,10 +248,9 @@ impl Start {
             if !old.copy_id.is_empty() {
                 record.copy_id = old.copy_id;
             }
-            if old.stopped_ms.is_none() {
-                record.note_problem = old.note_problem;
-                record.failed_since_ms = old.failed_since_ms;
-            }
+            // A stop doesn't mend what kept its notes from going out: its next note tells.
+            record.note_problem = old.note_problem;
+            record.failed_since_ms = old.failed_since_ms;
         }
         record.sharing = shared::shares(&record);
         // The last start's stop, which may be damaged.
@@ -380,7 +380,7 @@ impl Running {
         let heard = self.heard();
         if !due
             && !heard
-            && (pending || self.start.note_problem.as_deref() == problem.map(|(why, _)| why))
+            && (pending || self.start.note_problem.as_ref() == problem.as_ref().map(|(why, _)| why))
         {
             return;
         }
@@ -392,9 +392,10 @@ impl Running {
             self.start.last_seen_ms = now;
         }
         if !pending {
-            self.start.note_problem = problem.map(|(why, _)| why.into());
-            self.start.failed_since_ms =
-                problem.map(|(_, at)| self.start.failed_since_ms.unwrap_or(at));
+            let since = self.start.failed_since_ms;
+            log_notes(daemon, now, since, problem.as_ref());
+            self.start.failed_since_ms = problem.as_ref().map(|(_, at)| since.unwrap_or(*at));
+            self.start.note_problem = problem.map(|(why, _)| why);
         }
         if let Err(e) = self.start.save() {
             eprintln!("could not update the local copy inventory: {e}");
@@ -413,6 +414,32 @@ impl Running {
             self.shared_ms = now;
             self.share();
         }
+    }
+}
+
+/// Logs that notes began to fail, or that they go out again: not each failed try, nor a restart in
+/// between, nor notes that were only switched off.
+fn log_notes(daemon: &Daemon, now: u64, failed_since: Option<u64>, is: Option<&(String, u64)>) {
+    let works = || daemon.copies().is_some_and(|copies| copies.has_published());
+    let event = match (failed_since, is) {
+        (None, Some((why, _))) => TelemetryEvent::new("copies", "notes_failing", Level::Warn, now)
+            .attr("error", why.as_str()),
+        (Some(since), None) if works() => {
+            TelemetryEvent::new("copies", "notes_working_again", Level::Info, now)
+                .attr("failed_s", now.saturating_sub(since) / 1_000)
+        }
+        _ => return,
+    };
+    EchoSink::stderr(daemon.telemetry_sink(), Level::Info).emit(event);
+}
+
+/// The same for a copy that can't keep a record, so its log is the only place that says.
+pub(crate) fn log_unkept(daemon: &Daemon, failed_since: &mut Option<u64>) {
+    let problem = daemon.copies().and_then(|copies| copies.note_problem());
+    if problem.is_some() != failed_since.is_some() {
+        let now = daemon.clock().now_ms();
+        log_notes(daemon, now, *failed_since, problem.as_ref());
+        *failed_since = problem.map(|(_, at)| at);
     }
 }
 
@@ -512,6 +539,7 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
             {
                 row["sync_failed_since_ms"] = sync["failed_since_ms"].clone();
             }
+            row["running"] = json!(may_run(record.pid));
             row["stop"] = json!(format!(
                 "ouro-v2 down --bundle {}",
                 shell_word(&record.bundle.to_string_lossy())
@@ -528,12 +556,49 @@ pub(crate) fn add(data: &mut Value, daemon: &Daemon, now: u64) {
     if let Err(e) = records(&daemon.bundle().agent.name, now, &mut local) {
         data["inventory_error"] = json!(e.to_string());
     }
+    let root = daemon.bundle().root().canonicalize();
+    for copy in &mut local {
+        copy["here"] = json!(
+            root.as_ref()
+                .is_ok_and(|root| copy["bundle"] == json!(root))
+        );
+    }
     data["local_copies"] = Value::Array(local);
     if data["test_copy"] != true {
         shared::add(data, daemon.bundle().root(), now);
     }
     if lines(data).iter().any(|line| !line.ok) {
         data["ok"] = json!(false);
+    }
+}
+
+/// What keeps this running copy and the others from hearing each other, and since when, unless it
+/// was stopped.
+pub(crate) fn note_fault(copy: &Value) -> Option<(&str, String)> {
+    let why = copy["note_problem"]
+        .as_str()
+        .filter(|_| copy["stopped_ms"].is_null())?;
+    let since = format_iso8601_utc(copy["failed_since_ms"].as_u64()?);
+    Some(match why.split_once(": ") {
+        Some((what, said)) => (why, format!("{what} since {since}: {said}")),
+        None => (why, format!("{why} since {since}")),
+    })
+}
+
+/// This bundle's own row of the local copies.
+pub(crate) fn own(data: &Value) -> Option<&Value> {
+    let mut local = data["local_copies"].as_array()?.iter();
+    local.find(|copy| copy["here"] == true)
+}
+
+/// How to have notes that fail for `why` go again, on a copy that runs.
+pub(crate) fn note_fix(why: &str) -> &'static str {
+    if why.starts_with(NO_KEY) {
+        crate::doctor_report::COPIES_KEY_FIX
+    } else if why.starts_with(CANT_FETCH) {
+        crate::doctor_report::NOTES_FETCH_FIX
+    } else {
+        "fix what that message names, and the next note goes out by itself. If the remote refuses it, have it let this machine push to `refs/ouro/copies/*`; pushing the bundle or a dry run can work while that is refused"
     }
 }
 
@@ -587,18 +652,21 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                     "check the sync line in `ouro-v2 doctor --bundle {path}`"
                 ));
             }
-            if let (Some(why), Some(at)) = (
-                copy["note_problem"].as_str(),
-                copy["failed_since_ms"].as_u64(),
-            ) {
+            // This copy's own is on the `copies` line, where there is one.
+            let said = copy["here"] == true && data["copies"].is_array();
+            if let Some((why, fault)) = note_fault(copy).filter(|_| !said) {
                 line.ok = false;
                 line.problem = Some("copy_notes_failed".into());
                 line.says.push_str(&format!(
-                    "; {why} since {}. It may miss other copies' work or answer twice",
-                    format_iso8601_utc(at)
+                    "; {fault}. It may miss other copies' work or answer twice"
                 ));
                 line.actor = Some("agent-runnable".into());
-                line.fix = Some("check the copies key and the bundle's git remote, then run `ouro-v2 doctor` again".into());
+                line.fix = Some(if copy["running"] == true {
+                    note_fix(why).into()
+                } else {
+                    let path = shell_word(copy["bundle"].as_str().unwrap_or_default());
+                    format!("start it with `ouro-v2 up --bundle {path}`")
+                });
             }
             line.says
                 .push_str(&format!(". To stop this copy: `{stop}`"));

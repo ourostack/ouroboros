@@ -2080,6 +2080,17 @@ pub(crate) const SOON: Duration = Duration::from_secs(2);
 /// longer than one health check allows, and a person is told within a minute or so.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
+/// Whether the daemon of the bundle at `root` runs, however slow it is to answer.
+pub(crate) fn runs(root: &Path) -> bool {
+    read_descriptor(root).is_some_and(|desc| {
+        #[cfg(windows)]
+        if !desc.may_contact(root) {
+            return false;
+        }
+        still_runs(&desc)
+    })
+}
+
 /// [`live_client_for`] for a command that would do the daemon's work itself: `None` only when no
 /// daemon runs. One that runs and is slow is waited for, and an error if it stays silent.
 pub(crate) fn daemon_for(
@@ -2684,6 +2695,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 format!("could not register this copy: {e}"),
                 "check `~/.ouro-cli/copies` and the bundle's state folder; use a fresh clone for `--test-copy`".into()))),
         };
+        let mut unkept = None;
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
         if test_copy {
             let daemon = Arc::new(daemon);
@@ -2857,6 +2869,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             });
             if let Some(inventory) = inventory.as_mut() {
                 inventory.pulse(&daemon);
+            } else {
+                copy_inventory::log_unkept(&daemon, &mut unkept);
             }
             let _ = daemon.flush_snapshots_if_due();
         }

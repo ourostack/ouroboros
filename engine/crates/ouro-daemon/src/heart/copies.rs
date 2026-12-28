@@ -25,7 +25,7 @@
 use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
-use crate::heart::git::{address, git_in, run_until};
+use crate::heart::git::{address, git_in, reason, run_until};
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
@@ -485,8 +485,10 @@ struct State {
     unread: Unread,
     /// Since when the notes can't be read.
     blind_since: Option<u64>,
+    /// What git said of that last.
+    blind_why: String,
     /// Publishing can fail even when fetching succeeds. This is diagnostic only.
-    publish_failure: Option<(&'static str, u64)>,
+    publish_failure: Option<(String, u64)>,
     /// It has been logged that this copy acts all the same.
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
@@ -847,6 +849,8 @@ impl Copies {
         }
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
+        // `reason` reads what git says.
+        c.env("LC_ALL", "C");
         run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
     }
 
@@ -1052,24 +1056,30 @@ impl Copies {
         })
     }
 
-    /// Publishes this copy's note.
-    fn publish(&self, stopped: bool) -> Result<(), String> {
+    /// Publishes this copy's note, and keeps why when that fails.
+    fn publish(&self, stopped: bool) {
         let result = self.push_note(stopped);
         if !stopped {
-            let problem = result.as_ref().err().map(|_| {
+            self.unpublished(result.err().map(|why| {
                 if key(&self.place.bundle).is_none() {
-                    "no key to read or write notes"
+                    NO_KEY.into()
                 } else {
-                    "can't publish its note"
+                    format!("{CANT_PUBLISH}: {}", reason(&why))
                 }
-            });
-            let mut state = lock(&self.state);
-            let since = state
-                .publish_failure
-                .map_or_else(|| self.clock.now_ms(), |(_, at)| at);
-            state.publish_failure = problem.map(|why| (why, since));
+            }));
         }
-        result
+    }
+
+    /// Keeps why the last note didn't go out, with since when none has, or that it did.
+    fn unpublished(&self, why: Option<String>) {
+        // A push cut off because this copy stops says nothing of the remote.
+        if why.is_some() && self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let mut state = lock(&self.state);
+        let since = state.publish_failure.as_ref().map_or(now, |(_, at)| *at);
+        state.publish_failure = why.map(|why| (why, since));
     }
 
     fn push_note(&self, stopped: bool) -> Result<(), String> {
@@ -1196,6 +1206,10 @@ impl Copies {
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
+            state.blind_why = fetched
+                .as_ref()
+                .err()
+                .map_or_else(String::new, |why| reason(why));
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -1413,12 +1427,12 @@ impl Copies {
 
     /// What the local inventory can say without a successful note or a working remote.
     /// Nothing here decides whether to answer.
-    pub fn note_problem(&self) -> Option<(&'static str, u64)> {
+    pub fn note_problem(&self) -> Option<(String, u64)> {
         let state = lock(&self.state);
         let read = state
             .blind_since
-            .map(|at| ("can't fetch the other copies' notes", at));
-        match (state.publish_failure, read) {
+            .map(|at| (format!("{CANT_FETCH}: {}", state.blind_why), at));
+        match (state.publish_failure.clone(), read) {
             (Some((why, at)), Some((_, since))) => Some((why, at.min(since))),
             (publish, read) => publish.or(read),
         }
@@ -1721,7 +1735,7 @@ impl Copies {
         let reached = lock(&self.state).blind_since.is_none();
         if reached {
             self.stop.store(false, Ordering::SeqCst);
-            let _ = self.publish(true);
+            self.publish(true);
         }
     }
 
@@ -1732,12 +1746,10 @@ impl Copies {
         if first {
             if let Err(why) = self
                 .open()
-                .map_err(|_| "can't open the notes repository")
-                .and_then(|()| self.have_key().map_err(|_| "no key to read or write notes"))
+                .map_err(|why| format!("{CANT_PUBLISH}: {}", reason(&why)))
+                .and_then(|()| self.have_key().map_err(|_| NO_KEY.into()))
             {
-                lock(&self.state)
-                    .publish_failure
-                    .get_or_insert((why, self.clock.now_ms()));
+                self.unpublished(Some(why));
                 // So that doctor can say another copy is there.
                 let _ = self.read(&[]);
                 return;
@@ -1762,13 +1774,13 @@ impl Copies {
         };
         let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
         if first || news || due || !self.alone() {
-            let _ = self.publish(false);
+            self.publish(false);
         }
         let alone = self.alone();
         let _ = self.read(&connected);
         if alone && !self.alone() {
             // Company, new or back: it must hear what happened before it starts to act.
-            let _ = self.publish(false);
+            self.publish(false);
         }
     }
 
@@ -2053,6 +2065,12 @@ pub fn home_name<'a>(home: &str, machines: &'a [(String, String)]) -> Option<&'a
         .map(|(_, name)| name.as_str())
 }
 
+/// How [`Copies::note_problem`] starts: this machine has no key for the notes.
+pub const NO_KEY: &str = "no key to read or write notes";
+/// This copy's note doesn't go out. `: ` and the reason follow.
+pub const CANT_PUBLISH: &str = "can't publish its note";
+/// The others' notes can't be fetched. `: ` and the reason follow.
+pub const CANT_FETCH: &str = "can't fetch the other copies' notes";
 /// Another copy's note can't be read with this machine's key.
 pub const COPY_UNREADABLE: &str = "copy_unreadable";
 /// The other copies' notes can't be fetched from the bundle's remote.
