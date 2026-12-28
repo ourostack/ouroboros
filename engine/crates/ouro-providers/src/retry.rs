@@ -7,7 +7,7 @@
 use crate::failover::continuation_request;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    Alive, CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, Rng,
 };
 use ouro_core::message::ContentBlock;
@@ -365,6 +365,8 @@ impl Iterator for RetryingStream {
                     if self.released_tool {
                         return Some(Err(error));
                     }
+                    // The next try can be silent as long before its first words as the first one was.
+                    let _open = self.cancel.alive_while(Alive::ModelOpen);
                     if let Err(error) = self.wait(error).and_then(|()| self.open()) {
                         return Some(Err(error));
                     }
