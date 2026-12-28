@@ -158,6 +158,22 @@ describe("live queue pilot inspection", () => {
   }
 
   describe("five-entry pilot handoff", () => {
+    it("cannot reuse agreement after restarting with a different closing issue on the same head", () => {
+      const { state, selected } = pilot()
+      const fresh = fixture()
+      fresh.pulls[0].pull.closingIssuesReferences.nodes[0].number = 99
+      const restarted = inspectPilot(targets, fresh.read)
+      expect(restarted.originals[0].head).toBe(selected.originals[0].head)
+      state.current = structuredClone(restarted)
+      state.prepared = null
+      state.combined = null
+      const resume = () => advancePilot(restarted, { transaction: decide => decide(state) })
+      expect(resume().kind).toBe("blocked")
+      expect(restarted.selection).not.toBe(selected.selection)
+      for (const approval of state.approved) approval.selection = restarted.selection
+      expect(resume().kind).toBe("prepare-held")
+    })
+
     it("requires atomic observation, bound consent, a held candidate and one notice for each exact head", () => {
       const { run, state, selected, head, notices } = pilot()
       expect(advancePilot(selected, null)).toMatchObject({ kind: "blocked", reason: expect.stringMatching(/atomic/) })

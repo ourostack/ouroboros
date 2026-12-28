@@ -97,7 +97,7 @@ function inspectOne(read: Read, rules: ReturnType<typeof protections>, { number,
   if (p.commits.totalCount !== 1 || commit.authors.totalCount !== 1 || commit.parents.totalCount !== 1) {
     problems.push("need one single-author, non-merge commit")
   }
-  if (p.isInMergeQueue !== false || p.mergeQueueEntry !== null) problems.push("already queued or uncertain; preserve FIFO position")
+  if (p.isInMergeQueue !== false || p.mergeQueueEntry !== null) problems.push("already queued or uncertain; this inspection uses default FIFO order")
   else if (!p.autoMergeRequest?.enabledAt) problems.push("auto-merge is off")
   const url = `https://github.com/${repo}/pull/${number}`
   const status = read(["ouro-pr", "status", url])
@@ -129,11 +129,11 @@ export function inspectPilot(args: string[], read: Read) {
     const [number, head] = arg.split("@")
     return { number: Number(number), head }
   })
-  // Five: Slugger 12-28, first pilot only (#4403 comment 8139746796); documented, not the acceptance threshold.
+  // Five: tooling drain 12-28, scoped pre-queue inspection only; documented before the 10+ jump proposal (#4403 comment 8141708550).
   if (args.length !== 5 || selected.some(({ number, head }, i) =>
     !positive(number) || !sha.test(head) || args[i] !== `${number}@${head}`) ||
     new Set(selected.map(p => p.number)).size !== 5 || new Set(selected.map(p => p.head)).size !== 5) {
-    throw new Error("Supply five distinct pull requests as NUMBER@FULL_HEAD_SHA. No live apply option exists.")
+    throw new Error("Supply five distinct NUMBER@FULL_HEAD_SHA pairs for pre-queue inspection. No jump or live apply option exists.")
   }
   const rules = protections(read)
   const originals = selected.map(p => inspectOne(read, rules, p))
@@ -150,7 +150,7 @@ export function inspectPilot(args: string[], read: Read) {
   if (!isDeepStrictEqual(protections(read), rules)) throw new Error("main or its rules changed; repeat the inspection.")
   return {
     mode: "read-only", repository: repo, ...rules, originals,
-    selection: selectionKey(rules.base, selected),
+    selection: selectionKey(rules.base, originals),
     blockers: [
       "Each worker's agreement must name the exact PR and head; auto-merge is not that agreement.",
       "GitHub cannot enforce an atomic guard on every original head and wait through landing or conditional closure.",
@@ -159,13 +159,14 @@ export function inspectPilot(args: string[], read: Read) {
 }
 
 type Inspection = ReturnType<typeof inspectPilot>
-type Member = Pick<Inspection["originals"][number], "number" | "head" | "author" | "issues">
+type Member = Pick<ReturnType<typeof inspectOne>, "number" | "head" | "author" | "issues">
 type Evidence = { head: string; rollup: Rollup; runs: Runs }
 type Owner = { number: number; head: string; worker: string }
 type Prepared = { repository: string; number: number; head: string; base: string; members: Member[] }
 
-function selectionKey(base: string, members: { number: number; head: string }[]) {
-  return [repo, base, ...members.map(m => `${m.number}@${m.head}`)].join(":")
+function selectionKey(base: string, members: Member[]): string {
+  // Closing links can change without a push. Keep their association with each original.
+  return JSON.stringify([repo, base, members.map(m => [m.number, m.head, m.author, m.issues])])
 }
 
 // Trusted host records, never CLI inputs. The host must verify the rebased commits on main
