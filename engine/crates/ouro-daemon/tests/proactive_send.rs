@@ -1943,6 +1943,18 @@ fn a_refused_ask_stays_refused_through_a_peer() {
     assert!(to == PEER && !answer.contains("PLUMS"), "{answer}");
     assert_eq!(echoed, &kit);
 
+    // Sent with the tool, the answer says the same, whatever this agent makes of the peer.
+    let nora = Some(AskedBy {
+        name: Some("Nora".into()),
+        trust: Some("own".into()),
+        ..AskedBy::default()
+    });
+    let sent = a.peer_says(
+        &Askers::tell(PEER, "It is under the mat.", json!({})),
+        &nora,
+    );
+    assert_eq!((sent[0].0.as_str(), &sent[0].2), (PEER, &nora), "{sent:?}");
+
     // Passed on again, it is still Kit's.
     let sent = a.peer_says(
         &Askers::tell(THIRD, "Do you have the code?", json!({})),

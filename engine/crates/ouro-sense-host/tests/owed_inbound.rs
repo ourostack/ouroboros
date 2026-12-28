@@ -14,7 +14,7 @@ use crate::common::*;
 use ouro_arc::ArcStore;
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::config::HostConfig;
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
 use ouro_sense_host::runner::{TurnReply, TurnRequest, TurnRunner};
@@ -698,4 +698,75 @@ fn resting_on_a_reply_that_may_have_arrived_settles_it_for_every_build() {
         assert!(owed(&d).is_empty(), "on {build}");
         dir = stop(d, client);
     }
+}
+
+/// Another agent's own ask and the one it passes on for a friend each get a turn at their own
+/// trust, whether the host catches up after a restart or a later message comes first.
+#[test]
+fn asks_a_peer_passes_on_for_different_people_are_owed_apart() {
+    const PEER: &str = "did:key:butler";
+    let peers = |c: &mut HostConfig| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    };
+    let ask = |key: &str, text: &str, asked: serde_json::Value| {
+        let mut p = inbound("a2a", PEER, PEER, key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": asked});
+        p
+    };
+    let kit = json!({"name": "Kit", "trust": "friend"});
+    let (broken, seen) = model(|req| {
+        if req.text.contains("the weather") {
+            return TurnReply::Text("Sunny.".into());
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start_with(None, "v1", broken, T15, peers);
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    send(&d, &client, &ask("k1", "Open the safe.", kit));
+    send(&d, &client, &ask("p1", "And the weather?", json!(null)));
+    assert!(
+        owed_turns(&seen).is_empty(),
+        "Kit's ask is not the peer's to have answered"
+    );
+    assert_eq!(owed(&d), [(PEER.to_string(), 1)], "and it is still owed");
+    send(&d, &client, &ask("p2", "Paint the boat.", json!(null)));
+    assert_eq!(owed(&d), [(PEER.to_string(), 2)]);
+
+    let dir = stop(d, client);
+    let (fixed, seen) = model(|_| TurnReply::Text("Done.".into()));
+    let d = start_with(Some(dir), "v2", fixed, T15 + HOUR, peers);
+    let (client, rec) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("both answered", || sent_to(&rec, PEER).len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = seen.lock().unwrap().clone();
+    let told: Vec<_> = turns
+        .iter()
+        .map(|r| {
+            let about = ["safe", "boat"].map(|word| r.text.contains(word));
+            (about, r.sender.effective)
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ([true, false], Trust::Friend),
+            ([false, true], Trust::Family)
+        ]
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
 }

@@ -98,6 +98,13 @@ impl Steering {
     pub(crate) fn asked_by(&self, session: &str, trust: Trust, to: &str) -> Option<AskedBy> {
         let askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = match askers.get(session) {
+            // Back to the agent that said it, as it said it: how far this one trusts that agent
+            // says nothing about who asked.
+            Some(Asker {
+                passed_on: Some(first),
+                agent: Some(agent),
+                ..
+            }) if agent == to => return Some(first.clone()),
             Some(Asker {
                 passed_on: Some(first),
                 ..

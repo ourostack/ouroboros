@@ -897,7 +897,7 @@ impl Copies {
             if old {
                 self.forget(call);
             }
-            !old && call.session == session && call.input == *input
+            !old && call.session == session && (call.key == key || call.input == *input)
         })
     }
 
