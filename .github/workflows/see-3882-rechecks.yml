@@ -1,0 +1,25 @@
+name: see-3882-rechecks
+on:
+  push:
+    branches: ['probe/see-3882-rechecks']
+permissions:
+  contents: read
+jobs:
+  see:
+    name: see (${{ matrix.tag }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v2-2.0.28, v2-2.0.32]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Try it
+        run: |
+          bash see-3882/get.sh ${{ matrix.tag }}
+          ./bin/ouro-v2 update --version ${{ matrix.tag }} --install-dir "$PWD/installed"
+          for f in bin/*; do [ -e "installed/$(basename "$f")" ] || cp "$f" installed/; done
+          python3 -u see-3882/trial.py installed
