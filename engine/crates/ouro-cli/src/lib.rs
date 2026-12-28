@@ -13,6 +13,7 @@ mod acp;
 mod auto_update;
 pub mod ax;
 mod backup_cli;
+pub mod bad_release;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
@@ -4662,6 +4663,8 @@ fn execute(
             repo: repo.to_string(),
             requested_version,
             check_only: has(p, "check"),
+            older: false,
+            failed: Vec::new(),
             install_dir: flag(p, "install-dir").map(PathBuf::from),
             target,
         };
@@ -4697,6 +4700,8 @@ fn execute(
                         rep.current_version, rep.latest_version, rep.sha256
                     )
                 };
+                let text = text
+                    + &bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -4737,6 +4742,7 @@ fn execute(
                         update_command(p, Some(&rep.latest_version))
                     )
                 };
+                text += &bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -4768,6 +4774,7 @@ fn execute(
                     ins.installed_binaries.len(),
                     ins.sha256
                 );
+                text += &bad_release::say(&ins.marked, &ins.current_version, &ins.latest_version);
                 text.push_str(&previous::hold_says(&ins.held));
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
@@ -4836,7 +4843,7 @@ fn execute(
                     text,
                 }
             }
-            Err(problem) => {
+            Err(problem) | Ok(updater::UpdateResult::NoneGood { why: problem, .. }) => {
                 let limited = problem.starts_with(updater::RATE_LIMITED);
                 let code = if limited {
                     "rate_limited"
@@ -4857,6 +4864,9 @@ fn execute(
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
+                } else if problem.contains("is marked bad") {
+                    "wait for the next release, or name one to install it anyway with `--version <tag>`"
+                        .into()
                 } else if problem.contains("unverified") {
                     format!("run `{check} --check --json` and review the explicit install command")
                 } else {
@@ -5087,6 +5097,13 @@ fn execute_for_bundle(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    let update = (cfg!(target_os = "macos") && daemon.bundle().agent.auto_update)
+                        .then(auto_update::read_state)
+                        .and_then(|state| auto_update::no_answer(&state));
+                    if let Some(says) = update {
+                        lines.push(format!("  update: {says}"));
+                        data["update_check_failed"] = json!(says);
+                    }
                     if live {
                         let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(
