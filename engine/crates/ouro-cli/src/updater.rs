@@ -1957,7 +1957,7 @@ fn run_update_beside(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
@@ -1966,7 +1966,7 @@ mod tests {
         format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e").into_bytes()
     }
 
-    struct MockTransport {
+    pub(crate) struct MockTransport {
         json_map: BTreeMap<String, Value>,
         bytes_map: BTreeMap<String, Vec<u8>>,
     }
@@ -2570,7 +2570,10 @@ mod tests {
     }
 
     /// GitHub with these releases, newest first: a tag, its notes and what its engine holds.
-    fn github(target: ReleaseTarget, releases: &[(&str, &str, Vec<u8>)]) -> MockTransport {
+    pub(crate) fn github(
+        target: ReleaseTarget,
+        releases: &[(&str, &str, Vec<u8>)],
+    ) -> MockTransport {
         let api = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases");
         let mut transport = MockTransport {
             json_map: BTreeMap::new(),
@@ -2598,7 +2601,7 @@ mod tests {
         transport
     }
 
-    const BAD: &str =
+    pub(crate) const BAD: &str =
         "> **Bad release.** Works on v2-2.0.6. Case: a sent message is lost\n\n## What's Changed";
 
     /// `ouro-v2 update` in `dir`, with `--version` when `named`.

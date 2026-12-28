@@ -648,6 +648,8 @@ fn update(host: &dyn Host) -> Done {
             );
         }
     };
+    // If it is put back for now, this is the one that waits.
+    state.candidate = Some(tag.clone());
     let build = host.installed();
     let earlier = updater::is_newer(&tag, &from);
     let checked = match &build {
@@ -1806,6 +1808,47 @@ mod tests {
         };
         assert_eq!((&*back.bad.tag, &*back.to), (NEW, OLD));
         assert_eq!(world.state().went_back.as_ref(), Some(back));
+    }
+
+    #[test]
+    fn a_step_back_put_off_for_now_is_what_waits() {
+        let mut world = World::new(true);
+        *world.installed.borrow_mut() = NEW;
+        *world.turns.borrow_mut() = vec![1, 0];
+        world.release = Some(NEWER);
+        world.before = Some(OLD);
+        world.marked_later = Some(vec![bad(NEWER, OLD), bad(NEW, OLD)]);
+        world.busy_neighbour = true;
+        let done = run(&world);
+        assert!(
+            matches!(&done, Done::Waiting(why) if why.contains("put back for now")),
+            "{done:?}"
+        );
+        assert_eq!(world.state().candidate.as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn an_install_keeps_the_marks_it_met() {
+        use crate::previous::fixture::{build, install};
+        use updater::tests::{BAD, github};
+        let target = updater::current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), "v2-2.0.7");
+        let releases = [
+            ("v2-2.0.7", BAD, build("v2-2.0.7")),
+            ("v2-2.0.6", "", build("v2-2.0.6")),
+        ];
+        let mac = Mac {
+            dir: dir.path().to_owned(),
+            starter: None,
+            state: dir.path().join("kept"),
+            target,
+            marked: RefCell::default(),
+            github: Box::new(github(target, &releases)),
+        };
+        assert_eq!(mac.install(false, &[]), Ok(Some("v2-2.0.6".into())));
+        let marked: Vec<String> = mac.marked().into_iter().map(|bad| bad.tag).collect();
+        assert_eq!(marked, ["v2-2.0.7"]);
     }
 
     #[test]
