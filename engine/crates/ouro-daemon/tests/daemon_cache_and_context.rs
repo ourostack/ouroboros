@@ -1306,6 +1306,45 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 }
 
 #[test]
+fn a_skill_told_of_in_a_message_the_trim_drops_is_told_again_on_that_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+    );
+    let (d, _) = daemon(&root);
+    // Measured far over the target, so each turn after the first drops all but the last message.
+    let model = Scripted::new(|_, _| reply("Noted.", usage(60_000, 10, 0, 0)));
+    let ask = |key: &str| {
+        let report = d.run_turn(&turn("ledger", "Next?", key), model.as_ref());
+        assert_completed(&report.unwrap());
+    };
+    ask("k1");
+    let skill = root.join("skills/expenses");
+    std::fs::create_dir_all(&skill).unwrap();
+    let text = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
+    std::fs::write(skill.join("SKILL.md"), text).unwrap();
+    ask("k2");
+    ask("k3");
+
+    let calls = model.requests(Call::Loop);
+    let told = |at: usize| {
+        let sent = calls[at].messages.iter();
+        let texts = sent.filter_map(ouro_mind::prompt::turn_context_of);
+        texts
+            .filter(|t| t.contains("\n- expenses: Files receipts."))
+            .count()
+    };
+    assert_eq!([told(0), told(1), told(2)], [0, 1, 1]);
+    assert!(
+        !calls[2]
+            .messages
+            .iter()
+            .any(|m| calls[1].messages.last() == Some(m))
+    );
+}
+
+#[test]
 fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_does() {
     let dir = tempfile::tempdir().unwrap();
     // A short session by the estimate, but the provider measures each request at 18,000

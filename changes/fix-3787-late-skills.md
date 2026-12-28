@@ -1,0 +1,1 @@
+When Desk takes longer than 45 seconds to download on a first start, its skills now join without changing the agent's instructions. Each conversation is told of them once, with its next message, so the model provider's saved copy of the conversation still counts and the next turn isn't paid for in full again. A skill or plugin you add while the agent runs joins the same way.
