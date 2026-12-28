@@ -121,9 +121,9 @@ function turnCaller(ctx: ToolContext | undefined): TurnCaller {
 /** The environment variable a turn's shell passes its TurnCaller on in. */
 export const TURN_ENV = "OURO_TURN"
 
-/** The environment of a command that `ctx`'s turn runs, which Ouro stops after `timeoutMs` when there is one. */
+/** The environment of a command that `ctx`'s turn runs, which Ouro stops after `timeoutMs`; none or 0 is no limit. */
 export function turnEnv(ctx: ToolContext | undefined, timeoutMs?: number): NodeJS.ProcessEnv {
-  return { ...process.env, [TURN_ENV]: JSON.stringify({ ...turnCaller(ctx), until: timeoutMs === undefined ? undefined : Date.now() + timeoutMs }) }
+  return { ...process.env, [TURN_ENV]: JSON.stringify({ ...turnCaller(ctx), until: timeoutMs ? Date.now() + timeoutMs : undefined }) }
 }
 
 /** Reads what turnEnv wrote. Details that are broken, or whose command should have ended, count as a friend at most. */
