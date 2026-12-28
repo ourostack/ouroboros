@@ -198,7 +198,7 @@ pub(crate) fn report(
     out["missing_commits"] = json!(missing);
     out["daemon_on_main_at_build"] = daemon["on_main"].clone();
     let moving = restarting
-        .filter(|r| false && !unverified && installed["commit"] == r.commit && daemon["commit"] != r.commit);
+        .filter(|r| !unverified && installed["commit"] == r.commit && daemon["commit"] != r.commit);
     let mut says = out["says"].as_str().unwrap_or_default().to_owned();
     if let Some(on_main) = daemon["on_main"].as_bool() {
         says.push_str(if on_main {
