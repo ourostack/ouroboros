@@ -286,7 +286,7 @@ const codingSendInputTool: OpenAI.ChatCompletionTool = {
   type: "function",
   function: {
     name: "coding_send_input",
-    description: "Send text to a coding worker, as if typed and submitted. The worker keeps its starting permissions, so answer from the turn that started it or one with full access.",
+    description: "Send text to a coding worker, as if typed and submitted. The person who started it can answer later with the same permissions. A worker with no recorded permissions needs a private reply with full access.",
     parameters: {
       type: "object",
       properties: {
