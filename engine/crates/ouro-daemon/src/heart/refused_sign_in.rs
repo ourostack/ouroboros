@@ -106,6 +106,17 @@ impl SignIns {
         Arc::clone(&self.lanes.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// How many times `lane`'s executor was replaced, for a turn about to ask `model`. A turn picks
+    /// its model before it waits for its conversation, so the lane may have another by now: then
+    /// `u64::MAX`, which no count matches, and what the old one says is no news of the new one.
+    fn replacements(&self, lane: LaneName, model: *const ()) -> u64 {
+        let live = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        match live.executor(lane) {
+            Some(now) if Arc::as_ptr(&now).cast::<()>() != model => u64::MAX,
+            _ => self.refusals.asking(lane).lanes,
+        }
+    }
+
     /// A chain reports only one refusal, but any of its refused sign-ins could be repaired.
     fn refused_on(&self, lane: LaneName, provider: &str) -> BTreeSet<String> {
         let live = self.live();
@@ -165,7 +176,8 @@ where
         sign_ins: Option<SignIns>,
         waiter: Option<Waiter>,
     ) -> Self {
-        let lanes = (sign_ins.as_ref()).map_or(0, |s| s.refusals.asking(lane).lanes);
+        let asked = std::ptr::from_ref(&*model).cast::<()>();
+        let lanes = (sign_ins.as_ref()).map_or(0, |s| s.replacements(lane, asked));
         Self {
             lanes: AtomicU64::new(lanes),
             model,
@@ -505,5 +517,64 @@ mod tests {
         refusals.refused(outward, refusals.asking(outward));
         refusals.answered(outward, old);
         assert!(refusals.stands(outward));
+    }
+
+    /// Answers, or refuses and has its turn stopped, so that the turn doesn't wait.
+    struct Old {
+        refuses: bool,
+    }
+
+    impl ModelExecutor for Old {
+        fn complete(
+            &self,
+            _: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if self.refuses {
+                cancel.cancel();
+                return Err(ModelError::SignInRefused {
+                    provider: None,
+                    why: "HTTP 401".into(),
+                });
+            }
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    #[test]
+    fn a_turn_that_picked_its_model_before_the_sign_in_was_renewed_says_nothing_of_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","humanFacing":{"provider":"synthetic","model":"synthetic-1"},"agentFacing":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        )
+        .unwrap();
+        let daemon = crate::Daemon::open(&root).unwrap();
+        let lane = LaneName::Outward;
+        daemon.deferred_lane_executor(lane, &CredentialLookup::default());
+        let ask = |model: &dyn ModelExecutor| {
+            let sign_ins = Some(daemon.lane_sign_ins());
+            let waits = WaitsForSignIn::new(model, "synthetic-1", lane, sign_ins, None);
+            let message = ouro_core::Message::user_text("hi");
+            let request = ModelRequest::new("outward", "synthetic-1", vec![message]);
+            waits.complete(&request, &CancelToken::new()).map(drop)
+        };
+
+        // Before any renewal, the model the turn was handed is the lane's own.
+        assert!(ask(&Old { refuses: true }).is_err());
+        assert!(daemon.sign_in_refused(lane));
+
+        daemon.reload_credential("synthetic");
+        assert!(ask(&Old { refuses: true }).is_err());
+        assert!(!daemon.sign_in_refused(lane));
+
+        daemon.refusals.refused(lane, daemon.refusals.asking(lane));
+        ask(&Old { refuses: false }).unwrap();
+        assert!(daemon.sign_in_refused(lane));
+        let (_, renewed) = daemon.pin_lane(lane).unwrap();
+        ask(&*renewed.unwrap()).unwrap();
+        assert!(!daemon.sign_in_refused(lane));
     }
 }

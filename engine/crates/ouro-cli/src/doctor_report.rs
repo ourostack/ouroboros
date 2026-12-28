@@ -1734,7 +1734,20 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             ));
         }
         Some("lost") => {
+            let bot = &teams(view)["bot"];
+            // Its own note may be newer than the look that put it first.
+            let refused = (words.iter())
+                .filter(|c| c["machine"] == verdict["first_machine"])
+                .filter(|c| teams(c)["model_login_rejected"] == true)
+                .find_map(|c| cannot(c, bot));
             let (says, fix) = match verdict["first"].as_str() {
+                Some(first) if refused.is_some() => (
+                    format!(
+                        "{first} was first in line for a handoff, but {}",
+                        refused.unwrap_or_default()
+                    ),
+                    another_ready(bot),
+                ),
                 Some(first) => (
                     format!("{first} is first in line for a handoff"),
                     format!(
@@ -1743,7 +1756,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
                 ),
                 None => (
                     "no other copy is ready for a handoff".to_string(),
-                    another_ready(&teams(view)["bot"]),
+                    another_ready(bot),
                 ),
             };
             return Some(red(
@@ -5133,9 +5146,16 @@ for line in sys.stdin:
             "holder_machine": "m-studio", "looks": 3});
         let mut dead = holder;
         dead["alive"] = json!(false);
-        let lost = line(json!([copy("mini", standby), dead]));
-        assert!(lost.says.starts_with("Teams is down"), "{}", lost.says);
-        for red in [waits, lost] {
+        let lost = line(json!([copy("mini", standby.clone()), dead.clone()]));
+        // Named by a look from before it was refused.
+        standby["verdict"]["first"] = json!("mini");
+        standby["verdict"]["first_machine"] = json!("m-mini");
+        let stale = line(json!([copy("mini", standby), dead]));
+        assert!(!stale.says.contains("is first in line"), "{}", stale.says);
+        for down in [&lost, &stale] {
+            assert!(down.says.starts_with("Teams is down"), "{}", down.says);
+        }
+        for red in [waits, lost, stale] {
             assert!(!red.ok);
             let fix = red.fix.unwrap();
             assert!(fix.starts_with("renew the model sign-in on mini"), "{fix}");
