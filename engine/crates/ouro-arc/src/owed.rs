@@ -6,7 +6,8 @@
 //! nothing answered it since: no answer of its own landed, no recovery turn settled it, and no
 //! later turn in the same chat finished with an answer. A message that joined a running turn
 //! ([`ArcStore::join_turn`]) shares that turn's answer. A later speaking turn counts as answering what came before,
-//! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
+//! because the sense host shows a chat's owed messages to every turn it runs there; when another
+//! agent passes on asks, that holds for each person's asks apart. Only turns
 //! received since a cut-off are read, so an old failure never haunts a chat forever. A message
 //! that another machine took in is owed there ([`ArcStore::elsewhere`]), unless every copy hears
 //! it ([`HEARD_BY_EVERY_COPY`]) or its sense has moved here ([`ArcStore::owed_anywhere`]).
@@ -131,7 +132,14 @@ chat AS (
                  AND (j.receipt IS NOT NULL OR j.status = 'attempted')) AS replied,
          (EXISTS (SELECT 1 FROM json_each(i.payload, '$.params.content_blocks') b
                   WHERE json_extract(b.value, '$.kind') = 'text')
-          OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
+          OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words,
+         -- Whose ask another agent passed on: an answer to one person's leaves another's owed.
+         CASE WHEN i.transport = 'a2a'
+              AND json_type(i.payload, '$.params.transport_meta.asked_by') <> 'null'
+         THEN json_array(
+           lower(json_extract(i.payload, '$.params.transport_meta.asked_by.trust')),
+           json_extract(i.payload, '$.params.transport_meta.asked_by.name'),
+           json_extract(i.payload, '$.params.transport_meta.asked_by.chat')) END AS asker
   FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
   AND NOT EXISTS (SELECT 1 FROM control_flags f
@@ -144,16 +152,16 @@ chat AS (
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
 answered AS (
-  SELECT tr, conv, max(seq) AS s FROM chat
+  SELECT tr, conv, asker, max(seq) AS s FROM chat
   WHERE settled OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
-  GROUP BY tr, conv
+  GROUP BY tr, conv, asker
 )
 SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
 FROM chat c
-LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
+LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv AND a.asker IS c.asker
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied)

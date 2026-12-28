@@ -13,6 +13,7 @@
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{Ctx, Host, conv_key, lock, outside, sense_pause_flag};
+use crate::identity::same_asker;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn,
@@ -21,6 +22,7 @@ use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 /// How far back an owed message is looked for. Older failures are left alone: answering a
 /// message a week late helps no one, and an old failure must never haunt a chat forever.
@@ -122,8 +124,34 @@ fn clip(text: &str, max: usize) -> String {
     super::clip(text, max)
 }
 
+/// Whether `m` passes on the same person's ask as `p` does, or neither passes one on.
+fn passes_on_for(m: &OwedMessage, p: &InboundParams) -> bool {
+    InboundParams::deserialize(&m.payload["params"]).map_or(true, |m| same_asker(&m, p))
+}
+
+/// `chat` with each person's asks apart, when another agent passes them on.
+fn by_asker(chat: OwedChat) -> Vec<OwedChat> {
+    let mut apart: Vec<OwedChat> = Vec::new();
+    for m in chat.messages {
+        let params = InboundParams::deserialize(&m.payload["params"]).ok();
+        let theirs = apart.iter_mut().find(|c| {
+            (params.as_ref()).is_none_or(|p| c.messages.iter().all(|m| passes_on_for(m, p)))
+        });
+        match theirs {
+            Some(c) => c.messages.push(m),
+            None => apart.push(OwedChat {
+                transport: chat.transport.clone(),
+                conversation_id: chat.conversation_id.clone(),
+                messages: vec![m],
+            }),
+        }
+    }
+    apart
+}
+
 impl Host {
-    /// The owed messages in `p`'s chat, other than `except` (the turn running now).
+    /// The owed messages in `p`'s chat, other than `except` (the turn running now), and from
+    /// another agent, only those that pass on the same person's ask.
     pub(super) fn owed_here(&self, p: &InboundParams, except: &str) -> Vec<OwedMessage> {
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
         match self
@@ -133,7 +161,7 @@ impl Host {
         {
             Ok(owed) => owed
                 .into_iter()
-                .filter(|m| m.inbound_key != except)
+                .filter(|m| m.inbound_key != except && passes_on_for(m, p))
                 .collect(),
             Err(e) => {
                 self.emit(
@@ -310,7 +338,7 @@ impl Host {
 
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
     /// owed message with the earlier ones as context, unless this build already tried that
-    /// chat. Returns how many it queued. Held while the agent or the sense is paused; a resume
+    /// chat. A chat with another agent gets one for each person it passes on asks for. Returns how many it queued. Held while the agent or the sense is paused; a resume
     /// calls it again.
     pub fn replay_owed(&self, sense_id: &str) -> usize {
         if !self.is_connected(sense_id) {
@@ -340,7 +368,8 @@ impl Host {
             }
         };
         let mut queued = 0;
-        for chat in chats {
+        let mut ours = HashSet::new();
+        for chat in chats.into_iter().flat_map(by_asker) {
             let Some(newest) = chat.newest() else {
                 continue;
             };
@@ -352,7 +381,10 @@ impl Host {
             let waits = |job: &super::Job| {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
             };
-            if lock(&self.inner.convs).contains_key(&ck) || lock(&self.inner.held).iter().any(waits)
+            // One queued just now for somebody else's ask leaves this one out.
+            if !ours.contains(&ck)
+                && (lock(&self.inner.convs).contains_key(&ck)
+                    || lock(&self.inner.held).iter().any(waits))
             {
                 continue;
             }
@@ -405,6 +437,7 @@ impl Host {
                 ],
             );
             self.enqueue(job);
+            ours.insert(ck);
             queued += 1;
         }
         queued

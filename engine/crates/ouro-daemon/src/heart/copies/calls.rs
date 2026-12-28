@@ -306,6 +306,15 @@ impl Calls {
     }
 }
 
+/// A call's `input` without whose ask it passes on.
+fn but_asker(input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("asked_by");
+    }
+    input
+}
+
 impl Copies {
     /// Ends the waits for other machines' answers, and making their calls.
     pub(crate) fn stop_calls(&self) {
@@ -1062,7 +1071,13 @@ impl Copies {
             if call.key != key && now.saturating_sub(call.at_ms) >= SAME_CALL {
                 continue;
             }
-            let same = call.session == session && call.input == *input;
+            // Made again after a restart or an update, a call may name its asker differently.
+            let same = call.session == session
+                && if call.key == key {
+                    but_asker(&call.input) == but_asker(input)
+                } else {
+                    call.input == *input
+                };
             match (call.key == key, same) {
                 (true, true) => return Ok(Some(call)),
                 (true, false) => {
