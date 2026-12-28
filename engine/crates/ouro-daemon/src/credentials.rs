@@ -1407,7 +1407,10 @@ impl CredentialManager {
         };
         // A turn's retry shares the read that is under way. Whoever builds a lane doesn't wait for
         // it: another sign-in may work already.
-        if self.is_looked_for_in_vault(provider) {
+        if self
+            .vault_look(provider)
+            .is_some_and(|look| look.answer().is_none())
+        {
             return Err(vault_unread("the vault hasn't answered yet".into()));
         }
         if let Some(val) = self.read_provider_vault(provider)? {
@@ -1540,12 +1543,11 @@ impl CredentialManager {
         Some(look)
     }
 
-    /// Whether a look in the vault for `provider`'s credential is still without an answer.
-    pub(crate) fn is_looked_for_in_vault(&self, provider: &str) -> bool {
+    /// The look in the vault that turns took for `provider`'s credential as it is now.
+    pub(crate) fn vault_look(&self, provider: &str) -> Option<Arc<VaultLook>> {
         let looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-        looks.get(provider).is_some_and(|look| {
-            look.answer().is_none() && look.as_of == self.times_forgotten(provider)
-        })
+        let look = looks.get(provider)?;
+        (look.as_of == self.times_forgotten(provider)).then(|| Arc::clone(look))
     }
 
     /// Whether to say that `provider`'s credential can't be read. The turns waiting for it say so

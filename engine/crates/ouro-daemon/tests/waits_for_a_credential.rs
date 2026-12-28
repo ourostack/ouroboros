@@ -501,6 +501,12 @@ impl Revoked {
             .unwrap();
     }
 
+    fn keep_only_a_revoked_spare(&self) {
+        let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot");
+        self.keychain.set(service, item, "").unwrap();
+        self.store_as(SECOND_COPILOT, "revoked-spare");
+    }
+
     /// The daemon of a new start on the same bundle.
     fn start(&mut self, clock: Arc<dyn Clock>) {
         let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
@@ -929,9 +935,7 @@ fn repaired_while_the_vault_stalls(name: &str, answers_first: bool) {
     let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
     let (r, stalls, reads) = with_a_bad_vault(clock.clone(), true);
     if name == SECOND_COPILOT {
-        let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot");
-        r.keychain.set(service, item, "").unwrap();
-        r.store_as(SECOND_COPILOT, "revoked-spare");
+        r.keep_only_a_revoked_spare();
     }
     let server = serve(&r.w);
     let client = server.client();
@@ -969,6 +973,34 @@ fn a_sign_in_repaired_in_the_keychain_is_used_while_the_vault_stalls() {
 #[test]
 fn a_repaired_spare_is_used_while_the_vault_stalls_over_the_missing_primary() {
     repaired_while_the_vault_stalls(SECOND_COPILOT, false);
+}
+
+#[test]
+fn a_repaired_spare_is_used_after_the_vault_failed_over_the_missing_primary() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let (r, fails, reads) = with_a_bad_vault(clock.clone(), false);
+    r.keep_only_a_revoked_spare();
+    let server = serve(&r.w);
+    let client = server.client();
+    let (sent, reply) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = sent.send(client.post_message("desk", &message(MESSAGE)));
+        });
+        let _cancels = Cancels(&client);
+        waiting(&r.w.daemon, 3);
+        fails.store(true, Ordering::SeqCst);
+        clock.advance(60_000);
+        until("the vault is read", || {
+            (reads.load(Ordering::SeqCst) > 0).then_some(())
+        });
+        r.store_as(SECOND_COPILOT, WORKS);
+        let answer = until("the repaired spare is used", || {
+            clock.advance(60_000);
+            reply.recv_timeout(Duration::from_secs(1)).ok()
+        });
+        assert_eq!(answer.unwrap()["text"], "Here now.");
+    });
 }
 
 #[test]
