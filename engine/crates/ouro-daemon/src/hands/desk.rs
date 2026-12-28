@@ -76,6 +76,11 @@ pub(crate) fn root(home: &Path) -> PathBuf {
     cache(home).join(lock().commit).join(SERVER)
 }
 
+pub(super) fn pinned_root(home: &Path) -> Option<PathBuf> {
+    let root = root(home);
+    holds(&root, &lock().tree).then_some(root)
+}
+
 /// Fetches what a starting daemon uses unless this machine has it: the pinned Desk when `desk`,
 /// and the plugins the agent names. Report that result before touching the retention markers:
 /// a slow cache sweep must not hold up a daemon that has all its skills.
@@ -300,10 +305,8 @@ pub fn load_named(home: &Path, name: &str) -> Result<Plugin, String> {
 /// The pinned Desk as a plugin, or why this machine has none.
 pub fn load(home: &Path) -> Result<Plugin, String> {
     let lock = lock();
-    let root = root(home);
-    if !holds(&root, &lock.tree) {
-        return Err(format!("Desk {} is not on this machine yet", lock.version));
-    }
+    let root = pinned_root(home)
+        .ok_or_else(|| format!("Desk {} is not on this machine yet", lock.version))?;
     let skills = load_skills_dir(&root.join("skills"), &Source::Plugin(SERVER.into()))
         .map_err(|e| e.to_string())?;
     Ok(Plugin {
@@ -449,6 +452,206 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(matches!(&entries[0].transport,
             McpEntryTransport::Stdio { command, .. } if command == "my-desk"));
+    }
+
+    #[test]
+    fn public_friction_goes_only_to_the_broken_tools_queue_and_check_reads_its_claim() {
+        use ouro_core::{ToolCall, ToolContext, Trust};
+        use serde_json::Value;
+
+        let home = home_with_desk();
+        let desk = root(home.path());
+        let factory = desk.join("mcp/src/factory");
+        fs::create_dir_all(&factory).unwrap();
+        fs::create_dir_all(desk.join("mcp/src/desk")).unwrap();
+        fs::write(desk.join("mcp/package.json"), r#"{"type":"module"}"#).unwrap();
+        fs::write(
+            desk.join("mcp/src/desk/card-text.js"),
+            "export const withoutFences = s => s",
+        )
+        .unwrap();
+        fs::write(
+            factory.join("kaizen-file.js"),
+            "export const isGeneric = s => !s.includes('/home/')",
+        )
+        .unwrap();
+        fs::write(
+            factory.join("tool-issue-file.js"),
+            r#"
+            import { appendFileSync } from "node:fs"
+            export const OWNED_TOOLS = { ouroboros: "test/harness", desk: "test/cards" }
+            export const ownedToolFor = name => Object.hasOwn(OWNED_TOOLS, name) ? name : null
+            export async function fileToolIssue(env, {tool, title, body}) {
+                appendFileSync("writes", JSON.stringify({tool, title, body}) + "\n")
+                const repo = OWNED_TOOLS[tool]
+                return {result:"filed", repo, url:`https://github.com/${repo}/issues/17`}
+            }
+        "#,
+        )
+        .unwrap();
+        fs::write(factory.join("flush.js"), r#"
+            import { readFileSync } from "node:fs"
+            export const ghRunner = () => async args => {
+                const route = args.find(a => a.startsWith("repos/"))
+                const status = readFileSync("status", "utf8")
+                if (status === "crash") process.exit(1)
+                if (route.includes("/pulls?")) return {code:0, stdout:JSON.stringify([[{
+                    body:"Relates to #17", head:{repo:{full_name:"test/harness"},ref:"my-branch"}
+                }]])}
+                if (route.includes("/activity?")) return {code:0, stdout:readFileSync("activity", "utf8")}
+                const data = route.includes("/comments") ? [JSON.parse(readFileSync("comments"))] : {state:status}
+                return {code:0, stdout:JSON.stringify(data)}
+            }
+        "#).unwrap();
+        let bundle = agent(json!({"name":"kit"}));
+        let daemon = Daemon::open(bundle.path())
+            .unwrap()
+            .with_desk(Some(home.path().into()));
+        let state = daemon.ensure_state().unwrap();
+        state.arc.set_machine("here").unwrap();
+        daemon.steering.look(("cli:kit", true), &[], (0, 1), true);
+        let call = |input| {
+            let out = state.base_tools.execute(
+                &ToolCall {
+                    id: "test".into(),
+                    name: "report_friction".into(),
+                    input,
+                },
+                &ToolContext {
+                    bundle_id: "kit".into(),
+                    session_id: "cli:kit".into(),
+                    trust: Trust::Family,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+            );
+            assert!(!out.is_error, "{}", out.content);
+            serde_json::from_str::<Value>(&out.content).unwrap()
+        };
+        let report = json!({"component":"sense:reviews","severity":"high","symptom":"private chat",
+            "check":null,"accept":" ",
+            "evidence":"private path","board_title":"private label","suggested_fix":"private fix",
+            "fingerprint":"private-key","public_title":"Reviews stop","public_body":"Restart leaves reviews pending."});
+        fs::write(desk.join("comments"), "[]").unwrap();
+        fs::write(desk.join("status"), "open").unwrap();
+        for (field, value) in [
+            ("public_body", json!(null)),
+            ("public_title", json!(" ")),
+            ("component", json!("habit:mine")),
+            ("component", json!("mcp:outside")),
+            ("public_body", json!("/home/kit/file")),
+            ("public_title", json!("Bearer exampleExample123")),
+        ] {
+            let mut partial = report.clone();
+            partial[field] = value;
+            let local = call(partial);
+            assert_eq!(local["recorded"], true);
+            assert_eq!(local["issue"]["result"], "not_filed", "{local}");
+        }
+        assert!(!desk.join("writes").exists());
+        let first = call(report.clone());
+        let url = "https://github.com/test/harness/issues/17";
+        assert_eq!(first["issue"]["url"], url, "{first}");
+        assert_eq!(first["issue"]["claim"], "unclaimed");
+        let offer = first["offer"].as_str().unwrap();
+        let check =
+            || call(json!({"check":offer,"accept":"","public_title":null,"public_body":" "}));
+        let claim = json!({"body":"Claimed\n\n<!-- ouro-claim: queue-worker -->\n<!-- ouro-drain-status -->",
+            "created_at": ouro_arc::format_iso8601_utc(daemon.clock.now_ms())});
+        let example = json!({"body":"Example:\n<!-- ouro-claim: someone -->\nNot a claim.",
+            "created_at":claim["created_at"]});
+        fs::write(desk.join("comments"), json!([example]).to_string()).unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        let indented = json!({"body":"Example:\n\n    <!-- ouro-claim: someone -->",
+            "created_at":claim["created_at"]});
+        fs::write(desk.join("comments"), json!([indented]).to_string()).unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        fs::write(desk.join("status"), "closed").unwrap();
+        assert_eq!(check()["issue"]["claim"], "closed");
+        fs::write(desk.join("status"), "open").unwrap();
+        let indented_release =
+            json!({"body":"Example:\n\n    <!-- ouro-claim-release: queue-worker -->"});
+        fs::write(
+            desk.join("comments"),
+            json!([claim, indented_release]).to_string(),
+        )
+        .unwrap();
+        let checked = check();
+        assert_eq!(checked["issue"]["claimed_by"], "queue-worker", "{checked}");
+        assert_eq!(checked["ownership"], "unclaimed");
+        let mut again = report.clone();
+        again["public_title"] = json!("Reviews stall after a restart");
+        let repeat = call(again);
+        assert_eq!(repeat["issue"]["url"], url);
+        assert_eq!(repeat["issue"]["result"], "known");
+        assert_eq!(repeat["issue"]["claim"], "claimed");
+        assert_eq!(
+            repeat["occurrences"],
+            first["occurrences"].as_u64().unwrap() + 1
+        );
+        let release = json!({"body":"<!-- ouro-claim-release: queue-worker -->"});
+        fs::write(desk.join("comments"), json!([claim, release]).to_string()).unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        let stale = json!({"body":claim["body"],"created_at":"2020-01-01T00:00:00Z"});
+        fs::write(desk.join("comments"), json!([stale]).to_string()).unwrap();
+        fs::write(desk.join("activity"), "[]").unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        fs::write(
+            desk.join("activity"),
+            json!([{"timestamp":claim["created_at"]}]).to_string(),
+        )
+        .unwrap();
+        assert_eq!(check()["issue"]["claimed_by"], "queue-worker");
+        fs::write(desk.join("comments"), "null").unwrap();
+        let unknown = check();
+        assert_eq!(unknown["issue"]["claim"], "unknown");
+        assert_eq!(unknown["issue"]["url"], url);
+        fs::write(desk.join("status"), "crash").unwrap();
+        let other = call(
+            json!({"component":"mcp:desk","severity":"low","symptom":"private note",
+            "public_title":"Cards disappear","public_body":"Archived cards vanish on reload."}),
+        );
+        assert_eq!(
+            other["issue"]["url"],
+            "https://github.com/test/cards/issues/17"
+        );
+        assert_eq!(other["issue"]["result"], "filed");
+        assert_eq!(other["issue"]["claim"], "unknown");
+        let writes = fs::read_to_string(desk.join("writes")).unwrap();
+        assert_eq!(writes.lines().count(), 2, "{writes}");
+        assert!(!writes.contains("private"), "{writes}");
+        assert_eq!(
+            serde_json::from_str::<Value>(writes.lines().next().unwrap()).unwrap(),
+            json!({"tool":"ouroboros","title":"Reviews stop","body":"Restart leaves reviews pending."})
+        );
+        fs::write(desk.join("status"), "open").unwrap();
+        let concurrent = |title: &str| {
+            call(json!({"component":"tool:chat_history","severity":"high",
+            "symptom":"private concurrent problem","public_title":title,"public_body":"History stops loading."}))
+        };
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| concurrent("History stalls"));
+            let right = concurrent("History stops");
+            (left.join().unwrap(), right)
+        });
+        assert_eq!(left["issue"]["url"], url);
+        assert_eq!(right["issue"]["url"], url);
+        assert_ne!(left["issue"]["result"], right["issue"]["result"]);
+        let writes = fs::read_to_string(desk.join("writes")).unwrap();
+        assert_eq!(writes.lines().count(), 3, "{writes}");
+        fs::write(
+            bundle.path().join("agent.json"),
+            r#"{"name":"kit","desk":false}"#,
+        )
+        .unwrap();
+        daemon.refresh_bundle();
+        let disabled = call(
+            json!({"component":"tool:shell","severity":"low","symptom":"private command",
+            "public_title":"Shell hung","public_body":"Reproduce with a missing executable."}),
+        );
+        assert_eq!(disabled["issue"]["result"], "not_filed", "{disabled}");
+        assert_eq!(fs::read_to_string(desk.join("writes")).unwrap(), writes);
     }
 
     #[test]
