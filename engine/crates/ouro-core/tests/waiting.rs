@@ -644,6 +644,14 @@ fn someone_who_writes_again_gets_the_finished_reply_first() {
     let mut look = Look::new(vec![Ok(says("The van is back at 10.")), failed]);
     look.wrote_again = Some(0);
     assert_eq!(look.run().0, "The van is back at 10.");
+    let cut = vec![
+        ModelEvent::TextDelta("Marek has ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ];
+    let steps = [says("The van is back at 10."), cut, says("the key.")];
+    let mut look = Look::new(steps.map(Ok).into());
+    look.wrote_again = Some(0);
+    assert_eq!(look.run().0, "The van is back at 10.\n\nMarek has the key.");
 }
 
 #[test]
