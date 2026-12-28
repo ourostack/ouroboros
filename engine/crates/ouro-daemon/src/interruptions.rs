@@ -109,10 +109,10 @@ impl Interruption {
         }
     }
 
-    /// Exact after a panic. After a freeze, the shortest it can have been, and after any other
-    /// kill the longest.
+    /// Exact after a panic. After a kill, the longest it can have been. The time it was frozen
+    /// comes on top.
     fn downtime_ms(&self) -> Option<u64> {
-        let frozen = self.run.frozen.as_ref().map(|frozen| frozen.since_ms);
+        let frozen = self.run.frozen.as_ref().map(|frozen| frozen.stopped_at_ms);
         self.restarted_at_ms?
             .checked_sub(self.run.panic_at_ms.or(frozen).or(self.last_seen_at_ms)?)
     }
@@ -125,10 +125,12 @@ impl Interruption {
                 (self.run.panic_at.as_ref()).map_or_else(String::new, |at| format!(", in {at}"))
             ),
             (None, Some(frozen)) => format!(
-                "The daemon froze ({}). `ouro-v2 mind` first found it so at {} and stopped it at {}.",
+                "The daemon froze ({}). `ouro-v2 mind` first found it so at {} and stopped it at {}, \
+                 frozen for at least {}.",
                 frozen.why,
                 format_iso8601_utc(frozen.since_ms),
-                format_iso8601_utc(frozen.stopped_at_ms)
+                format_iso8601_utc(frozen.stopped_at_ms),
+                duration(frozen.stopped_at_ms.saturating_sub(frozen.since_ms))
             ),
             (None, None) => format!(
                 "The daemon stopped without a clean exit; no reason recorded, as after a kill, a \
@@ -150,8 +152,6 @@ impl Interruption {
                 format_iso8601_utc(at),
                 if self.run.panic_at_ms.is_some() {
                     ""
-                } else if self.run.frozen.is_some() {
-                    "at least "
                 } else {
                     "at most "
                 },
