@@ -177,6 +177,16 @@ describe("critical health notices", () => {
     expect(notes()).toHaveLength(2)
   })
 
+  it("hands over the start time that was told even when nothing was checked for an hour", async () => {
+    const disk = critical("disk usage critical", "disk-space")
+    await checks(20, disk)
+    now += 60 * MIN
+    await checks(5, disk)
+    machineAgent = "slugger"
+    await checks(1, disk)
+    expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T08:00:00.000Z")])
+  })
+
   it("says nothing more to an agent that stopped running here, and forgets its incidents", async () => {
     const disk = critical("disk usage critical", "disk-space")
     await checks(120, disk)

@@ -161,20 +161,26 @@ export class CriticalHealthNotices {
       return name.includes(":") && agents.includes(last) ? last : undefined
     }
     for (const agent of agents) if (!this.states.has(agent)) this.states.set(agent, readState(this.stateFile(agent)))
+    const before = new Map(agents.map((agent) => [agent, JSON.stringify(this.states.get(agent))]))
     // Every agent here follows the machine's incidents and only one is told, so another can take over with the start time.
     for (const result of results) {
       if (!isOwnCritical(result) || namedAgent(result.name)) continue
-      const known = [...this.states.values()].find((state) => state.incidents[result.name])?.incidents[result.name]
+      const copies = [...this.states.values()].flatMap((state) => state.incidents[result.name] ?? [])
+      const told = copies.find((incident) => incident.toldAt)
+      const known = told ? { since: told.since, lastCriticalAt: new Date(this.now()).toISOString() } : copies[0]
       if (!known) continue
-      const lastCriticalAt = known.toldAt ? new Date(this.now()).toISOString() : known.lastCriticalAt
-      for (const agent of agents) this.states.get(agent)!.incidents[result.name] ??= { since: known.since, lastCriticalAt }
+      for (const agent of agents) {
+        const incident = this.states.get(agent)!.incidents[result.name] ??= { since: known.since, lastCriticalAt: known.lastCriticalAt }
+        // Once an agent has been told, its start time stands for everyone, even after a gap in the checks.
+        if (told && !incident.toldAt) Object.assign(incident, known)
+      }
     }
     for (const agent of this.states.keys()) if (!agents.includes(agent)) this.states.delete(agent)
     await Promise.all(agents.map(async (agent) => {
       const state = this.states.get(agent)!
       try {
         const followed = results.filter((result) => (namedAgent(result.name) ?? agent) === agent)
-        await this.checkAgent(agent, state, followed, (name) => (namedAgent(name) ?? machineAgent) === agent)
+        await this.checkAgent(agent, state, before.get(agent), followed, (name) => (namedAgent(name) ?? machineAgent) === agent)
       } catch (error) {
         emitNervesEvent({
           level: "warn",
@@ -191,10 +197,9 @@ export class CriticalHealthNotices {
     return path.join(this.options.agentRoot(agent), "state", "critical-health.json")
   }
 
-  private async checkAgent(agent: string, state: NoticeState, results: DaemonHealthResult[], isTold: (name: string) => boolean): Promise<void> {
+  private async checkAgent(agent: string, state: NoticeState, before: string | undefined, results: DaemonHealthResult[], isTold: (name: string) => boolean): Promise<void> {
     const pendingDir = getPrivateRuntimePendingDir(agent, this.options.agentRoot(agent))
     const nowMs = this.now()
-    const before = JSON.stringify(state)
     let wake: CriticalHealthWakeCommand | null = null
     try {
       this.updateIncidents(agent, state, pendingDir, results, isTold, nowMs)
