@@ -35,8 +35,8 @@ pub(crate) struct Observation {
     /// agent. It covers its work even if its job is over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake_due: bool,
-    /// Its job ended by itself, has no record or waits to be resumed: the next scan wakes the agent or starts the
-    /// job again, so it covers its work until then.
+    /// Its job ended by itself, has no record or waits to be resumed: the next scan wakes the agent
+    /// or starts the job again, so it covers its work until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     next_scan_acts: bool,
     #[serde(
