@@ -8474,6 +8474,55 @@ mod approval_durability_tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
+    /// #4247, #4248: an older build cleared the send and logged that it had.
+    #[test]
+    fn a_daemon_starting_on_an_older_builds_database_wont_repeat_a_send_it_gave_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let send = |arc: &ArcStore, key: &str, at| {
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            arc.begin_side_effect_with_payload(&attempt, &json!({}), None, at)
+                .unwrap()
+        };
+        {
+            let arc = ArcStore::open_bundle(&root).unwrap();
+            for key in ["given up", "never sent"] {
+                send(&arc, key, 1);
+                arc.clear_side_effect(key, 100_000_000).unwrap();
+            }
+            arc.append_flight_event(
+                "1970-01-02",
+                &json!({"event": "side_effect.given_up", "idempotency_key": "given up",
+                    "at_ms": 100_000_000}),
+            )
+            .unwrap();
+        }
+        let daemon = Daemon::open(&root).unwrap();
+        let arc = &daemon.ensure_state().unwrap().arc;
+        let again = send(arc, "given up", 100_000_001);
+        assert!(
+            matches!(
+                again,
+                ouro_arc::SideEffectWithPayloadOutcome::Existing { .. }
+            ),
+            "{again:?}"
+        );
+        let again = send(arc, "never sent", 100_000_001);
+        assert!(
+            matches!(
+                again,
+                ouro_arc::SideEffectWithPayloadOutcome::Started { .. }
+            ),
+            "{again:?}"
+        );
+    }
+
     #[test]
     fn daemon_resume_retains_checkpoint_on_history_save_failure_and_propagates_interrupted_unknown()
     {
