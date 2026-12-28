@@ -4,7 +4,8 @@
 //! play exactly as sent, and a barge-in stops playback at once.
 
 use crate::support::{
-    RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
+    RecordingCallControl, RefusingAddress, media_frame, recv_response, twiml_token, voiced_frames,
+    wait_until,
 };
 use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{
@@ -26,7 +27,7 @@ use sense_voice::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -879,15 +880,10 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
 #[test]
 fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     let audio_dir = tempfile::tempdir().unwrap();
-    let free = || {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let start = |listen: SocketAddr, public: SocketAddr| {
+    let start = |public: SocketAddr| {
         let (_host, connector) = MockHost::new("tok-voice", Limits::default(), true);
         VoiceSense::start(
             VoiceConfig {
-                listen: listen.to_string(),
                 public_base_url: format!("http://{public}"),
                 ..config(audio_dir.path())
             },
@@ -898,15 +894,34 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
         )
         .unwrap()
     };
-    let (ours, dead) = (free(), free());
-    let reached = start(ours, ours);
+    // A tunnel to the first line, asked once by that line and once by another.
+    let tunnel = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = tunnel.local_addr().unwrap();
+    let reached = start(ours);
+    let line = reached.local_addr().unwrap();
+    let carried = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut asked, _) = tunnel.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                asked.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let mut answer = TcpStream::connect(line).unwrap();
+            answer.write_all(&request).unwrap();
+            std::io::copy(&mut answer, &mut asked).unwrap();
+        }
+    });
     let says = reached.handler().probe().unwrap();
     assert_eq!(
         says,
         format!("calls get in: http://{ours} reaches this phone line")
     );
 
-    let unreached = start(free(), dead);
+    let nobody = RefusingAddress::hold();
+    let dead = nobody.addr();
+    let unreached = start(dead);
     let listen = unreached.local_addr().unwrap();
     let why = unreached.handler().probe().unwrap_err().message;
     assert!(why.contains("this Mac gets no answer there"), "{why}");
@@ -915,13 +930,14 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     );
     assert!(why.contains(&fix), "{why}");
 
-    let elsewhere = start(free(), ours);
+    let elsewhere = start(ours);
     let why = elsewhere.handler().probe().unwrap_err().message;
     assert!(why.contains("another agent or another Mac"), "{why}");
+    carried.join().unwrap();
 
     // Twilio's calls don't follow a redirect, so neither does the probe.
-    let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let redirected = start(free(), moved.local_addr().unwrap());
+    let moved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirected = start(moved.local_addr().unwrap());
     let home = redirected.local_addr().unwrap();
     let answers = std::thread::spawn(move || {
         let (mut asked, _) = moved.accept().unwrap();
