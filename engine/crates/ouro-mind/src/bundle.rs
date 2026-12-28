@@ -136,6 +136,8 @@ pub struct AgentConfig {
     /// Whether the agent has the built-in Desk: on unless `"desk": false`.
     pub desk: bool,
     pub desks: BTreeMap<String, Value>,
+    /// Tool names shown in full before the first search; absent means the engine defaults.
+    pub front_tools: Option<Vec<String>>,
     /// Other plugins of Desk's repository whose skills the agent wants, by name.
     pub plugins: Vec<String>,
     /// How long a turn nobody waits on may stand still (`scheduler` in `agent.json`).
@@ -241,6 +243,23 @@ fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> b
             false
         }
     }
+}
+
+fn parse_front_tools(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Option<Vec<String>> {
+    let value = obj.get("frontTools")?;
+    let names = value
+        .as_array()
+        .and_then(|a| a.iter().map(|v| non_blank(Some(v))).collect());
+    if names.is_none() {
+        diags.push(Diagnostic::new(
+            Severity::Warning,
+            codes::FRONT_TOOLS_INVALID,
+            "`frontTools` in agent.json must be a list of tool names. Using the default tools.",
+            RepairActor::AgentRunnable,
+            "Use nonempty names, for example \"frontTools\": [\"shell\", \"read_file\"], or remove the setting.",
+        ));
+    }
+    names
 }
 
 fn first_key<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
@@ -456,6 +475,7 @@ const READ_KEYS: &[&str] = &[
     "vault",
     "desk",
     "desks",
+    "frontTools",
     "plugins",
     "autoUpdate",
     "presence",
@@ -886,6 +906,7 @@ impl Bundle {
             inner,
             provider_fallback,
             desk: obj.get("desk") != Some(&Value::Bool(false)),
+            front_tools: parse_front_tools(&obj, &mut diagnostics),
             desks: obj
                 .get("desks")
                 .and_then(Value::as_object)

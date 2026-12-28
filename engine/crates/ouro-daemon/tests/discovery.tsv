@@ -1,0 +1,100 @@
+house_restart	Restart a service or appliance in the house.	restart something in the house
+library_queue	List what is downloading now, with progress and time left.	check download queue progress
+house_status	Check how the house is doing and which services need attention.	how is the house doing
+library_request	Ask for a movie or series to be downloaded and added to the library.	request a movie or series download
+library_search	Search the library for a show, movie or episode.	search the library for a show
+library_repair	Find why a download is stuck and fix it.	fix a stuck download
+mail_search	Find email messages by sender, words or date.	search my email for the invoice
+mail_send	Send a drafted email to its recipients.	send the drafted email
+coding_spawn	Start a coding agent in a repository.	start a coding agent on this repo
+flight_book	Book a selected flight offer.	book the flight offer
+weather_lookup	Local forecast and current weather by place.	weather forecast in Lisbon
+credential_store	Save a login and password in the vault.	save the password for this login
+describe_image	Read a photo and describe its contents.	look at the photo they sent
+react	Put a thumbs up or other reaction on a message.	react to the message with a thumbs up
+await_condition	Wait for a condition to become true.	wait until the package arrives
+bundle_push	Push the bundle to its remote repository.	push the bundle to its remote
+save_friend_note	Remember a detail about a friend.	remember this about my friend
+file_ouroboros_bug	Report a bug in Ouroboros.	file a bug in ouroboros
+update_config	Change the agent's settings.	change my settings
+stripe_create_card	Issue a virtual card to pay a merchant.	make a virtual card to pay
+send_session_message	Send a message to a coding session in the Copilot app.	message the coding session in the Copilot app
+shepherd_overview	See what the coding agents in terminals are doing.	what are the terminals' coding agents doing
+ado_work_items	Query work items in Azure DevOps.	query Azure DevOps work items
+revive_sense	Restart a stuck sense such as Telegram.	revive the stuck telegram sense
+house_chore	Run a daily household chore.	do the daily chore
+calendar_free	Find open times on a calendar.	any free calendar slots tomorrow
+calendar_move	Reschedule a meeting with its attendees.	move the design meeting to Friday
+calendar_cancel	Cancel an event and notify guests.	cancel the picnic event
+mail_draft	Write a draft email without sending it.	draft an email to the club
+mail_archive	Archive an email thread.	archive old receipt threads
+mail_attachment	Save a file attached to a letter.	get the attachment from the letter
+contacts_find	Find a phone number or address in contacts.	which phone number is in contacts for Bea
+contacts_merge	Merge duplicate address book entries.	combine duplicate contacts for Pat
+notes_pin	Pin a note to a shared board.	pin the key note on our board
+notes_export	Export a notebook as a PDF.	export the garden notebook
+invoice_total	Calculate the sum due across invoices.	total up unpaid invoices
+receipt_scan	Extract the merchant and total from a receipt.	scan this paper receipt
+package_track	Track a parcel by number.	where is parcel number B16
+map_route	Plan the walking route between places.	show a walking route to the pier
+transit_departures	Find the next bus and train departures.	next bus from the zoo
+hotel_cancel	Cancel a hotel reservation.	drop the hotel reservation for June
+flight_status	See a flight's arrival time and delay.	any delay on the flight to Riga
+booking_seats	Choose seats for a reservation.	choose two seats by the aisle
+library_subtitles	Find subtitles for an episode.	Spanish subtitles for episode three
+photo_album	Create an album of photographs.	make a photo album for the team
+music_playlist	List tracks in a playlist.	which tracks are in the rain playlist
+recipe_scale	Adjust ingredient quantities for servings.	scale this recipe for six servings
+groceries_add	Add an item to a grocery list.	add apples to groceries
+lamp_dim	Lower the brightness of a light.	dim the lamp by the door
+thermostat_set	Set the target room temperature.	raise the thermostat to twenty
+door_status	Check whether a door is locked.	is the side door locked
+garden_water	Water a garden bed by zone.	water the garden near the gate
+power_meter	Read electricity consumption.	read the electricity meter
+printer_jobs	Inspect print jobs in the printer queue.	which printer jobs are paused
+network_devices	List devices connected to a network.	devices on the guest network
+backup_restore	Recover a folder from a backup.	restore the photos backup
+disk_space	Inspect storage volume capacity and free space.	free disk space on the archive volume
+log_tail	Show the latest lines of a log.	tail the worker log
+database_tables	Enumerate tables in a database.	which database tables hold sales
+schema_compare	Compare two database schemas.	compare staging and production schemas
+repository_clone	Clone a repository to a new directory.	clone the sample repository
+branch_list	List branches of a repository.	list the branches for paperboat
+pull_review	Review a pull request for defects.	review pull request twelve
+issue_assign	Assign an issue to a contributor.	assign the calendar issue to Kim
+issue_close	Close a resolved issue.	close the resolved issue from Monday
+workflow_retry	Rerun a failed automation workflow.	retry the docs workflow
+release_notes	Show the notes for a software release.	release notes for version three
+artifact_fetch	Download a build artifact.	fetch the build artifact for Linux
+trace_span	Inspect a span of a distributed trace.	inspect the slowest trace span
+metrics_chart	Plot service metrics over a time range.	chart latency metrics for March
+alert_silence	Mute an alert during maintenance.	silence the disk alert for maintenance
+ticket_open	Create a support ticket.	open a ticket with support for the copier
+incident_timeline	List events in an incident timeline.	show the outage incident timeline
+wiki_history	Read earlier versions of a wiki page.	see the history of our wiki page
+wiki_publish	Publish a new wiki revision.	publish the revised wiki guide
+document_translate	Translate a document into another language.	translate the pledge document into Dutch
+sheet_sort	Sort the rows of a spreadsheet.	sort spreadsheet rows by cost
+slides_render	Export a slide deck as images.	render the slides for a handout
+pdf_split	Split a PDF into separate pages.	split the lab PDF after page ten
+zip_extract	Unpack files from a zip archive.	extract the maps zip
+image_resize	Resize a picture to specific dimensions.	resize this picture to fit a postcard
+video_captions	Read captions on a video.	get the captions for the safety video
+meeting_transcript	Retrieve a meeting transcript.	find the transcript of the committee meeting
+channel_members	List members of a chat channel.	who are the garden channel members
+channel_topic	Update the topic of a channel.	change the topic in the launch channel
+thread_reply	Reply to an existing conversation thread.	reply in the thread about lunch
+poll_results	Count votes for each poll option.	how many votes in the picnic poll
+survey_create	Build a survey from questions.	create a volunteer survey
+task_assign	Assign a project task.	assign the paint task to Lee
+task_due	Change a task's due date.	set the task due date to Tuesday
+time_log	Log hours worked on a project.	log two hours of project time
+milestone_progress	Report progress on a milestone.	how much progress on our first milestone
+inventory_count	Count stock by warehouse.	inventory count at the west warehouse
+order_refund	Refund a purchase by order number.	refund order eight
+customer_lookup	Find a customer record by name.	lookup the customer called Oak
+shipment_label	Print a shipping label.	reprint the label on shipment fourteen
+currency_convert	Convert an amount between currencies.	convert yen to Canadian currency
+budget_remaining	Report funds remaining in a budget.	how much of the travel budget remains
+donation_receipt	Get a tax receipt for a donation.	receipt for the winter donation
+volunteer_roster	Show volunteers on a shift.	check the Saturday volunteer roster

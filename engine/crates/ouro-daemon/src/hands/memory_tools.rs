@@ -1,10 +1,9 @@
-//! Personal memory tools backed by `ouro-arc`: `recall_memory` finds what I remember with
-//! provenance, and `track_promise` opens and closes the promises that lead each friend's
-//! continuity context.
+//! Personal memory tools backed by `ouro-arc`: `look_up` finds what I remember with
+//! provenance, and `track_promise` opens and closes the promises on the now board.
 //!
 //! Friends are resolved exactly ([`FriendRoster::resolve_reference`]): an id, a handle, or a
 //! name only one friend has. Lifecycle state (open or closed) always comes from
-//! [`ArcStore::recall_memory`], the same reader the friend context uses.
+//! [`ArcStore::look_up`].
 
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
@@ -271,8 +270,8 @@ impl MemoryTools {
         Value::Object(obj)
     }
 
-    fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        ctx.needs_own("recall_memory")?;
+    fn look_up(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        ctx.needs_own("look_up")?;
         let query = optional_str(input, "query")?;
         let kinds = parse_kinds(input)?;
         let limit = parse_limit(input)?;
@@ -308,7 +307,7 @@ impl MemoryTools {
         };
         let hits = self
             .store
-            .recall_memory(
+            .look_up(
                 query,
                 &MemorySearchOptions {
                     kinds: kinds.clone(),
@@ -647,7 +646,7 @@ impl MemoryTools {
         )?)?;
         self.promise_record(&id)?.ok_or_else(|| {
             format!(
-                "no promise has id `{id}`; recall_memory with status `open` lists open promises \
+                "no promise has id `{id}`; look_up with status `open` lists open promises \
                  and their ids"
             )
         })
@@ -712,7 +711,7 @@ impl MemoryTools {
         let now_ms = self.clock.now_ms();
         let current = self
             .store
-            .recall_memory(
+            .look_up(
                 None,
                 &MemorySearchOptions {
                     kinds: vec![kind.to_string()],
@@ -962,8 +961,8 @@ impl ToolExecutor for MemoryTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new(
-                "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Friend or Family trust.",
+                "look_up",
+                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1031,7 +1030,7 @@ impl ToolExecutor for MemoryTools {
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "recall_memory" => self.recall_memory(&call.input, ctx),
+            "look_up" => self.look_up(&call.input, ctx),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

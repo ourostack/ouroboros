@@ -1907,6 +1907,7 @@ impl HabitRunner for LiveHabitRunner {
         );
         let tools: Arc<dyn ToolExecutor> =
             Arc::new(ouro_hands::CompositeTools::new(vec![Arc::new(rest), tools]));
+        let tools = version.discovery(tools);
         let lock = self.lock_for(&session);
         let Ok(_guard) = lock.try_lock() else {
             return Err(format!("habit `{habit_id}` is already running"));
