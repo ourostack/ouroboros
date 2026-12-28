@@ -84,7 +84,8 @@ use ouro_mind::prompt::{
 use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
-    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
+    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, clamp_max_tokens,
+    model_context_window,
 };
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
@@ -1863,6 +1864,16 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     }
 }
 
+/// The budget of a turn on `model` that asks for up to `reply_tokens` of answer.
+pub fn context_budget(
+    model: &str,
+    reply_tokens: u32,
+    settings: &ouro_mind::bundle::ContextSettings,
+) -> ContextBudget {
+    let reply = clamp_max_tokens(reply_tokens, model, None);
+    ContextBudget::for_model(model_context_window(model), reply as usize, settings)
+}
+
 /// Tokens a request spends next to its messages: its system blocks and its tool catalog.
 fn request_overhead_tokens(system: &[SystemBlock], tools: &[ouro_core::ToolDescriptor]) -> usize {
     let system_text = system
@@ -2259,7 +2270,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             &whole,
             &working,
             &self.budget,
-            self.budget.context_window.saturating_mul(2),
+            self.budget.refused_tokens(),
             self.keep_from.saturating_sub(state.dropped),
             self.guard.start.saturating_sub(state.dropped),
         );
@@ -5604,14 +5615,35 @@ impl Daemon {
         true
     }
 
-    fn budget(&self, model: &str) -> ContextBudget {
-        let ctx = &self.bundle().agent.context;
-        let model_window = model_context_window(model);
-        let context_window = match ctx.max_tokens {
-            Some(configured) => configured.min(model_window),
-            None => model_window,
+    fn budget(&self, cfg: &TurnConfig) -> ContextBudget {
+        context_budget(&cfg.model, cfg.max_tokens, &self.bundle().agent.context)
+    }
+
+    /// What the session's next request measures with `history` and about `new_message` more
+    /// tokens, how that is known, and the budget to trim it by. The measure is the provider's of
+    /// the last request, as v1 trims by, or an estimate when the session has none yet.
+    fn measure(
+        &self,
+        cfg: &TurnConfig,
+        tools: &[ouro_core::ToolDescriptor],
+        history: &[Message],
+        new_message: usize,
+    ) -> (usize, &'static str, ContextBudget) {
+        let fixed = request_overhead_tokens(&cfg.system, tools);
+        let estimate =
+            fixed + session_media_estimate_gap(history) + estimate_tokens(history) + new_message;
+        let (measured, by) = match self.measured_prompt_tokens(&cfg.session_id) {
+            Some(prompt) => (
+                usize::try_from(prompt)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(new_message),
+                "provider",
+            ),
+            None => (estimate, "estimate"),
         };
-        ContextBudget::from_settings(context_window, ctx)
+        // Providers count more or fewer tokens than an estimate does, of either part alike.
+        let fixed = (measured as f64 * fixed as f64 / estimate.max(1) as f64) as usize;
+        (measured, by, self.budget(cfg).with_fixed(fixed))
     }
 
     fn volatile_context(&self, req: &TurnRequest) -> String {
@@ -6026,7 +6058,7 @@ impl Daemon {
             version.instructions(&self.instructions),
             Vec::new(),
             &[],
-            self.budget(&cfg.model),
+            self.budget(cfg),
         )
         .for_trust(cfg.trust)
     }
@@ -6895,25 +6927,9 @@ impl Daemon {
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
         let user_message = attach_turn_context(&user_message, &evidence);
-        let budget = self.budget(&cfg.model);
-        // The provider's measure of the last request, as v1 trims by, plus the new message;
-        // the estimate only when the session has no measure yet.
         let new_message = estimate_tokens(std::slice::from_ref(&user_message));
-        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
-            Some(prompt) => (
-                usize::try_from(prompt)
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(new_message),
-                "provider",
-            ),
-            None => (
-                request_overhead_tokens(&cfg.system, &active_tools.descriptors())
-                    + session_media_estimate_gap(&history)
-                    + estimate_tokens(&history)
-                    + new_message,
-                "estimate",
-            ),
-        };
+        let (measured, measured_by, budget) =
+            self.measure(&cfg, &active_tools.descriptors(), &history, new_message);
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, req.trust);
         let trim = trim_report(&history, &history, &budget, measured, own, own);
@@ -6929,6 +6945,7 @@ impl Daemon {
                 )
                 .attr("session_id", req.session.as_str())
                 .attr("target_tokens", trim.target_tokens)
+                .attr("fixed_tokens", budget.fixed_tokens)
                 .attr("measured_tokens", trim.measured_tokens)
                 .attr("measured_by", measured_by)
                 .attr("messages_before", trim.messages_before)
@@ -7505,9 +7522,10 @@ impl Daemon {
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
+        let (_, _, budget) = self.measure(&cfg, &active_tools.descriptors(), &history, 0);
         let mut looped = TrimmingExecutor::new(
             &model,
-            self.budget(&cfg.model),
+            budget,
             &req.session,
             log.as_ref(),
             self.clock.as_ref(),
