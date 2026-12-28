@@ -2454,8 +2454,13 @@ fn foreground_up_loads_the_minder_for_a_kept_bundle() {
     );
     script(
         "systemctl",
-        r#"[ "$*" != "--user enable --now ouro-v2-minder-synthetic.timer" ] ||
-            /bin/cp "$HOME/.config/systemd/user/ouro-v2-minder-synthetic.service" "$HOME/loaded""#,
+        // Like systemd, it names the file it loaded a unit from. `up` enables no timer without that.
+        r#"units="$HOME/.config/systemd/user"
+        case "$*" in
+            "--user show --property=FragmentPath --value "*) [ ! -e "$units/$5" ] || echo "$units/$5" ;;
+            "--user enable --now ouro-v2-minder-synthetic.timer")
+                /bin/cp "$units/ouro-v2-minder-synthetic.service" "$HOME/loaded" ;;
+        esac"#,
     );
     let up = || {
         let mut cmd = Command::new(&exe);
