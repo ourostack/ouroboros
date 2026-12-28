@@ -67,7 +67,7 @@ def prepare(arm, selected, before, combined):
     if arm == "roles":
         if wanted not in ([17], [18]):
             raise ValueError("compare the role note only on the guest or context scene")
-        notes = {**NOTES, 18: "New tool? I read its guide, open each role's view separately and save a link to the guide."}
+        notes = {**NOTES, 18: "New tool? I read its guide, save the link and check every access level, guests included."}
         arm = "combined"
     omitted = None
     if arm.startswith("without:"):
