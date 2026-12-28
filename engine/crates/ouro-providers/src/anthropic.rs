@@ -142,12 +142,17 @@ fn attempt(
         add_beta(&mut h, EFFORT_BETA);
     }
     h.push(("accept".into(), "text/event-stream".into()));
+    let call = cancel.dispatch_model(&request.model, None, None);
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
+    let stream = DecodedStream::boxed(
         resp.body,
-        AnthropicDecoder::default(),
+        AnthropicDecoder {
+            report: call.report(),
+            ..Default::default()
+        },
         cancel.clone(),
-    ))
+    );
+    Ok(call.stream(stream))
 }
 
 /// Adds `beta` to the request's `anthropic-beta` list (creating the header if needed) unless
@@ -494,12 +499,13 @@ enum Held {
 
 #[derive(Default)]
 pub struct AnthropicDecoder {
+    report: ouro_core::CallReport,
     blocks: BTreeMap<u64, Partial>,
     held: Vec<Held>,
     /// A tool call has started: what the message sends from here on is held with it.
     holding: bool,
     last_index: Option<u64>,
-    usage: Usage,
+    usage: Option<Usage>,
     stop: Option<StopReason>,
     done: bool,
 }
@@ -554,7 +560,9 @@ impl AnthropicDecoder {
                 input,
             }));
         }
-        out.push(ModelEvent::Usage(self.usage));
+        if let Some(usage) = self.usage {
+            out.push(ModelEvent::Usage(usage));
+        }
         out.push(ModelEvent::Stop(stop));
         Ok(out)
     }
@@ -597,6 +605,16 @@ fn map_stop(reason: &str) -> StopReason {
 }
 
 impl Decoder for AnthropicDecoder {
+    fn on_json(&self, message: &Value) {
+        let usage = message["usage"].is_object().then(|| {
+            let mut usage = Usage::default();
+            merge_usage(&mut usage, &message["usage"]);
+            usage
+        });
+        self.report
+            .response(message["id"].as_str(), message["model"].as_str(), usage);
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
             return self.on_eof();
@@ -606,7 +624,17 @@ impl Decoder for AnthropicDecoder {
         let index = v["index"].as_u64().unwrap_or(0);
         let mut out = Vec::new();
         match kind {
-            "message_start" => merge_usage(&mut self.usage, &v["message"]["usage"]),
+            "message_start" => {
+                let message = &v["message"];
+                if message["usage"].is_object() {
+                    merge_usage(self.usage.get_or_insert_default(), &message["usage"]);
+                }
+                self.report.response(
+                    message["id"].as_str(),
+                    message["model"].as_str(),
+                    self.usage,
+                );
+            }
             "content_block_start" => {
                 let cb = &v["content_block"];
                 let partial = match cb["type"].as_str().unwrap_or("") {
@@ -684,6 +712,10 @@ impl Decoder for AnthropicDecoder {
                 _ => {}
             },
             "message_delta" => {
+                if v["usage"].is_object() {
+                    merge_usage(self.usage.get_or_insert_default(), &v["usage"]);
+                    self.report.response(None, None, self.usage);
+                }
                 if let Some(r) = v["delta"]["stop_reason"]
                     .as_str()
                     .map(str::trim)
@@ -694,7 +726,6 @@ impl Decoder for AnthropicDecoder {
                     }
                     self.stop = Some(map_stop(r));
                 }
-                merge_usage(&mut self.usage, &v["usage"]);
             }
             "message_stop" => out.extend(self.finish_events()?),
             "error" => {
