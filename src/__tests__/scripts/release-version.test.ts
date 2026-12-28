@@ -316,6 +316,35 @@ describe("planRelease", { timeout: 30_000 }, () => {
     expect(plan.version).toBe("0.1.0-alpha.11")
   })
 
+  it("counts a merge landing once and keeps both branch notes separate from the prior release", () => {
+    const root = makeRepo()
+    git(root, "switch", "-qc", "feature")
+    write(root, "src/a.ts", "export const a = 2\n")
+    write(root, "changes/one.md", "One.\n")
+    commit(root, "first change")
+    write(root, "changes/two.md", "Two.\n")
+    commit(root, "second change")
+    git(root, "switch", "-q", "main")
+    write(root, "src/a.ts", "export const a = 3\n")
+    write(root, "changes/main.md", "Main.\n")
+    commit(root, "prior release")
+    const before = head(root)
+    const published = registry({ "0.1.0-alpha.11": { commit: before } })
+
+    git(root, "switch", "-q", "feature")
+    expect(() => git(root, "merge", "--no-edit", "main")).toThrow()
+    expect(git(root, "diff", "--name-only", "--diff-filter=U").trim()).toBe("src/a.ts")
+    write(root, "src/a.ts", "export const a = 2 + 3\n")
+    commit(root, "resolve the conflict")
+    git(root, "switch", "-q", "main")
+    git(root, "merge", "--no-ff", "-qm", "land feature", "feature")
+
+    const plan = planRelease({ root, before, registry: published })
+    expect(plan.release).toBe(true)
+    expect(entryPairs(plan)).toEqual([["0.1.0-alpha.12", ["One.", "Two."]]])
+    expect(historyPairs(plan)).toEqual([["0.1.0-alpha.11", ["Main."]]])
+  })
+
   it("treats a missing or unknown push start as a push of HEAD alone", () => {
     const root = makeRepo()
     write(root, "changes/first.md", "First.\n")

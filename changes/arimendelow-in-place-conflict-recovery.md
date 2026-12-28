@@ -1,0 +1,1 @@
+Contributors can check whether a follow-up commit will keep a conflicting pull request on its original branch. Release checks no longer suggest force-pushing a rebuilt branch after fetching another writer's work.

@@ -128,9 +128,8 @@ function formatPathList(files) {
 }
 
 const DROP_BUMP_HINT =
-  "Run `npm run release:drop-bump`, then `git push --force-with-lease`: it moves this branch's changelog.json lines " +
-  "into a change note under changes/, puts the release files back, merges main and rebuilds the branch as one commit " +
-  "on main, so no commit on it changes the version."
+  "If already published, start a new branch from the reviewed PR head first. Run `npm run release:drop-bump` " +
+  "on the unpublished branch: it moves the changelog lines into a change note and rebuilds the branch as one commit on main."
 
 // What the branch started from: its merge base's version, changelog versions and change notes, and the notes on the
 // base ref's tip, whose names a new note must not take.
