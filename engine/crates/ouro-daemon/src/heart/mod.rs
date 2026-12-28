@@ -20,10 +20,15 @@ use ouro_core::{OsRng, random_hex};
 
 impl crate::Daemon {
     /// Wakes the agent once, now, with `prompt`: a one-shot scheduled task of its own, so it
-    /// waits for no chat. Answers the task's id.
-    pub(crate) fn wake_agent(&self, title: String, prompt: String) -> crate::Result<String> {
+    /// waits for no chat. `about` is the session it is about, or empty. Answers the task's id.
+    pub(crate) fn wake_agent(
+        &self,
+        about: &str,
+        title: String,
+        prompt: String,
+    ) -> crate::Result<String> {
         let id = format!("task-{}-{}", self.clock().now_ms(), random_hex(&OsRng, 4));
-        self.wake_agent_as(id.clone(), Trust::Family, title, prompt)?;
+        self.wake_agent_as(id.clone(), about, Trust::Family, title, prompt)?;
         Ok(id)
     }
 
@@ -32,19 +37,16 @@ impl crate::Daemon {
     pub(crate) fn wake_agent_as(
         &self,
         id: String,
+        about: &str,
         trust: Trust,
         title: String,
         prompt: String,
     ) -> crate::Result<()> {
         let store = self.arc_store()?;
         let now_ms = self.clock().now_ms();
-        match store.create_scheduled_task(&store.wake_task(
-            id,
-            title,
-            prompt,
-            trust.as_str(),
-            now_ms,
-        )) {
+        let task = store.wake_task(id, title, prompt, trust.as_str(), now_ms);
+        let source = (store.source_for_session(about, Some(now_ms))).unwrap_or_default();
+        match store.create_scheduled_task_from(&task, &source) {
             Err(ArcError::AlreadyExists { .. }) => return Ok(()),
             made => made?,
         };

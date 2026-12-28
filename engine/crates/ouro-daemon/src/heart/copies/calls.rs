@@ -1019,6 +1019,10 @@ impl Copies {
         let mut kept = receipt.clone();
         // As a sense's own receipt names it.
         kept["external_message_id"] = receipt["message_id"].clone();
+        // Who was in the chat then is not who is there when this is read again.
+        if let Some(kept) = kept.as_object_mut() {
+            kept.remove("people");
+        }
         let now = self.clock.now_ms();
         let keep = |key: &str| self.store.record_sent_elsewhere(key, &kept, now).is_ok();
         if keep(key) && keep(&call.key) {

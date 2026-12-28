@@ -17,9 +17,9 @@ use std::time::Duration;
 /// or joined isn't missed; a stated requirement.
 const FRESH_MS: u64 = 60_000;
 
-/// 20 s: Claude 12-27, for #3808, the 15 s the iMessage sense allows BlueBubbles for the list and
-/// some for its checks after; a later answer is unknown. A guess, not measured.
-const ASK_LIMIT: Duration = Duration::from_secs(20);
+/// 5 s: Claude 12-28, for #3808: the message has gone and the turn waits for this, and BlueBubbles
+/// is on the same Mac; a later answer is unknown. A guess, not measured.
+const ASK_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Who {
@@ -111,7 +111,7 @@ impl Host {
         let Who::These(accounts) = self.people_in(&place, now_ms).who else {
             return None;
         };
-        let friends = self.inner.friends.records();
+        let friends = self.friend_records();
         let named = |handle: String| {
             let has = |f: &&FriendRecord| {
                 (f.external_ids.iter()).any(|e| e.matches(sense, &handle, None))

@@ -159,7 +159,8 @@ fn an_unconfirmed_account_is_nobody_i_know() {
         &h.root,
         "unverified",
         json!({
-            "id":"unverified", "name":"Pat", "trustLevel":"friend", "admissionState":"unverified"
+            "id":"unverified", "name":"Pat", "trustLevel":"friend", "admissionState":"unverified",
+            "externalIds":[{"provider":"aad","externalId":"pat-1"}]
         }),
     );
     // The same words again in one chat still came from there; in another, from either.
@@ -170,7 +171,7 @@ fn an_unconfirmed_account_is_nobody_i_know() {
                     idempotency_key: key,
                     transport: "teams",
                     payload: &json!({"friend_id":"unverified","params":{
-                        "transport":"teams","conversation_id":chat,
+                        "transport":"teams","conversation_id":chat,"sender_external_id":"pat-1",
                         "content_blocks":[{"kind":"text","text":"pack the atlas"}]
                     }}),
                 },

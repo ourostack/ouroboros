@@ -174,8 +174,10 @@ impl ArcStore {
         self.read_transaction(|tx| tx.session_source(session, at_ms))
     }
 
-    pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Result<Source> {
+    /// Where what a tool saves for `ctx` comes from. Not knowing it is no reason to refuse the work.
+    pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Source {
         self.source_for_session(ctx.starting_session(), Some(at_ms))
+            .unwrap_or_default()
     }
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {

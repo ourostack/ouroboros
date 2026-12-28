@@ -442,7 +442,7 @@ pub fn check(
                         let title = format!("{} on {host} has a red doctor line", peer.name);
                         let prompt = red_prompt(&peer.name, &host, agent, &fresh);
                         daemon
-                            .wake_agent(title, daemon.redactor().redact(&prompt))
+                            .wake_agent("", title, daemon.redactor().redact(&prompt))
                             .map_err(std::io::Error::other)?;
                     }
                 }
@@ -544,6 +544,7 @@ fn wake(
 ) -> std::io::Result<String> {
     let id = daemon
         .wake_agent(
+            "",
             format!("{} on {} is dark", peer.name, peer.host),
             dark_prompt(peer, misses, &daemon.redactor().redact(why), how),
         )

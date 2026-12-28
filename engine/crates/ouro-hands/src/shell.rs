@@ -167,9 +167,7 @@ impl ShellTools {
             spec = spec.timeout_ms(ms.clamp(1, cap));
         }
         let background = || {
-            // Not knowing it is no reason to refuse the job.
             let source = self.jobs.store().tool_source(ctx, self.clock.now_ms());
-            let source = source.unwrap_or_default();
             self.jobs
                 .start(&spec, command, &cwd, &ctx.session_id, source)
                 .map_err(|e| e.to_string())

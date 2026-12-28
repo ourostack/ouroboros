@@ -217,9 +217,9 @@ impl ChildRegistry {
         self.children.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Where a child that `parent` starts now is from. Not knowing it is no reason not to start it.
+    /// Where a child that `parent` starts now is from.
     pub(crate) fn source(&self, parent: &ToolContext, now_ms: u64) -> Source {
-        self.store.tool_source(parent, now_ms).unwrap_or_default()
+        self.store.tool_source(parent, now_ms)
     }
 
     /// Holds a new child of `session` as running, then saves its record, before its thread
