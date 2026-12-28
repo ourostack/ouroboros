@@ -18,7 +18,7 @@ fn main() {
         Some(stdout),
         |out| {
             print!("{}", out.stdout);
-            std::io::stdout().flush().expect("print the answer");
+            let _ = std::io::stdout().flush();
             eprint!("{}", out.stderr);
         },
     );
