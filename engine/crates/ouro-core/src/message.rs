@@ -849,10 +849,10 @@ pub struct ToolDescriptor {
     /// count: a delete is idempotent, and "don't delete it" must still stop it.
     #[serde(default)]
     pub takes_repeatable: bool,
-    /// Every call from a guest's turn is refused, so a guest's turn isn't told of the tool: its
-    /// name can say which services the owner uses.
+    /// Refuses a call from a guest's turn that nobody approved. A tool's name can say which services
+    /// the owner uses, so [`crate::exec::offered_tools`] keeps it from the guests it would refuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden_from_guests: bool,
+    pub refuses_guests: bool,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -868,7 +868,7 @@ impl ToolDescriptor {
             confirm: false,
             defer_loading: false,
             takes_repeatable: false,
-            hidden_from_guests: false,
+            refuses_guests: false,
         }
     }
 
@@ -890,8 +890,8 @@ impl ToolDescriptor {
         self
     }
 
-    pub fn hidden_from_guests(mut self) -> Self {
-        self.hidden_from_guests = true;
+    pub fn refusing_guests(mut self) -> Self {
+        self.refuses_guests = true;
         self
     }
 
