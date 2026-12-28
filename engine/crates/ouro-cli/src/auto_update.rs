@@ -835,6 +835,14 @@ fn recovery(failed: &Failure, installed: Option<&str>) -> String {
     steps.join(", then ")
 }
 
+/// What held the release that waits at the last check.
+fn last_check(state: &State) -> String {
+    let at = ouro_arc::format_iso8601_utc(state.looked_ms);
+    state.held.as_ref().map_or_else(String::new, |why| {
+        format!(". At the last check, {at}: {why}")
+    })
+}
+
 /// Which release waits, since when, what held it at the last check, and when turns and messages
 /// stop holding it. Nothing once a build as new is installed, whoever installed it.
 fn waiting(installed: Option<&str>, state: &State) -> Option<String> {
@@ -843,9 +851,7 @@ fn waiting(installed: Option<&str>, state: &State) -> Option<String> {
         return None;
     }
     let at = ouro_arc::format_iso8601_utc;
-    let held = state.held.as_ref().map_or_else(String::new, |why| {
-        format!(". At the last check, {}: {why}", at(state.looked_ms))
-    });
+    let held = last_check(state);
     Some(format!(
         "{tag} has waited to install since {}{held}. From {}, running turns and messages no longer hold it; `{TOOL_NAME} update` installs it now",
         at(state.seen_ms),
@@ -882,7 +888,13 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
             } else {
                 String::new()
             };
-            format!("{bad}, so at its hourly check this install leaves it for a good release that hasn't failed here, as soon as there is one{now}")
+            // A newer one that waits says this itself.
+            let held = if waiting(installed, state).is_none() && state.candidate.is_some() {
+                last_check(state)
+            } else {
+                String::new()
+            };
+            format!("{bad}, so at its hourly check this install leaves it for a good release that hasn't failed here, as soon as there is one{now}{held}")
         });
     // On a marked build a failed step off it is what matters, whatever holds newer ones, unless
     // someone has installed that build by name since.
@@ -1597,8 +1609,8 @@ mod tests {
                     return Live::Unsure("timed out".into());
                 }
                 let stays = then == Some("on the new build");
-                let turns = usize::from(*self.installed.borrow() != OLD || stays);
-                let commit = |new| format!("commit-of-{}", if new { NEW } else { OLD });
+                let turns = usize::from(*self.installed.borrow() != self.kept.get() || stays);
+                let commit = |new| format!("commit-of-{}", if new { NEW } else { self.kept.get() });
                 return Live::Up(json!({"active_turns": vec![json!({}); turns],
                     "last_inbound_ms": null, "engine": {"commit": commit(stays)},
                     "installed_engine": {"commit": self.installed().unwrap().1},
@@ -1819,12 +1831,20 @@ mod tests {
         world.before = Some(OLD);
         world.marked_later = Some(vec![bad(NEWER, OLD), bad(NEW, OLD)]);
         world.busy_neighbour = true;
+        world.kept.set(NEW);
         let done = run(&world);
         assert!(
             matches!(&done, Done::Waiting(why) if why.contains("put back for now")),
             "{done:?}"
         );
         assert_eq!(world.state().candidate.as_deref(), Some(OLD));
+        if cfg!(target_os = "macos") {
+            let says = line(true, Some(NEW), &world.state(), None).says;
+            assert!(
+                says.contains("v2-alpha.47 was put back for now: neighbour"),
+                "{says}"
+            );
+        }
     }
 
     #[test]
