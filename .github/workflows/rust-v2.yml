@@ -303,7 +303,7 @@ jobs:
         run: |
           name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
           # 15 s a try: an agent 2026-12-28, #4484, usually takes 1 s or less in 11 runs, and 3 tries leave the audit its time; measured.
-          curl -fsSL --max-time 15 --retry 2 --retry-max-time 30 -o "$RUNNER_TEMP/cargo-audit.tgz" \
+          curl -fsSL --max-time 15 --retry 2 --retry-max-time 35 -o "$RUNNER_TEMP/cargo-audit.tgz" \
             "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$VERSION/$name.tgz"
           echo "$SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "$name/cargo-audit"
@@ -343,7 +343,7 @@ jobs:
               echo "::warning::crates.io is slow, so this audit skips the check for yanked crates."
             fi
           done
-          echo "::error::The audit couldn't fetch the advisory database in 3 tries. Run this job again."
+          echo "::error::The audit couldn't fetch what it needs in 3 tries. Run this job again."
           exit 1
 
   # Always-reporting summary gate for required branch/merge-queue status checks.
