@@ -894,7 +894,9 @@ impl Copies {
         } else {
             format!("`{id}` isn't on this machine, and {on}")
         };
-        let maybe = if watch.known {
+        let maybe = if watch.known && watch.runs == Some(false) {
+            "so any matched lines you hadn't had are still there"
+        } else if watch.known {
             "so its job may still be running there"
         } else {
             "so it may be there"
