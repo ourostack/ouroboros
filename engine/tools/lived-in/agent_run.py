@@ -32,7 +32,9 @@ def _after_fork() -> None:
         pipe.close()
 
 
-os.register_at_fork(after_in_child=_after_fork)
+# windows_startup.py imports this file through run_lived_in.py, and Windows has no fork.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 class AgentRun:
