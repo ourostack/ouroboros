@@ -343,6 +343,53 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
 }
 
 #[test]
+fn asking_a_watch_to_keep_its_current_state_is_not_an_action() {
+    let w = world();
+    let (watch, failed) = w.call(
+        "schedule_task",
+        json!({"title":"Build", "prompt":"Check build", "on_event":"^build"}),
+    );
+    assert!(!failed, "{watch}");
+    let id = watch["watch_id"].as_str().unwrap();
+    for (key, status, expected) in [
+        ("unchanged", "watching", "rested"),
+        ("pause", "paused", "acted"),
+        ("still-paused", "paused", "rested"),
+        ("resume", "watching", "acted"),
+    ] {
+        let input = json!({"id":id, "status":status});
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            Ok(if step == 0 {
+                vec![
+                    ModelEvent::Block(ContentBlock::tool_use("tune", "tune_watch", input.clone())),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("NO_REPLY".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        }));
+        let mut request = TurnRequest::new("scheduled:review", "check watch");
+        request.trust = Trust::Family;
+        request.inbound_key = Some(key.into());
+        let result = w.daemon.run_turn(&request, &model).unwrap();
+        assert!(result.rest.is_some());
+        assert_eq!(w.status(id), status);
+        let rows = w
+            .arc()
+            .query_readonly(
+                &format!("SELECT DISTINCT outcome FROM model_calls WHERE turn_id = '{key}'"),
+                Default::default(),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(rows, [json!({"outcome":expected})], "{key}");
+    }
+}
+
+#[test]
 fn pausing_holds_a_queued_event_and_resumes_at_the_next_unread_line() {
     let w = world();
     let (reply, failed) = w.call(

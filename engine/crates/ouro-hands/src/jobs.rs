@@ -278,7 +278,8 @@ impl JobManager {
         self.kill_if_running(id).map(|(job, _)| job)
     }
 
-    pub(crate) fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
+    /// The record and whether this caller changed a running job to killed.
+    pub fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
         let job = self.status(id)?;
         if job.status != JobStatus::Running {
             return Ok((job, false));

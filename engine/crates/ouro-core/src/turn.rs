@@ -6825,7 +6825,7 @@ fn process_calls(
             // Tools with both reads and writes report the operation they actually performed.
             let reports_own_action = matches!(
                 member.call.name.as_str(),
-                "rest" | "chat_history" | "web_search" | "fetch_url" | "job_kill"
+                "rest" | "chat_history" | "web_search" | "fetch_url" | "job_kill" | "tune_watch"
             );
             if !raw_executor_failed && !reports_own_action && !is_read(&member.call.name) {
                 deps.cancel.acted();

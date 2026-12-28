@@ -105,9 +105,10 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
 }
 
 /// Ends a job, if it is one of this machine's. One that couldn't be ended is tried again.
-fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
-    match jobs.kill(id) {
-        Ok(_) | Err(JobError::Unknown(_) | JobError::Elsewhere(..)) => Ok(()),
+fn end_job(jobs: &JobManager, id: &str) -> Result<bool, String> {
+    match jobs.kill_if_running(id) {
+        Ok((_, killed)) => Ok(killed),
+        Err(JobError::Unknown(_) | JobError::Elsewhere(..)) => Ok(false),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -140,7 +141,7 @@ fn step(
     }
     if task.status == TASK_PAUSED {
         // The engine may have stopped after saving the pause but before stopping the job.
-        return stop_paused_job(jobs, &monitor);
+        return stop_paused_job(jobs, &monitor).map(|_| ());
     }
     if task.status == "cancelled" {
         end_job(jobs, &monitor.job_id)?;
@@ -308,11 +309,11 @@ pub(super) fn resume(
     Ok(())
 }
 
-pub(super) fn stop_paused_job(jobs: &JobManager, monitor: &JobMonitor) -> Result<(), String> {
-    if monitor.wake_on != WakeOn::Event {
-        end_job(jobs, &monitor.job_id)?;
+pub(super) fn stop_paused_job(jobs: &JobManager, monitor: &JobMonitor) -> Result<bool, String> {
+    if monitor.wake_on == WakeOn::Event {
+        return Ok(false);
     }
-    Ok(())
+    end_job(jobs, &monitor.job_id)
 }
 
 /// Reads the job's new output, and notes how it ended once it has: stopping it at its expiry,
