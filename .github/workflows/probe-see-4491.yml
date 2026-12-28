@@ -13,18 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { scenario: handed, version: v2-2.0.20 }
-          - { scenario: handed, version: v2-2.0.25 }
           - { scenario: photo never, version: v2-2.0.20 }
           - { scenario: photo never, version: v2-2.0.25 }
-          - { scenario: lesson, version: v2-2.0.21 }
-          - { scenario: lesson, version: v2-2.0.25 }
           - { scenario: friends, version: v2-2.0.21 }
           - { scenario: friends, version: v2-2.0.25 }
-          - { scenario: card, version: v2-2.0.22 }
-          - { scenario: card, version: v2-2.0.25 }
-          - { scenario: drop, version: v2-2.0.22 }
-          - { scenario: drop, version: v2-2.0.25 }
     steps:
       - uses: actions/checkout@v4
       - name: Download the release

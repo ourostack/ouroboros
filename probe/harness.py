@@ -489,19 +489,23 @@ def handed():
 # --- #4077: a photo that finishes downloading late ------------------------------------------------
 
 def photo():
-    a = Agent()
+    """Each case has an agent of its own, so a photo from one can't be taken for another's."""
     pictures = lambda r: [b for m in r["body"]["messages"] if isinstance(m.get("content"), list)
                           for b in m["content"] if isinstance(b, dict) and "image" in b.get("type", "")]
-    try:
-        a.start().start_sense()
-
-        def go(case, who, files, words, script=None, wait=75, before=None):
+    def go(case, who, files, words, script=None, wait=75, before=None):
+        a = Agent()
+        try:
+            a.start().start_sense()
+            if script:
+                a.model.scripts["look"] = script
+            until("the sense to take texts", lambda: a.text(f"warm-{time.time()}", PAT if who != PAT else SAM, "Hello")[0][0] == 200, 60)
+            time.sleep(12)
             began = time.time()
             for f, refuse in files.items():
                 a.bb.files[f] = refuse
             answer = a.text(f"m-{case}".replace(" ", "-"), who, words, files=list(files))
             if before:
-                before()
+                before(a)
             first = until("the words", lambda: [r for r in a.model.requests if r["at"] >= began and (words in json.dumps(r["body"]["messages"][-1]) or not words.strip("\ufffc"))], 30)
             session = [r for r in a.model.requests if r["at"] >= began]
             got = until("the photo", lambda: [r for r in a.model.requests if r["at"] >= began and len(pictures(r)) >= len(files)], wait)
@@ -513,33 +517,30 @@ def photo():
                    photo_after_s=round(got[0]["at"] - began, 1) if got else None, script_step=got and [got[0]["script"], got[0]["step"]],
                    pictures_per_request=counts, asked_bluebubbles=len([1 for at, g in a.bb.asked if at >= began and g in files]),
                    last_messages=told, sent=[s["text"] for s in a.bb.sent if s["at"] >= began])
+        finally:
+            a.stop()
+            a.tail(12)
 
-        go("photo ready at once", ROBIN, {"p0": 0}, "Zero look at this")
-        go("first two requests refused", ROBIN, {"p1": 2}, "One look at this")
-        go("first five refused", ROBIN, {"p1b": 5}, "Five look at this")
+    def hold(body):
+        time.sleep(12)
+        return {"tool": "glob", "args": {"pattern": "*.nothing"}}
 
-        def hold(body):
-            time.sleep(12)
-            return {"tool": "glob", "args": {"pattern": "*.nothing"}}
+    def restart(a):
+        time.sleep(1)
+        a.stop(a.sense)
+        time.sleep(1)
+        a.start_sense()
+        log("the sense was restarted")
 
-        a.model.scripts["look"] = [hold, hold, {"text": "I see it."}]
-        go("arrives while a turn runs", SAM, {"p2": 2}, "DO:look at this")
-        go("photo with no words", PAT, {"p3": 2}, "\ufffc")
-        go("one of two photos late", SAM, {"p4": 0, "p5": 2}, "Two photos here")
-
-        def restart():
-            time.sleep(1)
-            a.stop(a.sense)
-            time.sleep(1)
-            a.start_sense()
-            log("the sense was restarted")
-
-        go("sense restarted while waiting", PAT, {"p6": 4}, "Restart look at this", before=restart)
-        if "never" in sys.argv:
-            go("never comes", ROBIN, {"p7": 10 ** 6}, "Never look at this", wait=17 * 60)
-    finally:
-        a.stop()
-        a.tail(25)
+    go("photo ready at once", ROBIN, {"p0": 0}, "Zero look at this")
+    go("first two requests refused", ROBIN, {"p1": 2}, "One look at this")
+    go("first five refused", ROBIN, {"p1b": 5}, "Five look at this")
+    go("arrives while a turn runs", SAM, {"p2": 2}, "DO:look at this", [hold, hold, {"text": "I see it."}])
+    go("photo with no words", PAT, {"p3": 2}, "\ufffc")
+    go("one of two photos late", SAM, {"p4": 0, "p5": 2}, "Two photos here")
+    go("sense restarted while waiting", PAT, {"p6": 4}, "Restart look at this", before=restart)
+    if "never" in sys.argv:
+        go("never comes", ROBIN, {"p7": 10 ** 6}, "Never look at this", wait=17 * 60)
 
 
 # --- #4009: a request made just as the connection ends --------------------------------------------
@@ -630,8 +631,17 @@ def friends():
     a = Agent(friends="0.1.0-alpha.69")
     group = "iMessage;+;chat100"
     a.bb.chats[group] = [ROBIN, SAM]
-    rooms = lambda: [json.loads(line) for f in sorted((a.root / "friends/_rooms").glob("*.jsonl"))
-                     for line in f.read_text().splitlines() if line.strip()] if (a.root / "friends/_rooms").exists() else []
+    def rooms():
+        """The room log, one record a line. Lines that aren't records (git's marks, brackets) are skipped."""
+        found = []
+        for f in sorted((a.root / "friends/_rooms").glob("*.jsonl")):
+            for line in f.read_text().splitlines():
+                try:
+                    found.append(json.loads(line.strip().strip(",")))
+                except ValueError:
+                    pass
+        return found
+
     try:
         a.start().start_sense()
         until("friends to start", lambda: "mcp__friends__" in json.dumps((a.ask("Hi", f"w{time.time()}"), a.model.requests[-1:])), 120)
