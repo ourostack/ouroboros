@@ -3,7 +3,7 @@
 //! its process leads its own group, so a restarted daemon re-attaches to live jobs, finalizes
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
-use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
+use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob, Source};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, ProcInfo, Sandbox, SandboxError, SandboxSpec,
@@ -182,7 +182,7 @@ impl JobManager {
         Ok(cmd)
     }
 
-    /// Starts `command` in the background under `spec` and returns its job id. Of the job's
+    /// Starts `command` in the background under `spec`, for `source`, and returns its job id. Of the job's
     /// folder it may write only the exit file: the daemon opens the log for it, and reads it back.
     /// Linux opens the log again for `> /dev/stderr`, and there a command can write it, not replace it.
     pub fn start(
@@ -191,6 +191,7 @@ impl JobManager {
         command: &str,
         cwd: &Path,
         session: &str,
+        source: Source,
     ) -> Result<String, JobError> {
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
@@ -217,6 +218,7 @@ impl JobManager {
             command: command.to_string(),
             sandbox_profile: format!("{}:{}", detached.backend.name(), spec.profile),
             log_path: log.to_string_lossy().into_owned(),
+            source,
         });
         if let Err(e) = registered {
             kill_tree(detached.pid, detached.container.as_ref());
@@ -345,6 +347,7 @@ mod tests {
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
+                    source: Source::default(),
                 })
                 .unwrap();
         };

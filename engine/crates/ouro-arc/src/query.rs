@@ -2,6 +2,7 @@
 //! `flight_events` retention compaction + `VACUUM`.
 
 use crate::error::{ArcError, Result};
+use crate::jobs::JOB_SOURCE;
 use crate::places::SOURCES;
 use crate::schema;
 use crate::store::{ArcStore, OpenPhase};
@@ -12,7 +13,7 @@ use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -570,16 +571,23 @@ fn execute_readonly_stmt(
 fn shown(table: &str) -> String {
     match table {
         "arc_records" => format!("main.{table} WHERE kind <> '{SOURCES}'"),
+        "runtime_blobs" => format!("main.{table} WHERE key NOT GLOB '{JOB_SOURCE}*'"),
         _ => format!("main.{table}"),
     }
 }
 
-/// `sql` with `main.arc_records` as plain `arc_records`, for which a query gets a view.
+/// The tables with rows that [`shown`] leaves out. A query gets a view of each.
+const PARTLY_SHOWN: [&str; 2] = ["arc_records", "runtime_blobs"];
+
+/// `sql` with `main.arc_records` as plain `arc_records`, and so for each of [`PARTLY_SHOWN`].
 fn unqualified(sql: &str) -> String {
     const MAIN: &str = "main.";
     let mut sql = sql.to_string();
-    while let Some(at) = sql.to_ascii_lowercase().find("main.arc_records") {
-        sql.replace_range(at..at + MAIN.len(), "");
+    for table in PARTLY_SHOWN {
+        let qualified = format!("{MAIN}{table}");
+        while let Some(at) = sql.to_ascii_lowercase().find(&qualified) {
+            sql.replace_range(at..at + MAIN.len(), "");
+        }
     }
     sql
 }
@@ -597,10 +605,12 @@ fn execute_by_name(
     opts: QueryOptions,
     parse_json_cols: bool,
 ) -> Result<ReadOnlyQueryResult> {
-    let tables: BTreeMap<String, &'static str> = sql
+    let words: BTreeSet<String> = sql
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .map(str::to_ascii_lowercase)
-        .filter_map(|word| resolve_queryable_table(&word).map(|table| (word, table)))
+        .collect();
+    let mut tables: BTreeMap<String, &'static str> = (words.iter())
+        .filter_map(|word| resolve_queryable_table(word).map(|table| (word.clone(), table)))
         .collect();
     let mut given = Given::new();
     let mut read_as = BTreeMap::new();
@@ -610,9 +620,12 @@ fn execute_by_name(
         sql.get(..6)
             .is_some_and(|s| s.eq_ignore_ascii_case("pragma"))
     };
-    if tables.contains_key("arc_records") && !pragma(sql) {
-        sql = &unqualified;
-        given.insert("arc_records".into(), BTreeMap::new());
+    if !pragma(sql) {
+        for table in PARTLY_SHOWN.into_iter().filter(|t| words.contains(*t)) {
+            tables.insert(table.into(), table);
+            given.insert(table.into(), BTreeMap::new());
+            sql = &unqualified;
+        }
         name_tables(conn, &given, &tables)?;
     }
     loop {
@@ -656,7 +669,10 @@ fn execute_by_name(
         }
         if !helped {
             let mut there = Vec::new();
-            for table in tables.values() {
+            for table in tables
+                .values()
+                .filter(|t| resolve_queryable_table(t).is_some())
+            {
                 there.push(format!("`{table}` has {}", contents(conn, table)?));
             }
             if there.is_empty() || msg.starts_with("no such table") {

@@ -4130,6 +4130,7 @@ impl Daemon {
             }
         }
         self.wake_agent(
+            "",
             "Messages were left unanswered".into(),
             self.redactor.redact(&format!(
                 "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
