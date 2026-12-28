@@ -2981,7 +2981,7 @@ impl ToolExecutor for McpClientTools {
                         normalize_input_schema(&tool.input_schema),
                     )
                     .with_effect(effect, confirm)
-                    .hidden_from_guests(),
+                    .refusing_guests(),
                 );
             }
         }

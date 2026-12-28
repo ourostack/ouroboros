@@ -1989,7 +1989,7 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        let instructions = version.instructions(&self.instructions);
+        let instructions = version.instructions(&self.instructions, trust);
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,
             instructions,
