@@ -1,10 +1,12 @@
-import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as fsp from "node:fs/promises"
 import * as path from "node:path"
 import { writeJsonAtomic, writeJsonAtomicSync } from "../heart/atomic-file"
+import { inboundJournalDir, inboundRecordFileName, readInboundRecord as readJson } from "../heart/session-path"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { TurnSpoke } from "./turn-attempts"
+
+export { readInboundOutcome } from "../heart/session-path"
 
 /**
  * The shared inbound rule every sense follows (the rule iMessage got on 2026-11-22): an inbound message is
@@ -96,22 +98,6 @@ export interface InboundJournalOptions {
 /** Counts inbounds recorded by this process; see PendingInbound.sequence. */
 let recordSequence = 0
 
-function journalDir(agentRoot: string, sense: string): string {
-  return path.join(agentRoot, "state", "senses", sense)
-}
-
-function fileName(id: string): string {
-  return `${createHash("sha256").update(id).digest("hex")}.json`
-}
-
-function readJson<T>(filePath: string): T | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T
-  } catch {
-    return null
-  }
-}
-
 function listJson(dir: string): string[] {
   try {
     return fs.readdirSync(dir).filter((name) => name.endsWith(".json")).map((name) => path.join(dir, name))
@@ -120,14 +106,9 @@ function listJson(dir: string): string[] {
   }
 }
 
-/** The recorded outcome of one inbound, or null when it has none (still pending, never seen, or past retention). */
-export function readInboundOutcome(agentRoot: string, sense: string, id: string): InboundOutcomeRecord | null {
-  return readJson<InboundOutcomeRecord>(path.join(journalDir(agentRoot, sense), "inbound-outcomes", fileName(id)))
-}
-
 export function openInboundJournal<T>(agentRoot: string, sense: string, options: InboundJournalOptions = {}): InboundJournal<T> {
   const now = options.now ?? Date.now
-  const dir = options.dir ?? journalDir(agentRoot, sense)
+  const dir = options.dir ?? inboundJournalDir(agentRoot, sense)
   const pendingDir = path.join(dir, "pending-inbound")
   const outcomesDir = path.join(dir, "inbound-outcomes")
   fs.mkdirSync(pendingDir, { recursive: true })
@@ -139,8 +120,8 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
     if (!outcome || (!outcome.sessionPending && Date.parse(outcome.settledAt) < cutoff)) fs.rmSync(file, { force: true })
   }
 
-  const pendingPath = (id: string): string => path.join(pendingDir, fileName(id))
-  const outcomePath = (id: string): string => path.join(outcomesDir, fileName(id))
+  const pendingPath = (id: string): string => path.join(pendingDir, inboundRecordFileName(id))
+  const outcomePath = (id: string): string => path.join(outcomesDir, inboundRecordFileName(id))
   const get = (id: string): PendingInbound<T> | null => {
     if (fs.existsSync(outcomePath(id))) return null
     return readJson<PendingInbound<T>>(pendingPath(id))

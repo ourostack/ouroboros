@@ -6,7 +6,7 @@ import type OpenAI from "openai"
 import type { ApprovalRecord } from "./approval-store"
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval"
 import { emitNervesEvent } from "../nerves/runtime"
-import { readInboundOutcome } from "../senses/inbound-journal"
+import { readInboundOutcome } from "./session-path"
 import {
   extractStructuredOutputsFromEvents,
   extractVisibleTextFromAssistantToolCalls,
