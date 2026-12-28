@@ -25,10 +25,20 @@ jobs:
     env:
       MOCK_PORT: "4917"
     steps:
+      # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
       - name: Checkout
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
         uses: actions/checkout@v6
         with:
           # Fetch the merge ref's parents with checkout so the census needs no second connection.
+          fetch-depth: ${{ github.base_ref && 2 || 1 }}
+      - name: Checkout again after a hang
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 2
+        uses: actions/checkout@v6
+        with:
           fetch-depth: ${{ github.base_ref && 2 || 1 }}
 
       - name: Setup Node
@@ -190,6 +200,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@v6
+      - name: Checkout again after a hang
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 2
         uses: actions/checkout@v6
 
       - name: Setup Node

@@ -39,7 +39,19 @@ jobs:
       contents: read
       actions: write
     steps:
-      - name: Checkout
+      # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
+      - &checkout-full
+        name: Checkout
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - &checkout-full-again
+        name: Checkout again after a hang
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 2
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -125,10 +137,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - *checkout-full
+      - *checkout-full-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -161,10 +171,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - *checkout-full
+      - *checkout-full-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -199,10 +207,8 @@ jobs:
           echo "::error::prepass ${{ needs.prepass.result }}, static-checks ${{ needs.static-checks.result }}, coverage-shard ${{ needs.coverage-shard.result }}; see the first failed job"
           exit 1
 
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - *checkout-full
+      - *checkout-full-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -246,10 +252,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - *checkout-full
+      - *checkout-full-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -271,7 +275,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@v6
+      - &checkout-again
+        name: Checkout again after a hang
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 2
         uses: actions/checkout@v6
 
       - name: Setup Node
@@ -323,10 +336,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - *checkout-full
+      - *checkout-full-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -382,8 +393,8 @@ jobs:
       id-token: write
       issues: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - *checkout
+      - *checkout-again
       - name: Check npm still trusts this workflow to publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -409,10 +420,8 @@ jobs:
       # Only for the trusted-publisher alarm, which opens or comments on one issue.
       issues: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - *checkout-full
+      - *checkout-full-again
 
       # On every push, releasing or not: swaps this job's token for an npm publish token and throws it away. When npm
       # refuses (its trusted publisher for this workflow is gone or stale, #2458, #2768), it opens one blocked issue, or
@@ -581,8 +590,8 @@ jobs:
     # and the smoke: 120 + 21 + 5 = 146 min, 34 min of slack.
     timeout-minutes: 180
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - *checkout
+      - *checkout-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -673,8 +682,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - *checkout
+      - *checkout-again
 
       - name: Setup Node
         uses: actions/setup-node@v6
