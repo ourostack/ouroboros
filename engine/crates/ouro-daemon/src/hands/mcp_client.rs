@@ -341,6 +341,7 @@ struct Server {
     entry: McpServerEntry,
     /// What a pending approval remembers of its server. A digest of the settings, so an approval
     /// outlives a daemon restart but not an edit, and the settings themselves are never saved.
+    /// A Friends version is left out, so one also outlives an update.
     binding: String,
     /// Held while checking and restarting the server, so calls that find it down at the same
     /// moment restart it once. An update of the server keeps it, and with it the identity.
@@ -387,7 +388,7 @@ impl ServerSlot {
         Self {
             package: None,
             server: Arc::new(Server {
-                binding: crate::sha256_hex(format!("{entry:?}").as_bytes()),
+                binding: updates::binding(&entry),
                 entry,
                 restart: Arc::default(),
             }),
@@ -599,9 +600,7 @@ struct InnerState {
 
 impl InnerState {
     fn slot(&mut self, server: &Server) -> Option<&mut ServerSlot> {
-        self.slots
-            .iter_mut()
-            .find(|s| s.server.is(server))
+        self.slots.iter_mut().find(|s| s.server.is(server))
     }
 
     /// Routes every listed tool to its server, including the tools of a server that is down.
@@ -2265,7 +2264,8 @@ impl McpClientTools {
     }
 
     /// Publish only the current configuration. Keep the connections, pending starts, retry
-    /// budgets and diagnostics of unchanged servers. New slots start lazily as at boot.
+    /// budgets and diagnostics of unchanged servers. New slots start lazily as at boot. A newer
+    /// version of a server that updates by itself waits for the updater to try it first.
     pub(crate) fn reconcile(&self, entries: Vec<McpServerEntry>, diagnostics: Vec<String>) {
         let mut inner = self.lock_inner();
         if inner.closed {
@@ -2276,15 +2276,22 @@ impl McpClientTools {
             return;
         }
         let mut old = std::mem::take(&mut inner.slots);
+        let config = updates::read_config(&self.bundle_root).ok();
         inner.slots = entries
             .into_iter()
-            .map(
-                |entry| match old.iter().position(|s| s.server.entry == entry) {
+            .map(|entry| {
+                let same = old.iter().position(|s| s.server.entry == entry);
+                let kept = same.or_else(|| {
+                    let config = &config.as_ref()?.1;
+                    old.iter_mut().position(|s| s.follows(&entry, config))
+                });
+                match kept {
                     Some(i) => old.swap_remove(i),
                     None => ServerSlot::new(entry),
-                },
-            )
+                }
+            })
             .collect();
+        updates::identify(&self.bundle_root, &mut inner.slots);
         inner.attempted = inner
             .slots
             .iter()
@@ -2999,10 +3006,7 @@ impl McpClientTools {
             },
             &CancelToken::new(),
             Some(self.timeout),
-            |name| {
-                self.direct_route(name)
-                    .filter(|r| r.server.is(target))
-            },
+            |name| self.direct_route(name).filter(|r| r.server.is(target)),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
         match (outcome.is_error, parsed) {

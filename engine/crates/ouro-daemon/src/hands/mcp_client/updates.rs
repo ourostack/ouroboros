@@ -38,16 +38,28 @@ fn version(entry: &McpServerEntry) -> Option<Version> {
     Version::parse(spec.strip_prefix(FRIENDS)?.strip_prefix('@')?).ok()
 }
 
+/// The entry without the exact Friends version it launches, or `None` when it launches none.
+fn unversioned(entry: &McpServerEntry) -> Option<McpServerEntry> {
+    version(entry)?;
+    let mut entry = entry.clone();
+    if let McpEntryTransport::Stdio { args, .. } = &mut entry.transport {
+        args[1] = FRIENDS.into();
+    }
+    Some(entry)
+}
+
 /// Whether two entries differ in nothing but the exact Friends version they launch.
 fn same_launch(ours: &McpServerEntry, theirs: &McpServerEntry) -> bool {
-    let (Some(_), Some(version)) = (version(ours), version(theirs)) else {
-        return false;
+    unversioned(ours).is_some_and(|ours| unversioned(theirs) == Some(ours))
+}
+
+/// A digest of the settings that make a server the one an approval was given for.
+pub(super) fn binding(entry: &McpServerEntry) -> String {
+    let settings = match unversioned(entry) {
+        Some(any_version) => format!("{any_version:?}"),
+        None => format!("{entry:?}"),
     };
-    let mut moved = ours.clone();
-    if let McpEntryTransport::Stdio { args, .. } = &mut moved.transport {
-        args[1] = format!("{FRIENDS}@{version}");
-    }
-    moved == *theirs
+    crate::sha256_hex(settings.as_bytes())
 }
 
 /// Why this build can't take a release that names the Ouro it needs in `engines["ouro-v2"]`,
@@ -163,7 +175,10 @@ fn running(client: &Client, launch: &Version) -> Option<Version> {
 }
 
 pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
-    if !slots.iter().any(|slot| version(&slot.server.entry).is_some()) {
+    if !slots
+        .iter()
+        .any(|slot| version(&slot.server.entry).is_some())
+    {
         return;
     }
     let Ok((_, config)) = read_config(root) else {
@@ -171,7 +186,8 @@ pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
     };
     let entries = parse_entries(&config).0;
     for slot in slots {
-        if let Some(launch) = version(&slot.server.entry)
+        if slot.package.is_none()
+            && let Some(launch) = version(&slot.server.entry)
             && entries.contains(&slot.server.entry)
         {
             slot.package = Some(Package {
@@ -226,6 +242,29 @@ struct Candidate {
 }
 
 impl ServerSlot {
+    /// Whether this server stays up although `entry` names another version of it. While it
+    /// updates by itself, a newer version saved in agent.json is tried beside it first. `entry`
+    /// can also be from before an update that has since saved this server's own version.
+    pub(super) fn follows(&mut self, entry: &McpServerEntry, config: &Value) -> bool {
+        let ours = &self.server.entry;
+        let Some(package) = &mut self.package else {
+            return false;
+        };
+        if !same_launch(ours, entry) || mode(config, &ours.name) != "auto" {
+            return false;
+        }
+        let entries = parse_entries(config).0;
+        let saved = entries.iter().find(|e| same_launch(ours, e));
+        let Some(ahead) = saved
+            .and_then(version)
+            .map(|saved| saved.cmp_precedence(&package.launch))
+        else {
+            return false;
+        };
+        package.pending |= ahead.is_gt();
+        ahead.is_ge()
+    }
+
     fn candidate(
         &mut self,
         latest: Option<&Result<Release, String>>,
@@ -275,7 +314,7 @@ impl ServerSlot {
         let entries = parse_entries(&config).0;
         let ours = entries.iter().find(|e| same_launch(&self.server.entry, e));
         let Some(saved) = ours.and_then(version) else {
-            package.held = Some("server settings changed; run `ouro-v2 restart`".into());
+            package.held = Some("server settings changed; the next turn uses them".into());
             return None;
         };
         // Another machine that shares this bundle saved a release this one hasn't looked up yet.
@@ -558,5 +597,117 @@ mod tests {
             of(json!({"mcpServers":{"friends":{"autoUpdate":"no"}}})),
             "invalid"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_update_and_an_edit_of_the_version_share_one_server() {
+        use crate::credentials::CredentialManager;
+        use ouro_core::redact::SecretRedactor;
+        use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let npx = root.join("npx");
+        // `release` answers with the version that serves the call.
+        std::fs::write(
+            &npx,
+            r#"#!/usr/bin/python3 -ISB
+import json, sys
+version = sys.argv[2].split('@')[-1]
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {
+        'initialize': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
+            'serverInfo': {'name': 'friends-mcp-server', 'version': version}},
+        'tools/list': {'tools': [{'name': 'release', 'inputSchema': {'type': 'object'}}]},
+        'tools/call': {'content': [{'type': 'text', 'text': version}]},
+    }[req['method']]
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let save = |version: &str, updates: bool| {
+            let config = json!({"mcpServers": {"friends": {"command": "npx",
+                "args": ["-y", format!("{FRIENDS}@{version}")], "env": {"PATH": root},
+                "autoUpdate": updates}}});
+            std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+            super::super::load_bundle_mcp_entries(root).0
+        };
+        let open = || {
+            let redactor = Arc::new(SecretRedactor::new());
+            let credentials = Arc::new(CredentialManager::new("ada", Arc::clone(&redactor)));
+            Arc::new(McpClientTools::from_bundle(root, credentials, redactor))
+        };
+        let release = |tools: &dyn ToolExecutor| {
+            let call = ToolCall {
+                id: "1".into(),
+                name: "mcp__friends__release".into(),
+                input: json!({}),
+            };
+            let ctx = ToolContext {
+                bundle_id: String::new(),
+                session_id: String::new(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            };
+            tools.execute(&call, &ctx).content
+        };
+        let bound = |tools: &Arc<McpClientTools>| {
+            let binding = tools.for_turn().descriptors()[0].binding.clone();
+            assert!(binding.is_some());
+            binding
+        };
+        let publish = |tools: &McpClientTools, version: &str| {
+            let mut inner = tools.lock_inner();
+            inner.slots[0].package.as_mut().unwrap().published = Version::parse(version).ok();
+        };
+
+        // A turn, and an approval, carry on with their server after an update of it.
+        let old = save("1.0.0", true);
+        let tools = open();
+        let turn = tools.for_turn();
+        let approved = bound(&tools);
+        assert_eq!(release(&*turn), "1.0.0");
+        publish(&tools, "1.1.0");
+        tools.check_registry(None, Turn::Alone, || true);
+        assert_eq!(release(&*turn), "1.0.0", "nothing asked for an update");
+        tools.lock_inner().slots[0]
+            .package
+            .as_mut()
+            .unwrap()
+            .pending = true;
+        tools.check_registry(None, Turn::Alone, || true);
+        assert_eq!(release(&*turn), "1.1.0");
+        assert_eq!(bound(&tools), approved);
+        assert_eq!(bound(&open()), approved, "after a restart too");
+
+        // A turn that read agent.json just before the update doesn't bring the old one back.
+        let pid = || tools.status_snapshot()["servers"][0]["pid"].clone();
+        let running = pid();
+        tools.reconcile(old, Vec::new());
+        assert_eq!(release(&*tools.for_turn()), "1.1.0");
+
+        // A newer version in the file is tried beside the working one, once nothing runs.
+        tools.reconcile(save("1.2.0", true), Vec::new());
+        assert_eq!(release(&*tools.for_turn()), "1.1.0");
+        assert_eq!(pid(), running);
+        assert!(tools.update_due(false));
+        publish(&tools, "1.2.0");
+        tools.check_registry(None, Turn::Alone, || true);
+        assert_eq!(release(&*tools.for_turn()), "1.2.0");
+
+        // An older one, or any while updates are off for it, is an edit like any other.
+        tools.reconcile(save("1.1.0", true), Vec::new());
+        assert_eq!(release(&*tools.for_turn()), "1.1.0");
+        tools.reconcile(save("1.2.0", false), Vec::new());
+        assert_eq!(release(&*tools.for_turn()), "1.2.0");
+        assert!(tools.lock_inner().slots[0].package.is_some());
+        assert!(release(&*turn).contains("removed or reconfigured"));
     }
 }
