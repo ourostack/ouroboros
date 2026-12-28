@@ -1,8 +1,10 @@
 //! `ouro-v2 up` straight after `ouro-v2 down`.
 
+use ouro_daemon::control_api::Startup;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 struct Agent {
     root: PathBuf,
@@ -59,8 +61,14 @@ fn up_waits_for_a_stopping_daemon_to_close_its_socket() {
     // Windows refuses whatever is at the path, so a plain file stands in for the socket.
     #[cfg(windows)]
     let closing = std::fs::File::create(&sock).unwrap();
+    let root = agent.root.clone();
     let old = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        // The new daemon says it is starting shortly before it binds.
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !Startup::in_progress(&root) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_secs(2));
         drop(closing);
         #[cfg(windows)]
         std::fs::remove_file(&sock).unwrap();
