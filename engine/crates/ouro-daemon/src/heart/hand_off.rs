@@ -73,6 +73,9 @@ pub(crate) struct HandOff {
     news: Option<News>,
     /// The number of the newest piece of news.
     news_n: u32,
+    /// The session whose `say` was last refused, and the number of the question it was told then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<(String, u32)>,
     /// Nothing is left to do or tell, unless it is told to go on.
     pub(crate) done: bool,
     /// The coding tool that does it, when no strand does.
@@ -134,6 +137,14 @@ impl HandOff {
     fn head(&self, id: &str) -> String {
         format!(
             "{NEWS_PREFIX} a job you handed off has news (`{id}`, news {}).",
+            self.news_n
+        )
+    }
+
+    /// How `say` begins when the tool has just asked something, which tells that question too.
+    fn refusal(&self, id: &str) -> String {
+        format!(
+            "Not told, because it has asked something since you last heard (`{id}`, news {}).",
             self.news_n
         )
     }
@@ -539,8 +550,8 @@ fn start_tool(
     }
     for (id, run, at) in to_stop {
         let how = run_stop(store, now_ms, tools, id, &run, &CancelToken::new());
-        // What it says of one that was cut off is in `maybe_runs` already.
-        if !run.cut_off {
+        // What it says of one whose `start` was cut off is in `maybe_runs` already.
+        if run.handle.is_some() {
             why[at].push_str(&format!(", and {how}"));
         }
     }
@@ -852,12 +863,19 @@ fn say(
     let told = update(store, id, |job, task| {
         let was = (job.clone(), task.clone());
         may(job, task)?;
-        // It asked this just now, so `say` can't be the answer.
+        // It asked this just now, so `say` can't be the answer. The news stays until a turn of the
+        // asker's has finished with it: this one may fail, or be another chat's.
         if news_n.is_some_and(|n| n != job.news_n)
-            && let Some(asks) = job.news.take_if(|n| n.kind == Kind::Asks)
+            && let Some(question) = &job.question
         {
-            return Ok(Err(asks.text));
+            let asks = match &job.news {
+                Some(news) => news.text.clone(),
+                None => format!("It asks: {question}"),
+            };
+            job.refused = Some((ctx.session_id.clone(), job.news_n));
+            return Ok(Err(format!("{} {asks}", job.refusal(id))));
         }
+        let knows = job.refused.take() == Some((ctx.session_id.clone(), job.news_n));
         let next = match (&job.question, task.status.as_str()) {
             (Some(_), _) => "It has its answer and goes on.",
             (None, "active") if job.stuck.is_some() => {
@@ -871,6 +889,7 @@ fn say(
         job.question = None;
         let mut result = job.news.take().and_then(|n| match n.kind {
             Kind::Ended => Some(n.text),
+            Kind::Asks if knows => None,
             Kind::Asks => Some(format!(
                 "{}\nIf you hadn't read that when you said this, see whether it is answered.",
                 n.text
@@ -903,10 +922,7 @@ fn say(
         Ok(Ok(((next, result), was, (job.clone(), task.clone()))))
     })?;
     let ((next, result), was, set) = told.map_err(|asks| {
-        format!(
-            "Not told, because it has asked something since you last heard. {asks}\nAnswer that \
-             with `say`, along with what you wanted to tell it."
-        )
+        format!("{asks}\nAnswer that with `say`, along with what you wanted to tell it.")
     })?;
     if let Some((run, tools)) = tool.as_ref().zip(tools) {
         let told = tools.run(id, run, Do::Say(words), cancel);
@@ -1391,10 +1407,28 @@ pub(crate) fn answered(history: &[Message], head: &str) -> Option<bool> {
 }
 
 fn answered_since(history: &[Message], shows: impl Fn(&str) -> bool) -> Option<bool> {
-    let shows = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if shows(text));
+    answered_block(
+        history,
+        |b| matches!(b, ContentBlock::Text { text, .. } if shows(text)),
+    )
+}
+
+/// The same for the news of `job`, which the error of a refused `say` shows too.
+fn answered_news(history: &[Message], id: &str, job: &HandOff) -> Option<bool> {
+    let (head, refusal) = (job.head(id), job.refusal(id));
+    answered_block(history, |b| match b {
+        ContentBlock::Text { text, .. } => text.starts_with(&head),
+        ContentBlock::ToolResult {
+            content, is_error, ..
+        } => *is_error && content.starts_with(&refusal),
+        _ => false,
+    })
+}
+
+fn answered_block(history: &[Message], shows: impl Fn(&ContentBlock) -> bool) -> Option<bool> {
     let mut rest = history
         .iter()
-        .skip_while(|m| m.role != Role::User || !m.content.iter().any(shows));
+        .skip_while(|m| m.role != Role::User || !m.content.iter().any(&shows));
     rest.next()?;
     Some(rest.any(|m| m.role == Role::Assistant))
 }
@@ -1440,7 +1474,7 @@ pub(crate) fn news(
     }
     for (id, job) in asked_here(arc, session, trust) {
         let head = job.head(&id);
-        if answered(history, &head).is_some() {
+        if answered_news(history, &id, &job).is_some() {
             continue;
         }
         let said = match (&job.news, &job.question) {
@@ -1469,7 +1503,7 @@ pub(crate) fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Mes
     }
     for (id, job) in asked_here(arc, session, trust) {
         let head = job.head(&id);
-        if job.news.is_some() && answered(history, &head) == Some(true) {
+        if job.news.is_some() && answered_news(history, &id, &job) == Some(true) {
             let _ = update(arc, &id, |job, _| {
                 if job.head(&id) == head {
                     job.told();

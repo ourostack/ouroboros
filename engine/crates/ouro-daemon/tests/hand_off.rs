@@ -1104,9 +1104,120 @@ fn a_question_nobody_has_heard_is_not_taken_as_answered() {
     let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
     assert!(is_error && text.contains("It asks: Which year?"), "{text}");
     assert!(!kit.file(&id, "said").exists());
+    // Another chat's turn was told, so the one that waits for the job still has to be.
+    let other = Kit::new();
+    let asked = other.w.hand_off(&other.job()).remove(0);
+    other.shows(&asked, &json!({"state": "asking", "text": "Which year?"}));
+    let more = json!({"id": asked, "say": "Add tram C"});
+    let (text, is_error) = other.w.tool_in("desk", Trust::Family, "hand_off", &more);
+    assert!(is_error && text.contains("It asks: Which year?"), "{text}");
+    assert!(other.sent(1).contains("Which year?"));
+    other.sent_only(1);
+
     kit.w.say(&id, "2024, and add tram C");
     assert_eq!(kit.read(&id, "said"), "session-7: 2024, and add tram C");
     kit.sent_only(0);
+}
+
+/// Runs a turn that tells a job more just as it asks something, and then does what `then` says.
+/// Returns what its model last read, or `None` when the turn failed.
+#[cfg(unix)]
+fn refused(
+    kit: &Kit,
+    then: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+) -> Option<String> {
+    let (job, arc, folder) = (kit.job(), kit.w.arc(), kit.folder.path().to_path_buf());
+    let chat = ScriptedModel::new(move |step, _| {
+        if step == 0 {
+            return Ok(call("off", "hand_off", job.clone()));
+        }
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        let job = tasks.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+        match step {
+            1 => {
+                let asks = json!({"state": "asking", "text": "Which year?"});
+                let file = folder.join(format!("{}.status", job.id));
+                std::fs::write(file, asks.to_string()).unwrap();
+                let more = json!({"id": job.id, "say": "Add tram C"});
+                Ok(call("more", "hand_off", more))
+            }
+            _ => then(step, &job.id),
+        }
+    });
+    let mut req = TurnRequest::new("cli", "Which tram?");
+    req.trust = Trust::Family;
+    let ran = Arc::clone(&chat) as Arc<dyn ModelExecutor>;
+    kit.w.daemon.run_turn_arc(&req, ran).ok()?;
+    let last = chat.requests().pop().unwrap();
+    Some(serde_json::to_string(&last.messages).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_that_refuses_what_a_turn_says_is_told_once() {
+    let kit = Kit::new();
+    let look = json!({"id": "none"});
+    let heard = refused(&kit, move |step, _| {
+        Ok(match step {
+            2 => call("look", "list_scheduled_tasks", look.clone()),
+            _ => say("I'll ask."),
+        })
+    });
+    let heard = heard.unwrap();
+    assert_eq!(heard.matches("Which year?").count(), 1, "{heard}");
+    kit.sent_only(0);
+
+    let kit = Kit::new();
+    let heard = refused(&kit, |step, id| {
+        Ok(match step {
+            2 => call("year", "hand_off", json!({"id": id, "say": "2024"})),
+            _ => say("Told."),
+        })
+    });
+    let heard = heard.unwrap();
+    assert_eq!(heard.matches("Which year?").count(), 1, "{heard}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_that_refused_a_turn_which_then_failed_still_wakes_the_chat() {
+    let kit = Kit::new();
+    let failed = refused(&kit, |_, _| {
+        Err(ModelError::Invalid("the tram site is down".into()))
+    });
+    assert!(failed.is_none(), "{failed:?}");
+    assert!(kit.sent(1).contains("Which year?"));
+    kit.sent_only(1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_the_chat_was_woken_with_meanwhile_is_not_answered_by_another_chat() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.set(
+        "status",
+        r#"if mkdir first 2>/dev/null; then
+            until [ -e second ]; do sleep 0.05; done
+        elif mkdir second 2>/dev/null; then
+            until [ -e go ]; do sleep 0.05; done
+        fi; cat "$OURO_JOB.status""#,
+    );
+    kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+    kit.w.settle();
+    while !kit.folder.path().join("first").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let more = json!({"id": id, "say": "Add tram C"});
+    std::thread::scope(|threads| {
+        let told = threads.spawn(|| kit.w.tool_in("desk", Trust::Family, "hand_off", &more));
+        let woken = kit.sent(1);
+        std::fs::write(kit.folder.path().join("go"), "").unwrap();
+        assert!(woken.contains("Which year?"), "{woken}");
+        let (text, is_error) = told.join().unwrap();
+        assert!(is_error && text.contains("It asks: Which year?"), "{text}");
+    });
+    assert!(!kit.file(&id, "said").exists());
 }
 
 #[cfg(unix)]
