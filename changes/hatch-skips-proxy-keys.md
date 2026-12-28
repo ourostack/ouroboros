@@ -1,0 +1,1 @@
+When `ouro hatch` makes an agent for ouro-v2, its guide no longer offers an Anthropic key that was saved with a proxy's address. ouro-v2 sends keys to Anthropic itself, so the new agent couldn't have answered with it.

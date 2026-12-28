@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import type { DiscoveredCredential, GuideForV2 } from "../../../heart/daemon/cli-types"
 
 const mockEmitNervesEvent = vi.fn()
 
@@ -35,7 +36,7 @@ afterEach(() => {
 
 type RunCliSession = (options: { exitOnToolResult?: (result: string) => boolean }) => Promise<{ exitReason: string; toolResult?: unknown }>
 
-async function runGuide(runCliSession: RunCliSession) {
+async function runGuide(runCliSession: RunCliSession, { found = [], forV2 }: { found?: DiscoveredCredential[]; forV2?: GuideForV2 } = {}) {
   const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "serpentguide-bootstrap-"))
   fs.mkdirSync(path.join(bundlesRoot, "slugger.ouro"), { recursive: true })
   const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
@@ -89,7 +90,7 @@ async function runGuide(runCliSession: RunCliSession) {
         provider: "minimax",
         credentials: { apiKey: "mm-stale" },
         providerConfig: {},
-      }]),
+      }, ...found]),
       scanEnvVarCredentials: vi.fn(() => []),
     }
   })
@@ -126,7 +127,7 @@ async function runGuide(runCliSession: RunCliSession) {
 
   const { defaultRunSerpentGuide } = await import("../../../heart/daemon/cli-defaults")
   try {
-    const result = await defaultRunSerpentGuide()
+    const result = await defaultRunSerpentGuide(forV2)
     const stdout = stdoutWrite.mock.calls.map((call) => String(call[0])).join("")
     return { result, stdout, pingProvider, collectRuntimeAuthCredentials, close, createSpecialistExecTool }
   } finally {
@@ -177,6 +178,25 @@ describe("SerpentGuide bootstrap credentials", () => {
 
     expect(result).toBeNull()
     expect(stdout).toContain("hatch didn't finish: failed to write secrets: No supported secure local secret store")
+  })
+
+  it("offers a proxy's Anthropic key only for an agent on v1", async () => {
+    emitTestEvent("serpent guide skips proxy keys on ouro-v2")
+    const found: DiscoveredCredential[] = [{
+      agentName: "slugger",
+      provider: "anthropic",
+      credentials: { apiKey: "sk-made-up" },
+      providerConfig: { baseUrl: "https://proxy.example.test" },
+    }]
+    const quit: RunCliSession = async () => ({ exitReason: "user_quit" })
+    const onV2 = await runGuide(quit, { found, forV2: { keep: async () => {} } })
+    expect(onV2.stdout).toContain("1. minimax")
+    expect(onV2.stdout).not.toContain("2. anthropic")
+
+    vi.restoreAllMocks()
+    vi.resetModules()
+    const onV1 = await runGuide(quit, { found })
+    expect(onV1.stdout).toContain("2. anthropic")
   })
 
   it("hands the terminal to the hidden vault-secret prompt", async () => {
