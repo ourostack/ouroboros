@@ -248,32 +248,28 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
 
 /// The installed systemd unit, if any, and what to tell the caller. `launchd::start` loads
 /// a Mac's plist as usual, including any job that was written before an interrupted `up`.
-pub(crate) fn prepare(agent: &str, bundle: &Path, running: bool) -> (Option<String>, String) {
-    let keep = || {
-        let home = crate::user_home_dir().ok_or("no home directory")?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        if cfg!(target_os = "macos") {
-            let said = mac_job(
-                &launchd::system,
-                &launchd::agents_dir(),
-                agent,
-                bundle,
-                &exe,
-            )?;
-            Ok((None, said))
-        } else if cfg!(target_os = "linux") {
-            linux_job(&launchd::system, &home, agent, bundle, &exe, running)
-        } else {
-            Ok((None, String::new()))
-        }
-    };
-    keep().unwrap_or_else(|why: String| {
-        (
-            None,
-            format!(
-                " Couldn't confirm automatic startup: {why}. Retry `ouro-v2 up {}`.",
-                crate::shortest_name(bundle)
-            ),
-        )
-    })
+pub(crate) fn prepare(
+    agent: &str,
+    bundle: &Path,
+    running: bool,
+) -> Result<(Option<String>, String), String> {
+    let home = crate::user_home_dir().ok_or("no home directory")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if cfg!(target_os = "macos") {
+        let said = mac_job(
+            &launchd::system,
+            &launchd::agents_dir(),
+            agent,
+            bundle,
+            &exe,
+        )?;
+        Ok((None, said))
+    } else if cfg!(target_os = "linux") {
+        linux_job(&launchd::system, &home, agent, bundle, &exe, running)
+    } else if cfg!(windows) {
+        let said = crate::sign_in::keep(&launchd::system, agent, bundle, &exe)?;
+        Ok((None, said.map_or(String::new(), |said| format!(" {said}."))))
+    } else {
+        Ok((None, String::new()))
+    }
 }

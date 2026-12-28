@@ -473,7 +473,11 @@ pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
 
 /// Refuses to take a job from another agent of the same name, such as the real one a test copied.
 /// One whose bundle is gone has no use for it.
-fn not_anothers(job: &str, theirs: Option<PathBuf>, bundle: &Path) -> Result<(), String> {
+pub(crate) fn not_anothers(
+    job: &str,
+    theirs: Option<PathBuf>,
+    bundle: &Path,
+) -> Result<(), String> {
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     match theirs {
         Some(theirs) if theirs.join("agent.json").exists() && real(&theirs) != real(bundle) => {

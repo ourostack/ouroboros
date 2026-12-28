@@ -210,7 +210,9 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
             format!("{fix}; then run `{again}`, which carries on from there"),
         )
     };
-    if let Some((problem, fix)) = went_wrong((hands.start)(open(&root)?)) {
+    let started = (hands.start)(open(&root)?);
+    let stays_down = stays_down(&started);
+    if let Some((problem, fix)) = went_wrong(started) {
         return Err(half(format!("it didn't start: {problem}"), &fix));
     }
     let mut bot = None;
@@ -278,7 +280,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         false => "",
     };
     let summary = format!(
-        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older} Delete {file}: it holds secrets.",
+        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older}{stays_down} Delete {file}: it holds secrets.",
         hands.computer
     );
     let mut out = done(&answers, &root, &summary);
@@ -296,7 +298,9 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
 /// An agent whose setup got to the end is only seen to be running: what it is by now is its own.
 fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<ExecResult, Stop> {
     let agent = &answers.agent;
-    if let Some((problem, fix)) = went_wrong((hands.start)(open(root)?)) {
+    let started = (hands.start)(open(root)?);
+    let stays_down = stays_down(&started);
+    if let Some((problem, fix)) = went_wrong(started) {
         return Err(stop(
             "hatch_unfinished",
             format!("{agent} is set up, and didn't start: {problem}"),
@@ -304,7 +308,7 @@ fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<
         ));
     }
     let summary = format!(
-        "{agent} was already set up here for {}, and it is running. Nothing in it was changed.",
+        "{agent} was already set up here for {}, and it is running. Nothing in it was changed.{stays_down}",
         answers.person
     );
     let mut out = done(answers, root, &summary);
@@ -348,6 +352,18 @@ fn open(root: &Path) -> Result<Daemon, Stop> {
             ),
         )
     })
+}
+
+/// What to say when `up` couldn't set the agent up to start after a restart.
+fn stays_down(up: &ExecResult) -> String {
+    let ExecResult::Outcome { outcome, .. } = up else {
+        return String::new();
+    };
+    let why = outcome.data.as_ref();
+    why.and_then(|d| d["startup_problem"].as_str())
+        .map_or(String::new(), |why| {
+            format!(" It may not start again after the computer restarts: {why}.")
+        })
 }
 
 /// What a step that ends in its own answer got stuck on, and what to do about it.

@@ -1,0 +1,2 @@
+- On Windows, an agent kept in `~/AgentBundles` and started with a plain `ouro-v2 up` starts again each time you sign in. Before, somebody had to run `ouro-v2 up` after every restart. `ouro-v2 hatch` says so when it couldn't set that up, and why.
+- `ouro-v2 down` also stops an agent that is still starting.

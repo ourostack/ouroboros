@@ -39,6 +39,7 @@ mod restart_cli;
 mod sense_connect;
 mod serve;
 mod serve_v1;
+mod sign_in;
 mod startup;
 mod sync;
 pub mod updater;
@@ -272,7 +273,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "up",
         aliases: &[],
-        summary: "Start the daemon and check its health. Plain up sets up automatic startup on Mac and Linux and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
+        summary: "Start the daemon and check its health. Plain up sets up automatic startup and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -2449,11 +2450,18 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
             .iter()
             .any(|folder| root.parent() == Some(folder.as_path()));
-    let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
+    let startup = if managed && startup::valid_name(&agent) {
         startup::prepare(&agent, &root, running.is_some())
     } else {
-        (None, String::new())
+        Ok((None, String::new()))
     };
+    let startup_problem = startup.as_ref().err().cloned();
+    let (systemd_unit, startup_message) = startup.unwrap_or_else(|why| {
+        let again = shortest_name(&root);
+        let said =
+            format!(" Couldn't confirm automatic startup: {why}. Retry `{TOOL_NAME} up {again}`.");
+        (None, said)
+    });
     let finish = || {
         let minder = minded();
         let backup = managed.then(|| first_backup::for_up(&root)).flatten();
@@ -2487,6 +2495,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "sense_socket": desc.sense_socket,
             "already_running": true,
             "systemd_unit": systemd_unit,
+            "startup_problem": startup_problem,
             "first_backup": backup,
         }));
         out.next = vec![
@@ -2827,6 +2836,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "already_running": false,
                 "launch_agent": launch_agent,
                 "systemd_unit": systemd_unit,
+                "startup_problem": startup_problem,
                 "first_backup": backup,
             }));
             out.next = vec![
@@ -3158,9 +3168,31 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
             shortest_name(root)
         )
+    } else if cfg!(windows) {
+        match sign_in::kept(&launchd::system, agent, root) {
+            Ok(true) => format!(
+                " Windows won't start it until `{TOOL_NAME} up {}` or the next sign-in.",
+                shortest_name(root)
+            ),
+            Ok(false) => String::new(),
+            Err(why) => format!(" Windows may start it at the next sign-in: {why}."),
+        }
     } else {
         String::new()
     };
+    // A starting daemon has no record of its own yet to stop it by.
+    let starting = Instant::now() + UP_ANSWERS;
+    while Startup::in_progress(root) {
+        if Instant::now() > starting {
+            let problem = format!("the daemon for `{agent}` is still starting.{stays}");
+            let fix = format!(
+                "run `{TOOL_NAME} down --bundle {0}` again once `{TOOL_NAME} status --bundle {0}` no longer says it is starting",
+                root.display()
+            );
+            return refused(Box::new(failure("down", "still_starting", problem, fix)));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
             "down",
@@ -3908,7 +3940,8 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
 
 /// How long a starting daemon waits for Node and its Desk.
 const DESK_AT_START: Duration = Duration::from_secs(10);
-/// How long `up` waits for the daemon it started: those, then 15 seconds to start.
+/// How long `up` waits for the daemon it started, and `down` for one that is starting: those, then
+/// 15 seconds to start.
 const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
 
 /// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's

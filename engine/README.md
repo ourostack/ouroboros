@@ -129,7 +129,7 @@ On macOS, grant the few permissions the engine needs once, up front: [macOS perm
 
 `ouro-v2 hatch --answers <file>` makes a person their own agent on this computer and starts it. An agent on ouro-v2 can ask them the questions in a chat and, with somebody it trusts as family, run this for them, using its built-in [`set-up-an-agent`](crates/ouro-hands/skills/set-up-an-agent/SKILL.md) skill. The skill shows the answers file and says which accounts work.
 
-The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux and Windows they talk to it with `ouro-v2 chat`. After the computer restarts, somebody has to start it again with `ouro-v2 up --agent <agent>`.
+The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux and Windows they talk to it with `ouro-v2 chat`. After the computer restarts, the agent starts again: at boot on most Linux computers, and once they sign in on a Mac or Windows.
 
 ### Check what is running
 
@@ -203,7 +203,7 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
-For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
+For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On Windows, the entry `Ouro <agent>` in your account's `Run` registry key starts the daemon each time you sign in. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
 
 Run `up` again after an interruption. It finishes setup without replacing a running daemon. `ouro-v2 down` stops the service until the next `up` or automatic start. Flags that ask for a different setup, such as `--addr`, `--lane` or `--credential-stdin`, don't install a daemon service. Synthetic agents get no jobs.
 

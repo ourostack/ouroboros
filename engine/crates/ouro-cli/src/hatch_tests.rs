@@ -67,6 +67,9 @@ impl Here {
                     out.state = OutcomeState::Queued;
                 }
                 out.data = Some(json!({"bot": "@juniper_bot"}));
+                if self.fails.get() == "startup" {
+                    out.data = Some(json!({"startup_problem": "the entry is taken"}));
+                }
                 return ExecResult::Outcome {
                     outcome: Box::new(out),
                     text: String::new(),
@@ -235,6 +238,22 @@ fn a_setup_cut_off_carries_on_from_there() {
     let error = here.hatch(&answers()).error.unwrap();
     assert!(error.problem.contains("didn't start"), "{}", error.problem);
     assert_eq!(error.fix.unwrap(), "mend start");
+}
+
+#[test]
+fn an_agent_that_may_stay_down_after_a_restart_is_said() {
+    let here = Here::new();
+    here.fails.set("startup");
+    for says in ["own agent now", "was already set up here"] {
+        let out = here.hatch(&answers());
+        assert!(out.error.is_none(), "{out:?}");
+        assert!(out.summary.contains(says), "{}", out.summary);
+        assert!(
+            out.summary.contains("the entry is taken"),
+            "{}",
+            out.summary
+        );
+    }
 }
 
 #[test]
