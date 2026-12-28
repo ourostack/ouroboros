@@ -1,6 +1,6 @@
 import * as fs from "fs"
 import * as path from "path"
-import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, pendingMessageOncePath, queuePendingMessageOnce } from "../../mind/pending"
+import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, pendingMessageOncePath, pendingMessageUnread, queuePendingMessageOnce } from "../../mind/pending"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { DaemonCommand, DaemonHealthResult, DaemonResponse } from "./daemon"
 import {
@@ -151,9 +151,20 @@ export class CriticalHealthNotices {
       const named = name.slice(name.lastIndexOf(":") + 1)
       return name.includes(":") && agents.includes(named) ? named : machineAgent
     }
+    for (const agent of agents) if (!this.states.has(agent)) this.states.set(agent, readState(this.stateFile(agent)))
+    // When another agent becomes the machine's, the incidents it takes over keep their start time.
+    for (const result of results) {
+      const state = this.states.get(recipient(result.name) ?? "")
+      if (!state || result.status !== "critical" || state.incidents[result.name]) continue
+      const known = [...this.states.values()].find((other) => other.incidents[result.name])?.incidents[result.name]
+      if (known) state.incidents[result.name] = { since: known.since, lastCriticalAt: known.lastCriticalAt }
+    }
+    for (const agent of this.states.keys()) if (!agents.includes(agent)) this.states.delete(agent)
     await Promise.all(agents.map(async (agent) => {
+      const state = this.states.get(agent)!
       try {
-        await this.checkAgent(agent, results.filter((result) => recipient(result.name) === agent))
+        // An agent already told of an incident follows it to its end, whoever hears about new ones.
+        await this.checkAgent(agent, state, results.filter((result) => recipient(result.name) === agent || state.incidents[result.name]?.toldAt))
       } catch (error) {
         emitNervesEvent({
           level: "warn",
@@ -166,21 +177,18 @@ export class CriticalHealthNotices {
     }))
   }
 
-  private async checkAgent(agent: string, results: DaemonHealthResult[]): Promise<void> {
-    const root = this.options.agentRoot(agent)
-    const file = path.join(root, "state", "critical-health.json")
-    const pendingDir = getPrivateRuntimePendingDir(agent, root)
-    let state = this.states.get(agent)
-    if (!state) {
-      state = readState(file)
-      this.states.set(agent, state)
-    }
+  private stateFile(agent: string): string {
+    return path.join(this.options.agentRoot(agent), "state", "critical-health.json")
+  }
+
+  private async checkAgent(agent: string, state: NoticeState, results: DaemonHealthResult[]): Promise<void> {
+    const pendingDir = getPrivateRuntimePendingDir(agent, this.options.agentRoot(agent))
     const nowMs = this.now()
     const before = JSON.stringify(state)
     let wake: CriticalHealthWakeCommand | null = null
     try {
       this.updateIncidents(agent, state, pendingDir, results, nowMs)
-      state.unread = state.unread.filter((name) => fs.existsSync(path.join(pendingDir, name)))
+      state.unread = state.unread.filter((name) => pendingMessageUnread(pendingDir, name))
       const rested = !state.lastWakeAt || nowMs - Date.parse(state.lastWakeAt) >= CRITICAL_HEALTH_REWAKE_MS
       const newest = state.unread.at(-1)
       if (newest && (newest !== state.wokenFor || rested)) {
@@ -199,7 +207,7 @@ export class CriticalHealthNotices {
       }
     } finally {
       // Saved before the wake, so a restart in the middle of one doesn't repeat it.
-      if (JSON.stringify(state) !== before) writeState(agent, file, state)
+      if (JSON.stringify(state) !== before) writeState(agent, this.stateFile(agent), state)
     }
     if (wake) await this.sendWake(wake)
   }
@@ -221,7 +229,7 @@ export class CriticalHealthNotices {
     }
 
     for (const result of results) {
-      if (result.status !== "critical") continue
+      if (result.status !== "critical" || (result.repeatsOthers && !state.incidents[result.name])) continue
       const incident = state.incidents[result.name] ??= { since: nowIso, lastCriticalAt: nowIso }
       delete incident.clearSince
       if (incident.toldAt) continue

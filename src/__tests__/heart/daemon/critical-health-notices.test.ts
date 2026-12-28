@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { CriticalHealthNotices, type CriticalHealthWakeCommand } from "../../../heart/daemon/critical-health-notices"
 import type { DaemonHealthResult, DaemonResponse } from "../../../heart/daemon/daemon"
+import { claimPending } from "../../../mind/pending"
 
 const MIN = 60_000
 const T0 = Date.parse("2026-12-10T08:00:00.000Z")
@@ -133,6 +134,49 @@ describe("critical health notices", () => {
     read()
     await checks(120, critical())
     expect(wake).toHaveBeenCalledTimes(5)
+  })
+
+  it("keeps waking the agent when a turn that held the note failed", async () => {
+    await checks(16, critical())
+    const claimed = claimPending(pendingDir())
+    await checks(5, critical())
+    claimed.release()
+    expect(wake).toHaveBeenCalledTimes(1)
+    await checks(60, critical())
+    expect(wake).toHaveBeenCalledTimes(2)
+  })
+
+  it("doesn't open an incident for a result that only repeats others", async () => {
+    await checks(30, critical("disk usage critical", "disk-space"), { ...critical("Sentinel blocked"), repeatsOthers: true })
+    expect(notes()).toEqual([])
+    expect(notes("ouroboros")).toHaveLength(1)
+  })
+
+  it("hands a machine-wide incident to the new machine's agent with its start time", async () => {
+    const disk = critical("disk usage critical", "disk-space")
+    await checks(16, disk)
+    machineAgent = "slugger"
+    notices = start()
+    await checks(1, disk)
+    expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T08:00:00.000Z")])
+    await checks(10, disk)
+    expect(notes("ouroboros")).toHaveLength(1)
+    await checks(3, ok("disk-space"))
+    expect(notes("ouroboros")).toEqual([expect.anything(), expect.stringContaining('"disk-space" is no longer critical')])
+    expect(notes()).toHaveLength(2)
+  })
+
+  it("says nothing more to an agent that stopped running here, and forgets its incidents", async () => {
+    const disk = critical("disk usage critical", "disk-space")
+    await checks(16, disk)
+    agents = ["slugger"]
+    machineAgent = "slugger"
+    await checks(1, disk)
+    expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T08:00:00.000Z")])
+    await checks(4, ok("disk-space"))
+    await checks(5, disk)
+    expect(notes()).toHaveLength(2)
+    expect(notes("ouroboros")).toHaveLength(1)
   })
 
   it("tries again when the note can't be queued, and other agents still hear", async () => {

@@ -211,6 +211,11 @@ function sentinelHealthStatus(receipt: Pick<ContextLossSentinelReceipt, "verdict
   return "critical"
 }
 
+function sentinelRepeatsHealth(receipt: Pick<ContextLossSentinelReceipt, "signals">): boolean {
+  const blocking = receipt.signals.filter((signal) => signal.verdictImpact === "blocked")
+  return blocking.length > 0 && blocking.every((signal) => signal.source.kind === "daemon-health")
+}
+
 async function refreshDaemonSentinel(
   agent: string,
   trigger: Extract<ContextLossSentinelTrigger, "daemon_startup" | "daemon_health">,
@@ -223,6 +228,7 @@ async function refreshDaemonSentinel(
       name: `context-loss-sentinel:${agent}`,
       status: sentinelHealthStatus(receipt),
       message: `Sentinel ${receipt.verdict}: ${receipt.summary}`,
+      ...(sentinelRepeatsHealth(receipt) ? { repeatsOthers: true as const } : {}),
     }
   } catch (error) {
     return {
