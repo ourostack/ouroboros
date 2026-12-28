@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   xray:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       MOCK_PORT: "4917"
@@ -186,7 +186,7 @@ jobs:
           if-no-files-found: warn
 
   actions:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
