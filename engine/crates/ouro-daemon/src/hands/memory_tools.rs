@@ -10,7 +10,7 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, ask, close_obligation, keeper, steps_left, title,
     unfinished_ask, unkept,
 };
 use ouro_arc::{
@@ -27,9 +27,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod decisions;
+
 /// Upper bound on a summary, reason, promise or note written by these tools.
 const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
-const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close"];
+const PROMISE_ACTIONS: &[&str] = &["open", "ask", "decide", "step", "link", "close"];
 /// What `told` says when the person needs no message.
 const NOT_NEEDED: &str = "not needed";
 const MS_PER_DAY: u64 = 86_400_000;
@@ -241,7 +243,7 @@ impl MemoryTools {
             .collect()
     }
 
-    fn hit_json(&self, hit: &MemoryHit) -> Value {
+    fn hit_json(&self, hit: &MemoryHit) -> Result<Value, String> {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
@@ -268,10 +270,25 @@ impl MemoryTools {
         if !hit.friend_ids.is_empty() {
             obj.insert("friend_ids".into(), json!(hit.friend_ids));
         }
-        Value::Object(obj)
+        if hit.kind == KIND_OBLIGATIONS
+            && hit.status.as_deref() == Some(ASKED)
+            && let Some(record) = self
+                .store
+                .get_record(&hit.kind, &hit.id)
+                .map_err(|e| e.to_string())?
+            && let Value::Object(decision) = ask::view(&record.body, true)
+        {
+            obj.extend(decision);
+        }
+        Ok(Value::Object(obj))
     }
 
-    fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn recall_memory(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        exclude: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
         ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let kinds = parse_kinds(input)?;
@@ -301,7 +318,8 @@ impl MemoryTools {
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
         let keep = |hit: &MemoryHit| {
-            status.as_ref().is_none_or(|s| s.accepts(hit))
+            exclude != Some((hit.kind.as_str(), hit.id.as_str()))
+                && status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
@@ -352,7 +370,11 @@ impl MemoryTools {
         payload.insert("hit_count".into(), json!(hits.len()));
         payload.insert(
             "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
+            Value::Array(
+                hits.iter()
+                    .map(|h| self.hit_json(h))
+                    .collect::<Result<_, _>>()?,
+            ),
         );
         if hits.is_empty() {
             payload.insert(
@@ -362,13 +384,19 @@ impl MemoryTools {
                 ),
             );
         }
-        Ok(self.redacted_json(&Value::Object(payload)))
+        Ok(Value::Object(payload))
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("track_promise")?;
-        match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
+        match required_str(
+            input,
+            "action",
+            "`open`, `ask`, `decide`, `step`, `link` or `close`",
+        )? {
             "open" => self.open_promise(input, ctx),
+            "ask" => self.ask(input, ctx),
+            "decide" => self.decide(input, ctx),
             "step" => self.finish_step(input),
             "link" => self.link_promise(input),
             "close" => self.close_promise(input),
@@ -390,6 +418,35 @@ impl MemoryTools {
             "friend",
             "who the promise is to: a friend id, a handle, or a name only one friend has",
         )?)?;
+        let requested = optional_str(input, "words")?;
+        let steps = steps(input)?;
+        if requested.is_none() && !steps.is_empty() {
+            return Err("`steps` go with `words`, what the person asked for".into());
+        }
+        if requested.is_none() && optional_str(input, "state")?.is_some() {
+            return Err("an ask needs the person's `words`; a reference alone isn't a go".into());
+        }
+        let ask = requested
+            .map(|_| self.new_ask(input, ctx, &friend.id, &steps))
+            .transpose()?;
+        let source = ask
+            .as_ref()
+            .and_then(ask::Ask::request)
+            .and_then(|d| d.source.as_ref());
+        // Origin lookup accepts a quote from any chat, but only the selected
+        // message above can establish a decision. Don't attribute a paraphrase.
+        let mut reading;
+        let input = if let Some(text) = requested
+            && (!text.chars().any(char::is_alphanumeric)
+                || (source.is_none() && !self.has_quote(&friend.id, text)?))
+        {
+            reading = input.clone();
+            reading["words"] = Value::Null;
+            reading["promise"] = json!(optional_str(input, "promise")?.unwrap_or(text));
+            &reading
+        } else {
+            input
+        };
         let words = optional_str(input, "words")?;
         let quoted = words
             .map(|words| self.check_words(&friend.id, words))
@@ -398,10 +455,6 @@ impl MemoryTools {
             Some(words) => optional_str(input, "promise")?.unwrap_or(words),
             None => required_str(input, "promise", "what I promised, in a sentence")?,
         };
-        let steps = steps(input)?;
-        if words.is_none() && !steps.is_empty() {
-            return Err("`steps` go with `words`, what the person asked for".into());
-        }
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
         let due = match optional_str(input, "due")? {
@@ -409,12 +462,12 @@ impl MemoryTools {
                 parse_when("due", raw, false)?;
                 Some(raw.trim().to_string())
             }
-            None if words.is_some() => None,
+            None if ask.is_some() => None,
             None => Some(format_iso8601_utc(
                 now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
             )),
         };
-        let status = words.map_or("pending", |_| ASKED);
+        let status = if ask.is_some() { ASKED } else { "pending" };
         let kept_by = self.kept_by(input)?;
         if let Some(by) = &kept_by
             && let Keeper::Done(evidence) | Keeper::Told(evidence) =
@@ -428,20 +481,21 @@ impl MemoryTools {
             "{now_ms}-{}",
             self.short_hash(now_ms, &[promise, &friend.id, &ctx.session_id])
         );
-        let channel = ctx
-            .session_id
+        let session = source.map_or(ctx.session_id.as_str(), |s| s.session.as_str());
+        let channel = session
             .split_once(':')
             .map_or("session", |(channel, _)| channel);
         let body = json!({
             "id": id,
-            "origin": {"friendId": friend.id, "channel": channel, "key": ctx.session_id},
+            "origin": {"friendId": friend.id, "channel": channel, "key": session},
             "sourceProvenance": {
                 "kind": "agent_promise",
                 "source": "track_promise",
                 "ref": ctx.session_id
             },
             "content": bounded_text(promise),
-            "words": words,
+            "words": ask.as_ref().and_then(ask::Ask::request).map(|d| &d.words),
+            "ask": ask,
             "steps": steps,
             "status": status,
             "createdAt": now,
@@ -461,16 +515,19 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
 
-        let payload = json!({
+        let mut payload = json!({
             "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), now_ms),
             "id": id,
             "friend": friend_json(&friend),
             "promise": bounded_text(promise),
             "due": due,
-            "kept_by": kept_by.as_deref().unwrap_or(
+            "kept_by": kept_by.as_deref().unwrap_or(if ask.is_some() {
+                "nothing linked"
+            } else {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
-            ),
+            }),
         });
+        ask::annotate(&mut payload, &body);
         Ok(self.redacted_json(&payload))
     }
 
@@ -566,11 +623,17 @@ impl MemoryTools {
                 "`{id}` is not an open promise in a person's `words`, so it has no steps"
             ));
         }
+        let ask = ask::Ask::read(&body)?;
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
         let number = step_number(input, &id, steps)?;
         let step = &mut steps[number - 1];
         let wanted = step["step"].clone();
+        if ask.is_some_and(|a| !wanted.as_str().is_some_and(|name| a.ready(name))) {
+            return Err(format!(
+                "`{wanted}` isn't ready. Check the decision and questions with `ask` before marking it done"
+            ));
+        }
         step["done"] = json!(bounded_text(done));
         let open = steps.iter().filter(|s| left(s)).count();
         let now = format_iso8601_utc(self.clock.now_ms());
@@ -589,9 +652,13 @@ impl MemoryTools {
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        Ok(self.redacted_json(&json!({
+        let mut reply = json!({
             "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
-        })))
+        });
+        if open > 0 {
+            ask::annotate(&mut reply, &body);
+        }
+        Ok(self.redacted_json(&reply))
     }
 
     /// The `kept_by` in `input`, once it names work that can still keep a promise or has.
@@ -622,6 +689,9 @@ impl MemoryTools {
         if !unfinished_ask(&record.body)
             && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by)
         {
+            if !ask::task_told(&self.store, &record.body, &kept_by) {
+                return Err("the task must tell the original chat after the whole ask is agreed. Check it with `ask`".into());
+            }
             return self.close_promise(&json!({
                 "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
             }));
@@ -634,7 +704,9 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
         let next = unkept(&self.store, &self.bundle_root, &body);
-        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by, "next": next})))
+        let mut reply = json!({"linked": id, "kept_by": kept_by, "next": next});
+        ask::annotate(&mut reply, &body);
+        Ok(self.redacted_json(&reply))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -685,7 +757,7 @@ impl MemoryTools {
             };
             json!({"by": by, "state": state, "how": how})
         });
-        Ok(Some(json!({
+        let mut shown = json!({
             "id": record.id,
             "lane": if kind == KIND_OBLIGATIONS_INNER { "inner" } else { "outward" },
             "kind": kind,
@@ -696,7 +768,9 @@ impl MemoryTools {
             "friend": friend,
             "kept_by": keeping,
             "record": body,
-        })))
+        });
+        ask::annotate(&mut shown, &body);
+        Ok(Some(shown))
     }
 
     /// Closes a promise with its outcome. Closing a closed one corrects its outcome.
@@ -707,6 +781,9 @@ impl MemoryTools {
             return Err(format!("`outcome` is {what}, not `{outcome}`"));
         }
         let (kind, record) = self.find_promise(input)?;
+        if outcome == "kept" && !ask::can_keep(&record.body) {
+            return Err("the whole ask isn't agreed or is waiting for answers. Check it with `ask` before closing as kept".into());
+        }
         let id = record.id.clone();
         let note = optional_str(input, "note")?;
         let now_ms = self.clock.now_ms();
@@ -819,23 +896,29 @@ impl MemoryTools {
         }
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
-        // A message went to them if it went to a chat they have written in. Agents speak for
-        // people over MCP.
-        let theirs = |m: &Moment| {
-            let Some((transport, conv)) = m.session.split_once(':') else {
-                return false;
-            };
-            let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
-            let wrote = self.store.find_message(
-                &person.id,
-                None,
-                |transport, sender, tenant| {
-                    let mut ids = person.external_ids.iter();
-                    ids.any(|e| e.matches(transport, sender, tenant))
-                },
-                |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
-            );
-            transport != "mcp" && matches!(wrote, Ok(Some(())))
+        // Only legacy promises infer the recipient from the chats they have written in.
+        let ask = ask::Ask::read(body)?;
+        let mut chats = std::collections::BTreeMap::new();
+        let mut theirs = |m: &Moment| {
+            if let Some(ask) = &ask {
+                return ask.told_by(&self.store, m);
+            }
+            *chats.entry(m.session.clone()).or_insert_with(|| {
+                let Some((transport, conv)) = m.session.split_once(':') else {
+                    return false;
+                };
+                let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
+                let wrote = self.store.find_message(
+                    &person.id,
+                    None,
+                    |transport, sender, tenant| {
+                        let mut ids = person.external_ids.iter();
+                        ids.any(|e| e.matches(transport, sender, tenant))
+                    },
+                    |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
+                );
+                transport != "mcp" && matches!(wrote, Ok(Some(())))
+            })
         };
         let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
         let named = match given {
@@ -847,7 +930,9 @@ impl MemoryTools {
         let name = &person.name;
         let read = "read the two together: if it doesn't tell them, tell them now, then `close` \
                     this again with that message as `told`";
-        let words = body["words"].as_str().or_else(|| title(body));
+        let words = body["words"]
+            .as_str()
+            .or_else(|| if ask.is_none() { title(body) } else { None });
         let mut said = json!({"they_asked": words, "steps_left": steps_left(body)});
         if let Some(m) = named {
             said["you_sent"] = json!(m.text);
@@ -861,11 +946,7 @@ impl MemoryTools {
             ..Span::default()
         };
         let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
-        // One chat has many messages, so each chat is looked up once.
-        let mut chats = std::collections::BTreeMap::new();
-        let last = sent
-            .into_iter()
-            .find(|m| since(m) && *chats.entry(m.session.clone()).or_insert_with(|| theirs(m)));
+        let last = sent.into_iter().find(|m| since(m) && theirs(m));
         let why = given.map_or_else(
             || "no message is named as telling them".to_string(),
             |id| format!("`{id}` is not a message sent to {name} since this promise"),
@@ -951,11 +1032,25 @@ fn steps(input: &Value) -> Result<Vec<Value>, String> {
         Value::Array(steps) => steps,
         _ => return Err("`steps` is a list of strings".into()),
     };
-    let step = |s: &Value| Some(json!({"step": bounded_text(s.as_str()?.trim()), "done": null}));
+    let step = |s: &Value| Some(json!({"step": s.as_str()?.trim(), "done": null}));
     // Some models fill every field, so a blank entry is no step.
     let named = |s: &&Value| s.as_str().is_none_or(|s| !s.trim().is_empty());
-    let steps = given.iter().filter(named).map(step).collect::<Option<_>>();
-    steps.ok_or_else(|| "each of `steps` is a few words".into())
+    let steps = given
+        .iter()
+        .filter(named)
+        .map(step)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("each of `steps` is a few words")?;
+    let mut seen = std::collections::HashSet::new();
+    for s in &steps {
+        let name = s["step"].as_str().unwrap_or_default();
+        if !seen.insert(name) || name.chars().count() > MAX_MEMORY_TEXT_CHARS {
+            return Err(
+                "give each step a short, unique name so a decision covers exactly that step".into(),
+            );
+        }
+    }
+    Ok(steps)
 }
 
 impl ToolExecutor for MemoryTools {
@@ -1004,21 +1099,31 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction to do something is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` records a change on the same ask. Before asking anyone, `ask` looks up earlier answers and attempts without sending. Gather what I need before starting. `link` the work, mark each agreed `step` done by its original number or `close` with the true outcome. Delivery closes a promise only with no steps left. Tell the requester where they asked. Private memory, unavailable in guest turns.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, or `close` it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` once. Use the same id to look up the `ask`, `decide`, finish a `step`, `link` or `close`."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
-                        "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
-                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step`: its original number, starting at 1, not its place among the steps left. Give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step`, instead of `step_number`: the exact words of a step with a unique name."},
+                        "words": {"type": "string", "description": "For `open` or `decide`: the person's complete message, including limits. Unmatched words on open are my reading only."},
+                        "state": {"type":"string","enum":["talking","go","later","stopped"],"description":"For `open` (default talking) or `decide`. Record what the person decided; a result or a reaction isn't a decision."},
+                        "why": {"type":"string","description":"For `open`: what they want to achieve."},
+                        "owners": {"type":"array","items":{"type":"string"},"description":"Whose thing or money this is. Name all owners on `open`, or on `decide` if not yet known. Use separate asks for different ownership."},
+                        "reversible": {"type":"boolean","description":"For `open`: true if any one co-owner can agree because the work can be undone. Otherwise all must agree."},
+                        "who": {"type":"string","description":"For `decide`: who said it, if not the requester."},
+                        "message": {"type":"string","description":"The source message id or journal key. Omit only for that person's latest message here."},
+                        "standing": {"type":"boolean","description":"For a standing go, name its original `message` and `words`."},
+                        "covers": {"type":"array","items":{"type":"string"},"description":"For `go`: only the exact unfinished step names agreed to. Exclude other ideas."},
+                        "needs": {"type":"array","description":"For `open` or `decide`: questions still to answer before starting. Once answered, give an empty list.","items":{"type":"object","required":["question","of","by","if_no_answer"],"properties":{"question":{"type":"string"},"of":{"type":"string"},"by":{"type":"string"},"if_no_answer":{"type":"string"}}}},
+                        "query": {"type":"string","description":"For `ask`: what to look up before asking, by default the request."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "Give each step a unique name on `open`, or on `decide` if there was no plan yet. To assign it, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. A task that sends to their chat closes it on delivery. One that only wakes you doesn't: tell them, then `close` it."},
-                        "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
+                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. Delivery closes it only with no steps left. One that only wakes you doesn't: tell them, then `close` it."},
+                        "id": {"type": "string", "description": "Except for `open`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
                         "note": {"type": "string", "description": "For `step` and `close`: what happened, in a sentence. `step` needs one."}
@@ -1031,7 +1136,9 @@ impl ToolExecutor for MemoryTools {
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
-            "recall_memory" => self.recall_memory(&call.input, ctx),
+            "recall_memory" => self
+                .recall_memory(&call.input, ctx, None)
+                .map(|reply| self.redacted_json(&reply)),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),
         };

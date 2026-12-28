@@ -1,0 +1,1 @@
+Saved asks now distinguish a discussion, a go, a deferral and a stop. The next session sees which steps the owners agreed to and where they said it. Unmatched words are labelled as the agent's reading. A task result can't turn a discussion into completed work.
