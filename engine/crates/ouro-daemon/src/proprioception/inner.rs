@@ -280,7 +280,7 @@ fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, &'static str)> {
         let [copilot, server] = own.each_ref().map(|own| end.key.strip_prefix(own));
         let todo = match end.quiet.as_deref() {
             None => {
-                "replace it while it still works, and ask your person only once; `ouro-v2 doctor --probe` says how"
+                "replace it before then, and ask your person only once; `ouro-v2 doctor --probe` says how"
             }
             // Doctor takes a newer Copilot token from the vault by itself; a tool server keeps its own.
             Some(peers::ELSEWHERE) if server.is_some() => {
