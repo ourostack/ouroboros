@@ -3191,6 +3191,7 @@ impl Daemon {
             .ok()
             .flatten()
             .and_then(|arc| arc.flag(PAUSE_CONTROL_FLAG).ok())
+            .or_else(|| ouro_arc::pause_beside_db(self.bundle().root()))
             .unwrap_or(false)
     }
 
@@ -3207,6 +3208,20 @@ impl Daemon {
         let arc = self.arc_store()?;
         arc.set_flag(PAUSE_CONTROL_FLAG, paused, self.clock.now_ms())?;
         Ok(paused)
+    }
+
+    /// [`Self::set_paused`] for a process beside the daemon. When another holds the database, as
+    /// a daemon frozen mid-write does, the choice is saved beside it, where the daemon reads it
+    /// before it sends anything unprompted.
+    pub fn save_pause(&self, paused: bool) -> Result<()> {
+        let asked_at = self.clock.now_ms();
+        match self.set_paused(paused) {
+            Err(DaemonError::Arc(e)) if e.is_busy() => {
+                ouro_arc::save_pause_beside_db(self.bundle().root(), paused, asked_at)?;
+                Ok(())
+            }
+            saved => saved.map(|_| ()),
+        }
     }
 
     pub fn set_sense_paused(&self, sense_id: &str, paused: bool) -> Result<bool> {
@@ -4314,7 +4329,8 @@ impl Daemon {
                     self.set_paused(paused)?;
                 }
                 if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
-                    h.notify_pause(paused);
+                    // A pause saved beside the database during this resume still stands.
+                    h.notify_pause(paused || self.is_paused());
                 }
                 let view = self.composed_ui_view("senses", sense_host).ok();
                 Ok(json!({

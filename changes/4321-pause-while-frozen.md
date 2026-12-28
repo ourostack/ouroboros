@@ -1,0 +1,1 @@
+Pausing an agent now works even when its daemon has frozen in the middle of a write. Before, `ouro-v2 senses --pause` failed with "database is locked", and held messages could go out when the daemon woke. If a pause or resume can't be saved at all, the command now says so, says that messages may still go out, and gives the command to run again.

@@ -25,6 +25,7 @@ mod journals;
 mod machine;
 mod now;
 mod owed;
+mod pause;
 mod query;
 mod runtime;
 mod schedule;
@@ -75,6 +76,7 @@ pub use owed::{
     HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     answered_sql, answers,
 };
+pub use pause::{pause_beside_db, save_pause_beside_db};
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,
     MAX_QUERY_ROWS_CAP, QUERYABLE_TABLES, QueryOptions, ReadOnlyQueryResult, TABLES_IN_WORDS,

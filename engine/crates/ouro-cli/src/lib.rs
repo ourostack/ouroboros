@@ -1947,10 +1947,7 @@ fn model_for(
 
 /// Saves the pause where the daemon reads it, for when no daemon answers.
 fn save_pause(daemon: &Daemon, pause: bool) -> Result<(), String> {
-    daemon
-        .set_paused(pause)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    daemon.save_pause(pause).map_err(|e| e.to_string())
 }
 
 /// Asks a daemon that answers to pause or resume. It gets as long as any quick request, not the
@@ -5483,14 +5480,35 @@ fn execute_for_bundle(
                     None => save_pause(&daemon, pause),
                 };
                 if let Err(msg) = op_res {
+                    let (problem, fix) = if matches!(reached, Reached::Silent(..)) {
+                        let (unsaved, flag) = if pause {
+                            (
+                                "the pause wasn't saved, so messages may still go out",
+                                "--pause",
+                            )
+                        } else {
+                            ("the resume wasn't saved", "--resume")
+                        };
+                        (
+                            format!(
+                                "{unsaved}. The daemon is running but not answering, and the setting couldn't be written: {msg}"
+                            ),
+                            format!(
+                                "run `{TOOL_NAME} senses --bundle {} {flag} --json` again",
+                                root.display()
+                            ),
+                        )
+                    } else {
+                        (msg, format!("run `{TOOL_NAME} doctor --json`"))
+                    };
                     let o = OutcomeBuilder::failed(
                         "senses",
                         AxErrorShape {
                             code: "arc_store_error".into(),
                             exit: EXIT_ERROR,
                             thing: "senses".into(),
-                            problem: msg,
-                            fix: Some(format!("run `{TOOL_NAME} doctor --json`")),
+                            problem,
+                            fix: Some(fix),
                             actor: Some("agent-runnable".into()),
                             valid: None,
                             detail: None,
@@ -5555,7 +5573,7 @@ fn execute_for_bundle(
                 Some("the running daemon made the change")
             } else if matches!(reached, Reached::Gone) {
                 Some(
-                    "read the setting saved in state/ouro.db, which the daemon reads when it starts; none is running",
+                    "read the saved setting, which the daemon reads when it starts; none is running",
                 )
             } else {
                 None
@@ -5564,9 +5582,7 @@ fn execute_for_bundle(
                 checked: how.is_some(),
                 holds: how.map(|_| holds),
                 how: how
-                    .unwrap_or(
-                        "read the setting saved in state/ouro.db; the running daemon didn't answer",
-                    )
+                    .unwrap_or("read the saved setting; the running daemon didn't answer")
                     .into(),
             };
             if unheard.is_some() || !holds {

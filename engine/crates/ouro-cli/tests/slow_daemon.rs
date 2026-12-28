@@ -5,6 +5,7 @@ use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// What `command` says about an agent whose daemon takes connections and says nothing, as one on
@@ -15,6 +16,16 @@ fn ask(command: &[&str]) -> (i32, Value, Duration) {
 
 /// The same, of a daemon that answers its first `answers` requests and then goes silent.
 fn ask_after(answers: usize, command: &[&str]) -> (i32, Value, Duration) {
+    ask_with(answers, command, |_| (), |_, ()| ())
+}
+
+/// The same, with `before` done to the bundle ahead of the command and `after` once it's over.
+fn ask_with<T>(
+    answers: usize,
+    command: &[&str],
+    before: impl FnOnce(&Path) -> T,
+    after: impl FnOnce(&Path, T),
+) -> (i32, Value, Duration) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("slow-daemon-test.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -57,9 +68,11 @@ fn ask_after(answers: usize, command: &[&str]) -> (i32, Value, Duration) {
 
     let mut args: Vec<String> = command.iter().map(ToString::to_string).collect();
     args.extend(["--bundle", bundle, "--json"].map(String::from));
+    let held = before(&root);
     let began = Instant::now();
     let out = run(&args, &mut Cursor::new(Vec::new()));
     let took = began.elapsed();
+    after(&root, held);
     let now = read_descriptor(&root).expect("its record stays, or nothing could find it");
     assert_eq!(now.addr, addr, "no other daemon took its place");
     let text = format!("{}{}", out.stdout, out.stderr);
@@ -107,6 +120,61 @@ fn a_pause_the_daemon_has_not_confirmed_says_so() {
             assert!(next.contains(flag), "asking again is what's left: {v}");
         }
     }
+}
+
+/// Holds SQLite's write lock, as a daemon frozen in the middle of a write does.
+fn frozen_mid_write(root: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    db
+}
+
+#[test]
+fn a_pause_holds_when_the_daemon_froze_mid_write() {
+    for (flag, paused) in [("--pause", true), ("--resume", false)] {
+        let before = |root: &Path| {
+            let arc = ouro_arc::ArcStore::open_bundle(root).unwrap();
+            arc.set_flag("paused", !paused, 1).unwrap();
+            frozen_mid_write(root)
+        };
+        let after = |root: &Path, held: rusqlite::Connection| {
+            drop(held);
+            let arc = ouro_arc::ArcStore::open_bundle(root).unwrap();
+            // The opposite, asked for earlier, reaches the daemon as it wakes.
+            assert!(!arc.set_flag_if_newer("paused", !paused, 2).unwrap());
+            assert_eq!(arc.flag("paused").unwrap(), paused);
+        };
+        let (exit, v, _) = ask_with(0, &["senses", flag], before, after);
+        assert_ne!(exit, 0, "{v}");
+        assert_eq!(v["state"], "uncertain", "{v}");
+        assert_eq!(v["data"]["paused"], paused, "{v}");
+        let summary = v["summary"].as_str().unwrap();
+        assert!(summary.contains("hasn't confirmed it"), "{v}");
+    }
+}
+
+#[test]
+fn a_pause_that_was_not_saved_says_messages_may_still_go_out() {
+    let before = |root: &Path| {
+        // Nothing can be renamed over a folder with something in it.
+        std::fs::create_dir_all(root.join("state/pause.json/in-the-way")).unwrap();
+        frozen_mid_write(root)
+    };
+    let (exit, v, _) = ask_with(0, &["senses", "--pause"], before, |_, held| drop(held));
+    assert_ne!(exit, 0, "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    for said in [
+        "wasn't saved",
+        "messages may still go out",
+        "running but not answering",
+    ] {
+        assert!(problem.contains(said), "{said}: {v}");
+    }
+    let fix = v["error"]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("senses --bundle") && fix.contains("--pause"),
+        "{v}"
+    );
 }
 
 #[test]

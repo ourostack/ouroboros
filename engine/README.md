@@ -153,6 +153,8 @@ After restoring `state/ouro.db`, you can list and read conversations without sta
 
 A running daemon checks its lane providers' listings at startup and every six hours. When one lists a later release of a lane's model, the next Family turn is told once, with the `models --use` command; `state/models-told.json` remembers what it was told.
 
+A pause or resume holds even when the daemon froze while writing to its database: it is saved in `state/pause.json`, which the daemon reads beside the database, and the later choice stands.
+
 ```bash
 ouro-v2 senses --bundle ~/AgentBundles/<agent>.ouro --pause --json
 ouro-v2 approvals --bundle ~/AgentBundles/<agent>.ouro --json
