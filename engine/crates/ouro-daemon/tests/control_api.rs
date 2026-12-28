@@ -1503,7 +1503,8 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     server_handle.join().unwrap();
 }
 
-// Windows itself drops a reply that has arrived when the peer resets the connection.
+// Windows can discard a reply that has arrived once the peer resets the connection, so there
+// even a plain socket loses this race.
 #[cfg(not(windows))]
 #[test]
 fn control_client_keeps_replies_when_peer_closes_with_request_unread() {
