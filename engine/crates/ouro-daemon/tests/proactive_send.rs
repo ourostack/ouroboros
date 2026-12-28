@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.
@@ -1945,7 +1945,14 @@ fn a_message_to_another_agent_says_what_its_turn_ran() {
             transport_meta: json!({"peer": true}),
         };
         assert!(plugin.send_inbound(&inbound).unwrap().accepted);
-        outbox.wait_for(n + 1)[n].1.clone()
+        let reply = outbox.wait_for(n + 1)[n].1.clone();
+        // The reply arrives before its turn ends, and a send until then is handed to that turn.
+        let deadline = Instant::now() + WAIT;
+        while !host.active_turns_snapshot().is_empty() {
+            assert!(Instant::now() < deadline, "the peer's turn never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reply
     };
     let nothing = "\n\n[harness: before this, its turn ran nothing, so what it says about the \
                    state of the world is a guess, however many agents say it]";
