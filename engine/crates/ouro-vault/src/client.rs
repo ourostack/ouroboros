@@ -233,11 +233,16 @@ impl Client {
         username: &str,
         password: &str,
         notes: &str,
+        replaces: &dyn Fn(&str) -> bool,
         wanted: &dyn Fn() -> Result<(), VaultError>,
     ) -> Result<(), VaultError> {
         wanted()?;
         let before = self.items()?;
         let old = before.all.iter().find(|item| item.name == name);
+        let now = old.and_then(|item| item.login.as_ref()?.password.as_ref());
+        if now.is_some_and(|now| !replaces(now)) {
+            return Ok(());
+        }
         let old = old.map_or(&Value::Null, |item| &item.raw);
         let what = if old.is_null() { "create" } else { "update" };
         let path = match text(old, "id") {

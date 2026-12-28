@@ -46,6 +46,13 @@ impl Mac {
         (outcome.to_json().to_string(), states.collect())
     }
 
+    /// Synced, and the only machine that runs the agent.
+    fn alone(mut self) -> Self {
+        self.copies = json!([{"name": "New Mac", "here": true, "senses": [], "seen_s_ago": 1,
+            "alive": true}]);
+        self
+    }
+
     /// Not connected until the daemon was restarted.
     fn needs_a_restart(&self, looks: usize) {
         let mut says = vec![json!({}); looks];
@@ -71,7 +78,7 @@ fn telegram_and_mail_come_along_with_one_restart() {
     let kept = [telegram.record(&TELEGRAM_BOT), old.record(&MAIL)];
 
     // Each stand-in answers for one service, so this one is given the other's address by its job.
-    let new = Mac::new();
+    let new = Mac::new().alone();
     // One look before anything, one for each as it is set up.
     new.needs_a_restart(4);
     let (said, states) = new.bring(&[&TELEGRAM_BOT, &MAIL], &kept);
@@ -82,7 +89,7 @@ fn telegram_and_mail_come_along_with_one_restart() {
     assert_eq!(new.restarts.borrow().len(), 1);
     assert!(!said.contains("ABC-def"), "{said}");
 
-    let new = service.mac();
+    let new = service.mac().alone();
     new.needs_a_restart(2);
     let (said, states) = new.bring(&[&MAIL], &kept);
     assert_eq!(states, ["mail here"], "{said}");
@@ -108,13 +115,22 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     assert!(said.contains("stays on Old Mac"), "{said}");
     new.untouched();
 
-    new.copies = json!({"off": "sync_off"});
+    // It can't tell whether another machine has it.
+    for off in ["sync_off", "no_remote", "no_machine_id"] {
+        new.copies = json!({ "off": off });
+        let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+        assert_eq!(states, ["telegram needs_you"], "{said}");
+        assert!(said.contains("can't see its other machines"), "{said}");
+        new.untouched();
+    }
+
+    let new = new.alone();
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &[]);
     assert_eq!(states, ["telegram needs_you"], "{said}");
     assert!(said.contains("ouro connect telegram"), "{said}");
     new.untouched();
 
-    let here = Mac::new();
+    let here = Mac::new().alone();
     here.says.replace(vec![working()]);
     let (_, states) = here.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"]);
@@ -125,7 +141,7 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
 fn a_busy_agent_is_restarted_once_and_says_so() {
     let old = Mac::new();
     old.connect(TOKEN);
-    let new = Mac::new();
+    let new = Mac::new().alone();
     new.says.replace(vec![json!({})]);
     new.turns.set(Some(1));
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
@@ -143,7 +159,7 @@ fn texts_only_come_to_the_same_apple_account() {
     assert_eq!(kept[0]["account"], "ada@example.com");
 
     let theirs = Texts::that_says(&[], json!({}), json!({"active_alias": "sam@example.com"}));
-    let new = Mac::new();
+    let new = Mac::new().alone();
     new.needs_a_restart(2);
     let mut record = kept[0].clone();
     let options = record["options"].as_array_mut().unwrap();
@@ -170,10 +186,19 @@ fn a_phone_number_still_rings_the_agent() {
     let listen = free();
     assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
     let kept = [old.mac.record(&VOICE)];
-    let new = Phones::new(vec![
+    let mut free_only = Phones::new(vec![number(2, json!({}))]);
+    free_only.mac = free_only.mac.alone();
+    free_only.mac.needs_a_restart(2);
+    let (said, states) = free_only.mac.bring(&[&VOICE], &kept);
+    assert_eq!(states, ["voice needs_you"], "{said}");
+    assert_eq!(free_only.now(0)["voice_url"], "");
+    free_only.mac.untouched();
+
+    let mut new = Phones::new(vec![
         number(1, json!({"voice_url": ANSWER})),
         number(2, json!({})),
     ]);
+    new.mac = new.mac.alone();
     new.mac.needs_a_restart(2);
     let (said, states) = new.mac.bring(&[&VOICE], &kept);
     assert_eq!(states, ["voice here"], "{said}");
@@ -214,4 +239,29 @@ fn only_a_channel_that_works_is_kept_and_an_older_one_never_wins() {
     std::fs::write(mac.plist(), by_hand).unwrap();
     let (_, record) = mac.on(&TELEGRAM_BOT, |here| here.due(&good, None)).unwrap();
     assert!(record.unwrap().is_none());
+}
+
+#[test]
+fn teams_comes_with_its_organisations_and_says_what_azure_needs() {
+    const OTHER: &str = "11111111-2222-3333-4444-555555555555";
+    let mut old = Mac::new();
+    old.api = microsoft("botframework.com");
+    let at = free();
+    assert_eq!(old.teams("right~one", &bot(&at)).0, "done");
+    let mut kept = old.record(&TEAMS);
+    let options = kept["options"].as_array_mut().unwrap();
+    options.extend([json!("--allowed-tenant"), json!(OTHER)]);
+
+    let mut new = Mac::new().alone();
+    new.api = old.api.clone();
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&TEAMS], &[kept]);
+    assert_eq!(states, ["teams needs_you"], "{said}");
+    assert!(said.contains("messaging endpoint"), "{said}");
+    assert!(!said.contains("right~one"), "{said}");
+    assert_eq!(new.app_secret().as_deref(), Some("right~one"));
+    let job = new.job_of("teams");
+    let tenants = job.windows(2).filter(|o| o[0] == "--allowed-tenant");
+    assert_eq!(tenants.count(), 2, "{job:?}");
+    assert_eq!(new.restarts.borrow().len(), 1);
 }

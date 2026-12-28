@@ -615,6 +615,10 @@ impl Connect<'_> {
                 all.iter().position(|n| digits(n.name()) == digits(asked))
             }
             None => all.iter().position(here).or_else(|| {
+                // A free number may be somebody else's to give.
+                if self.bringing.is_some() {
+                    return None;
+                }
                 match was.iter().find(|w| all.iter().any(|n| n.leads_to(w))) {
                     Some(was) => only(&|n| n.leads_to(was)),
                     None => only(&|n| n.rings().is_none()),
