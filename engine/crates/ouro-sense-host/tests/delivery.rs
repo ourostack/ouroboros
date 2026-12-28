@@ -358,7 +358,7 @@ fn an_answer_goes_out_at_once_on_the_connection_a_restarted_sense_came_back_on()
     let runner = FnRunner::new(move |_, on_delta| {
         on_delta("Here is the whole ");
         begun.send(()).unwrap();
-        wait_go.lock().unwrap().recv_timeout(T).unwrap();
+        wait_go.lock().unwrap().recv_timeout(PARKED).unwrap();
         TurnReply::Text(ANSWER.into())
     });
     let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![0, 0, 0]);
@@ -645,7 +645,7 @@ fn stalled_first(wait_for_second: bool) {
         fn recover_outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             self.entered.send(p.idempotency_key.clone()).unwrap();
             if p.idempotency_key == "tool:send_message:active" {
-                self.release.lock().unwrap().recv_timeout(T).unwrap();
+                self.release.lock().unwrap().recv_timeout(PARKED).unwrap();
             }
             Ok(DeliveryReceipt {
                 external_message_id: "original".into(),

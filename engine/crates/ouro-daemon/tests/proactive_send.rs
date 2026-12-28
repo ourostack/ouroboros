@@ -25,6 +25,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
+/// How long a held turn waits to be let go: longer than the test's own waits, each up to `WAIT`,
+/// add up to. It only ends a test that failed before letting its turn go.
+const PARKED: Duration = Duration::from_secs(300);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.
 const HOLD: &str = "[hold]";
 /// A prompt containing this makes the model first say where things stand with `send_message`,
@@ -228,7 +231,7 @@ impl ModelExecutor for SeeingModel {
             self.hold_changed.notify_all();
             let _released = self
                 .hold_changed
-                .wait_timeout_while(hold, WAIT, |h| !h.released)
+                .wait_timeout_while(hold, PARKED, |h| !h.released)
                 .unwrap();
         }
         if let Some(reply_to) = update_call(request) {

@@ -1047,7 +1047,7 @@ fn a_restarted_approval_losing_ownership_keeps_its_previously_joined_message() {
     let mut runner = echo_runner();
     Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |_| {
         entered.send(()).unwrap();
-        wait.lock().unwrap().recv_timeout(T).unwrap();
+        wait.lock().unwrap().recv_timeout(PARKED).unwrap();
         TurnReply::RefusalUnconfirmed
     });
     let rig = host_on(dir.path(), &clock, runner);
