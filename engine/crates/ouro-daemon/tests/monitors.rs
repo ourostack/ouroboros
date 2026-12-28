@@ -677,6 +677,172 @@ fn cancelling_a_monitor_stops_its_job_and_killing_the_job_ends_it_quietly() {
 }
 
 #[test]
+fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
+    let w = world();
+    let watch = |command: &str| {
+        let line = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5});
+        w.monitor(command, line)
+    };
+    let cancel = |id: &str| {
+        let (answer, failed) = w.call("cancel_scheduled_task", json!({"id": id}));
+        assert!(!failed && answer["job"] == "stopped", "{answer}");
+        answer
+    };
+    // Printed since the last scan, the last of them with no newline yet.
+    let Some(unread) = watch("echo noise; echo READY 1; printf 'READY 2'; sleep 60") else {
+        return;
+    };
+    w.wait_output(&unread, "READY 2");
+    let both = json!(["READY 1", "READY 2"]);
+    assert_eq!(cancel(&unread)["unsent_lines"], both);
+    assert_eq!(w.job(&unread).status, JobStatus::Killed);
+
+    // A burst longer than a wake carries is given whole.
+    let burst = watch("i=0; while [ $i -lt 30 ]; do echo READY $i; i=$((i+1)); done; sleep 60");
+    let burst = burst.unwrap();
+    w.wait_output(&burst, "READY 29");
+    let lines = cancel(&burst)["unsent_lines"].clone();
+    assert_eq!(lines.as_array().unwrap().len(), 30, "{lines}");
+
+    // A wake still queued, with more printed since it. The answer may be lost, so asking again
+    // gives the lines again, also after a scan.
+    let queued =
+        watch("echo READY 1; while [ ! -f on ]; do sleep 0.1; done; echo READY 2; sleep 60")
+            .unwrap();
+    w.wait_output(&queued, "READY 1");
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        [queued.as_str()]
+    );
+    w.touch("on");
+    w.wait_output(&queued, "READY 2");
+    assert_eq!(cancel(&queued)["unsent_lines"], both);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    let (again, _) = w.call("cancel_scheduled_task", json!({"id": queued}));
+    assert_eq!(again["unsent_lines"], both);
+
+    // Printed before a pause that no scan came between.
+    let paused = watch("echo READY 1; echo READY 2; sleep 60").unwrap();
+    w.wait_output(&paused, "READY 2");
+    w.tune(&paused, "paused");
+    assert_eq!(cancel(&paused)["unsent_lines"], both);
+
+    // A turn has had its only match, so there is nothing to give.
+    let told = watch("echo READY 1; sleep 60").unwrap();
+    w.wait_output(&told, "READY 1");
+    assert_eq!(w.scheduler.tick().tasks_ran, [told.as_str()]);
+    assert!(cancel(&told).get("unsent_lines").is_none());
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
+#[test]
+fn cancelling_an_event_watch_gives_its_unread_events_to_a_turn_with_its_trust() {
+    let w = world();
+    let made = json!({"title": "Build", "prompt": "Check it", "on_event": "^build"});
+    let (made, failed) = w.call("schedule_task", made);
+    assert!(!failed, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    let events = ["noise".to_string(), "build one".to_string()];
+    ouro_daemon::senses::events::append(&w.root, &events).unwrap();
+    let cancel = |trust| {
+        w.call_as(trust, "cancel_scheduled_task", json!({"id": id}))
+            .0
+    };
+    let withheld = cancel(Trust::Friend);
+    let said = withheld["unsent_lines"].as_str().unwrap();
+    assert!(
+        said.starts_with("1 matched") && !said.contains("build"),
+        "{said}"
+    );
+    // Nor does listing the task show them to that turn.
+    let listed = |trust| {
+        let (listed, _) = w.call_as(trust, "list_scheduled_tasks", json!({"id": id}));
+        listed["scheduled_tasks"][0]["watch"].clone()
+    };
+    let shown = listed(Trust::Friend);
+    assert!(
+        shown.is_object() && !shown.to_string().contains("build one"),
+        "{shown}"
+    );
+    assert_eq!(listed(Trust::Own)["matched"], json!(["build one"]));
+    assert_eq!(cancel(Trust::Own)["unsent_lines"], json!(["build one"]));
+}
+
+/// Starts a watch whose line matches while its turn runs, then cancels it: at once, or after a
+/// step that showed it the wake.
+struct CancelsItsWatch {
+    daemon: Arc<Daemon>,
+    reads_first: bool,
+    steps: Mutex<Vec<String>>,
+}
+
+impl ModelExecutor for CancelsItsWatch {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut steps = self.steps.lock().unwrap();
+        steps.push(serde_json::to_string(&req.messages).unwrap());
+        let arc = self.daemon.arc_store().unwrap();
+        let cancel = || {
+            let id = arc.list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+            ("cancel_scheduled_task", json!({"id": id}))
+        };
+        let (name, input) = match steps.len() {
+            1 => (
+                "shell",
+                json!({"command": "echo 'match one'; sleep 60", "wake_on": "line",
+                       "match": "^match", "max_wakes": 5}),
+            ),
+            2 => {
+                assert!(wait_for(|| {
+                    scan(&self.daemon, self.daemon.clock().now_ms());
+                    let monitors = arc.list(KIND_JOB_MONITORS).unwrap();
+                    monitors.iter().any(|m| !m.body["wake"].is_null())
+                }));
+                if self.reads_first {
+                    ("list_scheduled_tasks", json!({}))
+                } else {
+                    cancel()
+                }
+            }
+            3 if self.reads_first => cancel(),
+            _ => return SyntheticModel.complete(req, &CancelToken::new()),
+        };
+        let id = format!("call-{}", steps.len());
+        Ok(Box::new(
+            [
+                Ok(ModelEvent::Block(ContentBlock::tool_use(id, name, input))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+#[test]
+fn a_turn_that_cancels_its_own_watch_gets_only_the_lines_it_has_not_been_shown() {
+    if cfg!(windows) {
+        return;
+    }
+    for reads_first in [false, true] {
+        let w = world();
+        let model = Arc::new(CancelsItsWatch {
+            daemon: Arc::clone(&w.daemon),
+            reads_first,
+            steps: Mutex::default(),
+        });
+        let mut req = TurnRequest::new("cli:chat", "Watch it.");
+        req.trust = Trust::Family;
+        w.daemon
+            .run_turn_arc(&req, Arc::clone(&model) as _)
+            .unwrap();
+        let steps = model.steps.lock().unwrap();
+        let all = steps.last().unwrap();
+        assert!(all.contains("cancelled"), "{all}");
+        assert_eq!(all.contains("unsent_lines"), !reads_first, "{all}");
+        assert_eq!(all.contains("a line matched"), reads_first, "{all}");
+    }
+}
+
+#[test]
 fn a_relaunched_watch_keeps_the_shell_session_id_of_its_starter() {
     check_relaunched_watch(world(), Trust::Family);
 }
