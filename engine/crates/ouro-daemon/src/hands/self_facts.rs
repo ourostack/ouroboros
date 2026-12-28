@@ -196,7 +196,7 @@ fn backups(bundle: &Path) -> Value {
         },
         "first_files_on_github": {
             "made": first["confirmed"] == true,
-            "note": "one private copy of a new agent's first files, from before its first chat",
+            "note": "one copy of a new agent's first files, from before its first chat; it holds no chats",
         },
     })
 }
@@ -223,7 +223,7 @@ fn sync(bundle: &Path, guest: bool) -> Value {
     json!({
         "on": true,
         "to": url.map_or("nowhere: its git remote isn't set up", git_host),
-        "copies": "the agent's files: its notes, friend records and `arc/` snapshots. Notes can hold what was said in a chat. The chat database itself is not pushed. When the agent runs on more machines, sealed messages between them pass through the same repository",
+        "copies": "the agent's files: its notes, friend records and `arc/` snapshots. Notes can hold what was said in a chat. The chat database itself is not pushed. When the agent runs on more machines, sealed messages between them pass through the same repository. Who can open that repository isn't known here, so don't call it private",
         "last_tried": when(&last["at_ms"]),
         "last_pushed": when(&last["pushed"]["at_ms"]),
         "problem": problem,
