@@ -18,6 +18,7 @@ use crate::crypto::{
 use crate::relay::RelayClient;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ouro_core::friend_files::{changed_friend, read_friends};
 use ouro_sense_sdk::RETIRED_DIDS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -215,7 +216,10 @@ pub fn follow(
     if handoffs.is_empty() {
         return Ok(None);
     }
-    let records = read_records(&files.bundle.join("friends"));
+    let records = read_friends(&files.bundle.join("friends"));
+    let records: Vec<_> = (records.into_iter())
+        .filter_map(|(file, record)| Some((file, record.ok()?)))
+        .collect();
     let holder = |did: &str| records.iter().find(|(_, record)| holds(record, did));
     let mut chain: Vec<&KeyHandoff> = Vec::new();
     let mut current = did;
@@ -289,22 +293,6 @@ pub fn follow(
     Ok(Some(old.to_owned()))
 }
 
-fn read_records(dir: &Path) -> Vec<(PathBuf, Value)> {
-    let mut records: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "json"))
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            Some((path, serde_json::from_str(&text).ok()?))
-        })
-        .collect();
-    records.sort_by(|a, b| a.0.cmp(&b.0));
-    records
-}
-
 /// Whether the daemon would take a message signed by `did` as this record's.
 fn holds(record: &Value, did: &str) -> bool {
     record["externalIds"].as_array().is_some_and(|ids| {
@@ -331,7 +319,9 @@ fn edit(file: &Path, new: &str, change: impl FnOnce(&mut Value)) -> Result<(), N
     if value == was {
         return Ok(());
     }
-    replace_file(file, &format!("{value:#}\n")).map_err(|e| failed(e.to_string()))
+    let copy = ouro_core::random_hex(&ouro_core::OsRng, 16);
+    let text = changed_friend(&was, value, &copy);
+    replace_file(file, &text).map_err(|e| failed(e.to_string()))
 }
 
 /// Puts `text` in `file` in one step, as private as the file was.

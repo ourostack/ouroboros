@@ -3467,6 +3467,19 @@ impl Daemon {
                 "wait if it is downloading; otherwise fix what it names",
             )
         }));
+        // Doctor's own finding, and never the bundle's: an error there stops every turn.
+        let friends = ouro_core::friend_files::read_friends(&self.bundle().root().join("friends"));
+        diagnostics.extend(friends.iter().filter_map(|(path, record)| {
+            let why = record.as_ref().err()?;
+            let file = path.file_name()?.to_string_lossy();
+            Some(Diagnostic::new(
+                Severity::Error,
+                "friend_file_unusable",
+                format!("the agent can't tell who friends/{file} is, so that person counts as a stranger: {why}"),
+                RepairActor::AgentRunnable,
+                format!("read friends/{file} and its git history, and write it back as one whole record; ask the person to confirm any access or key the copies disagree on"),
+            ))
+        }));
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),

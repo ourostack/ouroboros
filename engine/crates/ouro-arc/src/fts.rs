@@ -24,6 +24,7 @@ use crate::store::{
     KIND_PACKETS, Tx,
 };
 use crate::util::{day_from_ms, sha256_hex, to_i64};
+use ouro_core::friend_files::read_friends;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
@@ -759,56 +760,37 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
 
     // 3. friends/*.json
     let friends_dir = bundle_root.join("friends");
-    if let Ok(rd) = std::fs::read_dir(&friends_dir) {
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let path = entry.path();
-            if !path.is_file()
-                || path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_none_or(|e| !e.eq_ignore_ascii_case("json"))
-            {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            if !val.is_object() {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("friend")
-                .to_string();
-            let id = val
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&stem)
-                .to_string();
-            let title = val
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&id)
-                .to_string();
-            let world = friend_world(&friends_dir, &id);
-            let body = format!("{}\n{world}", format_friend_body(&val));
-            let body = body.trim().to_string();
-            if body.is_empty() && title.is_empty() {
-                continue;
-            }
-            let ts = extract_timestamp_ms(&val).or_else(|| file_mtime_ms(&path));
-            docs.push(PendingDoc::new(KIND_FRIENDS, &id, title, body, ts));
+    for (path, record) in read_friends(&friends_dir) {
+        let Ok(val) = record else {
+            continue;
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("friend")
+            .to_string();
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&stem)
+            .to_string();
+        let title = val
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+        let world = friend_world(&friends_dir, &id);
+        let body = format!("{}\n{world}", format_friend_body(&val));
+        let body = body.trim().to_string();
+        if body.is_empty() && title.is_empty() {
+            continue;
         }
+        let ts = extract_timestamp_ms(&val).or_else(|| file_mtime_ms(&path));
+        docs.push(PendingDoc::new(KIND_FRIENDS, &id, title, body, ts));
     }
 
     docs

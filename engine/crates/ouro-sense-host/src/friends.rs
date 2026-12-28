@@ -2,6 +2,7 @@
 //! (`ouro-friends`); the host only reads identity and trust from it.
 
 use ouro_core::exec::Trust;
+use ouro_core::friend_files::read_friends;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -245,17 +246,9 @@ impl BundleFriends {
 impl BundleFriends {
     /// Every readable record, in file-name order.
     fn read_all(&self) -> Vec<FriendRecord> {
-        let Ok(dir) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut entries: Vec<_> = dir.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        entries
+        read_friends(&self.dir)
             .into_iter()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-            .filter_map(|p| std::fs::read_to_string(p).ok())
-            .filter_map(|text| serde_json::from_str::<FriendRecord>(&text).ok())
+            .filter_map(|(_, record)| serde_json::from_value(record.ok()?).ok())
             .collect()
     }
 }
