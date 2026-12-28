@@ -1384,6 +1384,7 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
         session_id: "stranger-parent".into(),
         trust: Trust::Stranger,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };
@@ -1822,6 +1823,7 @@ pub fn eval_subagent_budget_pacing_and_loop_breaker_resilience() -> EvalCaseRepo
         session_id: "parent-1".into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };
@@ -2135,6 +2137,7 @@ pub fn eval_secret_redaction_adversarial_tool_outputs() -> EvalCaseReport {
         session_id: "sess-redact".into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };

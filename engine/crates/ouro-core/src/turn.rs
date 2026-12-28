@@ -6412,11 +6412,22 @@ fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why
     results.extend(calls.iter().skip(from).map(|call| skip(call, why)));
 }
 
+/// Why a call may run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleared {
+    /// Its tool needed no approval when the policy looked.
+    Unasked,
+    /// Its tool needs approval, and a standing grant covers the call.
+    Granted,
+    /// Someone approved exactly this call.
+    Approved,
+}
+
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
     call: ToolCall,
-    /// `Ok(approved)` runs the call; `Err` settles it with that error and runs nothing.
-    action: Result<bool, String>,
+    /// `Ok` runs the call; `Err` settles it with that error and runs nothing.
+    action: Result<Cleared, String>,
     /// Context the pre-tool hooks added, delivered with the call's result.
     context: Vec<String>,
 }
@@ -6459,7 +6470,8 @@ fn preflight(
         .policy
         .evaluate(desc, &call, cfg.trust, deps.clock.now_ms())
     {
-        PolicyDecision::Allow => Ok(false),
+        PolicyDecision::Allow if desc.is_some_and(|d| d.confirm) => Ok(Cleared::Granted),
+        PolicyDecision::Allow => Ok(Cleared::Unasked),
         PolicyDecision::Deny(why) => {
             let missing = (desc.is_none() && !cfg.trust.is_guest())
                 .then(|| deps.tools.why_missing(&call.name))
@@ -6492,13 +6504,15 @@ fn execute_group(
         session_id: cfg.session_id.clone(),
         trust: cfg.trust,
         approved: false,
+        granted: false,
         subagent_depth: cfg.subagent_depth,
         action_key: None,
     };
     let run = |member: &Prepared| -> Result<Option<ToolOutcome>, TurnError> {
         match &member.action {
             Err(why) => Ok(Some(ToolOutcome::error(why.clone()))),
-            Ok(approved) => {
+            Ok(cleared) => {
+                let approved = *cleared == Cleared::Approved;
                 if let Some(fence) = ownership_fence {
                     fence.verify_still_owner()?;
                 }
@@ -6506,8 +6520,9 @@ fn execute_group(
                     return Ok(None);
                 }
                 let ctx = ToolContext {
-                    approved: *approved,
-                    trust: (cfg.approver.filter(|_| *approved))
+                    approved,
+                    granted: *cleared == Cleared::Granted,
+                    trust: (cfg.approver.filter(|_| approved))
                         .map_or(cfg.trust, |a| a.max(cfg.trust)),
                     action_key: cfg
                         .cause
@@ -6517,7 +6532,7 @@ fn execute_group(
                 };
                 cancel.beat();
                 let work = || tools.execute_cancellable(&member.call, &ctx, cancel);
-                let out = if *approved {
+                let out = if approved {
                     // Its panic fails the turn, and the replay says nobody knows what it did.
                     work()
                 } else {
@@ -6756,7 +6771,7 @@ fn process_calls(
         if let Some((call, approved)) = forced.take() {
             group_forced = Some(approved);
             let action = if approved {
-                Ok(true)
+                Ok(Cleared::Approved)
             } else {
                 Err("denied by the approver".to_string())
             };

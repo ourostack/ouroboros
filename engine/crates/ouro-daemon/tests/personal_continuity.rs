@@ -113,6 +113,7 @@ impl Harness {
                 session_id: "imessage:chat-jordan".into(),
                 trust: Trust::Family,
                 approved: false,
+                granted: false,
                 subagent_depth: 0,
                 action_key: None,
             },

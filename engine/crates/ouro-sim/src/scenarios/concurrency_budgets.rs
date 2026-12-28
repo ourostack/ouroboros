@@ -400,6 +400,7 @@ pub fn run(seed: u64) -> Result<ScenarioReport, SimFailure> {
         session_id: format!("parent-{seed}"),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };

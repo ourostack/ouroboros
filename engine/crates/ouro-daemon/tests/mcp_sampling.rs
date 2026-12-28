@@ -162,6 +162,7 @@ fn a_slow_answer_from_our_model_fails_no_call_but_the_daemons_own() {
         session_id: "s".into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };

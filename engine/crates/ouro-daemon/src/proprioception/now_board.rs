@@ -1291,6 +1291,7 @@ mod tests {
                     session_id: session.into(),
                     trust,
                     approved: false,
+                    granted: false,
                     subagent_depth,
                     action_key: None,
                 },

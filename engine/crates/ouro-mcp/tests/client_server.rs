@@ -23,6 +23,7 @@ fn ctx() -> ToolContext {
         session_id: "s".into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     }

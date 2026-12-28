@@ -788,6 +788,7 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
             session_id: "imessage:x".into(),
             trust: ouro_core::Trust::Family,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };
@@ -888,6 +889,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
             session_id: "imessage:x".into(),
             trust: ouro_core::Trust::Family,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };
@@ -1284,6 +1286,7 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
             session_id: "imessage:x".into(),
             trust: ouro_core::Trust::Family,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };
