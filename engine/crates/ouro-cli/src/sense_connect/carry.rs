@@ -233,7 +233,11 @@ pub(crate) fn bring(daemon: &Daemon, vouched: bool) -> ExecResult {
     };
     let on = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
         on_this(daemon, channel, String::new(), |here| {
-            what(&Connect { vouched, ..*here });
+            what(&Connect {
+                asked: String::new(),
+                vouched,
+                ..*here
+            });
         });
     };
     told(
