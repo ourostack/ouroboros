@@ -3149,17 +3149,22 @@ impl Host {
         }
         let said = std::mem::take(stream);
         if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
-            if let Some(typing) = group_typing {
+            let p = &ctx.job.params;
+            // A prefix like "NO" only becomes a visible message at the step boundary.
+            let buffered_group = group_typing.is_some() && said.id.is_none();
+            if buffered_group {
+                self.typing(ctx.link, p, TypingState::Start);
+            } else if let Some(typing) = group_typing {
                 let mut active = lock(typing);
-                if *active {
-                    self.typing(ctx.link, &ctx.job.params, TypingState::Stop);
-                    *active = false;
-                }
+                self.typing(ctx.link, p, TypingState::Stop);
+                *active = false;
             }
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
             // Not the turn's answer, so not one of the keys that say it was answered.
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
-            let p = &ctx.job.params;
+            if buffered_group {
+                self.typing(ctx.link, p, TypingState::Stop);
+            }
             self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
             if group_typing.is_none() {
                 self.typing(ctx.link, p, TypingState::Start);

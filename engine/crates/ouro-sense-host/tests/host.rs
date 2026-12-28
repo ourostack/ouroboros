@@ -2510,6 +2510,60 @@ fn typing_starts_at_the_first_clear_reply_in_a_group_and_immediately_in_a_dm() {
 }
 
 #[test]
+fn a_buffered_group_note_shows_typing_only_while_it_goes_out() {
+    for (note, shown) in [("NO", true), ("NO_REPLY", false)] {
+        let gate = Arc::new(Gate::default());
+        let step = gate.clone();
+        let rig = rig_with(
+            FnRunner::new(move |_, on_delta| {
+                on_delta(note);
+                step.pass();
+                on_delta(ouro_core::turn::STEP_END);
+                step.pass();
+                TurnReply::Silent
+            }),
+            |c| c.settle_ms = 0,
+        );
+        let caps = Capabilities {
+            typing: true,
+            streaming_edits: true,
+            ..text_caps()
+        };
+        let (client, rec) = connected(&rig, caps);
+        if shown {
+            let at_send = gate.clone();
+            *rec.during.lock().unwrap() = Some(Box::new(move || at_send.pass()));
+        }
+        let mut group = dm("check", "Is the room free?");
+        group.transport_meta = json!({"is_group": true});
+        client.send_inbound(&group).unwrap();
+        gate.wait_reached(1);
+        let before = typing_seen(&rig, &rec);
+        gate.release();
+        assert!(before.is_empty(), "{note}: {before:?}");
+        if shown {
+            gate.wait_reached(2);
+            let at_send = rec.typing.lock().unwrap().clone();
+            gate.release();
+            assert_eq!(at_send, [TypingState::Start]);
+        }
+        gate.wait_reached(if shown { 3 } else { 2 });
+        let after = typing_seen(&rig, &rec);
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(typing_seen(&rig, &rec), after);
+        if shown {
+            assert_eq!(after, [TypingState::Start, TypingState::Stop]);
+            assert_eq!(rec.texts(), [note]);
+        } else {
+            assert!(after.is_empty());
+            assert!(rec.texts().is_empty());
+        }
+        client.shutdown();
+    }
+}
+
+#[test]
 fn group_typing_does_not_restart_after_a_progress_message_unless_more_words_follow() {
     let gate = Arc::new(Gate::default());
     let step = gate.clone();
