@@ -313,7 +313,15 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
-    data["build"] = crate::doctor_build::report(status.as_ref(), probe.then_some(github));
+    data["build"] = crate::doctor_build::report(
+        status.as_ref(),
+        probe.then_some(github),
+        crate::auto_update::restarting(
+            crate::auto_update::read_state(),
+            &ouro_daemon::heart::launchd::system,
+        )
+        .as_ref(),
+    );
     // As `--agent` takes it; agent.json may call the agent something else.
     let root = daemon.bundle().root();
     let folder = root.file_stem().unwrap_or_default().to_string_lossy();

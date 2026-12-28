@@ -120,9 +120,30 @@ pub(crate) struct Failure {
     pub commit: String,
 }
 
+/// A release the job has installed and is moving the agents onto.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Restarting {
+    pub tag: String,
+    pub commit: String,
+    pub at_ms: u64,
+    /// The job's process. The record means nothing once launchd's job is another, or none.
+    pub pid: u32,
+}
+
+/// The release the job is moving agents onto now, by its own record and launchd's.
+pub(crate) fn restarting(
+    state: State,
+    run: ouro_daemon::heart::launchd::Runner<'_>,
+) -> Option<Restarting> {
+    let now = state.restarting?;
+    (launchd::update_pid(run) == Some(now.pid)).then_some(now)
+}
+
 /// What the job keeps between runs, in `~/.ouro-cli/auto-update.json`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct State {
+    #[serde(default)]
+    pub restarting: Option<Restarting>,
     /// The newest release waiting for a lull.
     pub candidate: Option<String>,
     /// When the wait began, even if a newer release has since replaced the first.
@@ -568,6 +589,15 @@ fn update(host: &dyn Host) -> Done {
         }
     };
     let build = host.installed();
+    if let Some((_, commit)) = &build {
+        state.restarting = Some(Restarting {
+            tag: tag.clone(),
+            commit: commit.clone(),
+            at_ms: host.now_ms(),
+            pid: std::process::id(),
+        });
+        host.save(&state);
+    }
     let checked = match &build {
         Some((_, commit)) => restart_onto(host, &running, commit, cut),
         None => Err(Halt {
@@ -1389,6 +1419,11 @@ mod tests {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "restarted during a running turn");
             let tag = *self.installed.borrow();
+            if tag != OLD {
+                let now = self.state().restarting.unwrap();
+                assert_eq!((now.tag.as_str(), now.pid), (tag, std::process::id()));
+                assert_eq!(now.commit, format!("commit-of-{tag}"));
+            }
             self.step(&format!("restart onto {tag}"));
             if self.down == Some("during") {
                 self.stopped.set(true);
