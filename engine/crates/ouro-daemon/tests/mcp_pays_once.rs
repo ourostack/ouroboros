@@ -590,6 +590,16 @@ fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
     );
     says(&in_words("m1-7"), false, &["ordered #3"]);
 
+    // Safe to repeat is only so under the first one's number, and this one gets its own.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "repeats");
+    let failed = turn(Answering::new("m1"));
+    assert_eq!(order(&shop, &failed, "m1-1").content, "ordered #1");
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    let shown = order(&shop, &afresh, "m1-1");
+    says(&shown, true, &["may not have seen the answer"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+
     // One left open that the failed turn had already been shown.
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), DROPS, "looks");

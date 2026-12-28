@@ -3319,11 +3319,17 @@ impl McpClientTools {
                 .map(|m| m.reader()),
             reply: sending.cancel.reply(),
         };
+        // Safe to repeat means as the same order, so under the same number where it takes one.
+        let repeats = |u: &Unanswered| {
+            contract.repeatable
+                && earlier.alike.contains(u)
+                && (contract.number_field.is_none() || u.number == earlier.number)
+        };
         let unseen: Vec<_> = earlier
             .alike
             .iter()
             .chain(others)
-            .filter(|u| !contract.repeatable && !self.unanswered.was_shown(u, to(u)))
+            .filter(|u| !repeats(u) && !self.unanswered.was_shown(u, to(u)))
             .collect();
         if unseen.is_empty() {
             return None;

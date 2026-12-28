@@ -69,9 +69,14 @@ pub(super) fn buys(name: &str) -> bool {
     let makes = [
         "create", "place", "submit", "make", "confirm", "new", "add", "send", "commit", "complete",
     ];
+    // Git checks things out too.
+    let code = [
+        "git", "branch", "commit", "repo", "ref", "tag", "file", "files", "worktree",
+    ];
     let first = words.first().map(String::as_str);
     !has(&undoes)
-        && (has(&["buy", "purchase", "pay", "checkout", "charge"])
+        && (has(&["buy", "purchase", "pay", "charge"])
+            || (has(&["checkout"]) && !has(&code))
             || matches!(first, Some("book" | "order" | "reserve" | "rent"))
             || (has(&makes) && has(&["order", "booking", "reservation", "payment"])))
 }
@@ -686,6 +691,7 @@ mod tests {
             "book_table",
             "orderFood",
             "checkout",
+            "create_checkout",
             "make-reservation",
             "flight_booking_create",
             "PayInvoice",
@@ -701,6 +707,8 @@ mod tests {
             "reorder_list",
             "preview_order",
             "update_booking",
+            "git_checkout",
+            "checkout-branch",
             "",
         ] {
             assert!(!buys(name), "{name}");
