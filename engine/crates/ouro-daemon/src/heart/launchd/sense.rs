@@ -1,5 +1,5 @@
 //! Restarts one sense: for `doctor --fix`, for `ouro-v2 restart --sense`, and by itself when one
-//! goes silent and doesn't reconnect.
+//! goes silent and doesn't reconnect, or never connects after the daemon starts.
 
 use super::{Runner, Service, agents_dir, senses, system};
 use crate::Daemon;
@@ -20,6 +20,10 @@ const TELL_AFTER: u32 = 3;
 // 1 h: Claude 2026-12-27, the longest wait between tries, and how long a sense has to stay up
 // for its next silence to count as a new one; guess.
 const LONGEST: Duration = Duration::from_secs(3600);
+
+// 2 min: Copilot 2026-12-28, so that a sense starting along with the daemon on a busy Mac isn't
+// taken for a hung one, which still comes back within minutes; guess.
+const STARTING: Duration = Duration::from_secs(120);
 
 /// The job that runs `sense-<id>` for `bundle`. launchd having it loaded is what says the sense
 /// runs here: one that runs on another machine has none, so it is left alone.
@@ -86,12 +90,29 @@ fn restarted(id: &str, label: &str, done: Result<(), String>, now_ms: u64) -> Te
 /// Brings back sense `id`, whose process stopped answering without exiting, unless it reconnects
 /// first, which drops the sender of `reconnected`.
 pub(crate) fn recover_silent(daemon: &Daemon, host: &Host, id: &str, reconnected: &Receiver<()>) {
+    recover(
+        daemon,
+        host,
+        id,
+        reconnected,
+        ReconnectPolicy::default().max,
+    );
+}
+
+/// The same for one that hasn't connected since the daemon started. It may only be starting too,
+/// so it gets longer.
+pub(crate) fn recover_missing(daemon: &Daemon, host: &Host, id: &str, connected: &Receiver<()>) {
+    recover(daemon, host, id, connected, STARTING);
+}
+
+fn recover(daemon: &Daemon, host: &Host, id: &str, reconnected: &Receiver<()>, patience: Duration) {
     Recovery {
         daemon,
         id,
         run: &system,
         agents_dir: &agents_dir(),
         pause: PAUSE,
+        patience,
         connected: &|| host.is_connected(id),
         over: &|wait| {
             reconnected.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
@@ -107,6 +128,8 @@ struct Recovery<'a> {
     run: Runner<'a>,
     agents_dir: &'a Path,
     pause: Duration,
+    /// The shortest wait before a try.
+    patience: Duration,
     /// Whether the sense has a link, which it does shortly before `over` hears of it.
     connected: &'a dyn Fn() -> bool,
     /// Waits, and says whether the sense reconnected or the daemon is stopping.
@@ -120,10 +143,13 @@ impl Recovery<'_> {
         let mut failed = None;
         // A job a failed reload let go of, which nothing else would load again.
         let mut unloaded = None;
+        // Looks in a row that found no job here, which aren't tries.
+        let mut looks = 0;
         loop {
             let (tries, told) = self.daemon.silent_restarts(self.id);
             let first = ReconnectPolicy::default().max;
-            let wait = first.saturating_mul(1 << tries.min(7)).min(LONGEST);
+            let doubled = first.saturating_mul(1 << (tries + looks).min(7));
+            let wait = doubled.max(self.patience).min(LONGEST);
             if (self.over)(wait) || !self.enabled() {
                 return;
             }
@@ -135,26 +161,25 @@ impl Recovery<'_> {
                 Some(job) => Ok(job),
                 None => sense_job(self.run, self.agents_dir, bundle, self.id),
             };
-            let able = match &job {
-                Ok(job) => job.loadable(self.run),
-                Err(_) => Ok(()),
+            // It may run on another machine, or launchd was too busy to say.
+            let Ok(job) = job else {
+                looks += 1;
+                continue;
             };
+            looks = 0;
+            let able = job.loadable(self.run);
             // Asking launchd takes seconds on a busy Mac, and it may have reconnected meanwhile.
             if (self.connected)() {
                 continue;
             }
-            // One with no job here may run on another machine, and nothing here was tried.
-            let tell = !told && tries >= TELL_AFTER && job.is_ok();
+            let tell = !told && tries >= TELL_AFTER;
             if tell {
                 self.tell(failed.as_deref());
             }
-            let done = job.and_then(|job| {
-                let done = able.and_then(|()| self.restart(&job, tries));
-                if done.is_err() && !job.loaded(self.run) {
-                    unloaded = Some(job);
-                }
-                done
-            });
+            let done = able.and_then(|()| self.restart(&job, tries));
+            if done.is_err() && !job.loaded(self.run) {
+                unloaded = Some(job);
+            }
             let now_ms = self.daemon.clock().now_ms();
             let all = self.daemon.silent_restarts.lock();
             all.unwrap_or_else(PoisonError::into_inner)
@@ -332,6 +357,10 @@ mod tests {
 
         /// Goes silent now, and is watched until `over`, or for a day.
         fn silent(&self, id: &str, over: impl Fn() -> bool) {
+            self.gone(id, ReconnectPolicy::default().max, over);
+        }
+
+        fn gone(&self, id: &str, patience: Duration, over: impl Fn() -> bool) {
             let until = self.clock.now_ms() + 24 * 60 * MIN;
             Recovery {
                 daemon: &self.daemon,
@@ -339,6 +368,7 @@ mod tests {
                 run: &|program, args| self.launchd(program, args),
                 agents_dir: self.dir.path(),
                 pause: Duration::ZERO,
+                patience,
                 connected: &|| self.connected.get(),
                 over: &|wait| {
                     self.clock.advance(as_ms(wait));
@@ -371,6 +401,28 @@ mod tests {
         assert!(!told[0].1.contains("failed"), "{told:?}");
         // The first try leaves the job loaded, and each later one loads it afresh.
         assert_eq!(mac.reloads.get(), starts.len() - 1);
+    }
+
+    #[test]
+    fn a_sense_missing_since_the_daemon_started_gets_time_to_start_before_each_try() {
+        let mac = Mac::new();
+        mac.gone("mail", STARTING, || mac.starts.borrow().len() == 5);
+        let minutes: Vec<u64> = mac.starts.borrow().iter().map(|at| at / MIN).collect();
+        assert_eq!(minutes, [2, 4, 6, 10, 18]);
+        assert_eq!(mac.told().len(), 1);
+    }
+
+    #[test]
+    fn a_job_found_only_later_is_tried_from_the_start_and_no_look_counts_as_a_try() {
+        let mac = Mac::new();
+        mac.loaded.set(false);
+        mac.gone("mail", STARTING, || {
+            mac.loaded.set(mac.clock.now_ms() > 60 * MIN);
+            !mac.starts.borrow().is_empty()
+        });
+        assert_eq!(mac.starts.borrow().len(), 1);
+        assert_eq!(mac.reloads.get(), 0, "as a first try, it keeps the job");
+        assert!(mac.told().is_empty());
     }
 
     #[test]
@@ -533,6 +585,7 @@ mod tests {
             run: &system,
             agents_dir: dir,
             pause: Duration::from_millis(100),
+            patience: STARTING,
             connected: &|| false,
             over: &|_| {
                 let tries = waits.replace(waits.get() + 1);

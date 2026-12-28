@@ -331,6 +331,12 @@ impl TurnRunner for DaemonTurnRunner {
         }
     }
 
+    fn recover_missing(&self, host: &Host, sense: &str, connected: std::sync::mpsc::Receiver<()>) {
+        if cfg!(target_os = "macos") {
+            crate::heart::launchd::recover_missing(&self.daemon, host, sense, &connected);
+        }
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         if let Err(error) = self
