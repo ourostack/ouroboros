@@ -230,7 +230,7 @@ fn a_side_turn_that_ends_while_its_chat_waits_leaves_her_next_message_owed() {
     });
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let rig = rig_on(clock.clone(), runner, |cfg| {
-        cfg.max_queued_turns = 1;
+        cfg.max_queued_turns = 2;
         cfg.settle_ms = 0;
     });
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
@@ -249,7 +249,7 @@ fn a_side_turn_that_ends_while_its_chat_waits_leaves_her_next_message_owed() {
     other.wait_reached(1);
     clock.advance(20 * SEC);
     side.release();
-    // The side turn's slot goes to her chat, which gets stuck again.
+    // The side turn's place goes to her chat, which gets stuck again.
     gate.wait_reached(2);
     assert_eq!(rec.texts(), ["still on it"]);
     clock.advance(32 * SEC);
