@@ -359,6 +359,10 @@ struct Turn {
     tell: Option<Sender<Told>>,
     /// It died, and its next attempt runs as soon as it is over (see [`Conv::go_on`]).
     goes_on: bool,
+    /// It carries on one that died, and its model loop hasn't started yet.
+    carries_on: bool,
+    /// Someone talked over it while no model loop ran. Only a turn that carries on heeds it.
+    talked_over: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -421,6 +425,8 @@ impl Turn {
             written_through: 0,
             spoken_through: 0,
             goes_on: false,
+            carries_on: false,
+            talked_over: false,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -552,6 +558,12 @@ impl Conv {
     /// in what arrived while it was starting. Returns how many joined.
     fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
         self.turn.session_id = session_id.to_string();
+        let talked_over = std::mem::take(&mut self.turn.talked_over);
+        if std::mem::take(&mut self.turn.carries_on) && talked_over {
+            // With no mailbox, what waits runs next as its own turns.
+            token.cancel();
+            return 0;
+        }
         self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
@@ -616,9 +628,14 @@ impl Conv {
     }
 
     /// Cancels the running turn and closes its mailbox, so it can neither take more guidance
-    /// nor deliver what is queued. `None` when no model loop is running to cancel.
+    /// nor deliver what is queued. One that died is cancelled as it carries on. `None` when there
+    /// is nothing to cancel.
     fn barge(&mut self) -> Option<Unseen> {
-        self.turn.open_mailbox()?.token.cancel();
+        let Some(mailbox) = self.turn.open_mailbox() else {
+            self.turn.talked_over = true;
+            return (self.turn.goes_on || self.turn.carries_on).then(Unseen::default);
+        };
+        mailbox.token.cancel();
         Some(self.close())
     }
 
@@ -2580,7 +2597,9 @@ impl Host {
             };
             // Closed already unless the turn's runner panicked.
             let unseen = conv.close();
-            if conv.turn.goes_on {
+            let goes_on = conv.turn.goes_on;
+            let talked_over = conv.turn.talked_over;
+            if goes_on {
                 conv.go_on();
             }
             let absorbed = std::mem::take(&mut conv.turn.absorbed);
@@ -2594,7 +2613,11 @@ impl Host {
             };
             conv.unheard.retain(still);
             match &following {
-                Some(job) => conv.turn = Turn::new(job, ck, now),
+                Some(job) => {
+                    conv.turn = Turn::new(job, ck, now);
+                    conv.turn.carries_on = goes_on;
+                    conv.turn.talked_over = goes_on && talked_over;
+                }
                 None => {
                     convs.remove(ck);
                 }
@@ -7283,7 +7306,6 @@ impl Host {
     }
 }
 
-/// A cancelled turn's reply is dropped: the person talked over it.
 /// How a turn that died after standing `still` ended.
 fn stood_still(still: Duration) -> TurnReply {
     TurnReply::Failed {
@@ -7296,6 +7318,7 @@ fn stood_still(still: Duration) -> TurnReply {
     }
 }
 
+/// A cancelled turn's reply is dropped: the person talked over it.
 fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
     if cancel.is_cancelled() && !matches!(reply, TurnReply::Refused { .. }) {
         TurnReply::Silent

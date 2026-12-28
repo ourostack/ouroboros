@@ -1,7 +1,7 @@
 use crate::common::*;
 use ouro_core::exec::{
-    CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StopReason,
+    Alive, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason,
 };
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
@@ -330,6 +330,31 @@ fn mid_stream_outage_after_partial_text_fails_over_and_continues() {
     assert!(t[0].mid_stream);
     assert!(t[0].describe().contains("(mid-stream)"));
     assert_eq!(sink.events()[0].attrs["mid_stream"], json!(true));
+}
+
+#[test]
+fn the_next_model_counts_as_alive_while_it_is_asked_midway_through_a_reply() {
+    struct Notes(Mutex<Option<Alive>>);
+    impl ModelExecutor for Notes {
+        fn complete(&self, _: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+            *self.0.lock().unwrap() = Some(c.alive_inside());
+            Ok(Box::new(Scripted::ok("world!")?.into_iter()))
+        }
+    }
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("Hello ".into())),
+        Err(ModelError::Unavailable("connection reset".into())),
+    ])]);
+    let b = Arc::new(Notes(Mutex::default()));
+    let (c, _) = chain(vec![
+        entry("primary", "m1", &a),
+        FailoverEntry::new("outward", "backup", "m2", b.clone()),
+    ]);
+    let cancel = CancelToken::new();
+    let said: Vec<_> = c.complete(&req("ignored"), &cancel).unwrap().collect();
+    assert!(said.iter().all(Result::is_ok), "{said:?}");
+    assert_eq!(*b.0.lock().unwrap(), Some(Alive::ModelOpen));
+    assert_eq!(cancel.alive_inside(), Alive::Nothing);
 }
 
 #[test]

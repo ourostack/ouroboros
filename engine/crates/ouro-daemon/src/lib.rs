@@ -100,7 +100,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
@@ -4867,6 +4867,21 @@ impl Daemon {
         lock_for_session(&self.session_locks, &self.canonical_session(session))
     }
 
+    /// Takes `lock` if it is free and still `session`'s, or gives it a moment. A turn left behind
+    /// holds its lock for good ([`Self::leave_turn_behind`]), so nothing may block on one.
+    fn take_session<'l>(&self, lock: &'l Mutex<()>, session: &str) -> Option<MutexGuard<'l, ()>> {
+        let taken = match lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if taken.is_none() {
+            // 20 ms: this lane 12-28, ouroboros#3801, too short to notice in a chat; a guess.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        taken.filter(|_| std::ptr::eq(lock, Arc::as_ptr(&self.session_lock(session))))
+    }
+
     /// The canonical id of `session`. Listings once gave a hashed stand-in's file name as the
     /// id (`teams_x-1a2b3c4d` for `teams:x`). That name opens the same history, so it resolves
     /// here to the id its turns lock, record approvals and drain sends under.
@@ -6206,14 +6221,10 @@ impl Daemon {
         let waits = cancel.alive_while(Alive::WaitingFor("the chat's other turn"));
         let mut session_lock = self.session_lock(&req.session);
         let _guard = loop {
-            let guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            // A turn left behind took its lock with it ([`Self::leave_turn_behind`]).
-            let current = self.session_lock(&req.session);
-            if Arc::ptr_eq(&session_lock, &current) {
+            if let Some(guard) = self.take_session(&session_lock, &req.session) {
                 break guard;
             }
-            drop(guard);
-            session_lock = current;
+            session_lock = self.session_lock(&req.session);
         };
         drop(waits);
         let key = req.inbound_key.clone().unwrap_or_else(|| {
@@ -6364,9 +6375,16 @@ impl Daemon {
         };
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
-        let session_lock = self.session_lock(&req.session);
-        let _guard =
-            held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut session_lock = self.session_lock(&req.session);
+        let _guard = match held {
+            Some(guard) => guard,
+            None => loop {
+                if let Some(guard) = self.take_session(&session_lock, &req.session) {
+                    break guard;
+                }
+                session_lock = self.session_lock(&req.session);
+            },
+        };
         // The turn it waited behind may have answered it, when it said the same.
         if arc.joined_turn(&key)?.is_some() {
             let end = self.turn_end(req)?;
@@ -7481,14 +7499,10 @@ impl Daemon {
         };
         let mut session_lock = self.session_lock(&req.session);
         let _guard = loop {
-            let guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            // A turn left behind took its lock with it ([`Self::leave_turn_behind`]).
-            let current = self.session_lock(&req.session);
-            if Arc::ptr_eq(&session_lock, &current) {
+            if let Some(guard) = self.take_session(&session_lock, &req.session) {
                 break guard;
             }
-            drop(guard);
-            session_lock = current;
+            session_lock = self.session_lock(&req.session);
         };
         drop(on_hold);
         let loaded = match self.load_history_with_generation(&req.session) {
