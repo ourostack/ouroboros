@@ -284,6 +284,7 @@ fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
             session_id: "cli:resilience".into(),
             trust: Trust::Own,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         },

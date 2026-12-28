@@ -979,6 +979,7 @@ impl Conversation {
                 session_id: SAM_SESSION.into(),
                 trust: Trust::Family,
                 approved: false,
+                granted: false,
                 subagent_depth: 0,
                 action_key: None,
             },

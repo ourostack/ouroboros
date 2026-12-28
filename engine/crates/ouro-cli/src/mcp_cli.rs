@@ -411,6 +411,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
         session_id: CLI_SESSION.into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };
