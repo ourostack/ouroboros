@@ -1,0 +1,1 @@
+CI recovers when a download from GitHub hangs. Every required check now stops a checkout after two minutes and tries it once more, so one hung download no longer uses up the job and drops a change from the merge queue.
