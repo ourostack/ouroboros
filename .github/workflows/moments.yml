@@ -16,7 +16,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks]
+        options: [moments, passing-asks, feedback]
         default: moments
   pull_request:
     paths:
@@ -27,6 +27,8 @@ on:
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
+      - engine/crates/ouro-daemon/examples/scoped_feedback.rs
+      - engine/crates/ouro-daemon/src/proprioception/moments.rs
 
 permissions:
   contents: read
@@ -34,7 +36,7 @@ permissions:
 jobs:
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
-    if: inputs.play != 'passing-asks'
+    if: github.event_name == 'pull_request' || inputs.play == 'moments'
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 to 27 short live turns, with room.
     timeout-minutes: 40
@@ -123,7 +125,7 @@ jobs:
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
-    if: inputs.play != 'moments'
+    if: github.event_name == 'pull_request' || inputs.play == 'passing-asks'
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 by the #4111 trial: a cold engine build plus 100 live turns a round, two at
     # a time for each model. A guess, not measured.
@@ -167,3 +169,45 @@ jobs:
         with:
           name: passing-asks
           path: ${{ runner.temp }}/passing-asks.jsonl
+
+  feedback:
+    if: github.event_name == 'pull_request' || inputs.play == 'feedback'
+    name: scoped feedback, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # As in the tools job above, allow the cold build and the live turns.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      # Keep the release first and don't compete for the same provider account.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: before, ref: b7bf9fd5154b680eafe094aa31a2f1f5c6b7c239 } # v2-2.0.12
+          - { version: now }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+      - name: Check the scripted save and the scoring controls without providers
+        working-directory: subject/engine
+        run: |
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/scoped_feedback.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example scoped_feedback
+          cargo build --locked -p ouro-daemon --example scoped_feedback
+      - name: Compare the next actions on fictional data
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          VERSION: ${{ matrix.version }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
+            env -u OURO_REAL_SMOKE_SECRETS_JSON subject/engine/target/debug/examples/scoped_feedback "$VERSION" "$ROUNDS" |
+            tee -a "$GITHUB_STEP_SUMMARY"
