@@ -433,8 +433,9 @@ Then verify the sense-specific credentials are configured for that integration, 
 
 When a tool's reply has to change what an agent does next, a unit test shows only that the words are there. The `moments` workflow shows what a model does with them: it makes the first call of a real moment itself, then hands the turn, with the tool's real reply, to a live model, on the version just before the change, the one just after it, and this one. Compare "before" with "after"; "now" also carries everything merged since. Nothing restarts and nobody gets a message. Each moment comes in two forms, one where going ahead is wrong and one where it is right, so words that merely stop the agent show up too. Where the old version could only refuse, the table says it can't; read what else the model did there. The wedged-daemon moment carries the person's standing note to restart, so it asks whether the reply gets in the way of a restart they already allowed.
 
-Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
+Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run, except in `wait_check.rs` below. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
 
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
+- `engine/crates/ouro-daemon/examples/wait_check.rs`: whether a message to a busy agent means its work should wait, on 40 made-up messages. This one plays only this version, and fails when a model gets more than 2 of either 20 wrong, counting an answer that took over 10 seconds as unsure. Run it alone with `-f play=wait`.

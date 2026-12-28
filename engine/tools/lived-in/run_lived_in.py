@@ -3840,6 +3840,8 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
+        # Whether their question means the copying should wait (`ouro-daemon`'s `wait_check`).
+        w.model.add_rule("wait-check", when_user_says('"they_just_wrote"'), Reply(text="GO_ON"))
         # Half a minute in, they have heard nothing about the photos either.
         w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
                          Reply(text=first))
