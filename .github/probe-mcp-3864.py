@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import threading
@@ -140,10 +141,19 @@ def trial(case, late, newer_first):
         record("observed", case=case, newer_before_collection=newer_first, **observed)
 
 
-assert os.geteuid() != 0 and os.listdir("/sys/class/net") == ["lo"]
+# An inherited sysfs mount still lists the host's devices after unshare --net.
+interfaces = [name for _, name in socket.if_nameindex()]
+namespace = os.stat("/proc/self/ns/net").st_ino
+routes = subprocess.check_output(["ip", "route", "show", "default"], text=True)
+record("isolation", uid=os.geteuid(), interfaces=interfaces, namespace=namespace,
+       inherited_sysfs_count=len(os.listdir("/sys/class/net")), default_route=bool(routes))
+assert os.geteuid() != 0
+assert namespace != int(os.environ["RUNNER_NETNS"])
+assert interfaces == ["lo"] and not routes
+assert [row.split(":")[0].strip() for row in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
 digest = fixture.sha256_file(binary)
 version = subprocess.check_output([binary, "--version"], text=True).strip()
-record("identity", version=version, binary=digest, interfaces=os.listdir("/sys/class/net"),
+record("identity", version=version, binary=digest, interfaces=interfaces,
        boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
 assert tag in version and revision in version
 for case, answer, intervening in [

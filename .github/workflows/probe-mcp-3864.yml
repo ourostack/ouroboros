@@ -53,9 +53,9 @@ jobs:
           sha256sum .github/probe-mcp-3864.py engine/tools/lived-in/run_lived_in.py
           sudo unshare --net -- bash -ec '
             ip link set lo up
-            exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin HOME="$2" \
+            exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$2" RUNNER_NETNS="$6" \
               python3 -Bu "$3/.github/probe-mcp-3864.py" "$2/bin" "$4" "$5"
-          ' _ "$(id -un)" "$RUNNER_TEMP/replay" "$GITHUB_WORKSPACE" "${{ matrix.tag }}" "${{ matrix.revision }}" | tee observations.jsonl
+          ' _ "$(id -un)" "$RUNNER_TEMP/replay" "$GITHUB_WORKSPACE" "${{ matrix.tag }}" "${{ matrix.revision }}" "$(stat -Lc %i /proc/self/ns/net)" | tee observations.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
