@@ -66,6 +66,37 @@ impl CarriedPromise {
         self != other && self.order() > other.order()
     }
 
+    /// The one record two copies of this promise agree on, whichever reads the other's first: the
+    /// one that supersedes the other. Copies can finish different steps of an open promise before
+    /// they hear of each other, and no operation reopens a step, so each step finished in either
+    /// stays finished.
+    pub fn joined(&self, other: &Self) -> Self {
+        let (won, lost) = if other.supersedes(self) {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        let mut joined = won.clone();
+        if won.closed() {
+            return joined;
+        }
+        let mut finished: Vec<&Value> = (lost.body["steps"].as_array().into_iter().flatten())
+            .filter(|s| !s["step"].is_null())
+            .collect();
+        let steps = joined.body.get_mut("steps").and_then(Value::as_array_mut);
+        for step in steps.into_iter().flatten().filter(|s| s.is_object()) {
+            // Two steps can have the same words: the first there is the first here.
+            let Some(at) = finished.iter().position(|s| s["step"] == step["step"]) else {
+                continue;
+            };
+            let there = finished.remove(at);
+            if step["done"].is_null() && !there["done"].is_null() {
+                step["done"] = there["done"].clone();
+            }
+        }
+        joined
+    }
+
     fn closed(&self) -> bool {
         lifecycle_open(self.lane.kind(), &self.body) == Some(false)
     }
@@ -180,22 +211,26 @@ impl Tx<'_> {
             }),
             None => self.retired_promise(kind, id)?,
         };
-        if current.is_some_and(|old| !incoming.supersedes(&old)) {
+        let joined = match &current {
+            Some(old) => old.joined(incoming),
+            None => incoming.clone(),
+        };
+        if current.is_some_and(|old| old == joined) {
             return Ok(false);
         }
-        if incoming.retired {
+        if joined.retired {
             if let Some(r) = known {
                 self.delete_record(kind, id, r.generation)?;
             }
-            self.keep_ending(incoming)?;
+            self.keep_ending(&joined)?;
         } else if let Some(r) = known {
-            self.cas_update(kind, id, r.generation, &incoming.body)?;
+            self.cas_update(kind, id, r.generation, &joined.body)?;
         } else {
             self.conn().execute(
                 "DELETE FROM runtime_blobs WHERE key=?1",
-                [ending_key(incoming.lane, id)],
+                [ending_key(joined.lane, id)],
             )?;
-            self.put_record(kind, id, &incoming.body)?;
+            self.put_record(kind, id, &joined.body)?;
         }
         Ok(true)
     }

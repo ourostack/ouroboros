@@ -5825,9 +5825,6 @@ impl Daemon {
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
             whole: req.trust == Trust::Family
-                && self
-                    .copies()
-                    .is_none_or(heart::copies::Copies::promises_current)
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
             hours: self.bundle().agent.context.now_board_hours,
         }

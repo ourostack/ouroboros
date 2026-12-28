@@ -10,10 +10,14 @@
 //!
 //! A plain answer in the chat a turn answers waits for none of this.
 
-use super::{Copies, MINUTE, NOTE_WINDOW, lock, same_chat};
+use super::{Copies, MINUTE, NOTE_WINDOW, Note, lock, same_chat};
+use crate::hands::outbound_record::sent_text;
+use crate::hands::tools::in_chat;
+use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
 use ouro_arc::SideEffectStatus;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// In the note before it went out, with no journal entry yet.
 const PLANNED: &str = "planned";
@@ -38,9 +42,32 @@ pub(super) struct Sent {
     from: String,
     state: String,
     at_ms: u64,
+    /// The [`digest`] of its words, when they are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
+}
+
+/// Tells one text from another without carrying it.
+fn digest(said: &str) -> String {
+    let hash = Sha256::digest(said.as_bytes());
+    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How a send went, as the journal has it.
+fn went(status: SideEffectStatus) -> &'static str {
+    match status {
+        SideEffectStatus::Attempted => TRYING,
+        SideEffectStatus::Receipt => SENT,
+        SideEffectStatus::Cleared => NOT_SENT,
+        SideEffectStatus::Unknown => UNKNOWN,
+    }
 }
 
 impl Sent {
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
     /// It may have reached them, and nothing says so yet.
     fn open(&self) -> bool {
         matches!(self.state.as_str(), PLANNED | TRYING | UNKNOWN)
@@ -56,7 +83,7 @@ fn ago(now: u64, at: u64) -> String {
 }
 
 impl Copies {
-    /// Puts a send to `sense` conversation `to`, made by a turn in session `from`, in this copy's
+    /// Puts a send of `said` to `sense` conversation `to`, made by a turn in session `from`, in this copy's
     /// note, and publishes the note before the send goes out. With no other copy around it only
     /// keeps the plan. An error says why the other copies don't know of it yet; the send goes
     /// anyway.
@@ -66,6 +93,7 @@ impl Copies {
         sense: &str,
         to: &str,
         from: &str,
+        said: &str,
     ) -> Result<(), String> {
         let now = self.clock.now_ms();
         let alone = {
@@ -77,6 +105,7 @@ impl Copies {
                 from: from.into(),
                 state: PLANNED.into(),
                 at_ms: now,
+                said: Some(digest(said)),
             });
             let first = state.noted_ms == 0;
             (state.alone(now) && state.unread.is_empty(), first)
@@ -121,22 +150,61 @@ impl Copies {
         let mut sends: Vec<Sent> = planned
             .into_iter()
             .map(|mut s| {
-                let state = match self.store.get_side_effect(&s.key) {
-                    Ok(None) => PLANNED,
-                    Ok(Some(r)) => match r.status {
-                        SideEffectStatus::Attempted => TRYING,
-                        SideEffectStatus::Receipt => SENT,
-                        SideEffectStatus::Cleared => NOT_SENT,
-                        SideEffectStatus::Unknown => UNKNOWN,
-                    },
+                match self.store.get_side_effect(&s.key) {
+                    // Planned here just now, or from before this copy's store was rebuilt.
+                    Ok(None) => {}
+                    // Whatever was sending it before a restart isn't any more.
+                    Ok(Some(r))
+                        if r.status == SideEffectStatus::Attempted && s.state == UNKNOWN => {}
+                    Ok(Some(r)) => s.state = went(r.status).into(),
                     // Unread, it may have gone.
-                    Err(_) => UNKNOWN,
-                };
-                s.state = state.into();
+                    Err(_) => s.state = UNKNOWN.into(),
+                }
                 s
             })
             .collect();
         sends.sort_by(|a, b| (a.at_ms, &a.key).cmp(&(b.at_ms, &b.key)));
+        sends
+    }
+
+    /// The sends this copy made before it restarted: those its own last note among `notes` told
+    /// of, and those of the last day in the journal, since a copy that was alone publishes few
+    /// notes. One that was on its way then may have arrived.
+    pub(super) fn sends_before(&self, notes: &[Note], now: u64) -> Vec<Sent> {
+        let own = notes.iter().filter(|n| n.machine == self.place.machine);
+        let mut sends: Vec<Sent> = own
+            .flat_map(|n| n.sends.iter().flatten().cloned())
+            .collect();
+        let since = now.saturating_sub(NOTE_WINDOW);
+        let journal = self.store.sends_since("tool:send_message:", since);
+        let journal = journal.unwrap_or_else(|e| {
+            self.log.emit(
+                TelemetryEvent::new("copies", "sends_not_recovered", Level::Warn, now)
+                    .attr("message", e.to_string()),
+            );
+            Vec::new()
+        });
+        sends.extend(journal.into_iter().filter_map(|(row, payload)| {
+            let word = |name: &str| payload[name].as_str();
+            let (sense, to) = (word("transport")?, word("conversation_id")?);
+            let from = sender_of(&row.idempotency_key)?;
+            let files = payload["attachments"].as_array();
+            let files = files.is_some_and(|files| !files.is_empty());
+            let text = word("text").unwrap_or_default();
+            let text = text.split(RAN_MARK).next().unwrap_or_default();
+            (!in_chat(from, sense, to)).then(|| Sent {
+                key: row.idempotency_key.clone(),
+                sense: sense.into(),
+                to: to.into(),
+                from: from.into(),
+                state: went(row.status).into(),
+                at_ms: row.attempted_at_ms,
+                said: (!files).then(|| digest(&sent_text(text, &[]))),
+            })
+        }));
+        for s in sends.iter_mut().filter(|s| s.open()) {
+            s.state = UNKNOWN.into();
+        }
         sends
     }
 
@@ -174,6 +242,10 @@ impl Copies {
                 let how = match (s.state.as_str(), alive) {
                     (SENT, _) => "sent, with a receipt".to_string(),
                     (NOT_SENT, _) => "never left".to_string(),
+                    (UNKNOWN, true) => format!(
+                        "may have arrived: {name} can't tell. Look in that chat before you send \
+                         it again"
+                    ),
                     (_, true) => format!("going out on {name} now; leave it to that copy"),
                     (_, false) => format!(
                         "may have arrived: {name} went quiet before it said how this went. Look \
@@ -192,10 +264,16 @@ impl Copies {
         (!out.is_empty()).then(|| out.join("\n"))
     }
 
-    /// When another copy sent, or may have sent, to `sense` conversation `to` lately: that send's
-    /// key and what to tell the agent before it sends there too.
-    pub(crate) fn sent_elsewhere(&self, sense: &str, to: &str) -> Option<(String, String)> {
+    /// When another copy sent `said` to `sense` conversation `to` lately, or may have sent anything
+    /// there: that send's key and what to tell the agent before it sends there too.
+    pub(crate) fn sent_elsewhere(
+        &self,
+        sense: &str,
+        to: &str,
+        said: &str,
+    ) -> Option<(String, String)> {
         let now = self.clock.now_ms();
+        let said = digest(said);
         let state = lock(&self.state);
         let mut found = None;
         for peer in state.peers.values() {
@@ -204,7 +282,8 @@ impl Copies {
                 s.sense == sense
                     && same_chat(&s.to) == same_chat(to)
                     && now.saturating_sub(s.at_ms) < NOTE_WINDOW
-                    && (s.state == SENT || s.open())
+                    && (s.open()
+                        || s.state == SENT && s.said.as_ref().is_none_or(|there| *there == said))
             });
             let Some(s) = there.next_back() else {
                 continue;
@@ -213,9 +292,14 @@ impl Copies {
             let when = ago(now, s.at_ms);
             let note = if s.state == SENT {
                 format!(
-                    "not sent yet: your copy on {name} already sent to this chat {when}, and it \
-                     arrived. Look at what it said there first. To send anyway, make the same \
-                     call again."
+                    "not sent yet: your copy on {name} already sent this to this chat {when}, and \
+                     it arrived. To send it anyway, make the same call again."
+                )
+            } else if s.state == UNKNOWN && peer.alive(now) {
+                format!(
+                    "not sent yet: your copy on {name} may already have sent to this chat {when}, \
+                     and can't tell. Look in the chat first. To send anyway, make the same call \
+                     again, and if it may be a repeat, say so."
                 )
             } else if peer.alive(now) {
                 format!(
@@ -255,6 +339,7 @@ mod tests {
             from: "imessage:asker".into(),
             state: PLANNED.into(),
             at_ms: at,
+            said: None,
         }]);
         #[derive(Deserialize)]
         struct Old {

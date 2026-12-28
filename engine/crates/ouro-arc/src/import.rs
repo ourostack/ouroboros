@@ -338,7 +338,14 @@ fn apply_group(tx: &crate::store::Tx<'_>, group: &Group, out: &mut GroupResult) 
                         item.source.clone(),
                         format!("id `{}` is already imported from another file", item.id),
                     ));
-                } else if same {
+                } else if same
+                    // Another copy's note can come before the file: the later change stays, and
+                    // every finished step.
+                    || crate::CarriedPromise::from_snapshot(&item.source, item.body.clone())
+                        .map(|promise| tx.take_promise(&promise))
+                        .transpose()?
+                        == Some(true)
+                {
                     *out.counts.entry(key).or_default() += 1;
                 } else {
                     out.conflicts.push((

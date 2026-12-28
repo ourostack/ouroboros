@@ -1309,8 +1309,9 @@ impl DaemonTools {
         // it goes; a plain answer in that chat waits for nothing.
         let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
         let copies = self.copies.get().filter(|_| elsewhere);
+        let said = sent_text(text, &attachments);
         if let Some(copies) = copies.filter(|_| !tried)
-            && let Some((key, note)) = copies.sent_elsewhere(sense, conversation_id)
+            && let Some((key, note)) = copies.sent_elsewhere(sense, conversation_id, &said)
         {
             let call = (
                 ctx.session_id.clone(),
@@ -1357,7 +1358,7 @@ impl DaemonTools {
         }
         let unannounced = copies.and_then(|copies| {
             let from = &ctx.session_id;
-            (copies.before_send(&idempotency_key, sense, conversation_id, from)).err()
+            (copies.before_send(&idempotency_key, sense, conversation_id, from, &said)).err()
         });
         let sent =
             self.recorder()
@@ -2434,7 +2435,7 @@ pub(crate) struct Destination<'a> {
 
 /// Whether `sense` conversation `conversation_id` is the chat the turn in `session`
 /// (`transport:conversation`, maybe with `#thread`) answers. Unsure counts as elsewhere.
-fn in_chat(session: &str, sense: &str, conversation_id: &str) -> bool {
+pub(crate) fn in_chat(session: &str, sense: &str, conversation_id: &str) -> bool {
     let chat = session.split('#').next().unwrap_or(session);
     chat.split_once(':')
         .is_some_and(|(transport, conversation)| {

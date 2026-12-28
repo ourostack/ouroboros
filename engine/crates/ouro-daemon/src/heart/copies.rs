@@ -1162,7 +1162,12 @@ impl Copies {
         let (notes, mut unread) = read.unwrap_or_default();
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        let first = lock(&self.state).noted_ms == 0;
+        let before = first.then(|| self.sends_before(&notes, now));
         let mut state = lock(&self.state);
+        for send in before.into_iter().flatten() {
+            state.sending.entry(send.key().into()).or_insert(send);
+        }
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
         state.promises.current = matches!(joined, Ok(true));

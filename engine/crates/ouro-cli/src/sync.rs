@@ -445,7 +445,8 @@ impl Repo<'_> {
         self.commit(again)
     }
 
-    /// Each changed promise present on both sides: its winning blob and whether it came first.
+    /// Each changed promise present on both sides: the blob both agree on, which has every step
+    /// either finished, and whether it is the first side's as it was.
     fn promise_choices(
         &self,
         first: &str,
@@ -480,11 +481,19 @@ impl Repo<'_> {
                 ouro_arc::CarriedPromise::from_snapshot(path, body)
                     .ok_or_else(|| format!("check the id and contents of `{path}` before syncing"))
             };
-            let from_first = promise(a)?.supersedes(&promise(b)?);
-            choices.insert(
-                path.clone(),
-                (if from_first { *a } else { *b }.to_string(), from_first),
-            );
+            let (one, two) = (promise(a)?, promise(b)?);
+            let joined = one.joined(&two);
+            let id = if joined == one {
+                a.to_string()
+            } else if joined == two {
+                b.to_string()
+            } else {
+                let text = serde_json::to_string_pretty(&joined.body).map_err(|e| e.to_string())?;
+                let write = ["hash-object", "-w", "--stdin"];
+                let id = self.run(&write, Some(&format!("{text}\n")), SHORT, self.stopped)?;
+                id.trim().to_string()
+            };
+            choices.insert(path.clone(), (id, joined == one));
         }
         Ok(choices)
     }
@@ -1385,6 +1394,35 @@ mod tests {
             w.sh("git -C remote.git show main:diary.md"),
             "something else"
         );
+    }
+
+    #[test]
+    fn steps_finished_on_each_side_are_both_finished_after_a_sync() {
+        let w = World::new();
+        let path = "arc/obligations/one.json";
+        let body = |at: u64, first: Option<&str>, second: Option<&str>| {
+            json!({"status": "asked", "updatedAtMs": at,
+                   "steps": [{"step": "book", "done": first}, {"step": "tell", "done": second}]})
+        };
+        w.sh(&format!(
+            "cd other && mkdir -p arc/obligations && echo '{}' > {path} &&
+            git add arc && git commit -qm base && git push -q &&
+            cd ../twin.ouro && git pull -q origin main && echo '{}' > {path} &&
+            cd ../other && echo '{}' > {path} && git commit -qam told && git push -q",
+            body(1000, None, None),
+            body(2000, Some("booked"), None),
+            body(3000, None, Some("told")),
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        let both = body(3000, Some("booked"), Some("told"));
+        for show in [
+            format!("git -C remote.git show main:{path}"),
+            format!("cat twin.ouro/{path}"),
+        ] {
+            assert_eq!(serde_json::from_str::<Value>(&w.sh(&show)).unwrap(), both);
+        }
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
     }
 
     #[test]
