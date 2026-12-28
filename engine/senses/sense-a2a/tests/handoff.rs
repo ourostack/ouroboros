@@ -360,6 +360,15 @@ fn knowing(bundle: &Bundle, did: &str, url: &str) -> A2AConfig {
     cfg
 }
 
+/// An address that refuses connections now and is still free to listen on later. Systems hand out
+/// ports from 32768 (Linux) or 49152 (macOS, Windows) up, so no other test or outgoing connection
+/// is given this one meanwhile, as it could be one freed after asking for port 0.
+fn quiet_addr() -> String {
+    let addr = |port: &u16| format!("127.0.0.1:{port}");
+    let free = |port: &u16| std::net::TcpListener::bind(addr(port)).is_ok();
+    addr(&(20_000..30_000).find(free).unwrap())
+}
+
 fn url_of(sense: &A2ASense) -> String {
     format!("http://{}/", sense.local_addr().unwrap())
 }
@@ -449,9 +458,7 @@ fn a_message_sent_after_a_key_change_brings_the_handoff() {
 #[test]
 fn a_peer_that_was_off_hears_of_the_change_when_it_is_back() {
     let [them, old, new] = ids();
-    let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let theirs = spare.local_addr().unwrap().to_string();
-    drop(spare);
+    let theirs = quiet_addr();
     let mine = Bundle::new(&them.did, "family");
     let changed = || {
         let mut cfg = knowing(&mine, &them.did, &format!("http://{theirs}/"));
