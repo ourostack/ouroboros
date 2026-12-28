@@ -24,12 +24,12 @@ jobs:
           V=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/lima-vm/lima/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
           curl -fsSL "https://github.com/lima-vm/lima/releases/download/$V/lima-${V#v}-Linux-x86_64.tar.gz" | sudo tar xz -C /usr/local
           limactl start --tty=false --name=small --cpus=4 --memory=1 --disk=14 --mount-none template:docker-rootful || { tail -40 ~/.lima/small/serial*.log; exit 1; }
-          limactl shell --workdir / small sh -c 'free -m; uname -r; grep -m1 model.name /proc/cpuinfo; cat /proc/meminfo; sudo swapoff -a; cat /proc/sys/vm/swappiness'
+          limactl shell --workdir / small sh -c 'free -m; uname -r; grep -m1 model.name /proc/cpuinfo; cat /proc/meminfo; sudo swapoff -a; cat /proc/sys/vm/swappiness; echo reserve was; cat /proc/sys/vm/min_free_kbytes; echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled; sudo sysctl -w vm.min_free_kbytes=4019 vm.watermark_scale_factor=10'
       - name: Build the versions
         working-directory: small-machine
         run: |
           npm pack --silent @ouro.bot/cli@0.1.0-alpha.3159; mv ouro.bot-cli-*.tgz ouro.tgz
-          git clone -q --depth 1 -b arimendelow/lighter-server https://github.com/ourostack/desk /tmp/desk; cp -a /tmp/desk/plugins/desk desk; printf '{"repository":"ourostack/desk","version":"0.0.0-try","commit":"%s","tree":"%s"}\n' "$(git -C /tmp/desk rev-parse HEAD)" "$(git -C /tmp/desk rev-parse HEAD:plugins/desk)" > desk/.ouro-desk.json; git -C /tmp/desk log -1 --format='Desk %h'
+          git clone -q --depth 1 -b arimendelow/search-model-by-row https://github.com/ourostack/desk /tmp/desk; cp -a /tmp/desk/plugins/desk desk; printf '{"repository":"ourostack/desk","version":"0.0.0-try","commit":"%s","tree":"%s"}\n' "$(git -C /tmp/desk rev-parse HEAD)" "$(git -C /tmp/desk rev-parse HEAD:plugins/desk)" > desk/.ouro-desk.json; git -C /tmp/desk log -1 --format='Desk %h'
           docker build -q -t ouro-standin:base .; docker build -q -f Dockerfile.fix -t ouro-standin:fix .; docker build -q -f Dockerfile.all -t ouro-standin:all .
           docker save ouro-standin:base ouro-standin:all | limactl shell --workdir / small sudo docker load
       - name: Alternate them
