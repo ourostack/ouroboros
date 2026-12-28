@@ -2003,7 +2003,7 @@ mod tests {
 
     #[test]
     fn texts_another_agent_gets_stay_with_it() {
-        let its = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let its = std::net::TcpListener::bind(free()).unwrap();
         let port = its.local_addr().unwrap().port();
         let hook = format!("http://127.0.0.1:{port}/webhook?secret=its-own");
         let texts = Texts::new(std::slice::from_ref(&hook));
@@ -2554,10 +2554,9 @@ mod tests {
         mac.untouched();
     }
 
-    /// An address on this Mac that nothing listens on.
-    /// A port only the caller has. Tests run side by side, so none is given twice, and all are
-    /// below the ones systems hand out (Linux from 32768, macOS and Windows from 49152): a test
-    /// server or an outgoing connection could take one of those before the caller binds it.
+    /// An address on this Mac that nothing listens on, and that no other test here is given. Its
+    /// port is below the ones systems hand out (Linux from 32768, macOS and Windows from 49152): a
+    /// test server or an outgoing connection could take one of those before the caller binds it.
     fn free() -> String {
         static GIVEN: AtomicUsize = AtomicUsize::new(0);
         let ports = 20_000..32_768;
@@ -2566,7 +2565,8 @@ mod tests {
         for _ in ports.clone() {
             let next = start + GIVEN.fetch_add(1, Ordering::Relaxed);
             let at = format!("127.0.0.1:{}", ports.start + next % ports.len());
-            if std::net::TcpListener::bind(&at).is_ok() {
+            let here = at.parse().unwrap();
+            if free_to_listen(here, here).is_ok() {
                 return at;
             }
         }
