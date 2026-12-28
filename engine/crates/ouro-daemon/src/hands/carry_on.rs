@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// How long an answer is kept for whoever was told to come back for it.
 /// 10 min: Claude 12-28, a woken turn asks within seconds, and an older answer is out of date;
 /// judgment
-const KEPT: Duration = Duration::from_secs(600);
+pub(crate) const KEPT: Duration = Duration::from_secs(600);
 /// How often a caller looks whether it is to stop.
 const LOOK: Duration = Duration::from_millis(100);
 /// How the job of a look's watch is named, which tells it from a real job's.
@@ -26,18 +26,8 @@ struct Look {
     asked: String,
     began: Instant,
     ended: Option<(Instant, Answer)>,
-    /// The sessions told that it still runs, until they have the answer, each with the session of
-    /// the watch that wakes for it.
-    told: HashMap<String, Option<String>>,
-}
-
-impl Look {
-    /// The session told that this still runs which `session` is, or was woken for.
-    fn waits(&self, session: &str) -> Option<String> {
-        let mut told = self.told.iter();
-        told.find(|(told, woken)| *told == session || woken.as_deref() == Some(session))
-            .map(|(told, _)| told.clone())
-    }
+    /// The sessions that wait for its answer, each until it has it, and whether a watch tells it.
+    waits: HashMap<String, bool>,
 }
 
 static LOOKS: Mutex<Vec<Look>> = Mutex::new(Vec::new());
@@ -48,7 +38,8 @@ fn looks() -> MutexGuard<'static, Vec<Look>> {
 }
 
 pub(crate) enum Looked {
-    Done(Answer),
+    /// Its answer, and how long ago it was found.
+    Done(Answer, Duration),
     /// It still runs. `first` when `session` hadn't been told so before.
     Runs {
         job: String,
@@ -72,7 +63,7 @@ pub(crate) fn look(
     let mut all = looks();
     all.retain(|l| l.ended.as_ref().is_none_or(|(at, _)| at.elapsed() < KEPT));
     // An answer is only for those who wait for it: anyone else wants what is true now.
-    let same = |l: &&Look| l.asked == asked && (l.ended.is_none() || l.waits(session).is_some());
+    let same = |l: &&Look| l.asked == asked && (l.ended.is_none() || l.waits.contains_key(session));
     let job = match all.iter().find(same) {
         Some(running) => running.id.clone(),
         None => {
@@ -82,7 +73,7 @@ pub(crate) fn look(
                 asked: asked.into(),
                 began,
                 ended: None,
-                told: HashMap::new(),
+                waits: HashMap::new(),
             });
             let id = job.clone();
             std::thread::spawn(move || {
@@ -99,26 +90,20 @@ pub(crate) fn look(
     loop {
         // One that ended is kept far longer than a caller takes to look again.
         let Some(this) = all.iter_mut().find(|l| l.id == job) else {
-            return Looked::Done(Err("its answer was lost; ask again".into()));
+            return Looked::Done(Err("its answer was lost; ask again".into()), Duration::ZERO);
         };
-        if let Some((_, answer)) = &this.ended {
-            let answer = answer.clone();
-            if let Some(told) = this.waits(session) {
-                this.told.remove(&told);
-            }
-            return Looked::Done(answer);
+        if let Some((at, answer)) = &this.ended {
+            this.waits.remove(session);
+            return Looked::Done(answer.clone(), at.elapsed());
         }
         if cancel.is_cancelled() {
+            this.waits.entry(session.into()).or_insert(false);
             return Looked::Stopped;
         }
         let by_clock = Duration::from_millis(clock.now_ms().saturating_sub(from));
         if began.elapsed().max(by_clock) >= wait {
-            let first = this.waits(session).is_none();
-            if first {
-                this.told.insert(session.into(), None);
-            }
             return Looked::Runs {
-                first,
+                first: this.waits.insert(session.into(), true) != Some(true),
                 so_far: this.began.elapsed(),
                 job,
             };
@@ -130,10 +115,10 @@ pub(crate) fn look(
     }
 }
 
-/// Lets `woken`, the session a watch wakes for `session`, take the answer of the look `job`.
-pub(crate) fn wakes(job: &str, session: &str, woken: String) {
+/// Keeps the answer of the look `job` for `woken` too, the session a watch wakes for it.
+pub(crate) fn wakes(job: &str, woken: String) {
     if let Some(this) = looks().iter_mut().find(|l| l.id == job) {
-        this.told.insert(session.into(), Some(woken));
+        this.waits.insert(woken, true);
     }
 }
 
@@ -152,7 +137,7 @@ pub(crate) fn behind(job: &str, session: &str) -> Option<Behind> {
     job.strip_prefix(JOB)?;
     Some(match looks().iter().find(|l| l.id == job) {
         Some(l) if l.ended.is_none() => Behind::Runs,
-        Some(l) if !l.told.contains_key(session) => Behind::Told,
+        Some(l) if !l.waits.contains_key(session) => Behind::Told,
         _ => Behind::AskAgain,
     })
 }
@@ -173,7 +158,7 @@ mod tests {
             &CancelToken::new(),
             || panic!("on purpose"),
         );
-        assert!(matches!(broke, Looked::Done(Err(why)) if why.contains("bug in Ouro")));
+        assert!(matches!(broke, Looked::Done(Err(why), _) if why.contains("bug in Ouro")));
         assert_eq!(behind("look-of-before", "s"), Some(Behind::AskAgain));
         assert_eq!(behind("job-1", "s"), None);
     }
@@ -190,5 +175,17 @@ mod tests {
         });
         assert!(matches!(stopped, Looked::Stopped));
         drop(end);
+        // Its answer is kept, though it came while nobody asked.
+        while looks()
+            .iter()
+            .any(|l| l.asked == "stops" && l.ended.is_none())
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let go = CancelToken::new();
+        let again = look("stops", "s", (&SystemClock, long), &go, || {
+            Err("a second look".into())
+        });
+        assert!(matches!(again, Looked::Done(Ok(_), _)));
     }
 }

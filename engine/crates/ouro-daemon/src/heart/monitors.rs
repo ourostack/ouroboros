@@ -998,7 +998,7 @@ pub(crate) fn watch_look(
         resume_job: false,
         done: false,
     };
-    carry_on::wakes(job, &ctx.session_id, format!("scheduled:{id}"));
+    carry_on::wakes(job, format!("scheduled:{id}"));
     let keep = || {
         let source = arc.tool_source(ctx, now_ms)?;
         let (task, monitor) = (
