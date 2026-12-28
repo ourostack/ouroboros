@@ -365,6 +365,10 @@ fn a_line_keeps_the_chat_it_came_from() {
             "{kits}"
         );
         assert!(!kits.contains("asked to keep"), "{kits}");
+        // So does a turn that answers Kit beside a busy one.
+        let beside = w.recall(&format!("{KIT}#side"), trust, json!({"query": "orchard"}));
+        assert!(beside.contains("lease ends in May"), "{beside}");
+        assert!(!beside.contains("Nora"), "{beside}");
         let elsewhere = w.recall("imessage:frank", trust, json!({"query": "orchard"}));
         assert!(!elsewhere.contains("lease"), "{elsewhere}");
         for input in [json!({"kinds": ["diary"]}), json!({"friend": "nora"})] {

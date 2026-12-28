@@ -20,6 +20,7 @@ use ouro_arc::{
     Moment, MomentKind, Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
+use ouro_core::waiting::BESIDE;
 use ouro_core::{
     Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
@@ -338,7 +339,9 @@ impl MemoryTools {
             Trust::Family => self.steering.as_ref().is_none_or(|s| s.whole(chat)),
             trust => !trust.is_guest(),
         };
-        (!all).then_some(chat)
+        // What a side turn says goes to its chat, and so do its lines. Who reads it, `whole` knows by
+        // the side turn's own session.
+        (!all).then(|| chat.strip_suffix(BESIDE).unwrap_or(chat))
     }
 
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
