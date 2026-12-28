@@ -9,8 +9,9 @@
 //! a tapback is ignored, not read as a message. BlueBubbles names the six classic tapbacks
 //! (`love`, `-love`) and sends any other code as a number or a decimal string (`"2006"`).
 //!
-//! An inline reply names the message it answers in `transport_meta.reply_to.message_id`, the
-//! cross-transport shape the sense host reads to tell the model what is being replied to. Only
+//! An inline reply names its thread's first message in `transport_meta.reply_to.message_id`, the
+//! cross-transport shape the sense host reads to tell the model what is being replied to. That is
+//! all iMessage reports, whichever message in the thread the person answered. Only
 //! `threadOriginatorGuid` marks an inline reply (as v1 did): BlueBubbles' `replyToGuid` is not
 //! read, so an ordinary message is never taken for a reply. A sticker or other non-tapback
 //! message attached to an earlier one (`associatedMessageGuid`) names that message the same way.

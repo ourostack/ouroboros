@@ -4887,13 +4887,23 @@ impl Host {
 
     /// The line above a message in the turn text: its own id, which `in_reply_to` takes to
     /// answer in its thread; whether it is an edit; and the message it answers inline, with who
-    /// wrote that and what it said when the sense or this host's own journals know. `None` when
+    /// wrote that and what it said when the sense or this host's own journals know. Where only
+    /// its thread is known, the thread's newest message comes before its first. `None` when
     /// there is nothing to say: a message with neither that didn't join (`joined`) a turn
     /// another one opened, whose id `<turn_context>` gives.
     pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
         let edited = p.transport_meta["edited"] == true;
         let answers = reply_target(p).map(|id| {
             let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            if let Some(newest) = self.newest_in_thread(p, &id) {
+                let first = match quote {
+                    Some(q) => self.quoted_in_thread(p, &q, &id),
+                    None => format!(": message {id}"),
+                };
+                return format!(
+                    "replying to a thread. Its newest message, {newest}. Its first{first}"
+                );
+            }
             match quote {
                 Some(q) => format!(
                     "replying to {}: \"{}\" (message {id})",
@@ -4969,6 +4979,91 @@ impl Host {
             author: QuoteAuthor::Sender(inbound.sender_external_id),
             text,
         })
+    }
+
+    /// The newest message sent before `p` in the thread `first` opened, and when. `None` when
+    /// the sense named the message `p` answers, or nothing else in the thread is known.
+    /// iMessage reports only a thread's first message, whichever one the person answered.
+    fn newest_in_thread(&self, p: &InboundParams, first: &str) -> Option<String> {
+        let only_thread = unified_threads(&p.transport)
+            && p.thread_id.as_deref().map(str::trim) == Some(first)
+            && sense_quote(p).is_none();
+        // With no time, nothing says which messages came before it.
+        if !only_thread || p.sent_at == 0 {
+            return None;
+        }
+        let own = (p.transport_meta.get("message_id"))
+            .or_else(|| p.transport_meta.get("message_guid"))
+            .and_then(id_text)
+            .unwrap_or_default();
+        let before = p.sent_at.to_string();
+        let bind = [&*p.transport, &*p.conversation_id, first, &*before, &*own];
+        if (bind.iter()).any(|v| v.chars().count() > MAX_QUOTED_ID_CHARS) {
+            return None;
+        }
+        // An edit is journaled again with the first wording's time, so the later row wins.
+        // A send is in the thread when it answers a message that is. Its `thread_id` says nothing:
+        // a turn's final answer copies it, but goes to the main chat.
+        let sql = format!(
+            "WITH RECURSIVE heard(id, at, seq, payload) AS MATERIALIZED ( \
+             SELECT CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'), \
+             json_extract(payload, '$.params.transport_meta.message_guid')) AS TEXT), \
+             json_extract(payload, '$.params.sent_at'), seq, payload \
+             FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
+             AND trim(json_extract(payload, '$.params.thread_id')) = ?3 \
+             AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL \
+             AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL), \
+             sent(id, main, answers, at, payload) AS MATERIALIZED ( \
+             SELECT CAST(part.value AS TEXT), json_extract(j.receipt, '$.external_message_id'), \
+             json_extract(p.payload, '$.in_reply_to'), j.attempted_at_ms, p.payload \
+             FROM side_effect_journal j \
+             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
+             JOIN json_each(json_insert(coalesce(json_extract(j.receipt, '$.other_message_ids'), \
+             '[]'), '$[#]', json_extract(j.receipt, '$.external_message_id'))) part \
+             WHERE j.action = {action} AND j.receipt IS NOT NULL \
+             AND json_extract(p.payload, '$.in_reply_to') IS NOT NULL \
+             AND json_extract(p.payload, '$.transport') = ?1 \
+             AND json_extract(p.payload, '$.conversation_id') = ?2), \
+             thread(id) AS (SELECT ?3 UNION SELECT id FROM heard \
+             UNION SELECT sent.id FROM sent JOIN thread ON sent.answers = thread.id) \
+             SELECT json_object('id', id, 'at', at, 'message', json(payload)) FROM ( \
+             SELECT id, at, seq, payload FROM heard UNION ALL \
+             SELECT main, at, 0, payload FROM sent WHERE answers IN (SELECT id FROM thread)) \
+             WHERE id NOT IN (?3, ?5) AND at > 0 AND at < CAST(?4 AS INTEGER) \
+             ORDER BY at DESC, seq DESC LIMIT 1",
+            action = sql_text(method::OUTBOUND),
+        );
+        let found = self.recall_payload(&sql, &bind)?;
+        let message = &found["message"];
+        let quote = if let Some(heard) = message.get("params") {
+            let heard: InboundParams = serde_json::from_value(heard.clone()).ok()?;
+            Quote {
+                text: describe_heard(&heard)?,
+                author: QuoteAuthor::Sender(heard.sender_external_id),
+            }
+        } else {
+            let sent: OutboundParams = serde_json::from_value(message.clone()).ok()?;
+            Quote {
+                text: describe_sent(&sent)?,
+                author: QuoteAuthor::Agent,
+            }
+        };
+        let earlier = match owed::ago(p.sent_at, found["at"].as_u64()?) {
+            ago if ago == "just now" => "just before".to_string(),
+            ago => ago.replace(" ago", " earlier"),
+        };
+        let quoted = self.quoted_in_thread(p, &quote, found["id"].as_str()?);
+        Some(format!("{earlier}{quoted}"))
+    }
+
+    /// A message of the thread `p` was written in: who wrote it, what it said and its id.
+    fn quoted_in_thread(&self, p: &InboundParams, q: &Quote, id: &str) -> String {
+        let from = match &q.author {
+            QuoteAuthor::Sender(who) if *who == p.sender_external_id => "them".into(),
+            author => self.quote_author(p, author),
+        };
+        format!(", from {from}: \"{}\" (message {id})", q.text)
     }
 
     /// The payload a one-row lookup in the journals finds.

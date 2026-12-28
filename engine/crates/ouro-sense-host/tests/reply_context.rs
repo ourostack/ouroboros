@@ -115,12 +115,44 @@ impl Chat {
         );
     }
 
+    /// Sends one message as iMessage reports it, `min` minutes from now: in the thread `first`
+    /// opened, if it names one.
+    fn write(&self, sender: &str, guid: &str, min: i64, text: &str, first: Option<&str>) {
+        let mut p = inbound("imessage", DM, sender, guid, text);
+        p.sent_at = at(min);
+        p.thread_id = first.map(String::from);
+        p.transport_meta = json!({"message_id": guid, "message_guid": guid});
+        if let Some(first) = first {
+            p.transport_meta["reply_to"] = json!({"message_id": first});
+        }
+        self.client.send_inbound(&p).unwrap();
+        assert!(self.rig.host.wait_idle(T));
+    }
+
+    /// The agent's `send_message` with `in_reply_to`.
+    fn answer(&self, key: &str, text: &str, to: Option<&str>) -> String {
+        (self.rig.host)
+            .send_proactive_with_attachments("imessage", DM, to, text, &[], key)
+            .unwrap()
+    }
+
     fn last(&self) -> String {
         self.seen.lock().unwrap().last().cloned().unwrap()
     }
 }
 
 const DM: &str = "iMessage;-;dana";
+
+/// `min` minutes from now, in milliseconds.
+fn at(min: i64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    (i64::try_from(now).unwrap() + min * 60_000)
+        .try_into()
+        .unwrap()
+}
 
 #[test]
 fn a_reply_to_the_agents_message_quotes_it() {
@@ -316,6 +348,88 @@ fn a_thread_without_reply_to_still_names_the_message() {
     chat.client.send_inbound(&p).unwrap();
     assert!(chat.rig.host.wait_idle(T));
     assert_eq!(chat.last(), "[replying to message root-9]\nthat");
+    chat.client.shutdown();
+}
+
+#[test]
+fn a_reply_in_a_long_thread_quotes_its_newest_message_before_its_first() {
+    let chat = Chat::open("NO_REPLY");
+    let first = chat.answer("k-1", "Shall I book the dentist?", None);
+    chat.write("dana-ext", "in-1", -200, "not yet", Some(&first));
+    assert_eq!(
+        chat.last(),
+        "[message in-1, replying to you: \"Shall I book the dentist?\" (message sent-1)]\nnot yet"
+    );
+    chat.write("dana-ext", "in-2", -180, "what else is on?", Some(&first));
+    chat.write(
+        "dana-ext",
+        "in-3",
+        -60,
+        "remind me in a while",
+        Some(&first),
+    );
+    assert_eq!(
+        chat.last(),
+        "[message in-3, replying to a thread. Its newest message, 2 h earlier, from them: \
+         \"what else is on?\" (message in-2). Its first, from you: \"Shall I book the dentist?\" \
+         (message sent-1)]\nremind me in a while"
+    );
+
+    // The agent answers in the thread, then answers its own answer there.
+    let passport = chat.answer("k-2", "Your passport form is due.", Some("in-3"));
+    let photo = chat.answer("k-3", "It needs a photo.", Some(&passport));
+    // Neither what it says in the main chat nor what comes later is what they answered.
+    chat.answer("k-4", "Unrelated.", None);
+    chat.write("dana-ext", "in-later", 90, "sent after", Some(&first));
+    chat.write("dana-ext", "in-4", 30, "remind me tomorrow", Some(&first));
+    let heading = chat.last();
+    assert!(
+        heading.contains(&format!(
+            " earlier, from you: \"It needs a photo.\" (message {photo}). Its first"
+        )),
+        "{heading}"
+    );
+    chat.client.shutdown();
+}
+
+#[test]
+fn a_thread_whose_first_message_is_unknown_still_quotes_its_newest() {
+    let chat = Chat::open("NO_REPLY");
+    chat.write("dana-ext", "in-1", -5, "the blue one", Some("root-9"));
+    // A tapback in the thread is no message to answer.
+    let mut tapback = inbound("imessage", DM, "dana-ext", "tap-1", "Loved it");
+    tapback.sent_at = at(-4);
+    tapback.thread_id = Some("root-9".into());
+    tapback.transport_meta = json!({"message_id": "tap-1", "reaction": {"name": "love"}});
+    chat.client.send_inbound(&tapback).unwrap();
+    assert!(chat.rig.host.wait_idle(T));
+    chat.write("dana-ext", "in-2", -3, "order it", Some("root-9"));
+    assert_eq!(
+        chat.last(),
+        "[message in-2, replying to a thread. Its newest message, 2 min earlier, from them: \
+         \"the blue one\" (message in-1). Its first: message root-9]\norder it"
+    );
+    chat.client.shutdown();
+}
+
+#[test]
+fn an_edited_newest_message_is_quoted_as_it_reads_now() {
+    let chat = Chat::open("NO_REPLY");
+    let sent_at = at(-9);
+    for (key, text) in [("in-1", "dentist at 3"), ("in-1-edit", "dentist at 5")] {
+        let mut p = inbound("imessage", DM, "dana-ext", key, text);
+        p.sent_at = sent_at;
+        p.thread_id = Some("root-9".into());
+        p.transport_meta = json!({"message_id": "in-1", "edited": key == "in-1-edit"});
+        chat.client.send_inbound(&p).unwrap();
+        assert!(chat.rig.host.wait_idle(T));
+    }
+    chat.write("dana-ext", "in-2", -3, "remind me", Some("root-9"));
+    let heading = chat.last();
+    assert!(
+        heading.contains("\"dentist at 5\" (message in-1)"),
+        "{heading}"
+    );
     chat.client.shutdown();
 }
 
