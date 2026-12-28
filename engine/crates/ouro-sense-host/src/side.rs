@@ -22,7 +22,7 @@
 
 use super::*;
 use crate::control::WaitWord;
-use crate::runner::{Beside, Hold, Running, RunningJob, SILENT_REPLY, Wait};
+use crate::runner::{Beside, DECIDE_WITHIN, Hold, Running, RunningJob, SILENT_REPLY, Wait};
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -40,10 +40,6 @@ const A_MOMENT_MS: u64 = 10_000;
 /// How often a running turn's chat is looked at.
 // 1 s: this lane 12-26, small beside the 30 s it times, and nothing is read until someone waits; guess, not measured
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-
-/// How long the model has to say whether a message means wait, before what can't be undone does.
-// 10 s: this lane 12-28, ouroboros#4105, room for a one-word answer yet short beside the harm; guess, not measured
-const DECIDE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Added to a message the busy turn hasn't read when a side turn takes it.
 const TAKEN: &str = "[Your side turn is on this one, because you were busy. What it says to them \
@@ -224,10 +220,19 @@ impl Turn {
     }
 }
 
+/// The turn a message came during, and how often that had been told to go on by then.
+#[derive(Clone)]
+pub(super) struct CameDuring {
+    token: CancelToken,
+    went_on: u64,
+}
+
 /// A question to the model whether a message means that what runs for its sender should wait.
 struct Question {
     token: CancelToken,
     went_on: u64,
+    /// Whether it paused the turn.
+    paused: bool,
     /// Its place among the turn's questions.
     nth: u64,
 }
@@ -241,12 +246,21 @@ impl Conv {
                 .is_some_and(|mailbox| mailbox.unread().0.any(|job| waits(job)))
     }
 
-    /// What to ask the model about `job`, with these `jobs` running for the chat. `None` when
+    /// The turn that a message coming now comes during.
+    pub(super) fn came_during(&self) -> Option<CameDuring> {
+        let token = self.turn.mailbox.as_ref()?.token.clone();
+        let went_on = token.went_on();
+        Some(CameDuring { token, went_on })
+    }
+
+    /// What to ask the model about `job`, which `came` then, with these `jobs` running for the
+    /// chat. `None` when they said to go on since, when
     /// nothing that runs is its sender's to stop, or their turn has read it or is paused.
     fn question(
         &mut self,
         job: &Job,
         ck: &str,
+        came: &Option<CameDuring>,
         jobs: Vec<RunningJob>,
     ) -> Option<(Question, Running)> {
         if !self.turn.same_voice(job, ck) || !self.unread(&job.key) {
@@ -257,9 +271,16 @@ impl Conv {
         if token.is_paused() || (calls.is_empty() && jobs.is_empty()) {
             return None;
         }
+        let went_on = token.went_on();
+        let told_since =
+            |came: &CameDuring| came.token.shares_mailbox(&token) && came.went_on != went_on;
+        if came.as_ref().is_some_and(told_since) {
+            return None;
+        }
         self.turn.questions += 1;
         let theirs = self.unheard.waiting.iter().map(|(_, job)| job);
-        let theirs = theirs.filter(|job| self.turn.same_voice(job, ck));
+        let theirs =
+            theirs.filter(|job| job.key != self.turn.opening.key && self.turn.same_voice(job, ck));
         let running = Running {
             asked: self.turn.opening.said().map(|said| said.text),
             said: theirs.filter_map(Job::said).map(|said| said.text).collect(),
@@ -267,22 +288,25 @@ impl Conv {
             jobs,
         };
         let question = Question {
-            went_on: token.went_on(),
+            went_on,
             token,
+            paused: false,
             nth: self.turn.questions,
         };
         Some((question, running))
     }
 
-    /// Acts on the `answer` to what was asked about the message `key`, with these `jobs` running
-    /// for the chat now. Whether the turn is paused for it: not once it has read the message, was
-    /// told to go on since, or a later question was answered with no.
+    /// Acts at `now` on the `answer` to what was `asked` about `job`, with these `jobs` running for
+    /// the chat. Whether the turn is paused for it: not once it has read the message, was told to
+    /// go on since, or a later question was answered with no. An answer that comes after the
+    /// question paused the turn still counts, though a side turn has the message by then.
     fn answered(
         &mut self,
-        asked: &Question,
-        key: &str,
+        asked: &mut Question,
+        job: &Job,
         answer: Wait,
         jobs: Vec<RunningJob>,
+        now: u64,
     ) -> bool {
         let same = |mailbox: &Mailbox| mailbox.token.shares_mailbox(&asked.token);
         if !self.turn.mailbox.as_ref().is_some_and(same) {
@@ -299,12 +323,18 @@ impl Conv {
         };
         let outdated = asked.token.went_on() != asked.went_on
             || self.turn.ruled_out > asked.nth
-            || !self.unread(key);
+            || !(asked.paused || self.unread(&job.key));
         if outdated || !answer.pauses(&running) {
             return false;
         }
         self.turn.guessed |= !asked.token.is_paused();
         asked.token.pause();
+        // Words that reached the chat since the message came answered it, but not the pause.
+        let waiting = &mut self.unheard.waiting;
+        if !asked.paused && waiting.iter().all(|(_, waits)| waits.key != job.key) {
+            waiting.push((now, job.clone()));
+        }
+        asked.paused = true;
         true
     }
 
@@ -444,16 +474,16 @@ impl Host {
         }
     }
 
-    /// Pauses what runs for the sender of `job`, a message their busy turn hasn't read, when the
-    /// model takes it to mean that. When the model can't tell, or takes too long, only what can't
+    /// Pauses what runs for the sender of `job`, which `came` then and their busy turn hasn't read,
+    /// when the model takes it to mean that. When the model can't tell, or takes too long, only what can't
     /// be undone pauses.
-    pub(super) fn ask_whether_to_wait(&self, job: Job, ck: String) {
+    pub(super) fn ask_whether_to_wait(&self, job: Job, came: Option<CameDuring>, ck: String) {
         let host = self.clone();
         std::thread::spawn(move || {
             // Outside the lock: a runner may read its store for them.
             let jobs = host.jobs_of(&job, &ck);
-            let asked = host.on_conv(&ck, |conv| conv.question(&job, &ck, jobs));
-            let Some((question, running)) = asked.flatten() else {
+            let asked = host.on_conv(&ck, |conv| conv.question(&job, &ck, &came, jobs));
+            let Some((mut question, running)) = asked.flatten() else {
                 return;
             };
             let (tell, told) = std::sync::mpsc::channel();
@@ -461,10 +491,11 @@ impl Host {
             std::thread::spawn(move || {
                 let _ = tell.send(runner.should_wait(&running));
             });
-            let decide = |answer| {
-                let jobs = host.jobs_of(&job, &ck);
-                let paused =
-                    host.on_conv(&ck, |conv| conv.answered(&question, &job.key, answer, jobs));
+            let mut decide = |answer| {
+                let (jobs, now) = (host.jobs_of(&job, &ck), host.now());
+                let paused = host.on_conv(&ck, |conv| {
+                    conv.answered(&mut question, &job, answer, jobs, now)
+                });
                 if paused == Some(true) && !host.in_group(&job) {
                     let which = match answer {
                         Wait::Unsure => Hold::CannotUndo,
@@ -472,6 +503,11 @@ impl Host {
                     };
                     let session = session_of(&ck, &job.params);
                     host.inner.runner.pause_jobs(&session, which);
+                    // A "carry on" that came between the two pauses had nothing to let go yet.
+                    let token = &question.token;
+                    if token.went_on() != question.went_on && !token.is_paused() {
+                        host.inner.runner.carry_on_jobs(&session);
+                    }
                 }
             };
             match told.recv_timeout(DECIDE_WITHIN) {

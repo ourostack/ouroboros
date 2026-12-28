@@ -2263,7 +2263,7 @@ impl Host {
         let word = owed.as_ref().and_then(|(_, job)| self.wait_word(job));
         let params = word.map(|word| (word, job.params.clone()));
         let unclear = (owed.as_ref().filter(|_| word.is_none())).map(|(_, job)| job.clone());
-        let (start, joined, heard) = {
+        let (start, joined, heard, came) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
@@ -2276,9 +2276,10 @@ impl Host {
             if let Some(word) = heard {
                 conv.turn.hear(word);
             }
+            let came = conv.came_during();
             match first {
-                true => (Some(job), 0, false),
-                false => (None, conv.admit(job, &ck), heard.is_some()),
+                true => (Some(job), 0, false, came),
+                false => (None, conv.admit(job, &ck), heard.is_some(), came),
             }
         };
         if let Some((word, p)) = params {
@@ -2288,7 +2289,7 @@ impl Host {
         let host = self.clone();
         let Some(job) = start else {
             if let Some(job) = unclear.clone().filter(|_| unread.is_none()) {
-                self.ask_whether_to_wait(job, ck.clone());
+                self.ask_whether_to_wait(job, came.clone(), ck.clone());
             }
             // It joins once its files are read; if the turn ends first, its own turn uses them.
             if let Some(job) = unread {
@@ -2297,7 +2298,7 @@ impl Host {
                     let joined = (lock(&host.inner.convs).get_mut(&ck)).map_or(0, |c| c.join(&ck));
                     host.emit_steered(&transport, joined);
                     if let Some(job) = unclear {
-                        host.ask_whether_to_wait(job, ck);
+                        host.ask_whether_to_wait(job, came, ck);
                     }
                 });
             }

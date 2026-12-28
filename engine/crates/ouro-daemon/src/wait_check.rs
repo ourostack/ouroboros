@@ -15,10 +15,10 @@ An agent is in the middle of work for a person, and the person has just written 
 goes on while you decide, and some of it can't be undone. Decide whether what they just wrote \
 means that the work running now should be held until they have been answered.
 
-Answer WAIT when going on could do something they no longer want, or don't want yet: they spot a \
-mistake in what runs now (the wrong folder, person, date or amount), change or withdraw what they \
-asked for in a way that touches it, want to check or decide something first, or are alarmed by \
-it. They often don't say \"stop\".
+Answer WAIT when going on would be for something they no longer want, or don't want yet, even if \
+what runs now only reads or looks things up: they spot a mistake in it (the wrong folder, person, \
+date or amount), change or withdraw what they asked for in a way that touches it, want to check \
+or decide something first, or are alarmed by it. They often don't say \"stop\".
 
 Answer GO_ON when the work running now is still wanted as it is: they ask how it goes, ask or tell \
 you something else, add something that can be done after it, are pleased or thank you, or talk \

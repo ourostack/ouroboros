@@ -343,6 +343,10 @@ pub struct FnRunner {
     /// The background jobs that run, and which of them were held.
     pub jobs: Mutex<Vec<RunningJob>>,
     pub held: Mutex<Vec<Hold>>,
+    /// How often they were told to go on.
+    pub let_go: std::sync::atomic::AtomicUsize,
+    /// Where holding them waits, when the test sets it.
+    pub holding: Mutex<Option<Arc<Gate>>>,
 }
 
 impl FnRunner {
@@ -359,6 +363,8 @@ impl FnRunner {
             judged: Mutex::default(),
             jobs: Mutex::default(),
             held: Mutex::default(),
+            let_go: 0.into(),
+            holding: Mutex::default(),
         })
     }
 }
@@ -400,8 +406,15 @@ impl TurnRunner for FnRunner {
         judge(running)
     }
     fn pause_jobs(&self, _: &str, which: Hold) -> bool {
+        let holding = self.holding.lock().unwrap().clone();
+        if let Some(gate) = holding {
+            gate.pass();
+        }
         self.held.lock().unwrap().push(which);
         !self.jobs.lock().unwrap().is_empty()
+    }
+    fn carry_on_jobs(&self, _: &str) {
+        (self.let_go).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn report_friction(&self, note: &FrictionNote) {
         self.friction.lock().unwrap().push(note.clone());

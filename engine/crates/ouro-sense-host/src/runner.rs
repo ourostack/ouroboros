@@ -9,7 +9,7 @@ use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust, UnderWay,
 };
 use ouro_core::hooks::Hooks;
-use ouro_core::message::{Effect, Message};
+use ouro_core::message::Message;
 use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -292,8 +293,12 @@ impl Running {
 /// Whether one of `calls` can't be undone.
 pub fn cannot_undo<'a>(calls: impl IntoIterator<Item = &'a UnderWay>) -> bool {
     let mut calls = calls.into_iter();
-    calls.any(|call| call.effect == Effect::Consequential)
+    calls.any(|call| call.cannot_undo)
 }
+
+/// How long the model has to say whether a message means wait, before what can't be undone does.
+// 10 s: this lane 12-28, ouroboros#4105, room for a one-word answer yet short beside the harm; guess, not measured
+pub const DECIDE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Whether what runs for a person should wait, going by what they wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 //! Lower-layer execution callbacks. Layers above implement these; layers below consume them,
 //! so no crate imports upward.
 
-use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
+use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -265,7 +265,8 @@ struct Pause {
 pub struct UnderWay {
     pub name: String,
     pub input: Value,
-    pub effect: Effect,
+    /// Whether what it does may be there for good.
+    pub cannot_undo: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -521,15 +522,15 @@ impl CancelToken {
         InCall(self.clone(), root.beat())
     }
 
-    /// Marks `call`, which has this `effect`, as under way, as [`Self::in_call`] does.
-    pub fn in_tool(&self, call: &ToolCall, effect: Effect) -> InCall {
+    /// Marks `call` as under way, as [`Self::in_call`] does.
+    pub fn in_tool(&self, call: &ToolCall, cannot_undo: bool) -> InCall {
         let under_way = self.in_call();
         lock_calls(self.0.root()).push((
             under_way.1,
             UnderWay {
                 name: call.name.clone(),
                 input: call.input.clone(),
-                effect,
+                cannot_undo,
             },
         ));
         under_way

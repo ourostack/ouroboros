@@ -438,4 +438,4 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
-- `engine/crates/ouro-daemon/examples/wait_check.rs`: whether a message to a busy agent means its work should wait, on 40 made-up messages. This one plays only this version, and fails when a model gets more than 2 of either 20 wrong. Run it alone with `-f moment=wait`.
+- `engine/crates/ouro-daemon/examples/wait_check.rs`: whether a message to a busy agent means its work should wait, on 40 made-up messages. This one plays only this version, and fails when a model gets more than 2 of either 20 wrong, counting an answer that took over 10 seconds as unsure. Run it alone with `-f moment=wait`.

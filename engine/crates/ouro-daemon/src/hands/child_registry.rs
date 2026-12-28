@@ -806,6 +806,27 @@ mod tests {
     }
 
     #[test]
+    fn a_child_doing_what_cant_be_undone_is_held_when_nobody_is_sure() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ChildRegistry::for_store(&store(dir.path()));
+        let start = |id: &str, cannot_undo: bool| {
+            let cancel = CancelToken::new();
+            registry.start(id, "s", cancel.clone(), json!({"id": id}));
+            let call = ouro_core::exec::ToolCall {
+                id: "t1".into(),
+                name: "a_tool".into(),
+                input: json!({}),
+            };
+            let under_way = cancel.in_tool(&call, cannot_undo);
+            (cancel, under_way)
+        };
+        let (reads, _reading) = start("sub-reads", false);
+        let (sends, _sending) = start("sub-sends", true);
+        assert!(registry.pause("s", Hold::CannotUndo));
+        assert!(sends.is_paused() && !reads.is_paused());
+    }
+
+    #[test]
     fn a_started_child_names_this_process_as_its_owner() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());

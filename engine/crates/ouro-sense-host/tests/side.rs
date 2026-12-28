@@ -6,11 +6,11 @@
 use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{CancelToken, ManualClock, ToolCall, Trust, UnderWay};
-use ouro_core::message::Effect;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{Hold, Running, RunningJob, TurnReply, TurnRequest, Wait};
-use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
+use ouro_sense_sdk::{AttachmentRef, Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -106,6 +106,15 @@ impl Chat {
         wait_for("the question", || judged().len() >= n);
         assert_eq!(judged().len(), n, "{:?}", judged());
         judged().pop().unwrap()
+    }
+
+    /// `words` reach the chat, so nothing written before them waits for an answer.
+    fn heard(&self, words: &str) {
+        self.pass(1);
+        let host = &self.rig.host;
+        host.send_proactive("chat", "c1", words, words).unwrap();
+        self.pass(46);
+        assert!(self.asked().is_empty());
     }
 
     fn held(&self) -> Vec<Hold> {
@@ -881,11 +890,11 @@ fn ended(rig: &Rig) -> Vec<String> {
 
 /// A chat whose own turns are at a tool until `gate` lets them go, with their handles.
 fn at_a_tool(gate: &Arc<Gate>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
-    at_a_tool_with(gate, Effect::Consequential)
+    at_a_tool_with(gate, true)
 }
 
-/// The same, at a tool with this `effect`.
-fn at_a_tool_with(gate: &Arc<Gate>, effect: Effect) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
+/// The same, at a tool whose work may be there for good, or not.
+fn at_a_tool_with(gate: &Arc<Gate>, cannot_undo: bool) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
     let turns = Arc::new(Mutex::new(Vec::new()));
     let (gate, held) = (gate.clone(), turns.clone());
     let chat = Chat::new(typing(), false, move |req, _| {
@@ -895,7 +904,7 @@ fn at_a_tool_with(gate: &Arc<Gate>, effect: Effect) -> (Chat, Arc<Mutex<Vec<Canc
             name: "copy".into(),
             input: json!({"to": "Album"}),
         };
-        let _call = req.cancel.in_tool(&copy, effect);
+        let _call = req.cancel.in_tool(&copy, cannot_undo);
         gate.pass();
         TurnReply::Silent
     });
@@ -1119,6 +1128,7 @@ fn a_wait_that_is_not_for_me_or_not_from_who_asked_pauses_nothing() {
         ("k3b", "bob-ext", "no, you wait for me at the van"),
         ("k4", "alice-ext", "hang on"),
         ("k5", "bob-ext", "testagent, stop"),
+        ("k5b", "bob-ext", "testagent, that's the wrong folder"),
     ] {
         chat.send(from, key, text, group.clone());
     }
@@ -1152,7 +1162,7 @@ const WRONG_FOLDER: &str = "hm, that's last year's folder, I meant the one from 
 #[test]
 fn a_long_message_that_means_stop_pauses_it() {
     let gate = Arc::new(Gate::default());
-    let (chat, turns) = at_a_tool_with(&gate, Effect::Read);
+    let (chat, turns) = at_a_tool_with(&gate, false);
     chat.judge(|_| Wait::Yes);
     chat.nora("k1", "copy the photos over");
     gate.wait_reached(1);
@@ -1179,17 +1189,16 @@ fn a_message_it_cant_read_either_way_pauses_only_what_cant_be_undone() {
         calls: vec![UnderWay {
             name: "send_mail".into(),
             input: json!({}),
-            effect: Effect::Consequential,
+            cannot_undo: true,
         }],
     };
-    for (effect, jobs, pauses) in [
-        (Effect::Read, vec![], false),
-        (Effect::Write, vec![], false),
-        (Effect::Consequential, vec![], true),
-        (Effect::Read, vec![sending], true),
+    for (cannot_undo, jobs, pauses) in [
+        (false, vec![], false),
+        (true, vec![], true),
+        (false, vec![sending], true),
     ] {
         let gate = Arc::new(Gate::default());
-        let (chat, turns) = at_a_tool_with(&gate, effect);
+        let (chat, turns) = at_a_tool_with(&gate, cannot_undo);
         *chat.runner.jobs.lock().unwrap() = jobs;
         chat.judge(|_| Wait::Unsure);
         chat.nora("k1", "copy the photos over");
@@ -1202,7 +1211,11 @@ fn a_message_it_cant_read_either_way_pauses_only_what_cant_be_undone() {
         } else {
             assert!(chat.asked().is_empty());
         }
-        assert_eq!(turns.lock().unwrap()[0].is_paused(), pauses, "{effect:?}");
+        assert_eq!(
+            turns.lock().unwrap()[0].is_paused(),
+            pauses,
+            "{cannot_undo}"
+        );
         chat.end(&gate);
     }
 }
@@ -1236,12 +1249,12 @@ fn an_answer_about_a_message_already_dealt_with_changes_nothing() {
 }
 
 /// What can't be undone doesn't wait for a slow model, and a clear answer still counts when it
-/// comes.
+/// comes, though a side turn has the message by then.
 #[test]
 fn a_model_that_takes_too_long_counts_as_unsure() {
-    for effect in [Effect::Consequential, Effect::Read] {
+    for cannot_undo in [true, false] {
         let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
-        let (chat, turns) = at_a_tool_with(&gate, effect);
+        let (chat, turns) = at_a_tool_with(&gate, cannot_undo);
         let answer = thinking.clone();
         chat.judge(move |_| {
             answer.pass();
@@ -1249,11 +1262,13 @@ fn a_model_that_takes_too_long_counts_as_unsure() {
         });
         chat.nora("k1", "copy the photos over");
         gate.wait_reached(1);
+        chat.heard("On it.");
         chat.nora("k2", WRONG_FOLDER);
         thinking.wait_reached(1);
         let turn = turns.lock().unwrap()[0].clone();
-        if effect == Effect::Consequential {
-            wait_for("the pause", || turn.is_paused());
+        if cannot_undo {
+            assert!(chat.side(1).contains(WRONG_FOLDER));
+            assert!(turn.is_paused());
         } else {
             std::thread::sleep(Duration::from_secs(11));
             assert!(!turn.is_paused());
@@ -1262,5 +1277,134 @@ fn a_model_that_takes_too_long_counts_as_unsure() {
         wait_for("the pause", || chat.held().contains(&Hold::All));
         assert!(turn.is_paused());
         chat.end(&gate);
+    }
+}
+
+/// Words that were on their way when she wrote don't answer her, so the pause isn't left silent.
+#[test]
+fn a_pause_is_answered_though_something_reached_the_chat_since() {
+    let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (chat, turns) = at_a_tool(&gate);
+    let answer = thinking.clone();
+    chat.judge(move |_| {
+        answer.pass();
+        Wait::Yes
+    });
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", WRONG_FOLDER);
+    thinking.wait_reached(1);
+    chat.heard("Halfway there.");
+    thinking.release();
+    let side = chat.side(1);
+    assert!(wrote(&side).contains(WRONG_FOLDER), "{side}");
+    assert!(turns.lock().unwrap()[0].is_paused());
+    chat.end(&gate);
+}
+
+/// The turn goes on at her word, so what was held for it a moment later does too.
+#[test]
+fn a_carry_on_between_the_two_pauses_lets_both_go() {
+    let (gate, holding) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (chat, turns) = at_a_tool(&gate);
+    chat.judge(|_| Wait::Yes);
+    *chat.runner.holding.lock().unwrap() = Some(holding.clone());
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", WRONG_FOLDER);
+    holding.wait_reached(1);
+    let turn = turns.lock().unwrap()[0].clone();
+    assert!(turn.is_paused());
+    let let_go = || chat.runner.let_go.load(Ordering::SeqCst);
+    chat.nora("k3", "carry on");
+    wait_for("the word", || let_go() == 1);
+    holding.release();
+    wait_for("them to go on too", || let_go() == 2);
+    assert_eq!(chat.held(), [Hold::All]);
+    assert!(!turn.is_paused());
+    chat.end(&gate);
+}
+
+/// Hears [`WRONG_FOLDER`] in any file, once the test lets it.
+#[derive(Default)]
+struct SlowEar(Gate);
+
+impl std::fmt::Debug for SlowEar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SlowEar")
+    }
+}
+
+impl ouro_sense_host::transcribe::Transcriber for SlowEar {
+    fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
+        self.0.pass();
+        Ok(WRONG_FOLDER.into())
+    }
+}
+
+#[test]
+fn a_voice_note_that_means_stop_pauses_it_unless_they_said_to_go_on_since() {
+    for go_on in [false, true] {
+        let (gate, ear) = (Arc::new(Gate::default()), Arc::new(SlowEar::default()));
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let (busy, held) = (gate.clone(), turns.clone());
+        let runner = FnRunner::new(move |req, _| {
+            if req.session_id == SIDE {
+                return TurnReply::Text("On hold.".into());
+            }
+            held.lock().unwrap().push(req.cancel.clone());
+            let copy = ToolCall {
+                id: "t1".into(),
+                name: "copy".into(),
+                input: json!({}),
+            };
+            let _call = req.cancel.in_tool(&copy, true);
+            busy.pass();
+            TurnReply::Silent
+        });
+        *runner.judge.lock().unwrap() = Arc::new(|_| Wait::Yes);
+        let transcriber = ear.clone();
+        let rig = rig_with(runner.clone(), |c| {
+            c.settle_ms = 0;
+            c.media.transcriber = Some(transcriber);
+        });
+        let (client, _rec) = connect(&rig.host, "chat", "tok-chat", typing());
+        assert!(client.wait_connected(T));
+        let say = |key: &str, text: &str| {
+            let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+            client.send_inbound(&said).unwrap();
+        };
+        say("k1", "copy the photos over");
+        gate.wait_reached(1);
+        let turn = turns.lock().unwrap()[0].clone();
+        let m4a = b"\x00\x00\x00\x1cftypM4A ";
+        let path = rig.dir.path().join("staging").join("k2.m4a");
+        std::fs::write(&path, m4a).unwrap();
+        let mut note = inbound("chat-dm", "c1", "alice-ext", "k2", "");
+        note.content_blocks.clear();
+        note.attachments.push(AttachmentRef {
+            handle: "attachment:chat-dm:k2".into(),
+            mime: "audio/mp4".into(),
+            bytes: m4a.len() as u64,
+            name: Some("k2.m4a".into()),
+            path: Some(path.to_string_lossy().into()),
+        });
+        client.send_inbound(&note).unwrap();
+        ear.0.wait_reached(1);
+        if go_on {
+            say("k3", "carry on");
+            wait_for("the word", || turn.went_on() == 1);
+        }
+        ear.0.release();
+        if go_on {
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert!(runner.judged.lock().unwrap().is_empty());
+        } else {
+            wait_for("the pause", || turn.is_paused());
+        }
+        assert_eq!(turn.is_paused(), !go_on);
+        (0..9).for_each(|_| gate.release());
+        assert!(rig.host.wait_idle(T));
+        client.shutdown();
     }
 }

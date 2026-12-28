@@ -849,6 +849,10 @@ pub struct ToolDescriptor {
     /// count: a delete is idempotent, and "don't delete it" must still stop it.
     #[serde(default)]
     pub takes_repeatable: bool,
+    /// Nothing takes back what a call did, such as a message that went, though it isn't
+    /// [`Effect::Consequential`].
+    #[serde(default)]
+    pub lasting: bool,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -864,6 +868,7 @@ impl ToolDescriptor {
             confirm: false,
             defer_loading: false,
             takes_repeatable: false,
+            lasting: false,
         }
     }
 
@@ -871,6 +876,17 @@ impl ToolDescriptor {
     pub fn with_repeatable(mut self) -> Self {
         self.takes_repeatable = true;
         self
+    }
+
+    /// Marks what a call does as [`Self::lasting`].
+    pub fn lasting(mut self) -> Self {
+        self.lasting = true;
+        self
+    }
+
+    /// Whether what a call did may be there for good.
+    pub fn cannot_undo(&self) -> bool {
+        self.lasting || self.effect == Effect::Consequential
     }
 
     /// Whether a call with `input` waits for guidance that arrived before it ran.
