@@ -678,6 +678,93 @@ fn separate_bursts_during_an_outage_get_separate_answers() {
     client.shutdown();
 }
 
+fn barge(rig: &Rig, client: &SenseClient, message: Option<&str>) {
+    let handled = host_events(rig, "turn_barged_in").len();
+    client
+        .send_barge_in(&BargeIn {
+            transport: "chat-dm".into(),
+            call_id: "c1".into(),
+            message: message.map(String::from),
+        })
+        .unwrap();
+    wait_for("barge-in handled", || {
+        host_events(rig, "turn_barged_in").len() > handled
+    });
+}
+
+#[test]
+fn stopping_a_queued_turn_leaves_the_running_one_alone() {
+    let (gate, ran) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (g, r) = (gate.clone(), ran.clone());
+    let runner = FnRunner::new(move |req, _| {
+        g.pass();
+        let cancelled = req.cancel.is_cancelled();
+        r.lock().unwrap().push((req.text.clone(), cancelled));
+        TurnReply::Text(format!("answer: {}", req.text))
+    });
+    let (rig, clock) = rig(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let queued = |key: &str, text: &str| InboundParams {
+        transport_meta: json!({"mode": QUEUE_MODE}),
+        ..dm(key, text)
+    };
+    client.send_inbound(&queued("m1", "first")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&queued("m2", "second")).unwrap();
+    client.send_inbound(&queued("m3", "third")).unwrap();
+
+    barge(&rig, &client, Some("m2"));
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed, "stopped");
+    barge(&rig, &client, Some("gone"));
+    gate.release();
+    gate.wait_reached(2);
+    barge(&rig, &client, Some("m3"));
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [("first".to_string(), false), ("third".to_string(), true)]
+    );
+    assert_eq!(rec.texts(), ["answer: first"]);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    clock.advance(DAY_MS);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    client.shutdown();
+}
+
+#[test]
+fn stopping_a_turn_whose_wait_is_over_but_has_not_started_ends_it() {
+    let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
+    let (rig, clock) = burst_rig(&provider, &gate);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    queue_pair(&rig, &client, &gate, 1, || {
+        client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+        client.send_inbound(&dm("m2", "**4")).unwrap();
+    });
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    let mut hold = dm("hold-2", "hold");
+    hold.thread_id = Some("hold".into());
+    hold.transport_meta = json!({"mode": QUEUE_MODE});
+    client.send_inbound(&hold).unwrap();
+    gate.wait_reached(2);
+    assert_eq!(rig.host.poll_outage_replays(), 2);
+    barge(&rig, &client, Some("m1"));
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(provider.runs(), 1);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+    client.shutdown();
+}
+
 #[test]
 fn stopping_a_turn_that_waits_ends_it_and_no_other() {
     let provider = Arc::new(Provider::default());
@@ -687,19 +774,7 @@ fn stopping_a_turn_that_waits_ends_it_and_no_other() {
     client.send_inbound(&dm("m2", "and later?")).unwrap();
     assert!(rig.host.wait_idle(T));
 
-    let barge = |message: Option<&str>| {
-        let handled = host_events(&rig, "turn_barged_in").len();
-        client
-            .send_barge_in(&BargeIn {
-                transport: "chat-dm".into(),
-                call_id: "c1".into(),
-                message: message.map(String::from),
-            })
-            .unwrap();
-        wait_for("barge-in handled", || {
-            host_events(&rig, "turn_barged_in").len() > handled
-        });
-    };
+    let barge = |message| barge(&rig, &client, message);
     barge(None);
     assert_eq!(turn(&rig, KEY).0, TurnStatus::Pending, "talked over");
     barge(Some("m1"));
