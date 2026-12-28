@@ -313,7 +313,31 @@ fn a_ship_wakes_nobody_while_the_new_daemon_waits_for_its_senses() {
     for runs in [None, Some(false), Some(false), Some(true), Some(true)] {
         assert_eq!(miss(runs, true), None);
     }
+    // It ended with the senses loaded, so they get three checks to answer.
+    for _ in 1..DARK_AFTER {
+        assert_eq!(miss(Some(true), false), None);
+    }
     assert!(miss(Some(true), false).unwrap().contains("link-broken"));
+}
+
+#[test]
+fn an_update_that_waits_for_a_lull_hides_no_outage() {
+    let waits = "/Users/me/.local/bin/ouro-v2 update --at-lull --bundle /b/pip.ouro";
+    let restarts = format!("{waits}\n/x/ouro-v2 restart --bundle /b/pip.ouro --replacing 12");
+    let told = |running: &str, daemon: Option<bool>| {
+        let mut seen = Seen {
+            agent: Some("pip".into()),
+            ..Seen::default()
+        };
+        let commands = |_: &str| Some(running.to_string());
+        (1..=60).find(|_| observe(&mut seen, &mini(), false, &|| daemon, &commands).is_some())
+    };
+    let limit = (RESTART_TAKES.as_secs() / CHECK_EVERY.as_secs()) as u32;
+    for daemon in [None, Some(false), Some(true)] {
+        assert_eq!(told(waits, daemon), Some(DARK_AFTER));
+        // The restart it makes is planned, and one that hangs is still told.
+        assert_eq!(told(&restarts, daemon), Some(limit));
+    }
 }
 
 /// The lines for a peer whose card never answers while its machine says each of `runs` in turn.
@@ -763,6 +787,7 @@ fn an_upgrade_is_known_by_its_command_line() {
         "node /opt/ouro/dist/heart/daemon/daemon-entry.js --package-managed-agent butler",
         "/Users/me/.local/bin/ouro-v2 up",
         "vi ouro-v2 update",
+        "/Users/me/.local/bin/ouro-v2 update --at-lull --bundle /b/pip.ouro",
         "apt upgrade",
         "node",
         "",
