@@ -58,8 +58,8 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_WAKE_ATTEMPTS: u32 = 3;
 /// Matching lines a wake carries: the latest.
 const MAX_MATCHED: usize = 20;
-/// Lines of earlier runs a watch still knows when they're printed again: the latest. A repeat past
-/// these counts as a wake, as every repeat did before.
+/// Lines of earlier runs a watch still knows when they're printed again: the last run's first,
+/// since a rerun begins with those. A repeat past these counts as a wake, as all of them did before.
 // 1000: agent slugger-mini 2026-12-27, keeps the record near 20 KB, it's saved at each match; guess
 const MAX_TO_REPEAT: usize = 1_000;
 /// How much of the job's output a wake carries.
@@ -190,7 +190,12 @@ fn step(
             }
         }
         // An ended job's output is read to its end before it wakes, so no match is lost.
-        let ready = caught_up || (monitor.ended.is_none() && !monitor.resume_job);
+        let ready = caught_up
+            || (monitor.ended.is_none()
+                && !monitor.resume_job
+                && !jobs
+                    .status(&monitor.job_id)
+                    .is_ok_and(|job| job.status != JobStatus::Running));
         if task.status == TASK_WATCHING && monitor.wake.is_none() && !monitor.done && ready {
             match next_wake(&mut monitor, now_ms) {
                 Some(mut wake) => {
@@ -472,16 +477,17 @@ fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Opti
 /// run prints them again. Those of the runs before it that it never got to stay noted.
 fn note_printed(daemon: &Daemon, monitor: &mut JobMonitor, log: &Path) {
     let mut offset = 0;
+    let not_printed_again = std::mem::take(&mut monitor.to_repeat);
     while let Some(read) = matching_lines(daemon, monitor, log, offset, false, None) {
         let hashes = read.lines.iter().map(|line| line_hash(line));
         monitor.to_repeat.extend(hashes);
-        let over = monitor.to_repeat.len().saturating_sub(MAX_TO_REPEAT);
-        monitor.to_repeat.drain(..over);
         offset += read.bytes;
-        if read.caught_up {
+        if read.caught_up || monitor.to_repeat.len() >= MAX_TO_REPEAT {
             break;
         }
     }
+    monitor.to_repeat.extend(not_printed_again);
+    monitor.to_repeat.truncate(MAX_TO_REPEAT);
 }
 
 fn line_hash(line: &str) -> String {
