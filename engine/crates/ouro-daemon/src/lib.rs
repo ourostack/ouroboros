@@ -7517,7 +7517,10 @@ impl Daemon {
             ),
         );
         let rng = OsRng;
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
+        // The turn may go on behind a note, so what it was asked is in its first message.
+        let brief = (whole(&history).first())
+            .map(spoken_text)
+            .unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
