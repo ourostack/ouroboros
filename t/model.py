@@ -9,6 +9,13 @@ class M(lived.ModelMock):
         with open(logf, "a") as f:
             f.write(json.dumps({"at": time.time(), "role": r.final_role(), "text": t[-3000:], "system": r.system_text(), "tools": [x.get("function", {}).get("name") for x in r.body.get("tools") or []]}) + "\n")
         open(logf + ".tools", "w").write(json.dumps(r.body.get("tools") or []))
+        if os.environ.get("V1"): # a v1 agent ends a turn with a tool
+            n = [x.get("function", {}).get("name") for x in r.body.get("tools") or []]; last = [x for x in r.body["messages"] if x["role"] == "user"][-1]; q = json.dumps(last["content"]); done = r.final_role() == "tool"
+            s = re.findall(r"SLOW (\d+)", q); c = list(re.finditer(r"CALL (\w+) (\{.*?\})", q.replace('\\"', '"')))
+            if s and not done: time.sleep(int(s[-1]))
+            if c and not done: return lived.Reply(tool_name=c[-1][1], tool_args=json.loads(c[-1][2]))
+            if "settle" in n: return lived.Reply(tool_name="settle", tool_args={"answer": "HEARD: " + t.strip()[-120:], "intent": "complete"})
+            if "rest" in n: return lived.Reply(tool_name="rest", tool_args={})
         if r.final_role() == "tool": return lived.Reply(text="TOOL SAID: " + t[:6000])
         m = re.findall(r"SLOW (\d+)", t)
         if m: time.sleep(int(m[-1]))

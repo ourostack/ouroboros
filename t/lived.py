@@ -1076,7 +1076,7 @@ class ModelMock:
             request.status, request.streamed = reply.status, data.encode()
             return h.send_body(reply.status, request.streamed, "application/json", reply.headers)
         request.status = 200
-        if body.get("stream") is False:
+        if not body.get("stream"):
             request.streamed = json.dumps(self._completion(reply, request_id)).encode()
             return h.send_body(200, request.streamed, "application/json")
         try:

@@ -1,7 +1,7 @@
 """say.py <agent> <friend id> <text>...: speak as a friend through `ouro mcp-serve`."""
 import json, subprocess, sys, threading
 a,f,*ts=sys.argv[1:]; p=subprocess.Popen(["ouro","mcp-serve","--agent",a,"--friend",f],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
-threading.Timer(240,p.kill).start(); n=0
+K=threading.Timer(240,p.kill); K.daemon=True; K.start(); n=0
 def rpc(m,pr):
     global n; n+=1; p.stdin.write(json.dumps({"jsonrpc":"2.0","id":n,"method":m,"params":pr})+"\n"); p.stdin.flush()
     for l in p.stdout:

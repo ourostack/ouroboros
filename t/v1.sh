@@ -1,5 +1,5 @@
 # v1.sh <copy> <v2 tag> <npm>: a v1 agent with its own vault, on a daemon systemd runs with --worker-idle-minutes
-export SAMEHOME=1; . t/lib.sh; use "$1" "$2" "$3"; keys; model; hosts vault.example.com api.github.com; A=v1$1; ouro stop >/dev/null 2>&1; systemctl --user stop ouro 2>/dev/null; rm -rf "$HOME"/AgentBundles/v1*
+export SAMEHOME=1; . t/lib.sh; use "$1" "$2" "$3"; keys; pkill -f t/model.py; sleep 1; export V1=1; model; hosts vault.example.com api.github.com; A=v1$1; ouro stop >/dev/null 2>&1; systemctl --user stop ouro 2>/dev/null; rm -rf "$HOME"/AgentBundles/v1*
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 sudo chmod 644 "$CA"/leaf.key; sudo docker rm -f vw >/dev/null 2>&1
 sudo docker run -d --name vw -p 8443:80 -v "$CA:/ssl:ro" -e ROCKET_TLS='{certs="/ssl/leaf.pem",key="/ssl/leaf.key"}' -e DOMAIN=https://vault.example.com:8443 -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true vaultwarden/server:latest 2>&1 | tail -1
