@@ -126,14 +126,14 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
     write(&root, "skills/expenses/SKILL.md", skill);
     for text in ["hello", "again"] {
         assert_eq!(told(text), first);
-        let sent = model.0.lock().unwrap().last().unwrap().clone();
+        let sent = model.seen.lock().unwrap().last().unwrap().clone();
         let sent: Vec<&str> = sent.messages.iter().filter_map(turn_context_of).collect();
         assert_eq!(sent.concat().matches(line).count(), 1, "{sent:?}");
         assert!(!sent.concat().contains("Attach every receipt."), "{sent:?}");
     }
     let other = TurnRequest::new("other", "hello");
     d.run_turn(&other, &model).unwrap();
-    let sent = model.0.lock().unwrap().last().unwrap().clone();
+    let sent = model.seen.lock().unwrap().last().unwrap().clone();
     let block = sent.messages.last().and_then(turn_context_of).unwrap();
     assert!(block.contains(line), "{block}");
 
@@ -149,7 +149,7 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
     d.run_turn(&TurnRequest::new("new", "hello"), &model)
         .unwrap();
     assert_eq!(model.system(), edited);
-    let sent = model.0.lock().unwrap().last().unwrap().clone();
+    let sent = model.seen.lock().unwrap().last().unwrap().clone();
     let block = sent.messages.last().and_then(turn_context_of).unwrap();
     assert!(!block.contains("expenses"), "{block}");
 
