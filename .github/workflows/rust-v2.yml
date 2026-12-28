@@ -16,6 +16,12 @@ on:
       - "engine/**"
       - ".github/workflows/rust-v2.yml"
   workflow_dispatch:
+    inputs:
+      system:
+        description: Which system to test. The merge queue tests all three before anything merges.
+        type: choice
+        options: [linux, windows, macos, all]
+        default: linux
 
 permissions:
   contents: read
@@ -168,9 +174,10 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # GitHub has too few Macs for every pull request (#3074), so there the macOS jobs wait for the merge
-        # queue, which still runs them all before a change to engine/ merges. To run them on a branch sooner:
-        # gh workflow run rust-v2.yml --ref <branch>
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        # queue, which still runs them all before a change to engine/ merges. A run by hand tests Linux unless it
+        # names another system. Ask for macOS only to find a fault that shows there: each such run takes a
+        # Mac that the queue is waiting for. gh workflow run rust-v2.yml --ref <branch> -f system=macos
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest. On Windows that is 25 to 29 minutes, so they get two jobs of
         # their own there, and the tests named `copies::a_...` take half that time. Linux and macOS run
@@ -184,12 +191,6 @@ jobs:
           - { os: macos-latest, part: daemon }
           - { os: macos-latest, part: rest }
           - { os: windows-latest, part: '' }
-        # What each part tests.
-        include:
-          - { part: '', tests: --workspace }
-          - { part: daemon-copies, tests: '-p ouro-daemon', only: '-- copies::a_' }
-          - { part: daemon, tests: '-p ouro-daemon', only: '-- --skip copies::a_' }
-          - { part: rest, tests: --workspace --exclude ouro-daemon }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -228,12 +229,20 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: ${{ github.workspace }}/engine/tools/ci-install-ffmpeg.sh
 
+      # Each part's tests. They aren't in the matrix's `include`, where a run on one system would turn the
+      # parts of the others into jobs with no machine.
       # Most of these tests wait for a clock, a retry or another process. At one per processor, the
       # default, Linux's 4 processors sat mostly idle and this step took 20 minutes.
       # 16: Claude 12-27, #3998, seven runs of the daemon's tests passed at 4 to 6 minutes, not 13; measured.
       # macOS and Windows start processes more slowly and aren't measured yet.
       - name: Test
-        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || matrix.only }}
+        run: >-
+          cargo test --locked ${{ fromJSON('{
+            "all": "--workspace",
+            "daemon-copies": "-p ouro-daemon -- copies::a_",
+            "daemon": "-p ouro-daemon -- --skip copies::a_",
+            "rest": "--workspace --exclude ouro-daemon"
+          }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
 
       - name: Start a daemon after its login keychain was set aside
         if: matrix.os == 'macos-latest'
@@ -325,7 +334,8 @@ jobs:
   # Passes immediately when `changes` reports no watched paths changed; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
-    name: rust-v2
+    # A run by hand on one system has a name of its own, so its pass can't stand in for the required check.
+    name: ${{ (inputs.system == '' || inputs.system == 'all') && 'rust-v2' || format('rust-v2 on {0} alone', inputs.system) }}
     needs: [changes, rust, install, audit]
     if: always()
     runs-on: ubuntu-latest
