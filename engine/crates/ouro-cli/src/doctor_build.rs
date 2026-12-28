@@ -214,7 +214,7 @@ pub(crate) fn report(
     out["installed_verified"] = json!(!unverified);
     out["missing_commits"] = json!(missing);
     out["daemon_on_main_at_build"] = daemon["on_main"].clone();
-    let moving = restarting.filter(|_| false).filter(|r| {
+    let moving = restarting.filter(|r| {
         !unverified
             && installed["commit"] == r.commit
             && running
