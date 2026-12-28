@@ -2144,14 +2144,17 @@ pub(crate) fn nobody_listens(addr: &str) -> bool {
 }
 
 fn live_status(client: &ControlClient) -> Result<Value, String> {
-    let mut status = client.status()?;
+    Ok(status_with_commit(client, client.status()?))
+}
+
+fn status_with_commit(client: &ControlClient, mut status: Value) -> Value {
     // Earlier daemons carried their commit only on /health.
     if status["engine"]["commit"].is_null()
         && let Ok(health) = client.health()
     {
         status["engine"]["commit"] = health["engine"]["commit"].clone();
     }
-    Ok(status)
+    status
 }
 
 /// `doctor --all`, `doctor --tell <agent>`, or `doctor --agent <name>` for an agent `fleet.json`
@@ -4882,9 +4885,13 @@ fn execute_for_bundle(
             };
             let mut answer = None;
             if let Reached::Live(desc, client) = &reached {
-                match live_status(&client.clone().with_read_timeout(SOON)) {
-                    Ok(status) if status["ready"].is_boolean() && status["agent"] == agent => {
-                        answer = Some(Ok(status));
+                let client = client.clone().with_read_timeout(SOON);
+                match client.status_unless_stopping() {
+                    Ok(None) => return Ok(transition_status(agent, root, Some(desc))),
+                    Ok(Some(status))
+                        if status["ready"].is_boolean() && status["agent"] == agent =>
+                    {
+                        answer = Some(Ok(status_with_commit(&client, status)));
                     }
                     Ok(_) => {
                         answer = Some(Err(DaemonError::ControlApi(
