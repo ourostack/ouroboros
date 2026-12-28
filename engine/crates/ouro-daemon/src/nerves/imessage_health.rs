@@ -113,6 +113,9 @@ pub struct IMessageHealthSnapshot {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure_ms: Option<u64>,
+    /// Sends that got no answer in time, so nobody knows yet whether they arrived.
+    #[serde(default)]
+    pub unanswered_sends: u32,
     #[serde(default)]
     pub last_success_ms: Option<u64>,
     #[serde(default)]
@@ -144,6 +147,7 @@ impl IMessageHealthReport {
             "consecutive_send_failures": self.snapshot.consecutive_send_failures,
             "last_error": self.snapshot.last_error,
             "last_failure_ms": self.snapshot.last_failure_ms,
+            "unanswered_sends": self.snapshot.unanswered_sends,
             "last_success_ms": self.snapshot.last_success_ms,
             "last_inbound_ms": self.snapshot.last_inbound_ms,
             "unproven_since_ms": self.snapshot.unproven_since_ms,
@@ -400,6 +404,7 @@ fn redact_snapshot(
         consecutive_send_failures: snap.consecutive_send_failures,
         last_error,
         last_failure_ms: snap.last_failure_ms,
+        unanswered_sends: snap.unanswered_sends,
         last_success_ms: snap.last_success_ms,
         last_inbound_ms: snap.last_inbound_ms,
         unproven_since_ms: snap.unproven_since_ms,
@@ -456,6 +461,17 @@ fn diagnostics_from_imessage_health(snap: &IMessageHealthSnapshot) -> Vec<Diagno
             message,
             RepairActor::AgentRunnable,
             "check BlueBubbles server reachability, password, macOS Messages/Automation permissions, and BlueBubbles webhook URL/secret",
+        ));
+    } else if !snap.ok && snap.unanswered_sends > 0 {
+        diagnostics.push(Diagnostic::new(
+            Severity::Warning,
+            codes::IMESSAGE_SEND_FAILING,
+            format!(
+                "BlueBubbles gave no answer in time to {} iMessage send(s), and Messages doesn't show that they arrived",
+                snap.unanswered_sends
+            ),
+            RepairActor::AgentRunnable,
+            "look in the chat for whether they arrived before sending anything again; if they didn't, check that Messages and BlueBubbles respond on the Mac that sends",
         ));
     }
     diagnostics
@@ -1276,6 +1292,7 @@ pub struct IMessageLive {
     pub ok: bool,
     pub rejected_webhooks: u64,
     pub consecutive_send_failures: u32,
+    pub unanswered_sends: u32,
     pub unproven_since_ms: Option<u64>,
     pub apple_push: Option<ApplePush>,
 }
@@ -1286,6 +1303,7 @@ impl IMessageLive {
             ok: snapshot.ok,
             rejected_webhooks: snapshot.rejected_webhooks,
             consecutive_send_failures: snapshot.consecutive_send_failures,
+            unanswered_sends: snapshot.unanswered_sends,
             unproven_since_ms: snapshot.unproven_since_ms,
             apple_push: snapshot.apple_push,
         }
@@ -1396,10 +1414,15 @@ impl SelfHealingScorecard {
                 "{} rejected iMessage webhook(s)",
                 imessage.map_or(0, |c| c.rejected_webhooks)
             ),
-            codes::IMESSAGE_SEND_FAILING => format!(
-                "{} failed iMessage send(s) in a row",
-                imessage.map_or(0, |c| c.consecutive_send_failures)
-            ),
+            codes::IMESSAGE_SEND_FAILING => match imessage {
+                Some(c) if c.consecutive_send_failures == 0 && c.unanswered_sends > 0 => {
+                    format!("{} iMessage send(s) without an answer", c.unanswered_sends)
+                }
+                _ => format!(
+                    "{} failed iMessage send(s) in a row",
+                    imessage.map_or(0, |c| c.consecutive_send_failures)
+                ),
+            },
             codes::IMESSAGE_PUSH_RETRYING => {
                 "Apple push connection retrying without incoming data".into()
             }
@@ -1486,7 +1509,7 @@ impl SelfHealingScorecard {
             "consecutive_send_failures": imessage.map(|c| c.consecutive_send_failures),
             "senses": senses,
             "imessage_probe": self.imessage.to_json(|c| {
-                let mut probe = json!({"ok": c.ok, "unproven_for_ms": age(c.unproven_since_ms)});
+                let mut probe = json!({"ok": c.ok, "unanswered_sends": c.unanswered_sends, "unproven_for_ms": age(c.unproven_since_ms)});
                 if let Some(push) = c.apple_push {
                     probe["apple_push"] = json!(push);
                 }
@@ -1924,6 +1947,23 @@ mod tests {
             d.repair.contains("check BlueBubbles webhook URL/secret"),
             "{}",
             d.repair
+        );
+    }
+
+    #[test]
+    fn unanswered_sends_ask_for_a_look_in_the_chat_and_one_alone_warns_of_nothing() {
+        let snapshot = |ok: bool, unanswered: u32| -> IMessageHealthSnapshot {
+            serde_json::from_value(json!({"ok": ok, "unanswered_sends": unanswered})).unwrap()
+        };
+        assert!(diagnostics_from_imessage_health(&snapshot(true, 1)).is_empty());
+        let found = diagnostics_from_imessage_health(&snapshot(false, 2));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].code, codes::IMESSAGE_SEND_FAILING);
+        let said = format!("{:?}", found[0]);
+        assert!(said.contains("look in the chat"), "{said}");
+        assert!(
+            !said.contains("password") && !said.contains("webhook"),
+            "{said}"
         );
     }
 
@@ -2722,6 +2762,7 @@ mod tests {
             ok: true,
             rejected_webhooks: 0,
             consecutive_send_failures: 0,
+            unanswered_sends: 0,
             unproven_since_ms: Some(NOW - 5 * MIN),
             apple_push: None,
         });
@@ -2770,7 +2811,7 @@ mod tests {
         assert_eq!(v["consecutive_send_failures"], 0);
         assert_eq!(
             v["imessage_probe"],
-            json!({"probed": true, "reachable": true, "ok": true, "unproven_for_ms": 5 * MIN})
+            json!({"probed": true, "reachable": true, "ok": true, "unanswered_sends": 0, "unproven_for_ms": 5 * MIN})
         );
         assert_eq!(
             v["senses"]["teams"],

@@ -25,6 +25,7 @@ mod late_files;
 pub mod outbound;
 #[cfg(unix)]
 mod push;
+mod sent_row;
 pub mod server;
 pub mod webhook;
 
