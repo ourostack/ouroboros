@@ -1415,6 +1415,7 @@ fn a_question_that_carry_on_cut_short_is_still_answered() {
     chat.nora("k2", "stop");
     chat.beside.release();
     wait_for("its end", || ended(&chat.rig) == ["said"]);
+    chat.pass(1);
     chat.nora("k3", "which photos are left?");
     chat.beside.wait_reached(2);
     chat.nora("k4", "carry on");
@@ -1434,9 +1435,9 @@ fn a_question_that_carry_on_cut_short_is_still_answered() {
 /// What Bob writes stops her side turn too, and his answer tells her nothing.
 #[test]
 fn whoever_paused_it_is_told_soon_though_someone_else_wrote() {
-    let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let gate = Arc::new(Gate::default());
     let sides = Arc::new(Mutex::new(Vec::<String>::new()));
-    let (busy, wait, asked) = (gate.clone(), beside.clone(), sides.clone());
+    let (busy, asked) = (gate.clone(), sides.clone());
     let runner = FnRunner::new(move |req, _| {
         if req.session_id != SIDE {
             busy.pass();
@@ -1454,7 +1455,9 @@ fn whoever_paused_it_is_told_soon_though_someone_else_wrote() {
                 detail: "the model is out".into(),
             };
         }
-        wait.pass();
+        if nth == 2 {
+            wait_for("his message to stop it", || req.cancel.is_cancelled());
+        }
         TurnReply::Text(format!("side: {nth}"))
     });
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
@@ -1471,10 +1474,8 @@ fn whoever_paused_it_is_told_soon_though_someone_else_wrote() {
     say("alice-ext", "k2", "testagent, stop");
     wait_for("the first to fail", || ended(&rig) == ["failed"]);
     clock.advance(31 * SEC);
-    beside.wait_reached(1);
+    wait_for("the second", || sides.lock().unwrap().len() == 2);
     say("bob-ext", "k3", "testagent, book the van");
-    wait_for("it to be read", || told(&rig) >= 3);
-    (0..9).for_each(|_| beside.release());
     wait_for("it to give way", || ended(&rig).len() == 2);
     clock.advance(31 * SEC);
     wait_for("his answer", || ended(&rig).len() == 3);
