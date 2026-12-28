@@ -32,6 +32,15 @@ pub(super) fn command(bundle: &Path) -> String {
     format!("ouro-v2 senses --bring --agent {}", agent_word(bundle))
 }
 
+/// The same from a person who knows that the agent no longer runs on `computer`.
+fn command_stopped_there(bundle: &Path, computer: &str) -> String {
+    format!(
+        "{} --stopped-there {}",
+        command(bundle),
+        shell_word(computer)
+    )
+}
+
 /// The channels [`bring`] could set up here, since nothing on this Mac has them, each with its command.
 pub(crate) fn to_bring(daemon: &Daemon) -> BTreeMap<String, String> {
     let bundle = daemon.bundle().root();
@@ -137,11 +146,14 @@ pub(super) fn save(
 }
 
 /// What became of one channel.
+#[derive(Clone)]
 pub(super) struct Brought {
     sense: &'static str,
     state: &'static str,
     text: String,
     fix: Option<String>,
+    /// What a person still has to do on the computer it came from.
+    warning: Option<String>,
 }
 
 impl Brought {
@@ -151,6 +163,7 @@ impl Brought {
             state,
             text,
             fix: None,
+            warning: None,
         }
     }
 
@@ -189,9 +202,9 @@ impl Brought {
 }
 
 /// Sets up on this computer every channel the agent has on, from what its vault keeps. Unless a
-/// person has `vouched` that the agent no longer runs where a channel came from, that computer
-/// has to have said so itself.
-pub(crate) fn bring(daemon: &Daemon, vouched: bool) -> ExecResult {
+/// person says that the agent no longer runs on a channel's old computer, by naming it in `lost`,
+/// that computer has to have said so itself.
+pub(crate) fn bring(daemon: &Daemon, lost: Option<&str>) -> ExecResult {
     if !cfg!(target_os = "macos") {
         let problem = "this sets up launchd jobs, so it only works on a Mac";
         let fix = "docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros says how to run a channel under this system's own service manager";
@@ -235,7 +248,7 @@ pub(crate) fn bring(daemon: &Daemon, vouched: bool) -> ExecResult {
         on_this(daemon, channel, String::new(), |here| {
             what(&Connect {
                 asked: String::new(),
-                vouched,
+                lost,
                 ..*here
             });
         });
@@ -306,11 +319,11 @@ pub(super) fn bring_to(
     for (channel, waits) in set_up {
         with(channel, &mut |here| {
             all.push(match &restarted {
-                Ok(true) => Brought::new(channel, waits.state, waits.text.clone()),
+                Ok(true) => waits.clone(),
                 Ok(false) => match here.listens() {
                     Ok(()) => {
                         let record = records.get(channel.id).unwrap_or(&Value::Null);
-                        Brought::of(channel, here.from(record))
+                        here.brought(record)
                     }
                     Err(stop) => Brought::stopped(channel, stop),
                 },
@@ -336,7 +349,10 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
             b.text,
             fix.trim_end_matches('.')
         ),
-        None => format!("{}: {}", b.sense, b.text),
+        None => {
+            let warning = b.warning.iter().map(|warning| format!(" {warning}"));
+            format!("{}: {}{}", b.sense, b.text, warning.collect::<String>())
+        }
     });
     let mut text = lines.collect::<Vec<_>>().join("\n");
     if brought.is_empty() {
@@ -361,11 +377,26 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
     if out.findings || is("restarting") || is("elsewhere") {
         out.next = vec![next_step(command(bundle), "bring what isn't here yet")];
     }
-    let channels = brought
-        .iter()
-        .map(|b| json!({"sense": b.sense, "state": b.state, "text": b.text, "fix": b.fix}));
+    let channels = brought.iter().map(|b| {
+        json!({"sense": b.sense, "state": b.state, "text": b.text, "fix": b.fix,
+            "warning": b.warning})
+    });
     out.data = Some(json!({"channels": channels.collect::<Vec<_>>()}));
     reply(out, text)
+}
+
+/// What `--stopped-there` takes for a computer whose name the vault doesn't have.
+const NAMELESS: &str = "unknown";
+
+fn name_of(record: &Value) -> Option<&str> {
+    let name = record["machine"]["name"].as_str();
+    name.filter(|name| !name.is_empty())
+}
+
+fn came_from(record: &Value) -> String {
+    name_of(record)
+        .unwrap_or("the computer it came from")
+        .into()
 }
 
 impl Connect<'_> {
@@ -477,13 +508,17 @@ impl Connect<'_> {
     /// Sets this channel up from `record`, unless another computer has it.
     fn bring(&self, record: Option<&Value>) -> Brought {
         let channel = self.channel;
-        if let Some(machine) = record.and_then(|record| self.may_still_run_on(record)) {
+        let stays = || {
+            let machine = record.and_then(|record| self.may_still_run_on(record))?;
             let text = format!(
-                "it stays on {machine}, which hasn't said that it stopped, so both could answer the same person. Once `{}` no longer runs there, run `{}`.",
+                "it stays on {machine}, because nothing here says that `{}` stopped there, and both could answer the same person. If you know that it no longer runs there, run `{}`.",
                 self.agent,
-                command(self.bundle)
+                command_stopped_there(self.bundle, record.and_then(name_of).unwrap_or(NAMELESS))
             );
-            return Brought::new(channel, "elsewhere", text);
+            Some(Brought::new(channel, "elsewhere", text))
+        };
+        if let Some(stays) = stays() {
+            return stays;
         }
         match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
@@ -496,6 +531,10 @@ impl Connect<'_> {
                 return Brought::new(channel, "elsewhere", text);
             }
             Ok(None) => {}
+        }
+        // It may have started again while this waited for the other machines' word.
+        if let Some(stays) = stays() {
+            return stays;
         }
         let Some(record) = record else {
             return Brought::stopped(
@@ -510,18 +549,36 @@ impl Connect<'_> {
                 ),
             );
         };
-        Brought::of(channel, self.from(record))
+        self.brought(record)
+    }
+
+    /// Sets this channel up from `record`, and warns of the computer it came from: `down` there
+    /// lasts only until somebody logs in.
+    fn brought(&self, record: &Value) -> Brought {
+        let mut brought = Brought::of(self.channel, self.from(record));
+        let was = record["machine"]["id"].as_str();
+        let from_here = (self.machine)().is_some_and(|(here, _)| was == Some(here.as_str()));
+        if ["here", "restarting"].contains(&brought.state) && !from_here {
+            brought.warning = Some(format!(
+                "Remove `{}` from {}: it starts again there at the next login, and then both could answer the same person.",
+                self.agent,
+                came_from(record)
+            ));
+        }
+        brought
     }
 
     /// The computer `record` came from, when nobody and nothing says the agent stopped there. A
     /// computer that sleeps, or whose copy keeps no notes, is as silent as one that is gone.
     fn may_still_run_on(&self, record: &Value) -> Option<String> {
-        let text = |what: &str| record["machine"][what].as_str().filter(|s| !s.is_empty());
-        let gone = text("id").is_some_and(|id| {
+        let id = record["machine"]["id"].as_str().filter(|s| !s.is_empty());
+        let gone = id.is_some_and(|id| {
             (self.machine)().is_some_and(|(here, _)| here == id) || (self.stopped)(id)
         });
-        let name = || text("name").unwrap_or("the computer it came from").into();
-        (!self.vouched && !gone).then(name)
+        let lost = self
+            .lost
+            .is_some_and(|lost| lost.eq_ignore_ascii_case(name_of(record).unwrap_or(NAMELESS)));
+        (!lost && !gone).then(|| came_from(record))
     }
 
     fn from(&self, record: &Value) -> Result<ExecResult, Stop> {

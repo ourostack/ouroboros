@@ -315,6 +315,7 @@ fn left_a_computer(world: &Path, vault: Option<&str>) -> String {
     let mut agent: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     if let Some(url) = vault {
         agent["vault"] = json!({"email": "twin@example.com", "serverUrl": url});
+        agent["senses"] = json!({"telegram": {"enabled": true}});
     }
     agent["mcpServers"] = json!({"notes": {
         "command": program,
@@ -361,6 +362,12 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
     vault.put("runtime/copies-key", "twin", &key);
     let remote = left_a_computer(world, Some(&vault.url));
     let remote = remote.as_str();
+    // Its Telegram came from a third computer, which may only be asleep.
+    let telegram = json!({"version": 1, "sense": "telegram", "changed": 1, "options": [],
+        "secrets": {"senses/telegram": "123:not-a-token"},
+        "machine": {"id": "asleep", "name": "sleepy-mac"}});
+    let record = telegram.to_string();
+    vault.put("runtime/senses/telegram", "", &record);
 
     let home = world.join("new-mac");
     let bundle = home.join("AgentBundles/twin.ouro");
@@ -392,6 +399,13 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
         "{said}"
     );
     assert_eq!(code, Some(3), "{said}");
+    if cfg!(target_os = "macos") {
+        let channel = &data["channels"][0];
+        assert_eq!(channel["sense"], "telegram", "{said}");
+        assert_eq!(channel["state"], "elsewhere", "{said}");
+        let says = channel["text"].as_str().unwrap();
+        assert!(says.contains("stays on sleepy-mac"), "{says}");
+    }
     assert!(
         said["summary"]
             .as_str()

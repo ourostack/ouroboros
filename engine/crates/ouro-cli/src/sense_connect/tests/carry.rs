@@ -149,31 +149,53 @@ fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
     before.as_object_mut().unwrap().remove("machine");
 
     let mut new = Mac::new().alone();
-    new.vouched = false;
-    for (record, on) in [(&kept, "old Mac"), (&before, "the computer it came from")] {
+    // A person's word about another computer says nothing of this one.
+    new.lost = Some("other Mac");
+    for (record, on, word) in [
+        (&kept, "old Mac", "'old Mac'"),
+        (&before, "the computer it came from", "unknown"),
+    ] {
         new.says.replace(vec![json!({})]);
         let (said, states) = new.bring(&[&TELEGRAM_BOT], std::slice::from_ref(record));
         assert_eq!(states, ["telegram elsewhere"], "{said}");
         assert!(
-            said.contains(&format!("stays on {on}, which hasn't said")),
+            said.contains(&format!("stays on {on}, because nothing here says")),
             "{said}"
         );
-        assert!(said.contains("ouro-v2 senses --bring"), "{said}");
+        assert!(
+            said.contains(&format!(" --stopped-there {word}`")),
+            "{said}"
+        );
         new.untouched();
     }
 
+    // It started again while this one waited to hear from the others.
     new.stopped = vec!["old"];
+    new.says_stopped.set(1);
+    new.says.replace(vec![json!({})]);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
+    assert_eq!(states, ["telegram elsewhere"], "{said}");
+    new.untouched();
+
+    new.says_stopped.set(usize::MAX);
     new.needs_a_restart(2);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
     assert_eq!(states, ["telegram here"], "{said}");
+    let warns = "Remove `ada` from old Mac";
+    assert!(said.contains(warns), "{said}");
 
-    // Its own record needs nobody's word, and a person who asks has given theirs.
-    for (id, vouched) in [("old", false), ("new", true)] {
+    // Its own record needs nobody's word, and a person who says it stopped has given theirs.
+    for (id, lost, record) in [
+        ("old", None, &kept),
+        ("new", Some("Old mac"), &kept),
+        ("new", Some("unknown"), &before),
+    ] {
         let mut mac = Mac::new().alone();
-        (mac.id, mac.vouched) = (id, vouched);
+        (mac.id, mac.lost) = (id, lost);
         mac.needs_a_restart(2);
-        let (said, states) = mac.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
+        let (said, states) = mac.bring(&[&TELEGRAM_BOT], std::slice::from_ref(record));
         assert_eq!(states, ["telegram here"], "{said}");
+        assert_eq!(said.contains("Remove `ada` from"), id == "new", "{said}");
     }
 }
 
@@ -186,6 +208,7 @@ fn a_busy_agent_is_restarted_once_and_says_so() {
     new.turns.set(Some(1));
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
     assert_eq!(states, ["telegram restarting"], "{said}");
+    assert!(said.contains("Remove `ada` from old Mac"), "{said}");
     assert_eq!(*new.restarts.borrow(), [(false, true)]);
 }
 

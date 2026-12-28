@@ -735,7 +735,11 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "bring",
-                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one that another computer still has stays there",
+                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one stays on that computer until the agent said it stopped there",
+            ),
+            Flag::str_opt(
+                "stopped-there",
+                "With --bring: the name of a computer you know the agent no longer runs on, when it can't say so itself, such as a lost one; the channels that came from it are set up here",
             ),
             Flag::str_opt(
                 "listen",
@@ -5929,6 +5933,14 @@ fn execute_for_bundle(
                     valid: takes.iter().map(|flag| format!("--{flag}")).collect(),
                 });
             }
+            if has(p, "stopped-there") && !has(p, "bring") {
+                return Err(Usage {
+                    thing: "--stopped-there".into(),
+                    problem: "it only says something about the channels --bring sets up".into(),
+                    fix: format!("run `{TOOL_NAME} senses --bring --stopped-there <computer>`"),
+                    valid: vec!["--bring".into()],
+                });
+            }
             if has(p, "bring") {
                 if let Some(other) = ["connect", "pause", "resume"].iter().find(|f| has(p, f)) {
                     return Err(Usage {
@@ -5938,7 +5950,7 @@ fn execute_for_bundle(
                         valid: vec!["--bring".into()],
                     });
                 }
-                return Ok(sense_connect::bring(&daemon, true));
+                return Ok(sense_connect::bring(&daemon, flag(p, "stopped-there")));
             }
             if has(p, "connect") {
                 if has(p, "pause") || has(p, "resume") {
