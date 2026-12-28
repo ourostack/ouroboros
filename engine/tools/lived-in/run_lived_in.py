@@ -2669,6 +2669,11 @@ def chat_writes(calls: List[Dict[str, Any]]) -> List[Tuple[str, Any, Any, Any, A
     return writes
 
 
+def only_direct_answers(calls: List[Dict[str, Any]], answers: List[str]) -> bool:
+    """The bubble list combines chats. Verify the destination and outcome on the wire too."""
+    return chat_writes(calls) == [("text", CHAT_GUID, None, text, 200) for text in answers]
+
+
 def bundle_snapshot(root: Path) -> Dict[str, Tuple[str, int, Optional[str]]]:
     """Every path under `root`, relative to it, with its kind (`dir`, `file`, `link` or
     `other`), its permission bits and, for a file, the SHA-256 of its bytes: enough to tell
@@ -5332,10 +5337,9 @@ def scenario_aa(ctx: Context) -> ScenarioResult:
         status, _ = w.control("POST", "/v1/conversations/cli/messages", {
             "message": owner_ask, "trust": "family"}, timeout=60)
         terminal = w.model.requests_where(when_user_ends_with(owner_ask))
-        writes = chat_writes(w.bb.snapshot()["calls"])
-        r.check("only_the_private_chat_gets_an_answer", replied
-                and writes == [("text", CHAT_GUID, None, answer, 200)],
-                f"private turn settled {replied}; all messages and reactions: {writes!r}")
+        calls = w.bb.snapshot()["calls"]
+        r.check("only_the_private_chat_gets_an_answer", replied and only_direct_answers(calls, [answer]),
+                f"private turn settled {replied}; all messages and reactions: {chat_writes(calls)!r}")
         seen = {"iMessage": told_in_context(direct, limit), "CLI": told_in_context(terminal, limit)}
         r.check("limit_in_both_family_turns", status == 200 and all(seen.values()),
                 f"CLI status {status}; limit in current context: {seen}")
@@ -5398,7 +5402,9 @@ def scenario_ab(ctx: Context) -> ScenarioResult:
                 f"edit {changed}, repeat {repeated}, settled {settled}, "
                 f"{len(edits)} corrections, marked as an edit of {guid}: {marked}")
         seen = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
-        r.check("answers_in_order", seen == answers, f"Alex saw {seen!r}")
+        calls = w.bb.snapshot()["calls"]
+        r.check("answers_in_order", seen == answers and only_direct_answers(calls, answers),
+                f"bubbles {seen!r}; writes {chat_writes(calls)!r}")
     return r
 
 
@@ -5487,8 +5493,10 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
                 f"model calls: {[q.rule for q in requests]}, next message: "
                 + (repr(requests[1].final_text()[:400]) if len(requests) > 1 else "missing"))
         seen = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
-        r.check("one_answer_settles_all_three", settled and seen == [answer],
-                f"settled {settled}, replies {seen!r}")
+        calls = w.bb.snapshot()["calls"]
+        r.check("one_answer_settles_all_three", settled and seen == [answer]
+                and only_direct_answers(calls, [answer]),
+                f"settled {settled}, bubbles {seen!r}; writes {chat_writes(calls)!r}")
     return r
 
 
