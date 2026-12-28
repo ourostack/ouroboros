@@ -5,8 +5,7 @@ use crate::copilot::is_sign_in_turned_away;
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, CutShort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StandIn, StopReason,
+    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StandIn,
 };
 use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -56,7 +55,7 @@ fn next_may_answer(why: &ModelError) -> bool {
 /// Of the failures in one chain, the one the caller should act on, the newest of equals. A turn
 /// waits for a sign-in as long as it takes, asking the others meanwhile. Else the model that can be
 /// tried again soonest decides whether waiting helps. That one comes first `partway` through an
-/// answer too, because a model that had begun can be asked to go on.
+/// answer too: nothing waits for a sign-in there, but a model that had begun can be asked again.
 fn decisive(out: &[(String, ModelError)], partway: bool) -> Option<ModelError> {
     let refused = |e: &ModelError| !partway && matches!(e, ModelError::SignInRefused { .. });
     let rank = |e: &ModelError| (!refused(e), !is_retryable(e), retry_after_hint_ms(e));
@@ -221,7 +220,11 @@ struct FailoverStream {
     out: Vec<(String, ModelError)>,
     cancel: CancelToken,
     emitted_text: String,
+    /// Where in `emitted_text` the entry answering now began.
+    wrote_from: usize,
     emitted_tool_use: bool,
+    /// Used a tool other than `rest`, which only ends the turn.
+    did_something: bool,
     done: bool,
 }
 
@@ -235,13 +238,29 @@ pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) 
             "Continue seamlessly from where the previous response was interrupted without repeating any text already emitted.",
         ));
     }
-    if !emitted_text.trim().is_empty() {
-        req.rest_of = Some(CutShort::Partway);
-    }
     req
 }
 
 impl FailoverStream {
+    /// Tells the turn which model this step's answer came from. A blank one tells nothing: the turn
+    /// asks again after it. What a backup wrote counts even if it broke off; the lane's own model is
+    /// back only once it has `finished`.
+    fn credit(&self, finished: bool) {
+        let by_backup = !self.out.is_empty();
+        let used_tool = if by_backup {
+            self.did_something
+        } else {
+            self.emitted_tool_use
+        };
+        let wrote = !self.emitted_text[self.wrote_from..].trim().is_empty();
+        if let Some(teller) = &self.original_request.on_backup
+            && (finished || by_backup)
+            && (wrote || used_tool)
+        {
+            (teller.0).answered(&self.state.entries[0].name(), by_backup);
+        }
+    }
+
     fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
         let failed_entry = &self.state.entries[self.index];
         let initial_err = failed_entry.failed_with(initial_err);
@@ -252,6 +271,7 @@ impl FailoverStream {
             true,
             None,
         );
+        self.credit(false);
         self.out.push((failed_entry.name(), initial_err.clone()));
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
@@ -267,6 +287,7 @@ impl FailoverStream {
             {
                 Ok(stream) => {
                     self.index = next_idx;
+                    self.wrote_from = self.emitted_text.len();
                     self.current = stream;
                     return Ok(());
                 }
@@ -299,23 +320,13 @@ impl Iterator for FailoverStream {
                 Some(Ok(event)) => {
                     match &event {
                         ModelEvent::TextDelta(t) => self.emitted_text.push_str(t),
-                        ModelEvent::Block(ContentBlock::ToolUse { .. }) => {
+                        ModelEvent::Block(ContentBlock::ToolUse { name, .. }) => {
                             self.emitted_tool_use = true;
+                            self.did_something |= name != "rest";
                         }
-                        ModelEvent::Stop(reason) => {
+                        ModelEvent::Stop(_) => {
                             self.done = true;
-                            // The turn asks again after a blank answer, so that one tells nothing.
-                            // A blank end to an answer that had begun still finishes it.
-                            let said = self.original_request.rest_of.is_some()
-                                || self.emitted_tool_use
-                                || !self.emitted_text.trim().is_empty();
-                            if let Some(teller) = &self.original_request.on_backup
-                                && said
-                            {
-                                let main = self.state.entries[0].name();
-                                let ends_turn = *reason == StopReason::EndTurn;
-                                teller.0.answered(&main, !self.out.is_empty(), ends_turn);
-                            }
+                            self.credit(true);
                         }
                         _ => {}
                     }
@@ -339,6 +350,7 @@ impl Iterator for FailoverStream {
                     }
                     let entry = &self.state.entries[self.index];
                     let e = entry.failed_with(e);
+                    self.credit(false);
                     self.out.push((entry.name(), e.clone()));
                     return Some(Err(decisive(&self.out, true).unwrap_or(e)));
                 }
@@ -385,7 +397,9 @@ impl ModelExecutor for FailoverChain {
                         out,
                         cancel: cancel.clone(),
                         emitted_text: String::new(),
+                        wrote_from: 0,
                         emitted_tool_use: false,
+                        did_something: false,
                         done: false,
                     }));
                 }
@@ -398,8 +412,7 @@ impl ModelExecutor for FailoverChain {
                 Err(other) => return Err(other),
             }
         }
-        let partway = request.rest_of == Some(CutShort::Partway);
-        Err(decisive(&out, partway)
+        Err(decisive(&out, request.partway)
             .unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
     }
 }

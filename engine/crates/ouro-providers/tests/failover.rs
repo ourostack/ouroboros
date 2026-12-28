@@ -1,8 +1,9 @@
 use crate::common::*;
 use ouro_core::exec::{
-    BackupTeller, CancelToken, CutShort, ManualClock, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, OnBackup, SeqRng, StandIn, StopReason,
+    BackupTeller, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, OnBackup, SeqRng, StandIn, StopReason,
 };
+use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
     AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
@@ -228,7 +229,7 @@ fn in_stream_outage_before_first_event_fails_over() {
 
 /// Words the note as who is out, and keeps what it is told of the answers.
 #[derive(Default)]
-struct Teller(Mutex<Vec<(String, bool, bool)>>);
+struct Teller(Mutex<Vec<(String, bool)>>);
 
 impl OnBackup for Teller {
     fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
@@ -236,10 +237,11 @@ impl OnBackup for Teller {
         Some(format!("<{} for {}>", stand_in.backup, out.join(",")))
     }
 
-    fn answered(&self, main: &str, by_backup: bool, ends_turn: bool) {
-        let answer = (main.to_string(), by_backup, ends_turn);
-        self.0.lock().unwrap().push(answer);
+    fn answered(&self, main: &str, by_backup: bool) {
+        self.0.lock().unwrap().push((main.to_string(), by_backup));
     }
+
+    fn turn_completed(&self, _: bool) {}
 }
 
 /// The main model stops partway, the first backup's account has lost Copilot, the second finishes.
@@ -272,7 +274,7 @@ fn a_backup_that_takes_over_mid_answer_is_told_and_only_a_whole_answer_counts() 
     assert!(go_on.starts_with("Continue seamlessly"), "{go_on}");
     assert!(!a.heard.lock().unwrap().concat().contains('<'));
     let answers = teller.0.lock().unwrap().clone();
-    assert_eq!(answers, [("a/m1".to_string(), true, true)]);
+    assert_eq!(answers, [("a/m1".to_string(), true)]);
 }
 
 /// The turn asks again after a blank answer, so it is neither a mention nor the main model being back.
@@ -353,24 +355,34 @@ fn a_cut_answer_is_asked_for_again_while_the_main_sign_in_is_refused() {
     assert_eq!(text_of(&events(&retrying(failover), &req("m1"))), "Hello");
     assert_eq!((a.calls(), b.calls()), (3, 3));
 
-    // Before anything is said, or with what was said saved, the turn can wait for the sign-in.
-    for rest_of in [None, Some(CutShort::TokenLimit)] {
-        let a = Scripted::new(vec![refused()]);
-        let b = Scripted::new(vec![Err(down())]);
-        let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
-        let mut request = req("m1");
-        request.rest_of = rest_of;
-        let error = fail(&retrying(failover), &request);
-        assert!(
-            matches!(&error, ModelError::SignInRefused { provider: Some(p), .. } if p == "a"),
-            "{error:?}"
-        );
-    }
+    // The same when it had only thought so far.
+    let a = Scripted::new(vec![refused(), refused(), refused()]);
+    let b = Scripted::new(vec![
+        Ok(vec![
+            Ok(ModelEvent::ThinkingDelta("Hm".into())),
+            Err(down()),
+        ]),
+        Err(down()),
+        Scripted::ok("Hello"),
+    ]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    assert_eq!(text_of(&events(&retrying(failover), &req("m1"))), "Hello");
+    assert_eq!((a.calls(), b.calls()), (3, 3));
+
+    // Before the answer begins, the turn can wait for the sign-in.
+    let a = Scripted::new(vec![refused()]);
+    let b = Scripted::new(vec![Err(down())]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let error = fail(&retrying(failover), &req("m1"));
+    assert!(
+        matches!(&error, ModelError::SignInRefused { provider: Some(p), .. } if p == "a"),
+        "{error:?}"
+    );
 }
 
 /// The backup said it all before its stream dropped, so there was nothing left to add.
 #[test]
-fn a_blank_end_to_an_answer_that_had_begun_counts() {
+fn what_a_backup_wrote_before_it_was_cut_counts() {
     let down = || ModelError::Unavailable("503".into());
     let a = Scripted::new(vec![Err(down()), Err(down())]);
     let b = Scripted::new(vec![
@@ -383,7 +395,37 @@ fn a_blank_end_to_an_answer_that_had_begun_counts() {
     request.on_backup = Some(BackupTeller(teller.clone()));
     assert_eq!(text_of(&events(&retrying(failover), &request)), "Hello");
     let answers = teller.0.lock().unwrap().clone();
-    assert_eq!(answers, [("a/m1".to_string(), true, true)]);
+    assert_eq!(answers, [("a/m1".to_string(), true)]);
+}
+
+/// The backup added nothing to what the main model wrote, or only rested, so it told nobody anything.
+#[test]
+fn a_backup_that_adds_nothing_does_not_count() {
+    let cut = || ModelError::Unavailable("cut".into());
+    let rest = ContentBlock::tool_use("r1", "rest", json!({"reason": "NO_REPLY"}));
+    for (main, backup) in [
+        (
+            Ok(vec![Ok(ModelEvent::TextDelta("Hello".into())), Err(cut())]),
+            Scripted::ok(" "),
+        ),
+        (
+            Err(cut()),
+            Ok(vec![
+                Ok(ModelEvent::Block(rest)),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]),
+        ),
+    ] {
+        let a = Scripted::new(vec![main]);
+        let b = Scripted::new(vec![backup]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let teller = Arc::new(Teller::default());
+        let mut request = req("m1");
+        request.on_backup = Some(BackupTeller(teller.clone()));
+        events(&chain, &request);
+        assert_eq!(b.calls(), 1);
+        assert!(teller.0.lock().unwrap().is_empty());
+    }
 }
 
 /// With no other model to ask, the turn still hears whose sign-in to wait for.
@@ -517,7 +559,6 @@ fn mid_stream_outage_after_partial_text_fails_over_and_continues() {
 
 #[test]
 fn mid_stream_outage_after_tool_use_does_not_fail_over() {
-    use ouro_core::message::ContentBlock;
     let a = Scripted::new(vec![Ok(vec![
         Ok(ModelEvent::Block(ContentBlock::tool_use(
             "t1",

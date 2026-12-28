@@ -35,7 +35,7 @@ impl ModelExecutor for Steps {
     }
 }
 
-/// `send_message` (fails when its input says `fail`) and `shell`; logs every call that ran.
+/// `send_message` (fails when its input says `fail`), `shell` and `rest`; logs every call that ran.
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
@@ -47,6 +47,7 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("rest", "end the turn", json!({})),
         ]
     }
 
@@ -87,6 +88,17 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    cfg.waiting = waiting;
+    run_with(&cfg, streaming, steps, heard)
+}
+
+fn run_with(
+    cfg: &TurnConfig,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+) -> (Vec<Message>, Vec<String>) {
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
@@ -113,19 +125,17 @@ fn run_hearing(
         rng: &rng,
         cancel: &cancel,
     };
-    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
-    cfg.waiting = waiting;
     let mut history = Vec::new();
     let out = if streaming {
         run_turn_streaming(
             &deps,
-            &cfg,
+            cfg,
             &mut history,
             Message::user_text("go"),
             &mut |_| {},
         )
     } else {
-        run_turn(&deps, &cfg, &mut history, Message::user_text("go"))
+        run_turn(&deps, cfg, &mut history, Message::user_text("go"))
     }
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
@@ -384,4 +394,49 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
     let handed = handed(&history);
     assert!(handed[1].starts_with("[harness: cut off]"), "{handed:?}");
     assert_eq!(handed[2..], ["is at 4.", NOT_SENT, "NO_REPLY"]);
+}
+
+#[derive(Default)]
+struct Spoke(Mutex<Vec<bool>>);
+
+impl OnBackup for Spoke {
+    fn standing_in(&self, _: &StandIn) -> Option<String> {
+        None
+    }
+
+    fn answered(&self, _: &str, _: bool) {}
+
+    fn turn_completed(&self, spoke: bool) {
+        self.0.lock().unwrap().push(spoke);
+    }
+}
+
+/// What a backup model told them counts however the turn ends, and a turn that told them nothing
+/// doesn't.
+#[test]
+fn a_finished_turn_says_whether_it_wrote_to_them() {
+    let rest = || calls("", &[("r", "rest", json!({"reason": "done"}))]);
+    for (steps, spoke) in [
+        (vec![done()], true),
+        (vec![calls("", &[word("w", false)]), says("")], true),
+        (vec![calls("", &[word("w", false)]), rest()], true),
+        (vec![calls("On it.", &[shell("s")]), rest()], true),
+        (vec![calls("", &[word("w", true)]), rest()], false),
+        (vec![calls("", &[shell("s")]), rest()], false),
+        (vec![says("NO_REPLY")], false),
+    ] {
+        let what = format!("{steps:?}");
+        let teller = Arc::new(Spoke::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(ari(false));
+        cfg.rest_enabled = true;
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        run_with(
+            &cfg,
+            false,
+            steps.into_iter().map(|s| (0, s)).collect(),
+            &[],
+        );
+        assert_eq!(*teller.0.lock().unwrap(), [spoke], "{what}");
+    }
 }

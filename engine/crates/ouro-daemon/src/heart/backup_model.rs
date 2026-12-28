@@ -8,7 +8,7 @@ use ouro_providers::is_sign_in_turned_away;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Where a bundle's `state/` keeps the outages the agent has been told it may mention, by the
 /// `provider/model` that was out.
@@ -37,6 +37,8 @@ pub(crate) struct Notice {
     sink: Arc<dyn TelemetrySink>,
     /// Whether this turn may mention it, settled by its first step on a backup.
     may_mention: Mutex<Option<bool>>,
+    /// The model a backup said or did something in place of, this turn.
+    stood_in_for: Mutex<Option<String>>,
 }
 
 impl Notice {
@@ -52,6 +54,7 @@ impl Notice {
             clock,
             sink,
             may_mention: Mutex::new(None),
+            stood_in_for: Mutex::new(None),
         }
     }
 
@@ -85,17 +88,13 @@ impl Notice {
 
     fn may_mention(&self, main: &str) -> bool {
         let now = self.clock.now_ms();
-        *self
-            .may_mention
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(|| {
-                self.family
-                    && self
-                        .read()
-                        .get(main)
-                        .is_none_or(|t| t.over && now.saturating_sub(t.told_ms) >= AGAIN_MS)
-            })
+        *lock(&self.may_mention).get_or_insert_with(|| {
+            self.family
+                && self
+                    .read()
+                    .get(main)
+                    .is_none_or(|t| t.over && now.saturating_sub(t.told_ms) >= AGAIN_MS)
+        })
     }
 }
 
@@ -121,30 +120,42 @@ impl OnBackup for Notice {
         ))
     }
 
-    /// A step that goes on to use a tool may be the last one the turn gets, so the mention counts as
-    /// made only when a backup's answer ends the turn. Two chats that start at once may both make it.
-    fn answered(&self, main: &str, by_backup: bool, ends_turn: bool) {
-        let mut told = self.read();
+    fn answered(&self, main: &str, by_backup: bool) {
         if by_backup {
-            if !ends_turn || !self.may_mention(main) || told.get(main).is_some_and(|t| !t.over) {
-                return;
-            }
-            let told_ms = self.clock.now_ms();
-            told.insert(
-                main.to_string(),
-                Told {
-                    told_ms,
-                    over: false,
-                },
-            );
-        } else {
-            match told.get_mut(main) {
-                Some(t) if !t.over => t.over = true,
-                _ => return,
-            }
+            *lock(&self.stood_in_for) = Some(main.to_string());
+            return;
         }
+        let mut told = self.read();
+        if let Some(t) = told.get_mut(main).filter(|t| !t.over) {
+            t.over = true;
+            self.write(&told);
+        }
+    }
+
+    /// Any step may be the last a turn gets, so the mention counts as made only once the turn is
+    /// complete, however it ended. Two chats that start at once may both make it.
+    fn turn_completed(&self, spoke: bool) {
+        let Some(main) = lock(&self.stood_in_for).take().filter(|_| spoke) else {
+            return;
+        };
+        let mut told = self.read();
+        if !self.may_mention(&main) || told.get(&main).is_some_and(|t| !t.over) {
+            return;
+        }
+        let told_ms = self.clock.now_ms();
+        told.insert(
+            main,
+            Told {
+                told_ms,
+                over: false,
+            },
+        );
         self.write(&told);
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why a model didn't answer, in words that quote nothing the provider sent.

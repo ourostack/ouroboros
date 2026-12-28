@@ -3,8 +3,8 @@
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::NullSink;
 use ouro_core::{
-    CancelToken, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust,
+    CancelToken, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, MemoryKeychain};
 use ouro_daemon::providers::build_lane_executor;
@@ -24,7 +24,7 @@ const MENTION: &str = "you can mention it once";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Answers "Fine." or what `next` holds, or while `out` is set, with that error, and keeps what it
-/// was sent.
+/// was sent. An answer that stops for a tool calls `rest`.
 #[derive(Default)]
 struct Model {
     out: Mutex<Option<ModelError>>,
@@ -59,7 +59,12 @@ impl ModelExecutor for Model {
         }
         let next = self.next.lock().unwrap().pop_front();
         let (text, stop) = next.unwrap_or(("Fine.", StopReason::EndTurn));
-        let events = [ModelEvent::TextDelta(text.into()), ModelEvent::Stop(stop)];
+        let mut events = vec![ModelEvent::TextDelta(text.into())];
+        if stop == StopReason::ToolUse {
+            let rest = ContentBlock::tool_use("r", "rest", json!({"reason": "said it all"}));
+            events.push(ModelEvent::Block(rest));
+        }
+        events.push(ModelEvent::Stop(stop));
         Ok(Box::new(events.into_iter().map(Ok)))
     }
 }
@@ -119,13 +124,16 @@ fn kit() -> Kit {
 
 impl Kit {
     fn hears(&self, session: &str, trust: Trust) {
+        assert_eq!(self.answer(session, trust), "Fine.");
+    }
+
+    fn answer(&self, session: &str, trust: Trust) -> String {
         let mut request = TurnRequest::new(session, "How are you?");
         request.trust = trust;
         request.friend_id = Some("frank".into());
         // Each is a new message, though the clock may not have moved.
         request.inbound_key = Some(format!("message-{}", self.main.sent.lock().unwrap().len()));
-        let report = self.daemon.run_turn(&request, &self.chain).unwrap();
-        assert_eq!(report.text, "Fine.");
+        self.daemon.run_turn(&request, &self.chain).unwrap().text
     }
 }
 
@@ -207,6 +215,22 @@ fn a_mention_in_a_reply_that_ends_blank_is_not_made_again() {
     assert_eq!(kit.backup.sent.lock().unwrap().len(), 2);
     kit.hears("frank", Trust::Family);
     assert!(!kit.backup.heard().contains(MENTION));
+}
+
+/// A turn that ends with `rest` told them if it wrote something first, and nobody if it didn't.
+#[test]
+fn a_mention_before_a_rest_is_not_made_again_and_a_rest_alone_does_not_use_it_up() {
+    let kit = kit();
+    let answers = |text| {
+        let mut next = kit.backup.next.lock().unwrap();
+        next.push_back((text, StopReason::ToolUse));
+        drop(next);
+        kit.answer("frank", Trust::Family);
+        kit.backup.heard().contains(MENTION)
+    };
+    assert!(answers(""));
+    assert!(answers("Fine."));
+    assert!(!answers(""));
 }
 
 /// A mention that can't be recorded is a warning in the log, never a failed turn.

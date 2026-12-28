@@ -365,6 +365,7 @@ impl Iterator for RetryingStream {
                     if self.released_tool {
                         return Some(Err(error));
                     }
+                    self.request.partway = true;
                     if let Err(error) = self.wait(error).and_then(|()| self.open()) {
                         return Some(Err(error));
                     }

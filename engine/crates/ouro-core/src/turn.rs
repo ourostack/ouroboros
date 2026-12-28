@@ -5884,6 +5884,7 @@ fn drive(
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    let mut spoke = false;
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -5950,7 +5951,6 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.on_backup = cfg.on_backup.clone();
-        request.rest_of = continuing.then_some(crate::CutShort::TokenLimit);
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -6151,13 +6151,18 @@ fn drive(
                 dctx.commit_history,
                 dctx.ownership_fence,
             )?;
+            let text = so_far.unwrap_or_default() + &text;
+            if let Some(teller) = &cfg.on_backup {
+                (teller.0).turn_completed(spoke || wrote || !crate::is_silent_reply(&text));
+            }
             return Ok(TurnOutcome::Completed {
-                text: so_far.unwrap_or_default() + &text,
+                text,
                 steps: breaker.steps(),
                 usage: *usage,
             });
         }
         let said = continuing || !silent && !text.trim().is_empty();
+        spoke |= said;
         history.push(message);
         if let Some(w) = &cfg.waiting
             && w.streams
@@ -6194,6 +6199,9 @@ fn drive(
                     dctx.commit_history,
                     dctx.ownership_fence,
                 )?;
+                if let Some(teller) = &cfg.on_backup {
+                    teller.0.turn_completed(spoke || wrote);
+                }
                 return Ok(TurnOutcome::Completed {
                     text: crate::SILENT_REPLY.into(),
                     steps: breaker.steps(),

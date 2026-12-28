@@ -849,18 +849,10 @@ pub struct ModelRequest {
     /// Who words what a backup model is told. Never sent or saved.
     #[serde(skip)]
     pub on_backup: Option<BackupTeller>,
-    /// Set when this asks for the rest of an answer that was cut short. Never sent or saved.
+    /// Set when this asks again after an answer the caller was already reading broke off. Nothing
+    /// waits for a sign-in from then on. Never sent or saved.
     #[serde(skip)]
-    pub rest_of: Option<CutShort>,
-}
-
-/// How the answer a request goes on with was cut short, after it had said something.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CutShort {
-    /// At the output token limit. The conversation holds what it said, so the turn can wait.
-    TokenLimit,
-    /// The model failed partway. Only this request holds what it said.
-    Partway,
+    pub partway: bool,
 }
 
 /// A lane's backup model that is about to be asked, because those before it didn't answer.
@@ -875,9 +867,11 @@ pub struct StandIn<'a> {
 pub trait OnBackup: Send + Sync {
     /// A line for the backup's copy of the request.
     fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
-    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step, not a
-    /// blank one, from that model or `by_backup`. `ends_turn` when the answer asks for no tool.
-    fn answered(&self, main: &str, by_backup: bool, ends_turn: bool);
+    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
+    /// not a blank one, or a backup wrote something or used a tool other than `rest`.
+    fn answered(&self, main: &str, by_backup: bool);
+    /// The turn is complete. `spoke` when it wrote something to whoever it answers.
+    fn turn_completed(&self, spoke: bool);
 }
 
 #[derive(Clone)]
@@ -907,7 +901,7 @@ impl ModelRequest {
             thinking: None,
             effort: None,
             on_backup: None,
-            rest_of: None,
+            partway: false,
         }
     }
 
@@ -930,7 +924,7 @@ impl ModelRequest {
             thinking: self.thinking.clone(),
             effort: self.effort,
             on_backup: self.on_backup.clone(),
-            rest_of: self.rest_of,
+            partway: self.partway,
         }
     }
 
