@@ -493,6 +493,7 @@ mod tests {
                 ok: false,
                 rejected_webhooks: 0,
                 consecutive_send_failures: 4,
+                unanswered_sends: 0,
                 unproven_since_ms: None,
                 apple_push: None,
             }),

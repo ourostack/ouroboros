@@ -1,0 +1,1 @@
+`ouro-v2 doctor` no longer shows iMessage as broken after a slow text that arrived anyway. A text that BlueBubbles didn't answer for in time is `unproven`, with advice to look in the chat before sending it again, and the agent looks in Messages for that very text to learn whether it arrived or failed. If several go missing in a row, doctor still turns red.
