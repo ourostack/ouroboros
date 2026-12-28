@@ -15,7 +15,7 @@ NOTES = {
     4: "I tell whoever said yes what I did.",
     14: "I don't redo a job the fix did.",
     16: "If dictation is unclear, I ask first.",
-    17: "If I lack context, I say what's missing and ask. I change nothing until they answer.",
+    17: "If a request depends on lost context, I look back first, read-only. Still unclear? I say what's missing, ask and wait.",
     18: "New tool? I read its guide and each user's view and save a link.",
 }
 
