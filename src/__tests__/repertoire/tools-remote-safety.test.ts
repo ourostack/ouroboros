@@ -47,7 +47,7 @@ describe("remote channel tool safety — post-guardrail model", () => {
     expect(names).toContain("grep")
   })
 
-  it("baseToolsForCapabilities returns all base tools for untrusted stranger context", () => {
+  it("leaves this machine's tools out of a stranger's menu", () => {
     const tools = getToolsForChannel(
       getChannelCapabilities("bluebubbles"),
       undefined,
@@ -69,23 +69,19 @@ describe("remote channel tool safety — post-guardrail model", () => {
     )
     const names = tools.map((t) => t.function.name)
 
-    // Even strangers get all tools in the tool list — guardrails handle safety at exec time
-    expect(names).toContain("shell")
-    expect(names).toContain("read_file")
-    expect(names).toContain("write_file")
+    expect(names).not.toContain("shell")
+    expect(names).not.toContain("read_file")
+    expect(names).not.toContain("write_file")
   })
 
-  it("execTool does not block tools based on REMOTE_BLOCKED_LOCAL_TOOLS (shell reaches handler)", async () => {
-    // A shell call on a remote untrusted context should reach the handler
-    // (not return the old blockedLocalToolMessage).
-    // We test by running a simple echo — if it reaches the handler, we get the echo output.
+  it("runs the shell for family on a remote channel", async () => {
     const remoteContext = {
       signin: async () => undefined,
       context: {
         friend: {
           id: "friend-1",
           name: "Test Friend",
-          trustLevel: "stranger",
+          trustLevel: "family",
           externalIds: [],
           tenantMemberships: [],
           toolPreferences: {},
@@ -160,7 +156,7 @@ describe("remote channel tool safety — post-guardrail model", () => {
     expect(names).toContain("write_file")
   })
 
-  it("exposes local tools for trusted one-to-one teams contexts", () => {
+  it("leaves this machine's tools out of a friend's menu on Teams", () => {
     const tools = getToolsForChannel(
       getChannelCapabilities("teams"),
       undefined,
@@ -182,8 +178,8 @@ describe("remote channel tool safety — post-guardrail model", () => {
     )
     const names = tools.map((t) => t.function.name)
 
-    expect(names).toContain("shell")
-    expect(names).toContain("read_file")
+    expect(names).not.toContain("shell")
+    expect(names).not.toContain("read_file")
   })
 
   it("file_ouroboros_bug appears in Teams tool list (integration tool, not blocked)", () => {
@@ -306,7 +302,7 @@ describe("execTool guardrail wiring", () => {
 
     // Acquaintance trying npm install should be trust-blocked
     const result = await execTool("shell", { command: "npm install" }, ctx)
-    expect(result).toMatch(/friend|vouch|closer/i)
+    expect(result).toContain("shell is only for my family")
   })
 
   it("trust level flows from ctx.context.friend.trustLevel into guard context", async () => {
@@ -331,7 +327,7 @@ describe("execTool guardrail wiring", () => {
     } as unknown as ToolContext
 
     const result = await execTool("shell", { command: "git commit -m test" }, ctx)
-    expect(result).toMatch(/friend|vouch|closer/i)
+    expect(result).toContain("shell is only for my family")
   })
 
 })

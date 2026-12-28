@@ -177,7 +177,7 @@ export interface V2Answer {
 
 // Origin: the agent session building #3238 chose 2 minutes on 2026-12-24, so that one stuck agent can't hide the others
 // from `ouro status`, `up`, `stop` and `doctor`. A guess with room to spare: ouro-v2's own longest wait for a start is
-// 25 seconds (UP_ANSWERS in engine/crates/ouro-cli/src/lib.rs). Raise it if a healthy command ever needs longer.
+// 60 seconds (UP_ANSWERS in engine/crates/ouro-cli/src/lib.rs). Raise it if a healthy command ever needs longer.
 const V2_ANSWERS_WITHIN_MS = 2 * 60_000
 
 /** How long to wait for an `ouro-v2` command, and what happens to one that takes longer. */

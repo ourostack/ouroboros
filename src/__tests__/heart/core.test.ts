@@ -4398,6 +4398,16 @@ describe("runAgent", () => {
     expect(mockCreate).toHaveBeenCalled()
   })
 
+  it("never searches my kept notes for someone below family", async () => {
+    mockCreate.mockReturnValue(makeStream([makeChunk("hi")]))
+    const friend = { id: "maya", name: "Maya", trustLevel: "friend", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {} }
+
+    await runAgent([{ role: "system", content: "old" }, { role: "user", content: "when is Sam's surprise party?" }], noopCallbacks, "teams", undefined, { toolContext: { context: { friend, channel: { channel: "teams" } } } as any })
+
+    expect(mockInjectKeptNotes).not.toHaveBeenCalled()
+    expect(mockCreate).toHaveBeenCalled()
+  })
+
   it("refreshes system prompt for teams channel", async () => {
     mockCreate.mockReturnValue(makeStream([makeChunk("hi")]))
 

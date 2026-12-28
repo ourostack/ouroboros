@@ -281,7 +281,9 @@ impl Job {
         let lines: Vec<String> = words.chain(self.file_notes()).collect();
         let text = lines.join("\n").trim().to_string();
         (!text.is_empty()).then(|| Said {
-            message_id: (self.params.transport_meta.get("message_id")).and_then(id_text),
+            message_id: (self.params.transport_meta.get("message_id"))
+                .and_then(id_text)
+                .or_else(|| Some(self.key.clone())),
             text,
             at_ms: Some(self.params.sent_at).filter(|at| *at > 0),
         })
@@ -294,12 +296,17 @@ impl Job {
         let lost = lost.and_then(Value::as_array).into_iter().flatten();
         let field = |e: &Value, k: &str| e[k].as_str().unwrap_or("unknown").to_string();
         (self.read().flat_map(|file| file.notes.clone()))
-            .chain(lost.map(|e| {
-                format!(
+            .chain(lost.map(|e| match e["follows"] == true {
+                true => format!(
+                    "[attachment \"{}\" is still on its way to this computer and follows by \
+                     itself; don't tell them it's missing]",
+                    field(e, "name")
+                ),
+                false => format!(
                     "[attachment \"{}\" could not be received: {}]",
                     field(e, "name"),
                     field(e, "reason")
-                )
+                ),
             }))
             .collect()
     }
@@ -344,7 +351,7 @@ struct Turn {
 /// One message a turn was given or wrote, in its sender's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
-    /// Its platform id, when its sense gives one.
+    /// Its platform id. One a turn was given goes by its key when its sense gives none.
     pub message_id: Option<String>,
     pub text: String,
     /// When it was sent, or for one a turn wrote, delivered.
@@ -1805,19 +1812,20 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
-    /// Gets what opening voice notes and videos needs before the first one comes.
+    /// Gets what seeing videos needs before the first one comes. What hears them is about 590 MB, so
+    /// it waits for the first voice note or video, unless an earlier download is still to finish.
     pub fn get_ready_for_files(&self) {
         // A video takes all of it: something to hear with and something to see with.
         const ALL: &str = "video/quicktime";
         let all = StagedMedia::of_type(ALL);
-        if self.inner.config.senses.is_empty()
-            || !(self.no_ffmpeg_yet(&all) || self.no_ear_yet(&all))
-        {
+        let ear = self.inner.config.media.transcriber.as_ref();
+        let hear = ear.is_some_and(|t| t.begun()) && self.no_ear_yet(&all);
+        if self.inner.config.senses.is_empty() || !(self.no_ffmpeg_yet(&all) || hear) {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            if host.wait_to_open(ALL) {
+            if host.wait_for(ALL, hear) {
                 host.emit("files_ready", Level::Info, &[]);
             }
         });
@@ -1827,11 +1835,15 @@ impl Host {
     /// when it can't (a Mac that just started may have no network yet). False when the host closed
     /// first.
     pub(super) fn wait_to_open(&self, mime: &str) -> bool {
+        self.wait_for(mime, true)
+    }
+
+    fn wait_for(&self, mime: &str, to_hear: bool) -> bool {
         let media = &self.inner.config.media;
         let closed = || self.inner.closed.load(Ordering::SeqCst);
         let m = StagedMedia::of_type(mime);
         loop {
-            let (see, hear) = (self.no_ffmpeg_yet(&m), self.no_ear_yet(&m));
+            let (see, hear) = (self.no_ffmpeg_yet(&m), to_hear && self.no_ear_yet(&m));
             if !(see || hear) || closed() {
                 break;
             }

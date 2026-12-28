@@ -17,7 +17,8 @@ import {
 import { clearAwaitAlertContent, pinAwaitAlertContent } from "../heart/awaiting/await-runtime-state"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { askedOwnerText, createA2AAwaitOwnerDeliverer, defaultNotifyOwner, type NotifyOwner } from "../heart/awaiting/a2a-await-delivery"
-import { getPrivateRuntimePendingDir, queuePendingMessageOnce } from "../mind/pending"
+import type { AttentionItem } from "../arc/attention-types"
+import { getPendingDir, getPrivateRuntimePendingDir, queuePendingMessageOnce } from "../mind/pending"
 import type { PendingMessage } from "../mind/pending"
 import type { ToolContext, ToolDefinition } from "./tools-base"
 import type { CrossChatDeliveryDeps, CrossChatDeliveryRequest, CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery"
@@ -25,7 +26,8 @@ import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExterna
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
-import { isReplayIdentity } from "../a2a/replay-harness"
+import { awaitDoneFilePath, awaitFilePath, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
+import { awaitGuest, guestById } from "./guest-tools"
 
 /**
  * Bundle-root-relative locations.
@@ -38,14 +40,6 @@ function awaitingDir(agentRoot: string): string {
 
 function awaitingDoneDir(agentRoot: string): string {
   return path.join(awaitingDir(agentRoot), ".done")
-}
-
-function awaitFilePath(agentRoot: string, name: string): string {
-  return path.join(awaitingDir(agentRoot), `${name}.md`)
-}
-
-function awaitDoneFilePath(agentRoot: string, name: string): string {
-  return path.join(awaitingDoneDir(agentRoot), `${name}.md`)
 }
 
 const VALID_NAME = /^[A-Za-z0-9_-]+$/
@@ -71,30 +65,23 @@ function relationshipScopeFor(ctx: ToolContext, awaitName: string): { session: {
   return { session: ctx.currentSession, requestId: ctx.relationshipAuthorization?.requestId }
 }
 
-function readAwaitDoneDefinition(agentRoot: string, name: string): AwaitFile | null {
-  const filePath = awaitDoneFilePath(agentRoot, name)
-  try {
-    return parseAwaitFile(fs.readFileSync(filePath, "utf-8"), filePath)
-  } catch {
-    return null
-  }
-}
-
-export function readAwaitDefinition(agentRoot: string, name: string): AwaitFile | null {
-  const filePath = awaitFilePath(agentRoot, name)
-  try {
-    const content = fs.readFileSync(filePath, "utf-8")
-    return parseAwaitFile(content, filePath)
-  } catch {
-    return null
-  }
-}
-
-/** The replay identity whose await this turn ticks, or null. The await may be closed already: its own turn can close it and go on working. */
-export function tickedReplayFriend(agentRoot: string, name: string | undefined): string | null {
-  if (!name) return null
-  const friendId = (readAwaitDefinition(agentRoot, name) ?? readAwaitDoneDefinition(agentRoot, name))?.filed_for_friend_id
-  return friendId && isReplayIdentity(agentRoot, friendId) ? friendId : null
+/**
+ * A guest's alert is kept in the chat they asked in before anything is sent, so neither a refusal nor a restart loses it.
+ * The kept copy goes once the message is with them or saved for their next one.
+ */
+function keepForGuest(agentName: string, message: PendingMessage): void {
+  // A request-bound await stays open and sends again on its next check, so a copy here would reach them twice.
+  if (message.requestId) return
+  const { friendId, channel, key } = message as Required<PendingMessage>
+  const kept = queuePendingMessageOnce(getPendingDir(agentName, friendId, channel, key), { ...message, packetId: `guest-alert:${friendId}:${channel}:${key}:${message.timestamp}:${message.content}` })
+  void import("./tools-surface")
+    // An iMessage return waits for their next message when it names its chat, and a call that ended can't take one, so for
+    // those only the person is named and it goes out now.
+    .then(({ routeSurfaceToFriend }) => routeSurfaceToFriend(agentName, friendId, message.content, channel === "bluebubbles" || channel === "voice" ? undefined : { channel, key } as AttentionItem))
+    .then((sent) => { if (sent.status !== "failed") fs.rmSync(kept, { force: true }) })
+    .catch((error: unknown) => {
+      emitNervesEvent({ level: "error", component: "repertoire", event: "repertoire.guest_alert_kept", message: "a guest's alert could not be sent and waits in their chat", meta: { agent: agentName, channel, error: String(error) } })
+    })
 }
 
 /**
@@ -107,6 +94,8 @@ function defaultDeliveryDeps(agentName: string): CrossChatDeliveryDeps {
   return {
     agentName,
     queuePending: (message: PendingMessage) => {
+      // A guest's alert goes to the guest. Left in my private folder, their words would open a turn of my own as mine.
+      if (guestById(getAgentRoot(), message.friendId)) return keepForGuest(agentName, message)
       // Mirror the write-as-pending convention from tools-session.
       fs.mkdirSync(pendingDir, { recursive: true })
       const filename = `${message.timestamp}-${Math.random().toString(36).slice(2, 10)}.json`
@@ -818,6 +807,9 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const event = ctx?.currentExternalEvent
       const eventFriendId = event ? ctx?.context?.friend.id ?? null : null
       if (event && !eventFriendId) return JSON.stringify({ error: "external event await authority has no exact owner relationship", code: "no-event-owner" })
+      // An await filed while ticking a guest's is the guest's too, answered in the same chat, or the second one would run as my own.
+      const guest = event ? null : awaitGuest(agentRoot, ctx?.autonomousAwaitName)
+      const ticked = guest ? readAwaitDefinition(agentRoot, ctx!.autonomousAwaitName!) ?? readAwaitDoneDefinition(agentRoot, ctx!.autonomousAwaitName!) : null
       return fileAwait(
         {
           name: a.name,
@@ -831,10 +823,11 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         },
         agentRoot,
         agentName,
+        // A live phone call has no session, so the caller comes from its context: a guest's await with no filer would wake as me.
         // An await filed while ticking a rehearsal's await is the rehearsal's too, or the second one would act for real.
-        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? ctx?.currentSession?.friendId ?? null,
-        event ? "external-event" : ctx?.currentSession?.channel ?? null,
-        event ? event.recordPath : ctx?.currentSession?.key ?? null,
+        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? guest?.id ?? ctx?.currentSession?.friendId ?? ctx?.context?.friend?.id ?? null,
+        event ? "external-event" : ticked ? ticked.filed_from : ctx?.currentSession?.channel ?? ctx?.context?.channel?.channel ?? null,
+        event ? event.recordPath : ticked ? ticked.filed_from_key : ctx?.currentSession?.key ?? null,
         event ? null : ctx?.relationshipAuthorization?.requestId ?? null,
       )
     },

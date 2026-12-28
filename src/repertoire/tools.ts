@@ -13,6 +13,7 @@ import type { ChannelCapabilities, ResolvedContext } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
+import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest } from "./guest-tools";
 import { getAgentRoot } from "../heart/identity";
 import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
@@ -110,7 +111,7 @@ function applyPreference(tool: OpenAI.ChatCompletionFunctionTool, pref: string):
   };
 }
 
-type SelectionContext = Pick<ToolContext, "noSend" | "habitSession" | "autonomousTurnKind" | "delegatedCommand" | "voiceCall" | "allowedEngineTools"> & ProductToolSelectionContext
+type SelectionContext = Pick<ToolContext, "autonomousAwaitName" | "noSend" | "habitSession" | "autonomousTurnKind" | "delegatedCommand" | "voiceCall" | "allowedEngineTools"> & ProductToolSelectionContext
 
 export function selectToolsForChannel(
   capabilities?: ChannelCapabilities,
@@ -215,8 +216,10 @@ export function selectToolsForChannel(
     && (!definition.requiredCapability || providerCapabilities?.has(definition.requiredCapability) === true))
   // settle can leave a check-back only where the turn may file await_condition itself.
   const offersCheckBack = ordinary.some((definition) => definition.tool.function.name === "await_condition")
+  const guest = isGuest(_context?.friend) || isGuest(context?.context?.friend)
+  if (guest) ordinary = ordinary.filter((definition) => guestToolAllowed(definition, relationship))
   const engine = [
-    ...(context?.noSend ? [] : [ponderTool]),
+    ...(context?.noSend || guest ? [] : [ponderTool]),
     ...(inner ? [restTool] : [observeTool, offersCheckBack ? settleCheckBackTool : settleTool]),
     ...(offersMidTurnSpeech(capabilities) ? [speakTool] : []),
   ].filter((tool) => (!scoped || knownProfile)
@@ -262,6 +265,14 @@ export function resolveToolDefinition(toolName: string, selection?: ToolSelectio
 /** Every in-turn tool definition the harness registers, before any channel or relationship narrows it. */
 export function registeredToolDefinitions(): ToolDefinition[] {
   return [...baseToolDefinitions, ...additionalDefinitions, ...productToolDefinitions(), voiceLocalAudioToolDefinition]
+}
+
+/** A guest gets core's guest tools, and of a product's or an MCP server's tools only those the product's profile for them lists. */
+function guestToolAllowed(definition: ToolDefinition, relationship: SelectionContext["relationshipAuthorization"]): boolean {
+  const name = definition.tool.function.name
+  const core = !definition.mcpServer && !definition.mcpBinding && !productToolDefinitions().some((candidate) => candidate.tool.function.name === name)
+  return guestMayUse({ name, ...(definition.integration ? { integration: definition.integration } : {}) },
+    !core && isRelationshipProfile(relationship?.profileId) && relationship!.advertisedToolNames!.includes(name))
 }
 
 /** What an unknown tool answers: the real tools its name could mean, else where the real ones are. */
@@ -511,6 +522,18 @@ export async function preflightToolCall(name: string, args: Record<string, strin
       await def.mcpBinding.manager.validateToolBinding(def.mcpBinding, { agentName: ctx.agentName, agentRoot: ctx.agentRoot })
     }
     if (!def) return { kind: "ready" }
+
+    const guest = ctx?.context?.friend
+    const guestRefusal = !guest || !isGuest(guest) ? null
+      : !guestToolAllowed(def, ctx?.relationshipAuthorization) ? guestToolRefusal(name)
+        : guestCallRefusal(name, args, {
+          friend: guest, agentRoot: ctx?.agentRoot ?? safeGetAgentRoot(), channel: ctx?.currentSession?.channel,
+          autonomousAwaitName: ctx?.autonomousAwaitName, attachmentIds: ctx?.attachmentIds,
+        })
+    if (guestRefusal) {
+      emitNervesEvent({ level: "warn", event: "tool.guest_block", component: "tools", message: "a guest's turn asked for a tool that is only for family", meta: { name } })
+      return { kind: "rejected_before_handler", text: withCode(guestRefusal, "guardrail-blocked") }
+    }
 
     const risk = riskProfileForTool(def, name, args)
     const orientationPolicy = ctx?.orientationFrame?.actionPolicy

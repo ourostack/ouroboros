@@ -7,6 +7,7 @@ import { learnContextWindow } from "./model-limits";
 import { sourceGroundingFinding, type TurnToolRecord } from "./source-grounding";
 import { briefStyleRequested, briefStyleViolation, savedCommunicationPreference } from "./reply-style";
 import { FIND_TOOLS_NAME, buildToolCatalog, formatFindToolsReply, formatLoadedDoors, namesLoadedInHistory, partitionCatalog, recordFindTools, searchCatalog } from "../repertoire/tool-catalog";
+import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition } from "../repertoire/tools";
@@ -1242,10 +1243,12 @@ function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
+  guestTurn: boolean
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
+  if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
 
@@ -2019,7 +2022,9 @@ async function runCountedTurn(
     }
   }
 
-  if (channel && options?.skipKeptNotes !== true) {
+  // My diary is never searched for someone below family.
+  const guestTurn = isGuest(currentContext?.friend)
+  if (channel && !guestTurn && options?.skipKeptNotes !== true) {
     await injectKeptNotes(messages, {
       channel,
       friend: currentContext?.friend,
@@ -2741,6 +2746,7 @@ async function runCountedTurn(
             latestUserRequest: latestUserMessageText(messages),
             answer: stripThinkBlocksForViolationCheck(result.content),
             sawPonder,
+            guestTurn,
           })
         : null;
 
@@ -3145,6 +3151,7 @@ async function runCountedTurn(
               latestUserRequest: latestUserMessageText(messages),
               answer: deliveredAnswer,
               sawPonder,
+              guestTurn,
             })
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
@@ -3155,7 +3162,8 @@ async function runCountedTurn(
               sawPonder,
               sawQuerySession,
               options?.currentObligation ?? null,
-              options?.activeWorkFrame?.inner?.job,
+              // A guest's turn can't take up what I still hold, so it isn't kept from answering for it.
+              guestTurn ? undefined : options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
             )
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;

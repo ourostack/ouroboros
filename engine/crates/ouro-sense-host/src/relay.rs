@@ -132,25 +132,32 @@ impl<'a> Handed<'a> {
 
     /// Whether `text`, from a turn that had read it, says it: its words in a row as whole
     /// sentences, however they are set. "I'll check whether the flight is on time" doesn't say
-    /// "The flight is on time", and nor does asking it. One or two words turn up in other answers
-    /// ("yes"), so they must be all `text` says (Slugger, 2026-12-26, reviewing ouroboros#3830: a
-    /// wrong "not said" costs one turn, a wrong "said" loses the message).
+    /// "The flight is on time", and nor does asking it. An "and" or "also" may open the first one,
+    /// as when it is the next of several messages. Past the start of `text` it needs its capital:
+    /// "I can't promise your bag, the gate, etc. and the flight is on time" goes on. One or two
+    /// words turn up in other answers ("yes"), so they must be all `text` says (Slugger,
+    /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
+    /// loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
         let (own, text) = (words(self.own()), words(text));
-        let sentences =
-            |(at, said): (usize, &[Word])| said == own && (at == 0 || text[at - 1].ends.is_some());
-        own == text || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
+        let says = |said: &[Word]| {
+            let same = |(own, said): (&Word, &Word)| own.is(said) && own.ends == said.ends;
+            own.len() == said.len() && own.iter().zip(said).all(same)
+        };
+        let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
+        let joins = |at: usize| {
+            let joint = &text[at - 1];
+            matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
+        };
+        let sentences = |(at, said): (usize, &[Word])| says(said) && (opens(at) || joins(at));
+        says(&text) || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
     }
 
     /// Whether `text` has its words in a row, even inside a sentence that says something else.
     pub fn has_words_in(&self, text: &str) -> bool {
         let (own, text) = (words(self.own()), words(text));
         // One or two words turn up in other answers ("Yes, still looking").
-        let same = |said: &[Word]| {
-            said.iter()
-                .zip(&own)
-                .all(|(said, own)| said.word == own.word)
-        };
+        let same = |said: &[Word]| own.iter().zip(said).all(|(own, said)| own.is(said));
         own.len() > 2 && text.windows(own.len()).any(same)
     }
 
@@ -178,11 +185,31 @@ fn own(text: &str) -> &str {
         .trim()
 }
 
-/// A word of a message, and what a sentence `ends` with there: `?`, or `.` for any other end.
-#[derive(PartialEq)]
+/// A word of a message in lower case, and whether it had a `capital`; `to`, the address, when a
+/// Markdown link ends at it; and what a sentence `ends` with there: `?`, or `.` for any other end.
 struct Word {
     word: String,
+    capital: bool,
+    to: Option<String>,
     ends: Option<char>,
+}
+
+impl Word {
+    /// Whether `said` is this word. It may have gained a link; one this word has must go to the
+    /// same place, or its address was never said.
+    fn is(&self, said: &Word) -> bool {
+        self.word == said.word && (self.to.is_none() || self.to == said.to)
+    }
+}
+
+/// The last word of a Markdown link's label and where the link goes, from `label](address`.
+/// `None` when more is stuck to the link, or that word has no letter or digit, or looks like an
+/// address the link could contradict (a `/` or an `@`): those stay one word.
+fn linked(word: &str) -> Option<(&str, &str)> {
+    let (label, to) = word.split_once("](")?;
+    let link = to.contains("://") && !to.contains(')');
+    let names = label.contains(char::is_alphanumeric) && !label.contains(['/', '@']);
+    (link && names).then_some((label, to))
 }
 
 /// The words of `text`, however they are set. A sign or a mark inside a word or a number counts:
@@ -194,19 +221,25 @@ fn words(text: &str) -> Vec<Word> {
     ];
     const LEADS_ON: &[char] = &[',', ';', ':'];
     const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
-    let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
+    let trails = |c: char| [AROUND, LEADS_ON, ENDS].iter().any(|set| set.contains(&c));
+    let text = text.replace(['\u{2018}', '\u{2019}'], "'");
     let mut all = Vec::new();
     let mut leads_on = false;
     for line in text.lines() {
         for raw in line.split_whitespace() {
             let raw = raw.trim_start_matches(AROUND);
-            let word = raw.trim_end_matches(|c| [AROUND, LEADS_ON, ENDS].concat().contains(&c));
-            let after = &raw[word.len()..];
+            let whole = raw.trim_end_matches(trails);
+            let (label, to) = linked(whole).map_or((whole, None), |(label, to)| (label, Some(to)));
+            let word = label.trim_end_matches(trails);
+            // What follows the word: its label's own marks, then those after the link.
+            let after = [&label[word.len()..], &raw[whole.len()..]].concat();
             leads_on = after.contains(LEADS_ON) || (leads_on && word.is_empty());
             let ends = after.contains(ENDS).then_some('.');
             if !word.is_empty() {
                 all.push(Word {
-                    word: word.to_string(),
+                    word: word.to_lowercase(),
+                    capital: word.starts_with(char::is_uppercase),
+                    to: to.map(str::to_string),
                     ends: after.contains('?').then_some('?').or(ends),
                 });
             }

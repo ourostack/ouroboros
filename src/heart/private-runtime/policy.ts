@@ -207,6 +207,13 @@ async function evaluatePolicy(
       reason: "verified operator CLI message",
     }
   }
+  // A waiting message that was in a failed turn: at most MAX_PENDING_FAILED_TRIES each.
+  if (request.triggerSource === "message-retry" && hasNonEmptyOriginRef(originRefs, "message-retry")) {
+    return {
+      result: "allow",
+      reason: "a waiting message's next try",
+    }
+  }
   if (
     (request.triggerSource === "await-poke" || request.triggerSource === "await-scheduler" || request.triggerSource === "await-expiry")
     && hasNonEmptyOriginRef(originRefs, "await")

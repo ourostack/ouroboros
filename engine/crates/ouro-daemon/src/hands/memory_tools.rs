@@ -19,7 +19,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -390,9 +390,9 @@ impl MemoryTools {
             "who the promise is to: a friend id, a handle, or a name only one friend has",
         )?)?;
         let words = optional_str(input, "words")?;
-        if let Some(words) = words {
-            self.check_words(&friend.id, words)?;
-        }
+        let quoted = words
+            .map(|words| self.check_words(&friend.id, words))
+            .transpose()?;
         let promise = match words {
             Some(words) => optional_str(input, "promise")?.unwrap_or(words),
             None => required_str(input, "promise", "what I promised, in a sentence")?,
@@ -448,8 +448,15 @@ impl MemoryTools {
             "dueAt": due,
             "keptBy": kept_by,
         });
+        let source = match quoted {
+            Some(source) => source,
+            None => self
+                .store
+                .tool_source(ctx, now_ms)
+                .map_err(|e| e.to_string())?,
+        };
         self.store
-            .put_record(KIND_OBLIGATIONS, &id, &body)
+            .transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, &id, &body, &source))
             .map_err(|e| e.to_string())?;
         self.after_write();
 
@@ -468,7 +475,7 @@ impl MemoryTools {
 
     /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
     /// is not theirs.
-    fn check_words(&self, id: &str, words: &str) -> Result<(), String> {
+    fn check_words(&self, id: &str, words: &str) -> Result<ouro_arc::Source, String> {
         let plain = |s: &str| {
             let letters = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' });
             let words = letters.collect::<String>().to_lowercase();
@@ -486,6 +493,22 @@ impl MemoryTools {
             ));
         }
         let quoted = plain(words);
+        // Known only when they were let in and the account is nobody else's: people share phones.
+        let confirmed = |payload: &Value| {
+            let p = &payload["params"];
+            let meta = &p["transport_meta"];
+            let tenant = meta["tenant_id"].as_str().or(meta["tenantId"].as_str());
+            let transport = p["transport"].as_str().unwrap_or_default();
+            let sender = p["sender_external_id"].as_str().unwrap_or_default();
+            let has = |f: &FriendRecord| {
+                (f.external_ids.iter()).any(|e| e.matches(transport, sender, tenant))
+            };
+            let shared = friends.iter().any(|f| f.id != id && has(f));
+            person
+                .filter(|p| p.admission_state.as_deref() == Some("active") && !shared && has(p))
+                .map(|p| p.id.as_str())
+        };
+        let mut source = None;
         let wrote = self.store.find_message(
             id,
             None,
@@ -495,17 +518,35 @@ impl MemoryTools {
                     ids.iter().any(|e| e.matches(transport, sender, tenant))
                 })
             },
-            |_, payload| {
+            |at, payload| {
                 let blocks = payload["params"]["content_blocks"].as_array();
                 let text: Vec<&str> = match blocks {
                     Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
                     None => payload["message"].as_str().into_iter().collect(),
                 };
-                plain(&text.join(" ")).contains(&quoted).then_some(())
+                if !plain(&text.join(" ")).contains(&quoted) {
+                    return None;
+                }
+                let here = ouro_arc::Source::inbound(payload, at, confirmed(payload));
+                // The same words somewhere else don't invalidate the quote. They do make its
+                // origin uncertain.
+                match &source {
+                    Some(newest) if !here.agrees_with(newest) => Some(ouro_arc::Source::default()),
+                    Some(_) => None,
+                    None => {
+                        source = Some(here);
+                        None
+                    }
+                }
             },
         );
-        match wrote.map_err(|e| e.to_string())? {
-            Some(()) if !quoted.trim().is_empty() => Ok(()),
+        match wrote.map_err(|e| e.to_string())?.or(source) {
+            Some(mut source) if !quoted.trim().is_empty() => {
+                if source.place != ouro_arc::Place::Unknown {
+                    source.machine = self.store.machine();
+                }
+                Ok(source)
+            }
             _ => Err(format!(
                 "no message from {name} says `{words}`; quote one of theirs exactly, or leave \
                  `words` out and track my own `promise`"

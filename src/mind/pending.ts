@@ -57,10 +57,19 @@ const CLAIMED_SUFFIX = ".json.claimed"
 /** What drainPending renames a message to while it reads it; a crash can leave one behind. */
 const DRAIN_PROCESSING_SUFFIX = ".json.processing"
 
+/** A message as its file holds it. */
+type StoredMessage = PendingMessage & {
+  failedTries?: number
+  /** A turn began acting on it and hasn't ended well since. */
+  acted?: true
+}
+
 interface HeldClaim {
   unclaimedPath: string
-  message: PendingMessage
+  message: StoredMessage
   failedTries: number
+  /** The turn holding it has begun acting on it. */
+  acting?: true
 }
 
 /** Messages a turn in this process has claimed and not yet settled or released, by claimed path. */
@@ -81,13 +90,14 @@ function putBack(claimedPath: string, held: HeldClaim, counted: boolean): void {
 
 /**
  * Puts back every claim this process still holds at exit. A clean exit (a shutdown, process.exit(0)) is not the
- * messages' fault, so it counts no try; a failing exit (an uncaught exception exits 1) may be, so it counts one.
+ * messages' fault, so it counts no try; a failing exit (an uncaught exception exits 1) may be, so it counts one. So may
+ * a clean one during a turn that had begun acting: a message whose work restarts the service would come back for ever.
  * A crash that skips exit handlers leaves its claims behind, and the next claim counts them.
  */
 export function releaseHeldPendingClaimsOnExit(code: number = 0): void {
   for (const [claimedPath, held] of heldClaims) {
     heldClaims.delete(claimedPath)
-    try { putBack(claimedPath, held, code !== 0) } catch { /* the next claim reads it as left by a crash */ }
+    try { putBack(claimedPath, held, code !== 0 || held.acting === true) } catch { /* the next claim reads it as left by a crash */ }
   }
 }
 
@@ -151,6 +161,27 @@ export function hasPendingMessages(pendingDir: string): boolean {
   } catch {
     return false
   }
+}
+
+/** The waiting messages, each with whether a turn has already failed on it. */
+function waitingMessages(pendingDir: string): Array<{ retried: boolean }> {
+  let names: string[]
+  try { names = fs.readdirSync(pendingDir) } catch { return [] }
+  return names.flatMap((name) => {
+    if (isUnheldClaim(pendingDir, name) || name.endsWith(DRAIN_PROCESSING_SUFFIX)) return [{ retried: true }]
+    if (!name.endsWith(".json")) return []
+    try { return [{ retried: (JSON.parse(fs.readFileSync(path.join(pendingDir, name), "utf-8")) as { failedTries?: number }).failedTries! > 0 }] } catch { return [{ retried: false }] }
+  })
+}
+
+/** How many waiting messages a turn has already failed on. */
+export function countRetriedMessages(pendingDir: string): number {
+  return waitingMessages(pendingDir).filter((message) => message.retried).length
+}
+
+/** Whether a message waits that no turn has failed on. One that a turn failed on was put back, so it is no reason to cut a turn short. */
+export function hasNewMessages(pendingDir: string): boolean {
+  return waitingMessages(pendingDir).some((message) => !message.retried)
 }
 
 function writeQueueFile(queueDir: string, message: PendingMessage): string {
@@ -240,13 +271,34 @@ function drainQueue(queueDir: string): { messages: PendingMessage[]; recovered: 
 /** How many tries that threw or died may read a pending message before it is set aside as failed. */
 export const MAX_PENDING_FAILED_TRIES = 3
 
+const SET_ASIDE_NOTE = "set-aside:"
+
+function queueSetAsideNote(pendingDir: string, file: string, message: PendingMessage): string {
+  // Nothing checked the file's fields, and a note that can't be written would hide the message for good.
+  const content = String(message.content ?? "")
+  const said = content.length > 2_000 ? `${content.slice(0, 2_000)} [cut here]` : content
+  const sent = new Date(message.timestamp)
+  return queuePendingMessageOnce(pendingDir, {
+    from: "ouro",
+    timestamp: Date.now(),
+    packetId: `${SET_ASIDE_NOTE}${file}`,
+    content: `No turn finished this message in ${MAX_PENDING_FAILED_TRIES} tries, so Ouro set it aside. Nobody else has been told. If it still matters, deal with it now; a try may have done part of it, so check first. It is kept at ${path.join(pendingDir, file)}. It came from ${message.from}${Number.isNaN(sent.getTime()) ? "" : ` at ${sent.toISOString()}`} and said:\n\n${said}`,
+  })
+}
+
+/** Put before a message an earlier turn began acting on. A turn that dies saves nothing, so the agent has no other trace of it. */
+const ACTED_WARNING = "[An earlier turn began acting on this and was cut off, so part of it may already be done. Find out what was done before you do any of it again.]"
+
 export interface PendingClaim {
   messages: PendingMessage[]
+  /** The turn is about to act on these messages: if it never ends, the next one that reads them is told so. */
+  acting(): void
   /** The turn handled these messages (all of them, or only the ones given): delete them. */
   settle(only?: PendingMessage[]): void
   /**
    * The turn did not handle the messages: put them back for the next turn. `failed` counts the try against them,
-   * for a turn that threw; a provider outage or a shutdown does not use them up.
+   * for a turn that threw; a provider outage or a shutdown does not use them up. One the turn acted on goes back only
+   * with `failed`: any other turn that ended was saved, so the agent's own history says what it did.
    */
   release(options?: { failed?: boolean }): void
 }
@@ -266,13 +318,19 @@ function pendingStem(name: string): string {
  * Take a queue's messages for one turn without deleting them. Each is renamed to `.json.claimed` and deleted only
  * by `settle()`, once the turn has handled it; `release()` renames it back. A claimed file that no turn in this
  * process holds was left by a process that died mid-turn: it is read again and counted as a failed try. After
- * MAX_PENDING_FAILED_TRIES failed tries the message is set aside as `.json.failed`, so it cannot fail every later turn.
+ * MAX_PENDING_FAILED_TRIES failed tries the message is set aside as `.json.failed`, so it cannot fail every later turn,
+ * and the agent gets a note of what it said.
+ *
+ * Messages no turn has failed on are read together. One that was in a failed turn is read alone, when no new one waits,
+ * so it can neither spoil a good message's turn nor be set aside for a bad one's fault. `allTogether` is for a queue that
+ * one summary reads out to a friend: its messages are always read together, and it gets no note, which is for the agent.
  */
-export function claimPending(pendingDir: string): PendingClaim {
+export function claimPending(pendingDir: string, options: { allTogether?: boolean } = {}): PendingClaim {
   installExitHandlers()
   let held: HeldMessage[] = []
-  const releaseHeld = (failed: boolean): void => {
-    for (const entry of held) {
+  const releaseHeld = (failed: boolean, entries = held): void => {
+    held = held.filter((entry) => !entries.includes(entry))
+    for (const entry of entries) {
       const claim = heldClaims.get(entry.claimedPath)
       // Already put back by the exit hook.
       if (!claim) continue
@@ -283,7 +341,6 @@ export function claimPending(pendingDir: string): PendingClaim {
         emitNervesEvent({ level: "warn", event: "mind.pending_release_error", component: "mind", message: "could not put a claimed pending message back; the next turn reads it as left by a crash", meta: { pendingDir, error: errorMessage(error) } })
       }
     }
-    held = []
   }
   try {
     let entries: string[] = []
@@ -325,7 +382,7 @@ export function claimPending(pendingDir: string): PendingClaim {
           return false
         }
       }
-      let stored: PendingMessage & { failedTries?: number }
+      let stored: StoredMessage
       try {
         const parsed: unknown = JSON.parse(fs.readFileSync(claimedPath, "utf-8"))
         // Valid JSON that is not a message (null, a number, a list) is as unreadable as a torn file.
@@ -347,7 +404,23 @@ export function claimPending(pendingDir: string): PendingClaim {
       const { failedTries: earlierFailedTries, ...message } = stored
       const failedTries = (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
       if (failedTries >= MAX_PENDING_FAILED_TRIES) {
-        if (setAside()) emitNervesEvent({ level: "error", event: "mind.pending_message_failed", component: "mind", message: "set aside a pending message that no turn finished; it is kept as .json.failed", meta: { pendingDir, file: name, failedTries } })
+        // The note is written first, so a message is never out of sight with nobody told. A note that fails too gets none.
+        let notePath: string | null = null
+        if (!options.allTogether && !String(message.packetId).startsWith(SET_ASIDE_NOTE)) {
+          try {
+            notePath = queueSetAsideNote(pendingDir, `${stem}.json.failed`, message)
+          } catch (error) {
+            emitNervesEvent({ level: "warn", event: "mind.pending_set_aside_error", component: "mind", message: "could not write the note about a failed pending message; a later turn tries again", meta: { pendingDir, file: name, error: errorMessage(error) } })
+            continue
+          }
+        }
+        if (setAside()) {
+          emitNervesEvent({ level: "error", event: "mind.pending_message_failed", component: "mind", message: "set aside a pending message that no turn finished; it is kept as .json.failed", meta: { pendingDir, file: name, failedTries } })
+          if (notePath) names.push(path.basename(notePath))
+        } else if (notePath) {
+          // Still in the queue, so the next claim writes the note again: don't tell the agent once a turn.
+          fs.rmSync(notePath, { force: true })
+        }
         continue
       }
       if (leftByCrash) {
@@ -358,7 +431,13 @@ export function claimPending(pendingDir: string): PendingClaim {
         }
       }
       heldClaims.set(claimedPath, { unclaimedPath: path.join(pendingDir, `${stem}.json`), message, failedTries })
-      held.push({ claimedPath, stem, message, failedTries })
+      const { acted, ...plain } = message
+      held.push({ claimedPath, stem, message: acted ? { ...plain, content: `${ACTED_WARNING}\n\n${plain.content}` } : plain, failedTries })
+    }
+    if (!options.allTogether) {
+      const fresh = held.filter((entry) => entry.failedTries === 0)
+      const retried = held.filter((entry) => entry.failedTries > 0).sort((a, b) => a.failedTries - b.failedTries)
+      releaseHeld(false, fresh.length > 0 ? retried : retried.slice(1))
     }
     emitNervesEvent({ event: "mind.pending_claimed", component: "mind", message: "pending messages claimed for a turn", meta: { pendingDir, count: held.length } })
   } catch (error) {
@@ -366,18 +445,36 @@ export function claimPending(pendingDir: string): PendingClaim {
     throw error
   }
   const messages = held.map((entry) => entry.message)
+  let acted = false
+  const settle = (only?: PendingMessage[]): void => {
+    const done = only ? held.filter((entry) => only.includes(entry.message)) : held
+    held = held.filter((entry) => !done.includes(entry))
+    for (const entry of done) {
+      if (!heldClaims.delete(entry.claimedPath)) continue
+      deleteSettled(pendingDir, entry.claimedPath, entry.stem)
+    }
+  }
   return {
     messages,
-    settle(only) {
-      const done = only ? held.filter((entry) => only.includes(entry.message)) : held
-      held = held.filter((entry) => !done.includes(entry))
-      for (const entry of done) {
-        if (!heldClaims.delete(entry.claimedPath)) continue
-        deleteSettled(pendingDir, entry.claimedPath, entry.stem)
+    settle,
+    acting() {
+      acted = true
+      for (const entry of held) {
+        const claim = heldClaims.get(entry.claimedPath)
+        if (!claim) continue
+        claim.message = { ...claim.message, acted: true }
+        claim.acting = true
+        try {
+          writeJsonAtomicSync(entry.claimedPath, { ...claim.message, failedTries: claim.failedTries })
+        } catch {
+          // Without the mark a later turn could do it all again unwarned, so this message is not read again.
+          settle([entry.message])
+        }
       }
     },
-    release(options) {
-      releaseHeld(options?.failed === true)
+    release(result) {
+      if (acted && result?.failed !== true) settle()
+      else releaseHeld(result?.failed === true)
     },
   }
 }
@@ -433,7 +530,7 @@ export function holdNoticeForReturn(agentName: string, friendId: string, text: s
 
 /** Takes a friend's held notices for the one turn that summarises them; settle after the summary is delivered, release if not. */
 export function claimHeldNotices(agentName: string, friendId: string): PendingClaim {
-  return claimPending(getHeldNoticeDir(agentName, friendId))
+  return claimPending(getHeldNoticeDir(agentName, friendId), { allTogether: true })
 }
 
 /**

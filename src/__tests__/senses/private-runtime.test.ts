@@ -2435,6 +2435,48 @@ describe("private runtime", () => {
     expect(mockHandleInboundTurn.mock.calls[0][0].runAgentOptions.toolContext.relationshipAuthorization).toBeUndefined()
   })
 
+  it("wakes a guest's await as that guest, in a chat of its own, with none of what waits in the private one", async () => {
+    fs.mkdirSync(path.join(agentRoot, "awaiting"), { recursive: true })
+    fs.mkdirSync(path.join(agentRoot, "friends"), { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "friends", "maya.json"), JSON.stringify({ id: "maya", name: "Maya", trustLevel: "friend" }))
+    fs.writeFileSync(path.join(agentRoot, "awaiting", "tide.md"), "---\ncondition: high tide\ncadence: 10m\nalert: teams\nstatus: pending\nfiled_from: teams\nfiled_for_friend_id: maya\nfiled_from_key: c1\nrequest_id: null\n---\n\nLook it up.", "utf8")
+    mockLoadSession.mockReturnValue(null)
+    mockBuildSystem.mockClear()
+
+    await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName: "tide", now: () => new Date("2026-03-06T12:00:00.000Z") })
+
+    const own = path.join(agentRoot, "state", "guest-awaits", "maya", "tide")
+    expect(mockLoadSession).toHaveBeenCalledWith(`${own}.json`)
+    const input = mockHandleInboundTurn.mock.calls[0][0]
+    expect((await input.friendResolver.resolve()).friend).toMatchObject({ id: "maya", trustLevel: "friend" })
+    expect(input.pendingDir).toBe(`${own}.pending`)
+    expect(input.onPendingDrained([])).toEqual([])
+    expect(await input.sessionLoader.loadOrCreate()).toMatchObject({ sessionPath: `${own}.json` })
+    expect(mockBuildSystem.mock.calls.at(-1)![2].friend).toMatchObject({ id: "maya" })
+  })
+
+  it("tells the tick of an await that timed out what it was waiting for", async () => {
+    const done = path.join(agentRoot, "awaiting", ".done")
+    fs.mkdirSync(done, { recursive: true })
+    const write = (name: string, seen: string) => fs.writeFileSync(path.join(done, `${name}.md`), `---\ncondition: high tide\nstatus: expired\nfiled_for_friend_id: null\nlast_observation_at_expiry: ${seen}\n---\n`, "utf8")
+    write("tide", "still low")
+    write("tide-2", "null")
+    mockLoadSession.mockReturnValue(null)
+    for (const awaitName of ["tide", "tide-2"]) await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName, now: () => new Date("2026-03-06T12:00:00.000Z") })
+    const said = mockHandleInboundTurn.mock.calls.map((call: any) => String(call[0].messages[0].content))
+    expect(said[0]).toContain("it was waiting for: high tide\nlast seen: still low")
+    expect(said[1]).toContain("nothing was ever seen.\ni tell whoever asked, with surface.")
+    fs.mkdirSync(path.join(agentRoot, "friends"), { recursive: true })
+    for (const [id, trustLevel] of [["maya", "friend"], ["ari", "family"]]) {
+      fs.writeFileSync(path.join(agentRoot, "friends", `${id}.json`), JSON.stringify({ id, name: "Maya", trustLevel }))
+      fs.writeFileSync(path.join(done, `for-${id}.md`), `---\ncondition: high tide\nstatus: expired\nfiled_for_friend_id: ${id}\n---\n`, "utf8")
+      await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName: `for-${id}`, now: () => new Date("2026-03-06T12:00:00.000Z") })
+    }
+    const last = mockHandleInboundTurn.mock.calls.slice(-2).map((call: any) => String(call[0].messages[0].content))
+    expect(last[0]).toContain("i tell Maya (maya), who asked for it, with surface.")
+    expect(last[1]).toContain("i tell whoever asked (ari), with surface.")
+  })
+
   it("does not hand an await tick the shared session's last assistant text as its checkpoint (one await's verdict must not become another's)", async () => {
     const awaitingDir = path.join(agentRoot, "awaiting")
     fs.mkdirSync(awaitingDir, { recursive: true })
@@ -2806,7 +2848,7 @@ describe("private runtime", () => {
       ["a peer without a trusted delegation grant", { grant: false }, true, /no longer holds a delegation grant \(no_grant\)/u],
       ["a peer whose record names a different DID than the grant pins", { grant: "other-did" }, true, /no longer holds a delegation grant \(grant_did_mismatch\)/u],
       ["a peer whose only grant is the legacy one on its own record", { grant: false, delegationGrant: { scope: "principal_commands", grantedAt: "2026-10-02T00:00:00.000Z", source: "agent-written" } }, true, /no longer holds a delegation grant \(no_grant\)/u],
-      ["a peer that is no longer family", { trustLevel: "friend" }, true, /no longer holds a delegation grant \(not_family\)/u],
+      ["a peer that is no longer family", { trustLevel: "friend" }, true, /admission or profile is not active/u],
       ["a peer whose admission was revoked", { admissionState: "revoked" }, true, /admission or profile is not active/u],
       ["an agent with no resolvable owner", {}, false, /delegating owner cannot be resolved/u],
       ["an agent with two owners", {}, "second", /delegating owner cannot be resolved/u],

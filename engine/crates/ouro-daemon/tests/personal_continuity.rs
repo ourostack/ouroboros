@@ -151,6 +151,146 @@ impl Harness {
     }
 }
 
+#[test]
+fn an_unconfirmed_account_is_nobody_i_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    friend(
+        &h.root,
+        "unverified",
+        json!({
+            "id":"unverified", "name":"Pat", "trustLevel":"friend", "admissionState":"unverified"
+        }),
+    );
+    // The same words again in one chat still came from there; in another, from either.
+    for (key, chat) in [("1", "red"), ("2", "red"), ("3", "blue")] {
+        h.store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    idempotency_key: key,
+                    transport: "teams",
+                    payload: &json!({"friend_id":"unverified","params":{
+                        "transport":"teams","conversation_id":chat,
+                        "content_blocks":[{"kind":"text","text":"pack the atlas"}]
+                    }}),
+                },
+                NOW,
+            )
+            .unwrap();
+        let opened = h.ok(
+            "track_promise",
+            json!({"action":"open","friend":"Pat","words":"pack the atlas"}),
+        );
+        let source = h
+            .store
+            .record_source(KIND_OBLIGATIONS, opened["id"].as_str().unwrap())
+            .unwrap();
+        assert!(source.said_by.is_none());
+        assert_eq!(
+            source.place,
+            if chat == "red" {
+                ouro_arc::Place::Chat("teams:red".into())
+            } else {
+                ouro_arc::Place::Unknown
+            }
+        );
+    }
+}
+
+#[test]
+fn a_promise_in_my_own_words_belongs_to_the_chat_i_made_it_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let opened = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "send the plan"}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+    let chat = ouro_arc::Place::Chat("imessage:chat-jordan".into());
+    assert_eq!(source.place, chat);
+    assert_eq!(source.at_ms, Some(h.clock.now_ms()));
+    assert_eq!(source.said_by, None, "whom it is owed to didn't say it");
+}
+
+#[test]
+fn a_speaker_is_named_only_when_let_in_and_the_account_is_theirs_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let person = |id: &str, name: &str, state: &str| {
+        let account = json!([{"provider": "imessage", "externalId": "+15550123"}]);
+        let body = json!({"id": id, "name": name, "trustLevel": "friend",
+            "admissionState": state, "externalIds": account});
+        friend(&h.root, id, body);
+    };
+    let message = json!({"params": {
+        "transport": "imessage", "conversation_id": "home", "sender_external_id": "+15550123",
+        "content_blocks": [{"kind": "text", "text": "pack the atlas"}]
+    }});
+    let event = ouro_arc::InboundEvent {
+        idempotency_key: "one",
+        transport: "imessage",
+        payload: &message,
+    };
+    h.store.record_inbound(&event, NOW).unwrap();
+    let said_by = || {
+        let ask = json!({"action": "open", "friend": "Robin", "words": "pack the atlas"});
+        let opened = h.ok("track_promise", ask);
+        let id = opened["id"].as_str().unwrap();
+        let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("imessage:home".into()));
+        source.said_by
+    };
+    person("robin", "Robin", "unverified");
+    assert_eq!(said_by(), None);
+    person("robin", "Robin", "active");
+    assert_eq!(said_by().as_deref(), Some("robin"));
+    // Two people on one phone: it may have been either.
+    person("kim", "Kim", "active");
+    assert_eq!(said_by(), None);
+}
+
+#[test]
+fn a_quoted_promise_keeps_the_speaking_chat_across_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    h.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                idempotency_key: "teams:one",
+                transport: "teams",
+                payload: &json!({"friend_id":"friend-jordan","params":{
+                    "transport":"teams","conversation_id":"source:room","thread_id":"one",
+                    "transport_meta":{"tenant_id":"example-org"},
+                    "content_blocks":[{"kind":"text","text":"pack the atlas"}]
+                }}),
+            },
+            NOW - 1,
+        )
+        .unwrap();
+    let opened = h.ok(
+        "track_promise",
+        json!({"action":"open","friend":"Jordan","words":"pack the atlas"}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+    assert_eq!(
+        source.place,
+        ouro_arc::Place::Chat("teams:source:room#one".into())
+    );
+    assert_eq!(source.tenant.as_deref(), Some("example-org"));
+    assert_eq!(source.at_ms, Some(NOW - 1));
+    assert!(!opened.to_string().contains("source:room"));
+    assert_eq!(
+        h.ok("recall_memory", json!({"query":"example-org"}))["hit_count"],
+        0
+    );
+    ouro_arc::export_snapshots(&h.store, &h.root).unwrap();
+    let other = ArcStore::open(&dir.path().join("other.db")).unwrap();
+    ouro_arc::rebuild_from_snapshots(&h.root, &other).unwrap();
+    assert_eq!(other.record_source(KIND_OBLIGATIONS, id).unwrap(), source);
+}
+
 fn hit_cites(result: &Value) -> Vec<String> {
     result["hits"]
         .as_array()

@@ -20,7 +20,7 @@ use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
 use ouro_core::{CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust};
-use ouro_sense_host::transcribe::{Transcriber, voice_note_line};
+use ouro_sense_host::transcribe::{Transcriber, set_up_soon, voice_note_line};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -616,6 +616,10 @@ impl MessagesTools {
             if file["voice_note"] == true {
                 let heard = match (text(file, "heard"), path) {
                     (Some(heard), _) => Ok(heard.to_string()),
+                    (None, Some(_)) if !self.ear.ready() => {
+                        set_up_soon(Arc::clone(&self.ear));
+                        Err("this computer is getting what hears it, about 590 MB, once; read it again in a few minutes, and `ouro-v2 doctor` says how it is going".into())
+                    }
                     (None, Some(path)) => {
                         let _within = cancel.within(HEARING);
                         self.ear.transcribe(Path::new(path))
@@ -825,6 +829,22 @@ mod tests {
         }
     }
 
+    /// Can't hear until it is set up.
+    #[derive(Debug, Default)]
+    struct NewEar(std::sync::atomic::AtomicBool);
+    impl Transcriber for NewEar {
+        fn transcribe(&self, audio: &Path) -> Result<String, String> {
+            Ear.transcribe(audio)
+        }
+        fn ready(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn set_up(&self) -> Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     /// A Mac whose `imsg` gives `answers` by method; `asked` keeps what it was asked.
     struct Mac {
         dir: tempfile::TempDir,
@@ -946,6 +966,27 @@ mod tests {
             mac.asked.lock().unwrap()[1]["params"],
             json!({"chat_id": 7, "limit": 3, "attachments": true, "end": "2026-12-22T10:00:00Z"})
         );
+    }
+
+    #[test]
+    fn a_saved_voice_note_is_not_waited_for_while_what_hears_it_is_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.caf");
+        std::fs::write(&path, "see you at six").unwrap();
+        let found = json!({"head": "", "attachments": [{"line": "note", "path": path, "voice_note": true}]});
+        let mut tools = busy_mac().tools();
+        tools.ear = Arc::new(NewEar::default());
+        let read = || {
+            let said = tools.list_files(&found.to_string(), &CancelToken::new());
+            said.unwrap()
+        };
+        let first = read();
+        assert!(first.contains("read it again in a few minutes"), "{first}");
+        let start = std::time::Instant::now();
+        while !tools.ear.ready() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(read().ends_with("see you at six"));
     }
 
     #[test]

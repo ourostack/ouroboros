@@ -1246,7 +1246,11 @@ fn files_join_the_running_turn_with_their_content_and_the_text_after_them() {
 
 /// Hears "call me back", once the test puts it online. Until then setting it up fails.
 #[derive(Debug, Default)]
-struct NewEar(AtomicBool);
+struct NewEar {
+    online: AtomicBool,
+    begun: bool,
+    tries: std::sync::atomic::AtomicUsize,
+}
 
 impl ouro_sense_host::transcribe::Transcriber for NewEar {
     fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
@@ -1255,18 +1259,50 @@ impl ouro_sense_host::transcribe::Transcriber for NewEar {
     }
 
     fn ready(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.online.load(Ordering::SeqCst)
+    }
+
+    fn begun(&self) -> bool {
+        self.begun
     }
 
     fn set_up(&self) -> Result<(), String> {
+        self.tries.fetch_add(1, Ordering::SeqCst);
         self.ready().then_some(()).ok_or("no network".into())
+    }
+}
+
+#[test]
+fn a_start_gets_what_hears_only_to_finish_an_earlier_download() {
+    for begun in [false, true] {
+        let ear = Arc::new(NewEar {
+            begun,
+            ..NewEar::default()
+        });
+        let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text("ok".into())), |c| {
+            c.media.transcriber = Some(ear.clone())
+        });
+        rig.host.get_ready_for_files();
+        if begun {
+            wait_for("the first try to fail", || {
+                !host_events(&rig, "files_not_ready").is_empty()
+            });
+        }
+        let (client, _rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("hello", "hello")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(ear.tries.load(Ordering::SeqCst) > 0, begun);
+        client.shutdown();
     }
 }
 
 #[test]
 fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follows() {
     let (ear, texts) = (
-        Arc::new(NewEar::default()),
+        Arc::new(NewEar {
+            begun: true,
+            ..NewEar::default()
+        }),
         Arc::new(Mutex::new(Vec::<String>::new())),
     );
     let (t, hears) = (texts.clone(), ear.clone());
@@ -1301,7 +1337,7 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     );
 
     // However many tries it takes, the transcript comes once.
-    ear.0.store(true, Ordering::SeqCst);
+    ear.online.store(true, Ordering::SeqCst);
     wait_for("the transcript's turn", || texts.lock().unwrap().len() == 3);
     assert!(rig.host.wait_idle(T));
     let late = texts.lock().unwrap()[2].clone();

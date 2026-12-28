@@ -64,7 +64,7 @@ import type { StructuredOutput } from "../heart/structured-output"
 import { readFlightRecorderResume, recordFlightRecorderEvent } from "../arc/flight-recorder"
 import { refreshContextLossSentinel } from "../heart/context-loss-sentinel"
 import { projectCareEvidence, type CareRecord } from "../arc/cares"
-import { withTurnExecutionLease } from "../heart/turn-execution-lease"
+import { JobCrashedError, withTurnExecutionLease } from "../heart/turn-execution-lease"
 import { beginTurnInFlight, isWatchedSense, watchTurnCallbacks } from "./turn-watch"
 import { parseLinkCode, redeemLinkCode } from "../mind/friend-link-codes"
 import { appendGatedObserve, askReplyGate, readReplyGateConfig, type ReplyGateVerdict } from "./reply-gate"
@@ -661,8 +661,8 @@ async function resolveMaxAutoContinuations(): Promise<number> {
 }
 
 async function hasNewPendingWork(pendingDir: string): Promise<boolean> {
-  const { hasPendingMessages } = await import("../mind/pending")
-  return hasPendingMessages(pendingDir)
+  const { hasNewMessages } = await import("../mind/pending")
+  return hasNewMessages(pendingDir)
 }
 
 function prependTurnSections(
@@ -1270,9 +1270,9 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // Expired messages were archived just now; reading them again next turn would archive them again.
   const expiredPending = sessionPending.filter((message) => !pending.includes(message))
   if (expiredPending.length > 0) pendingClaim?.settle(expiredPending)
-  // A turn whose tool call reaches its handler may act on its pending messages, so they are settled just before it
-  // runs: a retry in this process or after a crash or shutdown must not read them again and repeat what the tool
-  // did. A call refused before its handler, or a find_tools lookup, has done nothing, so it settles nothing.
+  // A turn whose tool call reaches its handler may act on its pending messages, so they are marked just before it runs:
+  // if the turn dies, the next one is told that part may be done. A call refused before its handler, or a find_tools
+  // lookup, has done nothing, so it marks nothing.
   const turnCallbacks: ChannelCallbacks = pendingClaim
     ? {
       ...input.callbacks,
@@ -1282,7 +1282,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
         const finish = (): void => {
           if (!turnActed) {
             turnActed = true
-            pendingClaim?.settle()
+            pendingClaim?.acting()
           }
         }
         if (noted instanceof Promise) return noted.then(finish)
@@ -1626,6 +1626,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     ...(result.errorClassification ? { errorCode: result.errorClassification } : {}),
   }))
 
+  // Stopped for its own stray error: end as if the process had died. Saving the turn would put the message that caused it
+  // into the agent's history, and every later turn would read it again.
+  if (result.outcome === "aborted" && input.signal?.reason instanceof JobCrashedError) throw input.signal.reason
+
   // The turn reached its end: once postTurn has run, its pending messages are handled. A turn that errored, was
   // aborted or was superseded (a provider outage, a shutdown, a newer message) never got to them unless it acted.
   const turnFinished = result.outcome !== "errored" && result.outcome !== "aborted" && result.outcome !== "superseded"
@@ -1828,7 +1832,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   } finally {
     // Pending messages a turn did not handle go back for the next turn. Only a throw counts against them: a provider
     // error fails the whole turn, whatever the batch holds, and must not use up every message in it.
-    // After the first tool start the claim holds nothing, so this is a no-op.
+    // Once a tool has started, only a throw puts them back, marked; any other ending was saved, so they are done.
     pendingClaim?.release({ failed: turnThrew })
     if (!(handedOffHeldNotices && !turnThrew)) heldNoticeClaim?.release()
     // Step 6b: Post-turn sync (opt-in). The commit is synchronous, so the

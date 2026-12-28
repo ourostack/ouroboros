@@ -30,7 +30,7 @@ use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
 };
-use ouro_sense_host::transcribe::Whisper;
+pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -706,11 +706,11 @@ pub fn ensure_sense_token(
     Ok((path, token))
 }
 
-/// Hears voice notes with whisper.cpp, its model kept where v1 kept it
-/// (`<bundle>/state/tools/whisper-cpp/models`); one in `~/.agentstate` also serves.
+/// Keep using either v1 location, but put new models beside this computer's shared tools.
 pub fn voice_note_transcriber(state: &Path) -> Whisper {
     let mut models = vec![state.join("tools/whisper-cpp/models")];
     models.extend(std::env::home_dir().map(|h| h.join(".agentstate/tools/whisper-cpp/models")));
+    models.extend(ouro_core::tools::folder().map(|d| d.join("whisper-cpp/models")));
     Whisper::new(models)
 }
 

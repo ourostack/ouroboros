@@ -39,6 +39,7 @@ import {
   type CrossChatDeliveryResult,
   type CrossChatDirectDeliveryResult,
 } from "../heart/cross-chat-delivery";
+import { isGuest, passedOnFrom } from "./guest-tools";
 import type { ToolContext, ToolDefinition, VoiceCallAudioRequest } from "./tools-base";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
@@ -675,7 +676,7 @@ export const sessionToolDefinitions: ToolDefinition[] = [
       let friendId = args.friendId
       const channel = args.channel
       const key = args.key || "session"
-      const content = args.content
+      let content = args.content
       const voiceInitialAudio = channel === "voice" ? parseVoiceInitialAudio(args) : undefined
       const now = Date.now()
       const agentName = getAgentName()
@@ -717,6 +718,9 @@ export const sessionToolDefinitions: ToolDefinition[] = [
         }
       }
       /* v8 ignore stop */
+
+      const guest = ctx?.context?.friend
+      if (guest && isGuest(guest) && friendId !== guest.id) content = passedOnFrom(guest, content)
 
       // Self-routing: messages to "self" always go to the private-runtime pending dir,
       // regardless of the channel or key the agent specified.

@@ -66,6 +66,8 @@ describe("guardMcpArgs", () => {
   it("keeps a reminder filed for a replay identity a rehearsal when it fires, open or closed, and leaves the household's alone", () => {
     fs.mkdirSync(path.join(root, "awaiting", ".done"), { recursive: true })
     const file = (name: string, friendId: string) => fs.writeFileSync(path.join(root, "awaiting", `${name}.md`), `---\ncondition: look again\ncadence: 1d\nalert: a2a\nmode: full\nmax_age: null\nstatus: pending\ncreated_at: 2026-12-24T19:36:26.000Z\nfiled_from: a2a\nfiled_for_friend_id: ${friendId}\nfiled_from_key: k\n---\n\nlook again\n`)
+    fs.mkdirSync(path.join(root, "friends"), { recursive: true })
+    fs.writeFileSync(path.join(root, "friends", "ari.json"), JSON.stringify({ id: "ari", trustLevel: "family" }))
     file("rehearsal", "replay-1"); file(".done/closed", "replay-1"); file("household", "ari")
     // The reminder's turn runs as the agent itself, so there is no friend in its context.
     const tick = (autonomousAwaitName: string, toolName = "media_blocklist_stalled") => guardMcpArgs({ toolName, declaresDryRun: toolName === "media_diagnose_and_fix", args: {}, ctx: { signin: async () => undefined, agentRoot: root, autonomousAwaitName } as any })

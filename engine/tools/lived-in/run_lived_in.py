@@ -82,7 +82,9 @@ PROVIDER_TOKEN = "lived-in-synthetic-token"
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
 # How long a process gets to start inside a scenario.
-START_SECONDS = 30.0
+# 60 s: ouroboros-host-ouroboros-3953 on 2026-12-27 (ouroboros#3787), as long as `ouro-v2 up` waits
+# (`UP_ANSWERS`), since a daemon now gives a slow Desk 45 s; derived.
+START_SECONDS = 60.0
 # How long each binary gets for its first start, before any scenario runs (see `warm_up`).
 FIRST_START_SECONDS = 120.0
 # How long one try at downloading Desk gets, and how many there are, before any scenario runs (see
@@ -113,8 +115,6 @@ SCREENSHOT_NAME = "train-times.png"
 # The harness's per-turn evidence block, which opens a user turn's text (`ouro_mind::prompt`).
 TURN_CONTEXT_OPEN = '<turn_context source="harness" scope="current_turn"'
 TURN_CONTEXT_CLOSE = "</turn_context>"
-# The evidence is stamped to the second, so turns this far apart carry different evidence.
-TURN_CONTEXT_TICK_SECONDS = 1.1
 # `ouro-v2 doctor --json`'s counts-only runtime scorecard (`data.self_healing`).
 SELF_HEALING_SCHEMA = "ouro.self_healing.v1"
 # Its only text: its schema, its state-db word and its breach codes. Everything else is a count.
@@ -3218,24 +3218,68 @@ def scenario_i(ctx: Context) -> ScenarioResult:
     return r
 
 
+def _train_world(label: str, ctx: Context) -> World:
+    # Carry the run settings, not a shared Desk preload. J and L supply their own pinned copy.
+    isolated = Context(ctx.bin_dir, ctx.keep_artifacts, ctx.edit_stall_s, ctx.artifacts_dir)
+    return World(label, isolated)
+
+
+def _with_train_skills(w: World) -> None:
+    """Desk and a named plugin, synthetic copies at the pin this build reads, never a live fetch."""
+    pin = json.loads((ENGINE_DIR / "crates/ouro-daemon/desk.lock.json").read_text())
+    release = w.home / ".cache/ouroboros/desk-v2" / pin["commit"]
+    for plugin, name, description in (
+            ("desk", "add-workspace-mcp", "Add an MCP server to a workspace."),
+            ("rail", "train-times", "Look up a train's platform and departure.")):
+        folder = release / plugin / "skills" / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {description}\n---\n{description}\n", encoding="utf-8")
+    desk = release / "desk"
+    (desk / ".ouro-desk.json").write_text(json.dumps({"tree": pin["tree"]}))
+    (desk / "mcp").mkdir()
+    (desk / "mcp/bootstrap.cjs").write_text("""\
+require("readline").createInterface({input: process.stdin}).on("line", line => {
+  const {id, method, params} = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === "initialize"
+    ? {protocolVersion: params.protocolVersion, capabilities: {tools: {}},
+       serverInfo: {name: "desk", version: "1"}}
+    : {tools: []};
+  console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
+});
+""", encoding="utf-8")
+    w.set_agent_setting("plugins", ["rail"])
+
+
+def _check_first_request_skills(r: ScenarioResult, requests: List[ModelRequest]) -> None:
+    # Equal prompts aren't enough: both could be missing the very skill the friend needs.
+    system = requests[0].system_text() if requests else ""
+    expected = ("add-workspace-mcp", "skill-management", "train-times")
+    missing = [name for name in expected if f"\n- {name}: " not in system]
+    r.check("first_request_has_skills", not missing,
+            "the first request lists Desk, built-in and rail skills" if not missing
+            else f"the first request lacked: {', '.join(missing)}")
+
+
 def scenario_j(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("J", TITLES["J"])
     m1, a1 = "Which platform does the 8:15 train leave from?", "The 8:15 leaves from platform 4."
     m2, a2 = "Is it running on time today?", "Yes, the 8:15 is running on time today."
-    with World("J", ctx) as w:
+    with _train_world("J", ctx) as w:
+        _with_train_skills(w)
         w.model.add_rule("platform", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("on-time", when_user_ends_with(m2), Reply(text=a2))
         w.start()
         w.deliver("li-j-1", m1)
         ok1 = w.wait_reply("li-j-1", a1)
+        _check_first_request_skills(r, w.model.requests_where(when_user_ends_with(m1)))
         w.wait_turn_settled(imessage_turn_key("li-j-1"))
-        # The evidence is stamped to the second, so the next turn's evidence is different.
-        time.sleep(TURN_CONTEXT_TICK_SECONDS)
         w.deliver("li-j-2", m2)
         ok2 = w.wait_reply("li-j-2", a2)
         asked1 = w.model.requests_where(when_user_ends_with(m1))
         asked2 = w.model.requests_where(when_user_ends_with(m2))
-        first = asked1[-1] if asked1 else ModelRequest(0, "", {}, {})
+        first = asked1[0] if asked1 else ModelRequest(0, "", {}, {})
         second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
         system1, system2 = first.sent_system(), second.sent_system()
         # What the system prompt says (the bytes above are JSON, with every quote escaped).
@@ -3490,16 +3534,15 @@ def scenario_l(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("L", TITLES["L"])
     m1, a1 = "Which platform does the 7:40 to the coast leave from?", "Platform 2, on time."
     m2, a2 = "And the 9:10 back?", "Platform 5 for the 9:10 back."
-    with World("L", ctx) as w:
-        # A Desk that downloads slowly joins between the two turns, and brings its skills into a
-        # prompt that should differ only by the edit.
-        w.set_agent_setting("desk", False)
+    with _train_world("L", ctx) as w:
+        _with_train_skills(w)
         w.model.add_rule("out", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("back", when_user_ends_with(m2), Reply(text=a2))
         w.start()
         pid = w.daemon.pid if w.daemon else None
         w.deliver("li-l-1", m1)
         ok1 = w.wait_reply("li-l-1", a1)
+        _check_first_request_skills(r, w.model.requests_where(when_user_ends_with(m1)))
         w.wait_turn_settled(imessage_turn_key("li-l-1"))
         # While the agent runs, the owner adds a line to TACIT.md and writes a hooks.json.
         tacit = w.bundle / "psyche" / "TACIT.md"
@@ -3521,7 +3564,7 @@ def scenario_l(ctx: Context) -> ScenarioResult:
             and (w.descriptor() or {}).get("pid") == pid
         asked1 = w.model.requests_where(when_user_ends_with(m1))
         asked2 = w.model.requests_where(when_user_ends_with(m2))
-        first = asked1[-1] if asked1 else ModelRequest(0, "", {}, {})
+        first = asked1[0] if asked1 else ModelRequest(0, "", {}, {})
         second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
         says1, says2 = first.system_text(), second.system_text()
         old, new, line = before.strip(), (before + TACIT_EDIT).strip(), TACIT_EDIT.strip()

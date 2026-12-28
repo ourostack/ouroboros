@@ -14,7 +14,7 @@
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ToolContext } from "./tools-base"
-import { tickedReplayFriend } from "./tools-awaiting"
+import { tickedReplayFriend } from "../heart/awaiting/await-files"
 import { getAgentRoot } from "../heart/identity"
 import { hasRelationshipRole } from "../heart/product/active"
 

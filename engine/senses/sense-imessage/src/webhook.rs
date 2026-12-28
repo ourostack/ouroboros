@@ -1,12 +1,16 @@
 //! Authenticated BlueBubbles webhook processor: verifies shared secret in constant time,
 //! deduplicates deliveries, stages attachments safely to disk, and forwards `InboundParams`.
 
-use crate::api::{BlueBubblesApi, ChatInfo, verdict_of};
+use crate::api::{BlueBubblesApi, ChatInfo, answered, verdict_of};
 use crate::event::{AttachmentDescriptor, ParsedEvent, parse_webhook_event};
+use crate::late_files::LateFiles;
 use crate::outbound::lock;
 use ouro_sense_sdk::media;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{ClientError, InboundAck, InboundParams, SenseClient, now_ms};
+use ouro_sense_sdk::{
+    AttachmentRef, ClientError, ContentBlock, InboundAck, InboundParams, RpcError, SenseClient,
+    code, now_ms,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -105,6 +109,7 @@ pub struct Webhook {
     pub(crate) telemetry: Arc<dyn TelemetrySink>,
     seen: Mutex<DedupeRing>,
     chats: Mutex<HashMap<String, (u64, ChatInfo)>>,
+    late: LateFiles,
 }
 
 impl Webhook {
@@ -114,11 +119,16 @@ impl Webhook {
         sink: Arc<dyn InboundSink>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
+        let late = LateFiles::open(
+            cfg.staging_dir.join("late-files.json"),
+            Arc::clone(&telemetry),
+        );
         Self {
             cfg,
             api,
             sink,
             telemetry,
+            late,
             seen: Mutex::new(DedupeRing::new(4096)),
             chats: Mutex::default(),
         }
@@ -218,57 +228,25 @@ impl Webhook {
         if lock(&self.seen).contains(&params.idempotency_key) {
             return Reply::text(200, "duplicate");
         }
+        let mut late = Vec::new();
+        // The files this message brings, or tells of as lost.
+        let mut settled = Vec::new();
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();
             let mut errors = Vec::new();
-            if let Err(e) = std::fs::create_dir_all(&self.cfg.staging_dir) {
-                errors.push(serde_json::json!({
-                    "reason": format!("staging dir failed: {}", e.kind()),
-                }));
-            } else {
-                for (desc, mut slot) in pending_attachments.iter().zip(params.attachments.drain(..))
-                {
-                    match self
-                        .api
-                        .download_attachment(&desc.guid, self.cfg.max_attachment_bytes)
-                    {
-                        Ok(bytes) => {
-                            let mime = resolve_mime(&desc.mime, desc.name.as_deref(), &bytes);
-                            let name = media::name_for_type(
-                                desc.name.as_deref().unwrap_or_default(),
-                                &mime,
-                            );
-                            let path = self
-                                .cfg
-                                .staging_dir
-                                .join(sanitize_filename(&desc.guid, &name));
-                            // Renamed into place: the host may be reading an earlier copy.
-                            let part = path.with_extension(format!("{:?}", thread::current().id()));
-                            let written = std::fs::write(&part, &bytes)
-                                .and_then(|()| std::fs::rename(&part, &path));
-                            match written {
-                                Ok(()) => {
-                                    slot.mime = mime;
-                                    slot.name = Some(name);
-                                    slot.bytes = bytes.len() as u64;
-                                    slot.path = Some(path.to_string_lossy().into_owned());
-                                    staged.push(slot);
-                                }
-                                Err(e) => {
-                                    errors.push(serde_json::json!({
-                                        "guid": desc.guid,
-                                        "name": desc.name,
-                                        "reason": format!("staging write failed: {}", e.kind()),
-                                    }));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            errors.push(serde_json::json!({
-                                "guid": desc.guid,
-                                "name": desc.name,
-                                "reason": e.message,
-                            }));
+            for (desc, slot) in pending_attachments.iter().zip(params.attachments.drain(..)) {
+                match self.stage(desc, slot.clone()) {
+                    Ok(file) => {
+                        staged.push(file);
+                        settled.push(desc.guid.as_str());
+                    }
+                    Err(e) => {
+                        let follows = e.code == code::RETRYABLE;
+                        errors.push(lost(desc, &e.message, follows));
+                        if follows {
+                            late.push((desc.clone(), slot));
+                        } else {
+                            settled.push(desc.guid.as_str());
                         }
                     }
                 }
@@ -282,21 +260,34 @@ impl Webhook {
                         Level::Warn,
                         now_ms(),
                     )
-                    .attr("count", errors.len()),
+                    .attr("count", errors.len())
+                    .attr("asking_again", late.len()),
                 );
-                if let Some(meta) = params.transport_meta.as_object_mut() {
-                    meta.insert("attachment_errors".into(), Value::Array(errors));
-                }
+                set_errors(&mut params, errors);
                 if params.content_blocks.is_empty() && params.attachments.is_empty() {
+                    let text = match late.is_empty() {
+                        true => "[attachment could not be fetched]",
+                        false => "[a file that is still on its way]",
+                    };
                     params
                         .content_blocks
-                        .push(ouro_sense_sdk::ContentBlock::Text {
-                            text: "[attachment could not be fetched]".into(),
-                        });
+                        .push(ContentBlock::Text { text: text.into() });
                 }
             }
         }
-        match self.sink.send_inbound(&params) {
+        // Booked before the message goes, so a crash in between loses no file. One the host may not
+        // have got comes again, and its files wait for it.
+        let booked =
+            (!pending_attachments.is_empty()).then(|| self.late.book(&params, late, now_ms()));
+        let outcome = self.sink.send_inbound(&params);
+        if let (Some(booked), Ok(ack)) = (booked, &outcome) {
+            let guids: Vec<&str> = pending_attachments
+                .iter()
+                .map(|d| d.guid.as_str())
+                .collect();
+            booked.settle(ack, &guids, &settled);
+        }
+        match outcome {
             Ok(ack) => {
                 lock(&self.seen).insert(&params.idempotency_key);
                 self.api.send_health().record_received(params.sent_at);
@@ -319,6 +310,67 @@ impl Webhook {
 }
 
 impl Webhook {
+    /// Asks again for the late file due next by `now`, and says whether there was one. A file that
+    /// came starts a turn of its own, or joins the one running. One that never will is told, so
+    /// the person hears of it.
+    pub fn fetch_late(&self, now: u64) -> bool {
+        let Some(file) = self.late.next_due(now) else {
+            return false;
+        };
+        let mut params = file.params.clone();
+        let text = match self.stage(&file.desc, file.slot.clone()) {
+            Ok(staged) => {
+                params.attachments = vec![staged];
+                "[the file from their earlier message, here now]"
+            }
+            // Only BlueBubbles can say a file is missing: one that can't be reached says nothing.
+            Err(e) if e.code == code::RETRYABLE && !(answered(&e) && self.late.refused(&file)) => {
+                return true;
+            }
+            Err(e) => {
+                set_errors(&mut params, vec![lost(&file.desc, &e.message, false)]);
+                "[the file from their earlier message never came; tell them, so they can send it again]"
+            }
+        };
+        params.content_blocks = vec![ContentBlock::Text { text: text.into() }];
+        self.late.send(&params.idempotency_key, || {
+            self.sink.send_inbound(&params).is_ok()
+        });
+        true
+    }
+
+    /// Fetches one file into the staging folder. A `RETRYABLE` error may pass: BlueBubbles answers
+    /// HTTP 500 for a file Messages is still downloading.
+    fn stage(
+        &self,
+        desc: &AttachmentDescriptor,
+        mut slot: AttachmentRef,
+    ) -> Result<AttachmentRef, RpcError> {
+        let failed = |what: &str, e: std::io::Error| {
+            RpcError::new(code::TERMINAL, format!("{what} failed: {}", e.kind()))
+        };
+        std::fs::create_dir_all(&self.cfg.staging_dir).map_err(|e| failed("staging dir", e))?;
+        let bytes = self
+            .api
+            .download_attachment(&desc.guid, self.cfg.max_attachment_bytes)?;
+        let mime = resolve_mime(&desc.mime, desc.name.as_deref(), &bytes);
+        let name = media::name_for_type(desc.name.as_deref().unwrap_or_default(), &mime);
+        let path = self
+            .cfg
+            .staging_dir
+            .join(sanitize_filename(&desc.guid, &name));
+        // Renamed into place: the host may be reading an earlier copy.
+        let part = path.with_extension(format!("{:?}", thread::current().id()));
+        std::fs::write(&part, &bytes)
+            .and_then(|()| std::fs::rename(&part, &path))
+            .map_err(|e| failed("staging write", e))?;
+        slot.mime = mime;
+        slot.name = Some(name);
+        slot.bytes = bytes.len() as u64;
+        slot.path = Some(path.to_string_lossy().into_owned());
+        Ok(slot)
+    }
+
     /// Fetches what BlueBubbles leaves out of a webhook: an app message's archive, and the chat
     /// of an `updated-message`, without which an edit has nowhere to go. Fails open: the agent
     /// is told the app message couldn't be read, and the edit is logged as unreadable.
@@ -426,6 +478,18 @@ impl Webhook {
                 None
             }
         }
+    }
+}
+
+/// How the host is told of a file that isn't here. `follows`: it is still being asked for, and
+/// comes, or is given up, in a message of its own.
+fn lost(desc: &AttachmentDescriptor, reason: &str, follows: bool) -> Value {
+    json!({"guid": desc.guid, "name": desc.name, "reason": reason, "follows": follows})
+}
+
+fn set_errors(params: &mut InboundParams, errors: Vec<Value>) {
+    if let Some(meta) = params.transport_meta.as_object_mut() {
+        meta.insert("attachment_errors".into(), Value::Array(errors));
     }
 }
 

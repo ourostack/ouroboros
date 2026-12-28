@@ -4,6 +4,7 @@
 //! and peers the copies answer see, in the cases where they get two answers too (engine README,
 //! "One answer per message").
 
+use crate::copy_repos::{git, init_bundle, init_remote};
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -45,7 +46,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -53,16 +54,6 @@ use zeroize::Zeroizing;
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 const T0: u64 = 1_800_000_000_000;
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
 
 /// Answers every turn in words of its own, as two real models never word one answer alike, and
 /// remembers what each was asked.
@@ -175,11 +166,17 @@ impl SenseHandler for Phone {
     }
 }
 
-struct Wire(Host);
+struct Wire(Host, Option<Overlap>);
 
 impl Connector for Wire {
     fn connect(&self) -> std::io::Result<Connection> {
-        let (client, host_end) = duplex();
+        let (client, mut host_end) = duplex();
+        if let Some(overlap) = &self.1 {
+            host_end.writer = Box::new(AnswerWriter {
+                inner: host_end.writer,
+                overlap: overlap.clone(),
+            });
+        }
         let host = self.0.clone();
         std::thread::spawn(move || host.serve_connection(host_end));
         Ok(client)
@@ -189,6 +186,7 @@ impl Connector for Wire {
 struct World {
     dir: tempfile::TempDir,
     clock: Arc<ManualClock>,
+    overlap: Option<Overlap>,
     chat: Chat,
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The tool call the next model call on any copy makes; it takes it.
@@ -218,6 +216,7 @@ impl World {
         let world = Self {
             dir: tempfile::tempdir().unwrap(),
             clock: Arc::new(ManualClock::new(T0)),
+            overlap: None,
             chat: Arc::default(),
             hang: Arc::default(),
             tool: Arc::default(),
@@ -225,11 +224,7 @@ impl World {
             ticks: Mutex::default(),
             vault: None,
         };
-        std::fs::create_dir(world.dir.path().join("remote.git")).unwrap();
-        git(
-            &world.dir.path().join("remote.git"),
-            &["init", "-q", "--bare"],
-        );
+        init_remote(world.dir.path());
         for machine in ["mini", "studio"] {
             world.bundle(machine);
         }
@@ -275,7 +270,6 @@ impl World {
             "---\ntitle: Pulse\ninterval: 1h\nstatus: active\n---\nTake the pulse.\n",
         )
         .unwrap();
-        let remote = self.dir.path().join("remote.git");
         // As a second copy is set up: with the first one's key.
         std::fs::create_dir(root.join("state")).unwrap();
         std::fs::write(
@@ -283,11 +277,7 @@ impl World {
             format!("{}=", "A".repeat(43)),
         )
         .unwrap();
-        git(&root, &["init", "-q"]);
-        git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
+        init_bundle(&root, self.dir.path());
     }
 
     fn start(&self, machine: &'static str) -> Copy {
@@ -375,7 +365,7 @@ impl World {
         let (_, token) = ensure_sense_token(&self.root(machine), "imessage").unwrap();
         let sense = SenseClient::start(
             ClientConfig::new("imessage", &token, Capabilities::default()),
-            Arc::new(Wire(host.clone())),
+            Arc::new(Wire(host.clone(), None)),
             Arc::new(Phone {
                 sent: Arc::clone(sent),
                 chat: Arc::clone(&self.chat),
@@ -581,6 +571,74 @@ impl Copy {
 
 fn total(copies: &[&Copy], what: &str) -> usize {
     copies.iter().map(|c| c.asked(what)).sum()
+}
+
+#[test]
+fn a_job_handed_off_keeps_its_place() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let due = T0 + 90 * MINUTE;
+    let mut task =
+        (a.store).wake_task("atlas".into(), "atlas".into(), "pack".into(), "friend", due);
+    task.created_by_session = Some("scheduled:parent".into());
+    task.target_sense = Some("imessage".into());
+    task.target_conversation_id = Some("destination".into());
+    let source = ouro_arc::Source::session("teams:room#thread", Some(T0));
+    a.store.create_scheduled_task_from(&task, &source).unwrap();
+    // One from before places were kept, which nobody makes one up for.
+    a.remind("from-before", due);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let copied = b.store.get_scheduled_task("atlas").unwrap().unwrap().body;
+    assert_eq!(copied.created_by_session, task.created_by_session);
+    assert_eq!(copied.target_conversation_id, task.target_conversation_id);
+    let place = |c: &Copy, id: &str| c.store.record_source("scheduled_tasks", id).unwrap();
+    assert_eq!(place(&b, "atlas"), source);
+
+    // `studio` lost it, and a third copy has the task from a build that doesn't pass places on.
+    let gone = b.store.list("record_sources").unwrap();
+    assert_eq!(gone.len(), 1);
+    b.store
+        .delete_record("record_sources", &gone[0].id, gone[0].generation)
+        .unwrap();
+    w.bundle("laptop");
+    let c = w.start("laptop");
+    c.store.create_scheduled_task(&task).unwrap();
+    for copy in [&b, &c] {
+        assert_eq!(place(copy, "atlas"), ouro_arc::Source::default());
+    }
+    // Whoever hears from the first copy has it again.
+    w.pass(2 * MINUTE, &[&a, &b, &c]);
+    for copy in [&a, &b, &c] {
+        assert_eq!(place(copy, "atlas"), source, "{}", copy.machine);
+        let before = place(copy, "from-before");
+        assert_eq!(before, ouro_arc::Source::default(), "{}", copy.machine);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
+    let w = World::new();
+    let a = w.start("mini");
+    let remind = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
+    let watch = json!({"command": "sleep 1", "wake_on": "exit", "prompt": "It is done."});
+    let remind = tool_on(&a, "schedule_task", remind).unwrap();
+    let watch = tool_on(&a, "shell", watch).unwrap();
+    let id = watch["watch_id"].clone();
+    for (kind, id) in [
+        ("scheduled_tasks", &remind["task"]["id"]),
+        ("scheduled_tasks", &id),
+        ("job_monitors", &id),
+    ] {
+        let source = a.store.record_source(kind, id.as_str().unwrap()).unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("cli".into()), "{kind}");
+        assert_eq!(source.machine.as_deref(), Some("mini"));
+        assert!(source.at_ms.is_some());
+    }
+    let list = tool_on(&a, "list_scheduled_tasks", json!({})).unwrap();
+    for shown in [remind, watch, list] {
+        assert!(!shown.to_string().contains("said_by"), "{shown}");
+    }
 }
 
 #[test]
@@ -1959,34 +2017,100 @@ const BOT: &str = "28:twin-bot";
 /// Where peers reach the agent.
 const ORIGIN: &str = "https://twin.example";
 
-/// Holds each delivery that reaches it until a second one is on its way too, and remembers
-/// whether two ever were: proof that two copies were answering at the same moment, not just in
-/// the same stretch of the copies' clock. Off until a test turns it on.
-#[derive(Default)]
-struct Overlap {
-    on: AtomicBool,
-    waiting: Mutex<usize>,
-    both: Condvar,
-    met: AtomicBool,
+#[derive(Debug, PartialEq, Eq)]
+enum AnswerAt {
+    TeamsHost,
+    A2aHost,
+    TeamsChat,
+    A2aPeer,
 }
 
-impl Overlap {
-    fn hold(&self) {
-        if !self.on.load(SeqCst) {
-            return;
+// 30 s: #4057 worker, 2026-12-27, reuse the copies' idle watchdog for a missing answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(30);
+type HeldAnswer = (AnswerAt, mpsc::Sender<()>);
+type Overlap = mpsc::Sender<HeldAnswer>;
+
+/// Dropping the test's release handles and receiver on failure also frees late senders.
+fn hold(overlap: &Overlap, at: AnswerAt) {
+    let (release, wait) = mpsc::channel();
+    if overlap.send((at, release)).is_ok() {
+        let _ = wait.recv();
+    }
+}
+
+/// Keep the first call open until the other arrives. A timeout fails the pair; a later call
+/// can't turn it into a success.
+fn together(
+    answers: &mpsc::Receiver<HeldAnswer>,
+    [left, right]: [AnswerAt; 2],
+    wait_for_other: Duration,
+) -> Result<(), AnswerAt> {
+    let (first, release_first) = answers
+        .recv_timeout(ANSWER_WAIT)
+        .unwrap_or_else(|e| panic!("neither {left:?} nor {right:?} arrived: {e}"));
+    let Ok((second, release_second)) = answers.recv_timeout(wait_for_other) else {
+        return Err(first);
+    };
+    assert!(
+        (first == left && second == right) || (first == right && second == left),
+        "expected {left:?} and {right:?} together, got {first:?} and {second:?}"
+    );
+    release_first.send(()).unwrap();
+    release_second.send(()).unwrap();
+    Ok(())
+}
+
+#[test]
+fn consecutive_answers_cannot_pass_for_overlapping_deliveries() {
+    use AnswerAt::{A2aPeer, TeamsChat};
+
+    let (overlap, answers) = mpsc::channel();
+    let serial = std::thread::spawn(move || {
+        hold(&overlap, TeamsChat);
+        hold(&overlap, A2aPeer);
+    });
+    // The same thread cannot start the second post until the first returns.
+    let result = together(&answers, [TeamsChat, A2aPeer], Duration::ZERO);
+    let (later, release) = answers.recv_timeout(ANSWER_WAIT).unwrap();
+    release.send(()).unwrap();
+    serial.join().unwrap();
+    assert_eq!(result, Err(TeamsChat));
+    assert_eq!(later, A2aPeer);
+}
+
+/// Park each host's final answer before the sense starts its HTTP request and before the host
+/// starts its receipt timeout. Typing and streamed previews must pass through.
+struct AnswerWriter {
+    inner: Box<dyn Write + Send>,
+    overlap: Overlap,
+}
+
+impl Write for AnswerWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use ouro_sense_sdk::{Frame, OutboundKind, method};
+
+        // FrameWriter writes one whole line to the in-memory duplex.
+        if let Frame::Request {
+            method: name,
+            params,
+            ..
+        } = Frame::parse(std::str::from_utf8(buf).unwrap()).unwrap()
+            && name == method::OUTBOUND
+        {
+            let p: OutboundParams = serde_json::from_value(params).unwrap();
+            if matches!(p.kind, OutboundKind::Message | OutboundKind::StreamFinal) {
+                match p.transport.as_str() {
+                    "teams" => hold(&self.overlap, AnswerAt::TeamsHost),
+                    "a2a" => hold(&self.overlap, AnswerAt::A2aHost),
+                    other => panic!("unexpected answer on {other}"),
+                }
+            }
         }
-        let mut waiting = self.waiting.lock().unwrap();
-        *waiting += 1;
-        if *waiting >= 2 {
-            self.met.store(true, SeqCst);
-        }
-        self.both.notify_all();
-        let alone = |n: &mut usize| *n < 2 && !self.met.load(SeqCst);
-        // 10 s: 3016 worker 12-22, far longer than two synthetic answers take; guess, not measured
-        let (mut waiting, _) = (self.both)
-            .wait_timeout_while(waiting, Duration::from_secs(10), alone)
-            .unwrap();
-        *waiting -= 1;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -2096,7 +2220,7 @@ struct BotService {
 }
 
 impl BotService {
-    fn start(clock: Arc<ManualClock>, overlap: Arc<Overlap>) -> Self {
+    fn start(clock: Arc<ManualClock>, overlap: Option<Overlap>) -> Self {
         let chat: Arc<Mutex<Vec<(String, Reply)>>> = Arc::default();
         let kept = Arc::clone(&chat);
         let server = serve(Arc::new(
@@ -2119,7 +2243,9 @@ impl BotService {
                 if activity["type"] != "message" {
                     return json!({"id": "typing"});
                 }
-                overlap.hold();
+                if let Some(overlap) = &overlap {
+                    hold(overlap, AnswerAt::TeamsChat);
+                }
                 let mut kept = kept.lock().unwrap();
                 let id = format!("m{}", kept.len() + 1);
                 let reply = Reply {
@@ -2159,7 +2285,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start(key: A2AIdentity, clock: Arc<ManualClock>, overlap: Arc<Overlap>) -> Self {
+    fn start(key: A2AIdentity, clock: Arc<ManualClock>, overlap: Option<Overlap>) -> Self {
         let took: Arc<Mutex<Vec<Reply>>> = Arc::default();
         let refused: Arc<Mutex<Vec<String>>> = Arc::default();
         let opened: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -2176,7 +2302,9 @@ impl Peer {
             if let Ok(open) = open_sealed_envelope(&sealed, &me) {
                 read.lock().unwrap().push(open.envelope);
             }
-            overlap.hold();
+            if let Some(overlap) = &overlap {
+                hold(overlap, AnswerAt::A2aPeer);
+            }
             let (now, opts) = (now_ms(), BindingOptions::default());
             match verify_and_build_inbound(&sealed, &me, &seen, &opts, now, "direct") {
                 Ok((answer, seen_key)) => {
@@ -2230,17 +2358,15 @@ struct Reach {
     bots: BotService,
     peer: Peer,
     agent: A2AIdentity,
-    overlap: Arc<Overlap>,
     sides: HashMap<&'static str, Side>,
 }
 
 impl World {
     /// Teams and A2A on each of `copies`.
     fn reach(&self, copies: &[&Copy]) -> Reach {
-        let overlap = Arc::new(Overlap::default());
-        let bots = BotService::start(self.clock.clone(), Arc::clone(&overlap));
+        let bots = BotService::start(self.clock.clone(), self.overlap.clone());
         let peer_key = A2AIdentity::from_seed(Zeroizing::new([9; 32]));
-        let peer = Peer::start(peer_key, self.clock.clone(), Arc::clone(&overlap));
+        let peer = Peer::start(peer_key, self.clock.clone(), self.overlap.clone());
         let agent = A2AIdentity::from_seed(Zeroizing::new([7; 32]));
         let mut sides = HashMap::new();
         for copy in copies {
@@ -2264,7 +2390,7 @@ impl World {
             cfg.peers.insert(peer.key.did.clone(), contact);
             let (_, token) = ensure_sense_token(&self.root(copy.machine), "a2a").unwrap();
             let seen: Arc<dyn SeenLedger> = Arc::new(MemorySeenLedger::default());
-            let host = Arc::new(Wire(copy.host.clone()));
+            let host = Arc::new(Wire(copy.host.clone(), self.overlap.clone()));
             let started = A2ASense::start(
                 cfg,
                 &token,
@@ -2287,7 +2413,6 @@ impl World {
             bots,
             peer,
             agent,
-            overlap,
             sides,
         }
     }
@@ -2312,7 +2437,7 @@ impl World {
         let (_, token) = ensure_sense_token(&self.root(copy.machine), sense).unwrap();
         let sense = SenseClient::start(
             ClientConfig::new(sense, &token, capabilities),
-            Arc::new(Wire(copy.host.clone())),
+            Arc::new(Wire(copy.host.clone(), self.overlap.clone())),
             handler,
             Arc::new(NullSink),
         );
@@ -2567,25 +2692,30 @@ fn teams_emoji_are_native_only_on_the_wire() {
 /// both on their way at the same moment, so no one copy answers for the agent.
 #[test]
 fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_while_the_other_copy_answers() {
-    let w = World::new();
+    use AnswerAt::*;
+
+    let mut w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
+    let (overlap, answers) = mpsc::channel();
+    w.overlap = Some(overlap);
     let reach = w.reach(&[&a, &b]);
     w.pass(3 * MINUTE, &[&a, &b]);
-    reach.overlap.on.store(true, SeqCst);
     let sealed = reach.peer_message("question two");
-    let teams = reach.teams_to(&a, &reach.teams_message("one"), w.clock.now_ms());
-    let a2a = reach.a2a_to(&b, &sealed);
+    // An answer can reach the host's writer before the inbound acknowledgement on that same
+    // connection. Neither submission may block the other or the release of the answers.
+    let (teams, a2a) = std::thread::scope(|scope| {
+        let teams =
+            scope.spawn(|| reach.teams_to(&a, &reach.teams_message("one"), w.clock.now_ms()));
+        let a2a = scope.spawn(|| reach.a2a_to(&b, &sealed));
+        together(&answers, [TeamsHost, A2aHost], ANSWER_WAIT).expect("only one host could send");
+        together(&answers, [TeamsChat, A2aPeer], ANSWER_WAIT).expect("only one post arrived");
+        // Also dropped on panic, before the scope joins either sender.
+        drop(answers);
+        (teams.join().unwrap(), a2a.join().unwrap())
+    });
     for copy in [&a, &b] {
-        assert!(
-            copy.host.wait_idle(Duration::from_secs(30)),
-            "{}",
-            copy.machine
-        );
+        assert!(copy.host.wait_idle(ANSWER_WAIT), "{}", copy.machine);
     }
-    assert!(
-        reach.overlap.met.load(SeqCst),
-        "both answers were on their way at once"
-    );
     let (chat, (took, refused)) = (reach.teams(), reach.peer());
     assert_eq!(by(&chat), ["mini"]);
     assert_eq!(by(&took), ["studio"]);
@@ -2606,8 +2736,14 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_while_the_other_c
         a2a.starts_with(&format!("a2a:mid:{}:", reach.peer.key.did)),
         "{a2a}"
     );
-    assert!(turn_for(&a, &teams).is_some() && turn_for(&b, &teams).is_none());
-    assert!(turn_for(&b, &a2a).is_some() && turn_for(&a, &a2a).is_none());
+    for (sender, other, id) in [(&a, &b, &teams), (&b, &a, &a2a)] {
+        assert!(turn_for(other, id).is_none());
+        let turn = turn_for(sender, id).unwrap();
+        // A handler still waiting after its caller timed out would not prove overlap.
+        let key = format!("out:{turn}:1");
+        let sent = sender.store.get_side_effect(&key).unwrap().unwrap();
+        assert!(sent.receipt.is_some(), "{key}: {:?}", sent.status);
+    }
     // A copy holding a key of its own is another agent to the peer, and can't open a message
     // sealed to this one.
     let own = A2AIdentity::from_seed(Zeroizing::new([8; 32]));

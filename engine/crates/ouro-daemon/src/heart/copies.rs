@@ -124,6 +124,10 @@ struct Note {
     receipts: Vec<HabitReceipt>,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
+    /// Where those came from, as it is kept there: a source this build can't read must not cost
+    /// the whole note. A task that isn't here has none there, or its build doesn't say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_sources: BTreeMap<String, Value>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -999,6 +1003,7 @@ impl Copies {
             asking: here.asking,
             turns,
             receipts,
+            task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
             turns_since_ms,
             given_up,
@@ -1364,7 +1369,7 @@ impl Copies {
 
     /// Brings this copy's tasks up to date with what the others say of them.
     pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
-        let theirs: Vec<ScheduledTask> = {
+        let theirs = {
             let state = lock(&self.state);
             let mut theirs = Vec::new();
             for note in state.peers.values().map(|p| &p.note) {
@@ -1382,14 +1387,21 @@ impl Copies {
                     }
                     task.claim_token = None;
                     task.claimed_at_ms = None;
-                    theirs.push(task);
+                    let source = note.task_sources.get(&task.id).cloned();
+                    theirs.push((task, source));
                 }
             }
             theirs
         };
-        for task in theirs {
+        for (task, source) in theirs {
+            let learn = |task: &ScheduledTask| match &source {
+                Some(source) => self.store.learn_task_source(task, source),
+                None => Ok(()),
+            };
             match self.store.get_scheduled_task(&task.id)? {
                 Some(known) => {
+                    // It may have come first from a copy whose build drops the source.
+                    learn(&task)?;
                     let ended = |t: &ScheduledTask| !t.enabled || t.status != "active";
                     let further = how_far(&task) > how_far(&known.body)
                         && (!paused_here(&known.body) || ended(&task));
@@ -1407,6 +1419,7 @@ impl Copies {
                 }
                 None => {
                     self.store.create_scheduled_task(&task)?;
+                    learn(&task)?;
                 }
             }
         }

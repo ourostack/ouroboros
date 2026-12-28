@@ -25,9 +25,10 @@
 
 use crate::TRANSPORT;
 use ouro_sense_sdk::{AttachmentRef, ContentBlock, InboundParams};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentDescriptor {
     pub guid: String,
     pub mime: String,

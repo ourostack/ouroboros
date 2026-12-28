@@ -143,6 +143,7 @@ function makeOnboardingContext() {
     friend: {
       id: "uuid-1",
       name: "Jordan",
+      trustLevel: "family",
       externalIds: [],
       tenantMemberships: [],
       toolPreferences: {},
@@ -389,7 +390,7 @@ describe("buildSystem", () => {
     expect(result).toContain("I say so plainly and note what still needs checking")
   })
 
-  it("makes current trust context and candidate target chats explicit enough to reason about", async () => {
+  it("tells a guest's turn how it knows them, and nothing of its other chats", async () => {
     setupReadFileSync()
     const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
     resetConfigCache()
@@ -457,9 +458,9 @@ describe("buildSystem", () => {
 
     expect(result).toContain("## trust context")
     expect(result).toContain("shared project group")
-    expect(result).toContain("## candidate target chats")
-    expect(result).toContain("Project Group")
-    expect(result).toContain("queue_only")
+    expect(result).toContain("## what this turn can do")
+    expect(result).not.toContain("## candidate target chats")
+    expect(result).not.toContain("Project Group")
   })
 
   it("keeps cli sessions free of remote trust framing", async () => {
@@ -3417,7 +3418,7 @@ describe("buildSystem with context", () => {
     expect(result).not.toContain("## my desk")
     expect(result).not.toContain("family cross-session")
     expect(result).toContain("## my lore")
-    expect(result).toContain("## tacit knowledge")
+    expect(result).not.toContain("## tacit knowledge")
     expect(result).toContain("## my aspirations")
     expect(result).toContain("Relative")
     expect(result).toContain("relationship: Ari’s brother")
@@ -3779,58 +3780,14 @@ describe("toolRestrictionSection", () => {
     expect(toolRestrictionSection(undefined)).toBe("")
   })
 
-  it("is empty for CLI channel", async () => {
+  it("tells anyone below family what this turn leaves out, on every channel, and says nothing to family", async () => {
     const { toolRestrictionSection } = await import("../../mind/prompt")
-    const ctx = {
-      friend: makeFriend({ trustLevel: "friend" }),
-      channel: makeChannel("cli"),
+    for (const channel of ["cli", "teams", "bluebubbles"]) {
+      for (const trustLevel of ["stranger", "acquaintance", "friend"]) {
+        expect(toolRestrictionSection({ friend: makeFriend({ trustLevel }), channel: makeChannel(channel) } as any)).toContain("a smaller set of tools")
+      }
+      expect(toolRestrictionSection({ friend: makeFriend({ trustLevel: "family" }), channel: makeChannel(channel) } as any)).toBe("")
     }
-    const result = toolRestrictionSection(ctx as any)
-    expect(result).toBe("")
-  })
-
-  it("is empty for inner channel", async () => {
-    const { toolRestrictionSection } = await import("../../mind/prompt")
-    const ctx = {
-      friend: makeFriend({ trustLevel: "stranger" }),
-      channel: makeChannel("inner"),
-    }
-    const result = toolRestrictionSection(ctx as any)
-    expect(result).toBe("")
-  })
-
-  it("is empty for a trusted friend on a remote channel", async () => {
-    const { toolRestrictionSection } = await import("../../mind/prompt")
-    const ctx = {
-      friend: makeFriend({ trustLevel: "friend" }),
-      channel: makeChannel("teams"),
-    }
-    const result = toolRestrictionSection(ctx as any)
-    expect(result).toBe("")
-  })
-
-  it("acquaintance on remote channel gets trust-aware content", async () => {
-    const { toolRestrictionSection } = await import("../../mind/prompt")
-    const ctx = {
-      friend: makeFriend({ trustLevel: "acquaintance" }),
-      channel: makeChannel("teams"),
-    }
-    const result = toolRestrictionSection(ctx as any)
-    expect(result).toContain("tool guardrails")
-    expect(result).toMatch(/whoami|changelog/)
-    expect(result).toContain("closer relationship")
-    expect(result).toContain("compound")
-  })
-
-  it("stranger on remote channel gets trust-aware content", async () => {
-    const { toolRestrictionSection } = await import("../../mind/prompt")
-    const ctx = {
-      friend: makeFriend({ trustLevel: "stranger" }),
-      channel: makeChannel("bluebubbles"),
-    }
-    const result = toolRestrictionSection(ctx as any)
-    expect(result).toContain("tool guardrails")
-    expect(result).toContain("closer relationship")
   })
 
   it("is empty for no friend on a remote channel", async () => {
@@ -5621,16 +5578,16 @@ describe("pre-implementation scrutiny", () => {
       expect(tripStoreMocks.listTripIds).not.toHaveBeenCalled()
     })
 
-    it("renders private trip facts to trusted remote contexts", async () => {
+    it("renders private trip facts to family on a remote channel, and to nobody else", async () => {
       tripStoreMocks.listTripIds.mockReturnValue([tripRecord.tripId])
       tripStoreMocks.readTripRecord.mockReturnValue(tripRecord)
       const context = makeOnboardingContext()
-      context.friend.trustLevel = "friend"
-
       const result = await render("teams", context)
 
       expect(result).toContain("## trip ledger truth")
       expect(result).toContain("Summer 2026 Europe Trip")
+      context.friend.trustLevel = "friend"
+      expect(await render("teams", context)).not.toContain("Summer 2026 Europe Trip")
     })
 
     it("stays quiet when the ledger cannot list trips", async () => {

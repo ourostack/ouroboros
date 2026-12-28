@@ -912,15 +912,95 @@ fn a_hand_off_is_said_only_by_its_own_words() {
         ("Take the bus", "Don't take the bus.", false),
         ("Take the bus", "Take the bus only if it rains.", false),
         ("Is the bus late?", "Quick one. Is the bus late?", true),
+        // The turn may link a word. A link the message had must still go to the same place.
+        (
+            "See desk#3805 first",
+            "See [desk#3805](https://x/3805) first",
+            true,
+        ),
+        (
+            "Is the bus late?",
+            "Is [the bus late?](https://x/bus)",
+            true,
+        ),
+        (
+            "See desk#3805 first",
+            "See [desk#3805](https://x/3805)-ish first",
+            false,
+        ),
+        (
+            "See desk#3805 first",
+            "See [desk#38](https://x/3805) first",
+            false,
+        ),
+        (
+            "See [desk#3805](https://x/3805) first",
+            "See desk#3805 first",
+            false,
+        ),
+        (
+            "See [desk#3805](https://x/3805) first",
+            "See [desk#3805](https://x/9) first",
+            false,
+        ),
+        (
+            "See [desk#3805](https://x/3805) first",
+            "Hi. See **[desk#3805](https://x/3805)** first.",
+            true,
+        ),
+        (
+            "Open https://x/a first",
+            "Open [https://x/a](https://x/b) first",
+            false,
+        ),
+        (
+            "See [it](https://x/aB) first",
+            "See [it](https://x/ab) first",
+            false,
+        ),
+        ("Ask sam@x first", "Ask [sam@x](https://x/b) first", false),
+        ("See this one [...](https://x/a)", "See this one", false),
+        // It may also open the message as the next of several.
+        (
+            "The flight is on time",
+            "See you. And the flight is on time.",
+            true,
+        ),
+        (
+            "The flight is on time",
+            "Also, the flight is on time.",
+            true,
+        ),
+        ("The flight is on time", "and the flight is on time", true),
+        ("The flight is on time", "And the flight is on time?", false),
+        (
+            "The flight is on time",
+            "I can't promise your bag made it\nand the flight is on time.",
+            false,
+        ),
+        (
+            "The flight is on time",
+            "I'll ask, and the flight is on time.",
+            false,
+        ),
+        (
+            "The flight is on time",
+            "Still unconfirmed:\nAnd the flight is on time.",
+            false,
+        ),
     ];
+    let mut wrong = Vec::new();
     for (text, reply, said) in cases {
         let chat = Chat::running(true, Box::new(|_, _| TurnReply::Text(reply.into())));
         assert_eq!(relay(&chat.rig, text, "h9"), Relayed::Handed, "{reply}");
         let runner = chat.runner.clone();
         chat.end();
         let woken = runner.left_out.lock().unwrap();
-        assert_eq!(woken.is_empty(), said, "{text} in {reply}: {woken:?}");
+        if woken.is_empty() != said {
+            wrong.push((text, reply, said));
+        }
     }
+    assert!(wrong.is_empty(), "judged the other way: {wrong:#?}");
 }
 
 /// What went out holds the line's words inside a sentence that says something else. A turn that
