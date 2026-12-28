@@ -344,6 +344,29 @@ fn a_reference_or_part_of_a_message_is_only_my_reading() {
 }
 
 #[test]
+fn an_exact_quote_from_another_chat_keeps_no_authority_here() {
+    let c = Chat::new();
+    inbound(
+        &c.daemon,
+        "elsewhere",
+        "other-shop",
+        "+15550100300",
+        None,
+        "Do it.",
+    );
+    let opened = c
+        .track(json!({"action":"open","friend":"Nora","words":"Do it.",
+            "state":"go","owners":["Nora"],"steps":["order"],"covers":["order"]}))
+        .unwrap();
+    assert_eq!(opened["state"], "talking");
+    assert!(!opened.to_string().contains("other-shop"));
+    assert!(
+        c.track(json!({"action":"step","id":opened["id"],"step":"order","note":"built"}))
+            .is_err()
+    );
+}
+
+#[test]
 fn a_named_message_must_be_the_owners_own_and_unambiguous() {
     let c = Chat::new();
     c.nora("old", "Do it.");

@@ -55,7 +55,7 @@ pub(crate) struct Ask {
 
 impl Ask {
     pub fn read(body: &Value) -> Result<Option<Self>, String> {
-        let Some(value) = body.get("ask") else {
+        let Some(value) = body.get("ask").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
         Self::deserialize(value).map(Some).map_err(|e| {

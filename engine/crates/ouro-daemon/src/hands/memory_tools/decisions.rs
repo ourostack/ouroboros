@@ -37,7 +37,39 @@ fn needs(input: &Value) -> Result<Vec<Need>, String> {
     Ok(needs)
 }
 
+fn said(payload: &Value) -> String {
+    match payload["params"]["content_blocks"].as_array() {
+        Some(blocks) => blocks
+            .iter()
+            .filter(|b| b["kind"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => payload["message"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
 impl MemoryTools {
+    pub(super) fn has_quote(&self, who: &str, words: &str) -> Result<bool, String> {
+        let friends = BundleFriends::new(&self.bundle_root).records();
+        let person = friends.iter().find(|p| p.id == who);
+        self.store
+            .find_message(
+                who,
+                None,
+                |transport, sender, tenant| {
+                    person.is_some_and(|p| {
+                        p.external_ids
+                            .iter()
+                            .any(|e| e.matches(transport, sender, tenant))
+                    })
+                },
+                |_, payload| (said(payload).trim() == words).then_some(()),
+            )
+            .map(|m| m.is_some())
+            .map_err(|e| e.to_string())
+    }
+
     /// A reference selects a candidate, never a decision. Match the whole message:
     /// "do it" is a substring of "don't do it". Without an id only the person's
     /// latest message here is a candidate, never a yes in some other conversation.
@@ -113,16 +145,7 @@ impl MemoryTools {
                     {
                         return Some(None);
                     }
-                    let text = match params["content_blocks"].as_array() {
-                        Some(blocks) => blocks
-                            .iter()
-                            .filter(|b| b["kind"] == "text")
-                            .filter_map(|b| b["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        None => payload["message"].as_str().unwrap_or_default().to_string(),
-                    };
-                    Some((text == words).then(|| Source {
+                    Some((said(payload) == words).then(|| Source {
                         who: who.into(),
                         message: id.into(),
                         session,

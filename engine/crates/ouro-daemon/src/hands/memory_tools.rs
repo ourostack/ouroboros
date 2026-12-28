@@ -418,25 +418,43 @@ impl MemoryTools {
             "friend",
             "who the promise is to: a friend id, a handle, or a name only one friend has",
         )?)?;
-        let words = optional_str(input, "words")?;
-        let promise = match words {
-            Some(words) => optional_str(input, "promise")?.unwrap_or(words),
-            None => required_str(input, "promise", "what I promised, in a sentence")?,
-        };
+        let requested = optional_str(input, "words")?;
         let steps = steps(input)?;
-        if words.is_none() && !steps.is_empty() {
+        if requested.is_none() && !steps.is_empty() {
             return Err("`steps` go with `words`, what the person asked for".into());
         }
-        if words.is_none() && optional_str(input, "state")?.is_some() {
+        if requested.is_none() && optional_str(input, "state")?.is_some() {
             return Err("an ask needs the person's `words`; a reference alone isn't a go".into());
         }
-        let ask = words
+        let ask = requested
             .map(|_| self.new_ask(input, ctx, &friend.id, &steps))
             .transpose()?;
         let source = ask
             .as_ref()
             .and_then(ask::Ask::request)
             .and_then(|d| d.source.as_ref());
+        // Origin lookup accepts a quote from any chat, but only the selected
+        // message above can establish a decision. Don't attribute a paraphrase.
+        let mut reading;
+        let input = if let Some(text) = requested
+            && (!text.chars().any(char::is_alphanumeric)
+                || (source.is_none() && !self.has_quote(&friend.id, text)?))
+        {
+            reading = input.clone();
+            reading["words"] = Value::Null;
+            reading["promise"] = json!(optional_str(input, "promise")?.unwrap_or(text));
+            &reading
+        } else {
+            input
+        };
+        let words = optional_str(input, "words")?;
+        if let Some(words) = words {
+            self.check_words(&friend.id, words)?;
+        }
+        let promise = match words {
+            Some(words) => optional_str(input, "promise")?.unwrap_or(words),
+            None => required_str(input, "promise", "what I promised, in a sentence")?,
+        };
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
         let due = match optional_str(input, "due")? {
@@ -444,12 +462,12 @@ impl MemoryTools {
                 parse_when("due", raw, false)?;
                 Some(raw.trim().to_string())
             }
-            None if words.is_some() => None,
+            None if ask.is_some() => None,
             None => Some(format_iso8601_utc(
                 now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
             )),
         };
-        let status = words.map_or("pending", |_| ASKED);
+        let status = if ask.is_some() { ASKED } else { "pending" };
         let kept_by = self.kept_by(input)?;
         if let Some(by) = &kept_by
             && let Keeper::Done(evidence) | Keeper::Told(evidence) =
@@ -467,7 +485,7 @@ impl MemoryTools {
         let channel = session
             .split_once(':')
             .map_or("session", |(channel, _)| channel);
-        let mut body = json!({
+        let body = json!({
             "id": id,
             "origin": {"friendId": friend.id, "channel": channel, "key": session},
             "sourceProvenance": {
@@ -476,7 +494,8 @@ impl MemoryTools {
                 "ref": ctx.session_id
             },
             "content": bounded_text(promise),
-            "words": input["words"].as_str().filter(|_| source.is_some()),
+            "words": ask.as_ref().and_then(ask::Ask::request).map(|d| &d.words),
+            "ask": ask,
             "steps": steps,
             "status": status,
             "createdAt": now,
@@ -484,9 +503,6 @@ impl MemoryTools {
             "dueAt": due,
             "keptBy": kept_by,
         });
-        if let Some(ask) = &ask {
-            body["ask"] = json!(ask);
-        }
         self.store
             .put_record(KIND_OBLIGATIONS, &id, &body)
             .map_err(|e| e.to_string())?;
@@ -506,6 +522,53 @@ impl MemoryTools {
         });
         ask::annotate(&mut payload, &body);
         Ok(self.redacted_json(&payload))
+    }
+
+    /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
+    /// is not theirs.
+    fn check_words(&self, id: &str, words: &str) -> Result<(), String> {
+        let plain = |s: &str| {
+            let letters = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' });
+            let words = letters.collect::<String>().to_lowercase();
+            format!(
+                " {} ",
+                words.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        };
+        let friends = BundleFriends::new(&self.bundle_root).records();
+        let person = friends.iter().find(|f| f.id == id);
+        let name = person.map_or(id, |p| p.name.as_str());
+        if person.is_some_and(|p| p.kind.as_deref() == Some("agent")) {
+            return Err(format!(
+                "`words` are a person's, and {name} is an agent; `promise` alone tracks this"
+            ));
+        }
+        let quoted = plain(words);
+        let wrote = self.store.find_message(
+            id,
+            None,
+            |transport, sender, tenant| {
+                person.is_some_and(|p| {
+                    let ids = &p.external_ids;
+                    ids.iter().any(|e| e.matches(transport, sender, tenant))
+                })
+            },
+            |_, payload| {
+                let blocks = payload["params"]["content_blocks"].as_array();
+                let text: Vec<&str> = match blocks {
+                    Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+                    None => payload["message"].as_str().into_iter().collect(),
+                };
+                plain(&text.join(" ")).contains(&quoted).then_some(())
+            },
+        );
+        match wrote.map_err(|e| e.to_string())? {
+            Some(()) if !quoted.trim().is_empty() => Ok(()),
+            _ => Err(format!(
+                "no message from {name} says `{words}`; quote one of theirs exactly, or leave \
+                 `words` out and track my own `promise`"
+            )),
+        }
     }
 
     /// Marks one step of what a person asked as done; the last one closes it as kept.

@@ -171,7 +171,7 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
             Keeper::Gone(why) => Some(format!("nothing is set to keep it now: {why}")),
             Keeper::Done(work) => {
                 let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                let next = if body.get("ask").is_some() {
+                let next = if !body["ask"].is_null() {
                     "finish only the agreed steps left and mark them with `step`"
                 } else if steps.iter().any(|s| s["done"].is_null()) {
                     "finish each step left and mark it with `step`"

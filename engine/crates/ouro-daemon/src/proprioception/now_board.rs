@@ -315,7 +315,7 @@ impl View<'_> {
             let friend = r.body["origin"]["friendId"].as_str()?;
             let words = match r.body["words"].as_str() {
                 Some(words) => words,
-                None if r.body.get("ask").is_some() => return None,
+                None if !r.body["ask"].is_null() => return None,
                 None => title(&r.body).unwrap_or_default(),
             };
             (self.whole || self.friend_id == Some(friend)).then(|| ouro_mind::now::Untold {
