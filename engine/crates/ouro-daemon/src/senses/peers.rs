@@ -140,6 +140,9 @@ pub struct Seen {
     /// It is dark, and the agent was told that its a2a sense lost its daemon.
     #[serde(default)]
     pub sense_told: bool,
+    /// How many checks it may miss for the planned work last seen on its machine.
+    #[serde(default)]
+    pub planned: u32,
     /// What was last read of its own doctor.
     #[serde(default)]
     pub doctor: Doctor,
@@ -227,15 +230,15 @@ pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
 /// Reads the doctor of an agent, given its machine and its name, as its lines.
 pub type ReadDoctor<'a> = &'a dyn Fn(&str, &str) -> Result<Vec<Value>, String>;
 
-/// The command lines running on `host`, one a line, asked over ssh. A machine that can't be asked
-/// has none.
-pub fn commands_on(host: &str) -> String {
+/// The command lines running on `host`, one a line, asked over ssh. `None` when it can't be
+/// asked.
+pub fn commands_on(host: &str) -> Option<String> {
     let mut cmd = Command::new("ssh");
     cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host])
         .arg("ps -axo args || ps -eo args");
-    crate::credentials::output_by(&mut cmd, Some(Instant::now() + READ_TIMEOUT))
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
+    let out = crate::credentials::output_by(&mut cmd, Some(Instant::now() + READ_TIMEOUT)).ok()?;
+    let commands = String::from_utf8_lossy(&out.stdout).into_owned();
+    (!commands.trim().is_empty()).then_some(commands)
 }
 
 /// How long `agent` may be silent for the planned work among these command lines.
@@ -247,6 +250,25 @@ fn planned(commands: &str, agent: &str) -> Duration {
     } else {
         Duration::ZERO
     }
+}
+
+/// Whether planned work on `peer`'s machine explains `misses` checks without an answer. A loaded
+/// machine may not say at every check, so what it said last holds until it says otherwise.
+fn shipping(
+    seen: &mut Seen,
+    peer: &Peer,
+    misses: u32,
+    commands: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    if CHECK_EVERY * misses >= READ_EVERY {
+        return false;
+    }
+    if let Some(commands) = commands(&peer.host) {
+        let agent = seen.agent.as_deref().unwrap_or(&peer.name);
+        let checks = planned(&commands, agent).as_secs() / CHECK_EVERY.as_secs();
+        seen.planned = u32::try_from(checks).unwrap_or(u32::MAX);
+    }
+    misses < seen.planned
 }
 
 /// Whether one of these command lines is the process that replaces `agent`'s daemon: what
@@ -442,13 +464,13 @@ pub fn observe(
     peer: &Peer,
     answered: bool,
     daemon: &dyn Fn() -> Option<bool>,
-    commands: &dyn Fn(&str) -> String,
+    commands: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let line = |what: &str| Some(format!("a2a {} {what} {}", peer.name, peer.host));
     if answered {
         let told = seen.dark || seen.link_broken;
         (seen.misses, seen.ran_at_miss, seen.ran) = (0, 0, 0);
-        (seen.down, seen.flips) = (0, 0);
+        (seen.down, seen.flips, seen.planned) = (0, 0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
         seen.sense_told = false;
         return told.then(|| line("back")).flatten();
@@ -475,16 +497,11 @@ pub fn observe(
     if seen.misses < DARK_AFTER {
         return None;
     }
-    let agent = seen.agent.clone().unwrap_or_else(|| peer.name.clone());
-    let shipping = |misses: u32| {
-        let silent = CHECK_EVERY * misses;
-        silent < READ_EVERY && silent < planned(&commands(&peer.host), &agent)
-    };
     let hold = DARK_AFTER << seen.flips.min(MOST_DOUBLINGS);
     // One that was down comes back daemon first, so its senses get time to follow.
     let up = if seen.dark { hold } else { SETTLED };
     if runs == Some(true) && seen.ran >= up {
-        if seen.link_broken || shipping(seen.misses) {
+        if seen.link_broken || shipping(seen, peer, seen.misses, commands) {
             return None;
         }
         // Told already where to look, which the daemon's answer doesn't change.
@@ -508,7 +525,7 @@ pub fn observe(
         let unsettled = seen.misses >= 2 * DARK_AFTER;
         (silent >= DARK_AFTER || down || unsettled, seen.misses)
     };
-    if runs == Some(true) || !gone || shipping(waited) {
+    if runs == Some(true) || !gone || shipping(seen, peer, waited, commands) {
         return None;
     }
     // Only if that was the last it said: it may have run since, and then gone silent.
@@ -564,7 +581,7 @@ pub fn recovery(
     );
     let hung = format!(
         "A restart still running after {} minutes has hung: `state/restart.log` in the agent's \
-         bundle there says why.",
+         bundle there has what it last did.",
         RESTART_TAKES.as_secs() / 60
     );
     // Known only by a `url` that goes through this machine.
@@ -688,7 +705,7 @@ pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
     runs: &dyn Fn(&str, &str) -> Option<bool>,
-    commands: &dyn Fn(&str) -> String,
+    commands: &dyn Fn(&str) -> Option<String>,
     kvm: &dyn Fn(&str) -> bool,
     doctor: ReadDoctor<'_>,
 ) -> std::io::Result<Vec<String>> {
@@ -732,7 +749,7 @@ pub fn check(
         }
         seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
         let on = |host: &str| match tailnet.get(host) {
-            Some(false) => String::new(),
+            Some(false) => Some(String::new()),
             _ => commands(host),
         };
         // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
