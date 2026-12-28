@@ -1276,6 +1276,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
             .any(|line| line.starts_with("trust: Family") && line.contains("known sender")),
         "{volatile}"
     );
+    assert_eq!(volatile.matches("shared_login").count(), 1, "{volatile}");
     assert!(!volatile.contains("program on this machine"), "{volatile}");
     drop(seen);
 
@@ -1288,6 +1289,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
     let seen = model.seen.lock().unwrap();
     let limited = turn_context(&seen[1]);
     assert!(limited.contains("sender: Alex (friend_id: friend-alex)"));
+    assert!(!limited.contains("shared_login"), "{limited}");
     assert!(
         limited.lines().any(|line| line.starts_with("trust: Friend")
             && line.contains("known sender")

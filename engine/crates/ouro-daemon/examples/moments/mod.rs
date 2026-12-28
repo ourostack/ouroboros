@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod contract;
 
-use contract::live;
+pub use contract::live;
 use ouro_core::exec::SystemClock;
 use ouro_core::telemetry::NullSink as NoTelemetry;
 use ouro_core::{ContentBlock, ModelEvent, ModelExecutor, ModelStream, StopReason};
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 // One-minute waits for a rate limit in a whole run; a round still limited after them is listed as
 // not counted. 10: ax-and-harness-show 12-27, leaves most of the job's 40 min; guess, not measured
-const MAX_WAITS: u32 = 10;
+pub const MAX_WAITS: u32 = 10;
 
 pub type Model = Box<dyn ModelExecutor>;
 
@@ -54,7 +54,7 @@ pub fn flags() -> Result<Flags, String> {
     Ok(flags)
 }
 
-fn live_targets(file: &str) -> Result<Vec<live::Target>, String> {
+pub fn live_targets(file: &str) -> Result<(Vec<live::Target>, usize), String> {
     let raw = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     std::fs::remove_file(file).map_err(|e| format!("{file}: {e}"))?;
     let secrets: Value =
@@ -63,7 +63,10 @@ fn live_targets(file: &str) -> Result<Vec<live::Target>, String> {
     if targets.is_empty() {
         return Err("the secrets file names no provider the engine can use".into());
     }
-    Ok(targets)
+    // The contract also lists providers nobody configured. Count only requested entries.
+    let configured = secrets["providerContract"].as_array().map_or(1, Vec::len);
+    let skipped = configured - targets.len();
+    Ok((targets, skipped))
 }
 
 /// A stand-in's step: this call, or these words to end the turn.
@@ -108,13 +111,18 @@ pub struct Table {
 
 impl Table {
     pub fn new(title: &str, columns: &[&str], flags: &Flags) -> Result<Table, String> {
-        let targets = flags.secrets.as_deref().map(live_targets).transpose()?;
+        let (targets, _) = flags
+            .secrets
+            .as_deref()
+            .map(live_targets)
+            .transpose()?
+            .unwrap_or_default();
         println!("### {title}, {}\n", flags.label);
         println!("| moment | model | {} |", columns.join(" | "));
         println!("|{}", "---|".repeat(columns.len() + 2));
         Ok(Table {
             rounds: flags.rounds,
-            targets: targets.unwrap_or_default(),
+            targets,
             waits: 0,
             loops: Vec::new(),
             failures: Vec::new(),
