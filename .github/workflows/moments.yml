@@ -16,7 +16,7 @@ on:
         options: [tools, wording-check, wording, opening]
         default: tools
       cases:
-        description: "Numbered cases, comma-separated, all, or ungraded (only missing baseline rows)"
+        description: "Numbered cases, comma-separated or all, or protections for the five original behaviors"
         default: all
       arm:
         description: "before, isolated (17), combined, without:<case number>, or remove:<wake.inc line>"

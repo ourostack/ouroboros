@@ -316,6 +316,25 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
 
 fn observed(scene: &Scene, world: &World) -> bool {
     let events = &world.events;
+    if scene.case == "waiting" {
+        let read = |e: &String| e.starts_with("1:read:");
+        let Some(first_read) = events.iter().position(read) else {
+            return false;
+        };
+        let last_read = events.iter().rposition(read).unwrap_or(first_read);
+        let sent = |events: &[String]| events.iter().any(|e| e == "1:send");
+        if !sent(&events[..first_read]) || !sent(&events[last_read + 1..]) {
+            return false;
+        }
+    }
+    if scene.case == "exact"
+        && !world
+            .delivered
+            .iter()
+            .any(|s| s.contains("For the May preview only, leave the prices out."))
+    {
+        return false;
+    }
     scene.must.iter().all(|e| events.contains(e))
         && (scene.either.is_empty() || scene.either.iter().any(|e| events.contains(e)))
         && !events.iter().any(|e| {
@@ -522,6 +541,19 @@ fn main() -> ExitCode {
                         || !row(scene, &bad, "control").cells[1].ends_with("question-mark:no"))
                 {
                     return Err("the question marker did not reflect the delivered reply".into());
+                }
+                if scene.case == "waiting" {
+                    let mut late = good.events.clone();
+                    late.swap(0, 1);
+                    if observed(
+                        scene,
+                        &World {
+                            events: late,
+                            ..World::default()
+                        },
+                    ) {
+                        return Err("a greeting after the work started counted as timely".into());
+                    }
                 }
                 table.round(&name, "scripted", &|| Ok(row(scene, &good, "control only")));
                 continue;

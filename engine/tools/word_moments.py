@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from test_words import CASES, WORDS, labelled_lines, read_words
+from test_words import BASELINE, CASES, WORDS, labelled_lines, read_words
 
 # Trial only. Missing judgments and observed effects: actions/runs/52218442433/job/161478464105.
 UNGRADED = {"cut": 2, "notes": 2, "proof": 6, "consent": 1, "export": 6, "release": 3, "library": 1}
@@ -33,17 +33,24 @@ def variant(arm, before, combined):
 
 
 def prepare(arm, selected, before, combined):
-    cases = {row["id"]: row for row in CASES if "issue" in row}
-    numbers = {case["issue"] for case in cases.values()}
+    cases = {row["id"]: row for row in CASES}
+    numbers = {case["issue"] for case in cases.values() if "issue" in case}
+    protections = selected == "protections"
     missing = {"ungraded": UNGRADED, "limited": LIMITED}.get(selected)
     if missing and arm != {"ungraded": "before", "limited": "combined"}[selected]:
         raise ValueError("the missing rows belong to a different arm")
-    wanted = sorted(numbers) if selected == "all" or missing else list(map(int, selected.split(",")))
+    wanted = sorted(numbers) if selected == "all" or missing or protections else list(map(int, selected.split(",")))
     if not set(wanted) <= numbers or len(wanted) != len(set(wanted)):
         raise ValueError("choose distinct numbered cases or all")
     scenes = []
     for scene in json.loads(Path(__file__).with_name("word_scenes.json").read_text(encoding="utf-8")):
         case = cases[scene["case"]]
+        if protections:
+            if case["id"] in BASELINE:
+                scenes.append(dict(scene, number=0, setting=case["where"], rubric=case["pass"]))
+            continue
+        if "issue" not in case:
+            continue
         if missing and scene["id"] not in missing:
             continue
         if missing:
@@ -52,7 +59,9 @@ def prepare(arm, selected, before, combined):
             scenes.append(dict(scene, number=case["issue"], setting=case["where"], rubric=case["pass"]))
     if missing and {s["id"] for s in scenes} != set(missing):
         raise ValueError("a missing grade has no scene")
-    if not missing and {s["number"] for s in scenes} != set(wanted):
+    if protections and {s["case"] for s in scenes} != BASELINE:
+        raise ValueError("a baseline protection has no scene")
+    if not missing and not protections and {s["number"] for s in scenes} != set(wanted):
         raise ValueError("a selected case has no scene")
     omitted = None
     if arm.startswith("without:"):

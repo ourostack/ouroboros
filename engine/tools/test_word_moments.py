@@ -8,6 +8,19 @@ from word_moments import prepare, variant
 
 
 class WordMoments(unittest.TestCase):
+    def test_protections_are_disjoint_and_use_the_same_hidden_criteria(self):
+        wake = (WORDS / "wake.inc").read_text()
+        old = prepare("before", "protections", wake, wake)
+        new = prepare("combined", "protections", wake, wake)
+        self.assertEqual(old["scenes"], new["scenes"])
+        self.assertEqual({s["case"] for s in new["scenes"]}, {"lookup", "exact", "password", "group", "waiting"})
+        self.assertNotEqual(old["wake"], new["wake"])
+        self.assertEqual(new["wake"], prepare("combined", "17", wake, wake)["wake"])
+        self.assertFalse({s["id"] for s in new["scenes"]} & {s["id"] for s in prepare("combined", "all", wake, wake)["scenes"]})
+        for scene in new["scenes"]:
+            self.assertNotIn(scene["rubric"], str(scene["turns"]))
+            self.assertEqual(len(scene["control"]), len(scene["turns"]))
+
     def test_inputs_exclude_the_grading_rules_and_facts_to_look_up(self):
         wake = (WORDS / "wake.inc").read_text()
         packet = prepare("before", "all", wake, wake)
