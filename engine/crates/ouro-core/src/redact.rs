@@ -335,10 +335,14 @@ pub fn cut_before_key(text: &str, chars: usize) -> &str {
     // From where the two part, `shown` is a key that is no longer known for one.
     let same = whole.chars().zip(shown.chars()).take_while(|(a, b)| a == b);
     let same = same.map(|(c, _)| c.len_utf8()).sum::<usize>();
-    let left = match kept.strip_suffix(&shown[same..]) {
-        Some(left) => left.len(),
-        None => 0,
-    };
+    let left = kept.strip_suffix(&shown[same..]).map_or(0, str::len);
+    // Links joined by commas read as one, so what follows the cut can change how earlier ones read.
+    let link = kept.rfind("://").map_or(0, |colon| {
+        kept[..colon]
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .len()
+    });
+    let left = left.max(link);
     &text[..at + left]
 }
 
@@ -690,6 +694,20 @@ mod link_key_tests {
                 assert!(cut.chars().count() + KEY.len() + 10 > chars, "{cut}");
             }
             assert_eq!(cut_before_key(&text, 500), text);
+        }
+        // A record's id reads as a key once it is cut.
+        let record = "https://app.example/items/3f2b8c1e-9d47-4a6b-8e21-5c7d9a0b3e64";
+        for text in [
+            [record; 4].join(","),
+            format!("{record},{record},https://app.example/share/{KEY}"),
+        ] {
+            for chars in 0..text.len() {
+                let cut = cut_before_key(&text, chars);
+                assert!(
+                    cut.len() + record.len() + KEY.len() >= chars,
+                    "{chars}: {cut}"
+                );
+            }
         }
     }
 
