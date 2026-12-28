@@ -218,6 +218,18 @@ fn an_a2a_key_comes_back_for_its_own_identity_only() {
 }
 
 #[test]
+fn a_channel_is_kept_once_and_the_newest_wins() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "channels"));
+    let vault = server.vault(home.path(), "ada");
+    assert!(vault.channel("telegram").unwrap().is_none());
+    vault.save_channel("telegram", "first").unwrap();
+    vault.save_channel("telegram", "second").unwrap();
+    vault.save_channel("mail", "other").unwrap();
+    let kept = vault.channel("telegram").unwrap().unwrap();
+    assert_eq!(kept.as_str(), "second");
+}
+
+#[test]
 fn a_refused_unlock_is_sent_once_and_a_person_is_told_the_fix() {
     let (home, server) = (home(), StandIn::start(EMAIL, "right"));
     server.account().password = "wrong".into();

@@ -699,6 +699,10 @@ const COMMANDS: &[Command] = &[
                 &["telegram", "imessage", "teams", "a2a", "mail", "voice"],
                 "Set up a channel and restart the agent to take it (telegram: the bot's token on stdin; imessage: BlueBubbles' password on stdin, with --listen; teams: the bot's client secret on stdin, with --listen, --app-id and --allowed-tenant; a2a: with --listen; mail: the mail service's token on stdin, with --listen; voice: the Twilio auth token and OpenAI key as JSON on stdin, with --listen)",
             ),
+            Flag::bool_opt(
+                "bring",
+                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one that another computer still has stays there",
+            ),
             Flag::str_opt(
                 "listen",
                 "With --connect a2a, imessage, teams, mail or voice: the address and port on this Mac to listen on",
@@ -2574,6 +2578,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let watching = Arc::downgrade(&daemon);
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         ouro_daemon::heart::sign_ins::keep(&daemon);
+        sense_connect::keep(&daemon);
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
@@ -5520,6 +5525,17 @@ fn execute_for_bundle(
                     fix: "run `ouro connect` with the channel's name, which chooses these".into(),
                     valid: takes.iter().map(|flag| format!("--{flag}")).collect(),
                 });
+            }
+            if has(p, "bring") {
+                if let Some(other) = ["connect", "pause", "resume"].iter().find(|f| has(p, f)) {
+                    return Err(Usage {
+                        thing: format!("--{other}"),
+                        problem: "--bring sets up every channel, so it goes alone".into(),
+                        fix: format!("run `{TOOL_NAME} senses --bring` by itself"),
+                        valid: vec!["--bring".into()],
+                    });
+                }
+                return Ok(sense_connect::bring(&daemon));
             }
             if has(p, "connect") {
                 if has(p, "pause") || has(p, "resume") {
