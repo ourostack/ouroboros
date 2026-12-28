@@ -490,7 +490,7 @@ const agentsHere = (): string[] => managedAgents.filter((agent) => !displacedAge
 // Tells the agent when a health result stays critical, and when it clears (critical-health-notices.ts).
 const criticalHealthNotices = new CriticalHealthNotices({
   agents: agentsHere,
-  machineAgent: () => schedulerAgentAmong(agentsHere()) ?? undefined,
+  machineAgent: () => schedulerAgentAmong(agentsHere()),
   agentRoot: (agent) => path.join(getAgentBundlesRoot(), `${agent}.ouro`),
   wake: (command) => sendDaemonCommand(socketPath, command),
 })

@@ -57,10 +57,6 @@ export interface CriticalHealthNoticesOptions {
   now?: () => number
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
@@ -108,7 +104,7 @@ function writeState(agent: string, file: string, state: NoticeState): void {
       component: "daemon",
       event: "daemon.critical_health_state_write_failed",
       message: "could not save the critical health notices; a restart may repeat one",
-      meta: { agent, error: errorText(error) },
+      meta: { agent, error: String(error) },
     })
   }
 }
@@ -195,7 +191,7 @@ export class CriticalHealthNotices {
           component: "daemon",
           event: "daemon.critical_health_notice_failed",
           message: "could not tell the agent about a critical health result; the next check tries again",
-          meta: { agent, error: errorText(error) },
+          meta: { agent, error: String(error) },
         })
       }
     }))
@@ -284,7 +280,7 @@ export class CriticalHealthNotices {
         component: "daemon",
         event: "daemon.critical_health_wake_failed",
         message: "could not wake the agent to read a health note; it is tried again while the note is unread",
-        meta: { agent: command.agent, error: errorText(error) },
+        meta: { agent: command.agent, error: String(error) },
       })
     }
   }

@@ -84,6 +84,16 @@ describe("critical health notices", () => {
     expect(notes()).toEqual([expect.stringContaining("critical from 2026-12-10T08:00:00.000Z")])
   })
 
+  it("keeps the time a result cleared when it restarts before saying so", async () => {
+    await checks(16, critical())
+    read()
+    await checks(1, ok())
+    notices = start()
+    now += 30 * MIN
+    await checks(1, ok())
+    expect(notes()).toEqual([expect.stringContaining("to 2026-12-10T08:16:00.000Z, 16 min")])
+  })
+
   it("treats flapping as one incident and says nothing of a short one", async () => {
     await checks(5, critical())
     await checks(5, ok())
