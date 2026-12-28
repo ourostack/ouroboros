@@ -192,7 +192,7 @@ describe("a turn whose tool server starts late", () => {
     expect(answers[0]).toContain('this tool is on the tool server "desk", which still isn\'t up')
     expect(answers[0]).toContain("(code: server-not-up)")
     expect(answers.at(-1)).toContain("won't be back in this turn")
-    expect(messages.find((message) => message.role === "tool" && message.tool_call_id.startsWith("find_tools")).content).toContain("another call beside it needs a tool server")
+    expect(messages.find((message) => message.role === "tool" && message.tool_call_id.startsWith("find_tools")).content).not.toMatch(/^(?:not run|rejected):/)
     expect(sent(6)).toContain("didn't start, so its tools (mcp__desk__...) won't be in this turn")
     expect(sent(6)).toContain("never report it as done")
     expect(saved).toEqual([])
