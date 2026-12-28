@@ -356,6 +356,18 @@ pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
     Ok(trust)
 }
 
+pub(super) fn habit_cancelled(status: &str) -> bool {
+    status.eq_ignore_ascii_case("cancelled") || status.eq_ignore_ascii_case("canceled")
+}
+
+/// A manual run can bypass a pause, but not a cancellation.
+pub(super) fn manual_habit_trust(rec: &Record) -> std::result::Result<Trust, String> {
+    if habit_cancelled(extract_habit_status(&rec.body)) {
+        return Err(format!("habit `{}` was cancelled and can't run", rec.id));
+    }
+    resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{}`: {e}", rec.id))
+}
+
 /// A habit that can't run as written, for a setting that can't be read.
 pub const HABIT_CANNOT_RUN: &str = "habit_cannot_run";
 
@@ -369,6 +381,9 @@ pub(crate) fn check_habits(
     let (mut faults, mut heartbeat, mut others) = (Vec::new(), None, String::new());
     for rec in arc.list(KIND_HABITS)? {
         let status = extract_habit_status(&rec.body);
+        if habit_cancelled(status) {
+            continue;
+        }
         let active = status.eq_ignore_ascii_case("active");
         let due = arc.habit_due(&rec, now_ms);
         // What the record sets under any of `keys`.
@@ -383,7 +398,11 @@ pub(crate) fn check_habits(
         let fault: Option<(&[&str], &str, &str)> = if status.eq_ignore_ascii_case("paused") {
             None
         } else if !active {
-            Some((&["status"], "a status", "`active` or `paused`"))
+            Some((
+                &["status"],
+                "a status",
+                "`cancelled` if the habit was ended, or `paused` until you confirm it should run",
+            ))
         } else if due.invalid_cadence {
             Some((
                 RHYTHM,
@@ -428,7 +447,7 @@ pub(crate) fn check_habits(
                     rec.id
                 ),
                 RepairActor::AgentRunnable,
-                format!("change {place} to {instead}"),
+                format!("in a turn with Family trust, change {place} to {instead}"),
             ));
         } else if rec.id == "heartbeat" {
             heartbeat = Some((status.to_string(), due.rhythm().filter(|_| active)));
@@ -609,8 +628,7 @@ pub fn run_habit_now_on_daemon(
     let rec = arc
         .get_record(KIND_HABITS, habit_id)?
         .ok_or_else(|| DaemonError::InvalidActionInput(format!("habit `{habit_id}` not found")))?;
-    let trust = resolve_habit_trust(&rec.body)
-        .map_err(|e| DaemonError::InvalidActionInput(format!("habit `{habit_id}`: {e}")))?;
+    let trust = manual_habit_trust(&rec).map_err(DaemonError::InvalidActionInput)?;
 
     let now_ms = daemon.clock().now_ms();
     let title = rec
@@ -1866,8 +1884,7 @@ impl HabitRunner for LiveHabitRunner {
             .get_record(KIND_HABITS, habit_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("habit `{habit_id}` not found in synced habits"))?;
-        let trust =
-            resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{habit_id}`: {e}"))?;
+        let trust = manual_habit_trust(&rec)?;
 
         let lane = if bundle.agent.inner.is_complete() {
             LaneName::Inner

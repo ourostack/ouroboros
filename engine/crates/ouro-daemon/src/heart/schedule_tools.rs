@@ -7,7 +7,9 @@ use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
 use crate::heart::obligations::is_card;
-use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
+use crate::heart::scheduler::{
+    habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
+};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -151,7 +153,8 @@ impl ScheduleTools {
         self
     }
 
-    /// The bundle whose `habits/*.md` files `tune_habit` edits, and whose desks hold the cards.
+    /// The bundle whose `habits/*.md` files `tune_habit` edits and `run_habit_now` rereads, and
+    /// whose desks hold the cards.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
         self.is_card = cards_of(Arc::clone(&self.store), root.clone());
         self.bundle_root = Some(root);
@@ -944,8 +947,10 @@ impl ScheduleTools {
                         "`after_activity` `{v}` isn't a duration; use one like `10m` or `1h`"
                     ));
                 }
-                "status" if v != "active" && v != "paused" => {
-                    return Err(format!("`status` is `active` or `paused`, not `{v}`"));
+                "status" if !matches!(&*v, "active" | "paused" | "cancelled") => {
+                    return Err(format!(
+                        "`status` is `active`, `paused` or `cancelled`, not `{v}`"
+                    ));
                 }
                 "machine" if !v.is_empty() => {
                     let known = self.machines();
@@ -1004,6 +1009,10 @@ impl ScheduleTools {
             ("paused", _) => {
                 "paused: it runs only with run_habit_now until you set status active".into()
             }
+            (status, _) if habit_cancelled(status) => {
+                "cancelled: it never runs, not even with run_habit_now, until you set status active"
+                    .into()
+            }
             (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
             (_, None) if due.after_activity_ms.is_some() => {
                 "after the next conversation settles".into()
@@ -1046,8 +1055,7 @@ impl ScheduleTools {
             .get_record(KIND_HABITS, id)
             .map_err(|e| e.to_string())?
         {
-            let habit_trust =
-                resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
+            let habit_trust = manual_habit_trust(&rec)?;
             if habit_trust > ctx.trust {
                 return Err(format!(
                     "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
@@ -1140,7 +1148,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1148,7 +1156,7 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
+                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` ends it: it never runs."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
@@ -1156,7 +1164,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "run_habit_now",
-                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",
+                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it. A paused habit can run this way; a cancelled one can't.",
                 json!({
                     "type": "object",
                     "required": ["id"],
