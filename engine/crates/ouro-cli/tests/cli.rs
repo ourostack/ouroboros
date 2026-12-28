@@ -2170,7 +2170,10 @@ mod first_up {
             script(
                 "gh",
                 r#"case "$*" in
-              "api --hostname github.com user") test ! -f "$HOME/offline"
+              "api --hostname github.com user")
+                if [ -x /usr/bin/flock ] && ! /usr/bin/flock -n "$B/state/daemon.launching" /bin/true; then
+                  echo launching >> "$HOME/changes"; fi
+                test ! -f "$HOME/offline"
                 if [ -f "$HOME/switched" ]; then echo '{"login":"bob","id":43}'; else echo '{"login":"alice","id":42}'; fi;;
               "api --hostname github.com user/repos -f name=$NAME -F private=true -f description=Ouro backup fixture")
                 test ! -d "$HOME/copy.git"; /usr/bin/git init -q --bare "$HOME/copy.git"
@@ -2459,6 +2462,29 @@ mod first_up {
         assert_eq!(next["data"]["already_running"], true);
         assert!(next.to_string().contains("Private backup"), "{next}");
         assert_eq!(m.changes().lines().filter(|l| *l == "create").count(), 1);
+    }
+
+    /// `down` waits for an `up` that is launching a daemon, so a slow backup would hold it up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_backup_starts_once_the_launch_is_over() {
+        let m = Machine::new();
+        write(
+            m.home.path(),
+            ".config/systemd/user/ouro-v2-daemon-Ada.service",
+            "a job for another agent",
+        );
+        let up = m.cli("up");
+        let daemon: Value =
+            serde_json::from_slice(&std::fs::read(m.root.join("state/daemon.json")).unwrap())
+                .unwrap();
+        let pid = daemon["pid"].as_u64().unwrap();
+        assert_ne!(pid, u64::from(std::process::id()));
+        let killed = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        assert!(killed.unwrap().success());
+        assert!(up["data"]["systemd_unit"].is_null(), "{up}");
+        assert_eq!(up["data"]["first_backup"]["confirmed"], true, "{up}");
+        assert!(!m.changes().contains("launching"), "{}", m.changes());
     }
 
     #[test]

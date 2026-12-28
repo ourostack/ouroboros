@@ -2450,7 +2450,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
             .iter()
             .any(|folder| root.parent() == Some(folder.as_path()));
-    let launching = (running.is_none() && !has(p, "foreground"))
+    let mut launching = (running.is_none() && !has(p, "foreground"))
         .then(|| startup::launching(&root))
         .flatten();
     let startup = if managed && startup::valid_name(&agent) {
@@ -2780,7 +2780,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let launch_agent = by_launchd.ok().flatten();
     let spawned = if launch_agent.is_some() || systemd_unit.is_some() {
         // `down` stops the service itself.
-        drop(launching);
+        drop(launching.take());
         Ok(())
     } else {
         let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
@@ -2817,6 +2817,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
+            // The first backup can take a minute, and `down` shouldn't wait for it.
+            drop(launching.take());
             let (setup, backup) = finish();
             let how = format!("{how}{setup}");
             let mut out = OutcomeBuilder::done(

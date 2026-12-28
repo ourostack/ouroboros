@@ -2,6 +2,7 @@
 //! writes it, as it writes a Mac's LaunchAgent, and `down` leaves it for the next sign-in.
 
 use crate::minder::is_anothers;
+use crate::startup::valid_name;
 use ouro_daemon::heart::launchd::Runner;
 use std::path::{Path, PathBuf};
 
@@ -74,7 +75,11 @@ pub(crate) fn keep(
 }
 
 /// Whether Windows starts the daemon of the agent at `bundle` at the next sign-in.
+/// Never for a name `up` writes no entry for: a curly quote in one would end PowerShell's string.
 pub(crate) fn kept(run: Runner<'_>, agent: &str, bundle: &Path) -> Result<bool, String> {
+    if !valid_name(agent) {
+        return Ok(false);
+    }
     let real = |path: &Path| std::fs::canonicalize(path).ok();
     let theirs = now(run, &name(agent))?.as_deref().and_then(starts);
     Ok(theirs.is_some_and(|theirs| real(&theirs) == real(bundle)))
@@ -123,6 +128,15 @@ mod tests {
         assert!(keep(&run, "me", &mine, moved).unwrap().is_some());
         let now = entry.borrow().clone().unwrap();
         assert!(now.starts_with("\"new/ouro-v2.exe\""), "{now}");
+    }
+
+    #[test]
+    fn a_name_that_up_keeps_no_entry_for_is_never_asked_about() {
+        let run = |program: &str, args: &[&str]| -> Result<String, String> {
+            panic!("{program} {args:?}")
+        };
+        let agent = "me\u{2019}, $null); calc; #";
+        assert_eq!(kept(&run, agent, Path::new("me.ouro")), Ok(false));
     }
 
     #[test]
