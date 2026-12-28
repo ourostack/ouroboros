@@ -12,7 +12,10 @@ T=200 run ouro vault create --agent "$A" --email a@example.test --server https:/
 T=120 run ouro auth --agent "$A" --provider github-copilot
 run ouro service install --init systemd --worker-idle-minutes 10
 cat "$HOME/.config/systemd/user/"ouro*.service | grep Exec
+systemctl --user reset-failed ouro 2>/dev/null
+T=60 run ouro auth verify --agent "$A" --provider github-copilot
 T=240 run ouro up --no-repair
+journalctl --user -u ouro --no-pager -n 40 -o cat | cut -c1-600
 run ouro status
 sleep 5; ps -eo pid,ppid,etimes,rss,args | grep -i "[o]uro\|[d]esk" | cut -c1-220
 systemctl --user status ouro --no-pager 2>&1 | head -8
