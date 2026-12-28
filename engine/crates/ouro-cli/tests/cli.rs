@@ -2597,11 +2597,12 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
     let last = interruption();
     assert_eq!(last["reason"], "frozen", "{last}");
     assert_eq!(last["frozen_since_ms"], since);
-    assert!(last["stopped_at_ms"].as_u64().unwrap() >= since);
-    assert_eq!(last["downtime_ms"], back.started_at_ms - since);
+    let stopped = last["stopped_at_ms"].as_u64().unwrap();
+    assert!(stopped >= since);
+    assert_eq!(last["downtime_ms"], back.started_at_ms - stopped);
     let summary = last["summary"].as_str().unwrap();
     assert!(
-        summary.contains("froze (") && summary.contains("down for at least "),
+        summary.contains("froze (") && summary.contains("frozen for at least "),
         "{summary}"
     );
     eprintln!("after a freeze: {summary}");
