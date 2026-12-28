@@ -10,7 +10,7 @@
 use super::{Line, Start, directory, file, format_iso8601_utc, previous};
 use ouro_core::turn::{local_host_id, local_machine_id, read_local_machine_name};
 use ouro_daemon::heart::copies;
-use ouro_daemon::heart::git::{address, git_in, run_until};
+use ouro_daemon::heart::git::{address, git_in, reason, run_until};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
@@ -80,30 +80,6 @@ impl Observation {
             && time(self.started_ms)
             && time(self.last_seen_ms)
     }
-}
-
-/// The line of git's answer that says what went wrong, without a sign-in from the address.
-fn reason(said: &str) -> String {
-    let said = said.strip_prefix("git: ").unwrap_or(said);
-    // GitLab frames its reason in bare and ruled-off `remote:` lines.
-    let says = |l: &&str| {
-        let words = l.strip_prefix("remote:").unwrap_or(l);
-        // Git says this first when nobody can be asked, and then what it couldn't sign in to.
-        words.contains(char::is_alphanumeric) && !l.contains("read askpass response")
-    };
-    let mut lines = said.lines().map(str::trim).filter(says);
-    // SSH can put warnings and a banner before what went wrong.
-    let fault = |l: &&str| {
-        ["ERROR:", "remote:", "error:", "fatal:", "ssh:"]
-            .iter()
-            .any(|start| l.starts_with(start))
-            || l.contains("Permission denied")
-            || l.contains("verification failed")
-    };
-    let line = lines.clone().find(fault).or_else(|| lines.next());
-    crate::sync::safe_problem(line.unwrap_or("git gave no reason"))
-        .trim_end_matches('.')
-        .to_string()
 }
 
 struct Board {
@@ -592,27 +568,5 @@ mod tests {
         let two = said(json!([start, start]), &note);
         assert_eq!(two.len(), 2);
         assert!(two[0].contains("may not be the one"));
-    }
-
-    #[test]
-    fn the_reason_is_the_fault_without_the_sign_in() {
-        let said = "git: Warning: Permanently added 'host' to the list of known hosts.\nWelcome\nfatal: unable to access 'https://me:s3cr@t@host.invalid/b.git/': The requested URL returned error: 403";
-        assert_eq!(
-            reason(said),
-            "fatal: unable to access 'https://host.invalid/b.git/': The requested URL returned error: 403"
-        );
-        assert_eq!(reason("git: no answer in 8 s"), "no answer in 8 s");
-        let said = "error: unable to read askpass response from 'false'\nfatal: could not read Username for 'https://host.invalid': terminal prompts disabled";
-        assert_eq!(
-            reason(said),
-            "fatal: could not read Username for 'https://host.invalid': terminal prompts disabled"
-        );
-        let said = "remote: \nremote: =====\nremote: ERROR: You may not push.\nfatal: unable to access 'https://host.invalid/b.git/'";
-        assert_eq!(reason(said), "remote: ERROR: You may not push");
-        let said = "fatal: unable to access 'https://me:s3/cr3t@host.invalid/b.git/': no";
-        assert_eq!(
-            reason(said),
-            "fatal: unable to access 'https://host.invalid/b.git/': no"
-        );
     }
 }

@@ -1357,24 +1357,6 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// What git said, without the sign-in an address in it can hold.
-pub(crate) fn safe_problem(why: &str) -> String {
-    let mut said = String::new();
-    let mut rest = why;
-    while let Some((before, address)) = rest.split_once("://") {
-        said.push_str(before);
-        said.push_str("://");
-        // Up to the end of the address, not of its host: a sign-in can hold a `/`.
-        let ends = |c: char| c.is_whitespace() || "'\"".contains(c);
-        let end = address.find(ends).unwrap_or(address.len());
-        let from = address[..end].rfind('@').map_or(0, |at| at + 1);
-        said.push_str(&address[from..end]);
-        rest = &address[end..];
-    }
-    said.push_str(rest);
-    ouro_core::redact::SecretRedactor::new().redact(&said)
-}
-
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     let mut before = last(root);
@@ -1395,7 +1377,7 @@ fn record(root: &Path, before: Value, done: Result<Value, String>, at_ms: u64) -
     let mut now = match done {
         Ok(now) => now,
         Err(why) => {
-            let why = safe_problem(&why);
+            let why = ouro_daemon::heart::git::safe_problem(&why);
             if before["problem"] != json!(why) {
                 eprintln!("bundle sync: {why}");
             }
@@ -1445,7 +1427,7 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
         }, "stopped": true});
     } else if let Some(why) = last["problem"].as_str() {
-        last["problem"] = json!(safe_problem(why));
+        last["problem"] = json!(ouro_daemon::heart::git::safe_problem(why));
     }
     last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
     Some(last)
