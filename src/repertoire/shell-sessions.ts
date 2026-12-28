@@ -66,11 +66,12 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
           if (text.length === 0 && session.lines.length === 0) return
           open = { text: "" }
           unfinished.add(open)
+        } else {
+          // Moved to the end, where the newest output is looked for.
+          session.lines.splice(session.lines.indexOf(open), 1)
         }
-        const line = open
-        line.text = lineTail(line.text + text, session.owner)
-        // To the end, where the newest output is looked for.
-        session.lines = [...session.lines.filter((other) => other !== line), line]
+        open.text = lineTail(open.text + text, session.owner)
+        session.lines.push(open)
       })
       // Keep only the last MAX_OUTPUT_LINES, and any line that hasn't ended.
       let extra = session.lines.length - MAX_OUTPUT_LINES

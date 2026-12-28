@@ -20,8 +20,8 @@ const SECRET_WORD = oneOf("password", "passwd", "passphrase", "requirepass", "pw
 const SHORT_WORD = oneOf("pass", "key")
 /** Where a word is labelled as a secret: what comes right before it, and what must come after. */
 const LABELLED = [
-  // `password=`, `DBPASS=`, `"apiKey": "`, `<Password>`, `password `, `--db-pass `
-  { before: String.raw`(?:(?:${SECRET_WORD}|${SHORT_WORD})\\*["']?(?:[ \t]*(?:=>|[:=])[ \t]*|>)\\*["']?|(?:${SECRET_WORD}|--?(?:[\w-]{0,40}[_-])?${SHORT_WORD})[ \t]+["']?)`, after: "(?![A-Za-z0-9])" },
+  // `password=`, `DBPASS=`, `"apiKey": "`, `<Password>`, `password `, `--dbPass `
+  { before: String.raw`(?:(?:${SECRET_WORD}|${SHORT_WORD})\\*["']?(?:[ \t]*(?:=>|[:=])[ \t]*|>)\\*["']?|(?:${SECRET_WORD}|(?<![\w-])--?[\w-]{0,40}${SHORT_WORD})[ \t]+["']?)`, after: "(?![A-Za-z0-9])" },
   // The password in an address: `http://admin:deluge@tv`
   { before: String.raw`:\/\/[^\s\/:@]{0,200}:`, after: "(?=@)" },
 ]
