@@ -2818,6 +2818,11 @@ impl Daemon {
         let (built_tools, jobs) = build_base_tools_with_credentials(
             BaseToolsSpec {
                 bundle_root: self.bundle().root(),
+                desk_home: self.desk_home.clone().map(|home| {
+                    let versions = Arc::clone(&self.versions);
+                    Arc::new(move || versions.latest().bundle.agent.desk.then(|| home.clone()))
+                        as hands::tools::DeskHome
+                }),
                 workspace_root: &self.workspace_root,
                 store: Arc::clone(&arc),
                 sandbox: Arc::clone(self.sandbox()),

@@ -180,6 +180,7 @@ pub struct Waiting {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Problems {
     pub unclaimed: Vec<Named>,
+    pub filed: Vec<Named>,
     pub mine: Vec<Named>,
     pub local_only: usize,
     pub elsewhere: usize,
@@ -195,6 +196,10 @@ impl Problems {
     fn lines(&self, out: &mut Vec<String>) {
         for (jobs, heading) in [
             (&self.unclaimed, "Nobody has accepted"),
+            (
+                &self.filed,
+                "Filed in a repository; check who has it before taking it",
+            ),
             (&self.mine, "Accepted by this board's session, still open"),
         ] {
             if jobs.is_empty() {
@@ -210,7 +215,12 @@ impl Problems {
             }
             out.push(format!("- {heading}: {}", preview.join("; ")));
         }
-        if let Some(job) = self.unclaimed.first().or(self.mine.first()) {
+        if let Some(job) = self
+            .unclaimed
+            .first()
+            .or(self.filed.first())
+            .or(self.mine.first())
+        {
             out.push(format!("- Top-level sessions can check a problem with report_friction {{\"check\":\"{}\"}}. Checking does not accept it.", clean(&job.id)));
         }
         if self.local_only > 0 {

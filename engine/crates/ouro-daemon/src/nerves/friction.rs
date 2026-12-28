@@ -81,6 +81,10 @@ fn is_open(entry: &Value) -> bool {
 // Renaming a file protects readers, not two writers that read the same occurrence or offer.
 // The lock belongs to this bundle on this machine, not to its synced desk.
 fn writer(root: &Path) -> Result<File, String> {
+    lock(root, "friction.lock")
+}
+
+fn lock(root: &Path, name: &str) -> Result<File, String> {
     let state = root.join("state");
     let lock = std::fs::create_dir_all(&state)
         .and_then(|()| {
@@ -88,7 +92,7 @@ fn writer(root: &Path) -> Result<File, String> {
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(state.join("friction.lock"))
+                .open(state.join(name))
         })
         .map_err(|e| format!("cannot open the friction queue lock: {e}"))?;
     lock.lock()
@@ -162,6 +166,9 @@ fn receipt(entry: &Value, machine: Option<&str>) -> Value {
             return result;
         }
         result["offer"] = json!(id);
+        if let Some(url) = entry["offer"]["issue_url"].as_str() {
+            result["issue_url"] = json!(url);
+        }
         result["open_since_ms"] = entry["reopened_ms"]
             .as_u64()
             .map_or_else(|| entry["first_seen_ms"].clone(), Value::from);
@@ -295,6 +302,42 @@ pub(crate) fn record(
     out["deduplicated"] = json!(deduplicated);
     out["reopened"] = json!(reopened);
     Ok(out)
+}
+
+fn open_offer(root: &Path, recorded: &Value) -> Result<(String, Value), String> {
+    let fp = recorded["fingerprint"]
+        .as_str()
+        .ok_or("missing fingerprint")?;
+    let id = recorded["offer"].as_str().ok_or("missing offer")?;
+    let dir = friction_dir(root);
+    let name = format!("{fp}.json");
+    let bytes = std::fs::read(dir.join(&name)).map_err(|e| e.to_string())?;
+    let entry: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !is_open(&entry) || offer_id(&entry) != Some(id) {
+        return Err("the offer closed or changed during filing".into());
+    }
+    Ok((name, entry))
+}
+
+/// Two sessions can report the same problem with different public titles. Wait only for
+/// this offer's filer, then read its link again before deciding whether to post.
+pub(crate) fn filing(root: &Path, recorded: &Value) -> Result<(File, Option<String>), String> {
+    let id = recorded["offer"].as_str().ok_or("missing offer")?;
+    let filer = lock(root, &format!("friction-issue-{id}.lock"))?;
+    let (_, entry) = open_offer(root, recorded)?;
+    let link = entry["offer"]
+        .get("issue_url")
+        .map(|link| link.as_str().map(str::to_owned).ok_or("invalid issue link"))
+        .transpose()?;
+    Ok((filer, link))
+}
+
+/// A worker may have accepted or closed it while Desk was talking to the repository.
+pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+    let _writer = writer(root)?;
+    let (name, mut entry) = open_offer(root, recorded)?;
+    entry["offer"]["issue_url"] = json!(url);
+    write_entry(&friction_dir(root), &name, &entry)
 }
 
 /// An explicit worker action on one open occurrence series, never on a stale, reopened offer.
@@ -632,7 +675,12 @@ mod tests {
             assert_ne!(one["receipt"], two["receipt"]);
             one["owner"].as_str().unwrap().to_owned()
         });
+        link_issue(root, &first, "https://github.com/test/harness/issues/17").unwrap();
         let retried = respond(root, "here", id, Some(&winner), 3).unwrap();
+        assert_eq!(
+            retried["issue_url"],
+            "https://github.com/test/harness/issues/17"
+        );
         assert_eq!(retried["owner"], winner);
         assert_eq!(retried["accepted_ms"], 2);
         assert_eq!(retried["occurrences"], 2);
@@ -641,6 +689,8 @@ mod tests {
         assert!(respond(root, "here", id, Some("late"), 5).is_err());
         let reopened = record(root, job(), "reporter", 6).unwrap();
         assert_eq!(reopened["ownership"], "unclaimed");
+        assert!(link_issue(root, &first, "https://github.com/test/harness/issues/18").is_err());
+        assert!(read(root, fp)["offer"]["issue_url"].is_null());
         assert_ne!(reopened["offer"], id);
         assert!(respond(root, "here", id, Some("late"), 7).is_err());
         assert_eq!(

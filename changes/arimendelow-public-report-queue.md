@@ -1,0 +1,1 @@
+In a Family-only session, `report_friction` can now file a public issue with the team that owns the broken tool. Supply both `public_title` and `public_body` to publish. Otherwise the report stays private. The receipt links to the issue and says who claimed it. Use `check` with the offer id to see who has it now.
