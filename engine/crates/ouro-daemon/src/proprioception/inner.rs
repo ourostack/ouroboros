@@ -776,6 +776,7 @@ mod tests {
     fn heartbeat_waits_for_the_report_and_the_one_matching_pull_request() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        no_own_beats(root);
         let arc = ArcStore::open_bundle(root).unwrap();
         for (slug, repos, step) in [
             (
@@ -816,7 +817,17 @@ mod tests {
                 other => Err(format!("unexpected request: {other}")),
             };
             let past = || notes::past(&arc, root, now, &github);
-            sense(&arc, root, &[], "habit:heartbeat", None, None, &past, now)
+            sense(
+                &arc,
+                root,
+                &[],
+                "habit:heartbeat",
+                None,
+                None,
+                None,
+                &past,
+                now,
+            )
         };
         for now in [merge - 2, merge - 1] {
             let body = beat(now);
