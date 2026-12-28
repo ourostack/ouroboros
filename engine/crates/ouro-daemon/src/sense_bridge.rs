@@ -24,7 +24,7 @@ use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
 use ouro_sense_host::media::MediaPolicy;
-use ouro_sense_host::preview::Ffmpeg;
+pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, Omission, OmissionBatcher, ReplyTo,
@@ -890,7 +890,14 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
     media.extra_staging_roots.push(state.join("senses"));
     media.transcriber = Some(Arc::new(voice_note_transcriber(&state)));
     media.ffmpeg = Ffmpeg::discover;
-    media.get_ffmpeg = cfg!(target_os = "macos").then_some(Ffmpeg::get);
+    if cfg!(target_os = "linux") {
+        media.basic_ffmpeg = Some(Ffmpeg::installed);
+    }
+    let synthetic =
+        daemon.bundle().agent.outward.provider.as_deref() == Some(crate::SYNTHETIC_PROVIDER);
+    if Ffmpeg::can_download() && !(cfg!(target_os = "linux") && synthetic) {
+        media.get_ffmpeg = Some(Ffmpeg::get);
+    }
     let mut cfg = HostConfig::new(&daemon.bundle().agent.name, media);
     cfg.lane = "outward".into();
     cfg.redactor = daemon.redactor();
@@ -1338,12 +1345,18 @@ pub(crate) fn senses_with_pauses(
             "health": health,
         }));
     }
-    json!({
+    let mut snapshot = json!({
         "paused": paused,
         "senses": entries,
         // Null when no other copy could hear of this one.
         "hears_copies": daemon.copies().map(|c| c.observing()),
-    })
+    });
+    if cfg!(target_os = "linux")
+        && let Some(checked) = host.and_then(Host::photo_setup)
+    {
+        snapshot["photo_setup"] = daemon.redactor().redact_value(&json!(checked));
+    }
+    snapshot
 }
 
 #[cfg(test)]
