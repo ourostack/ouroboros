@@ -732,11 +732,16 @@ impl ArcStore {
         let out = f(&inner)?;
         let custody = inner.custody.take();
         tx.commit()?;
+        self.keep_custody(custody);
+        Ok(out)
+    }
+
+    /// Saves what a committed transaction raised.
+    pub(crate) fn keep_custody(&self, custody: Option<crate::retention::Custody>) {
         if let Some(custody) = custody {
             // Without it, the histories so far stay whole.
             let _ = custody.save(&self.path);
         }
-        Ok(out)
     }
 
     /// Runs a read-only `f` in one `DEFERRED` transaction, so all queries inside `f` observe the

@@ -119,9 +119,10 @@ pub fn history_writer(state: &Path) -> std::io::Result<Option<File>> {
 }
 
 /// Which database this machine has been writing, so that one put back from a copy is never taken
-/// for it. Each local task created or ended raises `mark`, in the database and then, once that has
-/// committed, in this file beside it. An older copy put back in place has a lower mark. One put
-/// back as a new file, or on another machine, has another identity. So has this file, if an old
+/// for it. Each local task created or ended and each save of such a task's history raises `mark`, in
+/// the database and then, once that has committed, in this file beside it. So a copy put back in
+/// place has a lower mark, unless none of that changed after it was taken, and a backup that
+/// `ouro-v2` made has none. One put back as a new file, or on another machine, has another identity. So has this file, if an old
 /// one is put back too. A restart or a crash changes none of them.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Custody {
@@ -187,18 +188,64 @@ impl Custody {
         Ok(Some(custody))
     }
 
-    pub(crate) fn save(mut self, db: &Path) -> Result<()> {
+    /// Records a committed mark. If that fails, no database is this machine's until the next one:
+    /// the old file could still vouch for a copy taken before this commit.
+    pub(crate) fn save(self, db: &Path) -> Result<()> {
+        let saved = self.write(db);
+        if saved.is_err() {
+            let _ = fs::remove_file(Self::path(db));
+        }
+        saved
+    }
+
+    fn write(mut self, db: &Path) -> Result<()> {
         let name = Self::path(db);
         let dir = name
             .parent()
             .ok_or_else(|| invalid("missing state directory"))?;
         let mut temp = NamedTempFile::new_in(dir).map_err(|e| io_err(dir, e))?;
+        // Another process may have committed, and recorded, a later one first.
+        let later = fs::read(&name)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Self>(&raw).ok())
+            .is_some_and(|at| (&at.copy, &at.db) == (&self.copy, &self.db) && at.mark > self.mark);
+        if later {
+            return Ok(());
+        }
         self.file = identity_at(temp.path(), &name)
             .ok_or_else(|| invalid("no file identity on this disk"))?;
         serde_json::to_writer(&mut temp, &self)?;
         temp.as_file().sync_all().map_err(|e| io_err(dir, e))?;
         temp.persist(&name).map_err(|e| io_err(&name, e.error))?;
         Ok(())
+    }
+}
+
+/// Takes the mark out of a backup, so that put back it is never taken for this machine's database.
+/// The live database isn't written, so a backup still waits for no writer.
+pub(crate) fn disown(copy: &Path) -> Result<()> {
+    let db = Connection::open_with_flags(
+        copy,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.execute("DELETE FROM runtime_blobs WHERE key=?1", [CUSTODY])?;
+    db.close().map_err(|(_, e)| ArcError::from(e))
+}
+
+/// Raises the mark when a local scheduled task's history is saved in the open transaction. The
+/// caller saves what this returns once it has committed.
+pub(crate) fn history_saved(db: &Connection, session: &str) -> Result<Option<Custody>> {
+    let Some(id) = session.strip_prefix("scheduled:") else {
+        return Ok(None);
+    };
+    let local: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_blobs WHERE key='scheduled_origin:'||?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    match db.path().map(Path::new) {
+        Some(path) if local => Custody::advance(db, path),
+        _ => Ok(None),
     }
 }
 
@@ -311,6 +358,8 @@ pub struct HistoryCompaction {
     pub mirror_bytes: u64,
     pub pending_mirrors: usize,
     pub mirror_errors: Vec<String>,
+    /// Old session files a run that was cut off set aside and never deleted.
+    pub leftovers: Vec<PathBuf>,
     pub custody_unverified: bool,
     pub conflicts: usize,
     pub database_before: Option<u64>,
@@ -476,9 +525,9 @@ fn settled(
     Ok(!blocked)
 }
 
-// The agent's own working. Anything else, such as a sense or an MCP server, may answer with the
-// receipt of something it sent, so its result always stays.
-const WORKING_TOOLS: [&str; 17] = [
+// The agent's own working. Anything else, such as a sense, an MCP server or a shell command, may
+// answer with the receipt of something it sent, so its result always stays.
+const WORKING_TOOLS: [&str; 16] = [
     "append_file",
     "apply_patch",
     "arc_query",
@@ -487,16 +536,21 @@ const WORKING_TOOLS: [&str; 17] = [
     "fetch_url",
     "glob",
     "grep",
-    "job_status",
+    "list_scheduled_tasks",
     "list_skills",
     "load_skill",
     "peek_session",
     "read_file",
     "recall_memory",
-    "shell",
     "web_search",
     "write_file",
 ];
+
+// A shell command counts only when the agent marked it `repeatable`: one that only reads, or is
+// harmless to run twice.
+fn only_working(name: &str, input: &Value) -> bool {
+    WORKING_TOOLS.contains(&name) || name == "shell" && input["repeatable"] == true
+}
 
 // Preserve every message, call, delivery and final reply. Only replace the text of a paired
 // working result, failed or not. Unknown extensions must round-trip too.
@@ -533,9 +587,13 @@ fn shorten(raw: &str, turns: &BTreeSet<String>) -> Result<Option<String>> {
         }
         for (block, b) in m.content.iter().enumerate() {
             match b {
-                ContentBlock::ToolUse { id, name, .. } => {
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     if m.role != Role::Assistant
-                        || calls.insert(id.as_str(), name.as_str()).is_some()
+                        || calls
+                            .insert(id.as_str(), (name.as_str(), only_working(name, input)))
+                            .is_some()
                     {
                         return Ok(None);
                     }
@@ -546,7 +604,7 @@ fn shorten(raw: &str, turns: &BTreeSet<String>) -> Result<Option<String>> {
                     media,
                     ..
                 } => {
-                    let Some(name) = calls.remove(tool_use_id.as_str()) else {
+                    let Some((name, working)) = calls.remove(tool_use_id.as_str()) else {
                         return Ok(None);
                     };
                     if m.role != Role::User {
@@ -559,10 +617,7 @@ fn shorten(raw: &str, turns: &BTreeSet<String>) -> Result<Option<String>> {
                     {
                         return Ok(None);
                     }
-                    if WORKING_TOOLS.contains(&name)
-                        && media.is_empty()
-                        && content.len() > REPLACEMENT.len()
-                    {
+                    if working && media.is_empty() && content.len() > REPLACEMENT.len() {
                         edits.push((idx, block));
                     }
                 }
@@ -607,6 +662,8 @@ fn present(path: &Path, directory: bool) -> Result<bool> {
         Err(err) => Err(io_err(path, err)),
     }
 }
+
+const SET_ASIDE: &str = ".retaining-";
 
 struct Mirror {
     path: PathBuf,
@@ -653,7 +710,7 @@ impl Mirror {
         // Capture the actual directory entry before trusting its identity. Even a
         // publisher outside the lock protocol must never be overwritten by rename.
         let holding = tempfile::Builder::new()
-            .prefix(".retaining-")
+            .prefix(SET_ASIDE)
             .tempdir_in(parent)
             .map_err(|e| io_err(parent, e))?
             .keep();
@@ -1052,6 +1109,7 @@ fn compact(
     })?;
     let (mut report, edits) = plan(&tx, root, machine, now, apply)?;
     if !apply {
+        report.leftovers = leftovers(root);
         return Ok(report);
     }
     if report.confirmation.as_deref() != confirmation {
@@ -1061,6 +1119,7 @@ fn compact(
     let (before, allocated_before) = crate::database_footprint(&path)?;
     report.database_before = Some(before);
     let mut staged = Vec::new();
+    let mut written = Vec::new();
     for edit in edits {
         // Re-read one body at a time: a large backlog must not live in RAM as a second database.
         let key = format!("session_history:{}", edit.session);
@@ -1080,6 +1139,11 @@ fn compact(
         if sha256_hex(replacement.as_bytes()) != edit.target {
             return Err(invalid("history projection changed"));
         }
+        written.push((
+            edit.session.clone(),
+            edit.target.clone(),
+            edit.mirror.as_ref().map(|m| m.path.clone()),
+        ));
         let mirror_id = edit.mirror.as_ref().map(|m| m.identity.clone());
         if let Some(mirror) = edit.mirror {
             let temp = mirror.stage(&replacement)?;
@@ -1109,7 +1173,7 @@ fn compact(
                 edit.generation
             )
             .map_err(invalid)?,
-            HistoryCasOutcome::Committed(_)
+            HistoryCasOutcome::Committed(..)
         ) {
             return Err(invalid("history generation changed"));
         }
@@ -1153,6 +1217,9 @@ fn compact(
                 if !retry {
                     report.pending_mirrors += 1;
                 }
+                for (_, _, file) in written.iter_mut().filter(|w| w.0 == session) {
+                    *file = None;
+                }
                 report.mirror_errors.push(e.to_string());
                 report.allocated_mirror_change = None;
             }
@@ -1182,7 +1249,50 @@ fn compact(
     if let Err(e) = reclaimed {
         report.reclamation_error = Some(e.to_string());
     }
+    for (session, target, file) in &written {
+        if let Err(e) = reads_back(&db, session, target, file.as_deref()) {
+            report.conflicts += 1;
+            report.mirror_errors.push(e.to_string());
+        }
+    }
+    report.leftovers = leftovers(root);
     Ok(report)
+}
+
+/// The old session files that a run cut off in the middle of [`Mirror::publish`] left behind.
+fn leftovers(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root.join("state/sessions")) else {
+        return vec![];
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(SET_ASIDE))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// What the database and the session file hold now, read back after publication.
+fn reads_back(db: &Connection, session: &str, target: &str, mirror: Option<&Path>) -> Result<()> {
+    let body: String = db.query_row(
+        "SELECT body FROM runtime_blobs WHERE key='session_history:'||?1",
+        [session],
+        |r| r.get(0),
+    )?;
+    if sha256_hex(body.as_bytes()) != target {
+        return Err(invalid(format!("{session} doesn't read back as written")));
+    }
+    if let Some(path) = mirror {
+        let file = fs::read(path).map_err(|e| io_err(path, e))?;
+        if sha256_hex(&file) != target {
+            return Err(invalid(format!(
+                "{} doesn't read back as written",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn acknowledge(db: &Connection, session: &str, target: &str) -> Result<()> {

@@ -5305,6 +5305,18 @@ fn execute_for_bundle(
             } else {
                 ouro_arc::HistoryCompaction::default()
             };
+            // What went wrong, and what an interrupted run left, in the plain answer too.
+            let details = |text: &mut String| {
+                for error in &history.mirror_errors {
+                    text.push_str(&format!(" {error}."));
+                }
+                for path in &history.leftovers {
+                    text.push_str(&format!(
+                        " An interrupted run left an old session file in {}: check that the session's own file is there, then delete that folder.",
+                        path.display()
+                    ));
+                }
+            };
             if preview {
                 let flight = if flight_options {
                     match ouro_arc::preview_flight_events(&db_path, now, retain_days, max_rows) {
@@ -5332,6 +5344,7 @@ fn execute_for_bundle(
                 if history.custody_unverified {
                     text.push_str(" Nothing shows that this database's histories are this Mac's own work rather than a restored copy, so they all stay whole.");
                 }
+                details(&mut text);
                 let mut out = OutcomeBuilder::done("db compact", &text);
                 if let Some(token) = &history.confirmation {
                     let apply = format!("{command} --apply-history {token}");
@@ -5383,7 +5396,9 @@ fn execute_for_bundle(
                 if history.checkpoint_busy {
                     text.push_str(" Something else had the database open, so the freed space isn't all given back yet.");
                 }
+                details(&mut text);
                 let partial = history.pending_mirrors != 0
+                    || !history.mirror_errors.is_empty()
                     || history.conflicts != 0
                     || history.reclamation_error.is_some()
                     || history.checkpoint_busy;
@@ -5392,9 +5407,13 @@ fn execute_for_bundle(
                         "db compact",
                         "arc_store_error",
                         text.clone(),
-                        format!(
-                            "close whatever has the database open, then run `{command} --dry-run` to see what is left"
-                        ),
+                        if history.checkpoint_busy {
+                            format!(
+                                "close whatever has the database open, then run `{command} --dry-run` to see what is left"
+                            )
+                        } else {
+                            format!("run `{command} --dry-run` to see what is left")
+                        },
                     )
                 } else {
                     OutcomeBuilder::done("db compact", &text)
