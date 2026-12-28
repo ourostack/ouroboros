@@ -3505,7 +3505,7 @@ impl FlakyApprovalCardSense {
 
 impl SenseHandler for FlakyApprovalCardSense {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains(" to Approve\n") {
+        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains(" to Approve") {
             return Err(RpcError::new(
                 -1,
                 "simulated outbound card delivery failure",
