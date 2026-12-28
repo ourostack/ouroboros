@@ -141,11 +141,10 @@ describe("the built-in Desk", () => {
     expect(text(await client.callTool("track_create", { slug: "errands", title: "Errands", scope: "Small things to do" }))).not.toMatch(/error/i)
     await vi.waitFor(() => expect(pushes(home)).toHaveLength(1), { timeout: pushTimeout })
     expect(JSON.parse(text(await client.callTool("task_create", { track: "errands", slug: "buy-milk", title: "Buy milk" })))).toMatchObject({ status: "created", path: "errands/buy-milk/task.md" })
-    await vi.waitFor(() => expect(pushes(home)).toHaveLength(2), { timeout: pushTimeout })
 
     expect(fs.existsSync(path.join(desk, "errands", "buy-milk", "task.md"))).toBe(true)
     expect(fs.existsSync(path.join(decoy, "errands"))).toBe(false)
-    // Desk commits and pushes in the background, a moment after it answers.
+    // Desk commits and pushes in the background, a moment after it answers. One push may carry both saves.
     const pushed = () => git(remote, "log", "--format=%s", "main").split("\n").filter((subject) => subject.startsWith("task_create"))
     await vi.waitFor(() => expect(pushed()).toEqual(["task_create: errands/buy-milk"]), { timeout: pushTimeout, interval: 500 })
     expect(git(bundle, "status", "--porcelain", "--", "agent.json")).toBe("M agent.json")
