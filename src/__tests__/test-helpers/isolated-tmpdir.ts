@@ -12,8 +12,8 @@ import { afterAll } from "vitest"
 const MARKER = "OURO_TEST_ISOLATED_ROOT"
 const RUNNER_TMPDIR_KEY = Symbol.for("ouroboros.test-runner-tmpdir")
 
-// A coverage shard keeps its tests' files in memory: a runner whose disk is busy can hold one small
-// git command for longer than a test's whole time limit (#3660). Other runs still exercise the disk.
+// A coverage shard keeps this folder in memory: a runner whose disk is busy can hold one small git
+// command for longer than a test's whole time limit (#3660).
 function inMemoryRoot(): string | undefined {
   if (process.platform !== "linux" || !process.env.COVERAGE_SHARD_LIST) return undefined
   try {
