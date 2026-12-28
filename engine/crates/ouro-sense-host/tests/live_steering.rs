@@ -534,6 +534,7 @@ fn barge_in_cancels_the_turn_and_its_mailbox_and_the_next_message_starts_fresh()
     let talk_over = || BargeIn {
         transport: "phone".into(),
         call_id: "call-1".into(),
+        message: None,
     };
 
     client.send_inbound(&said("v1", "book a table")).unwrap();
@@ -681,6 +682,7 @@ fn talked_over_after(deaths: usize) {
         .send_barge_in(&BargeIn {
             transport: "phone".into(),
             call_id: "call-1".into(),
+            message: None,
         })
         .unwrap();
     wait_for("barge-in handled", || {
@@ -958,6 +960,7 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
         .send_barge_in(&BargeIn {
             transport: "chat-dm".into(),
             call_id: "c1".into(),
+            message: None,
         })
         .unwrap();
     wait_for("barge-in handled", || {
@@ -1040,6 +1043,7 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
                 .send_barge_in(&BargeIn {
                     transport: "chat-dm".into(),
                     call_id: "c1".into(),
+                    message: None,
                 })
                 .unwrap();
             wait_for("mailbox closed", || {

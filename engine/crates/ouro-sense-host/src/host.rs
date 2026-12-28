@@ -2570,10 +2570,6 @@ impl Host {
             }
         } else if let Some(booking) = self.inner.replays.booking(turn_key) {
             for steer in absorbed {
-                // It gathers again what its saved steps hold, so as not to read that twice.
-                if steer.saved && !steer.is_handed() {
-                    let _ = store.join_turn(turn_key, &steer.key, self.now());
-                }
                 self.inner
                     .replays
                     .book(&steer.key, &booking.sense_id, booking.due_ms);
@@ -4077,13 +4073,13 @@ impl Host {
                 ctx.attempt
             }
         };
-        if self.waits_after(ctx.job, stalls) {
+        let waits = self.waits_after(ctx.job, stalls);
+        if waits || !self.goes_on_at_once(ctx.job) {
+            self.book_nth_wait(ctx.job, ctx.attempt, stalls.saturating_sub(1));
+        }
+        if waits {
             let owner = self.inner.friends.owner();
             self.tell_owner_of_stalls(ctx, owner.as_ref(), stalls, detail);
-        }
-        // Asked again: they may have talked over it while the owner was told.
-        if self.waits_after(ctx.job, stalls) || !self.goes_on_at_once(ctx.job) {
-            self.book_nth_wait(ctx.job, ctx.attempt, stalls.saturating_sub(1));
         }
     }
 
@@ -4115,6 +4111,7 @@ impl Host {
 
     /// Books the turn to be replayed after this attempt, once the policy's `nth` wait is over.
     fn book_nth_wait(&self, job: &Job, attempt: u32, nth: u32) {
+        self.keep_read(job);
         let Some(wait_ms) = self.inner.config.outage_replay.wait_after(nth) else {
             return;
         };
@@ -4126,6 +4123,50 @@ impl Host {
             &[("attempt", json!(attempt)), ("wait_ms", json!(wait_ms))],
         );
         self.start_replay_thread();
+    }
+
+    /// Joins to the turn `job`, which failed and will run again, the messages its saved steps hold:
+    /// it gathers them again, so as not to read them twice.
+    fn keep_read(&self, job: &Job) {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let read: Vec<String> = match lock(&self.inner.convs).get_mut(&ck) {
+            Some(conv) if conv.turn.key == job.key => (conv.turn.read())
+                .filter(|job| job.saved && !job.is_handed())
+                .map(|job| job.key.clone())
+                .collect(),
+            _ => return,
+        };
+        for key in read {
+            let _ = self.inner.store.join_turn(&job.key, &key, self.now());
+        }
+    }
+
+    /// Ends the turn `key`, if it waits to be tried again, with the messages it had read: the
+    /// person stopped it. As with a turn cancelled while it ran, nobody is owed an answer. Says
+    /// whether it waited.
+    fn stop_waiting(&self, key: &str) -> bool {
+        {
+            // Locked as in [`Self::claim_replays`], so a poll has either claimed it or never will.
+            let _active = lock(&self.inner.active_keys);
+            if self.inner.replays.booking(key).is_none() {
+                return false;
+            }
+            self.inner.replays.remove(key);
+        }
+        let store = &self.inner.store;
+        let read = store.joined_to(key).unwrap_or_default();
+        for key in read.iter().map(String::as_str).chain([key]) {
+            self.inner.replays.remove(key);
+            // Starting it clears why it failed, which would leave it owed.
+            let ended = store
+                .begin_turn(key, u32::MAX, self.now())
+                .and_then(|_| store.mark_unanswered(key, self.now()))
+                .and_then(|()| store.complete_turn(key));
+            if let Err(e) = ended {
+                self.alert("turn_stop_unrecorded", key, &e.to_string());
+            }
+        }
+        true
     }
 
     /// Starts the host's own replay thread the first time a turn waits, when the policy asks
@@ -7347,13 +7388,17 @@ impl Host {
     /// The caller talked over the agent: cancel the running turn, close its mailbox so queued
     /// guidance is not delivered to it, and stop the in-flight speech. The turn's reply is never
     /// delivered; a message that was steering it runs next as its own turn, and the next
-    /// message starts fresh.
+    /// message starts fresh. A turn they stopped by its message ends even if it waits to be tried
+    /// again; talking over the agent leaves such a turn alone, as it isn't what they heard.
     fn on_barge_in(&self, link: &Arc<SenseLink>, b: &BargeIn) {
         if !self.owns_transport(&link.sense_id, &b.transport) {
             return;
         }
         let ck = conv_key(&b.transport, &b.call_id);
         let barged = lock(&self.inner.convs).get_mut(&ck).and_then(Conv::barge);
+        let stopped = b.message.as_ref().is_some_and(|message| {
+            self.stop_waiting(&format!("{}:{}:{message}", link.sense_id, b.transport))
+        });
         let _ = self.request_action(
             &link.sense_id,
             ActionName::ResponseCancel,
@@ -7364,7 +7409,7 @@ impl Host {
             Level::Info,
             &[
                 ("transport", json!(b.transport)),
-                ("cancelled", json!(barged.is_some())),
+                ("cancelled", json!(barged.is_some() || stopped)),
             ],
         );
         if let Some(unseen) = barged {
