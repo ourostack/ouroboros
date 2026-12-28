@@ -596,6 +596,17 @@ describe("installRelease beside a version with the same dependencies", () => {
     expect(fs.readFileSync(path.join(root(m.cliHome, INSTALLED), "dist", "ouro.js"), "utf8")).toBe("old")
   })
 
+  it.each([new ReleaseTimeout("download deadline"), new Error("digest mismatch")])(
+    "does not mistake a shared install failure followed by npm ETARGET for a publishing delay (%#)", async error => {
+      const m = machine()
+      m.deps.download.mockRejectedValue(error)
+      m.npm.mockRejectedValue(new Error("npm error code ETARGET"))
+      await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({
+        notServedYet: false, allTimedOut: false, firstHardFailure: expect.stringContaining(error.message),
+      })
+    },
+  )
+
   it("does not start npm when there is no room for it", async () => {
     const m = machine({ lock: lock(VERSION, "14.0.0") })
     m.deps.beforeNpm.mockImplementation(() => { throw new Error("not enough free disk") })
