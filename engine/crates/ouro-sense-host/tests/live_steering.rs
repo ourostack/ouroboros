@@ -83,6 +83,144 @@ fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
     (client, rec)
 }
 
+#[test]
+fn busy_chat_takes_a_hundred_joins_and_the_owner_gets_another_sense_at_once() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "stay here" {
+                g.pass();
+                let heard = req.cancel.take_steering();
+                g.pass();
+                return TurnReply::Text(heard.join(","));
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |_| {},
+    );
+    let (owner, answer) = connected(&rig, text_caps());
+    let (other, heard) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(other.wait_connected(T));
+    let message = |key: &str, text: &str| inbound("phone", "other", "+15550100", key, text);
+    other.send_inbound(&message("start", "stay here")).unwrap();
+    gate.wait_reached(1);
+    let words: Vec<_> = (0..100).map(|i| format!("follow-up-{i}")).collect();
+    for word in &words {
+        let ack = other.send_inbound(&message(word, word)).unwrap();
+        assert!(ack.accepted && ack.seq.is_some() && !ack.duplicate);
+    }
+    gate.release();
+    gate.wait_reached(2);
+    rig.host.turn_saved("voice:phone:start");
+    assert_eq!(rig.store.joined_to("voice:phone:start").unwrap().len(), 100);
+    assert_eq!(rig.host.intake_snapshot()["turns"][0]["joined"], 100);
+    assert!(
+        other
+            .send_inbound(&message(&words[0], &words[0]))
+            .unwrap()
+            .duplicate
+    );
+    assert!(
+        owner
+            .send_inbound(&dm("hello", "are you there"))
+            .unwrap()
+            .accepted
+    );
+    wait_for("the owner's reply before the first turn ends", || {
+        answer.texts() == ["are you there"]
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.texts(), [words.join(",")]);
+    for word in words {
+        assert_eq!(
+            status(&rig, &format!("voice:phone:{word}")),
+            Some(TurnStatus::Completed)
+        );
+    }
+    owner.shutdown();
+    other.shutdown();
+}
+
+#[test]
+fn busy_chat_yields_its_slot_to_the_next_chat_without_refusing_waiting_messages() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 1,
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("a", "first")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&queued(dm("b", "second"))).unwrap();
+    let next = inbound("chat-dm", "c2", "bob-ext", "c", "another chat");
+    assert!(client.send_inbound(&next).unwrap().accepted);
+    assert_eq!(snapshot(&rig).len(), 1);
+    assert_eq!(status(&rig, "chat:chat-dm:c"), Some(TurnStatus::Pending));
+    let stranger = inbound("chat-dm", "elsewhere", "unknown", "d", "let me in");
+    assert_eq!(
+        client.send_inbound(&stranger),
+        Err(ClientError::Backpressure)
+    );
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_u64());
+    assert_eq!(load["waiting"], 1);
+    assert_eq!(load["refused"], 1);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["first", "another chat", "second"]);
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_null());
+    assert_eq!(load["refused"], 0);
+    client.shutdown();
+}
+
+#[test]
+fn a_strangers_flood_is_limited_while_turns_are_free_and_never_shuts_out_someone_known() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 2,
+    );
+    let (client, _) = connected(&rig, text_caps());
+    let opening = dm("a", "first");
+    let group = opening.conversation_id.clone();
+    client.send_inbound(&opening).unwrap();
+    gate.wait_reached(1);
+    let stranger =
+        |key: &str| client.send_inbound(&inbound("chat-dm", &group, "unknown", key, key));
+    for key in ["s1", "s2"] {
+        assert!(!stranger(key).unwrap().accepted);
+    }
+    assert!(stranger("s1").unwrap().duplicate);
+    assert_eq!(stranger("s3"), Err(ClientError::Backpressure));
+    assert!(rig.host.intake_snapshot()["since_ms"].is_null());
+    assert!(
+        client
+            .send_inbound(&dm("b", "still here"))
+            .unwrap()
+            .accepted
+    );
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert!(stranger("s3").is_ok(), "room comes back by itself");
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
 /// The host's own events called `name`, in order.
 fn host_events(rig: &Rig, name: &str) -> Vec<TelemetryEvent> {
     rig.sink
