@@ -93,3 +93,19 @@ The detailed executable workflow lives in:
 - `AGENTS.md` for repo-scoped merge policy and workflow gates
 
 This doc exists to keep the repo-level policy discoverable, concise, and current.
+
+## Check five pull requests for the queue pilot
+
+The [pilot](https://github.com/ourostack/ouroboros/issues/4403#issuecomment-8139746796) can read GitHub now. **It cannot safely submit a batch.** GitHub [queues in order](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#how-merge-queues-work). A new entry goes behind originals already queued. Leave them there. Consider only changes that have not entered the queue.
+
+With Node 22.12 or newer and [gh ouro-pr](https://github.com/ourostack/.github/blob/main/agents/prs-merge-within-30-minutes.md#gh-ouro-pr-the-one-command), run `node --experimental-strip-types .github/scripts/queue-pilot.mts` followed by five space-separated `NUMBER@FULL_HEAD_SHA` pairs. Use the heads the workers reviewed. The command reads `ourostack/ouroboros` only. It prints JSON with the base, required checks, each original's queue position, issue links, paths and problems. A successful read grants no approval. Unknown mergeability, missing pages, a hold, a changed head or an incomplete required check all block selection. Recheck after resolving a problem.
+
+**What prevents submission:** [GitHub's enqueue input](https://docs.github.com/en/graphql/reference/pulls#enqueuepullrequestinput) can pin only the combined head. [Closing a pull request](https://docs.github.com/en/graphql/reference/pulls#closepullrequestinput) takes no expected head. A push or `gh ouro-pr wait` can arrive between a last read and either write. A watcher or an extra merge-group check alone cannot close that gap. There is no apply flag, writer or scheduled job.
+
+The [handoff](../.github/scripts/queue-pilot.mts) defines what a separately authorized integration would have to guarantee. The repository owner would need a provider that can check and act in one operation, including at landing. A fresh reader must review that integration. The [tests](../src/__tests__/scripts/queue-pilot.test.ts) exercise these decisions with synthetic state:
+
+1. Bind each worker's agreement to the original number and head. Auto-merge and a shared GitHub login do not prove worker agreement. Prepare a held entry with one independently revertible, attributed commit per original and no automatic closing references. Give each original one notice naming the combined entry and how to withdraw.
+2. Reread all heads, waits, agreements and check results before joining the queue and at the instant of landing. A change invalidates the combined entry alone. Require separate passing `pull_request` and `merge_group` results from the apps in main's rules.
+3. Verify the tested tree, author and patch of each rebased commit on `main` before supplying receipts. Read back each receipt comment, issue closure and original closure under its own key before advancing. An uncertain result needs a fresh read, never a blind retry.
+
+Five is a pilot. [Acceptance](https://github.com/ourostack/ouroboros/issues/4403) still requires at least ten changes in one protected landing, the correct original and issue outcomes, and an unattended repeat with more than 30 waiting.

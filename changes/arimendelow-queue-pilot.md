@@ -1,0 +1,1 @@
+Maintainers can check five exact pull request heads against GitHub's live merge queue, holds and required checks. The report explains what would prevent a group from landing safely, without moving any pull request.
