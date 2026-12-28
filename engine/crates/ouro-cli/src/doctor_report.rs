@@ -214,15 +214,32 @@ pub(super) fn report_with(
     data["copies"] = copies;
     // An agent on the stand-in model has no work to be missing anything for.
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
-    if cfg!(target_os = "macos") && real {
-        let missing = crate::doctor_tools::missing(daemon);
-        let one_mac = crate::doctor_tools::one_mac(daemon, status.as_ref(), &data["copies"], probe);
-        let tools = crate::doctor_tools::line(&missing);
+    let linux_media = cfg!(target_os = "linux") && agent_cfg.senses.values().any(|s| s.enabled);
+    if real && (cfg!(target_os = "macos") || linux_media) {
+        let (tools, missing, one_mac) = if linux_media {
+            use ouro_daemon::sense_bridge::Ffmpeg;
+            let (tools, missing) = crate::doctor_tools::photo_report(
+                status.as_ref(),
+                Ffmpeg::missing_for_photos,
+                Ffmpeg::photo_download,
+            );
+            (tools, missing, Vec::new())
+        } else {
+            let missing = crate::doctor_tools::missing(daemon);
+            let one_mac =
+                crate::doctor_tools::one_mac(daemon, status.as_ref(), &data["copies"], probe);
+            let tools = crate::doctor_tools::line(&missing);
+            (
+                tools,
+                crate::doctor_tools::to_json(&missing, &one_mac),
+                one_mac,
+            )
+        };
         if !tools.ok || one_mac.iter().any(|t| !t.line.ok) {
             data["ok"] = json!(false);
         }
         data["tools"] = tools.to_json();
-        data["tools"]["missing"] = crate::doctor_tools::to_json(&missing, &one_mac);
+        data["tools"]["missing"] = missing;
         for tool in one_mac {
             data[tool.line.area.as_str()] = tool.line.to_json();
         }
