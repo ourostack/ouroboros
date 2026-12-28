@@ -8,12 +8,12 @@
 //! write-once facts in `side_effect_payloads` under `decisions:` keys, numbered by a store
 //! counter. Never arc records, which the bundle export copies into git.
 
-use super::PendingApproval;
+use super::{OwnerCopy, PendingApproval};
 use crate::runner::ApprovalPrompt;
 use ouro_arc::{ArcStore, Result, StoredSideEffectPayload};
 use ouro_core::exec::Trust;
 use ouro_core::turn::ApprovalDisposition;
-use ouro_sense_sdk::{ComposedUi, OutboundParams};
+use ouro_sense_sdk::{ComposedUi, InboundParams, OutboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Display;
@@ -141,6 +141,8 @@ enum Card {
         ui: ComposedUi,
         #[serde(default = "first_reply")]
         first: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Box<OwnerCopy>>,
     },
 }
 
@@ -163,6 +165,24 @@ pub(super) struct ApprovalOrigin {
 pub(super) enum Decided {
     /// It answered the pending approval: the decision its session resumes with.
     Approval(Approved),
+    /// The owner answered, in their own chat, a request made in another one: what goes to that
+    /// chat is kept as [`Passed`], under the request's checkpoint.
+    Passed { checkpoint_id: String },
+}
+
+/// The owner's answer on its way to the chat that asked. The first one stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Passed {
+    /// The turn that answered.
+    pub turn: String,
+    /// The message the owner answered with, without its words: whose answer it is.
+    pub by_sense: String,
+    pub by: InboundParams,
+    /// The answer as the asking chat takes it in.
+    pub sense_id: String,
+    pub to: InboundParams,
+    /// What the owner is told.
+    pub told: String,
 }
 
 /// An answer to a pending approval, as the session resumes with it.
@@ -277,6 +297,7 @@ impl Decisions<'_> {
             expires_at_ms: p.expires_at_ms,
             ui: pending.ui.clone(),
             first: pending.first,
+            owner: pending.owner.clone(),
         })?;
         Ok(())
     }
@@ -296,10 +317,11 @@ impl Decisions<'_> {
     }
 
     /// Records confirmed outbound delivery bound strictly to `(checkpoint_id, digest)` so typed
-    /// replies may bind only to that exact card (including across restarts).
-    pub fn mark_delivered(&self, checkpoint_id: &str, digest: &str) -> Result<()> {
+    /// replies may bind only to that exact card (including across restarts). `card` is the
+    /// checkpoint, or the outbound key of the owner's copy, which arrives on its own.
+    pub fn mark_delivered(&self, card: &str, checkpoint_id: &str, digest: &str) -> Result<()> {
         self.0.save_side_effect_payload(
-            &fact("delivered", checkpoint_id),
+            &fact("delivered", card),
             &json!({
                 "delivered": true,
                 "checkpoint_id": checkpoint_id,
@@ -315,15 +337,15 @@ impl Decisions<'_> {
     /// canonical SHA-256 digest.
     pub fn is_delivered(
         &self,
-        card_id: u64,
+        card_id: Option<u64>,
         checkpoint_id: &str,
         digest: &str,
         out_key: &str,
     ) -> Result<bool> {
+        // The owner's copy has no number of its own, and is recorded under its outbound key.
+        let card = card_id.map_or(out_key, |_| checkpoint_id);
         // 1. Authoritative `(checkpoint_id, digest)`-bound delivery record.
-        if let Some(raw) = self
-            .0
-            .side_effect_payload(&fact("delivered", checkpoint_id))?
+        if let Some(raw) = self.0.side_effect_payload(&fact("delivered", card))?
             && let Ok(rec) = serde_json::from_value::<DeliveredRecord>(raw)
             && delivered_record_matches(&rec, checkpoint_id, digest)
         {
@@ -332,7 +354,8 @@ impl Decisions<'_> {
         // 2. Card-id delivery record (`decisions:delivered:<card_id>`): fail closed — require
         //    BOTH `checkpoint_id` and `digest` to be present and match the restored pending
         //    card exactly (rejecting legacy records missing either field).
-        if let Some(raw) = self.0.side_effect_payload(&fact("delivered", card_id))?
+        if let Some(card_id) = card_id
+            && let Some(raw) = self.0.side_effect_payload(&fact("delivered", card_id))?
             && let Ok(rec) = serde_json::from_value::<DeliveredRecord>(raw)
             && delivered_record_matches(&rec, checkpoint_id, digest)
         {
@@ -373,6 +396,21 @@ impl Decisions<'_> {
             return Ok(None);
         }
         Ok(Some(serde_json::from_value(raw)?))
+    }
+
+    /// Keeps the owner's answer to `checkpoint_id` before it goes to the chat that asked, and
+    /// returns the one that stands: the first.
+    pub fn pass(&self, checkpoint_id: &str, passed: &Passed) -> Result<Option<Passed>> {
+        self.0.save_side_effect_payload(
+            &fact("passed", checkpoint_id),
+            &serde_json::to_value(passed)?,
+        )?;
+        self.passed(checkpoint_id)
+    }
+
+    pub fn passed(&self, checkpoint_id: &str) -> Result<Option<Passed>> {
+        let raw = self.0.side_effect_payload(&fact("passed", checkpoint_id))?;
+        Ok(raw.map(serde_json::from_value).transpose()?)
     }
 
     /// Records that the turn `turn_key` is about to invoke `runner.resume` for its approval.
@@ -466,8 +504,14 @@ impl Decisions<'_> {
                     expires_at_ms,
                     ui,
                     first,
+                    mut owner,
                 }) if expires_at_ms > now_ms => {
-                    let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
+                    let delivered =
+                        self.is_delivered(Some(id), &checkpoint_id, &digest, &out_key)?;
+                    if let Some(copy) = &mut owner {
+                        copy.delivered =
+                            self.is_delivered(None, &checkpoint_id, &digest, &copy.out_key)?;
+                    }
                     let pending = PendingApproval {
                         id,
                         session_id,
@@ -483,10 +527,22 @@ impl Decisions<'_> {
                         ui,
                         first,
                         delivered,
+                        owner,
+                        in_owner_chat: false,
                     };
                     approvals.retain(|(chat, older)| {
-                        let replaced = *chat == conversation
-                            && (pending.replaces(older) || pending.shares_numbers(older));
+                        let copied = pending.owner.as_ref().map(|copy| &copy.chat);
+                        let replaced =
+                            [Some(&conversation), copied]
+                                .into_iter()
+                                .flatten()
+                                .any(|ck| {
+                                    let new = pending.seen_in(&conversation, ck);
+                                    let old = older.seen_in(chat, ck);
+                                    new.zip(old).is_some_and(|(new, old)| {
+                                        new.replaces(&old) || new.shares_numbers(&old)
+                                    })
+                                });
                         if replaced {
                             stale.push((older.id, "replaced"));
                         }

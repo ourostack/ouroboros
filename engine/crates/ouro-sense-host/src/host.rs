@@ -83,7 +83,7 @@ mod side;
 pub use side::{BRIEF, HANDED_BACK};
 
 use decisions::{
-    ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
+    ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, Passed, ResumedDisposition,
     ResumedRecord, Resuming, approval_digest_in_params, payload_carries_approval_digest,
     stored_payload_matches_approval,
 };
@@ -673,9 +673,45 @@ struct PendingApproval {
     /// True only once outbound delivery of the card has been confirmed (receipt recorded).
     /// Typed replies cannot bind to or approve an undelivered card.
     delivered: bool,
+    /// The same request in the owner's own chat, when nobody in the chat that asked can approve.
+    owner: Option<Box<OwnerCopy>>,
+    /// Whether this is the request as the owner's own chat has it ([`Self::seen_in`]).
+    in_owner_chat: bool,
+}
+
+/// The card that asks the owner, in their own chat, for a yes to a request made in another one.
+/// It is no request of its own: answering either card settles both.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct OwnerCopy {
+    /// The owner's chat ([`conv_key`]).
+    chat: String,
+    out_key: String,
+    first: usize,
+    #[serde(skip)]
+    delivered: bool,
+    /// The chat that asked, as the owner is told of it.
+    asked_in: String,
+    /// The sense of the chat that asked, and the message the owner's answer goes there as.
+    sense_id: String,
+    answer: InboundParams,
 }
 
 impl PendingApproval {
+    /// The request as the chat `ck` has it, when it was made in `asked_in`: with the reply numbers
+    /// and the delivery of the card that chat got.
+    fn seen_in(&self, asked_in: &str, ck: &str) -> Option<Self> {
+        if asked_in == ck {
+            return Some(self.clone());
+        }
+        let copy = self.owner.as_ref().filter(|copy| copy.chat == ck)?;
+        let mut seen = self.clone();
+        seen.out_key.clone_from(&copy.out_key);
+        seen.first = copy.first;
+        seen.delivered = copy.delivered;
+        seen.in_owner_chat = true;
+        Some(seen)
+    }
+
     /// Whether it asks for the same thing as `older`, or goes out in its place.
     fn replaces(&self, older: &Self) -> bool {
         self.prompt.checkpoint_id == older.prompt.checkpoint_id || self.out_key == older.out_key
@@ -931,6 +967,27 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
 /// How many recent 1:1 chats are checked for the owner's.
 const OWNER_CHAT_CANDIDATES: usize = 50;
 
+/// Senses the owner is never asked for an approval on: a call has ended by the time it is asked,
+/// and the other two carry letters and other agents.
+const NOT_READ_BY_THE_OWNER: [&str; 3] = ["voice", "mail", "a2a"];
+
+/// Keys the card that asks the owner for a request made in another chat. Never an `out:` key, whose
+/// receipt says the turn was answered.
+const ASKED_PREFIX: &str = "asked:";
+
+/// Keys the owner's answer as the chat that asked takes it in.
+const ANSWER_PREFIX: &str = "owner-answer:";
+
+/// The owner's latest 1:1 on a transport.
+struct OwnerChat {
+    conversation_id: String,
+    /// The owner's id there, and the trust they have in it.
+    sender: String,
+    trust: Trust,
+    /// Where their latest message there is in the journal.
+    last: u64,
+}
+
 /// A few words on why a turn failed, for the owner: the HTTP status when the detail has one.
 fn short_reason(detail: &str, outage: bool) -> String {
     let status = detail.match_indices("HTTP ").find_map(|(i, _)| {
@@ -1138,14 +1195,18 @@ impl Host {
             .collect()
     }
 
-    /// The chats with an approval open here.
+    /// The chats with an approval open here, the owner's own among them when they were asked there.
     pub fn chats_asking(&self) -> Vec<String> {
         let now = self.now();
         let open = lock(&self.inner.approvals);
-        let open = open
-            .iter()
-            .filter(|(_, cards)| cards.iter().any(|p| !p.expired(now)));
-        open.map(|(chat, _)| chat.clone()).collect()
+        let mut chats = HashSet::new();
+        for (chat, cards) in open.iter() {
+            for card in cards.iter().filter(|p| !p.expired(now)) {
+                chats.insert(chat.clone());
+                chats.extend(card.owner.as_ref().map(|copy| copy.chat.clone()));
+            }
+        }
+        chats.into_iter().collect()
     }
 
     /// Whether the connected sense declared `action` at its handshake.
@@ -1388,21 +1449,7 @@ impl Host {
             steer::STEER_MODE
         };
         let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
-        for field in [
-            "tenant_id",
-            "tenantId",
-            "is_group",
-            "participants",
-            "chat_name",
-            "peer",
-            "admitted",
-            "conversation_type",
-            "member_id",
-        ] {
-            if let Some(v) = person.transport_meta.get(field) {
-                transport_meta[field] = v.clone();
-            }
-        }
+        copy_chat_meta(&person.transport_meta, &mut transport_meta);
         let params = InboundParams {
             idempotency_key: handed.journal_key(),
             transport: transport.clone(),
@@ -2314,23 +2361,15 @@ impl Host {
 
     /// The approvals waiting in a chat, oldest first.
     fn waiting_cards(&self, ck: &str) -> Vec<PendingApproval> {
-        lock(&self.inner.approvals)
-            .get(ck)
-            .cloned()
-            .unwrap_or_default()
+        cards_in(&lock(&self.inner.approvals), ck)
     }
 
-    /// Lets go of one of a chat's cards and settles it, leaving the others waiting.
-    fn let_go(&self, ck: &str, id: u64, reason: &str) {
-        {
-            let mut approvals = lock(&self.inner.approvals);
-            if let Some(cards) = approvals.get_mut(ck) {
-                cards.retain(|p| p.id != id);
-                if cards.is_empty() {
-                    approvals.remove(ck);
-                }
-            }
-        }
+    /// Lets go of one card, in every chat that has it, and settles it.
+    fn let_go(&self, id: u64, reason: &str) {
+        lock(&self.inner.approvals).retain(|_, cards| {
+            cards.retain(|p| p.id != id);
+            !cards.is_empty()
+        });
         self.settle_cards(&[id], reason);
     }
 
@@ -2673,7 +2712,17 @@ impl Host {
             }
         };
         let friends = self.inner.friends.as_ref();
-        let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
+        // An answer the owner gave in their own chat is theirs as that chat knows them.
+        let bound = match self.passed_answer(job) {
+            Err(e) => {
+                self.decision_store_failed("passed", &e);
+                return self.answer_later(job, attempt, &e.to_string());
+            }
+            Ok(Some(answer)) => (self.inner.config.binding(&answer.by_sense))
+                .map(|theirs| identity::bind_inbound(theirs, friends, &answer.by, || false)),
+            Ok(None) => Some(identity::bind_inbound(binding, friends, p, vouched)),
+        };
+        let Some(Ok(sender)) = bound else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
         // A message another of the agent's sessions left for this chat is the agent's own words.
@@ -2838,8 +2887,21 @@ impl Host {
                     return false;
                 }
             };
-            if let Some(Decided::Approval(approved)) = decided {
-                return self.replay_approval(ctx, &ck, approved);
+            match decided {
+                Some(Decided::Approval(approved)) => {
+                    return self.replay_approval(ctx, &ck, approved);
+                }
+                Some(Decided::Passed { checkpoint_id }) => {
+                    return match self.decisions().passed(&checkpoint_id) {
+                        Ok(Some(passed)) => self.pass_answer(ctx, passed),
+                        Ok(None) => true,
+                        Err(e) => {
+                            self.decision_store_failed("replay", &e);
+                            self.answer_later(ctx.job, ctx.attempt, &e.to_string())
+                        }
+                    };
+                }
+                None => {}
             }
         }
         let mut text = String::new();
@@ -3280,7 +3342,12 @@ impl Host {
                 if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
                     return true;
                 }
-                let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
+                let arguments = self.asked_arguments(&prompt);
+                let mut ui = approval_card(&prompt, &arguments);
+                // An answer the owner sent from their own chat doesn't put them in this one.
+                let nobody_here = ctx.sender.effective < prompt.min_trust
+                    || !matches!(self.passed_answer(ctx.job), Ok(None));
+                let owner = nobody_here.then(|| self.owner_to_ask(ctx, ck, &prompt));
                 let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
                 let identity = ApprovalIdentity {
                     checkpoint_id: prompt.checkpoint_id.clone(),
@@ -3295,17 +3362,38 @@ impl Host {
                     ui: ui.clone(),
                     first: decisions::first_reply(),
                     delivered: false,
+                    owner: None,
+                    in_owner_chat: false,
                 };
-                // The chat's other requests keep waiting, each under numbers of its own.
+                // The chat's other requests keep waiting, each under numbers of its own. Held
+                // until this one is among them, since two chats can ask the owner at once.
                 let now = self.now();
-                let (gone, waiting): (Vec<_>, Vec<_>) = self
-                    .waiting_cards(ck)
+                let mut open = lock(&self.inner.approvals);
+                let (mut gone, waiting): (Vec<_>, Vec<_>) = cards_in(&open, ck)
                     .into_iter()
                     .partition(|p| pending.replaces(p) || p.expired(now));
-                if let Some(next) = waiting.iter().map(PendingApproval::next).max() {
-                    pending.first = next;
-                }
+                pending.first = next_reply(&waiting);
                 let first = pending.first;
+                let mut asked = None;
+                if let Some(Ok((link, copy))) = &owner {
+                    let (over, theirs): (Vec<_>, Vec<_>) = cards_in(&open, &copy.chat)
+                        .into_iter()
+                        .partition(|p| pending.replaces(p) || p.expired(now));
+                    let mut copy = copy.clone();
+                    // Asked before a restart, the owner may already have the card, which isn't
+                    // sent twice: it keeps the numbers printed on it.
+                    let had = over
+                        .iter()
+                        .find(|old| old.prompt.checkpoint_id == pending.prompt.checkpoint_id);
+                    copy.first = had.map_or_else(|| next_reply(&theirs), |old| old.first);
+                    for old in over {
+                        if gone.iter().all(|p| p.id != old.id) {
+                            gone.push(old);
+                        }
+                    }
+                    asked = Some((link.clone(), copy.clone()));
+                    pending.owner = Some(Box::new(copy));
+                }
                 // Kept before the card goes out so digest-bound button replies and post-receipt
                 // recovery still find it, while typed replies remain ineligible until outbound
                 // delivery confirms success.
@@ -3313,19 +3401,37 @@ impl Host {
                     self.decision_store_failed("open", &e);
                     return false;
                 }
+                let prompt = pending.prompt.clone();
+                open.entry(ck.to_string()).or_default().push(pending);
+                drop(open);
                 for old in gone {
                     let expired = old.expired(now);
-                    self.let_go(ck, old.id, if expired { "expired" } else { "replaced" });
+                    self.let_go(old.id, if expired { "expired" } else { "replaced" });
                 }
-                lock(&self.inner.approvals)
-                    .entry(ck.to_string())
-                    .or_default()
-                    .push(pending);
+                // The owner is asked first: a receipt for this chat's card ends the turn, so a
+                // crash in between must not leave them unasked.
+                if let Some(owner) = owner {
+                    let waits = if let Some((link, copy)) = asked {
+                        if self.ask_owner(ctx, &link, &copy, &prompt, &arguments) {
+                            "my owner, and I've asked them"
+                        } else {
+                            "my owner, and I'm still trying to reach them"
+                        }
+                    } else {
+                        self.owner_not_asked(ctx, &owner.err().unwrap_or_default());
+                        "my owner, and I couldn't reach them, so please ask them yourself"
+                    };
+                    ui.facts.push(UiFact {
+                        label: "Waiting for".into(),
+                        value: waits.into(),
+                    });
+                }
                 let kind = if stream_id.is_some() {
                     OutboundKind::StreamFinal
                 } else {
                     OutboundKind::Message
                 };
+                let card_key = answer_key(&ctx.job.key, ctx.sent + 1);
                 let delivered = self.deliver_approval(
                     ctx,
                     kind,
@@ -3335,7 +3441,7 @@ impl Host {
                     identity.clone(),
                 );
                 if delivered {
-                    self.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
+                    self.confirm_approval_delivered(&card_key, &identity);
                 }
                 delivered
             }
@@ -3695,6 +3801,7 @@ impl Host {
         let p = &ctx.job.params;
         let owner_conversation =
             owner.and_then(|o| self.owner_chat(&ctx.job.sense_id, &p.transport, &o.id));
+        let owner_conversation = owner_conversation.map(|chat| chat.conversation_id);
         let Some(owner_conversation) = owner_conversation else {
             self.emit(
                 "failure_notice_withheld",
@@ -3794,7 +3901,7 @@ impl Host {
 
     /// The owner's 1:1 on `transport`: the latest chat not marked a group, and not a relay,
     /// whose sender binds to the owner's friend record (`owner_id`).
-    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<String> {
+    fn owner_chat(&self, sense_id: &str, transport: &str, owner_id: &str) -> Option<OwnerChat> {
         if transport.contains('\0') {
             return None;
         }
@@ -3853,8 +3960,252 @@ impl Host {
                 tenant,
             )
             .ok()?;
-            (bound.friend_id.as_deref() == Some(owner_id)).then_some(conversation)
+            (bound.friend_id.as_deref() == Some(owner_id)).then(|| OwnerChat {
+                conversation_id: conversation,
+                sender: sender.to_string(),
+                trust: bound.effective,
+                last: row.get("last").and_then(Value::as_u64).unwrap_or_default(),
+            })
         })
+    }
+
+    /// Where the owner is asked for a yes that nobody in the chat `ck` can give, and the card's
+    /// particulars: the 1:1 they last wrote in, on any connected sense they read messages in.
+    /// `Err` says why there is none.
+    fn owner_to_ask(
+        &self,
+        ctx: &Ctx<'_>,
+        ck: &str,
+        prompt: &ApprovalPrompt,
+    ) -> Result<(Arc<SenseLink>, OwnerCopy), String> {
+        let owner = self.inner.friends.owner().ok_or("no owner is known")?;
+        let mut paused = None;
+        let mut latest: Option<(OwnerChat, String, Arc<SenseLink>)> = None;
+        for binding in &self.inner.config.senses {
+            let sense_id = binding.sense_id.as_str();
+            if NOT_READ_BY_THE_OWNER.contains(&sense_id) {
+                continue;
+            }
+            let Ok(link) = self.link_for(sense_id) else {
+                continue;
+            };
+            for bound in &binding.transports {
+                let Some(chat) = self.owner_chat(sense_id, &bound.transport, &owner.id) else {
+                    continue;
+                };
+                if chat.trust < prompt.min_trust
+                    || conv_key(&bound.transport, &chat.conversation_id) == ck
+                {
+                    continue;
+                }
+                if let Err(why) = self.check_unprompted(sense_id) {
+                    paused = Some(why);
+                    continue;
+                }
+                if latest
+                    .as_ref()
+                    .is_none_or(|(best, ..)| best.last < chat.last)
+                {
+                    latest = Some((chat, bound.transport.clone(), link.clone()));
+                }
+            }
+        }
+        let (chat, transport, link) =
+            latest.ok_or_else(|| paused.unwrap_or_else(|| "no owner chat is known".into()))?;
+        let p = &ctx.job.params;
+        let mut transport_meta = json!({ relay::RELAY_META: { "from": "the owner's own chat" } });
+        copy_chat_meta(&p.transport_meta, &mut transport_meta);
+        let chat_key = conv_key(&transport, &chat.conversation_id);
+        let copy = OwnerCopy {
+            chat: chat_key.clone(),
+            out_key: format!("{ASKED_PREFIX}{}:{chat_key}", prompt.checkpoint_id),
+            first: decisions::first_reply(),
+            delivered: false,
+            asked_in: self.asked_in(ctx),
+            sense_id: ctx.job.sense_id.clone(),
+            answer: InboundParams {
+                idempotency_key: format!("{ANSWER_PREFIX}{}", prompt.checkpoint_id),
+                transport: p.transport.clone(),
+                conversation_id: p.conversation_id.clone(),
+                thread_id: p.thread_id.clone(),
+                sender_external_id: chat.sender,
+                sent_at: 0,
+                content_blocks: Vec::new(),
+                attachments: Vec::new(),
+                transport_meta,
+            },
+        };
+        Ok((link, copy))
+    }
+
+    /// Who the request `ctx` makes is for, by name. Read from where it came from, since the sender
+    /// is the owner once they have answered an earlier one.
+    fn asker(&self, ctx: &Ctx<'_>) -> String {
+        let friends = self.inner.friends.records();
+        let friend = friends
+            .iter()
+            .find(|f| Some(&f.id) == ctx.origin.friend_id.as_ref());
+        let name = friend.map(|f| f.name.trim()).filter(|n| !n.is_empty());
+        name.map_or_else(|| "Someone".to_string(), str::to_string)
+    }
+
+    /// How the owner is told which chat asked.
+    fn asked_in(&self, ctx: &Ctx<'_>) -> String {
+        let p = &ctx.job.params;
+        if identity::is_group(&p.transport, &p.transport_meta) {
+            return self.chat_label(ctx);
+        }
+        format!("my chat with {}", self.asker(ctx))
+    }
+
+    /// Sends the owner the card for a request another chat made, showing who asked, where and the
+    /// call itself, and nothing else said there. Returns whether it is known to have arrived; one
+    /// that isn't is sent again by recovery, as any approval card is.
+    fn ask_owner(
+        &self,
+        ctx: &Ctx<'_>,
+        link: &SenseLink,
+        copy: &OwnerCopy,
+        prompt: &ApprovalPrompt,
+        arguments: &str,
+    ) -> bool {
+        let mut ui = approval_card(prompt, arguments);
+        ui.body = format!(
+            "{} asked for this in {}.\n\n{}",
+            self.asker(ctx),
+            copy.asked_in,
+            ui.body
+        );
+        ui.facts = vec![UiFact {
+            label: "Once you answer".into(),
+            value: "I carry on in that chat".into(),
+        }];
+        let Some((transport, conversation_id)) = copy.chat.split_once(":") else {
+            return false;
+        };
+        let identity = ApprovalIdentity {
+            checkpoint_id: prompt.checkpoint_id.clone(),
+            digest: prompt.digest.clone(),
+        };
+        let text = compose::text_fallback(&ui, copy.first);
+        let params = OutboundParams {
+            meta: SenseLink::blank_meta(),
+            idempotency_key: copy.out_key.clone(),
+            transport: transport.into(),
+            conversation_id: conversation_id.into(),
+            thread_id: None,
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text,
+            composed_ui: link.capabilities.composed_ui.then_some(ui),
+            attachments: Vec::new(),
+        };
+        let delivered = self.deliver_params(link, &params, Some(identity.clone()));
+        if delivered {
+            self.confirm_approval_delivered(&copy.out_key, &identity);
+        }
+        self.emit(
+            "approval_asked_of_owner",
+            Level::Info,
+            &[("key", json!(ctx.job.key)), ("delivered", json!(delivered))],
+        );
+        delivered
+    }
+
+    fn owner_not_asked(&self, ctx: &Ctx<'_>, why: &str) {
+        self.alert(
+            "approval_owner_not_asked",
+            &ctx.job.key,
+            &format!(
+                "a request in {} needs the owner's approval and they weren't asked: {why}",
+                self.asked_in(ctx)
+            ),
+        );
+    }
+
+    /// Keeps the owner's answer to a request another chat made, then sends it there.
+    fn answer_for(
+        &self,
+        ctx: &mut Ctx<'_>,
+        prompt: &ApprovalPrompt,
+        copy: OwnerCopy,
+        decision: Decision,
+    ) -> bool {
+        let said = match decision {
+            Decision::Granted => "Approved",
+            Decision::Denied => "Denied",
+        };
+        let mut by = ctx.job.params.clone();
+        by.content_blocks.clear();
+        by.attachments.clear();
+        let mut to = copy.answer;
+        to.sent_at = self.now();
+        to.sender_external_id.clone_from(&by.sender_external_id);
+        to.content_blocks = vec![ContentBlock::ApprovalAnswer {
+            request_id: prompt.checkpoint_id.clone(),
+            digest: prompt.digest.clone(),
+            decision,
+        }];
+        let passed = Passed {
+            turn: ctx.job.key.clone(),
+            by_sense: ctx.job.sense_id.clone(),
+            by,
+            sense_id: copy.sense_id,
+            to,
+            told: format!("{said}. I'm carrying on in {}.", copy.asked_in),
+        };
+        let checkpoint_id = prompt.checkpoint_id.clone();
+        let decisions = self.decisions();
+        let stands = decisions.pass(&checkpoint_id, &passed).and_then(|stands| {
+            if stands.as_ref().is_some_and(|s| s.turn == ctx.job.key) {
+                decisions.decide(&ctx.job.key, &Decided::Passed { checkpoint_id })?;
+            }
+            Ok(stands)
+        });
+        match stands {
+            Ok(stands) => self.pass_answer(ctx, stands.unwrap_or(passed)),
+            Err(e) => {
+                self.decision_store_failed("pass", &e);
+                self.answer_later(ctx.job, ctx.attempt, &e.to_string())
+            }
+        }
+    }
+
+    /// Takes the owner's answer in as a message of the chat that asked, whose own turn acts on it
+    /// once however often this runs, and tells the owner. An answer that comes after the one that
+    /// stands sends that one on too, in case its own turn stopped before it could.
+    fn pass_answer(&self, ctx: &mut Ctx<'_>, passed: Passed) -> bool {
+        let ck = conv_key(&passed.to.transport, &passed.to.conversation_id);
+        let bound = self.capture_approval_bindings(&ck);
+        if let Err(e) = self.admit(&passed.sense_id, passed.to, bound) {
+            self.alert("owner_answer_not_passed", &ctx.job.key, &e);
+            return self.answer_later(ctx.job, ctx.attempt, &e);
+        }
+        let told = if passed.turn == ctx.job.key {
+            &passed.told
+        } else {
+            "You already answered that one, and your first answer stands."
+        };
+        self.deliver(ctx, OutboundKind::Message, None, told, None)
+    }
+
+    /// Leaves a turn on the way to passing on the owner's answer to be tried again.
+    fn answer_later(&self, job: &Job, attempt: u32, why: &str) -> bool {
+        let max = self.inner.config.max_turn_attempts;
+        let _ = self.inner.store.fail_turn(&job.key, why, max);
+        self.book_replay(job, attempt);
+        false
+    }
+
+    /// The owner's answer `job` carries, if it is the very one kept for its request: a sense can't
+    /// make one up.
+    fn passed_answer(&self, job: &Job) -> ouro_arc::Result<Option<Passed>> {
+        let Some(checkpoint_id) = job.params.idempotency_key.strip_prefix(ANSWER_PREFIX) else {
+            return Ok(None);
+        };
+        let passed = self.decisions().passed(checkpoint_id)?;
+        Ok(passed.filter(|p| p.sense_id == job.sense_id && p.to == job.params))
     }
 
     /// Books the turn to be replayed once the wait after this attempt is over.
@@ -3988,7 +4339,7 @@ impl Host {
         };
         let (expired, live): (Vec<_>, Vec<_>) = fits.into_iter().partition(|p| p.expired(now));
         for card in &expired {
-            self.let_go(ck, card.id, "expired");
+            self.let_go(card.id, "expired");
         }
         let reply = match live.last() {
             None if !expired.is_empty() => "That approval expired, so I did nothing.".to_string(),
@@ -4069,7 +4420,7 @@ impl Host {
             );
         };
         if pending.expired(self.now()) {
-            self.let_go(ck, pending.id, "expired");
+            self.let_go(pending.id, "expired");
             return self.deliver(
                 ctx,
                 OutboundKind::Message,
@@ -4094,6 +4445,11 @@ impl Host {
                 None,
             );
         }
+        if pending.in_owner_chat
+            && let Some(copy) = pending.owner
+        {
+            return self.answer_for(ctx, &pending.prompt, *copy, decision);
+        }
         let approved = Approved {
             origin: pending.origin.or_else(|| {
                 let (key, _) = pending.out_key.strip_prefix("out:")?.rsplit_once(':')?;
@@ -4117,7 +4473,7 @@ impl Host {
             self.decision_store_failed("decide", &e);
             return false;
         }
-        self.let_go(ck, pending.id, "answered");
+        self.let_go(pending.id, "answered");
         self.resume_approved(ctx, ck, &approved)
     }
 
@@ -4422,7 +4778,7 @@ impl Host {
         // A crash between recording the decision and letting go of the card left the card open.
         for card in self.waiting_cards(ck) {
             if card.prompt.checkpoint_id == approved.checkpoint_id {
-                self.let_go(ck, card.id, "answered");
+                self.let_go(card.id, "answered");
             }
         }
         let resumed_record = match self.decisions().resumed_record(&ctx.job.key) {
@@ -5074,18 +5430,27 @@ impl Host {
         }
     }
 
-    /// Durably records delivery for `(checkpoint_id, digest)` and flips `pending.delivered` in
-    /// memory ONLY when the active pending approval's exact `(checkpoint_id, digest)` matches.
-    fn confirm_approval_delivered(&self, checkpoint_id: &str, digest: &str) {
-        if let Err(e) = self.decisions().mark_delivered(checkpoint_id, digest) {
+    /// Durably records delivery of the card sent under `out_key`, and flips it in memory ONLY when
+    /// a pending approval's exact `(checkpoint_id, digest)` matches. The owner's copy counts for
+    /// the owner's chat alone, and the asking chat's card for that chat alone.
+    fn confirm_approval_delivered(&self, out_key: &str, identity: &ApprovalIdentity) {
+        let (checkpoint_id, digest) = (&identity.checkpoint_id, &identity.digest);
+        let to_owner = out_key.starts_with(ASKED_PREFIX);
+        let card = if to_owner { out_key } else { checkpoint_id };
+        if let Err(e) = self.decisions().mark_delivered(card, checkpoint_id, digest) {
             self.decision_store_failed("delivered", &e);
         }
         let mut approvals = lock(&self.inner.approvals);
         for pending in approvals.values_mut().flatten() {
-            if pending.prompt.checkpoint_id == checkpoint_id
-                && ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes())
+            if pending.prompt.checkpoint_id != *checkpoint_id
+                || !ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes())
             {
+                continue;
+            }
+            if !to_owner {
                 pending.delivered = true;
+            } else if let Some(copy) = &mut pending.owner {
+                copy.delivered = true;
             }
         }
     }
@@ -5339,7 +5704,7 @@ impl Host {
                     &identity.digest,
                 )
             {
-                host.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
+                host.confirm_approval_delivered(&out_key, &identity);
             }
         })
         .map_err(|error| match error {
@@ -7137,6 +7502,43 @@ fn sense_pause_flag(sense_id: &str) -> String {
 
 /// Why a recovered turn that was last alive before the replay window is abandoned.
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
+
+/// The approvals waiting in the chat `ck`, oldest first, the ones the owner is asked for there
+/// among them.
+fn cards_in(open: &HashMap<String, Vec<PendingApproval>>, ck: &str) -> Vec<PendingApproval> {
+    let mut cards: Vec<_> = open
+        .iter()
+        .flat_map(|(chat, cards)| cards.iter().filter_map(|p| p.seen_in(chat, ck)))
+        .collect();
+    cards.sort_by_key(|p| p.id);
+    cards
+}
+
+/// The number a new card's replies start at beside the `waiting` ones.
+fn next_reply(waiting: &[PendingApproval]) -> usize {
+    let next = waiting.iter().map(PendingApproval::next).max();
+    next.unwrap_or_else(decisions::first_reply)
+}
+
+/// Copies what tells a chat from another, and who is in it, from a message's `transport_meta`.
+fn copy_chat_meta(from: &Value, to: &mut Value) {
+    for field in [
+        "tenant_id",
+        "tenantId",
+        "is_group",
+        "participants",
+        "chat_name",
+        "peer",
+        "admitted",
+        "conversation_type",
+        "chat_type",
+        "member_id",
+    ] {
+        if let Some(v) = from.get(field) {
+            to[field] = v.clone();
+        }
+    }
+}
 
 /// Asks which of the requests still waiting a word like "approve" was for.
 fn which_request(waiting: &[&PendingApproval]) -> String {
