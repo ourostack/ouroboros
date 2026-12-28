@@ -236,6 +236,9 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
       ...rest,
       detail: rest.detail ?? summary,
     }
+    if (state.waitingInstalled && state.latestVersion && state.latestVersion !== currentVersion) {
+      deps.pruneWaiting?.(state.latestVersion, preserve)
+    }
     await trackWait(deps, previous, state, summary, now)
     deps.writeState(state)
     if (outcome === "updated") deps.pruneAfterUpdate?.(preserve)
@@ -325,7 +328,6 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const waitForRoom = async (target: string, source?: ReleaseSourceName): Promise<SelfUpdateResult | null> => {
     const low = await memoryShortfall()
     if (!low) return null
-    if (target !== currentVersion) deps.pruneWaiting?.(target, preserve)
     // A person's pin holds the hourly passes, so only they can try this again.
     const held = deps.readIntent()
     const pinned = held?.mode === "pinned" && held.reason !== "auto-rollback"
