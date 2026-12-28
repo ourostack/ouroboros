@@ -287,6 +287,10 @@ pub trait TurnRunner: Send + Sync {
     /// handshake for this sense, or shutdown, disconnects `cancel` even during backoff.
     fn recover_silent(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}
 
+    /// The same for a sense that hasn't connected since this host started, from
+    /// [`Host::expect`].
+    fn recover_missing(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}
+
     /// Waits for the old Windows foreground tree before taking another attempt.
     /// False only when the server is shutting down.
     #[cfg(windows)]

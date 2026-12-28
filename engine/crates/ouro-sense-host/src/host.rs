@@ -2298,6 +2298,24 @@ impl Host {
         );
     }
 
+    /// Has the runner bring back each of `senses` unless it connects first. A plugin that was
+    /// already hung when this host started never makes a link whose silence could be noticed.
+    /// Call it before anything can connect.
+    pub fn expect(&self, senses: impl IntoIterator<Item = String>) {
+        for sense in senses {
+            let (stop, cancel) = std::sync::mpsc::channel();
+            {
+                let mut watches = lock(&self.inner.silent);
+                if self.inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                watches.insert(sense.clone(), stop);
+            }
+            let host = self.clone();
+            std::thread::spawn(move || host.inner.runner.recover_missing(&host, &sense, cancel));
+        }
+    }
+
     /// Drops a link whose plugin has sent nothing, not even a heartbeat, for [`SILENT_BEATS`]
     /// heartbeat intervals: a hung plugin (stopped, deadlocked) then reads as disconnected, the
     /// way a dead one does, instead of connected and answering nothing.
