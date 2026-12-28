@@ -2581,9 +2581,35 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
     a_minute_later();
     assert!(mind().contains("frozen at look 2 of 3"));
     a_minute_later();
+    let minder: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("state/minder.json")).unwrap())
+            .unwrap();
+    let since = minder["since_ms"].as_u64().unwrap();
     let third = mind();
     assert!(third.contains("a new daemon answers"), "{third}");
     let back = ouro_daemon::read_descriptor(&root).unwrap();
+    // The agent hears that it froze and was restarted, not that something unknown ended it.
+    let interruption = || {
+        let status: Value =
+            serde_json::from_str(&ouro(&["status", "--bundle", b, "--json"])).unwrap();
+        status["data"]["last_interruption"].clone()
+    };
+    let last = interruption();
+    assert_eq!(last["reason"], "frozen", "{last}");
+    assert_eq!(last["frozen_since_ms"], since);
+    assert!(last["stopped_at_ms"].as_u64().unwrap() >= since);
+    assert_eq!(last["downtime_ms"], back.started_at_ms - since);
+    let summary = last["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("froze (") && summary.contains("down for at least "),
+        "{summary}"
+    );
+    eprintln!("after a freeze: {summary}");
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let told = store.list_scheduled_tasks().unwrap();
+    assert_eq!(told.iter().filter(|t| t.prompt == summary).count(), 1);
     assert_ne!(back.pid, frozen.pid);
     assert!(
         ouro_daemon::ControlClient::from_descriptor(&back)
@@ -2591,6 +2617,25 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
             .is_ok()
     );
     assert_eq!(mind(), "", "the new daemon answers");
+
+    // The note is about the first daemon only. Something else ends this one.
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &back.pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while interruption()["restarted_at_ms"].is_u64() {
+        assert!(std::time::Instant::now() < give_up, "it never went");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let last = interruption();
+    assert!(last["reason"].is_null(), "{last}");
+    let up: Value = serde_json::from_str(&ouro(&["up", "--bundle", b, "--json"])).unwrap();
+    assert_eq!(up["ok"], true, "{up}");
+    let back = ouro_daemon::read_descriptor(&root).unwrap();
 
     assert_eq!(call(&["down", "--bundle", b]).exit, EXIT_DONE);
     assert_eq!(mind(), "", "a daemon stopped on purpose stays stopped");

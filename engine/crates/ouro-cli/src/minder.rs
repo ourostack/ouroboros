@@ -13,8 +13,10 @@ use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_daemon::installation::Record;
+use ouro_daemon::interruptions;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,6 +45,9 @@ pub(crate) struct State {
     pub daemon: u64,
     /// Frozen looks in a row.
     pub silent: u32,
+    /// When the first of those was.
+    #[serde(default)]
+    pub since_ms: u64,
     pub looked_ms: u64,
     /// The build the daemon last said it runs.
     pub commit: String,
@@ -114,8 +119,9 @@ pub(crate) trait Host {
     fn frozen(&self, started: u64) -> Result<Frozen, String>;
     /// Puts back the older build before `commit`, when `commit` is the one installed.
     fn go_back(&self, commit: &str) -> Result<String, String>;
-    /// Stops the daemon that started at `started`.
-    fn stop(&self, started: u64, pid: u32) -> Result<(), String>;
+    /// Stops the daemon that started at `started`, frozen since `since`, and leaves `why` for the
+    /// next one to tell the agent.
+    fn stop(&self, started: u64, pid: u32, since: u64, why: &str) -> Result<(), String>;
     /// Starts it again, and waits until the new one answers.
     fn start(&self, owed: &Owed) -> Result<(), String>;
 }
@@ -166,6 +172,10 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
         return None;
     };
     state.silent += 1;
+    // 0 when an older minder counted the looks before this one.
+    if state.silent == 1 || state.since_ms == 0 {
+        state.since_ms = now;
+    }
     if state.silent < LOOKS {
         let said = format!("frozen at look {} of {LOOKS}: {why}", state.silent);
         return match host.save(&state) {
@@ -175,7 +185,7 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
     }
     state.silent = 0;
     let said = format!("frozen for {LOOKS} looks ({why})");
-    match bring_back(host, now, started, &mut state) {
+    match bring_back(host, now, started, &why, &mut state) {
         Ok(done) => did(format!("{said}; {done}"), false),
         Err(why) => did(format!("{said}; {why}"), true),
     }
@@ -187,6 +197,7 @@ fn bring_back(
     host: &dyn Host,
     now: u64,
     started: u64,
+    why: &str,
     state: &mut State,
 ) -> Result<String, String> {
     let kept = |state: &State| {
@@ -221,7 +232,7 @@ fn bring_back(
         };
     }
     let pid = frozen.pid;
-    if let Err(why) = host.stop(started, pid) {
+    if let Err(why) = host.stop(started, pid, state.since_ms, why) {
         // A second kill can miss a process that finally exited after the first one.
         let failure = format!("{said}it could not be stopped: {why}");
         if state.owed != previous {
@@ -471,11 +482,21 @@ impl Host for Here<'_> {
         out.error.map_or(Ok(text.clone()), |_| Err(text))
     }
 
-    fn stop(&self, started: u64, pid: u32) -> Result<(), String> {
+    fn stop(&self, started: u64, pid: u32, since: u64, why: &str) -> Result<(), String> {
         let desc = read_descriptor(self.bundle).filter(|d| d.started_at_ms == started);
         let desc = desc.ok_or("another daemon has taken its place")?;
+        // Bringing it back matters more than saying why: trouble with the note goes to the log.
+        let noted = |did: std::io::Result<()>| {
+            if let Err(e) = did {
+                let _ = writeln!(std::io::stderr(), "can't note why process {pid} stops: {e}");
+            }
+        };
+        noted(interruptions::note_frozen(self.bundle, pid, since, why));
         // Frozen, it can't stop itself; turns go on from their last saved step.
-        (self.run)("kill", &["-KILL", &pid.to_string()])?;
+        if let Err(why) = (self.run)("kill", &["-KILL", &pid.to_string()]) {
+            noted(interruptions::forget_frozen(self.bundle));
+            return Err(why);
+        }
         let gone = || crate::nobody_listens(&desc.addr);
         let limit = Duration::from_secs(10).min(self.comes_back);
         restart_cli::wait(limit, self.pause, gone);
@@ -673,6 +694,8 @@ mod tests {
         looks: RefCell<Vec<Look>>,
         state: RefCell<State>,
         did: RefCell<Vec<String>>,
+        /// What each stop was told to leave behind.
+        told: RefCell<Vec<(u64, String)>>,
     }
 
     impl World {
@@ -711,8 +734,9 @@ mod tests {
                 starter: Starter::Up,
             })
         }
-        fn stop(&self, started: u64, _: u32) -> Result<(), String> {
+        fn stop(&self, started: u64, _: u32, since: u64, why: &str) -> Result<(), String> {
             self.did.borrow_mut().push(format!("restart {started}"));
+            self.told.borrow_mut().push((since, why.into()));
             Ok(())
         }
         fn start(&self, _: &Owed) -> Result<(), String> {
@@ -743,6 +767,7 @@ mod tests {
         let world = World::default();
         let said = world.see(vec![silent(7), silent(7), silent(7), silent(7)]);
         assert_eq!(*world.did.borrow(), ["restart 7"]);
+        assert_eq!(*world.told.borrow(), [(60_000, "timed out".to_owned())]);
         assert_eq!(said[0].as_deref(), Some("frozen at look 1 of 3: timed out"));
         let restart = said[2].as_deref().unwrap();
         assert_eq!(
