@@ -278,7 +278,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "clone",
         aliases: &[],
-        summary: "Bring an agent to this computer from its git remote: fetch it, turn its sync on, check that its vault opens, start it, and list what it could do on its other computers and can't do here (`doctor --moved`). Run it again after a stop and it goes on from there",
+        summary: "Bring an agent to this computer from its git remote: fetch it, turn its sync on, check that its vault opens, start it, set up its channels from the vault on a Mac, and list what it could do on its other computers and can't do here (`doctor --moved`). Run it again after a stop and it goes on from there",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -6052,7 +6052,7 @@ fn execute_for_bundle(
                         valid: vec!["--bring".into()],
                     });
                 }
-                return Ok(sense_connect::bring(&daemon));
+                return Ok(sense_connect::bring(&daemon, true));
             }
             if has(p, "connect") {
                 if has(p, "pause") || has(p, "resume") {

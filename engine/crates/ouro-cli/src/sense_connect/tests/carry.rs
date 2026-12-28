@@ -50,6 +50,7 @@ impl Mac {
     fn alone(mut self) -> Self {
         self.copies = json!([{"name": "New Mac", "here": true, "senses": [], "seen_s_ago": 1,
             "alive": true}]);
+        self.id = "new";
         self
     }
 
@@ -135,6 +136,45 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     let (_, states) = here.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"]);
     here.untouched();
+}
+
+/// Its old computer may be asleep, or have its sync off, and then says nothing.
+#[test]
+fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let kept = old.record(&TELEGRAM_BOT);
+    assert_eq!(kept["machine"], json!({"id": "old", "name": "old Mac"}));
+    let mut before = kept.clone();
+    before.as_object_mut().unwrap().remove("machine");
+
+    let mut new = Mac::new().alone();
+    new.vouched = false;
+    for (record, on) in [(&kept, "old Mac"), (&before, "the computer it came from")] {
+        new.says.replace(vec![json!({})]);
+        let (said, states) = new.bring(&[&TELEGRAM_BOT], std::slice::from_ref(record));
+        assert_eq!(states, ["telegram elsewhere"], "{said}");
+        assert!(
+            said.contains(&format!("stays on {on}, which hasn't said")),
+            "{said}"
+        );
+        assert!(said.contains("ouro-v2 senses --bring"), "{said}");
+        new.untouched();
+    }
+
+    new.stopped = vec!["old"];
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
+    assert_eq!(states, ["telegram here"], "{said}");
+
+    // Its own record needs nobody's word, and a person who asks has given theirs.
+    for (id, vouched) in [("old", false), ("new", true)] {
+        let mut mac = Mac::new().alone();
+        (mac.id, mac.vouched) = (id, vouched);
+        mac.needs_a_restart(2);
+        let (said, states) = mac.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
+        assert_eq!(states, ["telegram here"], "{said}");
+    }
 }
 
 #[test]
@@ -232,6 +272,12 @@ fn only_a_channel_that_works_is_kept_and_an_older_one_never_wins() {
     assert_eq!(kept(), made(5));
     save(&vault, "telegram", &made(6)).unwrap();
     assert_eq!(kept(), made(6));
+    // One kept before records said whose they are, as this same computer now says it.
+    let mut whose = made(6);
+    whose["machine"] = json!({"id": "old", "name": "old Mac"});
+    save(&vault, "telegram", &whose).unwrap();
+    save(&vault, "telegram", &made(6)).unwrap();
+    assert_eq!(kept(), whose);
 
     // A job somebody set up by hand stays theirs.
     let plist = std::fs::read_to_string(mac.plist()).unwrap();
