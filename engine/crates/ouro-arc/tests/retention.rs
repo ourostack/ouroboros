@@ -86,13 +86,15 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
         Message::user_text("check").with_id(format!("turn:{key}")),
         Message::assistant(vec![
             ContentBlock::tool_use("a", "read_file", json!({"path":"fixture"})),
-            ContentBlock::tool_use("c", "shell", json!({"command":"make"})),
+            ContentBlock::tool_use("c", "shell", json!({"command":"make","repeatable":true})),
+            ContentBlock::tool_use("e", "shell", json!({"command":"post hello"})),
             ContentBlock::tool_use("d", "post__reply", json!({"text":"hello"})),
         ]),
         Message::user(vec![
             ContentBlock::tool_result("a", "\u{e9}".repeat(32768), false),
             ContentBlock::tool_result("c", "broken ".repeat(4096), true),
             ContentBlock::tool_result("d", "sent as 7 ".repeat(64), false),
+            ContentBlock::tool_result("e", "sent as 8 ".repeat(64), false),
         ]),
         Message::user_text("keep this instruction"),
         Message::assistant(vec![ContentBlock::tool_use(
@@ -212,8 +214,8 @@ fn compact_requires_a_fresh_preview_and_the_last_writer_to_leave() {
         other => panic!("{other:?}"),
     };
     assert_eq!((result(0), result(1)), ((true, false), (true, true)));
-    // An outside tool's answer may be the receipt of something it sent.
-    assert_eq!(old[2].content[2], new[2].content[2]);
+    // An outside tool's answer, or a command's, may be the receipt of something it sent.
+    assert_eq!(old[2].content[2..], new[2].content[2..]);
     assert_eq!(store.get_record("habit_receipts", "r").unwrap(), receipt);
     assert_eq!(store.get_scheduled_task(ID).unwrap(), task);
     drop(store);
@@ -575,6 +577,55 @@ fn a_copy_put_back_is_not_local_however_it_was_put_back() {
         assert_eq!(preview(at).eligible, 1, "{how}");
         assert_eq!(fs::read_to_string(mirror(root)).unwrap(), original);
     }
+}
+
+#[test]
+fn a_copy_put_back_in_place_is_not_local_though_no_task_came_or_went_since() {
+    for how in ["a later save", "a backup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (store, original) = fixture(root);
+        let copy = root.join("copy.db");
+        if how == "a backup" {
+            store.backup_to(&copy).unwrap();
+            drop(store);
+        } else {
+            drop(store);
+            fs::copy(bundle_db_path(root), &copy).unwrap();
+            let store = ArcStore::open_bundle(root).unwrap();
+            store
+                .put_session_history_blob_cas(SESSION, &original, 1)
+                .unwrap()
+                .unwrap();
+        }
+        let preview =
+            || scheduled_history(root, Some("here"), SystemClock.now_ms() + AGE, None).unwrap();
+        assert!(!preview().custody_unverified, "{how}");
+        fs::copy(&copy, bundle_db_path(root)).unwrap();
+        let found = preview();
+        assert_eq!(
+            (found.eligible, found.custody_unverified),
+            (0, true),
+            "{how}"
+        );
+    }
+}
+
+#[test]
+fn a_session_file_set_aside_by_a_run_cut_off_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (store, _) = fixture(root);
+    drop(store);
+    let aside = root.join("state/sessions/.retaining-x");
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("original"), "old").unwrap();
+    let now = SystemClock.now_ms() + AGE;
+    let plan = scheduled_history(root, Some("here"), now, None).unwrap();
+    assert_eq!((plan.eligible, &plan.leftovers), (1, &vec![aside.clone()]));
+    let done = scheduled_history(root, Some("here"), now, plan.confirmation.as_deref()).unwrap();
+    assert_eq!(done.leftovers, [aside]);
+    assert!(done.mirror_errors.is_empty(), "{done:?}");
 }
 
 #[test]

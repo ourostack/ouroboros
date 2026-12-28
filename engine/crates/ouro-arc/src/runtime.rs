@@ -1,6 +1,7 @@
 //! Digest-bound approval ledger, outbound notice dedup/rate limit state, and counts-only counters.
 
 use crate::error::{ArcError, Result};
+use crate::retention::{Custody, history_saved};
 use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
 use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
@@ -83,7 +84,8 @@ pub enum OutboundHistoryCommit {
 }
 
 pub(crate) enum HistoryCasOutcome {
-    Committed(u64),
+    /// The new generation, and what to save beside the database once it has committed.
+    Committed(u64, Option<Custody>),
     Stale,
 }
 
@@ -135,7 +137,8 @@ pub(crate) fn apply_session_history_cas_in_tx(
         if changed != 1 {
             return Ok(HistoryCasOutcome::Stale);
         }
-        return Ok(HistoryCasOutcome::Committed(next_gen));
+        let custody = history_saved(tx, session_id).map_err(|e| e.to_string())?;
+        return Ok(HistoryCasOutcome::Committed(next_gen, custody));
     }
     if expected_generation != 0 {
         return Ok(HistoryCasOutcome::Stale);
@@ -151,7 +154,8 @@ pub(crate) fn apply_session_history_cas_in_tx(
     if inserted != 1 {
         return Ok(HistoryCasOutcome::Stale);
     }
-    Ok(HistoryCasOutcome::Committed(1))
+    let custody = history_saved(tx, session_id).map_err(|e| e.to_string())?;
+    Ok(HistoryCasOutcome::Committed(1, custody))
 }
 
 fn store_err(e: ArcError) -> ApprovalError {
@@ -761,8 +765,9 @@ impl ArcStore {
             history_json,
             expected_generation,
         )? {
-            HistoryCasOutcome::Committed(new_gen) => {
+            HistoryCasOutcome::Committed(new_gen, custody) => {
                 tx.commit().map_err(|e| e.to_string())?;
+                self.keep_custody(custody);
                 Ok(Some(new_gen))
             }
             HistoryCasOutcome::Stale => {
@@ -819,8 +824,9 @@ impl ArcStore {
             history_json,
             expected_generation,
         )? {
-            HistoryCasOutcome::Committed(generation) => {
+            HistoryCasOutcome::Committed(generation, custody) => {
                 tx.commit().map_err(|e| e.to_string())?;
+                self.keep_custody(custody);
                 Ok(OutboundHistoryCommit::Committed { generation })
             }
             HistoryCasOutcome::Stale => {
@@ -957,8 +963,9 @@ impl ArcStore {
                 history_json,
                 expected_generation,
             )? {
-                HistoryCasOutcome::Committed(committed_gen) => {
+                HistoryCasOutcome::Committed(committed_gen, custody) => {
                     tx.commit().map_err(|e| e.to_string())?;
+                    self.keep_custody(custody);
                     committed_gen
                 }
                 HistoryCasOutcome::Stale => {
