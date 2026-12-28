@@ -1,0 +1,2 @@
+- An automatic `ouro-v2` update now waits up to 12 minutes for an agent that is restarting, then restarts it onto the new build and checks it. Before, a restarting agent looked idle, so the update went in without checking the build there, and a bad one would have stayed.
+- The update log now names the agents it saw running the new build and those it didn't. It used to say every agent was restarted, even when none was.
