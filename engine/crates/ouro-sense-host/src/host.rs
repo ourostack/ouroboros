@@ -367,9 +367,9 @@ pub struct Said {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub said: Said,
-    /// When an earlier attempt of the turn, before a restart or a retry, had read it and saved
-    /// its steps.
-    /// `None` for the message that started the turn, and for one no earlier attempt read.
+    /// When the turn read it: when an earlier attempt, before a restart or a retry, had saved its
+    /// steps with it, or else when this attempt started. `None` for the message that started the
+    /// turn.
     pub read_ms: Option<u64>,
 }
 
@@ -381,8 +381,9 @@ pub enum Told {
     /// The turn wrote to the chat it answers.
     Wrote {
         said: Said,
-        /// Whether an earlier attempt of the turn wrote it, so it may have been told before.
-        earlier: bool,
+        /// The turn that wrote it, when it may have been told before: an earlier attempt of this
+        /// one, or the turn this one's approval lets go on.
+        earlier: Option<String>,
         /// Dropped once it is told.
         done: Sender<()>,
     },
@@ -1503,7 +1504,7 @@ impl Host {
             let joined = self.inner.store.joined_at(turn_key, &key).ok().flatten();
             Opened {
                 said,
-                read_ms: joined.filter(|at| *at < started_ms),
+                read_ms: Some(joined.map_or(started_ms, |at| at.min(started_ms))),
             }
         });
         Some((opening.into_iter().chain(read).collect(), told))
@@ -1515,7 +1516,7 @@ impl Host {
         &self,
         turn_key: &str,
         messages: Vec<Said>,
-        earlier: bool,
+        earlier: Option<&str>,
     ) -> Option<Receiver<()>> {
         let tell = self.on_turn(turn_key, |turn| turn.tell.clone())??;
         let (done, told) = std::sync::mpsc::channel();
@@ -1523,7 +1524,7 @@ impl Host {
             let done = done.clone();
             let _ = tell.send(Told::Wrote {
                 said,
-                earlier,
+                earlier: earlier.map(str::to_string),
                 done,
             });
         }

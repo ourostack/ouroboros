@@ -288,13 +288,24 @@ impl DaemonTurnRunner {
                         } => {
                             // friends knows a message it has by its id. Without one it would
                             // count it twice.
-                            let known = |id: &String| earlier && retold.contains(id);
+                            let again = earlier.is_some();
+                            let known = |id: &String| again && retold.contains(id);
                             let id = said.message_id.as_ref();
-                            if id.map_or(!earlier, |id| !known(id)) {
-                                (self.daemon).observe_wrote(turn, &said, last_read.as_deref());
+                            if id.map_or(!again, |id| !known(id)) {
+                                // The turn that waited for an approval never read the reply that
+                                // lets it go on.
+                                let other = earlier.filter(|wrote| wrote != key);
+                                let read = other.map(|wrote| self.daemon.read_by(&wrote, &said));
+                                let last = read.as_ref().map_or(last_read.as_ref(), |r| r.last());
+                                (self.daemon).observe_wrote(
+                                    turn,
+                                    &said,
+                                    last.map(String::as_str),
+                                    read.as_deref(),
+                                );
                             }
                             so_far.wrote += 1;
-                            so_far.read_since &= earlier;
+                            so_far.read_since &= again;
                             drop(done);
                         }
                     }
@@ -319,6 +330,9 @@ impl DaemonTurnRunner {
         };
         let wrote = friends_living::to_room(turn, &sent).map(Delivered::said);
         let mut wrote = (wrote.filter(|w| w.message_id.is_some() && w.at_ms.is_some())).peekable();
+        // A retry tells these again. Until it does, what is told here was written without them.
+        let ids = opened.iter().filter_map(|o| o.said.message_id.clone());
+        self.daemon.not_told_yet(turn, &ids.collect::<Vec<_>>());
         let (mut told, mut said) = (Vec::new(), Vec::new());
         let mut last_read = None;
         for Opened { said: one, read_ms } in opened {
@@ -327,7 +341,7 @@ impl DaemonTurnRunner {
                 if !said.is_empty() {
                     self.daemon.observe_said(turn, &std::mem::take(&mut said));
                 }
-                (self.daemon).observe_wrote(turn, &own, last_read.as_deref());
+                (self.daemon).observe_wrote(turn, &own, last_read.as_deref(), None);
                 told.extend(own.message_id);
             }
             last_read.clone_from(&one.message_id);
@@ -458,6 +472,7 @@ impl TurnRunner for DaemonTurnRunner {
         if let Some(sender) = &decision.sender {
             told.friend_id = sender.friend_id.clone();
             told.sender_name = sender.display_name.clone();
+            told.transport = Some(sender.transport.clone());
         }
         told.group = decision.group.clone();
         let host = self.daemon.sense_host();

@@ -1768,10 +1768,10 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
         text: "wrote".into(),
         at_ms: Some(7),
     });
-    let told = rig.host.tell_wrote(turn, wrote.to_vec(), false).unwrap();
+    let told = rig.host.tell_wrote(turn, wrote.to_vec(), None).unwrap();
     assert!(
         rig.host
-            .tell_wrote("chat:chat-dm:other", vec![], false)
+            .tell_wrote("chat:chat-dm:other", vec![], None)
             .is_none()
     );
     rig.host.all_said(turn);

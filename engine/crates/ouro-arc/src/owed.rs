@@ -100,6 +100,38 @@ impl OwedChat {
     }
 }
 
+/// The ids of what turn `?1`, which answers message `?2`, had read before `?3`. A message without a
+/// platform id goes by its key.
+const READ_BY_SQL: &str = "\
+SELECT coalesce(nullif(trim(json_extract(i.payload, '$.params.transport_meta.message_id')), ''),
+                i.idempotency_key)
+FROM inbound_journal i
+WHERE i.idempotency_key = ?2 OR i.idempotency_key IN (
+  SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags
+  WHERE ((name >= 'waited:' AND name < 'waited;')
+         OR (name >= 'joined:' AND name < 'joined;' AND changed_at_ms < ?3))
+  AND substr(name, -length(?1) - 1) = char(10) || ?1)
+ORDER BY i.seq";
+
+/// The ids of the newest `?3` messages in chat `?2` of transport `?1` whose turn failed, or ended
+/// without an answer and had none after it. Without a platform id, one goes by its key.
+const LEFT_SQL: &str = "\
+WITH chat AS (
+  SELECT i.seq, i.idempotency_key AS k, i.payload, t.attempts,
+         t.status = 'abandoned' OR t.last_error IS NOT NULL AS failed,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'unanswered:' || i.idempotency_key AND f.value = 1) AS silent
+  FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+  WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2
+  AND t.status IN ('completed', 'abandoned')
+)
+SELECT coalesce(nullif(trim(json_extract(payload, '$.params.transport_meta.message_id')), ''), k)
+FROM chat
+WHERE failed OR (silent AND seq > coalesce(
+  (SELECT seq FROM chat WHERE NOT failed AND NOT silent AND attempts > 0
+   ORDER BY seq DESC LIMIT 1), 0))
+ORDER BY seq DESC LIMIT ?3";
+
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
 const OWED_SQL: &str = "\
 WITH turns AS (
@@ -319,6 +351,35 @@ impl ArcStore {
         Ok(keys.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The ids of the messages turn `turn_key` had read before `before_ms`, oldest first: the one it
+    /// answers and those that joined it by then.
+    pub fn read_by_turn(&self, turn_key: &str, before_ms: u64) -> Result<Vec<String>> {
+        let before = to_i64(before_ms, "before_ms")?;
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(READ_BY_SQL)?;
+            let ids = stmt.query_map(params![turn_key, answers(turn_key), before], |r| r.get(0))?;
+            Ok(ids.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// The ids of a chat's messages whose turns are over and may have left them unanswered, oldest
+    /// first, the newest `most` of them.
+    pub fn left_in_chat(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        most: usize,
+    ) -> Result<Vec<String>> {
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(LEFT_SQL)?;
+            let ids = stmt.query_map(params![transport, conversation_id, most], |r| r.get(0))?;
+            let mut ids = ids.collect::<std::result::Result<Vec<String>, _>>()?;
+            ids.reverse();
+            Ok(ids)
+        })
+    }
+
     /// A silent turn completed successfully, but did not answer earlier messages.
     pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
@@ -364,6 +425,62 @@ impl ArcStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_had_read_its_message_and_those_that_joined_it_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        hear(&store, "k1", "c1", json!(41));
+        hear(&store, "k2", "c1", json!(null));
+        hear(&store, "k3", "c1", json!("m3"));
+        hear(&store, "k4", "c1", json!("m4"));
+        store.join_turn("k1", "k2", 5).unwrap();
+        store.join_turn("k1", "k3", 9).unwrap();
+        store.join_turn("other", "k4", 5).unwrap();
+        assert_eq!(store.read_by_turn("k1", 9).unwrap(), ["41", "k2"]);
+        assert_eq!(store.read_by_turn("k1", 10).unwrap(), ["41", "k2", "m3"]);
+        assert_eq!(store.read_by_turn("owed:7:k1", 10).unwrap(), ["41"]);
+    }
+
+    #[test]
+    fn a_chat_is_left_with_what_failed_and_what_no_answer_came_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, chat) in [
+            ("failed", "c1"),
+            ("quiet", "c1"),
+            ("answered", "c1"),
+            ("stopped", "c1"),
+            ("elsewhere", "c2"),
+            ("waits", "c1"),
+        ] {
+            hear(&store, key, chat, json!(format!("id-{key}")));
+            if key != "waits" {
+                store.begin_turn(key, 9, 1).unwrap();
+                store.complete_turn(key).unwrap();
+            }
+        }
+        for key in ["failed", "elsewhere"] {
+            store.note_turn_error(key, "it broke").unwrap();
+        }
+        for key in ["quiet", "stopped"] {
+            store.mark_unanswered(key, 1).unwrap();
+        }
+        let left = |most| store.left_in_chat("chat", "c1", most).unwrap();
+        assert_eq!(left(9), ["id-failed", "id-stopped"]);
+        assert_eq!(left(1), ["id-stopped"]);
+    }
+
+    fn hear(store: &ArcStore, key: &str, chat: &str, id: serde_json::Value) {
+        let payload = json!({"params": {"conversation_id": chat,
+            "transport_meta": {"message_id": id}}});
+        let event = InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+    }
 
     #[test]
     fn a_message_that_joins_its_turn_again_keeps_when_it_first_did() {

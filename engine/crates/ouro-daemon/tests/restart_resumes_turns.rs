@@ -771,6 +771,39 @@ struct Listener;
 /// The first friends that counts what is owed by what it was told.
 const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
 
+/// The first friends that counts what is owed by what the agent says it read.
+const TAKES_READ: &str = "@ouro.bot/friends@0.1.0-alpha.66";
+
+/// The messages the agent owes an answer to, as friends counts it from what it was told. With
+/// `lists`, what the agent wrote with a `read` settles those and the one it replied to, whenever
+/// they were told. Anything else of the agent's settles all told before it.
+fn owed(events: &[Value], lists: bool) -> Vec<String> {
+    let id = |id: &Value| id.as_str().map(str::to_string);
+    let named = events.iter().filter(|_| lists).flat_map(|event| {
+        let read = event["read"].as_array().into_iter().flatten();
+        read.chain([&event["replyTo"]]).filter_map(id)
+    });
+    let named: Vec<_> = named.collect();
+    let mut owed = Vec::new();
+    for event in events {
+        match event["from"].as_str() {
+            Some("agent") if lists && event["read"].is_array() => {}
+            Some("agent") => owed.clear(),
+            Some(_) => owed.extend(id(&event["messageId"])),
+            None => {}
+        }
+    }
+    owed.retain(|id| !named.contains(id));
+    owed
+}
+
+/// Everything friends was told in `root`.
+fn events_of(root: &Path) -> Vec<Value> {
+    let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
+    let events = heard.lines().map(serde_json::from_str::<Value>);
+    events.collect::<Result<_, _>>().unwrap()
+}
+
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
         // As every alpha does, unless the test has another server stand in front of it.
@@ -789,26 +822,17 @@ impl ServerBackend for Listener {
         if name == "perceive" {
             // As friends counts it: what people said since the agent last did. Up to alpha.61 that
             // goes by time, or when it was heard for an event without one; then by what was told.
-            let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
-            let events = heard
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap());
-            let mut events: Vec<Value> = events.collect();
+            let mut events = events_of(Path::new("."));
             let time = |event: &Value| {
                 let at = event["at"].as_str().or(event["heard"].as_str());
                 at.unwrap().to_string()
             };
             let started = std::fs::read_to_string("version").unwrap_or_default();
-            if started.trim() != TAKES_LATE {
+            let lists = started.trim() == TAKES_READ;
+            if !lists && started.trim() != TAKES_LATE {
                 events.sort_by_key(time);
             }
-            let mut owed = Vec::new();
-            for event in events {
-                match event["from"].as_str() {
-                    Some("agent") => owed.clear(),
-                    _ => owed.push(event["messageId"].as_str().unwrap().to_string()),
-                }
-            }
+            let owed = owed(&events, lists);
             let text = format!("owed by you: {owed:?}");
             return ToolCallResult::text(json!({ "text": text }).to_string());
         }
@@ -829,6 +853,10 @@ impl ServerBackend for Listener {
             if !id.is_some_and(|id| before.contains(&id)) {
                 // In one write, so that a test reading along never meets half a line.
                 heard.write_all(format!("{event}\n").as_bytes()).unwrap();
+            } else if event["read"].is_array() {
+                // Told again, it adds what it had read.
+                let again = json!({"again": event["messageId"], "read": event["read"]});
+                heard.write_all(format!("{again}\n").as_bytes()).unwrap();
             }
         }
         ToolCallResult::text("{}")
@@ -1048,6 +1076,173 @@ fn a_message_read_after_the_answer_is_still_owed_after_a_restart() {
     let events = std::fs::read_to_string(&path).unwrap();
     let answer: Value = serde_json::from_str(events.lines().nth(2).unwrap()).unwrap();
     assert_eq!(answer["replyTo"], "m2", "the last it had read by then");
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// friends had heard some of a turn's messages before a restart, so the order it hears the rest in
+/// says nothing of what the turn had read when it wrote (ouroboros#4214).
+#[test]
+#[cfg(unix)]
+fn after_a_restart_friends_knows_what_the_turn_had_read_whatever_it_had_heard() {
+    for had_heard in [["m1", "m3"].as_slice(), &["sent-1"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let _heard = listened_on(&root, "0.1.0-alpha.66");
+        killed_once_stuck(
+            "restart_resumes_turns::daemon_that_dies_after_reading_a_message_late",
+            &root,
+        );
+        keep_told(&root, |id| had_heard.contains(&id));
+
+        let model = Script::new(vec![], Ok("NO_REPLY"));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let alive = Arc::new(Stuck(None));
+        let (host, sense, _outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+        until_over(&ArcStore::open_bundle(&root).unwrap(), &[CHAT]);
+        assert!(host.wait_idle(PATIENCE));
+        assert_eq!(model.owed.lock().unwrap()[0], "\"m3\"", "{had_heard:?}");
+        assert_eq!(owed(&events_of(&root), true), [""; 0], "the turn rests");
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// Leaves friends only the messages in `root` whose id `stays`, as told by an Ouro that said
+/// nothing of what it had read.
+#[cfg(unix)]
+fn keep_told(root: &Path, stays: impl Fn(&str) -> bool) {
+    let mut kept = String::new();
+    for mut event in events_of(root) {
+        if event["messageId"].as_str().is_some_and(&stays) {
+            event.as_object_mut().unwrap().remove("read");
+            kept += &format!("{event}\n");
+        }
+    }
+    std::fs::write(root.join("heard.jsonl"), kept).unwrap();
+}
+
+/// What friends was told the agent had read when it wrote `id`, each time it was told.
+#[cfg(unix)]
+fn read_by(root: &Path, id: &str) -> Vec<Value> {
+    let events = events_of(root).into_iter();
+    let events = events.filter(|e| e["messageId"] == id || e["again"] == id);
+    events.map(|event| event["read"].clone()).collect()
+}
+
+/// A turn that failed is tried again in the same process, which has heard of the message it read
+/// after it wrote.
+#[test]
+#[cfg(unix)]
+fn a_turn_tried_again_had_not_read_when_it_wrote_what_it_read_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let note = || vec![("note", json!({}))];
+    let steps = vec![note(), vec![sends("sam", ANSWER)], note()];
+    let model = Script::new(steps, Err(ModelError::Unavailable("busy".into())));
+    model.let_on(0);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |requests: usize| {
+        until("the turn stopped", &root, || {
+            model.asked.load(Ordering::SeqCst) == requests
+        });
+        clock.advance(MIN);
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(1);
+    say(&sense, "m2", READ[0], NOON + MIN);
+    model.let_on(1);
+    asked(2);
+    model.let_on(2);
+    asked(3);
+    say(&sense, "m3", UNREAD, NOON + 3 * MIN);
+    model.let_on(3);
+    asked(4);
+    model.let_on(usize::MAX);
+    until("never tried again", &root, || {
+        clock.advance(MIN);
+        read_by(&root, "sent-1").len() > 1
+    });
+    assert_eq!(
+        read_by(&root, "sent-1")[..2],
+        [json!(["m1", "m2"]), json!(["m1", "m2"])]
+    );
+    assert_eq!(owed(&events_of(&root), true), ["m3"]);
+}
+
+/// The message a turn opened with and one that joined it are both answered by what it then writes.
+/// An older friends takes no `read`.
+#[test]
+#[cfg(unix)]
+fn friends_hears_that_a_turn_had_read_what_it_opened_with_and_what_joined_it() {
+    for (version, lists) in [("0.1.0-alpha.66", true), ("0.1.0-alpha.65", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let _heard = listened_on(&root, version);
+        let steps = vec![vec![("note", json!({}))], vec![sends("sam", ANSWER)]];
+        let model = Script::new(steps, Ok("NO_REPLY"));
+        model.let_on(0);
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+        let asked = |requests: usize| {
+            until("the turn stopped", &root, || {
+                model.asked.load(Ordering::SeqCst) == requests
+            });
+        };
+        say(&sense, "m1", "note it", NOON);
+        asked(1);
+        say(&sense, "m2", READ[0], NOON);
+        model.let_on(1);
+        asked(2);
+        model.let_on(2);
+        asked(3);
+        let read = if lists {
+            json!(["m1", "m2"])
+        } else {
+            Value::Null
+        };
+        assert_eq!(read_by(&root, "sent-1"), [read], "{version}");
+        assert_eq!(owed(&events_of(&root), lists), [""; 0], "{version}");
+        model.let_on(usize::MAX);
+        assert!(host.wait_idle(PATIENCE));
+        let events = events_of(&root);
+        let rest = events.last().unwrap();
+        assert_eq!(rest["type"], "rest", "{version}");
+        assert_eq!(rest.get("read").is_some(), lists, "{version}");
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// A message whose turn failed is in the chat the next turn reads, so what that one writes settles
+/// it, even in another process.
+#[test]
+#[cfg(unix)]
+fn a_message_a_failed_turn_left_is_settled_by_the_next_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let fails = Script::new(vec![], Err(ModelError::Invalid("not supported".into())));
+    fails.let_on(usize::MAX);
+    let (host, sense, ..) = chatting(&root, Arc::new(Stuck(None)), fails, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("not told", &root, || !events_of(&root).is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(owed(&events_of(&root), true), ["m1"]);
+    sense.shutdown();
+    host.shutdown();
+
+    let answers = Script::new(vec![vec![sends("sam", ANSWER)]], Ok("NO_REPLY"));
+    answers.let_on(usize::MAX);
+    let alive = Arc::new(Stuck(None));
+    let (host, sense, ..) = chatting(&root, alive, answers, NOON + MIN);
+    say(&sense, "m2", READ[0], NOON + MIN);
+    until("no answer", &root, || !read_by(&root, "sent-1").is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(read_by(&root, "sent-1"), [json!(["m1", "m2"])]);
+    assert_eq!(owed(&events_of(&root), true), [""; 0]);
     sense.shutdown();
     host.shutdown();
 }
@@ -1466,6 +1661,76 @@ fn friends_hears_a_resumed_turn_after_another_turn_wrote_in_its_chat() {
         sense.shutdown();
         host.shutdown();
     }
+}
+
+/// What a turn wrote before it waited for an approval can reach friends only after the reply that
+/// lets it go on, which it had not read (ouroboros#4214).
+#[test]
+#[cfg(unix)]
+fn a_turn_an_approval_lets_go_on_had_not_read_the_reply_when_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let asks = vec![sends("sam", ANSWER), ("sign", json!({}))];
+    let model = Script::new(vec![asks], Ok("NO_REPLY"));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("never wrote", &root, || !ours(&root).is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    // As when friends was down while the agent wrote.
+    keep_told(&root, |id| id == "m1");
+
+    clock.advance(MIN);
+    say(&sense, "m2", "approve", NOON + MIN);
+    until("never told again", &root, || !ours(&root).is_empty());
+    until("never went on", &root, || {
+        model.asked.load(Ordering::SeqCst) == 2
+    });
+    assert_eq!(read_by(&root, "sent-1"), [json!(["m1"])]);
+    assert_eq!(owed(&events_of(&root), true), ["m2"]);
+    model.let_on(usize::MAX);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(owed(&events_of(&root), true), [""; 0]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// A side turn answers one message while the chat's own turn is busy with others, which are still
+/// that turn's to settle.
+#[test]
+#[cfg(unix)]
+fn a_side_turn_settles_only_the_message_it_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let quiet = Script::new(vec![], Ok("NO_REPLY"));
+    let (daemon, host, sense, ..) = connected(&root, Arc::new(Stuck(None)), quiet, NOON);
+    let turn = |id: &str| {
+        let mut turn = TurnRequest::new("imessage:sam", READ[0]);
+        turn.friend_id = Some("sam".into());
+        turn.reply_to = Some(ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "sam".into(),
+            message_id: Some(id.into()),
+            in_reply_to: None,
+        });
+        turn
+    };
+    let said = |id: &str| Said {
+        message_id: Some(id.into()),
+        text: READ[0].into(),
+        at_ms: Some(NOON),
+    };
+    let mut side = turn("m2");
+    side.beside = Some(true);
+    daemon.observe_said(&turn("m1"), &[said("m1")]);
+    daemon.observe_said(&side, &[said("m2")]);
+    daemon.observe_wrote(&side, &said("sent-1"), Some("m2"), None);
+    assert_eq!(read_by(&root, "sent-1"), [json!([])]);
+    assert_eq!(owed(&events_of(&root), true), ["m1"]);
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// One message to Sam that arrives, one that may not have, and one to another chat.
