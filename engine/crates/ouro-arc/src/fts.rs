@@ -1374,16 +1374,18 @@ fn from_word_start(snip: &str, body: &str) -> String {
     let whole = || {
         let cut = snip.strip_prefix("...")?;
         let start = body.find(cut.strip_suffix("...").unwrap_or(cut))?;
-        let last = |text: &str, ends: fn(char) -> bool| {
-            text.rfind(ends).map_or(0, |at| {
-                at + text[at..].chars().next().map_or(0, char::len_utf8)
-            })
+        let run = body[..start].rsplit(char::is_whitespace).next()?;
+        let parts = || run.split(|c: char| !c.is_ascii_graphic());
+        let names_site = |part: &&str| {
+            let path = part
+                .split_once('.')
+                .map(|(_, rest)| rest.contains(['/', '#']));
+            part.contains("://") || path == Some(true)
         };
-        let run = &body[last(&body[..start], char::is_whitespace)..start];
-        let word = match run.rfind("://") {
-            Some(at) => &run[last(&run[..at], |c| !c.is_ascii_alphanumeric())..],
+        let word = match parts().find(names_site).and_then(|site| run.find(site)) {
+            Some(at) => &run[at..],
             // Chinese and Japanese put no spaces between words, so a word there could be a page.
-            None => &run[last(run, |c| !c.is_ascii_graphic())..],
+            None => parts().next_back()?,
         };
         Some(format!("...{word}{cut}"))
     };
@@ -1791,7 +1793,9 @@ mod tests {
 
         for page in [
             "https://plans.example/équipe/s/",
-            "https://plans.example/会议/s/",
+            "https://plans.example/会议/v1.2/s/",
+            "plans.example/équipe/s/",
+            "plans.example/会议/s/",
         ] {
             let body = format!("计划在这里（{page}abc 晚餐");
             let whole = format!("...{page}abc 晚餐");
