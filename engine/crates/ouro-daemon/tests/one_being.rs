@@ -1505,9 +1505,10 @@ impl ToolExecutor for Deploy {
 fn a_session_keeps_its_step_when_its_call_is_approved_after_another_message() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()
-        .with_clock(Arc::new(ManualClock::new(T1430)))
+        .with_clock(clock.clone())
         .with_tools(Box::new(Deploy));
     let ask = json!({"status": "asked", "words": "do the launch", "keptBy": "site/launch",
         "steps": [{"step": "finish", "done": null}], "createdAt": "2026-12-20T10:00:00Z",
@@ -1529,8 +1530,12 @@ fn a_session_keeps_its_step_when_its_call_is_approved_after_another_message() {
         approved: true,
         actor_trust: Trust::Family,
     };
-    d.run_turn(&family("props", "is it raining?"), &SyntheticModel)
+    // A turn's key holds its time, so at the same moment this would repeat the first message.
+    clock.advance(MIN);
+    let later = d
+        .run_turn(&family("props", "is it raining?"), &SyntheticModel)
         .unwrap();
+    assert!(later.text.contains("is it raining?"), "{}", later.text);
 
     let (model, started, release) = drafting();
     std::thread::scope(|s| {
