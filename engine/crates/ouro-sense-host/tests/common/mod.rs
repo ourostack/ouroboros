@@ -336,6 +336,8 @@ pub struct FnRunner {
     pub left_out: Mutex<Vec<LeftOut>>,
     /// The conversation and words of each answer the host said arrived.
     pub arrived: Mutex<Vec<(String, Said)>>,
+    /// What the host said each of those had read.
+    pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -350,6 +352,7 @@ impl FnRunner {
             friction: Mutex::default(),
             left_out: Mutex::default(),
             arrived: Mutex::default(),
+            arrived_read: Mutex::default(),
             wrote: false.into(),
         })
     }
@@ -370,9 +373,11 @@ impl TurnRunner for FnRunner {
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
     }
-    fn arrived(&self, to: &ReplyTo, _: Option<&GroupChat>, said: &Said) {
+    fn arrived(&self, to: &ReplyTo, _: Option<&GroupChat>, said: &Said, read: Option<&[String]>) {
         let told = (to.conversation_id.clone(), said.clone());
         self.arrived.lock().unwrap().push(told);
+        let read = read.map(<[String]>::to_vec);
+        self.arrived_read.lock().unwrap().push(read);
     }
     fn left_out(
         &self,
