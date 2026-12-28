@@ -172,7 +172,7 @@ Every inbound turn and tool call is governed by a host-owned trust lattice for p
    - **A stranger starts no turn.** Every channel is open: a sender whose friend record doesn't raise them above `Stranger` is journaled and noted for the agent's Family turns and `peek_session`, and no model, control phrase or approval sees the message. A sense closes a channel by saying who was let in: `transport_meta.admitted: true` on a message, or `person.vouch`, which the host asks only about someone who would otherwise stay a stranger. That makes them an `Acquaintance`, never more, and never anyone whose record is `admissionState: revoked`. `identity::bind_inbound` holds the rule.
 2. **Tool policy & defense-in-depth:**
 
-The turn, its opening estimate and the default read list for a helper use `offered_tools`. A tool above the turn's trust level stays off the list unless the turn has at least Friend trust and can ask the owner to approve the call. Execution still checks each call, listed or not.
+The turn, its opening estimate and the default read list for a helper use `offered_tools`. Guests share the public catalog, including `family_request`; the write policy still requires Friend trust. Private tools stay off the list below their trust level unless the turn has at least Friend trust and can ask the owner to approve the call. Execution still checks each call, listed or not.
 
 | Tool Category | Examples | `Family` | `Friend` | `Acquaintance` | `Stranger` |
 |---|---|---|---|---|---|

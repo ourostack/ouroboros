@@ -289,9 +289,12 @@ fn a_turn_is_shown_only_tools_that_can_answer_it() {
     }
     let acquaintance = w.offered(Trust::Acquaintance);
     assert!(visible(&acquaintance, "read_file"));
-    assert!(!visible(&acquaintance, "family_request"));
     assert!(!visible(&acquaintance, "send_money"));
     assert!(!visible(&acquaintance, "peek_session"));
+    // The public prefix is shared. Only a Friend can ask for approval.
+    let mut friend = w.offered(Trust::Friend);
+    friend.retain(|tool| tool.name != "send_money");
+    assert_eq!(acquaintance, friend);
 }
 
 #[test]
