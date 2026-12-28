@@ -282,19 +282,7 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
     assert!(reader.turn_end(&waited_for).unwrap().is_none());
 
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
-    let give_up = Instant::now() + PATIENCE;
-    // A finished turn must not compete for the writer while the others are still saving.
-    let sql = "SELECT json_quote(status) FROM turn_attempts WHERE inbound_key = ?1";
-    for key in TURNS {
-        loop {
-            let status = store.find_payload(sql, &[key]).unwrap().unwrap();
-            if status == "completed" {
-                break;
-            }
-            assert!(Instant::now() < give_up, "{key} never finished: {status}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    until_over(&store, &TURNS);
     for key in TURNS {
         let turn = store.turn_attempt(key).unwrap().unwrap();
         assert_eq!(turn.status, TurnStatus::Completed, "{key}");
@@ -339,6 +327,7 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
         ("abandoned", "stopped on request")
     );
     let task = || observed_task(&store, "rem-1");
+    let give_up = Instant::now() + PATIENCE;
     while task().status != "completed" {
         assert!(Instant::now() < give_up, "{:?}", task());
         std::thread::sleep(Duration::from_millis(20));
@@ -1867,11 +1856,7 @@ fn a_turn_that_gets_further_each_time_outlasts_any_number_of_restarts() {
     assert_eq!(told(&store).len(), 1);
 
     let _server = stepping(&root, Arc::new(Stuck(None)));
-    let give_up = Instant::now() + PATIENCE;
-    while turn(AFTER_CALL).status != TurnStatus::Completed {
-        assert!(Instant::now() < give_up, "{:?}", turn(AFTER_CALL));
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    until_over(&store, &[AFTER_CALL]);
     let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
     let ran = notes.lines().filter(|line| *line == "desk").count();
     assert_eq!(ran, 4, "each finished call ran once");
@@ -1918,7 +1903,7 @@ fn a_turn_that_fails_after_a_restart_is_over_and_the_agent_is_told_once() {
     // The daemon tells the agent first so a restart between writes can't lose the notice.
     let turn = loop {
         let notices = told(&store).len();
-        let turn = store.turn_attempt(AFTER_CALL).unwrap().unwrap();
+        let turn = store.poll_turn_attempt(AFTER_CALL).unwrap().unwrap();
         if notices > 0 && turn.status == TurnStatus::Abandoned {
             break turn;
         }
@@ -2601,13 +2586,17 @@ fn waiting_request(store: &ArcStore, key: &str, req: TurnRequest, hours: u64) {
 
 fn until_over(store: &ArcStore, keys: &[&str]) {
     let give_up = Instant::now() + PATIENCE;
-    let over = |key: &&str| {
-        let turn = store.turn_attempt(key).unwrap().unwrap();
-        turn.status == TurnStatus::Completed
-    };
-    while !keys.iter().all(over) {
-        assert!(Instant::now() < give_up, "never over: {keys:?}");
-        std::thread::sleep(Duration::from_millis(20));
+    // A finished turn must not compete for the writer while the others are still saving.
+    let sql = "SELECT json_quote(status) FROM turn_attempts WHERE inbound_key = ?1";
+    for key in keys {
+        loop {
+            let status = store.find_payload(sql, &[key]).unwrap().unwrap();
+            if status == "completed" {
+                break;
+            }
+            assert!(Instant::now() < give_up, "{key} never finished: {status}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
