@@ -812,7 +812,8 @@ impl ServerBackend for Listener {
             // A message it has by its id is one it was told of before a restart.
             let id = event["messageId"].as_str().map(|id| format!("{id:?}"));
             if !id.is_some_and(|id| before.contains(&id)) {
-                writeln!(heard, "{event}").unwrap();
+                // In one write: the test reads this file meanwhile, and never half a line.
+                heard.write_all(format!("{event}\n").as_bytes()).unwrap();
             }
         }
         ToolCallResult::text("{}")
