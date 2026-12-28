@@ -303,20 +303,8 @@ pub(super) fn report_with(
         }
         data["copilot_sign_ins"] = sign_ins;
     }
-    let (mut ends, mut undated) = (checked.ends, checked.undated);
-    let servers = server_sign_ins(&data["mcp"]["sign_ins"], daemon.clock().now_ms());
-    ends.extend(servers.0);
-    undated.extend(servers.1);
-    for end in &mut ends {
-        let left = |at: u64| at.saturating_sub(daemon.clock().now_ms());
-        end["left_ms"] = json!(end["ends_ms"].as_u64().map(left));
-        end["agent"] = json!(folder);
-    }
-    if ends.iter().any(|end| !sign_in_end_line(end).ok) {
-        data["ok"] = json!(false);
-    }
-    data["sign_in_ends"] = json!(ends);
-    data["sign_ins_undated"] = json!(undated);
+    let now = daemon.clock().now_ms();
+    add_sign_in_ends(&mut data, checked.ends, checked.undated, &folder, now);
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
@@ -1036,10 +1024,34 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
     lines
 }
 
-/// What the tool servers that are signed in say of when that ends, as [`sign_in_end_line`] and
-/// [`undated_line`] read it. One that couldn't be asked is among the first, so that a date it gave
-/// before isn't taken for replaced.
-pub(crate) fn server_sign_ins(sign_ins: &Value, now_ms: u64) -> (Vec<Value>, Vec<Value>) {
+/// Adds to `data` when each sign-in ends, and which have no known end: those of the models, and
+/// those of the tool servers `data` says were asked.
+pub(crate) fn add_sign_in_ends(
+    data: &mut Value,
+    mut ends: Vec<Value>,
+    mut undated: Vec<Value>,
+    folder: &str,
+    now_ms: u64,
+) {
+    let servers = server_sign_ins(&data["mcp"]["sign_ins"], now_ms);
+    ends.extend(servers.0);
+    undated.extend(servers.1);
+    for end in &mut ends {
+        let left = |at: u64| at.saturating_sub(now_ms);
+        end["left_ms"] = json!(end["ends_ms"].as_u64().map(left));
+        end["agent"] = json!(folder);
+    }
+    if ends.iter().any(|end| !sign_in_end_line(end).ok) {
+        data["ok"] = json!(false);
+    }
+    data["sign_in_ends"] = json!(ends);
+    data["sign_ins_undated"] = json!(undated);
+}
+
+/// What the tool servers say of when their sign-ins end, as [`sign_in_end_line`] and
+/// [`undated_line`] read it. One that is signed out or couldn't be asked is among the first, so
+/// that a date it gave before isn't taken for replaced.
+fn server_sign_ins(sign_ins: &Value, now_ms: u64) -> (Vec<Value>, Vec<Value>) {
     let (mut ends, mut undated) = (Vec::new(), Vec::new());
     for (name, said) in sign_ins.as_object().into_iter().flatten() {
         let dated = |ends_ms: Option<u64>, unknown: Option<String>| json!({"credential": name, "server": true, "ends_ms": ends_ms, "unknown": unknown});
@@ -1047,6 +1059,8 @@ pub(crate) fn server_sign_ins(sign_ins: &Value, now_ms: u64) -> (Vec<Value>, Vec
         if let Some(why) = said["error"].as_str() {
             let why = why.lines().next().unwrap_or_default();
             ends.push(dated(None, Some(why.into())));
+        } else if said["authenticated"] == false {
+            ends.push(dated(None, Some("it is signed out".into())));
         } else if said["authenticated"] == true {
             match said.get("ends_at") {
                 None => undated.push(without(false, "its tool server doesn't say")),
@@ -1094,7 +1108,7 @@ fn sign_in_end_line(end: &Value) -> Line {
         fix: (!ok).then(|| {
             if of_server {
                 return format!(
-                    "it works until then, so sign `{name}` in again now, with its own sign-in tools or a newer token from your vault, then run `ouro-v2 doctor --probe` to see the later date. If that takes a person's approval, ask yours for it once"
+                    "it works until then, so sign `{name}` in again now, with its own sign-in tools, or with a newer token in your vault and then `ouro-v2 restart`, since it reads your vault only when it starts. `ouro-v2 doctor --probe` then shows the later date. If that takes a person's approval, ask yours for it once. If you also run on other machines, do the same there: each keeps the old sign-in until then"
                 );
             }
             let agent = shell_word(&text(&end["agent"]));
@@ -3981,8 +3995,7 @@ for line in sys.stdin:
     fn a_tool_servers_sign_in_is_said_before_it_ends_and_one_with_no_date_is_named() {
         let now = 1_800_000_000_000u64;
         let at = |hours: u64| ouro_arc::format_iso8601_utc(now + hours * 3_600_000);
-        let (mut ends, undated) = server_sign_ins(
-            &json!({
+        let mut data = json!({"ok": true, "mcp": {"sign_ins": {
                 "days": {"authenticated": true, "ends_at": at(20 * 24)},
                 "hours": {"authenticated": true, "ends_at": at(20)},
                 "late": {"error": "timed out\nand more"},
@@ -3991,16 +4004,20 @@ for line in sys.stdin:
                 "quiet": {"authenticated": true},
                 "steady": {"authenticated": true, "ends_at": null},
                 "vague": {"authenticated": true, "ends_at": "soon"},
-            }),
-            now,
-        );
-        for end in &mut ends {
-            end["left_ms"] = json!(end["ends_ms"].as_u64().map(|at| at - now));
-        }
+        }}});
+        let other = |name: &str| {
+            vec![
+                json!({"credential": name, "ends_ms": null, "none": false, "why": "w", "unknown": "u"}),
+            ]
+        };
+        add_sign_in_ends(&mut data, other("first"), other("key"), "nora", now);
+        assert_eq!(data["ok"], false);
+        let ends = data["sign_in_ends"].as_array().unwrap();
         let lines: Vec<Line> = ends.iter().map(sign_in_end_line).collect();
-        let [days, hours, late, past, vague] = &lines[..] else {
+        let [first, days, hours, late, out, past, vague] = &lines[..] else {
             panic!("{lines:?}")
         };
+        assert_eq!(first.area, "copilot");
         assert!(days.ok && !days.unread, "{days:?}");
         assert!(
             !hours.ok && hours.area == "mcp" && hours.ends_ms == Some(now + 20 * 3_600_000),
@@ -4013,20 +4030,20 @@ for line in sys.stdin:
         );
         let fix = hours.fix.as_deref().unwrap();
         assert!(
-            fix.contains("ask yours for it once") && !fix.contains("GitHub"),
+            fix.contains("ask yours for it once") && fix.contains("restart"),
             "{fix}"
         );
-        for unknown in [late, past, vague] {
+        for unknown in [late, out, past, vague] {
             assert!(unknown.ok && unknown.unread, "{unknown:?}");
         }
         assert_eq!(
             late.says,
             "can't tell when the `late` sign-in ends: timed out"
         );
-        let undated = undated_line(&json!(undated)).unwrap();
+        let undated = undated_line(&data["sign_ins_undated"]).unwrap();
         assert_eq!(
             undated.says,
-            "not known when these end: `quiet` (its tool server doesn't say); no end date: `steady` (its tool server says so)"
+            "not known when these end: `key` (w), `quiet` (its tool server doesn't say); no end date: `steady` (its tool server says so)"
         );
     }
 

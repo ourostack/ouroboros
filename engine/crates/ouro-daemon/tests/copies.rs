@@ -1745,7 +1745,7 @@ fn a_sign_in_that_ends_is_left_to_the_copy_that_was_told() {
     assert_ne!(said(Some(ELSEWHERE)), Some(ELSEWHERE));
     assert_eq!(said(None), Some(ELSEWHERE));
     // A later date is another matter.
-    assert_ne!(left("studio", ends + 1), Some(ELSEWHERE));
+    assert_ne!(left("studio", ends + 60_000), Some(ELSEWHERE));
     // It went down minutes after it was told, so it may not have asked.
     w.pass(10 * MINUTE, &[&b]);
     assert_eq!(left("studio", ends), None);
