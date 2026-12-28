@@ -1,10 +1,12 @@
 import * as fs from "fs"
+import * as path from "node:path"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import type OpenAI from "openai"
 import type { ApprovalRecord } from "./approval-store"
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval"
 import { emitNervesEvent } from "../nerves/runtime"
+import { readInboundOutcome } from "../senses/inbound-journal"
 import {
   extractStructuredOutputsFromEvents,
   extractVisibleTextFromAssistantToolCalls,
@@ -1374,7 +1376,7 @@ export function extractEventText(event: SessionEvent): string {
 
 export const DIRECT_REPLY_DELIVERED = "direct reply delivered. resume the unresolved obligation now and keep working until you can finish or clearly report that you are blocked."
 
-function terminalResponse(event: SessionEvent, result: SessionEvent | undefined, inbound: SessionEvent | undefined): "reply" | "silent" | "transport" | null {
+function terminalResponse(event: SessionEvent, result: SessionEvent | undefined): "reply" | "silent" | "prepared" | null {
   const [call] = event.toolCalls
   // Terminal calls run alone. Call ids can recur on later turns, so only their own next result counts.
   if (event.toolCalls.length !== 1 || !call || call.type !== "function" || !call.id.trim()
@@ -1385,7 +1387,7 @@ function terminalResponse(event: SessionEvent, result: SessionEvent | undefined,
   if (call.function.name !== "settle" || !extractVisibleTextFromAssistantToolCalls(event.toolCalls)) return null
   const ack = result.content
   if (ack === DIRECT_REPLY_DELIVERED || /^\(delivered(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "reply"
-  if (inbound?.provenance.inbound?.answered && /^\(reply prepared; delivery unconfirmed(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "transport"
+  if (/^\(reply prepared; delivery unconfirmed(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "prepared"
   return null
 }
 
@@ -1413,18 +1415,30 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
       lastOutboundAt = at
       continue
     }
-    const response = event.toolCalls.length ? terminalResponse(event, events[index + 1], currentInbound) : null
+    const response = event.toolCalls.length ? terminalResponse(event, events[index + 1]) : null
     if (response === "silent") {
       // Silence handles this message only. It cannot answer an earlier request.
       if (currentInbound) unansweredInboundCount--
       currentInbound = undefined
       continue
     }
+    if (event.toolCalls.length && !response) {
+      if (event.toolCalls.some((call) => call.function.name === "speak")) lastOutboundAt = at
+      continue
+    }
+    if (!response && !contentText(event.content).trim() && event.attachments.length === 0) continue
+    // Both transports save the model's answer before they send it. Neither the text nor the engine's
+    // acknowledgment proves delivery. Only a confirmed request can leave the waiting list.
+    const inbound = currentInbound?.provenance.inbound
+    const a2a = inbound?.messageId.startsWith("a2a:")
+    const telegram = currentInbound?.relations.references.some((ref) => ref.startsWith("telegram-inbound:"))
+    if (response === "prepared" && !a2a) continue
+    if (a2a && !inbound?.answered) continue
+    // A synthetic Telegram notice (including "please try again") has its own artifact, not a receipt for the answer.
+    if (telegram && (event.provenance.captureKind !== "live" || !event.relations.references.some((ref) => ref.startsWith("telegram-artifact:")))) continue
     lastOutboundAt = at
-    if (event.toolCalls.length ? !response : !contentText(event.content).trim() && event.attachments.length === 0) continue
     lastReplyAt = at
-    // A2A confirms one request, even if another in the same chat lost its connection.
-    unansweredInboundCount = response === "transport" ? unansweredInboundCount - 1 : 0
+    unansweredInboundCount = a2a || telegram ? unansweredInboundCount - 1 : 0
     currentInbound = undefined
   }
 
@@ -1692,10 +1706,22 @@ export function loadSessionEnvelopeFile(filePath: string): SessionEnvelope | nul
     } catch {
       mtime = new Date().toISOString()
     }
-    return parseSessionEnvelope(JSON.parse(raw), {
+    const envelope = parseSessionEnvelope(JSON.parse(raw), {
       recordedAt: mtime,
       fileMtimeAt: mtime,
     })
+    // A busy session may not yet hold its receipt. The journal is authoritative across that gap.
+    if (envelope && path.basename(path.dirname(filePath)) === "a2a") {
+      const root = path.resolve(path.dirname(filePath), "../../../..")
+      for (const event of envelope.events) {
+        const inbound = event.provenance.inbound
+        if (!inbound?.messageId.startsWith("a2a:") || inbound.answered) continue
+        const id = inbound.messageId.slice("a2a:".length)
+        const receipt = readInboundOutcome(root, "a2a", id)
+        if (receipt?.id === id && receipt.sense === "a2a" && receipt.outcome === "answered") inbound.answered = true
+      }
+    }
+    return envelope
   } catch {
     return null
   }

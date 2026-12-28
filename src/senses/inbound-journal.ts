@@ -50,6 +50,8 @@ export interface InboundOutcomeRecord {
   outcome: InboundOutcome
   attempts: number
   detail?: string
+  /** Keep the receipt while it is the chat's only evidence of the answer. */
+  sessionPending?: true
 }
 
 export interface InboundJournal<T> {
@@ -77,7 +79,8 @@ export interface InboundJournal<T> {
   /** The inbound's recorded outcome, or null when it has none (still pending, never seen, or past retention). */
   outcome(id: string): InboundOutcomeRecord | null
   /** Record the inbound's one outcome. False when it was not pending (never recorded, or already settled). */
-  settle(id: string, outcome: InboundOutcome, detail?: string): boolean
+  settle(id: string, outcome: InboundOutcome, detail?: string, sessionPending?: boolean): boolean
+  recordedInSession(id: string): void
   /** Pending inbounds, oldest first. */
   pending(): Array<PendingInbound<T>>
   /** How long the oldest pending inbound has waited, or null when none is pending. */
@@ -133,7 +136,7 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
   const cutoff = now() - INBOUND_OUTCOME_RETENTION_MS
   for (const file of listJson(outcomesDir)) {
     const outcome = readJson<InboundOutcomeRecord>(file)
-    if (!outcome || Date.parse(outcome.settledAt) < cutoff) fs.rmSync(file, { force: true })
+    if (!outcome || (!outcome.sessionPending && Date.parse(outcome.settledAt) < cutoff)) fs.rmSync(file, { force: true })
   }
 
   const pendingPath = (id: string): string => path.join(pendingDir, fileName(id))
@@ -238,7 +241,13 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
     async flush() {
       await Promise.all([...pendingWrites.values()])
     },
-    settle(id, outcome, detail) {
+    recordedInSession(id) {
+      const record = readJson<InboundOutcomeRecord>(outcomePath(id))
+      if (!record?.sessionPending) throw new Error("missing pending session receipt")
+      delete record.sessionPending
+      writeJsonAtomicSync(outcomePath(id), record)
+    },
+    settle(id, outcome, detail, sessionPending) {
       const entry = get(id)
       if (!entry) return false
       const record: InboundOutcomeRecord = {
@@ -249,6 +258,7 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
         outcome,
         attempts: entry.attempts,
         ...(detail ? { detail } : {}),
+        ...(sessionPending ? { sessionPending: true } : {}),
       }
       // The outcome file is the record; the pending copy is removed only after it has landed.
       writeJsonAtomicSync(outcomePath(id), record)

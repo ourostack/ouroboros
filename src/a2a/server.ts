@@ -249,7 +249,7 @@ export async function defaultTurnRunner(input: A2ATurnRunnerInput): Promise<A2AT
     friendId: a2aPeerSessionId(input.peerAgentId),
     sessionKey: input.sessionKey,
     userMessage: input.message,
-    ingressRelations: { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: input.inboundId },
+    ...(input.inboundId ? { ingressRelations: { replyToEventId: null, threadRootEventId: null, references: [], inboundMessageId: `a2a:${input.inboundId}` } } : {}),
     latencyMode: "standard",
     // The server records the outcome of a turn it stops itself, so a stopped turn leaves the queue at once.
     ...(input.signal ? { signal: input.signal, stopQueueWaitOnAbort: true } : {}),
@@ -528,30 +528,29 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
 
   // The session is saved before the transport knows the outcome. Keep its confirmation with the exact
   // inbound, so a later message stays open and the answer survives expiry of the journal entry.
-  const recordChatAnswer = async (inboundId: string, record: A2AInboundRecord): Promise<void> => {
+  const settleAnswered = async (inboundId: string, record: A2AInboundRecord): Promise<void> => {
     const file = getSenseSessionPath(options.agentName, a2aPeerSessionId(record.peerAgentId), "a2a", record.contextId, agentRoot)
-    if (!existsSync(file)) return
+    const hasChat = existsSync(file)
+    if (!journal.settle(inboundId, "answered", undefined, hasChat) || !hasChat) return
     try {
       await withSessionTurnLease(file, async (lease) => {
         const { value, revision } = readSessionTransaction(file, lease)
         if (!value || typeof value !== "object" || !("version" in value) || value.version !== 2
           || !("events" in value) || !Array.isArray(value.events)) throw new Error("expected a saved v2 chat")
-        const ingress = value.events.findLast((event) => event?.role === "user" && event.provenance?.inbound?.messageId === inboundId)
+        const ingress = value.events.findLast((event) => event?.role === "user" && event.provenance?.inbound?.messageId === `a2a:${inboundId}`)
         if (!ingress) throw new Error("the saved chat has no matching inbound")
         ingress.provenance.inbound.answered = true
         writeSessionTransaction(file, value, { lease, expectedRevision: revision })
       })
+      journal.recordedInSession(inboundId)
     } catch (error) {
       emitNervesEvent({
         level: "error", component: "channels", event: "channel.a2a_answer_record_error",
-        message: "the A2A answer is in the journal but the chat may still show as waiting",
+        message: "the A2A answer remains in the journal because the chat could not record it",
         meta: { inboundId, error: String(error) },
       })
     }
   }
-
-  const settleAnswered = (inboundId: string, record: A2AInboundRecord) =>
-    journal.settle(inboundId, "answered") ? recordChatAnswer(inboundId, record) : undefined
 
   // The inbound friends-DataPart bridge is available only when the agent has a
   // cryptographic identity (its did:key + X25519 unseal keys). Build its durable

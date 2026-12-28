@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest"
 import * as fs from "node:fs"
 import * as http from "node:http"
 import * as path from "node:path"
@@ -9,12 +9,13 @@ import { startA2AServer, type A2AServerHandle, type A2ATurnRunner, type A2ATurnR
 import { a2aPeerSessionId } from "../../a2a/config"
 import { getSenseSessionPath } from "../../heart/session-path"
 import { deriveSessionChronology, loadSessionEnvelopeFile, parseSessionEnvelope } from "../../heart/session-events"
+import * as sessionTransactions from "../../mind/session-transaction"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { FileA2ATaskStore } from "../../a2a/task-store"
 import * as nervesRuntime from "../../nerves/runtime"
 import type { A2AIdentity } from "../../a2a/identity"
 import type { A2AJsonRpcResponse, A2ATask } from "../../a2a/types"
-import { openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
+import { INBOUND_OUTCOME_RETENTION_MS, openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
 import * as failureReports from "../../heart/failure-reports"
 import * as relationshipAuthorization from "../../repertoire/relationship-authorization"
 import * as net from "node:net"
@@ -118,10 +119,14 @@ function heldTurn(): { runner: A2ATurnRunner; started: Promise<A2ATurnRunnerInpu
 }
 
 describe("A2A inbound outcomes", () => {
-  it.each(["direct", "accepted", "disconnected"])("keeps a prepared answer pending until its own transport confirms it: %s", async (mode) => {
+  it.each(["direct", "accepted", "disconnected", "busy"])("keeps a prepared answer pending until its own transport confirms it: %s", async (mode) => {
     const tmp = bundle("a2a-active-work")
     let file: string
     let socket: http.ServerResponse
+    if (mode === "busy") {
+      const lock = vi.spyOn(sessionTransactions, "withSessionTurnLease").mockRejectedValueOnce(new sessionTransactions.SessionTurnBusyError("busy"))
+      onTestFinished(() => lock.mockRestore())
+    }
     const timing = () => deriveSessionChronology(loadSessionEnvelopeFile(file)!.events)
     const server = await start({
       agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
@@ -129,12 +134,12 @@ describe("A2A inbound outcomes", () => {
         file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
         fs.mkdirSync(path.dirname(file), { recursive: true })
         const events = [
-          { role: "user", content: message, provenance: { inbound: { messageId: inboundId } } },
+          { role: "user", content: message, provenance: { inbound: { messageId: `a2a:${inboundId}` } } },
           { role: "assistant", content: null, toolCalls: [
             { id: "final", type: "function", function: { name: "settle", arguments: '{"answer":"10:02"}' } },
           ] },
           { role: "tool", toolCallId: "final", content: "(reply prepared; delivery unconfirmed)" },
-          { role: "user", content: message, provenance: { inbound: { messageId: "another-request" } } },
+          { role: "user", content: message, provenance: { inbound: { messageId: "a2a:another-request" } } },
         ]
         fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events })))
         expect(timing().unansweredInboundCount).toBe(2)
@@ -151,6 +156,9 @@ describe("A2A inbound outcomes", () => {
     else expect(taskOf(await request).status.state).toBe(mode === "accepted" ? "TASK_STATE_WORKING" : "TASK_STATE_COMPLETED")
     await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe(mode === "disconnected" ? "failed" : "answered"))
     await vi.waitFor(() => expect(timing().unansweredInboundCount).toBe(mode === "disconnected" ? 2 : 1))
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(mode === "busy" ? 1 : 0)
+    expect(timing().unansweredInboundCount).toBe(mode === "disconnected" ? 2 : 1)
   })
 
   it.each(["{}", '{"version":2,"events":[]}'])("leaves an unreadable or unrelated chat untouched after the reply arrives: %s", async (raw) => {

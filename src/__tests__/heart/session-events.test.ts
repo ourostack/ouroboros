@@ -866,10 +866,33 @@ describe("session events", () => {
 
     it("does not use one transport confirmation to clear another request in the same chat", async () => {
       const prepared = result("(reply prepared; delivery unconfirmed)")
-      const confirmed = { ...question, provenance: { inbound: { messageId: "second", answered: true } } }
+      const confirmed = { ...question, provenance: { inbound: { messageId: "a2a:second", answered: true } } }
       expect(await timing(settle, prepared, confirmed, settle, prepared)).toMatchObject({
         lastReplyAt: replyAt, unansweredInboundCount: 1,
       })
+    })
+
+    it("requires the A2A transport's outcome for plain text too, and keeps a prior disconnect open", async () => {
+      const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
+      const plain = { role: "assistant", content: "10:02", time: { recordedAt: replyAt } }
+      const events = [
+        { ...question, provenance: { inbound: { messageId: "a2a:lost" } } }, plain,
+        { ...question, provenance: { inbound: { messageId: "a2a:sent", answered: true } } }, plain,
+      ]
+      const saved = parseSessionEnvelope({ version: 2, projection: {}, events })!.events
+      expect(deriveSessionChronology(saved.slice(0, 2))).toMatchObject({ lastReplyAt: null, unansweredInboundCount: 1 })
+      expect(deriveSessionChronology(saved)).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
+    })
+
+    it("waits for Telegram to bind an accepted send to the answer, even after the engine reports delivery", async () => {
+      const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
+      const request = { ...question, relations: { references: ["telegram-inbound:one"] } }
+      const accepted = { ...settle, relations: { references: ["telegram-artifact:receipt", "telegram-message:42"] } }
+      const events = [request, settle, delivered, request, accepted, delivered]
+      const saved = parseSessionEnvelope({ version: 2, projection: {}, events })!.events
+      expect(deriveSessionChronology(saved.slice(0, 3))).toMatchObject({ lastReplyAt: null, unansweredInboundCount: 1 })
+      expect(deriveSessionChronology(saved.slice(3))).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 0 })
+      expect(deriveSessionChronology(saved)).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
     })
   })
 

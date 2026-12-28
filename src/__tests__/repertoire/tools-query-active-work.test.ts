@@ -361,6 +361,8 @@ describe("query_active_work tool", () => {
       { id: "final", type: "function", function: { name: "settle", arguments: '{"answer":"10:02","intent":"complete"}' } },
     ] }
     const delivered = { role: "tool", toolCallId: "final", content: "(delivered)" }
+    const prepared = { ...delivered, content: "(reply prepared; delivery unconfirmed)" }
+    const fromPeer = (id: string, answered: boolean) => ({ ...question, provenance: { inbound: { messageId: `a2a:${id}`, answered } } })
     const root = "/mock/agent-root/state/sessions"
     const files = new Map<string, { mtime: Date; data: string }>()
     function chat(path: string, events: object[], at = now) {
@@ -388,10 +390,11 @@ describe("query_active_work tool", () => {
     expect(await tool.handler({})).not.toMatch(/other active sessions|contact timing|peer\//)
 
     // Match the size of the release peer's directory in #3795.
-    for (let i = 0; i < 3842; i++) chat(`peer/a2a/release-${i}`, [question, settle, delivered])
+    for (let i = 0; i < 3842; i++) chat(`peer/a2a/release-${i}`, [fromPeer(`release-${i}`, true), settle, prepared])
     chat("peer/a2a/waiting", [question])
     chat("peer/a2a/refused", [question, settle, { ...delivered, content: "rejected: nothing was sent." }])
-    chat("peer/a2a/unconfirmed", [question, settle, { ...delivered, content: "(reply prepared; delivery unconfirmed)" }])
+    chat("peer/a2a/unconfirmed", [fromPeer("lost", false), settle, prepared])
+    chat("peer/a2a/disconnected", [fromPeer("disconnected", false), reply])
     chat("peer/teams/reopened", [question, settle, delivered, question])
     chat("other/a2a/last-week", [question], old)
     chat("other/telegram/older", [question], old)
@@ -411,7 +414,7 @@ describe("query_active_work tool", () => {
     expect(result).toContain("send the report")
     const sessions = result.split("## other active sessions\n")[1]!.split("\n\n")[0]!
     expect(sessions.split("\n").map((row) => row.split(": [")[0]).sort()).toEqual([
-      "- other/a2a/last-week", "- other/telegram/older", "- peer/a2a/refused", "- peer/a2a/unconfirmed",
+      "- other/a2a/last-week", "- other/telegram/older", "- peer/a2a/disconnected", "- peer/a2a/refused", "- peer/a2a/unconfirmed",
       "- peer/a2a/waiting", "- peer/cli/notice",
       "- peer/mcp/checking", "- peer/teams/reopened", "- peer/telegram/promised:result",
     ])
