@@ -1553,12 +1553,14 @@ describe("coding tool contracts", () => {
     expect(toolSelection.ordinary.some((def) => def.tool.function.name === "coding_send_input")).toBe(true)
     const session = { id: "worker", name: "coding-review", status: "waitingForInput" as const }
     const requestAction = vi.fn().mockResolvedValue({ ok: true })
+    let launchCommand = ""
     const workbench = new WorkbenchCodingSessionManager({
       agentName: "test", schedule: () => () => {},
       client: {
-        createCodingSession: async () => ({
-          session, createAck: { queued: true }, promptAck: { ok: true }, promptResult: { requestId: "prompt", state: "applied" },
-        }),
+        createCodingSession: async ({ command }) => {
+          launchCommand = command
+          return { session, createAck: { queued: true }, promptAck: { ok: true }, promptResult: { requestId: "prompt", state: "applied" } }
+        },
         listSessions: async () => [{ ...session, id: "restored" }], requestAction, waitForAction: vi.fn(), transcriptTail: vi.fn(),
       },
     })
@@ -1577,6 +1579,13 @@ describe("coding tool contracts", () => {
     expect(JSON.parse(await answer(caller("friend"))).ok).toBe(true)
     expect(requestAction).toHaveBeenCalledTimes(2)
     expect(requestAction).toHaveBeenLastCalledWith(expect.objectContaining({ entry: "worker", text: "continue" }))
+
+    // A launcher without OURO_TURN gives the worker full access. Once it carries the friend's turn, they can answer.
+    const friendStarted = await execTool("coding_spawn", { ...task, taskRef: "another review" }, { context: caller("friend"), toolSelection })
+    expect(JSON.parse(friendStarted)).toMatchObject({ id: "worker", status: "waiting_input" })
+    const bound = launchCommand.includes("OURO_TURN")
+    expect(JSON.parse(await answer(caller("friend"))).ok).toBe(bound)
+    expect(requestAction).toHaveBeenCalledTimes(bound ? 3 : 2)
     router.shutdown()
   })
 
