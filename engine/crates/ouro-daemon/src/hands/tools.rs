@@ -2096,7 +2096,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .lasting(),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
@@ -2109,7 +2110,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .lasting(),
             ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder with guidance (\"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
@@ -3244,6 +3246,10 @@ impl SubagentSpawner for DaemonSubagentSpawner {
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
         self.children.cancel(&handle.id, self.conversation())
+    }
+
+    fn hold(&self, handle: &SubagentHandle, held: bool) {
+        self.children.hold(&handle.id, self.conversation(), held);
     }
 
     fn beats(&self, handle: &SubagentHandle) -> u64 {
