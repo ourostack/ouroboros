@@ -1447,10 +1447,13 @@ fn a_one_word_line_is_not_called_said_for_turning_up_in_another_answer() {
 #[test]
 fn a_left_out_line_comes_back_with_its_writers_trust() {
     let table = "There's a table at 8.";
-    for (trust, shown) in [(Trust::Family, true), (Trust::Friend, false)] {
+    for (trust, shown, from) in [
+        (Trust::Family, true, "imessage:chat-iris#side/sub-1"),
+        (Trust::Friend, false, "imessage:chat-iris"),
+    ] {
         let chat = Conversation::new(&[]);
         let handed = Handed {
-            from: "imessage:chat-iris",
+            from,
             text: TRAIN,
             in_reply_to: None,
             key: "train",

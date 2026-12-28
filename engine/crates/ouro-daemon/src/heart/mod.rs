@@ -45,7 +45,12 @@ impl crate::Daemon {
         let store = self.arc_store()?;
         let now_ms = self.clock().now_ms();
         let task = store.wake_task(id, title, prompt, trust.as_str(), now_ms);
-        let source = (store.source_for_session(about, Some(now_ms))).unwrap_or_default();
+        // A helper or a side turn is part of the chat it was started from.
+        let chat = about.split("/sub-").next().unwrap_or_default();
+        let chat = chat
+            .strip_suffix(ouro_core::waiting::BESIDE)
+            .unwrap_or(chat);
+        let source = (store.source_for_session(chat, Some(now_ms))).unwrap_or_default();
         match store.create_scheduled_task_from(&task, &source) {
             Err(ArcError::AlreadyExists { .. }) => return Ok(()),
             made => made?,

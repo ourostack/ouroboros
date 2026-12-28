@@ -1773,6 +1773,20 @@ mod tests {
     }
 
     #[test]
+    fn who_was_in_the_chat_is_told_once_and_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let receipt = json!({"message_id": "m1", "people": ["Pat"]}).to_string();
+        let told = copy.keep_receipt(&call, "key", &receipt);
+        assert!(told.contains("Pat"), "{told}");
+        let kept = copy.store.get_side_effect("key").unwrap().unwrap();
+        let kept = kept.receipt.unwrap();
+        assert_eq!(kept["message_id"], "m1");
+        assert!(kept.get("people").is_none(), "{kept}");
+    }
+
+    #[test]
     fn aging_out_a_lost_reply_does_not_authorize_another_copy_to_send() {
         let dir = tempfile::tempdir().unwrap();
         let copy = copy(dir.path());
