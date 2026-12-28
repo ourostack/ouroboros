@@ -27,8 +27,7 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, RowState, Sent, Since, Work,
-    Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -353,19 +352,6 @@ impl View<'_> {
         for id in open.updated.keys() {
             targets.entry(id.clone()).or_default();
         }
-        // Index exact row references alongside cards when reading briefs. A session about
-        // a card, or a task created by that session, never inherits a row.
-        let mut rows = Vec::new();
-        for ask in &board.asked {
-            for step in &ask.left {
-                if let Some(row) = &step.row
-                    && matches!(row.state, RowState::Recorded(_))
-                {
-                    targets.insert(row.id.clone(), None);
-                    rows.push((format!("{}#{}", ask.id, step.number), row.id.clone()));
-                }
-            }
-        }
         let mut tasks: Vec<_> = self
             .arc
             .scheduled_tasks()
@@ -393,6 +379,14 @@ impl View<'_> {
             watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
         }
         let tasks_by_id: HashMap<_, _> = tasks.iter().map(|t| (&t.id, t)).collect();
+        // A step's row may be on another card than the ask.
+        let row_cards: HashMap<String, String> = board
+            .asked
+            .iter()
+            .flat_map(|ask| &ask.left)
+            .filter_map(|step| step.row.as_ref())
+            .filter_map(|row| Some((row.id.clone(), row.id.split_once('#')?.0.to_string())))
+            .collect();
         let mut steps = HashMap::new();
         for ask in &mut board.asked {
             if let Ok(id) = &ask.kept_by {
@@ -409,15 +403,11 @@ impl View<'_> {
                     }
                 }
             }
-        }
-        for ask in &mut board.asked {
             for step in &mut ask.left {
-                let card = step.row.as_ref().and_then(|row| row.id.split_once('#'));
-                let on = card
-                    .map(|(card, _)| card)
-                    .or(ask.kept_by.as_deref().ok())
-                    .and_then(|id| targets.get_key_value(id))
-                    .map(|(id, _)| id);
+                let row = step.row.as_ref().map(|row| &row.id);
+                let on = row
+                    .and_then(|id| row_cards.get(id))
+                    .or(ask.kept_by.as_ref().ok());
                 steps.insert(format!("{}#{}", ask.id, step.number), (step, on));
             }
         }
@@ -472,37 +462,17 @@ impl View<'_> {
                 }
             }
         }
-        let doer = |task: &ScheduledTask| {
-            let kind = match watches.contains_key(&task.id) {
-                true => "watch",
-                false => "task",
-            };
-            let now = if task.status == "running" {
-                "running "
-            } else {
-                ""
-            };
-            format!("{now}{kind} {}", task.id)
-        };
-        for (key, row) in &rows {
-            for s in sessions.iter().filter(|s| s.running) {
-                if s.on.iter().any(|on| *on == row) {
-                    mark(key, format!("session {}", s.id));
-                }
-            }
-            for (task, _) in live.iter().filter(|(t, _)| monitors::can_work(t)) {
-                let command = watches.get(&task.id).map_or("", |m| &m.command);
-                if names(&task.prompt, row) || names(command, row) {
-                    mark(key, doer(task));
-                }
-            }
-        }
         let mut assigned = HashSet::new();
         for (task, words) in &live {
             let watch = watches.get(&task.id);
+            let kind = if watch.is_some() { "watch" } else { "task" };
+            let now = match task.status.as_str() {
+                "running" => "running ",
+                _ => "",
+            };
             let mut named_card = false;
             for key in monitors::assigned_steps(task) {
-                if let Some(id) = mark(key, doer(task)) {
+                if let Some(id) = mark(key, format!("{now}{kind} {}", task.id)) {
                     assigned.insert((&task.id, id));
                     named_card |= open.updated.contains_key(id);
                 }
@@ -521,7 +491,6 @@ impl View<'_> {
         }
         board.work = targets
             .iter()
-            .filter(|(id, at)| at.is_some() || open.updated.contains_key(*id))
             .filter_map(|(id, asked)| {
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
                 let mut work = Work {

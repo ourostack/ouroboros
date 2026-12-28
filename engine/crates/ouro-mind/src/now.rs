@@ -112,7 +112,7 @@ pub struct Asked {
 pub struct Step {
     pub number: usize,
     pub text: String,
-    /// The live work that names this step, or its card's row. `running ` starts a task or watch at
+    /// The live work that names this step. `running ` starts a task or watch at
     /// work now. Family only.
     pub by: Vec<String>,
     pub row: Option<CardRow>,
@@ -122,6 +122,8 @@ pub struct Step {
 pub struct CardRow {
     pub id: String,
     pub state: RowState,
+    /// Its card is paused, so nobody on it is no surprise.
+    pub paused: bool,
     pub evidence: Option<String>,
     pub needs_notice: bool,
     /// What it says it waits for.
@@ -160,7 +162,7 @@ impl Step {
     }
 
     /// What the card's row says of it, or `None` with no row to read.
-    fn detail(&self, paused: bool, unknown: bool) -> Option<String> {
+    fn detail(&self, unknown: bool) -> Option<String> {
         let row = self.row.as_ref()?;
         let mut prefix = format!("  #{} ", self.number);
         if !row.id.ends_with(&format!("#{}", self.text)) {
@@ -219,7 +221,7 @@ impl Step {
                 line.push_str(&format!("; {}", clean(&self.by.join(", "))));
             } else if unknown {
                 line.push_str("; coverage unknown");
-            } else if !waits && !paused {
+            } else if !waits && !row.paused {
                 line.push_str("; nobody linked");
             }
             if let Some(RowWait::For(what) | RowWait::Unknown(what)) = &row.wait {
@@ -467,14 +469,14 @@ impl NowBoard {
             out.push(format!("{line} [{}]", clean(&a.id)));
             if self.all_family {
                 let unknown = self.coverage_unknown();
-                out.extend(a.left.iter().filter_map(|s| s.detail(a.paused, unknown)));
+                out.extend(a.left.iter().filter_map(|s| s.detail(unknown)));
             }
         }
         if show_steps {
             out.push(
-                "- Only work naming a step or its card row counts. Check for unmarked work before \
-                starting. In a session brief or task/watch prompt name the row, track/slug#row, or \
-                put `Promise-Step: id#number` on its own line per step. When done, use track_promise with action `step`, the [id], \
+                "- Only work naming a step counts. Check for unmarked work before starting. \
+                In a session brief or task/watch prompt put `Promise-Step: id#number` on its own \
+                line per step. When done, use track_promise with action `step`, the [id], \
                 step_number and a note."
                     .into(),
             );
@@ -559,7 +561,7 @@ impl NowBoard {
         // Keep the gaps first. A task covering several steps needs naming only once.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for step in &ask.left {
-            if step.detail(ask.paused, false).is_none() {
+            if step.detail(false).is_none() {
                 groups.entry(&step.by).or_default().push(step.label());
             }
         }
@@ -897,17 +899,18 @@ mod tests {
                 state: RowState::Recorded("in progress".into()),
                 evidence: None,
                 needs_notice: false,
+                paused: false,
                 wait: Some(RowWait::Over("a/tool#3 closed 1h ago".into())),
             }),
         };
         assert_eq!(
-            step.detail(false, false).unwrap().trim(),
+            step.detail(false).unwrap().trim(),
             "#1 trips/boat#ship: in progress; what this waited for has happened: a/tool#3 closed \
              1h ago. Running on it: session Boat. Check that it does what comes next; still set: \
              task look"
         );
         step.by.clear();
-        let unread = step.detail(false, true).unwrap();
+        let unread = step.detail(true).unwrap();
         assert!(
             unread.contains("1h ago. Coverage unknown: check that nobody is on it"),
             "{unread}"

@@ -832,15 +832,10 @@ pub(crate) fn live_on_board(
     m.ended.is_none() && m.wakes < m.max_wakes
 }
 
-/// Whether a task on the board can still do the work its prompt names.
-pub(crate) fn can_work(task: &ScheduledTask) -> bool {
-    !crate::heart::scheduler::will_run_as_guest(task)
-        && (task.status != "active" || task.next_run_ms.is_some())
-}
-
 /// Only the prompt of a task that can still do the work can speak for a step.
 pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
-    let live = can_work(task);
+    let live = !crate::heart::scheduler::will_run_as_guest(task)
+        && (task.status != "active" || task.next_run_ms.is_some());
     obligations::step_refs(&task.prompt).filter(move |_| live)
 }
 

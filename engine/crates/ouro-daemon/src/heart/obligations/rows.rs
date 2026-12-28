@@ -170,6 +170,7 @@ impl Cards {
         let mut result = CardRow {
             id: format!("{card}#{row}"),
             state: RowState::Missing,
+            paused: false,
             evidence: None,
             needs_notice: false,
             wait: None,
@@ -181,6 +182,7 @@ impl Cards {
         let Some(page) = page.as_ref().filter(|page| page.status != "cancelled") else {
             return result;
         };
+        result.paused = page.status == "paused";
         let Some(table) = &page.rows else {
             result.state = RowState::Unreadable;
             return result;
