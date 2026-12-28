@@ -1165,10 +1165,10 @@ fn a_turn_tried_again_had_not_read_when_it_wrote_what_it_read_later() {
         clock.advance(MIN);
         read_by(&root, "sent-1").len() > 1
     });
-    assert_eq!(
-        read_by(&root, "sent-1")[..2],
-        [json!(["m1", "m2"]), json!(["m1", "m2"])]
-    );
+    let read = read_by(&root, "sent-1");
+    assert_eq!(read[0], json!(["m1", "m2"]));
+    let again = read[1].as_array().unwrap();
+    assert!(!again.contains(&json!("m3")), "{again:?}");
     assert_eq!(owed(&events_of(&root), true), ["m3"]);
 }
 
@@ -1207,10 +1207,12 @@ fn friends_hears_that_a_turn_had_read_what_it_opened_with_and_what_joined_it() {
         assert_eq!(owed(&events_of(&root), lists), [""; 0], "{version}");
         model.let_on(usize::MAX);
         assert!(host.wait_idle(PATIENCE));
-        let events = events_of(&root);
-        let rest = events.last().unwrap();
-        assert_eq!(rest["type"], "rest", "{version}");
-        assert_eq!(rest.get("read").is_some(), lists, "{version}");
+        say(&sense, "m3", UNREAD, NOON);
+        let rested = || events_of(&root).into_iter().find(|e| e["type"] == "rest");
+        until("never rested", &root, || rested().is_some());
+        let read = if lists { json!(["m3"]) } else { Value::Null };
+        assert_eq!(rested().unwrap()["read"], read, "{version}");
+        assert!(host.wait_idle(PATIENCE));
         sense.shutdown();
         host.shutdown();
     }

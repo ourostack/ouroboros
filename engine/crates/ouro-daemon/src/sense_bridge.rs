@@ -292,10 +292,9 @@ impl DaemonTurnRunner {
                             let known = |id: &String| again && retold.contains(id);
                             let id = said.message_id.as_ref();
                             if id.map_or(!again, |id| !known(id)) {
-                                // The turn that waited for an approval never read the reply that
-                                // lets it go on.
-                                let other = earlier.filter(|wrote| wrote != key);
-                                let read = other.map(|wrote| self.daemon.read_by(&wrote, &said));
+                                // friends may know of messages read only after an earlier attempt
+                                // wrote this, or of the reply that approved going on.
+                                let read = earlier.map(|by| self.daemon.read_by(&by, &said));
                                 let last = read.as_ref().map_or(last_read.as_ref(), |r| r.last());
                                 (self.daemon).observe_wrote(
                                     turn,
