@@ -1356,8 +1356,18 @@ mod tests {
         let (teams, mail) = with(None);
         let problem = teams.problem.unwrap();
         assert_eq!(problem.code, codes::SENSE_MODEL_REJECTED);
-        assert!(teams.says.contains("refuses the agent's sign-in"));
+        assert_eq!(
+            teams.says,
+            "connected, but the model provider refuses the agent's sign-in, so messages are taken in and go unanswered"
+        );
         assert!(problem.fix.contains("--provider "), "{}", problem.fix);
+        assert!(
+            problem.fix.contains(
+                "; a message that still waits is answered after that. `ouro-v2 doctor --probe` asks"
+            ),
+            "{}",
+            problem.fix
+        );
         assert!(mail.ok());
 
         let failing = json!({"status": "error", "detail": "3 sends to Teams failed in a row"});
