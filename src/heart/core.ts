@@ -605,6 +605,14 @@ export function stepBudgetNotice(left: number, ceilingLeft: number, wrapUpTool: 
 
 const STEP_BUDGET_REST_INSTRUCTION = "the step budget for this turn is used up. do not call any more work tools; none of the tool calls in your last message were executed. call rest now with a short note: what is done, what is still open, and what to pick up next time."
 
+/**
+ * How many times a turn may put its last report, counting the first, before it ends with the engine's own words instead.
+ * 3 tries: ourostack/ouroboros#4581's worker 12-28, one to report and two to put right what the refusals named; guess, not measured
+ */
+export const LAST_REPORT_TRIES = 3
+const lastReportOnly = (tool: "settle" | "rest"): string => `the step budget for this turn is used up, so every tool but ${tool} is closed. call ${tool} now with what is done and what is still open.`
+const lastReportAgain = (tool: "settle" | "rest"): string => `your last call was turned down for the reason above, and nobody has seen it. ${lastReportOnly(tool)} put right what you can in the report itself.`
+
 export interface ApprovalProposalRequest {
   toolCall: OpenAI.ChatCompletionMessageToolCall
   arguments: JsonObject
@@ -2144,9 +2152,40 @@ async function runCountedTurn(
   }
   const requiredToolCallNames = [...new Set(options?.requiredToolCalls?.names ?? [])];
   const dispatchedRequiredToolCalls = new Set<string>();
+  const closesTurn = (calls: readonly { name: string }[]): boolean => calls.length === 1 && (calls[0].name === "settle" || calls[0].name === "rest")
+  const isClosing = (assistant: OpenAI.ChatCompletionAssistantMessageParam): boolean =>
+    closesTurn((assistant.tool_calls ?? []).map((call) => ({ name: call.type === "function" ? call.function.name : "" })))
+  let lastReportsTurnedDown = 0
+  /** Closes every tool but the one that reports, from the next step on. */
+  const startLastReport = (): void => {
+    const tool = budgetNoteToolNames.has("settle") ? "settle" : budgetNoteToolNames.has("rest") ? "rest" : null
+    if (!tool) throw new Error(`provider iteration limit exhausted at response ${providerIterations} with no way to report`)
+    stepReportIteration = providerIterations + 1
+    stepReportTool = tool
+    stepBudgetExhaustedWithProgress = stepBudget >= stepBudgetCeiling && progressedRecently() && lastLoopGuardIteration < lastProgressIteration
+    turnTally.stepBudgetExhausted()
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up at a closing call; requesting a ${tool}-only progress report`, meta: { stepBudget, providerIterations, progressedRecently: stepBudgetExhaustedWithProgress } })
+  }
+  /**
+   * What to tell the agent next when the step it was just refused on was, or now must be, its last report; null when it still
+   * has other steps. A closing call skips the budget check, so one that kept being turned down would otherwise go round for ever.
+   */
+  const lastReportAfterRefusal = (assistant: OpenAI.ChatCompletionAssistantMessageParam): string | null => {
+    if (stepReportIteration === null) {
+      if (!isClosing(assistant) || !budgetExhausted()) return null
+      startLastReport()
+    } else {
+      if (providerIterations < stepReportIteration) return null
+      lastReportsTurnedDown += 1
+      if (lastReportsTurnedDown >= LAST_REPORT_TRIES) throw new Error(`provider iteration limit exhausted at response ${providerIterations}: the progress report was turned down ${lastReportsTurnedDown} times`)
+      stepReportIteration = providerIterations + 1
+    }
+    return lastReportAgain(stepReportTool)
+  }
   const rejectAttempt = (assistant: OpenAI.ChatCompletionAssistantMessageParam, controls: OpenAI.ChatCompletionMessageParam[]): void => {
+    const again = lastReportAfterRefusal(assistant)
     rejectedAttempt = [structuredClone(assistant)]
-    nextAttemptControls = controls
+    nextAttemptControls = again ? [...controls, { role: "user", content: again }] : controls
   }
   // Answer gates run only for agents that opt in (ToolContext.answerGates), on every reply the person would receive: a settle answer
   // and a plain-text reply with no tool call alike (alpha.886 replay: a plain-text reply skipped them and an invented cast went out).
@@ -2225,7 +2264,10 @@ async function runCountedTurn(
     if (settles || new Set(calls.map((call) => call.id)).size < calls.length) rejectToolBatch(assistant, reasons)
     // Text written beside the call was held back with it, so only the call is kept.
     else {
-      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
+      const results = refusalResults(assistant, reasons)
+      const again = lastReportAfterRefusal(assistant)
+      pushGenerated({ ...assistant, content: null }, ...results)
+      if (again) nextAttemptControls = [{ role: "user", content: again }]
       // A provider that keeps its own copy of the turn has the call but not its answer, and would refuse the next request.
       providerRuntime.resetTurnState(messages)
     }
@@ -2237,7 +2279,9 @@ async function runCountedTurn(
       : null;
   };
   const queueRequiredCorrection = (assistant: OpenAI.ChatCompletionAssistantMessageParam, message: string, limitContext: string): void => {
-    if (budgetExhausted()) throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
+    // A report has its own tries once the budget is used up, but none can make up for a required call: the tools are closed.
+    const reporting = stepReportIteration !== null || isClosing(assistant)
+    if ((stepReportIteration !== null || budgetExhausted()) && (!reporting || pendingRequiredToolCalls())) throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
     // A rejected tool call (settle, a terminal tool) is answered by its own tool result, so the agent reads why and corrects course.
     if (assistant.tool_calls?.length) rejectToolBatch(assistant, assistant.tool_calls.map(() => message))
     else rejectAttempt(assistant, [{ role: "user", content: message }])
@@ -2474,7 +2518,8 @@ async function runCountedTurn(
       const currentUserMessage = budgetOptions.requiredPromptEvidence?.currentUserMessage
         ?? canonicalBudget.messages.findLast((message) => message.role === "user")
       // Keep retry controls attached to the genuine request, not to canonical history.
-      let attemptMessages = rejectedAttempt.length > 0
+      const corrected = rejectedAttempt.length > 0 || nextAttemptControls.length > 0
+      let attemptMessages = corrected
         ? [...applyPromptBudget({
             ...budgetOptions,
             requiredPromptEvidence: budgetOptions.requiredPromptEvidence ?? (currentUserMessage ? { currentUserMessage } : undefined),
@@ -2492,7 +2537,7 @@ async function runCountedTurn(
       // Sent with each request while it holds and never kept, so the history has no stale word about a server.
       const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
       if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
-      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
+      if (corrected || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
       const callProviderTurn = async (): Promise<TurnResult> => {
         callbacks.onModelStart();
@@ -2652,7 +2697,7 @@ async function runCountedTurn(
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
       if (stepReportIteration !== null) {
         // The progress-report call is the last one: it must settle (or rest), or the turn errors.
-        const settledReport = result.toolCalls.length === 1 && result.toolCalls[0].name === stepReportTool
+        const settledReport = closesTurn(result.toolCalls)
         if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
           throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
         }
@@ -2725,6 +2770,28 @@ async function runCountedTurn(
         if (!msg.content && !msg.tool_calls) msg.content = "(nothing was sent)";
         queueRequiredCorrection(msg, printedCall, "after a tool call written as text");
         continue;
+      }
+      // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
+      const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
+      const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
+      const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
+      const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
+      if (lateNames.length > 0) {
+        if (await toolServers.waitFor(lateNames, signal)) {
+          takeUpLateTools()
+          calledLate.push(...baseTools.filter((tool) => lateNames.includes(tool.function.name)))
+          for (const tool of calledLate) loadedDeferredTools.push(tool.function.name)
+        }
+        if (signal?.aborted) {
+          streamCallbackBuffer?.discard()
+          continue
+        }
+      }
+      // Coming up on the turn's last step must not cost a server the call that waited for it. It gets a few steps, because the
+      // call may first be held until the person has been spoken to.
+      const lateServers = result.toolCalls.map((call) => ordinaryDefinitionsByName.get(call.name)?.mcpServer).filter((server) => toolServers.joinedLate(server))
+      if (stepReportIteration === null && lateServers.length > 0 && budgetExhausted() && lateServers.some((server) => toolServers.takeFirstCall(server))) {
+        stepBudget = providerIterations + STEP_BUDGET_EXTENSION
       }
       if (result.settleFinalization && !result.settleFinalization.ok) {
         // An unparseable settle is the agent's own output: nothing reached anyone, so the agent reads why and settles again.
@@ -2962,22 +3029,6 @@ async function runCountedTurn(
           : []
         // Not advertised means not yet loaded, so each is new to the loaded list.
         for (const tool of calledHeldBack) loadedDeferredTools.push(tool.function.name)
-        // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
-        const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
-        const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
-        const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
-        const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
-        if (lateNames.length > 0) {
-          if (await toolServers.waitFor(lateNames, signal)) {
-            takeUpLateTools()
-            calledLate.push(...baseTools.filter((tool) => lateNames.includes(tool.function.name)))
-            for (const tool of calledLate) loadedDeferredTools.push(tool.function.name)
-          }
-          if (signal?.aborted) {
-            streamCallbackBuffer?.discard()
-            continue
-          }
-        }
         const callableTools = [...activeTools, ...calledHeldBack, ...calledLate]
         const callableToolNames = new Set(callableTools.map((tool) => tool.function.name))
         const validatedCalls = validateToolCallBatchAtProductionBoundary(result.toolCalls, callableTools)
@@ -3217,7 +3268,8 @@ async function runCountedTurn(
               sawQuerySession,
               options?.currentObligation ?? null,
               // A guest's turn can't take up what I still hold, so it isn't kept from answering for it.
-              guestTurn ? undefined : options?.activeWorkFrame?.inner?.job,
+              // Nor is a last report: every tool that could finish it is closed, and it waits for the next turn.
+              guestTurn || stepReportIteration !== null ? undefined : options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
             )
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;
@@ -3289,7 +3341,13 @@ async function runCountedTurn(
             // Retractable owners already hold the validated answer. Final-only
             // owners receive it here, after every semantic continuation gate.
             pushGenerated(rewritten ? withSettleAnswer(msg, settleArgs, finalAnswer) : msg);
-            if (validDirectReply) {
+            if (validDirectReply && stepReportIteration === null && budgetExhausted()) {
+              const delivered = "(delivered)";
+              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: delivered });
+              providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
+              startLastReport()
+              nextAttemptControls = [{ role: "user", content: lastReportOnly(stepReportTool) }]
+            } else if (validDirectReply && stepReportIteration === null) {
               const resumeWork = "direct reply delivered. resume the unresolved obligation now and keep working until you can finish or clearly report that you are blocked.";
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: resumeWork });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, resumeWork);
@@ -3893,6 +3951,7 @@ async function runCountedTurn(
             if (visible) batchToolImages.push({ toolName: tc.name, callId: tc.id, images: toolImages })
           }
           if (invoked && requiredToolCallNames.includes(tc.name) && !options?.requiredToolCalls?.requireSuccessfulResults) dispatchedRequiredToolCalls.add(tc.name);
+          if (invoked) toolServers.takeFirstCall(ordinaryDefinitionsByName.get(tc.name)?.mcpServer)
           turnToolRecords.push({ name: tc.name, args, result: toolResult });
           searchLeftUnused = false;
           for (const saved of surfacesReachedLater(turnToolRecords)) {
