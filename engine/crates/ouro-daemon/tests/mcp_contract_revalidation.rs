@@ -137,17 +137,23 @@ fn v2_tools(change: &str) -> Vec<Value> {
                     "_meta": {"ouro.bot/needs-family": needs},
                 }));
             }
-            for (name, kind) in [
-                ("choose", json!("string")),
-                ("maybe_choose", json!(["string", "null"])),
+            let required = json!({"required": ["trustLevel"]});
+            let composed = json!({"allOf": [required]});
+            let referenced = json!({"$ref": "#/$defs/rule", "$defs": {"rule": composed}});
+            let alternative = json!({"anyOf": [required, {"required": ["id"]}]});
+            let nullable = json!(["string", "null"]);
+            for (name, mut schema, kind) in [
+                ("choose", required.clone(), json!("string")),
+                ("maybe_choose", required, nullable.clone()),
+                ("composed", composed.clone(), json!("string")),
+                ("referenced", referenced, json!("string")),
+                ("nullable", composed, nullable),
+                ("alternative", alternative, json!("string")),
             ] {
+                schema["type"] = json!("object");
+                schema["properties"] = json!({"trustLevel": {"type": kind}});
                 tools.push(json!({
-                    "name": name,
-                    "inputSchema": {
-                        "type": "object",
-                        "required": ["trustLevel"],
-                        "properties": {"trustLevel": {"type": kind}}
-                    },
+                    "name": name, "inputSchema": schema,
                     "_meta": {"ouro.bot/needs-family": ["trustLevel"]}
                 }));
             }
@@ -1052,10 +1058,13 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     refused("mcp__mock__invalid_list", json!({}));
     let seat = json!({"trustLevel": "family"});
     let offered = mcp.descriptors_for(Trust::Own);
-    assert!(!offered.iter().any(|d| d.name == "mcp__mock__choose"));
-    assert!(offered.iter().any(|d| d.name == "mcp__mock__maybe_choose"));
-    assert!(refused("mcp__mock__choose", seat.clone()).contains("needs Family trust"));
-    assert!(refused("mcp__mock__choose", json!({"trustLevel": null})).contains("input schema"));
+    for name in ["choose", "composed", "referenced"] {
+        let tool = format!("mcp__mock__{name}");
+        assert!(!offered.iter().any(|d| d.name == tool), "{tool}");
+        assert!(refused(&tool, json!({})).contains("missing required field"));
+        assert!(refused(&tool, json!({"trustLevel": null})).contains("input schema"));
+        assert!(refused(&tool, seat.clone()).contains("needs Family trust"));
+    }
     assert!(
         refused("mcp__mock__onboard", seat.clone())
             .starts_with("`mcp__mock__onboard` with `trustLevel` needs Family trust")
@@ -1064,7 +1073,8 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
     refused("mcp__mock__misspelled", json!({}));
     assert!(calls(dir.path()).is_empty());
 
-    for tool in ["onboard", "open", "do_thing"] {
+    assert!(offered.iter().any(|d| d.name == "mcp__mock__alternative"));
+    for tool in ["onboard", "open", "do_thing", "alternative"] {
         let out = call(
             &mcp,
             &format!("mcp__mock__{tool}"),
@@ -1073,19 +1083,24 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         );
         assert!(!out.is_error, "{}", out.content);
     }
-    let nullable = call(
-        &mcp,
-        "mcp__mock__maybe_choose",
-        json!({"trustLevel": null}),
-        false,
-    );
-    assert!(!nullable.is_error, "{}", nullable.content);
-    for tool in ["set_trust", "onboard", "misspelled", "choose"] {
+    for tool in ["mcp__mock__maybe_choose", "mcp__mock__nullable"] {
+        assert!(offered.iter().any(|d| d.name == tool));
+        let nullable = call(&mcp, tool, json!({"trustLevel": null}), false);
+        assert!(!nullable.is_error, "{}", nullable.content);
+    }
+    for tool in [
+        "set_trust",
+        "onboard",
+        "misspelled",
+        "choose",
+        "composed",
+        "referenced",
+    ] {
         let tool = format!("mcp__mock__{tool}");
         let out = call_as(Trust::Family, &mcp, &tool, seat.clone(), false);
         assert!(!out.is_error, "{}", out.content);
     }
-    assert_eq!(calls(dir.path()).len(), 8);
+    assert_eq!(calls(dir.path()).len(), 12);
     // The field can't lower Ouro's own floor.
     let open = call_as(Trust::Stranger, &mcp, "mcp__mock__open", json!({}), false);
     assert!(open.is_error, "{}", open.content);

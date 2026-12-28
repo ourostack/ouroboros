@@ -1233,6 +1233,61 @@ impl<'a> SchemaValidator<'a> {
         );
     }
 
+    /// Could an object leave `key` out, or supply null? Other arguments are unknown, so
+    /// a choice can rule this out only if every branch does. Dispatch checks the whole call.
+    fn permits_unset(&mut self, schema: &Value, key: &str, null: bool, depth: usize) -> bool {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return true;
+        }
+        self.steps += 1;
+        if matches!(schema, Value::Bool(false)) {
+            return false;
+        }
+        if null {
+            let rule = schema["properties"]
+                .get(key)
+                .or_else(|| schema.get("additionalProperties"));
+            if let Some(rule) = rule {
+                let mut problems = Vec::new();
+                self.validate(rule, &Value::Null, key, depth + 1, &mut problems);
+                if !problems.is_empty() {
+                    return false;
+                }
+            }
+        } else if schema["required"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == key))
+        {
+            return false;
+        }
+
+        if let Some(target) = schema["$ref"]
+            .as_str()
+            .and_then(|r| resolve_local_ref(self.root, r))
+            && !self.permits_unset(target, key, null, depth + 1)
+        {
+            return false;
+        }
+        if let Some(all) = schema["allOf"].as_array()
+            && !all
+                .iter()
+                .all(|s| self.permits_unset(s, key, null, depth + 1))
+        {
+            return false;
+        }
+        for choice in ["anyOf", "oneOf"] {
+            if let Some(branches) = schema[choice].as_array()
+                && !branches.is_empty()
+                && !branches
+                    .iter()
+                    .any(|s| self.permits_unset(s, key, null, depth + 1))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn validate(
         &mut self,
         schema: &Value,
@@ -3020,21 +3075,14 @@ fn minimum_trust(tool: &Tool) -> Trust {
         _ => return Trust::Family,
     };
     let schema = &tool.input_schema;
-    let required = schema.get("required").and_then(Value::as_array);
     let mut validator = SchemaValidator::new(schema);
     for name in names {
         let Some(key) = name.as_str() else {
             return Trust::Family;
         };
-        if !required.is_some_and(|keys| keys.contains(name)) {
-            continue;
-        }
-        let rule = schema["properties"]
-            .get(key)
-            .unwrap_or(&schema["additionalProperties"]);
-        let mut problems = Vec::new();
-        validator.validate(rule, &Value::Null, key, 1, &mut problems);
-        if !problems.is_empty() {
+        if !validator.permits_unset(schema, key, false, 0)
+            && !validator.permits_unset(schema, key, true, 0)
+        {
             return Trust::Family;
         }
     }
