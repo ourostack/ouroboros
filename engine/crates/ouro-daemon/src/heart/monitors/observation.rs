@@ -195,11 +195,17 @@ mod tests {
         let own = Observation {
             state: State::Frozen,
             source: Some(WakeOn::Line),
+            wake_due: true,
             ..read
         };
-        assert_eq!(
-            serde_json::from_value::<Observation>(json!(own)).unwrap(),
-            own
-        );
+        // Another machine reads this from a note, and a wake due there still covers its work.
+        let heard: Observation = serde_json::from_value(json!(own)).unwrap();
+        assert_eq!(heard, own);
+        assert!(!heard.stopped());
+        let over = Observation {
+            wake_due: false,
+            ..own
+        };
+        assert!(over.stopped());
     }
 }
