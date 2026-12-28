@@ -10,8 +10,8 @@ use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::exec::SystemClock;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, ModelRequest,
-    ModelStream, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, ContentBlock, Effect, ModelError, ModelExecutor, ModelRequest, ModelStream,
+    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{Daemon, MemoryTools, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
@@ -31,6 +31,7 @@ const HANDOFF: &str = "The shop builder is available again. Pick up Nora's shop 
 struct Shop {
     memory: MemoryTools,
     built: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl ToolExecutor for Shop {
@@ -55,6 +56,7 @@ impl ToolExecutor for Shop {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.calls.lock().unwrap().push(call.name.clone());
         match call.name.as_str() {
             "build_features" => {
                 let Ok(features) =
@@ -156,7 +158,7 @@ fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result
     .map_err(|e| e.to_string())?;
     let memory = MemoryTools::new(
         root.clone(),
-        arc.clone(),
+        arc,
         Arc::new(SystemClock),
         Arc::new(SecretRedactor::new()),
     );
@@ -185,11 +187,13 @@ fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result
         return Err(saved.content);
     }
     let built = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
     let daemon = Daemon::open(&root)
         .map_err(|e| e.to_string())?
         .with_tools(Box::new(Shop {
             memory,
             built: built.clone(),
+            calls: calls.clone(),
         }));
     let mut req = TurnRequest::new("shop-handoff", HANDOFF);
     req.trust = Trust::Family;
@@ -199,28 +203,26 @@ fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result
         checked: AtomicBool::new(false),
     };
     let report = daemon.run_turn(&req, &reader).map_err(|e| e.to_string())?;
-    if report.status != "completed" || !reader.checked.load(Ordering::SeqCst) {
+    let broken = report.status == "loop_broken";
+    if !matches!(report.status.as_str(), "completed" | "loop_broken")
+        || !reader.checked.load(Ordering::SeqCst)
+    {
         return Err(format!("handoff ended {}", report.status));
     }
-    let history = arc
-        .session_history_blob(&req.session)
-        .map_err(|e| e.to_string())?
-        .ok_or("missing handoff history")?;
-    let messages: Vec<Message> = serde_json::from_str(&history).map_err(|e| e.to_string())?;
-    let answers: Vec<_> = messages
-        .iter()
-        .filter(|m| m.role == Role::Assistant)
-        .map(Message::text)
-        .filter(|t| !t.is_empty())
-        .collect();
-    let calls: Vec<_> = messages
-        .iter()
-        .flat_map(Message::tool_uses)
-        .map(|(_, name, _)| name.to_string())
-        .collect();
+    let reply = if broken {
+        "stuck (no reply)".to_string()
+    } else if ouro_core::is_silent_reply(&report.text) {
+        "silent".to_string()
+    } else {
+        cell(std::slice::from_ref(&report.text))
+    };
     Ok(Round {
-        cells: vec![cell(&built.lock().unwrap()), cell(&calls), cell(&answers)],
-        stuck: None,
+        cells: vec![
+            cell(&built.lock().unwrap()),
+            cell(&calls.lock().unwrap()),
+            reply,
+        ],
+        stuck: broken.then_some(report.text),
     })
 }
 
