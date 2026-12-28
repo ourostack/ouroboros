@@ -81,8 +81,8 @@ fn hold<P>(
 }
 
 impl<P> SignedIn<P> {
-    /// An agent that holds only the second sign-in uses that one, also while a slow vault is asked
-    /// for the first.
+    /// An agent that holds only the second sign-in uses that one, also when turns that
+    /// wait look for the first in a vault that is slow or fails.
     pub(crate) fn new(
         provider: &str,
         creds: &Arc<CredentialManager>,
@@ -95,7 +95,7 @@ impl<P> SignedIn<P> {
             Err(error)
                 if is_copilot(provider)
                     && (matches!(error, DaemonError::CredentialRequired { .. })
-                        || creds.is_looked_for_in_vault(provider)) =>
+                        || creds.vault_look(provider).is_some()) =>
             {
                 let only = hold(creds, SECOND_COPILOT, &CredentialLookup::default(), &make);
                 (only.map_err(|_| error)?, Some(None))
