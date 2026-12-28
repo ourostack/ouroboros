@@ -8,9 +8,9 @@
 
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
-    CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest, Rng,
-    StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
-    Trust, Usage, collect_response, collect_response_streaming, random_hex,
+    CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
+    ModelStream, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor,
+    ToolOutcome, Trust, Usage, collect_response, collect_response_streaming, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -27,7 +27,7 @@ use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -5866,6 +5866,52 @@ struct DriveContext<'a, 'b, 'c> {
     suspended_successor_generation: Option<u64>,
 }
 
+/// Only an accepted retry identifies a picture to leave out of later steps. Try each
+/// distinct handle once, newest messages first, keeping all the other pictures.
+fn retry_invalid_request(
+    request: &ModelRequest,
+    why: &str,
+    refused: &mut HashSet<String>,
+    mut send: impl FnMut(&ModelRequest) -> Result<ModelStream, TurnError>,
+) -> Result<ModelStream, TurnError> {
+    let mut seen = HashSet::new();
+    let pictures: Vec<_> = request
+        .messages
+        .iter()
+        .rev()
+        .flat_map(Message::media_handles)
+        .filter(|handle| seen.insert(*handle))
+        .collect();
+    if pictures.is_empty() || why.contains("does not support image input") {
+        let stream = send(&request.repaired())?;
+        refused.extend(pictures.into_iter().map(str::to_owned));
+        return Ok(stream);
+    }
+    let mut repaired = request.without_thinking();
+    if repaired != *request {
+        match send(&repaired) {
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) => {}
+            other => return other,
+        }
+    }
+    for &handle in &pictures {
+        let mut candidate = repaired.clone();
+        candidate.omit_pictures(|h| h == handle);
+        match send(&candidate) {
+            Ok(stream) => {
+                refused.insert(handle.to_owned());
+                return Ok(stream);
+            }
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) if pictures.len() > 1 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // No single omission worked. Keep the text-only escape hatch for this request
+    // without blacklisting pictures that may work on the next one.
+    repaired.omit_pictures(|_| true);
+    send(&repaired)
+}
+
 fn drive(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -5874,6 +5920,7 @@ fn drive(
     dctx: &mut DriveContext<'_, '_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
+    let mut refused_pictures = HashSet::new();
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
@@ -5946,32 +5993,39 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
 
-        if let Some(fence) = dctx.ownership_fence {
-            fence.verify_still_owner()?;
+        if !refused_pictures.is_empty() {
+            request.omit_pictures(|handle| refused_pictures.contains(handle));
         }
-        // A request the provider refuses outright fails the same way every time, so a stored
-        // block it no longer accepts would sink every later turn: send it repaired, once.
-        let sent = match deps.model.complete(&request, deps.cancel) {
-            Err(ModelError::InvalidRequest(why)) => {
+        let send = |req: &ModelRequest| -> Result<ModelStream, TurnError> {
+            if let Some(fence) = dctx.ownership_fence {
+                fence.verify_still_owner()?;
+            }
+            if deps.cancel.is_cancelled() {
+                return Err(ModelError::Cancelled.into());
+            }
+            Ok(deps.model.complete(req, deps.cancel)?)
+        };
+        let sent = match send(&request) {
+            Err(TurnError::Model(ModelError::InvalidRequest(why))) => {
                 deps.telemetry.emit(
                     event(deps, cfg, "invalid_request_repaired", Level::Warn)
                         .attr("step", breaker.steps())
-                        .attr("error", why),
+                        .attr("error", why.as_str()),
                 );
-                deps.model.complete(&request.repaired(), deps.cancel)
+                retry_invalid_request(&request, &why, &mut refused_pictures, send)
             }
             other => other,
         };
         let stream = match sent {
             Ok(stream) => stream,
-            Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+            Err(err @ TurnError::Model(ModelError::Refused(_))) => return Err(err),
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
                     && fence.is_lost()
                 {
                     return Err(fence.lost_error());
                 }
-                return Err(err.into());
+                return Err(err);
             }
         };
         // A continuation streams straight on from the cut-off text, with no step separator.

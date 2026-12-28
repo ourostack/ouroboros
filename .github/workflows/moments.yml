@@ -13,17 +13,52 @@ on:
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
+      pictures:
+        description: "Run just the view_image comparison"
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/moments.yml
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/repeated_send.rs
+      - engine/crates/ouro-daemon/examples/view_image.rs
 
 permissions:
   contents: read
 
 jobs:
+  pictures:
+    name: view_image, PNG alone and after a damaged JPEG
+    if: github.event_name == 'pull_request' || inputs.pictures
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and check both turns with a stand-in
+        run: |
+          set -o pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example view_image
+          target/debug/examples/view_image | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Read the pictures with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          target/debug/examples/view_image "$file" "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
   moment:
+    if: ${{ !inputs.pictures }}
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 short live turns, with room.

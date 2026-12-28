@@ -12422,6 +12422,99 @@ fn tool_call_input_is_always_an_object() {
 }
 
 #[test]
+fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
+    struct RejectOne(Mutex<Vec<Vec<String>>>);
+    impl ModelExecutor for RejectOne {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let mut seen = self.0.lock().unwrap();
+            let images: Vec<_> = req
+                .messages
+                .iter()
+                .flat_map(Message::media_handles)
+                .collect();
+            seen.push(images.iter().map(|s| s.to_string()).collect());
+            if images.contains(&"bad") {
+                return Err(ModelError::InvalidRequest("HTTP 400: bad image".into()));
+            }
+            let events = if images.contains(&"later") {
+                say("I can see both")
+            } else {
+                call("next", "view_image", json!({"path":"later.png"}))
+            };
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+    struct Next;
+    impl ToolExecutor for Next {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("view_image", "view", json!({}))]
+        }
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            ToolOutcome::ok_with_media(
+                "later",
+                vec![ContentBlock::media("later", "image/png", None)],
+            )
+        }
+    }
+    let rig = Rig::new(vec![]);
+    let model = RejectOne(Mutex::default());
+    let deps = TurnDeps {
+        model: &model,
+        tools: &Next,
+        ..rig.deps()
+    };
+    let mut history = vec![
+        Message::user(vec![ContentBlock::media("earlier", "image/png", None)]),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "first",
+            "view_image",
+            json!({}),
+        )]),
+    ];
+    let result = Message::user(vec![ContentBlock::tool_result_with_media(
+        "first",
+        "two pictures",
+        false,
+        vec![
+            ContentBlock::media("other", "image/jpeg", None),
+            ContentBlock::media("bad", "image/jpeg", Some("first.jpg".into())),
+            ContentBlock::media("bad", "image/jpeg", Some("copy.jpg".into())),
+        ],
+    )]);
+    let out = run_turn(&deps, &cfg(), &mut history, result).unwrap();
+    assert!(matches!(out, TurnOutcome::Completed { .. }));
+    let seen = model.0.lock().unwrap();
+    assert_eq!(seen[seen.len() - 2], ["earlier", "other"]);
+    assert_eq!(seen.last().unwrap(), &["earlier", "other", "later"]);
+    assert_eq!(history.iter().flat_map(Message::media_handles).count(), 5);
+}
+
+#[test]
+fn a_refused_picture_is_not_retried_after_a_terminal_error() {
+    struct Refuse;
+    impl ModelExecutor for Refuse {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            match req.messages.iter().flat_map(Message::media_handles).count() {
+                2 => Err(ModelError::InvalidRequest("invalid picture".into())),
+                1 => Err(ModelError::Refused("stop".into())),
+                _ => panic!("retried a terminal refusal"),
+            }
+        }
+    }
+    let rig = Rig::new(vec![]);
+    let deps = TurnDeps {
+        model: &Refuse,
+        ..rig.deps()
+    };
+    let user = Message::user(vec![
+        ContentBlock::media("one", "image/png", None),
+        ContentBlock::media("two", "image/jpeg", None),
+    ]);
+    let err = run_turn(&deps, &cfg(), &mut vec![], user).unwrap_err();
+    assert!(matches!(err, TurnError::Model(ModelError::Refused(_))));
+}
+
+#[test]
 fn a_refused_request_is_sent_once_more_repaired() {
     let rig = Rig::new(vec![say("it's noon")]);
     *rig.model.refuse.lock().unwrap() = 1;
@@ -12452,17 +12545,14 @@ fn a_refused_request_is_sent_once_more_repaired() {
     assert!(seen[0].thinking.is_some());
     let repaired = &seen[1];
     assert_eq!(repaired.thinking, None);
-    assert!(repaired.messages.iter().all(|m| {
-        m.content
+    assert!(
+        repaired
+            .messages
             .iter()
-            .all(|b| !b.is_thinking() && !matches!(b, ContentBlock::Media { .. }))
-    }));
-    assert_eq!(
-        repaired.messages[2].content[0],
-        ContentBlock::text(
-            "[image/png left out, the request was refused with it; this model may not take pictures: a cat]"
-        )
+            .all(|m| m.content.iter().all(|b| !b.is_thinking()))
     );
+    // Dropping thinking was enough. Nothing implicated the picture.
+    assert_eq!(repaired.messages[2].content[0], history[2].content[0]);
     assert!(
         rig.sink
             .names()

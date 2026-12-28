@@ -211,7 +211,7 @@ pub fn media_note(mime_type: &str, alt_text: Option<&str>, reason: &str) -> Cont
 /// base64-encoded, 8000x8000 px, and 3000 px a side on every platform once a request carries
 /// more than 20 images. Anthropic refuses the whole request when one image breaks them.
 const MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
-const MAX_IMAGE_PX: u32 = 8000;
+pub const MAX_IMAGE_PX: u32 = 8000;
 const MANY_IMAGES: usize = 20;
 const MAX_IMAGE_PX_MANY: u32 = 3000;
 /// How much of an image's base64 is read for its size: enough to pass a JPEG's metadata.

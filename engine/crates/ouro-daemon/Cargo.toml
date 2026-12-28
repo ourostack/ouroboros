@@ -43,6 +43,7 @@ zeroize.workspace = true
 uds_windows.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 ouro-daemon = { path = ".", features = ["test-telemetry"] }
 ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
