@@ -1,0 +1,50 @@
+name: Synthetic install deadlines for 3986
+on:
+  push:
+    branches: [probe/3986-install-deadlines]
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - name: Synthetic updater, Mac status, CLI and release sources
+        run: |
+          npm test -- --reporter=verbose src/__tests__/heart/versioning/{self-update,mac-updates,release-sources,update-state}.test.ts src/__tests__/heart/daemon/daemon-cli-self-update.test.ts
+      - run: npm run check:cards
+      - run: npm run release:preflight -- --base-ref origin/main
+      - run: node_modules/.bin/tsc --noEmit
+      - run: node_modules/.bin/eslint src/heart/versioning/{release-sources,self-update,self-update-defaults,update-state,mac-updates}.ts src/heart/daemon/update-everything.ts
+  doctor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      RUSTFLAGS: -C debuginfo=0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: cargo fmt -p ouro-cli --check
+      - run: cargo test --locked -p ouro-cli --lib ouro_update::tests -- --nocapture
