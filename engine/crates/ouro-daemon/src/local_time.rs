@@ -9,6 +9,10 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::turn::NewsStep;
+use ouro_core::{Clock, TurnClock};
+use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -314,10 +318,93 @@ pub fn clock(at_ms: u64, rhythm: &Rhythm, machine_fallback: bool) -> Option<Pers
     })
 }
 
+impl crate::Daemon {
+    pub(crate) fn clock_lines(
+        &self,
+        friend_id: Option<&str>,
+        now_ms: u64,
+        opening: Option<&crate::TurnRequest>,
+    ) -> Vec<String> {
+        clock_lines(
+            self.bundle().root(),
+            &self.redactor,
+            opening.and_then(|_| self.state.get().map(|s| s.arc.as_ref())),
+            friend_id,
+            opening.and_then(|req| req.inbound_key.as_deref()),
+            now_ms,
+        )
+    }
+
+    /// The reading `req`'s turn opens with.
+    pub(crate) fn turn_clock(&self, req: &crate::TurnRequest, shown_ms: u64) -> TurnClock {
+        TurnClock {
+            shown_ms,
+            friend_id: req.friend_id.clone(),
+            approval_id: None,
+        }
+    }
+
+    pub(crate) fn news_clock(&self, step: &mut NewsStep, from_peer: bool) -> Option<String> {
+        news_clock(
+            self.bundle().root(),
+            &self.redactor,
+            self.clock.as_ref(),
+            step,
+            from_peer,
+        )
+    }
+}
+
+fn clock_lines(
+    bundle_root: &Path,
+    redactor: &SecretRedactor,
+    arc: Option<&ArcStore>,
+    friend_id: Option<&str>,
+    inbound_key: Option<&str>,
+    now_ms: u64,
+) -> Vec<String> {
+    let friend_id = friend_id.map(str::trim).filter(|s| !s.is_empty());
+    let sender = sender_lines(arc, bundle_root, friend_id, inbound_key, now_ms);
+    std::iter::once(format!("time_utc: {}", crate::format_utc_iso8601(now_ms)))
+        .chain(
+            sender
+                .into_iter()
+                .map(|line| redactor.redact(&neutralize_turn_context_tags(&line))),
+        )
+        .collect()
+}
+
+/// The time now, for a running turn, sub-agent or habit, when this step brings a message, another
+/// session's news or a tool result after a long wait. Several on one step share one reading.
+pub(crate) fn news_clock(
+    bundle_root: &Path,
+    redactor: &SecretRedactor,
+    clock: &dyn Clock,
+    step: &mut NewsStep,
+    from_peer: bool,
+) -> Option<String> {
+    // 1 hour: arimendelow 2026-12-25, keep short turns quiet; documented in #3741.
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+    let last = step.clock.as_mut()?;
+    let now = clock.now_ms();
+    let overdue = step.tool_result && now.saturating_sub(last.shown_ms) > HOUR_MS;
+    if !step.guided && !from_peer && !overdue {
+        return None;
+    }
+    last.shown_ms = now;
+    let friend_id = last.friend_id.as_deref();
+    let lines = clock_lines(bundle_root, redactor, None, friend_id, None, now);
+    Some(format!(
+        "{}\n{}",
+        ouro_mind::now::NEWS_PREFIX,
+        lines.join("\n")
+    ))
+}
+
 /// The turn context's lines about the sender's time: their local time and part of day,
 /// and how long since they last wrote. A turn with no sender (a habit, the
 /// owner's terminal) is told the owner's time.
-pub(crate) fn sender_lines(
+fn sender_lines(
     arc: Option<&ArcStore>,
     bundle_root: &Path,
     friend_id: Option<&str>,

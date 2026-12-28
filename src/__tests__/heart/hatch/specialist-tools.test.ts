@@ -421,7 +421,9 @@ describe("complete_adoption via createSpecialistExecTool", () => {
     const agent = JSON.parse(fs.readFileSync(path.join(bundle, "agent.json"), "utf-8")) as Record<string, unknown>
     expect(agent).toMatchObject({ enabled: true, outward: lane, inner: lane })
     expect(agent).not.toHaveProperty("humanFacing")
-    expect(JSON.parse(fs.readFileSync(path.join(bundle, "bundle-meta.json"), "utf-8"))).toMatchObject({ engine: "rust-v2" })
+    const meta = JSON.parse(fs.readFileSync(path.join(bundle, "bundle-meta.json"), "utf-8"))
+    expect(meta).toMatchObject({ engine: "rust-v2" })
+    expect(meta).not.toHaveProperty("runtimeVersion")
   }, 20000)
 
   it("refuses adoption before moving the bundle when no hidden vault secret prompt is available", async () => {
