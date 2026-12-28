@@ -100,6 +100,20 @@ impl OwedChat {
     }
 }
 
+/// The messages since `?3` in the chat of message `?1`, and whether turn `?2`, which answers it,
+/// had each. One a side turn took is kept again under a key of its own, naming that turn.
+const READ_BY_SQL: &str = "\
+SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id,
+       i.seq <= m.seq OR coalesce(json_extract(i.payload, '$.side_turn') = ?2, 0)
+       OR EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?2,
+                                   'waited:' || i.idempotency_key || char(10) || ?2)) AS had
+FROM inbound_journal m JOIN inbound_journal i ON i.transport = m.transport
+  AND json_extract(i.payload, '$.params.conversation_id')
+      = json_extract(m.payload, '$.params.conversation_id')
+WHERE m.idempotency_key = ?1 AND i.received_at_ms >= ?3 AND id <> ''
+ORDER BY i.seq";
+
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
 const OWED_SQL: &str = "\
 WITH turns AS (
@@ -296,6 +310,33 @@ impl ArcStore {
         Ok(keys.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The platform ids of the messages the answer of turn `turn_key` had read since `since_ms`,
+    /// oldest first: those up to `inbound_key`, the message it answers, and those that joined it.
+    /// `None` when its chat has had no other message since, so the answer covers them all.
+    pub fn read_by_answer(
+        &self,
+        turn_key: &str,
+        inbound_key: &str,
+        since_ms: u64,
+    ) -> Result<Option<Vec<String>>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        let found: Vec<(String, bool)> = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(READ_BY_SQL)?;
+            let rows = stmt.query_map(params![inbound_key, turn_key, since], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        let mut read: Vec<String> = Vec::new();
+        for (id, _) in found.iter().filter(|(_, had)| *had) {
+            if !read.contains(id) {
+                read.push(id.clone());
+            }
+        }
+        let more = found.iter().any(|(id, _)| !read.contains(id));
+        Ok(more.then_some(read))
+    }
+
     /// A silent turn completed successfully, but did not answer earlier messages.
     pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
@@ -371,6 +412,44 @@ mod tests {
         assert!(rows.next().unwrap().is_none(), "nothing failed");
         drop(rows);
         stmt.get_status(StatementStatus::VmStep)
+    }
+
+    /// An answer had read what came before its message, what joined its turn and what its side
+    /// turn took, whatever kind of id the platform gives. Another chat's messages don't count.
+    #[test]
+    fn an_answer_had_read_its_message_and_those_that_joined_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let write = |key: &str, chat: &str, id: serde_json::Value, side_turn: Option<&str>| {
+            let mut payload = json!({"params": {"conversation_id": chat,
+                "transport_meta": {"message_id": id}}});
+            if let Some(turn) = side_turn {
+                payload["side_turn"] = json!(turn);
+            }
+            let ev = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&ev, 1_000).unwrap();
+        };
+        let read = || store.read_by_answer("t1", "asked", 0).unwrap();
+        write("before", "c1", json!(41), None);
+        write("asked", "c1", json!("m42"), None);
+        write("elsewhere", "c2", json!("m43"), None);
+        assert_eq!(read(), None);
+
+        write("joined", "c1", json!("m44"), None);
+        assert_eq!(read().unwrap(), ["41", "m42"]);
+        store
+            .set_flag(&joined_flag("t1", "joined"), true, 1_000)
+            .unwrap();
+        write("taken", "c1", json!("m45"), Some("t1"));
+        write("no id", "c1", serde_json::Value::Null, None);
+        assert_eq!(read(), None);
+
+        write("other side", "c1", json!("m46"), Some("t2"));
+        assert_eq!(read().unwrap(), ["41", "m42", "m44", "m45"]);
     }
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them

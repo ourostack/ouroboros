@@ -283,7 +283,12 @@ impl DaemonTurnRunner {
                             // friends knows a message it has by its id. Without one it would
                             // count it twice.
                             if !earlier || said.message_id.is_some() {
-                                (self.daemon).observe_wrote(turn, &said, last_read.as_deref());
+                                (self.daemon).observe_wrote(
+                                    turn,
+                                    &said,
+                                    last_read.as_deref(),
+                                    None,
+                                );
                             }
                             so_far.wrote += 1;
                             so_far.read_since &= earlier;
@@ -489,7 +494,13 @@ impl TurnRunner for DaemonTurnRunner {
         }
     }
 
-    fn arrived(&self, to: &ReplyTo, group: Option<&GroupChat>, said: &Said) {
+    fn arrived(
+        &self,
+        to: &ReplyTo,
+        group: Option<&GroupChat>,
+        said: &Said,
+        read: Option<&[String]>,
+    ) {
         let mut turn = TurnRequest::new(&format!("{}:{}", to.sense, to.conversation_id), "");
         turn.reply_to = Some(to.clone());
         turn.group = group.cloned();
@@ -499,7 +510,7 @@ impl TurnRunner for DaemonTurnRunner {
             ..said.clone()
         };
         self.daemon
-            .observe_wrote(&turn, &said, to.message_id.as_deref());
+            .observe_wrote(&turn, &said, to.message_id.as_deref(), read);
     }
 
     /// Sends it as `send_message` would have, recorded in the chat it went to.

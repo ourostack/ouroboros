@@ -5394,35 +5394,46 @@ impl Host {
             other => other,
         })
         .map(|receipt| {
-            if own_words && !hosts_words(&params.text) {
-                self.answer_arrived(link, params, &receipt);
+            if own_words {
+                self.answer_arrived(&link.sense_id, params, &receipt);
             }
         })
     }
 
     /// Tells the runner that a turn's own words reached their chat. Goes by what the journal keeps
     /// of the message they answer, since a receipt can come after a restart.
-    fn answer_arrived(&self, link: &SenseLink, params: &OutboundParams, receipt: &Value) {
+    fn answer_arrived(&self, sense_id: &str, params: &OutboundParams, receipt: &Value) {
+        if hosts_words(&params.text) {
+            return;
+        }
+        let Some((turn, answered)) = answered_by(&params.idempotency_key) else {
+            return;
+        };
         let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
-        let row = answered_by(&params.idempotency_key)
-            .and_then(|key| self.recall_payload(sql, &[key]))
+        let row = (self.recall_payload(sql, &[answered]))
             .and_then(|mut row| serde_json::from_value(row["params"].take()).ok());
         let Some(p): Option<InboundParams> = row else {
             return;
         };
         let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
-        if let Some(to) = self.address(&link.sense_id, &p, &session) {
-            self.told_arrived(&to, self.group_in(&p).as_ref(), &params.text, receipt);
+        if let Some(to) = self.address(sense_id, &p, &session) {
+            let since = self.now().saturating_sub(OWED_WINDOW_MS);
+            let read = self.inner.store.read_by_answer(turn, answered, since);
+            let read = read.unwrap_or_default();
+            let group = self.group_in(&p);
+            self.told_arrived(&to, group.as_ref(), &params.text, receipt, read.as_deref());
         }
     }
 
-    /// Tells the runner that `text`, a turn's own words, reached `to` with `receipt`.
+    /// Tells the runner that `text`, a turn's own words, reached `to` with `receipt`, and which
+    /// messages it had `read` when the chat has had others since.
     pub(crate) fn told_arrived(
         &self,
         to: &ReplyTo,
         group: Option<&identity::GroupChat>,
         text: &str,
         receipt: &Value,
+        read: Option<&[String]>,
     ) {
         if text.trim().is_empty() {
             return;
@@ -5433,7 +5444,7 @@ impl Host {
             text: text.to_string(),
             at_ms: receipt["delivered_at"].as_u64(),
         };
-        self.inner.runner.arrived(to, group, &said);
+        self.inner.runner.arrived(to, group, &said, read);
     }
 
     /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
@@ -6175,6 +6186,9 @@ impl Host {
             match link.imessage_receipt(&params, left) {
                 Ok(receipt) => {
                     store.record_receipt(key, &receipt, self.now())?;
+                    if params.composed_ui.is_none() {
+                        self.answer_arrived("imessage", &params, &receipt);
+                    }
                     changed = true;
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
@@ -7280,16 +7294,16 @@ fn hosts_words(text: &str) -> bool {
     .contains(&text)
 }
 
-/// The message answered by the outbound `key`, when that is a turn's own words.
-fn answered_by(key: &str) -> Option<&str> {
+/// The turn whose own words went out as `key`, and the message it answers.
+fn answered_by(key: &str) -> Option<(&str, &str)> {
     if let Some(inbound) = key.strip_prefix("side:") {
-        return Some(inbound);
+        return Some((key, inbound));
     }
     let (turn, _) = key
         .strip_prefix("out:")?
         .trim_end_matches(":whole")
         .rsplit_once(':')?;
-    Some(ouro_arc::answers(turn))
+    Some((turn, ouro_arc::answers(turn)))
 }
 
 /// The idempotency key of a turn's `n`th answer message.

@@ -5887,16 +5887,18 @@ impl Daemon {
         ));
     }
 
-    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`.
+    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`, and
+    /// which messages it had `read` when that isn't all of them so far.
     pub fn observe_wrote(
         &self,
         req: &TurnRequest,
         said: &ouro_sense_host::host::Said,
         reply_to: Option<&str>,
+        read: Option<&[String]>,
     ) {
         let now_ms = self.clock.now_ms();
         self.observe(friends_living::wrote_observation(
-            req, said, reply_to, now_ms,
+            req, said, reply_to, read, now_ms,
         ));
     }
 
