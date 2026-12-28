@@ -289,7 +289,7 @@ impl Connect<'_> {
             401 | 403 | 404 => (
                 format!("Twilio does not take this auth token for the account {account}"),
                 format!(
-                    "copy both from the front page of the Twilio console; {}",
+                    "copy both from the front page of the Twilio console; {}. If it is an Azure OpenAI key, make a new one in Azure, since Twilio was sent this one, and set the line up by hand: docs/migrations/v1-to-v2-cutover.md, section 3.6",
                     self.give_again()
                 ),
             ),

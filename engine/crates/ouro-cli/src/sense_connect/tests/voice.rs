@@ -79,7 +79,6 @@ impl Phones {
                             ),
                             "Bearer sk-busy" => (429, json!({})),
                             _ if say["model"] == "gpt-realtime" => (400, json!({})),
-                            _ if say["model"] == "tts-silent" => (200, json!("")),
                             _ => (200, json!("sound")),
                         }
                     }
@@ -114,7 +113,11 @@ impl Phones {
                     _ => (401, json!({"message": format!("{AUTH} no")})),
                 };
                 drop(numbers);
-                let answer = tiny_http::Response::from_string(answer.to_string());
+                let answer = match body.contains("tts-silent") {
+                    true => "\0".repeat(4800),
+                    false => answer.to_string(),
+                };
+                let answer = tiny_http::Response::from_string(answer);
                 let _ = request.respond(answer.with_status_code(status));
             }
         });
