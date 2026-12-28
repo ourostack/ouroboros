@@ -1758,27 +1758,6 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     {
         return Some(ambiguous());
     }
-    // Each copy reads the bot for itself, minutes apart, so either may be the one that is behind.
-    let differs = |c: &&Value| {
-        let (own, w) = (teams(view), teams(c));
-        c["alive"] == true
-            && w["bot"] == *bot
-            && w["unread"] != true
-            && (w["verdict"]["kind"] == "invalid"
-                || w["points_at"].is_string() && w["points_at"] != own["points_at"])
-    };
-    if let Some(other) = words.iter().copied().find(differs) {
-        let other = name(other);
-        return Some(red(
-            format!(
-                "{looker} and {other} read different addresses for the bot, so nobody can tell which copy holds it"
-            ),
-            format!(
-                "check again in six minutes, once both have read it again; if they still differ, compare what `az bot show` says on {looker} and on {other} for the bot their Teams setups name"
-            ),
-            agent,
-        ));
-    }
     if unread {
         return Some(red(
             format!(
@@ -1801,6 +1780,27 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
                 find_out_first(on)
             ),
             human,
+        ));
+    }
+    // Each copy reads the bot for itself, minutes apart, so either may be the one that is behind.
+    let differs = |c: &&Value| {
+        let (own, w) = (teams(view), teams(c));
+        c["alive"] == true
+            && w["bot"] == *bot
+            && w["unread"] != true
+            && (w["verdict"]["kind"] == "invalid"
+                || w["points_at"].is_string() && w["points_at"] != own["points_at"])
+    };
+    if let Some(other) = words.iter().copied().find(differs) {
+        let other = name(other);
+        return Some(red(
+            format!(
+                "{looker} and {other} read different addresses for the bot, so nobody can tell which copy holds it"
+            ),
+            format!(
+                "check again in six minutes, once both have read it again; if they still differ, compare what `az bot show` says on {looker} and on {other} for the bot their Teams setups name"
+            ),
+            agent,
         ));
     }
     if let Some(on) = (movers.iter()).find(|c| teams(c)["controller"] == "unknown") {
