@@ -1,7 +1,9 @@
 //! The Windows file facts the sense socket relies on, read from real files on a Windows runner.
 #![cfg(windows)]
 
-use ouro_sandbox::{WindowsProcess, remove_windows_socket, windows_file, windows_process};
+use ouro_sandbox::{
+    WindowsProcess, remove_windows_socket, windows_file, windows_process, windows_process_from,
+};
 
 #[test]
 fn a_windows_file_is_told_by_its_own_id_and_tag() {
@@ -71,4 +73,36 @@ fn a_process_is_gone_only_when_windows_says_so() {
     for not_a_pid in [0, 7] {
         assert_eq!(windows_process(not_a_pid), WindowsProcess::Unknown);
     }
+}
+
+/// Windows gives an exited process's id to another, so an id in use proves nothing about a
+/// process from before that one started.
+#[test]
+fn a_process_whose_id_another_has_now_is_gone() {
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        u64::try_from(since.unwrap().as_millis()).unwrap()
+    };
+    let before = now();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "pause"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let pid = child.id();
+    let (earlier, own) = (
+        windows_process_from(pid, before),
+        windows_process_from(pid, now()),
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(earlier, WindowsProcess::Gone);
+    assert_eq!(own, WindowsProcess::Running);
+    // Windows' own process, which has run since the start and may not be inspected.
+    assert_eq!(windows_process_from(4, 1), WindowsProcess::Gone);
+    assert_eq!(windows_process_from(4, now()), WindowsProcess::Running);
+    assert_eq!(windows_process_from(0, 1), WindowsProcess::Unknown);
 }

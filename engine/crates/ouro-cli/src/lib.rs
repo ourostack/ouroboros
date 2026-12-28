@@ -3208,6 +3208,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
     }
+    // A daemon that crashed left its sense socket, and only its record shows whose it is.
+    if let Some(socket) = desc.sense_socket.as_deref() {
+        ouro_daemon::clear_dead_sense_socket(daemon, Path::new(socket));
+    }
     remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",

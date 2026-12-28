@@ -21,6 +21,10 @@ python3 engine/tools/lived-in/run_lived_in.py --scenario A,C --keep-artifacts
 | `--artifacts-dir` | Copy each scenario's bundle, logs and recorded traffic to `DIR/<scenario>/` (sockets left out), for a CI job to upload. |
 | `--edit-stall-seconds` | How long scenario A holds each edit before answering 504 (default 20, past the sense's 15-second client timeout; `0` answers 504 at once). |
 
+## Windows startup
+
+Run `gh workflow run rust-v2-release.yml --ref <branch> -f windows_startup_only=true` to check the Windows binaries without publishing. On a disposable GitHub Windows runner, `windows_startup.py` checks a boot task registered for a temporary standard account and verifies that registration leaves batch logon rights alone. The runner already has those rights, so a second task runs the same action under the runner account in Session 0. It checks readiness, a loopback model reply, a sense connection and recovery after two crashes. The Windows release build runs the same check before packaging. Only the [signed-out restart check](../../README.md#start-a-windows-copy-before-anyone-signs-in) verifies the target account at boot.
+
 ## What runs
 
 Each scenario gets a fresh world, torn down afterwards:
