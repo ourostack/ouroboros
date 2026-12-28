@@ -619,6 +619,22 @@ fn a_friend_cannot_use_up_an_approval_that_needs_the_owner() {
             .count();
         assert_eq!(ran, if owner == Trust::Own { 1 } else { 2 });
     }
+
+    let mut turn = TurnRequest::new("chat:sam", "/tool mcp__payments__browser_tabs {}");
+    turn.trust = Trust::Friend;
+    let card = d
+        .run_turn(&turn, &SyntheticModel)
+        .unwrap()
+        .approval
+        .unwrap();
+    let taken_back = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: false,
+        actor_trust: Trust::Friend,
+    };
+    let done = d.resume(&turn, &taken_back, &SyntheticModel).unwrap();
+    assert_eq!(done.status, "completed");
 }
 
 fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {
