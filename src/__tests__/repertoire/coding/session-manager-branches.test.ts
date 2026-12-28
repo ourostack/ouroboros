@@ -175,7 +175,7 @@ describe("coding session manager branch coverage", () => {
     expect(manager.getSession(session.id)?.status).toBe("completed")
     expect(manager.getSession(session.id)?.endedAt).not.toBeNull()
 
-    const inputResult = manager.sendInput(session.id, "continue")
+    const inputResult = manager.sendInput(session.id, "continue", () => null)
     expect(inputResult.ok).toBe(true)
     expect(proc.stdin.write).toHaveBeenCalledWith("continue\n")
   })
@@ -187,7 +187,7 @@ describe("coding session manager branch coverage", () => {
       nowIso: nowFactory(),
     })
 
-    expect(manager.sendInput("coding-404", "x")).toEqual({ ok: false, message: "session not found: coding-404" })
+    expect(manager.sendInput("coding-404", "x", () => null)).toEqual({ ok: false, message: "session not found: coding-404" })
     expect(manager.killSession("coding-404")).toEqual({ ok: false, message: "session not found: coding-404" })
   })
 
@@ -299,14 +299,19 @@ describe("coding session manager branch coverage", () => {
       runner: "claude",
       workdir: "/Users/test/AgentWorkspaces/slugger",
       prompt: "do",
+      turn: "starting turn",
     })
 
     ;(manager as any).records.get(session.id).session.status = "waiting_input"
-    manager.sendInput(session.id, "a")
+    const refused = { ok: false, message: "not allowed" }
+    expect(manager.sendInput(session.id, "x", (turn) => turn === "starting turn" ? refused : null)).toEqual(refused)
+    expect(proc.stdin.write).not.toHaveBeenCalled()
+    expect(manager.getSession(session.id)?.status).toBe("waiting_input")
+    manager.sendInput(session.id, "a", () => null)
     expect(manager.getSession(session.id)?.status).toBe("running")
 
     ;(manager as any).records.get(session.id).session.status = "stalled"
-    manager.sendInput(session.id, "b")
+    manager.sendInput(session.id, "b", () => null)
     expect(manager.getSession(session.id)?.status).toBe("running")
   })
 

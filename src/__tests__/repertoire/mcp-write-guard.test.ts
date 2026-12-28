@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as identity from "../../heart/identity"
-import { callerRung, FAMILY_ONLY_ARGUMENTS, guardMcpArgs, OWNER_ONLY_WRITE_TOOLS, REPLAY_REFUSED_WRITE_TOOLS } from "../../repertoire/mcp-write-guard"
+import { callerRung, canSendCodingInput, FAMILY_ONLY_ARGUMENTS, guardMcpArgs, OWNER_ONLY_WRITE_TOOLS, REPLAY_REFUSED_WRITE_TOOLS } from "../../repertoire/mcp-write-guard"
 import { awaitingToolDefinitions } from "../../repertoire/tools-awaiting"
 import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
@@ -22,6 +22,48 @@ const ctxFor = (friendId: string, profileId = "sanctuary-agent-peer", name = "Fr
   relationshipAuthorization: { profileId, authorizedContextScopes: [], advertisedToolNames: [], authorizeTool: () => ({ allowed: false as const, reason: "x" }) },
 }) as any
 const write = { kind: "movie", action: "set_upgrade", dry_run: false, owner_words: "do it" }
+
+describe("coding input authority", () => {
+  it("reserves workers without a known turn for unrestricted family and the agent's own turns", () => {
+    const self = { signin: async () => undefined }
+    const family = { ...ctxFor("sam", undefined, "Sam", "family"), relationshipAuthorization: undefined }
+    expect(canSendCodingInput(family, undefined)).toBe(true)
+    expect(canSendCodingInput(self, undefined)).toBe(true)
+    expect(canSendCodingInput({ ...self, currentSession: { channel: "inner", key: "dialog", friendId: "self" } }, undefined)).toBe(true)
+    expect(canSendCodingInput({ ...self, currentSession: { channel: "teams", key: "chat", friendId: "other" } }, undefined)).toBe(false)
+    expect(canSendCodingInput(undefined, undefined)).toBe(false)
+    expect(canSendCodingInput(ctxFor("sam", "sanctuary-owner"), undefined)).toBe(false)
+    expect(canSendCodingInput({ ...family, context: { ...family.context, isGroupChat: true } }, undefined)).toBe(false)
+    expect(canSendCodingInput({ ...ctxFor("replay-1", undefined, "Test", "family"), relationshipAuthorization: undefined }, undefined)).toBe(false)
+  })
+
+  it("checks the speaker, current trust and tool list even when the same person returns", () => {
+    const sender = ctxFor("sam")
+    sender.relationshipAuthorization.advertisedToolNames = ["coding_send_input", "read"]
+    const launch = { id: "sam", trust: "friend", rung: "friend", tools: ["read"], replay: false }
+    expect(canSendCodingInput(sender, JSON.stringify(launch))).toBe(true)
+    for (const change of [
+      { id: "other" }, { trust: "family", rung: "family" }, { tools: ["read", "write"] }, { tools: undefined }, { relayed: true },
+    ]) {
+      expect(canSendCodingInput(sender, JSON.stringify({ ...launch, ...change }))).toBe(false)
+    }
+    expect(canSendCodingInput(sender, "unreadable")).toBe(false)
+    expect(canSendCodingInput(sender, "null")).toBe(false)
+    expect(canSendCodingInput({ ...sender, context: { ...sender.context, isGroupChat: true } }, JSON.stringify(launch))).toBe(false)
+    expect(canSendCodingInput(ctxFor("replay-1"), JSON.stringify({ ...launch, id: "replay-1", tools: [] }))).toBe(false)
+  })
+
+  it("uses the relationship actor and keeps relayed owner commands at friend trust", () => {
+    const sender = ctxFor("owner", "sanctuary-owner")
+    delete sender.context
+    sender.relationshipAuthorization.actor = { friendId: "owner", trustLevel: "family", sessionEventId: "event" }
+    const launch = { id: "owner", trust: "family", rung: "family", tools: [] }
+    expect(canSendCodingInput(sender, JSON.stringify(launch))).toBe(true)
+    sender.relationshipAuthorization.relayed = true
+    expect(canSendCodingInput(sender, JSON.stringify(launch))).toBe(false)
+    expect(canSendCodingInput(sender, JSON.stringify({ ...launch, trust: "friend", rung: "friend", relayed: true }))).toBe(true)
+  })
+})
 
 describe("guardMcpArgs", () => {
   it("only the media quality profile, release profile, audio rule and blocklist tools are owner-only", () => {

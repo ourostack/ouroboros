@@ -2,6 +2,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import type {
   CodingActionResult,
   CodingBackend,
+  CodingInputGuard,
   CodingSession,
   CodingSessionManagerApi,
   CodingSessionRequest,
@@ -103,9 +104,9 @@ export class CodingSessionRouter implements RefreshableCodingSessionManagerApi {
     return manager.subscribe(sessionId, (update) => listener({ ...update, session: stamp(update.session, backend) }))
   }
 
-  async sendInput(sessionId: string, input: string): Promise<CodingActionResult> {
+  async sendInput(sessionId: string, input: string, guard: CodingInputGuard): Promise<CodingActionResult> {
     const owner = await this.findOwner(sessionId)
-    return owner ? owner[1].sendInput(sessionId, input) : { ok: false, message: `session not found: ${sessionId}` }
+    return owner ? owner[1].sendInput(sessionId, input, guard) : { ok: false, message: `session not found: ${sessionId}` }
   }
 
   async killSession(sessionId: string): Promise<CodingActionResult> {

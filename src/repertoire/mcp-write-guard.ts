@@ -109,3 +109,31 @@ export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean;
   }
   return { args }
 }
+
+/** A worker with no recorded turn (including a rediscovered Workbench session) can have a person's full access. */
+export function canSendCodingInput(ctx: ToolContext | undefined, turn: string | undefined): boolean {
+  if (!ctx) return false
+  const { id } = callerFriend(ctx)
+  const relationship = ctx.relationshipAuthorization
+  const rung = callerRung(ctx)
+  const group = ctx.context && "isGroupChat" in ctx.context && ctx.context.isGroupChat === true
+  const replay = Boolean(id && ctx.agentRoot && isReplayIdentity(ctx.agentRoot, id)) || ticksReplayAwait(ctx)
+  if (rung === "family" && !relationship && !group && !replay) {
+    return Boolean(id) || !ctx.currentSession || ctx.currentSession.channel === "inner"
+  }
+  if (!turn || !id) return false
+
+  let started: Record<string, unknown> | null
+  try {
+    started = JSON.parse(turn)
+  } catch {
+    return false
+  }
+  const level = ctx.context?.friend?.trustLevel ?? relationship?.actor?.trustLevel ?? "friend"
+  const trust = rung === "family" ? "family" : level === "family" ? "friend" : level
+  return started?.id === id && started.trust === trust && started.rung === rung
+    && (!group || started.group === true)
+    && (!replay || started.replay === true)
+    && (started.relayed === true) === (relationship?.relayed === true)
+    && (!relationship || (Array.isArray(started.tools) && started.tools.every((name) => relationship.advertisedToolNames.includes(name))))
+}
