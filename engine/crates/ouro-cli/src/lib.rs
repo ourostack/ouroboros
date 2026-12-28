@@ -2705,15 +2705,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 };
             }
         };
+        if let Some(socket) = sense_socket_server {
+            server.own_sense_socket(socket);
+        }
         drop(starting);
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
             let _ = daemon.flush_snapshots_if_due();
-        }
-        if let Some(mut srv) = sense_socket_server {
-            srv.stop();
         }
         let _ = daemon.flush_snapshots_now();
         // First, so its descriptor is gone before a next daemon writes its own: sync may take a
@@ -2816,42 +2816,53 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     let launch_agent = by_launchd.ok().flatten();
+    let log = root.join("state/daemon.log");
+    let logged = std::fs::metadata(&log).map_or(0, |m| m.len());
     let spawned = if launch_agent.is_some() || systemd_unit.is_some() {
-        Ok(())
+        Ok(None)
     } else {
         let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
-        spawn_detached_daemon(&exe, &bg_args, forwarded_stdin.as_ref())
+        spawn_detached_daemon(&exe, &bg_args, forwarded_stdin.as_ref(), Some(&log))
     };
     drop(forwarded_stdin);
-    if let Err(e) = spawned {
-        let o = OutcomeBuilder::failed(
-            "up",
-            AxErrorShape {
-                code: "spawn_failed".into(),
-                exit: EXIT_ERROR,
-                thing: "up".into(),
-                problem: format!("failed to launch background daemon: {e}"),
-                fix: Some(format!(
-                    "run `{TOOL_NAME} up --foreground --bundle {}`",
-                    root.display()
-                )),
-                actor: Some("agent-runnable".into()),
-                valid: None,
-                detail: None,
-            },
-        );
-        let text = o
-            .error
-            .as_ref()
-            .map(|s| error_line(TOOL_NAME, s))
-            .unwrap_or_default();
-        return ExecResult::Outcome {
-            outcome: Box::new(o),
-            text,
-        };
-    }
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let o = OutcomeBuilder::failed(
+                "up",
+                AxErrorShape {
+                    code: "spawn_failed".into(),
+                    exit: EXIT_ERROR,
+                    thing: "up".into(),
+                    problem: format!("failed to launch background daemon: {e}"),
+                    fix: Some(format!(
+                        "run `{TOOL_NAME} up --foreground --bundle {}`",
+                        root.display()
+                    )),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            };
+        }
+    };
     let deadline = Instant::now() + UP_ANSWERS;
+    let mut ended = None;
     while Instant::now() < deadline {
+        // One that gave way to another `up`'s daemon isn't a failure, so that one is looked for last.
+        ended = child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+            .filter(|status| !status.success() && !Startup::in_progress(&root));
         if let Some((desc, _)) = live_client_for(&root) {
             let (setup, backup) = finish();
             let how = format!("{how}{setup}");
@@ -2900,18 +2911,28 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 outcome: Box::new(out),
             };
         }
+        if ended.is_some() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
+    let problem = match ended {
+        Some(status) => format!(
+            "the daemon stopped while it was starting ({status}): {}",
+            last_line_since(&log, logged).unwrap_or_else(|| "it didn't say why".into())
+        ),
+        None => format!(
+            "daemon did not report healthy on loopback within {}s",
+            UP_ANSWERS.as_secs()
+        ),
+    };
     let o = OutcomeBuilder::failed(
         "up",
         AxErrorShape {
             code: "control_api_error".into(),
             exit: EXIT_ERROR,
             thing: "up".into(),
-            problem: format!(
-                "daemon did not report healthy on loopback within {}s",
-                UP_ANSWERS.as_secs()
-            ),
+            problem,
             fix: Some(format!(
                 "run `{TOOL_NAME} doctor --bundle {} --json` or `{TOOL_NAME} up --foreground` to inspect startup",
                 root.display()
@@ -2930,6 +2951,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         outcome: Box::new(o),
         text,
     }
+}
+
+/// The last thing written to `log` after its first `from` bytes.
+fn last_line_since(log: &Path, from: u64) -> Option<String> {
+    let bytes = std::fs::read(log).ok()?;
+    let new = bytes.get(usize::try_from(from).ok()?..)?;
+    let text = String::from_utf8_lossy(new);
+    let last = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(last.trim().to_string())
 }
 
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
@@ -3031,9 +3061,11 @@ fn spawn_detached_daemon(
     exe: &Path,
     args: &[String],
     credential_stdin: Option<&Zeroizing<String>>,
-) -> std::io::Result<()> {
+    log: Option<&Path>,
+) -> std::io::Result<Option<std::process::Child>> {
     #[cfg(windows)]
     {
+        let _ = log;
         fn ps_quote(s: &str) -> String {
             format!("'{}'", s.replace('\'', "''"))
         }
@@ -3102,7 +3134,7 @@ fn spawn_detached_daemon(
             }
             let status = child.wait()?;
             return if status.success() {
-                Ok(())
+                Ok(None)
             } else {
                 Err(std::io::Error::other(format!(
                     "powershell credential relay exited with {status}"
@@ -3130,7 +3162,7 @@ fn spawn_detached_daemon(
             .stderr(Stdio::null())
             .status()?;
         if status.success() {
-            Ok(())
+            Ok(None)
         } else {
             Err(std::io::Error::other(format!(
                 "powershell Start-Process exited with {status}"
@@ -3144,6 +3176,9 @@ fn spawn_detached_daemon(
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some((out, err)) = log.and_then(|path| daemon_log(path).ok()) {
+            daemon.stdout(out).stderr(err);
+        }
         // A terminal that closes, or Ctrl-C in it, ends everything in the group of what it runs.
         ouro_core::hooks::own_process_group(&mut daemon);
         if let Some(cred) = credential_stdin {
@@ -3152,11 +3187,23 @@ fn spawn_detached_daemon(
                 child_stdin.write_all(cred.as_bytes())?;
                 child_stdin.flush()?;
             }
+            Ok(Some(child))
         } else {
-            daemon.stdin(Stdio::null()).spawn()?;
+            daemon.stdin(Stdio::null()).spawn().map(Some)
         }
-        Ok(())
     }
+}
+
+/// The file launchd's daemon writes to as well, twice: for stdout and stderr.
+#[cfg(not(windows))]
+fn daemon_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    Ok((file.try_clone()?, file))
 }
 
 /// `sentence` after a line that ends without a full stop.
