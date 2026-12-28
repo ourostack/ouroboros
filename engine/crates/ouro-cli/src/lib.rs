@@ -60,7 +60,7 @@ use ouro_daemon::nerves::surface_usage::{
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
     SenseSocketServer, SyntheticModel, TrustSource, TurnRequest, build_sense_host,
-    default_sense_socket_path, nerves::imessage_health, read_descriptor, remove_descriptor,
+    default_sense_socket_path, nerves::imessage_health, read_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -1981,7 +1981,9 @@ impl Reached {
             return Self::Gone;
         };
         #[cfg(windows)]
-        if desc.windows_process.is_some() && desc.windows_process_gone() {
+        if !desc.belongs_to_bundle(root)
+            || (desc.windows_process.is_some() && desc.windows_process_gone())
+        {
             return Self::Gone;
         }
         let client = ControlClient::from_descriptor(&desc);
@@ -3165,6 +3167,17 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             outcome: Box::new(out),
         };
     };
+    #[cfg(windows)]
+    if !desc.belongs_to_bundle(root) {
+        return refused(Box::new(failure(
+            "down",
+            "sense_socket_unconfirmed",
+            format!("kept the daemon record: it doesn't identify this copy of `{agent}`"),
+            format!(
+                "check the original bundle path with `{TOOL_NAME} status --bundle <path>` before stopping it"
+            ),
+        )));
+    }
     let client = ControlClient::from_descriptor(&desc);
     #[cfg(windows)]
     let shut_ok = !process_exited(&desc) && client.shutdown().is_ok();
@@ -3207,7 +3220,20 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             )));
         }
     }
-    remove_descriptor(root, desc.pid);
+    #[cfg(windows)]
+    if let Err(error) = desc.remove_if_current(root) {
+        return refused(Box::new(failure(
+            "down",
+            "stop_failed",
+            format!("could not remove the daemon record for `{agent}`: {error}"),
+            format!(
+                "check `{TOOL_NAME} status --bundle {}` before retrying",
+                root.display()
+            ),
+        )));
+    }
+    #[cfg(not(windows))]
+    ouro_daemon::remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
         if shut_ok || by_service {
@@ -6544,9 +6570,16 @@ fn record_cli_use(p: &Parsed, exit: i32) {
     if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {
         let _ = resolve_bundle_dir(p);
     }
-    let Some(desc) = p.bundle.get().and_then(|dir| read_descriptor(dir)) else {
+    let Some(root) = p.bundle.get() else {
         return;
     };
+    let Some(desc) = read_descriptor(root) else {
+        return;
+    };
+    #[cfg(windows)]
+    if !desc.belongs_to_bundle(root) || desc.windows_process_gone() {
+        return;
+    }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
     let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
     let _ = client.record_use(

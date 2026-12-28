@@ -63,13 +63,20 @@ pub struct DaemonDescriptor {
     pub started_at_ms: u64,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub windows_process: Option<ouro_sandbox::WindowsProcessIdentity>,
+    pub windows_process: Option<WindowsDaemonProcess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense_socket: Option<String>,
     /// The sense socket file's id on Windows (`<volume>:<id>` in hex), so a later daemon removes
     /// only that very file after this one dies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense_socket_id: Option<String>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsDaemonProcess {
+    identity: ouro_sandbox::WindowsProcessIdentity,
+    bundle_id: Option<String>,
 }
 
 impl DaemonDescriptor {
@@ -88,11 +95,43 @@ impl DaemonDescriptor {
         match ouro_sandbox::windows_process(self.pid) {
             WindowsProcess::Gone => true,
             WindowsProcess::Unknown => false,
-            WindowsProcess::Running => self
-                .windows_process
-                .as_ref()
-                .is_some_and(|id| id.replaced(self.pid, crate::heart::copies::host_id())),
+            WindowsProcess::Running => self.windows_process.as_ref().is_some_and(|owner| {
+                owner
+                    .identity
+                    .replaced(self.pid, crate::heart::copies::host_id())
+            }),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
+        if let Some(id) = self
+            .windows_process
+            .as_ref()
+            .and_then(|p| p.bundle_id.as_ref())
+        {
+            return ouro_sandbox::windows_file(root).is_ok_and(|file| file.id_text() == *id);
+        }
+        // Older daemons recorded the socket path but no directory identity.
+        self.sense_socket
+            .as_deref()
+            .is_none_or(|socket| Path::new(socket) == crate::default_sense_socket_path(root))
+    }
+
+    /// Keep a new daemon from publishing a replacement between the comparison and removal.
+    #[cfg(windows)]
+    pub fn remove_if_current(&self, root: &Path) -> std::io::Result<()> {
+        let path = Self::path_for(root);
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let lock = Startup::lock(root)?;
+        if read_descriptor(root).as_ref() != Some(self) {
+            return Err(std::io::Error::other("the daemon record changed"));
+        }
+        std::fs::remove_file(path)?;
+        drop(lock);
+        Ok(())
     }
 }
 
@@ -141,15 +180,20 @@ impl Startup {
     const LOCK: &str = "state/daemon.starting";
     const OWNER: &str = "state/daemon.starting.owner";
 
-    pub fn begin(root: &Path) -> std::io::Result<Self> {
-        let state = root.join("state");
-        std::fs::create_dir_all(&state)?;
+    fn lock(root: &Path) -> std::io::Result<std::fs::File> {
         let lock = std::fs::File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(root.join(Self::LOCK))?;
         lock.try_lock()?;
+        Ok(lock)
+    }
+
+    pub fn begin(root: &Path) -> std::io::Result<Self> {
+        let state = root.join("state");
+        std::fs::create_dir_all(&state)?;
+        let lock = Self::lock(root)?;
         let pid = std::process::id();
         let info = ouro_sandbox::inspect_process(pid)
             .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
@@ -421,9 +465,14 @@ impl ControlServer {
                 agent: daemon.bundle().agent.name.clone(),
                 started_at_ms,
                 #[cfg(windows)]
-                windows_process: Some(ouro_sandbox::WindowsProcessIdentity::current(
-                    crate::heart::copies::host_id(),
-                )),
+                windows_process: Some(WindowsDaemonProcess {
+                    identity: ouro_sandbox::WindowsProcessIdentity::current(
+                        crate::heart::copies::host_id(),
+                    ),
+                    bundle_id: ouro_sandbox::windows_file(daemon.bundle().root())
+                        .ok()
+                        .map(|file| file.id_text()),
+                }),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
             };
@@ -3265,6 +3314,16 @@ mod tests {
             sense_socket_id: None,
         };
         write_descriptor(dir.path(), &desc).unwrap();
+        #[cfg(windows)]
+        {
+            let mut previous = desc.clone();
+            previous.token = "previous".into();
+            assert!(previous.remove_if_current(dir.path()).is_err());
+            let starting = Startup::begin(dir.path()).unwrap();
+            assert!(desc.remove_if_current(dir.path()).is_err());
+            drop(starting);
+            assert_eq!(read_descriptor(dir.path()), Some(desc.clone()));
+        }
         remove_descriptor(dir.path(), 8);
         assert_eq!(read_descriptor(dir.path()), Some(desc));
         remove_descriptor(dir.path(), 7);
