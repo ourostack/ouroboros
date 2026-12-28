@@ -823,7 +823,7 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
         );
         assert_eq!(now["lanes"]["inner"]["model"], "synthetic-2");
         assert_eq!(goes["sync"]["to"], "GitHub");
-        assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40.000Z");
+        assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40Z");
         assert_eq!(goes["sync"]["problem"], "the last try failed");
         assert_eq!(goes["backups"]["of_chats_on_this_machine"]["count"], 1);
         let root = w.root.to_str().unwrap();
