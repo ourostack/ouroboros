@@ -5,7 +5,7 @@ use crate::minder::not_anothers;
 use ouro_daemon::heart::launchd::Runner;
 use std::path::{Path, PathBuf};
 
-const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const KEY: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run";
 // 260 characters: Microsoft, "Run and RunOnce Registry Keys", the longest command line Windows
 // runs from there; certain.
 const LONGEST: usize = 260;
@@ -15,12 +15,13 @@ fn name(agent: &str) -> String {
 }
 
 /// The command the entry `name` runs now. `reg query` answers in the console's code page, which
-/// mangles a path such as `C:\Users\José`.
+/// mangles a path such as `C:\Users\José`. A new account may have no such key yet, which this reads
+/// as no entry.
 fn now(run: Runner<'_>, name: &str) -> Result<Option<String>, String> {
     let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
     let ask = format!(
-        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (Get-Item -LiteralPath {}).GetValue({})",
-        quoted(&format!("Registry::{KEY}")),
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Microsoft.Win32.Registry]::GetValue({}, {}, $null)",
+        quoted(KEY),
         quoted(name)
     );
     let said = run(
