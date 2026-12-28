@@ -10,6 +10,7 @@ vi.mock("child_process", async (importOriginal) => {
   return { ...actual, spawn: vi.fn(actual.spawn) }
 })
 
+import { getAgentRoot } from "../../heart/identity"
 import { loadProduct, PRODUCT_SEAM_VERSION } from "../../heart/product/active"
 import { registerGlobalLogSink } from "../../nerves"
 import type { ProductHiddenValue } from "../../heart/product/types"
@@ -24,7 +25,7 @@ const HIDDEN = "[hidden: Sonarr's API key; read it into a variable]".replace("'"
 describe("the values a product hides", () => {
   let home: string
   let ctx: ToolContext
-  let saved: () => readonly ProductHiddenValue[]
+  let saved: (input: { agentRoot: string }) => readonly ProductHiddenValue[]
 
   const probe: ToolDefinition = {
     tool: { type: "function", function: { name: "helper_probe", description: "a fixture tool", parameters: { type: "object", properties: {} } } },
@@ -39,7 +40,7 @@ describe("the values a product hides", () => {
     fs.writeFileSync(path.join(home, "sonarr.key"), KEY)
     saved = () => [{ name: "Sonarr's API key", value: fs.readFileSync(path.join(home, "sonarr.key"), "utf8") }]
     loadProduct("/opt/example/dist/product.js", () => ({
-      product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], tools: { definitions: [probe], hiddenValues: () => saved() } },
+      product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], tools: { definitions: [probe], hiddenValues: (input) => saved(input) } },
     }))
   })
   afterEach(() => {
@@ -164,6 +165,11 @@ describe("the values a product hides", () => {
       ["DBPASS=deluge", "DBPASS=***"], ["dbpass: deluge", "dbpass: ***"], ["ENCRYPTIONKEY=deluge", "ENCRYPTIONKEY=***"], ["--db-pass deluge", "--db-pass ***"], ["--dbpass deluge", "--dbpass ***"], ["--encryptionKey deluge", "--encryptionKey ***"], ["-pass deluge", "-pass ***"],
       ["machine tv login admin password deluge", "machine tv login admin password ***"], ["requirepass deluge", "requirepass ***"],
     ]) expect(hide(text!, "deluge")).toBe(shown)
+  })
+
+  it("are looked for in the agent's own home when a caller doesn't say which", () => {
+    saved = ({ agentRoot }) => [{ name: "it", value: agentRoot }]
+    expect(valueHider({ agentName: "helper" }).hide(`in ${getAgentRoot("helper")}`)).toBe("in [hidden: it; read it into a variable]")
   })
 
   it("hold the output back when they can't be read, and never log what the reader quoted", async () => {
