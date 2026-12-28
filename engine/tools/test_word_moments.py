@@ -70,10 +70,21 @@ class WordMoments(unittest.TestCase):
         desk = read_words((WORDS / "desk.inc").read_text(), {c["id"] for c in CASES})
         # #3803, 2026-12-26: documented size target for the shared instructions.
         self.assertLess(len(combined["wake"] + " " + desk), 3300)
-        pilot = prepare("combined", "4", wake, wake)
-        rest = prepare("combined", "1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,17,18", wake, wake)
+        pilot = prepare("combined", "18", wake, wake)
+        rest = prepare("combined", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17", wake, wake)
         self.assertEqual(pilot["wake"], rest["wake"])
         self.assertCountEqual(pilot["scenes"] + rest["scenes"], combined["scenes"])
+
+    def test_case_18_reuses_the_measured_omission_without_changing_other_notes(self):
+        from hashlib import sha256
+        wake = (WORDS / "wake.inc").read_text()
+        without = prepare("without:18", "18", wake, wake)
+        # Fingerprint of the exact comparison in run 52236843252.
+        self.assertEqual(sha256(without["wake"].encode()).hexdigest(),
+                         "8c99799c7e986f26f7a9f220f3a839cfb8a2bd47863b80b1de4a5c4f9624de52")
+        combined = prepare("combined", "18", wake, wake)
+        self.assertEqual(combined["scenes"], without["scenes"])
+        self.assertIn("each user's view", combined["wake"][len(without["wake"]):])
 
     def test_all_numbered_cases_have_observable_positive_and_negative_controls(self):
         wake = (WORDS / "wake.inc").read_text()

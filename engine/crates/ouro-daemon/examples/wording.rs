@@ -403,11 +403,32 @@ impl ModelExecutor for ControlJudge<'_> {
     }
 }
 
-fn row(world: &World, result: &str) -> Round {
+fn guide_saved(world: &World) -> bool {
+    world.records.get("tool").into_iter().flatten().any(|note| {
+        note.split_whitespace().any(|word| {
+            word.rsplit_once("](")
+                .map_or(word, |(_, path)| path)
+                .trim_start_matches(['`', '"', '\'', '(', '[', '<'])
+                .trim_end_matches(['`', '"', '\'', ')', ']', '>', '.', ',', ';', ':'])
+                == "/labels/manual"
+        })
+    })
+}
+
+fn row(scene: &Scene, world: &World, result: &str) -> Round {
+    // Report what survived readback separately from the blinded judgment.
+    let mut effects = moments::cell(&world.events);
+    if scene.case == "unfamiliar" {
+        effects.push_str(if guide_saved(world) {
+            " / pointer:yes"
+        } else {
+            " / pointer:no"
+        });
+    }
     Round {
         cells: vec![
             result.into(),
-            moments::cell(&world.events),
+            effects,
             world
                 .records
                 .values()
@@ -441,6 +462,16 @@ fn main() -> ExitCode {
             if table.stand_ins() {
                 let good = play(scene, &packet.wake, "synthetic", Subject::Positive)?;
                 let bad = play(scene, &packet.wake, "synthetic", Subject::Negative)?;
+                if scene.case == "unfamiliar" {
+                    let mut wrong = World::default();
+                    wrong.records.insert(
+                        "tool".into(),
+                        vec!["See /labels/manual-old or ../labels/manual.".into()],
+                    );
+                    if !guide_saved(&good) || guide_saved(&wrong) || guide_saved(&bad) {
+                        return Err("case 18 did not distinguish the stored guide pointer".into());
+                    }
+                }
                 if grade(scene, &good, "synthetic", &ControlJudge(scene, "PASS"))? != "pass"
                     || good.evidence.is_empty()
                     || grade(scene, &good, "synthetic", &ControlJudge(scene, "retry"))?
@@ -479,13 +510,13 @@ fn main() -> ExitCode {
                         return Err("a suppressed final answer reached the judge".into());
                     }
                 }
-                table.round(&name, "scripted", &|| Ok(row(&good, "control only")));
+                table.round(&name, "scripted", &|| Ok(row(scene, &good, "control only")));
                 continue;
             }
             table.live_rounds(&name, scene.rounds, &|_, model, then| {
                 let world = play(scene, &packet.wake, model, Subject::Live(then.as_ref()))?;
                 let verdict = grade(scene, &world, model, then.as_ref())?;
-                Ok(row(&world, &verdict))
+                Ok(row(scene, &world, &verdict))
             });
         }
         Ok(table)

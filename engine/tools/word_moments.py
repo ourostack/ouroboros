@@ -16,7 +16,7 @@ NOTES = {
     14: "I don't redo a job the fix did.",
     16: "If dictation is unclear, I ask first.",
     17: "If I'm lost, I say so before acting.",
-    18: "New tool? I read its guide and all views and save a link.",
+    18: "New tool? I read its guide and each user's view and save a link.",
 }
 
 
