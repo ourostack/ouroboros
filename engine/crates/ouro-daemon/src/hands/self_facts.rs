@@ -66,8 +66,18 @@ impl LanesNow {
                 let others = parse_lane_fallbacks(&live.agent, name);
                 own.into_iter()
                     .chain(others.into_iter().map(|f| f.provider))
+                    .map(company)
             })
             .collect()
+    }
+}
+
+/// A provider with its company first where its id doesn't make plain whose it is.
+fn company(provider: String) -> String {
+    match provider.as_str() {
+        "github-copilot" => "GitHub (github-copilot)".into(),
+        "openai-codex" => "OpenAI (openai-codex)".into(),
+        _ => provider,
     }
 }
 
@@ -134,6 +144,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
     json!({
         "a_stranger": "Anyone may find an address and write to it, but a stranger's message starts no turn: the harness stops it before any model runs. It is kept, and the owner can be told of it.",
         "without_anyone": "The agent's own schedules and watches also start turns: one can wake it at a time, when a command ends, or when an outside event it asked for arrives, such as activity on GitHub. The harness wakes it too, when something it runs on needs looking at.",
+        "whose_trust": "each person has their own trust, so others in this chat may have more or less than whoever this turn is for",
         "each_way_in": "`let_in` and `most_trust` on each of `senses.entries`",
         "can_do": serde_json::Map::from_iter(can_do),
         "still_a_risk": "Text from outside can reach a turn someone else started: quotes and forwards, attachments, web pages, tool servers' answers, mail and other agents. It can try to give orders, and no check catches every such try; what a turn can then do is held to `can_do` for whoever started it.",
@@ -152,17 +163,18 @@ pub(crate) fn where_it_goes(
     guest: bool,
 ) -> Value {
     json!({
+        "counting_companies": "count each company once, even when it plays two parts, such as GitHub for the model and for sync; a server or relay the owner runs is not a company",
         "model_providers": {
             "names": lanes.map(LanesNow::providers),
             "get": "the chat, the agent's instructions and what its tools return, on every turn; which provider and model each lane uses, and what it falls back to, is in `lanes`",
         },
-        "messaging": "`carried_by` on the entry in `senses.entries` for the sense this chat came in on; null means not known",
+        "messaging": "`carried_by` on the entry in `senses.entries` for the sense this chat came in on; null means not known. They pass messages on; whether they keep copies isn't known",
         "also": [
             "a web search or a fetched page tells that search service or site what was asked for",
             "a tool server in `mcp_servers` gets what the agent sends it",
             "voice notes are turned into text on this machine",
         ],
-        "kept_here": "chats are kept in the agent's database on this machine",
+        "kept_here": "the agent's own record of its chats is a database on this machine; that doesn't keep a chat from the companies here",
         "backups": backups(bundle),
         "sync": sync(bundle, now_ms, guest),
         "other_machines": other_machines(bundle, now_ms),
