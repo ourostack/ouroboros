@@ -728,7 +728,9 @@ fn a_later_message_is_shown_what_a_sub_agent_that_never_reported_ordered() {
     assert!(!shown.content.contains("order #1"), "{}", shown.content);
     let made = order(&shop, &second, "s", "k3", "a desk");
     assert_eq!(made.content, "ordered #3");
-    // Nor did one that a restart cut off report.
+    // Nor did one that a restart cut off report. It is shown the desk too.
+    let shown = order(&shop, &second, "s/sub-3", "k4", "chair");
+    says(&shown, true, &["order #2"]);
     order(&shop, &second, "s/sub-3", "k4", "chair");
     let shop = agent(dir.path(), "", "looks");
     let third = turn("m3");
