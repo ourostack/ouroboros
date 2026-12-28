@@ -114,7 +114,7 @@ pub(crate) fn asked_by(p: &InboundParams) -> Option<AskedBy> {
 }
 
 /// How far the agent that passed on an ask trusts who asked.
-pub(crate) fn trust_of(asked: &AskedBy) -> Trust {
+pub fn trust_of(asked: &AskedBy) -> Trust {
     let trust = asked.trust.as_deref().map(str::to_ascii_lowercase);
     trust
         .and_then(|t| Trust::parse(&t))

@@ -1286,7 +1286,7 @@ impl DaemonTools {
         let asked_by = match &earlier {
             Some(sent) => AskedBy::read(&sent.payload["asked_by"]),
             None if made_here => self.passes_on(sense, conversation_id, ctx),
-            None => AskedBy::read(&input["asked_by"]),
+            None => carried_asker(sense, input, ctx.trust),
         };
         let goes = earlier
             .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
@@ -1303,6 +1303,7 @@ impl DaemonTools {
                 to.in_reply_to,
                 goes,
                 &idempotency_key,
+                asked_by.as_ref(),
             )
         {
             let call = (ctx.session_id.clone(), sent_content(&to, text));
@@ -2437,6 +2438,17 @@ fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> Stri
     format!("tool:{tool}:{session_id}:{call_id}:{short}")
 }
 
+/// Whose ask a send another of the agent's machines left here passes on. A version that doesn't
+/// say yet still says how far its turn was trusted.
+fn carried_asker(sense: &str, input: &Value, trust: Trust) -> Option<AskedBy> {
+    let below = || AskedBy {
+        trust: Some(trust.as_str().into()),
+        ..AskedBy::default()
+    };
+    AskedBy::read(&input["asked_by"])
+        .or_else(|| (sense == receipts::PEERS && trust.is_guest()).then(below))
+}
+
 /// What a `send_message` sends besides its files, as its idempotency key digests it.
 fn sent_content(to: &Destination<'_>, text: &str) -> String {
     let reply = to
@@ -3483,5 +3495,26 @@ mod web_search_wiring_tests {
                 .redact("gho_test_copilot_token")
                 .contains("gho_test")
         );
+    }
+}
+
+#[cfg(test)]
+mod carried_asker_tests {
+    use super::*;
+
+    #[test]
+    fn a_send_an_older_copy_left_keeps_its_turns_trust() {
+        let friend = Some(AskedBy {
+            trust: Some("friend".into()),
+            ..AskedBy::default()
+        });
+        let left = json!({"text": "What is the code?"});
+        let carried = |sense, trust| carried_asker(sense, &left, trust);
+        assert_eq!(carried(receipts::PEERS, Trust::Friend), friend);
+        assert_eq!(carried(receipts::PEERS, Trust::Family), None);
+        assert_eq!(carried("teams", Trust::Friend), None);
+        let kit = json!({"asked_by": {"name": "Kit", "trust": "friend"}});
+        let named = carried_asker(receipts::PEERS, &kit, Trust::Friend).unwrap();
+        assert_eq!(named.name.as_deref(), Some("Kit"));
     }
 }

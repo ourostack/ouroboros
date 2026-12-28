@@ -339,16 +339,22 @@ pub enum TrustSource {
 }
 
 impl TrustSource {
-    fn describe(source: Option<Self>) -> String {
+    fn describe(source: Option<Self>, req: &TurnRequest) -> String {
         match source {
             Some(Self::Default) => "default".into(),
             Some(Self::Caller) => "caller set --trust".into(),
             Some(Self::KnownSender) => "known sender".into(),
             Some(Self::TransportCapped(level)) => {
-                format!(
-                    "known sender: {}; limited by transport",
-                    format_trust(level)
-                )
+                let asker = req
+                    .asked_by
+                    .as_ref()
+                    .map(ouro_sense_host::identity::trust_of);
+                let limit = if asker == Some(req.trust) {
+                    "whose ask it passes on"
+                } else {
+                    "transport"
+                };
+                format!("known sender: {}; limited by {limit}", format_trust(level))
             }
             None => "source unknown".into(),
         }
@@ -5699,7 +5705,7 @@ impl Daemon {
             }
         }
         let source = if req.waited_context.is_empty() {
-            TrustSource::describe(req.trust_source)
+            TrustSource::describe(req.trust_source, req)
         } else {
             "source per message".into()
         };
@@ -5722,7 +5728,7 @@ impl Daemon {
                 let mut row = format!(
                     "message {}: {}",
                     index + 1,
-                    TrustSource::describe(item.trust_source)
+                    TrustSource::describe(item.trust_source, req)
                 );
                 self.append_claims(
                     &mut row,

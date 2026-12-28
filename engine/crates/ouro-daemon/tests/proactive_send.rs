@@ -2136,6 +2136,12 @@ fn a_refused_ask_stays_refused_through_a_peer() {
         panic!("one answer");
     };
     assert!(to == PEER && !answer.contains("PLUMS"), "{answer}");
+    let shown = a.world.model.shown_with("/tool read_file");
+    let why = "known sender: family; limited by whose ask it passes on";
+    assert!(
+        shown.iter().any(|(_, said)| said.contains(why)),
+        "{shown:?}"
+    );
     assert_eq!(echoed, &kit);
 
     // Sent with the tool, the answer says the same, whatever this agent makes of the peer.
@@ -2166,6 +2172,14 @@ fn a_real_yes_carries_through() {
     assert_eq!(
         (asked.name.as_deref(), asked.trust.as_deref()),
         (Some("Ari"), Some("family"))
+    );
+    // The same words for somebody else are another ask, not a repeat of the first.
+    let same = "Do you have the safe's code?";
+    let kit = a.asks(KIT_PHONE, PEER, same, json!({})).unwrap();
+    let after = a.asks(FAMILY_PHONE, PEER, same, json!({})).unwrap();
+    assert_eq!(
+        (kit.name.as_deref(), after.name.as_deref()),
+        (Some("Kit"), Some("Ari"))
     );
     let answers = a.peer_says(&a.read_safe(), &ari);
     assert!(answers[0].1.contains("PLUMS"), "{answers:?}");
@@ -2343,7 +2357,7 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
     // answers with it.
     assert_eq!(hello(PEER, "hello-1"), first);
     for did in [PEER, NOW] {
-        let went = host.sent_already("a2a", did, None, "Hello.", "hello-2");
+        let went = host.sent_already("a2a", did, None, "Hello.", "hello-2", None);
         assert!(went.is_some(), "{did}");
     }
 

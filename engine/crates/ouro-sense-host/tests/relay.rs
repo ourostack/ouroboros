@@ -1536,11 +1536,11 @@ fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
     host.send_proactive("chat", "c1", "Thanks, that did it.", "a")
         .unwrap();
     clock.advance(30_000);
-    let went = |chat, answers, text| host.sent_already("chat", chat, answers, text, "b");
+    let went = |chat, answers, text| host.sent_already("chat", chat, answers, text, "b", None);
     let first = Some(("ext-1".to_string(), 30_000));
     assert_eq!(went("c1", None, " Thanks, that did it. "), first);
     // Its own send, other words, another chat and an inline answer are none of them a repeat.
-    let own = host.sent_already("chat", "c1", None, "Thanks, that did it.", "a");
+    let own = host.sent_already("chat", "c1", None, "Thanks, that did it.", "a", None);
     assert_eq!(own, None);
     assert_eq!(went("c1", None, "One more thing."), None);
     assert_eq!(went("c2", None, "Thanks, that did it."), None);

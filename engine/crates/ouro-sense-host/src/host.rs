@@ -443,13 +443,14 @@ impl Turn {
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
-    /// same session, and from another agent, for the same person. A handed message the turn may
+    /// same session, and from another agent, for the same person. A handed message is the agent's
+    /// own, so it joins no turn whose answer goes back as somebody else's ask; one the turn may
     /// not read is no one's: it holds nothing up.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         (job.steer.is_some() || !job.is_handed())
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
-            && (job.is_handed() || identity::same_asker(&job.params, &self.opening.params))
+            && identity::same_asker(&job.params, &self.opening.params)
             && session_of(ck, &job.params) == self.session_id
     }
 
@@ -1313,12 +1314,16 @@ impl Host {
         {
             return Ok(Relayed::NoRunningTurn);
         }
-        let (Some(binding), Some(person)) = (
+        let (Some(binding), Some(mut person)) = (
             self.inner.config.binding(sense_id),
             self.chat_person(&transport, conversation_id),
         ) else {
             return Ok(Relayed::NoRunningTurn);
         };
+        // The turn it may join passes on nobody's ask (see below), though the newest message may.
+        if let Some(meta) = person.transport_meta.as_object_mut() {
+            meta.remove("asked_by");
+        }
         let vouched = || self.sense_vouches(sense_id, &person).unwrap_or(false);
         let friends = self.inner.friends.as_ref();
         let Ok(bound) = identity::bind_inbound(binding, friends, &person, vouched) else {
@@ -1386,6 +1391,7 @@ impl Host {
             .get_mut(&ck)
             .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
             .filter(|_| handed.from != side::session(&ck))
+            .filter(|conv| identity::asked_by(&conv.turn.opening.params).is_none())
         else {
             return Ok(Relayed::NoRunningTurn);
         };
@@ -1561,6 +1567,7 @@ impl Host {
                 handed.in_reply_to,
                 handed.text,
                 handed.key,
+                None,
             ))
             .is_some(),
         };
@@ -5693,8 +5700,8 @@ impl Host {
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
-    /// (or none), within [`REPEAT_WINDOW_MS`] under another key, by any of the agent's turns or
-    /// sends, and how long ago it went.
+    /// (or none) and passing on the same person's ask (or nobody's), within [`REPEAT_WINDOW_MS`]
+    /// under another key, by any of the agent's turns or sends, and how long ago it went.
     pub fn sent_already(
         &self,
         sense_id: &str,
@@ -5702,6 +5709,7 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
         idempotency_key: &str,
+        asked_by: Option<&AskedBy>,
     ) -> Option<(String, u64)> {
         let transport = self.unprompted_transport(sense_id);
         self.sent_since(
@@ -5711,10 +5719,12 @@ impl Host {
             in_reply_to,
             text,
             idempotency_key,
+            asked_by,
         )
     }
 
     /// As [`Self::sent_already`], from the time the SQL expression `since` gives.
+    #[allow(clippy::too_many_arguments)]
     fn sent_since(
         &self,
         since: &str,
@@ -5723,13 +5733,18 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
         idempotency_key: &str,
+        asked_by: Option<&AskedBy>,
     ) -> Option<(String, u64)> {
         let text = text.split(RAN_MARK).next().unwrap_or_default().trim();
         let answers = in_reply_to.unwrap_or_default();
-        if [transport, conversation_id, answers, text, idempotency_key]
-            .iter()
-            .any(|v| v.contains('\0'))
-        {
+        let who = |said: fn(&AskedBy) -> &Option<String>| {
+            asked_by
+                .and_then(|a| said(a).as_deref())
+                .unwrap_or_default()
+        };
+        let (name, trust, chat) = (who(|a| &a.name), who(|a| &a.trust), who(|a| &a.chat));
+        let given = [transport, conversation_id, answers, text, idempotency_key];
+        if (given.iter().chain(&[name, trust, chat])).any(|v| v.contains('\0')) {
             return None;
         }
         let now = self.now();
@@ -5748,6 +5763,9 @@ impl Host {
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') IN ({conversations}) \
              AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
+             AND coalesce(json_extract(p.payload, '$.asked_by.name'), '') = {name} \
+             AND coalesce(json_extract(p.payload, '$.asked_by.trust'), '') = {trust} \
+             AND coalesce(json_extract(p.payload, '$.asked_by.chat'), '') = {chat} \
              AND (trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
              OR instr(json_extract(p.payload, '$.text'), {marked}) = 1) \
              ORDER BY j.attempted_at_ms DESC LIMIT 1",
@@ -5756,6 +5774,9 @@ impl Host {
             transport = sql_text(transport),
             conversations = conversations.join(", "),
             answers = sql_text(answers),
+            name = sql_text(name),
+            trust = sql_text(trust),
+            chat = sql_text(chat),
             text = sql_text(text),
             marked = sql_text(&format!("{text}{RAN_MARK}")),
         );
