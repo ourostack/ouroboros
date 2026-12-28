@@ -955,6 +955,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     if dry_run {
         return plan(daemon, agent, &scan);
     }
+    crate::doctor_progress::checking("what it can repair", &Value::Null);
     let senses = repair_senses(daemon);
     let mut sign_ins = daemon.renew_sign_ins(true);
     for renewed in sign_ins.iter_mut().filter(|s| s["ok"] == true) {
@@ -1006,15 +1007,6 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         held
     });
 
-    let mut data = doctor_report(&reloaded, &after, &agent, probe);
-    let lines = judge(&mut data);
-    let mut skipped = skipped_manual(&after, &data, &lines);
-    for left in &mut skipped {
-        if let Some(rest) = left["repair"].as_str().and_then(past_this_command) {
-            left["repair"] = json!(rest);
-        }
-    }
-    let ok = data["ok"] == json!(true);
     let mended = senses.iter().filter(|s| s["ok"] == true);
     let did: Vec<String> = applied
         .iter()
@@ -1027,6 +1019,17 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
                 .map(sign_in_receipt),
         )
         .collect();
+    crate::doctor_progress::repaired(&did);
+
+    let mut data = doctor_report(&reloaded, &after, &agent, probe);
+    let lines = judge(&mut data);
+    let mut skipped = skipped_manual(&after, &data, &lines);
+    for left in &mut skipped {
+        if let Some(rest) = left["repair"].as_str().and_then(past_this_command) {
+            left["repair"] = json!(rest);
+        }
+    }
+    let ok = data["ok"] == json!(true);
     data["fix"] = json!({
         "dry_run": false,
         "did": did,

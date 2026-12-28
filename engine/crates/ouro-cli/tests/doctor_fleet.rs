@@ -403,3 +403,25 @@ fn github_that_cannot_be_asked_is_never_told_as_mail_being_down() {
     assert_eq!((new_red, cleared), (json!(0), json!(1)));
     drop(server);
 }
+
+#[test]
+fn progress_says_each_check_with_what_was_found_before_it() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    let agent = json!({"name": "here", "outward": lane, "inner": lane});
+    write(&root.join("agent.json"), &agent.to_string());
+    let bundle = root.to_str().unwrap();
+    let progress = |args: &[&str]| -> Vec<Value> {
+        let text = doctor(home.path(), &[&["--bundle", bundle], args].concat()).1;
+        let lines = text.lines().filter_map(|l| serde_json::from_str(l).ok());
+        lines
+            .filter(|v: &Value| v["checking"].is_string())
+            .collect()
+    };
+    assert_eq!(progress(&[]), Vec::<Value>::new());
+    let said = progress(&["--progress"]);
+    assert_eq!(said[0]["checking"], "whether its bundle opens");
+    let last = said.last().unwrap();
+    assert_eq!(last["found"]["lanes"]["inner"]["model"], "m1", "{last}");
+}
