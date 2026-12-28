@@ -695,7 +695,7 @@ impl ReleaseTransport for HttpsReleaseTransport {
                         resp,
                         &current,
                         self.github_token.is_some(),
-                        SystemClock.now_ms() / 1000,
+                        (SystemClock.now_ms() / 1000) as i64,
                     ));
                 }
                 Err(e) => {
@@ -1516,10 +1516,14 @@ fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<Releas
         .collect();
     tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
     for (_, tag) in tags {
-        if let Ok(json) = transport.get_json(&format!("{api}/releases/tags/{tag}"))
-            && let Ok(release) = select_release(&json, Some(tag))
-        {
-            return Ok(release);
+        match transport.get_json(&format!("{api}/releases/tags/{tag}")) {
+            Ok(json) => {
+                if let Ok(release) = select_release(&json, Some(tag)) {
+                    return Ok(release);
+                }
+            }
+            Err(problem) if problem.starts_with(RATE_LIMITED) => return Err(problem),
+            Err(_) => {}
         }
     }
     Err("no published `v2-*` GitHub Releases found".into())
@@ -2202,6 +2206,33 @@ mod tests {
         };
         assert_eq!(rep.latest_version, tag);
         assert!(rep.update_available);
+    }
+
+    #[test]
+    fn a_limit_that_runs_out_between_requests_is_not_called_a_missing_release() {
+        struct RunsOut(std::cell::Cell<u32>);
+        impl ReleaseTransport for RunsOut {
+            fn get_json(&self, url: &str) -> Result<Value, String> {
+                self.0.set(self.0.get() + 1);
+                if url.ends_with("per_page=50") {
+                    return Ok(json!([]));
+                }
+                if url.ends_with("tags/v2-") {
+                    return Ok(json!([
+                        {"ref": "refs/tags/v2-alpha.6"},
+                        {"ref": "refs/tags/v2-alpha.7"}
+                    ]));
+                }
+                Err(format!("{RATE_LIMITED} is used up"))
+            }
+            fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
+                unreachable!()
+            }
+        }
+        let transport = RunsOut(std::cell::Cell::new(0));
+        let problem = latest_release(&transport, DEFAULT_REPO).unwrap_err();
+        assert!(problem.starts_with(RATE_LIMITED), "{problem}");
+        assert_eq!(transport.0.get(), 3, "it asks no more once refused");
     }
 
     #[test]
