@@ -361,8 +361,13 @@ struct Turn {
     goes_on: bool,
     /// It carries on one that died, and its model loop hasn't started yet.
     carries_on: bool,
-    /// Someone talked over it while no model loop ran. Only a turn that carries on heeds it.
+    /// Someone talked over it while no model loop ran. Only a turn that carries on, or waits
+    /// after dying, heeds it.
     talked_over: bool,
+    /// It died and is about to wait before its next attempt (see [`Host::waits_after`]).
+    waits: bool,
+    /// The person stopped it by its message (see [`Conv::stop`]).
+    stopped: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -397,6 +402,16 @@ struct Mailbox {
     steers: Vec<Option<Job>>,
 }
 
+/// What [`Conv::stop`] stopped.
+#[derive(Default)]
+struct Stopped {
+    /// The running turn answered the message.
+    running: bool,
+    unseen: Option<Unseen>,
+    /// Turns that hadn't started, which the caller ends and releases.
+    queued: Vec<Job>,
+}
+
 /// Guidance a turn never saw when its mailbox closed.
 #[derive(Default)]
 struct Unseen {
@@ -427,10 +442,18 @@ impl Turn {
             goes_on: false,
             carries_on: false,
             talked_over: false,
+            waits: false,
+            stopped: false,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
         }
+    }
+
+    /// Whether the turn answers the message `key`: its own, or one that joined it.
+    fn holds(&self, key: &str) -> bool {
+        let given = self.mailbox.iter().flat_map(|mailbox| &mailbox.steers);
+        self.key == key || (self.absorbed.iter().chain(given.flatten())).any(|job| job.key == key)
     }
 
     /// Every steering message the turn has read by now, oldest first.
@@ -559,7 +582,8 @@ impl Conv {
     fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
         self.turn.session_id = session_id.to_string();
         let talked_over = std::mem::take(&mut self.turn.talked_over);
-        if std::mem::take(&mut self.turn.carries_on) && talked_over {
+        let carries_on = std::mem::take(&mut self.turn.carries_on);
+        if (carries_on && talked_over) || self.turn.stopped {
             // With no mailbox, what waits runs next as its own turns.
             token.cancel();
             return 0;
@@ -637,6 +661,25 @@ impl Conv {
         };
         mailbox.token.cancel();
         Some(self.close())
+    }
+
+    /// Stops the turn that answers the message `key`, and no other: the running one is cancelled
+    /// as in [`Self::barge`], and a waiting one is taken out of the queue with its burst.
+    fn stop(&mut self, key: &str) -> Stopped {
+        let running = self.turn.holds(key);
+        let unseen = running.then(|| self.barge()).flatten();
+        self.turn.stopped |= running;
+        let (queued, rest) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|job| job.key == key || (!running && job.burst.as_deref() == Some(key)));
+        self.queue = rest;
+        let queued: Vec<Job> = Vec::from(queued);
+        (self.unheard.waiting).retain(|(_, job)| queued.iter().all(|gone| gone.key != job.key));
+        Stopped {
+            running,
+            unseen,
+            queued,
+        }
     }
 
     fn snapshot(&self, now_ms: u64) -> ActiveTurn {
@@ -2448,7 +2491,10 @@ impl Host {
                 self.alert("turn_panic", &key, &why);
                 false
             });
-            let (absorbed, following) = self.finish_turn(ck);
+            let (absorbed, following, stopped) = self.finish_turn(ck);
+            if stopped {
+                self.stop_waiting(&key);
+            }
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
@@ -2574,31 +2620,39 @@ impl Host {
                     .replays
                     .book(&steer.key, &booking.sense_id, booking.due_ms);
             }
-        } else if store
-            .turn_attempt(turn_key)
-            .is_ok_and(|t| t.is_some_and(|t| t.status == TurnStatus::Abandoned))
-        {
+        } else {
+            let status = store.turn_attempt(turn_key).ok().flatten();
             for steer in absorbed {
-                // A bound of no attempts abandons it now.
-                let _ = store.fail_turn(&steer.key, "abandoned with the turn it steered", 0);
+                match status.as_ref().map(|turn| turn.status) {
+                    // A bound of no attempts abandons it now.
+                    Some(TurnStatus::Abandoned) => {
+                        let why = "abandoned with the turn it steered";
+                        let _ = store.fail_turn(&steer.key, why, 0);
+                    }
+                    // The person stopped it as it came to wait ([`Self::stop_waiting`]).
+                    Some(TurnStatus::Completed) => self.end_stopped(&steer.key),
+                    _ => {}
+                }
             }
         }
     }
 
     /// Ends the conversation's turn record and takes up the next waiting job in the same step,
     /// or retires the conversation when none waits. Returns the steering messages the finished
-    /// turn took in, and the next job.
-    fn finish_turn(&self, ck: &str) -> (Vec<Job>, Option<Job>) {
+    /// turn took in, the next job, and whether the turn was stopped too late to be cancelled, so
+    /// that it must not run again if it waits to.
+    fn finish_turn(&self, ck: &str) -> (Vec<Job>, Option<Job>, bool) {
         let now = self.now();
-        let (absorbed, following, unseen) = {
+        let (absorbed, following, unseen, stopped) = {
             let mut convs = lock(&self.inner.convs);
             let Some(conv) = convs.get_mut(ck) else {
-                return (Vec::new(), None);
+                return (Vec::new(), None, false);
             };
             // Closed already unless the turn's runner panicked.
             let unseen = conv.close();
             let goes_on = conv.turn.goes_on;
             let talked_over = conv.turn.talked_over;
+            let stopped = conv.turn.stopped || (conv.turn.waits && talked_over);
             if goes_on {
                 conv.go_on();
             }
@@ -2617,15 +2671,16 @@ impl Host {
                     conv.turn = Turn::new(job, ck, now);
                     conv.turn.carries_on = goes_on;
                     conv.turn.talked_over = goes_on && talked_over;
+                    conv.turn.stopped = goes_on && stopped;
                 }
                 None => {
                     convs.remove(ck);
                 }
             }
-            (absorbed, following, unseen)
+            (absorbed, following, unseen, stopped)
         };
         self.report_unseen(&unseen);
-        (absorbed, following)
+        (absorbed, following, stopped)
     }
 
     /// Lets go of a job the worker held: it no longer counts as queued or running.
@@ -4086,10 +4141,14 @@ impl Host {
     /// Whether the turn `job`, which has died `stalls` times, waits before it goes on.
     fn waits_after(&self, job: &Job, stalls: u32) -> bool {
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
-        let talked_over = lock(&self.inner.convs)
-            .get(&ck)
-            .is_some_and(|conv| conv.turn.key == job.key && conv.turn.talked_over);
-        stalls > 1 && !talked_over
+        let mut convs = lock(&self.inner.convs);
+        let turn = (convs.get_mut(&ck).map(|conv| &mut conv.turn)).filter(|t| t.key == job.key);
+        let waits = stalls > 1 && !turn.as_ref().is_some_and(|turn| turn.talked_over);
+        if let Some(turn) = turn {
+            // Someone who talks over it from here on is heeded as it finishes.
+            turn.waits = waits;
+        }
+        waits
     }
 
     /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
@@ -4153,20 +4212,28 @@ impl Host {
             }
             self.inner.replays.remove(key);
         }
+        self.end_stopped(key);
+        true
+    }
+
+    /// Ends the turn `key`, which isn't running, and the messages it had read, owing nobody an
+    /// answer.
+    fn end_stopped(&self, key: &str) {
         let store = &self.inner.store;
         let read = store.joined_to(key).unwrap_or_default();
         for key in read.iter().map(String::as_str).chain([key]) {
             self.inner.replays.remove(key);
             // Starting it clears why it failed, which would leave it owed.
-            let ended = store
-                .begin_turn(key, u32::MAX, self.now())
-                .and_then(|_| store.mark_unanswered(key, self.now()))
-                .and_then(|()| store.complete_turn(key));
+            let ended = match store.begin_turn(key, u32::MAX, self.now()) {
+                Ok(TurnStart::Started { .. }) => store
+                    .mark_unanswered(key, self.now())
+                    .and_then(|()| store.complete_turn(key)),
+                already => already.map(drop),
+            };
             if let Err(e) = ended {
                 self.alert("turn_stop_unrecorded", key, &e.to_string());
             }
         }
-        true
     }
 
     /// Starts the host's own replay thread the first time a turn waits, when the policy asks
@@ -7388,31 +7455,50 @@ impl Host {
     /// The caller talked over the agent: cancel the running turn, close its mailbox so queued
     /// guidance is not delivered to it, and stop the in-flight speech. The turn's reply is never
     /// delivered; a message that was steering it runs next as its own turn, and the next
-    /// message starts fresh. A turn they stopped by its message ends even if it waits to be tried
-    /// again; talking over the agent leaves such a turn alone, as it isn't what they heard.
+    /// message starts fresh. When they stopped a turn by its message, that turn ends, whether it
+    /// runs, is queued or waits to be tried again, and any other goes on. Talking over the agent
+    /// leaves a waiting turn alone, as it isn't what they heard.
     fn on_barge_in(&self, link: &Arc<SenseLink>, b: &BargeIn) {
         if !self.owns_transport(&link.sense_id, &b.transport) {
             return;
         }
         let ck = conv_key(&b.transport, &b.call_id);
-        let barged = lock(&self.inner.convs).get_mut(&ck).and_then(Conv::barge);
-        let stopped = b.message.as_ref().is_some_and(|message| {
-            self.stop_waiting(&format!("{}:{}:{message}", link.sense_id, b.transport))
-        });
-        let _ = self.request_action(
-            &link.sense_id,
-            ActionName::ResponseCancel,
-            json!({"call_id": b.call_id}),
-        );
+        let named = (b.message.as_ref())
+            .map(|message| format!("{}:{}:{message}", link.sense_id, b.transport));
+        let stop = {
+            let mut convs = lock(&self.inner.convs);
+            match (convs.get_mut(&ck), &named) {
+                (Some(conv), Some(key)) => conv.stop(key),
+                (Some(conv), None) => Stopped {
+                    unseen: conv.barge(),
+                    ..Stopped::default()
+                },
+                (None, _) => Stopped::default(),
+            }
+        };
+        for job in &stop.queued {
+            self.end_stopped(&job.key);
+            self.release(&job.key);
+        }
+        // One that is only now coming to wait ends as it finishes.
+        let waited = !stop.running && named.as_ref().is_some_and(|key| self.stop_waiting(key));
+        let cancelled = stop.unseen.is_some() || !stop.queued.is_empty() || waited;
+        if named.is_none() || stop.running {
+            let _ = self.request_action(
+                &link.sense_id,
+                ActionName::ResponseCancel,
+                json!({"call_id": b.call_id}),
+            );
+        }
         self.emit(
             "turn_barged_in",
             Level::Info,
             &[
                 ("transport", json!(b.transport)),
-                ("cancelled", json!(barged.is_some() || stopped)),
+                ("cancelled", json!(cancelled)),
             ],
         );
-        if let Some(unseen) = barged {
+        if let Some(unseen) = stop.unseen {
             self.report_unseen(&unseen);
         }
     }
