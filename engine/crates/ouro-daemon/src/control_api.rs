@@ -103,31 +103,44 @@ impl DaemonDescriptor {
         }
     }
 
+    /// Whether this record can lead to the daemon of the bundle at `root`: its process hasn't
+    /// provably ended, and it isn't provably another folder's. One nobody can place may be this
+    /// folder's own, so it counts as running.
     #[cfg(windows)]
     pub fn may_contact(&self, root: &Path) -> bool {
-        // A custom socket could be anywhere. Legacy records lack the identity needed
-        // to rule out a running daemon before asking it, even when its socket moved.
-        self.windows_process.is_none()
-            || (self.belongs_to_bundle(root) && !self.windows_process_gone())
+        self.recorded_for(root) != Some(false) && !self.windows_process_gone()
+    }
+
+    /// Whether this record is known to be the bundle's own, for stopping its daemon or removing
+    /// what it left.
+    #[cfg(windows)]
+    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
+        // A daemon without a sense socket or a folder id recorded nothing to compare.
+        self.recorded_for(root)
+            .unwrap_or(self.recorded_bundle_id().is_none() && self.sense_socket.is_none())
     }
 
     #[cfg(windows)]
-    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
-        if let Some(id) = self
-            .windows_process
-            .as_ref()
-            .and_then(|p| p.bundle_id.as_ref())
-        {
-            return ouro_sandbox::windows_file(root).is_ok_and(|file| file.id_text() == *id);
+    fn recorded_bundle_id(&self) -> Option<&str> {
+        self.windows_process.as_ref()?.bundle_id.as_deref()
+    }
+
+    /// Whether the bundle at `root` is the one this record was written for; `None` when that
+    /// can't be told.
+    #[cfg(windows)]
+    fn recorded_for(&self, root: &Path) -> Option<bool> {
+        if let Some(id) = self.recorded_bundle_id() {
+            return Some(ouro_sandbox::windows_file(root).ok()?.id_text() == id);
         }
-        // Older daemons recorded the socket path but no directory identity.
-        self.sense_socket.as_deref().is_none_or(|socket| {
-            Path::new(socket).strip_prefix(root).is_ok_and(|relative| {
+        // A custom socket can be anywhere, so one outside the bundle proves nothing.
+        Path::new(self.sense_socket.as_deref()?)
+            .strip_prefix(root)
+            .is_ok_and(|relative| {
                 relative
                     .components()
                     .all(|c| matches!(c, std::path::Component::Normal(_)))
             })
-        })
+            .then_some(true)
     }
 
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
@@ -2525,6 +2538,8 @@ pub struct ControlClient {
     turn_timeout: Duration,
     agent: ureq::Agent,
     turn_agent: ureq::Agent,
+    #[cfg(windows)]
+    daemon: Option<DaemonDescriptor>,
 }
 
 impl ControlClient {
@@ -2543,11 +2558,35 @@ impl ControlClient {
             turn_timeout,
             agent: build_control_agent(read_timeout),
             turn_agent: build_control_agent(turn_timeout),
+            #[cfg(windows)]
+            daemon: None,
         }
     }
 
     pub fn from_descriptor(desc: &DaemonDescriptor) -> Self {
-        Self::new(desc.base_url(), desc.token.clone())
+        let client = Self::new(desc.base_url(), desc.token.clone());
+        #[cfg(windows)]
+        let client = Self {
+            daemon: Some(desc.clone()),
+            ..client
+        };
+        client
+    }
+
+    /// Checked before every request: once the daemon has ended, another program can have its
+    /// port, and would be sent its token.
+    #[cfg(windows)]
+    fn refuse_if_ended(&self) -> std::result::Result<(), String> {
+        match &self.daemon {
+            Some(desc) if desc.windows_process_gone() => {
+                // Callers know from these words that nobody is there.
+                Err(format!(
+                    "Connection refused: the daemon has ended (pid {})",
+                    desc.pid
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
@@ -2571,6 +2610,8 @@ impl ControlClient {
     }
 
     pub fn get(&self, path: &str) -> std::result::Result<(u16, Value), String> {
+        #[cfg(windows)]
+        self.refuse_if_ended()?;
         let url = format!("{}{path}", self.base_url);
         let resp = self
             .agent
@@ -2586,6 +2627,8 @@ impl ControlClient {
         path: &str,
         body: &Value,
     ) -> std::result::Result<(u16, Value), String> {
+        #[cfg(windows)]
+        self.refuse_if_ended()?;
         let url = format!("{}{path}", self.base_url);
         let resp = agent
             .post(&url)
@@ -2642,6 +2685,8 @@ impl ControlClient {
     /// [`TurnStream::Unsupported`] means the daemon predates streamed turns, so the turn has not
     /// run: send it with [`Self::post_message`].
     pub fn stream_turn(&self, body: &Value) -> std::result::Result<TurnStream, String> {
+        #[cfg(windows)]
+        self.refuse_if_ended()?;
         let url = format!("{}/v1/turns/stream", self.base_url);
         let resp = self
             .turn_agent
