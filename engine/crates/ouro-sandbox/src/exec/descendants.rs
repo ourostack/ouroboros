@@ -268,13 +268,16 @@ fn partial_discovery_still_stops_the_known_worker() -> io::Result<()> {
             Err(io::ErrorKind::PermissionDenied.into())
         }
     });
-    let error = workers.finish().unwrap_err();
+    let result = workers.finish().map_err(|e| e.kind());
     let elapsed = start.elapsed();
     let status = worker.wait()?;
     let unrelated_alive = control.try_wait()?.is_none();
     let control_status = control.wait()?;
     assert_eq!(ready, "ready\n");
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    eprintln!(
+        "discovery={result:?} after {elapsed:?}, worker={status}, unrelated_alive={unrelated_alive}"
+    );
+    assert_eq!(result, Err(io::ErrorKind::PermissionDenied));
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     assert!(unrelated_alive && control_status.success());
     assert_eq!(
