@@ -11,7 +11,8 @@
 //! queued or running is kept, and wakes the agent again once that turn ends, if wakes are left.
 //! After its last wake (by default the first) the job's process group is stopped. A job still
 //! running at its expiry is stopped, and the agent hears it expired. A job whose process vanished
-//! without exiting (a reboot) is started again, up to [`MAX_RELAUNCHES`] times, and after that
+//! without exiting (a reboot), or a standing watch whose command was killed outright (as macOS does
+//! when memory runs out), is started again, up to [`MAX_RELAUNCHES`] times, and after that
 //! the agent hears it crashed: the same command, which already passed the turn's hooks and
 //! policy when it was first started, run again under the policy alone. A job the agent or a
 //! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
@@ -382,6 +383,10 @@ fn follow_job(
         })
     };
     let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
+    // SIGKILL can take the command and leave the job's shell to write 137 down. A command that prints
+    // lines to watch hasn't finished then; for `wake_on: exit` the code is the answer, so it's told.
+    let killed =
+        monitor.wake_on == WakeOn::Line && job.as_ref().and_then(|j| j.exit_code) == Some(128 + 9);
     let resume = monitor.resume_job;
     if resume && (!caught_up || (!monitor.matched.is_empty() && now_ms < monitor.expires_at_ms)) {
         // Deliver buffered matches with their own job's tail. The last may finish the watch.
@@ -394,7 +399,9 @@ fn follow_job(
             monitor.ended = end("expired", None);
         }
         Some((JobStatus::Running, _)) => {}
-        Some((JobStatus::Exited, code)) if !restarted => monitor.ended = end("exited", code),
+        Some((JobStatus::Exited, code)) if !(restarted || killed) => {
+            monitor.ended = end("exited", code)
+        }
         Some((JobStatus::Killed, _)) if !resume => monitor.ended = end("stopped", None),
         _ if resume && now_ms >= monitor.expires_at_ms => monitor.ended = end("expired", None),
         Some((JobStatus::Exited | JobStatus::Dead | JobStatus::Killed, _)) | None => {
