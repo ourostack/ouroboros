@@ -1,0 +1,1 @@
+The lived-in test runner now stops its throwaway agents and removes their temporary bundles even if the test script is killed. Failed runs and runs started with `--keep-artifacts` stay, and the output says where. Earlier runs are left alone. Any test can start a throwaway agent the same way: see `engine/tools/lived-in/README.md`.
