@@ -194,9 +194,10 @@ fn step(
         let ready = caught_up
             || (monitor.ended.is_none()
                 && !monitor.resume_job
-                && !jobs
-                    .status(&monitor.job_id)
-                    .is_ok_and(|job| job.status != JobStatus::Running));
+                && (monitor.wake_on == WakeOn::Event
+                    || jobs
+                        .status(&monitor.job_id)
+                        .is_ok_and(|job| job.status == JobStatus::Running)));
         if task.status == TASK_WATCHING && monitor.wake.is_none() && !monitor.done && ready {
             match next_wake(&mut monitor, now_ms) {
                 Some(mut wake) => {
@@ -429,8 +430,11 @@ fn follow_job(
         Some((JobStatus::Killed, _)) if !resume => monitor.ended = end("stopped", None),
         _ if resume && now_ms >= monitor.expires_at_ms => monitor.ended = end("expired", None),
         Some((JobStatus::Exited | JobStatus::Dead | JobStatus::Killed, _)) | None => {
-            if !caught_up {
-                return false; // the new job has a log of its own, so this one is read to its end first
+            // The new job has a log of its own, so this one is read to its end first. If that
+            // holds the watch's last wake, nothing is left to start the command for.
+            let last = !monitor.matched.is_empty() && monitor.wakes + 1 >= monitor.max_wakes;
+            if last || !caught_up {
+                return caught_up;
             }
             let relaunched = ((resume || monitor.relaunches < MAX_RELAUNCHES)
                 && now_ms < monitor.expires_at_ms)

@@ -1556,25 +1556,23 @@ fn a_line_one_run_prints_twice_wakes_twice_before_and_after_a_relaunch() {
 }
 
 #[test]
-fn lines_a_lost_job_had_printed_are_read_before_it_is_started_again() {
+fn a_lost_jobs_output_is_read_to_its_end_before_the_last_wake() {
     let w = world();
     let Some(id) = w.monitor(
-        "[ -f ran ] || { touch ran; echo FOUND one; head -c 9000000 /dev/zero | tr '\\0' x; echo; echo FOUND two; }; sleep 60",
+        "[ -f ran ] || { touch ran; echo FOUND one; yes | head -c 9000000; echo FOUND two; }; sleep 60",
         json!({"wake_on": "line", "match": "^FOUND", "max_wakes": 1}),
     ) else {
         return;
     };
     w.wait_output(&id, "FOUND two");
     lose_job(&w, &id);
-    // The first scan reads only part of the log, so the wake and the new job wait for the rest.
+    // The first scan reads only part of the log, so the wake waits for the rest.
     assert!(w.scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(w.record(&id).relaunches, 0);
     assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
     let monitor = w.record(&id);
-    assert_eq!(monitor.relaunches, 1);
     assert_eq!(monitor.wake.unwrap().lines, ["FOUND one", "FOUND two"]);
-    w.call("cancel_scheduled_task", json!({"id": id}));
-    w.scheduler.tick();
+    // That was its last wake, so the command isn't run again for nothing.
+    assert_eq!(monitor.relaunches, 0);
 }
 
 /// A shutdown signals every process, and the job's shell may still write its command's end down.
