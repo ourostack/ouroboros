@@ -4,6 +4,7 @@ mod common;
 mod corpus;
 mod delivery;
 mod durable_decisions;
+mod early_word;
 mod failure_notices;
 mod host;
 mod live_steering;

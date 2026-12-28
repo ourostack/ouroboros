@@ -8,6 +8,7 @@ pub mod composed_ui;
 pub mod control_api;
 mod conversations;
 pub mod credentials;
+mod early_word;
 pub mod friend_context;
 pub mod friends_living;
 pub mod hands;

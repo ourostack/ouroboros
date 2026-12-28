@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
+use ouro_arc::EARLY_WORD;
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -70,6 +71,11 @@ pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
 }
 
+/// The key `key` had when the message first came in.
+pub(super) fn first_key(key: &str) -> &str {
+    key.strip_prefix(BACK).unwrap_or(key)
+}
+
 /// The session a chat's side turns run in.
 pub(super) fn session(ck: &str) -> String {
     format!("{ck}{BESIDE}")
@@ -113,13 +119,15 @@ impl Followed {
 #[derive(Default)]
 pub(super) struct Unheard {
     /// The messages nothing has reached the chat since, with when each came, oldest first.
-    waiting: Vec<(u64, Job)>,
+    pub(super) waiting: Vec<(u64, Job)>,
     /// The messages a side turn was on.
     followed: Vec<Followed>,
     /// The first message of the side turn that is following up now, and what stops it.
     following: Option<(String, CancelToken)>,
+    /// The early word they got, or are getting.
+    pub(super) word: Option<early_word::EarlyWord>,
     /// Whether the turn is writing something nobody sees yet.
-    writing: bool,
+    pub(super) writing: bool,
     /// When the turn last started, or last waited for a model that is out.
     held_ms: u64,
 }
@@ -157,7 +165,7 @@ impl Unheard {
     }
 
     /// Something reached the chat at `at`.
-    fn heard(&mut self, at: u64) {
+    pub(super) fn heard(&mut self, at: u64) {
         self.waiting.retain(|(came, _)| *came > at);
         // What they heard may not have been about it, so its sender still hears how it stands.
         for followed in &mut self.followed {
@@ -208,6 +216,8 @@ struct Errand {
     still_ms: u64,
     /// The message it opened with, when that isn't one of `jobs`.
     asked: Option<String>,
+    /// Whether their early word is still being written.
+    word_comes: bool,
 }
 
 impl Errand {
@@ -238,7 +248,7 @@ impl Job {
 
 impl Mailbox {
     /// The messages the turn hasn't read yet, and its control handle.
-    fn unread(&mut self) -> (impl Iterator<Item = &mut Job>, &CancelToken) {
+    pub(super) fn unread(&mut self) -> (impl Iterator<Item = &mut Job>, &CancelToken) {
         let read = (self.steers.len()).saturating_sub(self.token.steering_len());
         (self.steers.iter_mut().skip(read).flatten(), &self.token)
     }
@@ -300,6 +310,8 @@ impl Conv {
             }
             key += &format!("@{now_ms}");
         }
+        let word = self.unheard.word.as_mut();
+        let word_comes = word.is_some_and(|word| word.goes_on_for(&jobs));
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -317,6 +329,7 @@ impl Conv {
             ran_ms: now_ms.saturating_sub(busy.started_ms),
             still_ms: busy.still_ms,
             asked: asked.map(|said| said.text),
+            word_comes,
         })
     }
 
@@ -386,7 +399,11 @@ impl Host {
     pub(super) fn beside<T>(&self, ck: &str, work: impl FnOnce() -> T) -> T {
         let now = self.now();
         self.on_conv(ck, |conv| conv.unheard.held_ms = now);
-        self.renewing(LOOK_EVERY, || self.look_beside(ck), work)
+        let look = || {
+            self.look_for_a_word(ck);
+            self.look_beside(ck);
+        };
+        self.renewing(LOOK_EVERY, look, work)
     }
 
     /// Notes that the turn answering `job` is `writing`, and whether what it wrote `shows`.
@@ -418,13 +435,18 @@ impl Host {
             sent.from, sent.text
         );
         let transport = self.unprompted_transport(sense);
+        if sent.key.starts_with(EARLY_WORD) {
+            self.early_word_went(&transport, conversation_id, &words, None);
+            return;
+        }
         // With no turn there, the chat's history has it for the next one.
         let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
-    /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
-    fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
-        let sent = self.inner.store.last_sent(&p.conversation_id, since_ms);
+    /// Whether anything but an early word reached the chat of `p` since `since_ms`, and when it
+    /// last did.
+    pub(super) fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
+        let sent = self.inner.store.last_told(&p.conversation_id, since_ms);
         sent.ok().flatten()
     }
 
@@ -439,7 +461,8 @@ impl Host {
             if mailbox.is_some_and(|m| m.token.waits()) {
                 conv.unheard.held_ms = now;
             }
-            conv.unheard.due().filter(|due| *due <= now)?;
+            let due = conv.unheard.due()?.max(conv.word_holds_until());
+            Some(due).filter(|due| *due <= now)?;
             let (came, job) = conv.unheard.first()?;
             Some((came, job.params.clone()))
         });
@@ -575,7 +598,7 @@ impl Host {
 
     /// What the side turn `key` sent the chat, and whether it is known to have arrived. `None`
     /// when nothing went out.
-    fn side_words(&self, key: &str) -> Option<(bool, String)> {
+    pub(super) fn side_words(&self, key: &str) -> Option<(bool, String)> {
         let (sent, stored) = self.inner.store.get_side_effect_and_payload(key).ok()?;
         let sent = sent.filter(|sent| sent.status != SideEffectStatus::Cleared)?;
         let text = stored?.payload["text"].as_str()?.to_string();
@@ -698,17 +721,32 @@ impl Host {
             "That turn has read these messages and may be doing what they ask, so start nothing: \
              look something up if it helps, and tell them how it stands."
         };
+        let heard = match self.early_words_to(&errand.jobs) {
+            Some((arrived, words)) => {
+                let have = if arrived { "have" } else { "may have" };
+                // What a side turn told them since is listed below.
+                match errand.again {
+                    true => format!(", and they {have} had your line {words}, which you don't say again"),
+                    false => format!(
+                        ", so all they {have} heard since they wrote is your line {words}, which you \
+                         don't say again"
+                    ),
+                }
+            }
+            None if errand.again => String::new(),
+            None if errand.word_comes => {
+                ", so all they get meanwhile is a line that says you're on it, which you don't say again"
+                    .into()
+            }
+            None => ", so they have heard nothing since they wrote".into(),
+        };
         let mut brief = format!(
             "{BRIEF} Your turn in this chat has been busy for {}, and \
-             last moved {} ago{}. Write one short \
+             last moved {} ago{heard}. Write one short \
              message that is true now. Your final text goes straight to them, and that turn is \
              told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
             minutes(errand.ran_ms),
             minutes(errand.still_ms),
-            match errand.again {
-                true => "",
-                false => ", so they have heard nothing since they wrote",
-            },
         );
         if let Some(asked) = &errand.asked {
             brief += &format!(

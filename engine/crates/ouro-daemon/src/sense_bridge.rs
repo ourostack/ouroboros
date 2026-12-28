@@ -536,6 +536,11 @@ impl TurnRunner for DaemonTurnRunner {
         self.answer(turn, &key, req, &mut |_| {})
     }
 
+    fn early_word(&self, req: &SenseTurnRequest) -> Option<String> {
+        let turn = self.turn(req);
+        crate::early_word::write(&self.daemon, self.model.as_ref(), &turn, &req.cancel)
+    }
+
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {
         calls_of(&self.daemon, &self.daemon.canonical_session(session), key)
     }

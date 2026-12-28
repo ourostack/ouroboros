@@ -1,0 +1,1 @@
+When you write to your agent one to one and its answer takes more than a few seconds, it now sends you a short line about your message in its own words, even while its first step is still running. A quick answer still arrives on its own, and you get at most one such line until the agent writes to you again.
