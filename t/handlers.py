@@ -24,6 +24,7 @@ def handle(r, host, m, path, body):
         if S.get("down") or os.path.exists(W + "/tavily-down"): return 503, {"detail": {"error": "busy"}}
         return 200, {"query": j.get("query", ""), "follow_up_questions": None, "answer": None, "images": [], "results": [{"title": "Tavily made-up result", "url": "https://example.com/tavily", "content": "FROM-TAVILY words", "score": 0.9, "raw_content": None}], "response_time": 0.1}
     if host == "api.search.brave.com":
+        if os.path.exists(W + "/brave-down"): return 503, {"error": "busy"}
         if "BSA-right-made-up" not in str(dict(r.headers)): return 422, {"type": "ErrorResponse", "error": {"id": "x", "status": 422, "code": "SUBSCRIPTION_TOKEN_INVALID", "detail": "The provided subscription token is invalid."}, "time": 1}
         return 200, {"type": "search", "query": {"original": q.get("q", "")}, "web": {"type": "search", "results": [{"title": "Brave made-up result", "url": "https://example.com/brave", "description": "FROM-BRAVE words"}]}}
     if host.endswith(".openai.azure.com"): return azure(r, p, q, m, body)

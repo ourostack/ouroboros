@@ -30,5 +30,5 @@ class R(http.server.BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(d)
         except OSError: pass
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = go
-s = Srv(("127.0.0.1", 443), R); c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(W + "/ca/leaf.pem", W + "/ca/leaf.key")
+s = Srv((os.environ.get("AT", "0.0.0.0"), 443), R); c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(W + "/ca/leaf.pem", W + "/ca/leaf.key")
 s.socket = c.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False); print("net up", flush=True); s.serve_forever()
