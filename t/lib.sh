@@ -28,9 +28,9 @@ daemons() { ps -axo pid,ppid,pgid,tty,command | grep "[o]uro-v2" | cut -c1-260; 
 keys() { # a keychain of this home's own
   if [ "$(uname)" = Darwin ]; then
     K="$HOME/Library/Keychains/login.keychain-db"; [ -e "$K" ] || { mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"; security create-keychain -p x "$K"; security default-keychain -s "$K"; security login-keychain -s "$K"; security list-keychains -s "$K"; security set-keychain-settings "$K"; }
-    security unlock-keychain -p x "$K"; security default-keychain
+    security default-keychain
   else
-    which secret-tool gnome-keyring-daemon >/dev/null || sudo apt-get install -qqy gnome-keyring libsecret-tools >/dev/null 2>&1
+    which secret-tool gnome-keyring-daemon >/dev/null || sudo apt-get update -qq; sudo apt-get install -qqy gnome-keyring libsecret-tools 2>&1 | tail -3
     export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" XDG_RUNTIME_DIR="/run/user/$(id -u)"
     pgrep -u "$(id -u)" gnome-keyring-d >/dev/null || echo -n x | HOME="$REAL_HOME" perl -MPOSIX -e 'setsid; exec @ARGV' gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
   fi
@@ -40,7 +40,11 @@ pidof_() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"]
 alive() { kill -0 "$(pidof_ $1)" 2>/dev/null && echo "daemon $(pidof_ $1) RUNNING" || echo "daemon $(pidof_ $1) GONE"; }
 jobs_() { if [ "$(uname)" = Darwin ]; then launchctl list | grep -i ouro; ls "$HOME/Library/LaunchAgents" 2>/dev/null; else systemctl --user list-units --all --no-legend 2>/dev/null | grep -i ouro; ls "$HOME/.config/systemd/user" 2>/dev/null; fi; true; }
 
-npmhost() { # ouro updates itself from npm at `ouro up`; keep each copy the version under test
-  if [ $1 = shut ]; then grep -q registry.npmjs /etc/hosts || echo "127.0.0.1 registry.npmjs.org" | sudo tee -a /etc/hosts >/dev/null
-  else sudo perl -ni -e 'print unless /registry.npmjs/' /etc/hosts; fi; }
+npmhost() { # ouro updates itself from npm at `ouro up`; a stand-in npm says this copy is the newest
+  sudo perl -ni -e 'print unless /registry.npmjs/' /etc/hosts; [ $1 = shut ] || return 0
+  mkdir -p "$R/../w"; node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version" > "$R/../w/current"
+  if pgrep -f t/net.py >/dev/null; then echo "127.0.0.1 registry.npmjs.org" | sudo tee -a /etc/hosts >/dev/null; else (cd "$R" && bash t/net.sh registry.npmjs.org ${HOSTS:-}); fi
+  export NODE_EXTRA_CA_CERTS="$(cd "$R/../w/ca" && pwd)/ca.pem" CA="$(cd "$R/../w/ca" && pwd)"; }
+hosts() { npmhost open; (cd "$R" && bash t/net.sh registry.npmjs.org "$@"); }
 which_() { echo "STILL $(ouro-v2 --version) / $(ouro --version 2>&1 | tail -1)"; }
+said() { grep -v 'update check\|npm registry\|if it stays\|^local_time\|^sense: cli\|^trust:\|^</turn_context'; }

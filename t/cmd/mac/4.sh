@@ -1,1 +1,1 @@
-bash t/restart.sh o81b v2-alpha.109 2980
+bash t/restart.sh new v2-2.0.33 3340
