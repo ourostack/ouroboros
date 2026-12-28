@@ -3,11 +3,16 @@
 //! each one the turn reads, and each one it delivered there once that step is saved, with when it
 //! was sent, and how it answered, in the order the agent read and wrote them.
 //!
-//! A turn that goes on after a restart or an approval tells again what it had read, and only then
-//! what it had written: the order isn't worked out from what is saved. friends knows a message it
-//! has by its id, so that changes nothing, unless it never heard one the turn wrote. From
-//! [`takes_late`] on it then takes a message sent before that one for answered, even if the turn
-//! read it later, and always the last one read, which that one is told as a reply to.
+//! A turn that goes on after a restart tells again what it had read and written there, in the same
+//! order: each message it read is saved with when it first did. friends skips a message it has by
+//! its id, so the order holds only for what it hadn't heard, and a turn that goes on after an
+//! approval tells what it had written after the reply that let it go on. So from [`takes_read`] on,
+//! each message and rest of the agent's lists the messages it had read that friends hasn't taken yet
+//! ([`Unsettled`], which the journal keeps across a restart), and friends counts those alone as
+//! answered, whatever the order. One told again after a restart or an approval lists what the turn
+//! that wrote it had read by then, and a side turn's lists none. An older friends goes by the
+//! order: when it had heard only some of a turn's messages before a restart, a message the turn
+//! read late can count as answered, and one it had answered as still owed.
 //!
 //! friends before [`takes_late`] counts as owed only what was sent after the agent's last word. So
 //! it is told of a message read after the agent wrote or rested there, though sent before, without
@@ -19,6 +24,7 @@
 //! record, so none of this touches trust. Without a `friends` server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
+use ouro_arc::ArcStore;
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
@@ -34,7 +40,17 @@ pub const FRIENDS_PACKAGE: &str = "@ouro.bot/friends";
 /// it was told, not from when each message was sent (ourostack/friends#1066). One of an unknown
 /// version may not.
 pub fn takes_late(version: Option<&semver::Version>) -> bool {
-    let first = semver::Version::parse("0.1.0-alpha.62");
+    is_from(version, "0.1.0-alpha.62")
+}
+
+/// Whether friends of this version takes, with the agent's message or rest, the list of what it
+/// had read (ourostack/friends#1082).
+pub fn takes_read(version: Option<&semver::Version>) -> bool {
+    is_from(version, "0.1.0-alpha.66")
+}
+
+fn is_from(version: Option<&semver::Version>, first: &str) -> bool {
+    let first = semver::Version::parse(first);
     version
         .zip(first.ok())
         .is_some_and(|(v, first)| *v >= first)
@@ -156,6 +172,133 @@ impl LastWords {
     }
 }
 
+/// How far back friends can owe a message.
+// 500: Ouro 12-28, since friends keeps a room's newest 500 events; documented as `ROOM_LOG_LIMIT`
+// in ourostack/friends src/living/observe.ts.
+pub const FRIENDS_KEEPS: usize = 500;
+
+/// The messages friends was told of in each room, by id, that nothing it took from the agent since
+/// says it has read. The journal keeps them, so a restart goes on from what friends really took.
+/// The agent has read one once a turn that includes it, or is shown it as owed, saves its history:
+/// a turn that fails before that leaves it unread.
+#[derive(Debug, Default)]
+pub struct Unsettled(Mutex<HashMap<String, Room>>);
+
+#[derive(Debug, Default)]
+struct Room {
+    /// Each with whether the agent has read it.
+    ids: Vec<(String, bool)>,
+    /// Whether `ids` has what the journal kept from before.
+    loaded: bool,
+    /// Whether the journal has yet to keep `ids`.
+    unsaved: bool,
+}
+
+impl Unsettled {
+    /// Adds the people's messages in `args`, and returns those of `room` the agent has read. For a
+    /// room the journal in `arc` keeps none for, as before it kept any, `earlier` gives those it
+    /// read before.
+    pub fn hear(
+        &self,
+        arc: Option<&ArcStore>,
+        room: &str,
+        args: &Value,
+        earlier: impl FnOnce(&ArcStore) -> Option<Vec<String>>,
+    ) -> Vec<String> {
+        let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = rooms.entry(room.to_string()).or_default();
+        if let Some(arc) = arc.filter(|_| !known.loaded) {
+            // A journal that can't be read is asked again next time, and not written over.
+            let before = match arc.friends_unsettled(room) {
+                Ok(None) => earlier(arc).map(|ids| ids.into_iter().map(|id| (id, true)).collect()),
+                kept => kept.ok().flatten(),
+            };
+            if let Some(before) = before {
+                let since = std::mem::replace(&mut known.ids, before);
+                since.iter().for_each(|(id, read)| known.add(id, *read));
+                known.loaded = true;
+                known.unsaved = true;
+            }
+        }
+        let events = args["events"].as_array().into_iter().flatten();
+        for id in events
+            .filter(|e| e["from"] != "agent")
+            .filter_map(|e| e["messageId"].as_str())
+        {
+            known.add(id, false);
+        }
+        let over = known.ids.len().saturating_sub(FRIENDS_KEEPS);
+        known.ids.drain(..over);
+        known.save(arc, room);
+        let read = known.ids.iter().filter(|(_, read)| *read);
+        read.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Notes that the agent has read `ids`, where they are left in `room`.
+    pub fn mark_read(&self, arc: Option<&ArcStore>, room: &str, ids: &[String]) {
+        let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = rooms.get_mut(room) {
+            let unread = known.ids.iter_mut().filter(|(_, read)| !read);
+            for (_, read) in unread.filter(|(id, _)| ids.contains(id)) {
+                *read = true;
+                known.unsaved = true;
+            }
+            known.save(arc, room);
+        }
+    }
+
+    /// Takes `read` off what is left in `room`.
+    pub fn settle(&self, arc: Option<&ArcStore>, room: &str, read: &[String]) {
+        let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = rooms.get_mut(room) {
+            let before = known.ids.len();
+            known.ids.retain(|(id, _)| !read.contains(id));
+            known.unsaved |= known.ids.len() != before;
+            known.save(arc, room);
+        }
+    }
+}
+
+impl Room {
+    fn add(&mut self, id: &str, read: bool) {
+        match self.ids.iter_mut().find(|(known, _)| known == id) {
+            Some((_, known)) => *known |= read,
+            None => self.ids.push((id.to_string(), read)),
+        }
+        self.unsaved = true;
+    }
+
+    /// One the journal doesn't take is kept with the next change.
+    fn save(&mut self, arc: Option<&ArcStore>, room: &str) {
+        if let Some(arc) = arc.filter(|_| self.loaded && self.unsaved) {
+            self.unsaved = arc.keep_friends_unsettled(room, &self.ids).is_err();
+        }
+    }
+}
+
+/// Lists in `args` what the agent had read when it wrote or rested: `told`, with the first of those
+/// events that has no list of its own. A friends that takes no `lists` gets none. Returns what the
+/// events settle.
+pub fn list_read(args: &mut Value, told: Vec<String>, lists: bool) -> Vec<String> {
+    let mut left = Some(told);
+    let mut settled = Vec::new();
+    let events = args["events"].as_array_mut().into_iter().flatten();
+    for event in events.filter(|e| e["from"] == "agent" && e["type"] != "reaction") {
+        let own = event["read"].as_array().map(|own| {
+            let ids = own.iter().filter_map(Value::as_str);
+            ids.map(str::to_string).collect()
+        });
+        let read: Vec<String> = own.unwrap_or_else(|| left.take().unwrap_or_default());
+        if lists {
+            event["read"] = json!(read);
+        } else if let Some(event) = event.as_object_mut() {
+            event.remove("read");
+        }
+        settled.extend(read);
+    }
+    settled
+}
+
 fn said_at(at: &Value) -> &str {
     at.as_str().unwrap_or_default()
 }
@@ -229,14 +372,18 @@ fn wrote(said: &Said, reply_to: Option<&str>, now_ms: u64) -> Value {
 }
 
 /// `observe` arguments for a message the turn just wrote in its room, answering `reply_to`, the
-/// last message it had read.
+/// last message it had read. Without `read`, it had read all that friends was told of so far.
 pub fn wrote_observation(
     req: &TurnRequest,
     said: &Said,
     reply_to: Option<&str>,
+    read: Option<&[String]>,
     now_ms: u64,
 ) -> Option<Value> {
-    let event = wrote(said, reply_to, now_ms);
+    let mut event = wrote(said, reply_to, now_ms);
+    if let Some(read) = read {
+        event["read"] = json!(read);
+    }
     Some(room_args(req, room_of(req)?, vec![event]))
 }
 
@@ -332,6 +479,54 @@ mod tests {
     use ouro_sense_host::identity::GroupChat;
     use ouro_sense_host::runner::ReplyTo;
 
+    #[test]
+    fn what_was_read_goes_with_the_first_thing_written_and_stays_until_it_is_taken() {
+        let people = |id: &str| json!({"events": [{"from": "sam", "messageId": id}]});
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let arc = Some(&store);
+        let unsettled = Unsettled::default();
+        let marks = |id: &str| unsettled.mark_read(arc, "sam", &[id.to_string()]);
+        assert_eq!(
+            unsettled.hear(None, "sam", &people("m1"), |_| None),
+            [""; 0]
+        );
+        marks("m1");
+        assert_eq!(unsettled.hear(None, "sam", &people("m1"), |_| None), ["m1"]);
+        unsettled.hear(arc, "sam", &people("m1"), |_| Some(vec!["m0".into()]));
+        let told = unsettled.hear(arc, "sam", &people("m2"), |_| panic!("asked twice"));
+        assert_eq!(told, ["m0", "m1"], "m2 is still unread");
+        marks("m2");
+        let told = unsettled.hear(arc, "sam", &json!({}), |_| None);
+        assert_eq!(told, ["m0", "m1", "m2"]);
+        let restarted = Unsettled::default();
+        let kept = restarted.hear(arc, "sam", &json!({}), |_| panic!("the journal has them"));
+        assert_eq!(kept, told);
+        let wrote = json!({"events": [
+            {"type": "reaction", "from": "agent"},
+            {"type": "message", "from": "agent"},
+            {"type": "rest", "from": "agent"},
+        ]});
+        let mut args = wrote.clone();
+        let read = list_read(&mut args, told.clone(), true);
+        let lists = [0, 1, 2].map(|nth| args["events"][nth]["read"].clone());
+        assert_eq!(lists, [json!(null), json!(["m0", "m1", "m2"]), json!([])]);
+        assert_eq!(
+            unsettled.hear(arc, "sam", &wrote, |_| None),
+            told,
+            "not taken"
+        );
+        unsettled.hear(arc, "sam", &people("m3"), |_| None);
+        unsettled.settle(arc, "sam", &read);
+        assert_eq!(unsettled.hear(arc, "sam", &wrote, |_| None), [""; 0]);
+        let kept = store.friends_unsettled("sam").unwrap();
+        assert_eq!(kept, Some(vec![("m3".to_string(), false)]));
+
+        let mut args = json!({"events": [{"type": "rest", "from": "agent", "read": ["m1"]}]});
+        assert_eq!(list_read(&mut args, told, false), ["m1"]);
+        assert_eq!(args["events"][0]["read"], json!(null));
+    }
+
     fn turn(group: bool) -> TurnRequest {
         let mut req = TurnRequest::new("s1", "can you look at this?");
         req.friend_id = Some("theo".into());
@@ -365,7 +560,7 @@ mod tests {
                 at_ms,
                 ..sent("chat1", Some("a1"))
             };
-            let args = wrote_observation(&turn(true), &wrote.said(), None, NOW).unwrap();
+            let args = wrote_observation(&turn(true), &wrote.said(), None, None, NOW).unwrap();
             assert_eq!(args["events"][0]["at"], at);
             let said = Said {
                 at_ms,
@@ -432,7 +627,7 @@ mod tests {
             at_ms: ago(2),
             ..opening(&turn(true))
         };
-        let wrote = wrote_observation(&turn(true), &wrote, None, NOW).unwrap();
+        let wrote = wrote_observation(&turn(true), &wrote, None, None, NOW).unwrap();
         told.note(&wrote, NOW);
         let last = told.in_room(room, || None);
         assert_eq!(times(&last, [ago(2), ago(1)]), [true, true]);

@@ -954,7 +954,7 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
         gate.wait_reached(if wrote { 3 } else { 2 });
         let answer = "chat:chat-dm:decision";
         let returned = ["chat:chat-dm:extra", "chat:chat-dm:last"];
-        rig.host.turn_saved(answer);
+        rig.host.turn_saved(answer, true);
         for key in returned {
             assert_eq!(rig.store.joined_turn(key).unwrap().as_deref(), Some(answer));
         }
@@ -1703,18 +1703,18 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
         client.send_inbound(&dm("k1", "one")).unwrap();
         gate.wait_reached(1);
         client.send_inbound(&dm("k2", "two")).unwrap();
-        rig.host.turn_saved(&one);
+        rig.host.turn_saved(&one, true);
         assert_eq!(joined(&two), None, "the turn hasn't read it yet");
         gate.release();
         gate.wait_reached(2);
-        rig.host.turn_saved(&one);
+        rig.host.turn_saved(&one, true);
         assert_eq!(joined(&two).as_ref(), Some(&one));
         client.send_inbound(&dm("k3", "three")).unwrap();
         gate.release();
         gate.wait_reached(3);
         // The turn answers with `send_message` before its steps are saved.
         rig.host.turn_wrote("chat-dm:c1");
-        rig.host.turn_saved(&one);
+        rig.host.turn_saved(&one, true);
         assert_eq!(joined(&three).as_ref(), Some(&one));
         gate.release();
         assert!(rig.host.wait_idle(T));
@@ -1753,39 +1753,47 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     let (opened, reads) = rig.host.said(turn).unwrap();
     let said = |said: &Said| (said.message_id.clone().unwrap(), said.text.clone());
     let one = |id: &str, text: &str| (id.to_string(), text.to_string());
-    let opened: Vec<_> = opened.iter().map(said).collect();
+    let opened: Vec<_> = opened.iter().map(|opened| said(&opened.said)).collect();
     assert_eq!(opened, [one("m1", "one"), one("m2", "two")]);
     say("m3", "three");
-    rig.host.turn_saved(turn);
-    let early = reads.try_recv().is_err();
-    assert!(early, "the turn hasn't read it yet");
+    rig.host.turn_saved(turn, true);
+    let first = reads.try_recv().unwrap();
+    let first_two = matches!(&first, Told::Saved(ids) if ids == &["m1", "m2"]);
+    assert!(first_two, "the turn hasn't read m3 yet: {first:?}");
+    assert!(reads.try_recv().is_err());
     gate.release();
     gate.wait_reached(2);
-    rig.host.turn_saved(turn);
-    rig.host.turn_saved(turn);
+    rig.host.turn_saved(turn, true);
+    rig.host.turn_saved(turn, true);
     let wrote = [Some("a1".to_string()), None].map(|message_id| Said {
         message_id,
         text: "wrote".into(),
         at_ms: Some(7),
     });
-    let told = rig.host.tell_wrote(turn, wrote.to_vec(), false).unwrap();
+    let told = rig.host.tell_wrote(turn, wrote.to_vec(), None).unwrap();
     assert!(
         rig.host
-            .tell_wrote("chat:chat-dm:other", vec![], false)
+            .tell_wrote("chat:chat-dm:other", vec![], None)
             .is_none()
     );
     rig.host.all_said(turn);
     assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "not told yet");
+    let mut saved = Vec::new();
     let heard: Vec<_> = (reads.iter())
-        .map(|told| match told {
-            Told::Read(read) => said(&read),
-            Told::Wrote { said, .. } => (said.message_id.unwrap_or_default(), said.text),
+        .filter_map(|told| match told {
+            Told::Read(read) => Some(said(&read)),
+            Told::Saved(ids) => {
+                saved.push(ids);
+                None
+            }
+            Told::Wrote { said, .. } => Some((said.message_id.unwrap_or_default(), said.text)),
         })
         .collect();
     assert_eq!(
         heard,
         [one("m3", "three"), one("a1", "wrote"), one("", "wrote")]
     );
+    assert_eq!(saved, [["m1", "m2", "m3"], ["m1", "m2", "m3"]]);
     assert_eq!(told.recv(), Err(RecvError), "all told");
     gate.release();
     assert!(rig.host.wait_idle(T));

@@ -16,13 +16,13 @@ use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
-use crate::{Daemon, TurnRequest};
+use crate::{Daemon, Delivered, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
+use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Opened, Said, Told};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
@@ -245,7 +245,8 @@ impl DaemonTurnRunner {
     /// Runs the turn the host knows as `key`, telling friends each message it reads: those it
     /// opens with, or `opened` when the host keeps none for it, then each one that joins it, in
     /// order with what it writes in the room meanwhile, and all of them before its answer. Also
-    /// says what friends was told.
+    /// says what friends was told. After a restart, what the turn had written goes among what it
+    /// had read ([`Self::tell_opened`]).
     fn telling<T>(
         &self,
         turn: &TurnRequest,
@@ -256,10 +257,16 @@ impl DaemonTurnRunner {
         let host = self.daemon.sense_host();
         let (opened, reads) = match host.as_ref().and_then(|host| host.said(key)) {
             Some((opened, reads)) => (opened, Some(reads)),
-            None => (opened, None),
+            None => {
+                let opened = opened.into_iter().map(|said| Opened {
+                    said,
+                    read_ms: None,
+                });
+                (opened.collect(), None)
+            }
         };
-        self.daemon.observe_said(turn, &opened);
-        let mut last_read = opened.last().and_then(|said| said.message_id.clone());
+        let mut last_read = opened.last().and_then(|o| o.said.message_id.clone());
+        let retold = self.tell_opened(turn, key, opened);
         std::thread::scope(|scope| {
             let telling = scope.spawn(move || {
                 // What the turn opened with may have come after what an earlier attempt wrote.
@@ -274,6 +281,7 @@ impl DaemonTurnRunner {
                             last_read = said.message_id;
                             so_far.read_since = true;
                         }
+                        Told::Saved(ids) => self.daemon.note_read(turn, &ids),
                         Told::Wrote {
                             said,
                             earlier,
@@ -281,11 +289,23 @@ impl DaemonTurnRunner {
                         } => {
                             // friends knows a message it has by its id. Without one it would
                             // count it twice.
-                            if !earlier || said.message_id.is_some() {
-                                (self.daemon).observe_wrote(turn, &said, last_read.as_deref());
+                            let again = earlier.is_some();
+                            let known = |id: &String| again && retold.contains(id);
+                            let id = said.message_id.as_ref();
+                            if id.map_or(!again, |id| !known(id)) {
+                                // friends may know of messages read only after an earlier attempt
+                                // wrote this, or of the reply that approved going on.
+                                let read = earlier.map(|by| self.daemon.read_by(&by, &said));
+                                let last = read.as_ref().map_or(last_read.as_ref(), |r| r.last());
+                                (self.daemon).observe_wrote(
+                                    turn,
+                                    &said,
+                                    last.map(String::as_str),
+                                    read.as_deref(),
+                                );
                             }
                             so_far.wrote += 1;
-                            so_far.read_since &= earlier;
+                            so_far.read_since &= again;
                             drop(done);
                         }
                     }
@@ -298,6 +318,36 @@ impl DaemonTurnRunner {
             };
             (ran, telling.join().unwrap_or_default())
         })
+    }
+
+    /// Tells friends the messages `turn` opens with. What an earlier attempt wrote in the room
+    /// before it had read one of them goes ahead of that one, for friends takes a message for
+    /// answered by what it is told after it. Returns the ids of what it wrote and was told here.
+    fn tell_opened(&self, turn: &TurnRequest, key: &str, opened: Vec<Opened>) -> Vec<String> {
+        let sent = match opened.iter().any(|o| o.read_ms.is_some()) {
+            true => self.daemon.saved_turn_deliveries(&turn.session, key),
+            false => Vec::new(),
+        };
+        let wrote = friends_living::to_room(turn, &sent).map(Delivered::said);
+        let mut wrote = (wrote.filter(|w| w.message_id.is_some() && w.at_ms.is_some())).peekable();
+        let (mut told, mut said) = (Vec::new(), Vec::new());
+        let mut read: Vec<String> = Vec::new();
+        for Opened { said: one, read_ms } in opened {
+            // A turn reads between its steps: what it read in the same millisecond, it read after.
+            while let Some(own) = wrote.next_if(|w| read_ms >= w.at_ms) {
+                if !said.is_empty() {
+                    self.daemon.observe_said(turn, &std::mem::take(&mut said));
+                }
+                // friends may know of messages an earlier attempt read only after it wrote this.
+                let last = read.last().map(String::as_str);
+                (self.daemon).observe_wrote(turn, &own, last, Some(&read));
+                told.extend(own.message_id);
+            }
+            read.extend(one.message_id.clone());
+            said.push(one);
+        }
+        self.daemon.observe_said(turn, &said);
+        told
     }
 
     /// Tells friends what `turn` answered, less what it was `told` while the turn ran. One that
@@ -421,6 +471,7 @@ impl TurnRunner for DaemonTurnRunner {
         if let Some(sender) = &decision.sender {
             told.friend_id = sender.friend_id.clone();
             told.sender_name = sender.display_name.clone();
+            told.transport = Some(sender.transport.clone());
         }
         told.group = decision.group.clone();
         let host = self.daemon.sense_host();

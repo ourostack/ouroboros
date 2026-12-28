@@ -24,6 +24,9 @@ use serde_json::Value;
 /// is never itself owed; when it finishes cleanly it answers the chat's owed messages.
 pub const OWED_REPLAY_PREFIX: &str = "owed:";
 
+/// The key prefix of the messages friends still has as owed in a room.
+const FRIENDS_UNSETTLED: &str = "friends_unsettled:";
+
 /// Why a message is owed though its turn answered: part of the answer may not have arrived.
 pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived";
 
@@ -99,6 +102,49 @@ impl OwedChat {
         self.messages.first().map(|m| m.received_at_ms)
     }
 }
+
+/// The ids of what turn `?1`, which answers message `?2`, had read before `?3`. A message without a
+/// platform id goes by its key.
+const READ_BY_SQL: &str = "\
+SELECT coalesce(nullif(trim(json_extract(i.payload, '$.params.transport_meta.message_id')), ''),
+                i.idempotency_key)
+FROM inbound_journal i
+WHERE i.idempotency_key = ?2 OR i.idempotency_key IN (
+  SELECT substr(name, 8, length(name) - 8 - length(?1)) FROM control_flags
+  WHERE ((name >= 'waited:' AND name < 'waited;')
+         OR (name >= 'joined:' AND name < 'joined;' AND changed_at_ms < ?3))
+  AND substr(name, -length(?1) - 1) = char(10) || ?1)
+ORDER BY i.seq";
+
+/// The ids of the newest `?3` messages in chat `?2` of transport `?1` that are over and that a turn
+/// here read: their own, or the one they joined or waited with. A turn read them once it saved a
+/// step, or finished without failing. None read a stranger's held message, and one a side turn
+/// handed back is read by its `back:` turn, which has the same id. Without a platform id, one goes
+/// by its key.
+const OVER_SQL: &str = "\
+SELECT coalesce(nullif(trim(json_extract(i.payload, '$.params.transport_meta.message_id')), ''),
+                i.idempotency_key)
+FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2
+AND t.status IN ('completed', 'abandoned')
+AND NOT EXISTS (SELECT 1 FROM side_effect_journal
+                WHERE idempotency_key = 'stranger:' || i.idempotency_key)
+AND NOT EXISTS (SELECT 1 FROM turn_attempts WHERE inbound_key = 'back:' || i.idempotency_key)
+AND EXISTS (
+  SELECT 1 FROM turn_attempts r JOIN inbound_journal ri ON ri.idempotency_key = r.inbound_key
+  WHERE (r.inbound_key = i.idempotency_key OR r.inbound_key IN (
+    -- `joined:` and `waited:` are as long as each other.
+    SELECT substr(name, length('joined:' || i.idempotency_key) + 2) FROM control_flags
+    WHERE (name > 'joined:' || i.idempotency_key || char(10)
+           AND name < 'joined:' || i.idempotency_key || char(11))
+    OR (name > 'waited:' || i.idempotency_key || char(10)
+        AND name < 'waited:' || i.idempotency_key || char(11))))
+  AND r.attempts > 0
+  AND (json_extract(ri.payload, '$.stepped') IS NOT NULL
+       OR (r.status = 'completed' AND r.last_error IS NULL
+           AND NOT EXISTS (SELECT 1 FROM control_flags
+                           WHERE name = 'turn-refused:' || r.inbound_key AND value = 1))))
+ORDER BY i.seq DESC LIMIT ?3";
 
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
 const OWED_SQL: &str = "\
@@ -243,9 +289,32 @@ impl ArcStore {
     }
 
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
-    /// becomes of the answer is then true of the message too, across a crash.
+    /// becomes of the answer is then true of the message too, across a crash. Joining it again
+    /// keeps when it first did ([`Self::joined_at`]).
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&joined_flag(turn_key, inbound_key), true, now_ms)
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2) \
+                 ON CONFLICT(name) DO NOTHING",
+                params![joined_flag(turn_key, inbound_key), now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// When a message joined turn `turn_key`, if it did.
+    pub fn joined_at(&self, turn_key: &str, inbound_key: &str) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let at: Option<i64> = (tx.conn())
+                .query_row(
+                    "SELECT changed_at_ms FROM control_flags WHERE name = ?1",
+                    [joined_flag(turn_key, inbound_key)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(at.and_then(|at| u64::try_from(at).ok()))
+        })
     }
 
     /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
@@ -296,6 +365,62 @@ impl ArcStore {
         Ok(keys.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The ids of the messages turn `turn_key` had read before `before_ms`, oldest first: the one it
+    /// answers and those that joined it by then.
+    pub fn read_by_turn(&self, turn_key: &str, before_ms: u64) -> Result<Vec<String>> {
+        let before = to_i64(before_ms, "before_ms")?;
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(READ_BY_SQL)?;
+            let ids = stmt.query_map(params![turn_key, answers(turn_key), before], |r| r.get(0))?;
+            Ok(ids.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// The ids of a chat's messages that are over and that a turn here read, oldest first, the
+    /// newest `most` of them.
+    pub fn read_in_chat(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        most: usize,
+    ) -> Result<Vec<String>> {
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(OVER_SQL)?;
+            let ids = stmt.query_map(params![transport, conversation_id, most], |r| r.get(0))?;
+            let mut ids = ids.collect::<std::result::Result<Vec<String>, _>>()?;
+            ids.reverse();
+            Ok(ids)
+        })
+    }
+
+    /// The ids of the messages friends was told of in `room` that nothing it took from the agent
+    /// since says it has read, each with whether the agent has. `None` before
+    /// [`Self::keep_friends_unsettled`] first ran for it.
+    pub fn friends_unsettled(&self, room: &str) -> Result<Option<Vec<(String, bool)>>> {
+        self.read_transaction(|tx| {
+            let sql = "SELECT body FROM runtime_blobs WHERE key = ?1";
+            let key = [format!("{FRIENDS_UNSETTLED}{room}")];
+            let kept: Option<String> = tx.conn().query_row(sql, key, |r| r.get(0)).optional()?;
+            Ok(kept.as_deref().map(serde_json::from_str).transpose()?)
+        })
+    }
+
+    /// Keeps `ids` as what [`Self::friends_unsettled`] gives for `room`.
+    pub fn keep_friends_unsettled(&self, room: &str, ids: &[(String, bool)]) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1",
+                params![
+                    format!("{FRIENDS_UNSETTLED}{room}"),
+                    serde_json::to_string(ids)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// A silent turn completed successfully, but did not answer earlier messages.
     pub fn mark_unanswered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
@@ -341,6 +466,126 @@ impl ArcStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_had_read_its_message_and_those_that_joined_it_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        hear(&store, "k1", "c1", json!(41));
+        hear(&store, "k2", "c1", json!(null));
+        hear(&store, "k3", "c1", json!("m3"));
+        hear(&store, "k4", "c1", json!("m4"));
+        store.join_turn("k1", "k2", 5).unwrap();
+        store.join_turn("k1", "k3", 9).unwrap();
+        store.join_turn("other", "k4", 5).unwrap();
+        assert_eq!(store.read_by_turn("k1", 9).unwrap(), ["41", "k2"]);
+        assert_eq!(store.read_by_turn("k1", 10).unwrap(), ["41", "k2", "m3"]);
+        assert_eq!(store.read_by_turn("owed:7:k1", 10).unwrap(), ["41"]);
+    }
+
+    #[test]
+    fn what_a_chat_read_is_what_a_turn_that_finished_or_saved_a_step_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, chat) in [
+            ("waited", "c1"),
+            ("answered", "c1"),
+            ("joined", "c1"),
+            ("failed-late", "c1"),
+            ("failed-at-once", "c1"),
+            ("invalid-at-once", "c1"),
+            ("stranger", "c1"),
+            ("answered-elsewhere", "c1"),
+            ("handed-back", "c1"),
+            ("back:handed-back", "c1"),
+            ("never-ran", "c1"),
+            ("other-chat", "c2"),
+            ("waits", "c1"),
+        ] {
+            let id = key.strip_prefix("back:").unwrap_or(key);
+            hear(&store, key, chat, json!(format!("id-{id}")));
+        }
+        let waited = store.wait_together("answered", &["waited"], 1).unwrap();
+        assert_eq!(waited, ["waited"]);
+        store.join_turn("answered", "joined", 1).unwrap();
+        for key in [
+            "answered",
+            "failed-late",
+            "failed-at-once",
+            "invalid-at-once",
+            "stranger",
+            "handed-back",
+            "other-chat",
+        ] {
+            store.begin_turn(key, 1, 1).unwrap();
+        }
+        store.note_turn_step("failed-late").unwrap();
+        for key in ["failed-late", "failed-at-once"] {
+            let over = store.fail_turn(key, "it broke", 0).unwrap();
+            assert_eq!(over, crate::TurnStatus::Abandoned);
+        }
+        store.note_turn_error("invalid-at-once", "no").unwrap();
+        store.hold_stranger("stranger", &json!({}), 1).unwrap();
+        for key in [
+            "answered",
+            "joined",
+            "invalid-at-once",
+            "stranger",
+            "answered-elsewhere",
+            "handed-back",
+            "other-chat",
+        ] {
+            store.complete_turn(key).unwrap();
+        }
+        store.begin_turn("never-ran", 0, 1).unwrap();
+        let read = |most| store.read_in_chat("chat", "c1", most).unwrap();
+        let mut over = vec!["id-waited", "id-answered", "id-joined", "id-failed-late"];
+        assert_eq!(read(99), over);
+        assert_eq!(read(1), ["id-failed-late"]);
+        store.begin_turn("back:handed-back", 1, 1).unwrap();
+        assert_eq!(read(99), over);
+        store.complete_turn("back:handed-back").unwrap();
+        over.push("id-handed-back");
+        assert_eq!(read(99), over);
+    }
+
+    #[test]
+    fn what_friends_has_unsettled_is_kept_for_each_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(store.friends_unsettled("sam").unwrap(), None);
+        let one = |id: &str| vec![(id.to_string(), true)];
+        store.keep_friends_unsettled("sam", &one("m1")).unwrap();
+        store.keep_friends_unsettled("sam", &[]).unwrap();
+        store.keep_friends_unsettled("jo", &one("m2")).unwrap();
+        assert_eq!(store.friends_unsettled("sam").unwrap(), Some(vec![]));
+        let jo = store.friends_unsettled("jo").unwrap();
+        assert_eq!(jo, Some(one("m2")));
+    }
+
+    fn hear(store: &ArcStore, key: &str, chat: &str, id: serde_json::Value) {
+        let payload = json!({"message": "hi", "params": {"conversation_id": chat,
+            "transport_meta": {"message_id": id}}});
+        let event = InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+    }
+
+    #[test]
+    fn a_message_that_joins_its_turn_again_keeps_when_it_first_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), None);
+        store.join_turn("turn", "m1", 5).unwrap();
+        store.join_turn("turn", "m1", 9).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(5));
+        store.leave_turn("turn", "m1").unwrap();
+        store.join_turn("turn", "m1", 9).unwrap();
+        assert_eq!(store.joined_at("turn", "m1").unwrap(), Some(9));
+    }
     use crate::journals::InboundEvent;
     use rusqlite::StatementStatus;
     use serde_json::json;

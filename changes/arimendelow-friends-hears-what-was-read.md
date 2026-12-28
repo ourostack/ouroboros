@@ -1,0 +1,1 @@
+After a restart or an approval, the agent no longer thinks it owes a reply to a message it already answered, or that it answered one it hadn't read. This needs `@ouro.bot/friends` 0.1.0-alpha.66 or later.

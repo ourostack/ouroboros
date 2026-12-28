@@ -216,8 +216,13 @@ pub(crate) enum Found {
     Reply(String),
     /// A call that waits for a person's approval.
     Approval(Box<ApprovalCheckpoint>),
-    /// Steps from `start` on. `ask` is the message that has the agent go on from them.
-    Steps { start: usize, ask: String },
+    /// Steps from `start` on. `ask` is the message that has the agent go on from them, and
+    /// `repeats` whether it holds the message the turn answers.
+    Steps {
+        start: usize,
+        ask: String,
+        repeats: bool,
+    },
 }
 
 /// What turn `key` was handed that the host still leaves to it, as it read it.
@@ -310,10 +315,15 @@ pub(crate) fn find(
         ask = format!("{ask}\n\n{}", relay::SEEN_TO);
     }
     // Other turns ran in this conversation since: say which message this is about.
-    if history[end..].iter().any(|m| m.role == Role::User) {
+    let repeats = history[end..].iter().any(|m| m.role == Role::User);
+    if repeats {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
-    Ok(Found::Steps { start, ask })
+    Ok(Found::Steps {
+        start,
+        ask,
+        repeats,
+    })
 }
 
 #[cfg(test)]
@@ -602,7 +612,7 @@ mod tests {
         ];
         assert!(matches!(
             found(&store, &mut history),
-            Found::Steps { start: 1, ask } if ask.ends_with("The message you were answering:\nbook it")
+            Found::Steps { start: 1, ask, repeats: true } if ask.ends_with("The message you were answering:\nbook it")
         ));
         assert_eq!(history[3].content.len(), 1, "its call is answered in place");
         assert_eq!(history.len(), 6);

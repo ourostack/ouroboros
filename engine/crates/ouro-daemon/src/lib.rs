@@ -962,6 +962,7 @@ pub struct Daemon {
     mcp_tools: Arc<McpClientTools>,
     /// The agent's last word in each room, as the `friends` server was told.
     last_words: friends_living::LastWords,
+    unsettled: friends_living::Unsettled,
     /// Optional caller-supplied override replacing the full built-in toolset (e.g. unit tests).
     custom_tools: Option<Arc<dyn ToolExecutor>>,
     /// Extra tool executors (such as MCP client tools) composed alongside built-in tools.
@@ -2367,6 +2368,7 @@ impl Daemon {
             credentials,
             mcp_tools,
             last_words: friends_living::LastWords::default(),
+            unsettled: friends_living::Unsettled::default(),
             custom_tools: None,
             extra_tools: Vec::new(),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
@@ -5842,25 +5844,38 @@ impl Daemon {
             })
         });
         let now_ms = self.clock.now_ms();
-        self.observe(friends_living::inbound_observation(
-            req,
-            said,
-            last_word.as_deref(),
-            now_ms,
-        ));
+        let told = friends_living::inbound_observation(req, said, last_word.as_deref(), now_ms);
+        self.observe(req, told);
     }
 
-    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`.
+    /// Notes that the turn `req` read the messages `ids` of its room, so what the agent next writes
+    /// there says so.
+    pub(crate) fn note_read(&self, req: &TurnRequest, ids: &[String]) {
+        if let Some(room) = friends_living::room_of(req) {
+            let arc = self.arc_store().ok();
+            self.unsettled.mark_read(arc.as_ref(), &room, ids);
+        }
+    }
+
+    /// The messages turn `key` had read when it wrote `said`: without a time, those it opened with.
+    pub(crate) fn read_by(&self, key: &str, said: &ouro_sense_host::host::Said) -> Vec<String> {
+        let by = said.at_ms.unwrap_or_default();
+        let read = self.arc_store().map(|arc| arc.read_by_turn(key, by));
+        read.ok().and_then(|read| read.ok()).unwrap_or_default()
+    }
+
+    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`, and
+    /// which messages it had `read`, when that isn't all that friends was told of so far.
     pub fn observe_wrote(
         &self,
         req: &TurnRequest,
         said: &ouro_sense_host::host::Said,
         reply_to: Option<&str>,
+        read: Option<&[String]>,
     ) {
         let now_ms = self.clock.now_ms();
-        self.observe(friends_living::wrote_observation(
-            req, said, reply_to, now_ms,
-        ));
+        let told = friends_living::wrote_observation(req, said, reply_to, read, now_ms);
+        self.observe(req, told);
     }
 
     /// Tells friends what a sense turn that didn't finish had `delivered` in its room, less what
@@ -5872,9 +5887,8 @@ impl Daemon {
         told: &friends_living::ToldSoFar,
     ) {
         let now_ms = self.clock.now_ms();
-        self.observe(friends_living::sent_observation(
-            req, delivered, told, now_ms,
-        ));
+        let sent = friends_living::sent_observation(req, delivered, told, now_ms);
+        self.observe(req, sent);
     }
 
     /// Has the sense host's listener tell friends which of the messages the turn answering `key`
@@ -5886,7 +5900,7 @@ impl Daemon {
         key: &str,
         delivered: &[Delivered],
         wrote: &Cell<usize>,
-        earlier: bool,
+        earlier: Option<&str>,
     ) -> Option<std::sync::mpsc::Receiver<()>> {
         let host = self.sense_host()?;
         let new = friends_living::to_room(req, delivered).skip(wrote.get());
@@ -5906,7 +5920,7 @@ impl Daemon {
         report: &TurnReport,
         told: &friends_living::ToldSoFar,
     ) {
-        self.observe(friends_living::outbound_observation(
+        let answer = friends_living::outbound_observation(
             req,
             &report.status,
             &report.text,
@@ -5914,17 +5928,39 @@ impl Daemon {
             report.rest.as_ref(),
             told,
             self.clock.now_ms(),
-        ));
+        );
+        self.observe(req, answer);
     }
 
-    /// Best effort: a friends server that is down or refuses never fails a turn.
-    fn observe(&self, args: Option<Value>) {
-        if let Some(args) = args {
-            let _ = self
-                .mcp_tools
-                .call(friends_living::FRIENDS_SERVER, "observe", args.clone());
-            self.last_words.note(&args, self.clock.now_ms());
+    /// Tells friends `args` about the room of `req`, with what the agent had read when it wrote.
+    /// Best effort: a friends server that is down or refuses never fails a turn, and hears what was
+    /// read with the next thing the agent writes there.
+    fn observe(&self, req: &TurnRequest, args: Option<Value>) {
+        let friends = friends_living::FRIENDS_SERVER;
+        let Some(mut args) = args.filter(|_| self.mcp_tools.has_server(friends)) else {
+            return;
+        };
+        let Some(room) = friends_living::room_of(req) else {
+            return;
+        };
+        let arc = self.arc_store().ok();
+        let told = self.unsettled.hear(arc.as_ref(), &room, &args, |arc| {
+            let reply = req.reply_to.as_ref()?;
+            let transport = req.transport.as_deref().unwrap_or(&reply.sense);
+            let most = friends_living::FRIENDS_KEEPS;
+            arc.read_in_chat(transport, &reply.conversation_id, most)
+                .ok()
+        });
+        // What the busy turn has read is not a side turn's to settle.
+        let told = if req.beside.is_some() { vec![] } else { told };
+        let running = self.mcp_tools.friends_version(friends);
+        let lists = friends_living::takes_read(running.as_ref());
+        let read = friends_living::list_read(&mut args, told, lists);
+        let heard = self.mcp_tools.call(friends, "observe", args.clone());
+        if matches!(heard, Some(Ok(_))) {
+            self.unsettled.settle(arc.as_ref(), &room, &read);
         }
+        self.last_words.note(&args, self.clock.now_ms());
     }
 
     /// For the owner's turns: the chats that have owed an answer for more than ten minutes
@@ -6602,9 +6638,17 @@ impl Daemon {
                 }
             }
         }
+        let mut shown_owed = true;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
-            Found::Steps { start, ask } => Some((start, ask)),
+            Found::Steps {
+                start,
+                ask,
+                repeats,
+            } => {
+                shown_owed = repeats;
+                Some((start, ask))
+            }
             Found::Reply(text) => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
@@ -6633,7 +6677,7 @@ impl Daemon {
         let wrote = Cell::new(0);
         if let Some((start, _)) = &cut_off
             && let Some(told) =
-                self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, true)
+                self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, Some(key))
         {
             let _ = told.recv();
         }
@@ -6956,10 +7000,10 @@ impl Daemon {
                     );
                 }
                 if let Some(host) = self.sense_host() {
-                    host.turn_saved(key);
+                    host.turn_saved(key, shown_owed);
                 }
                 let turn = history.get(mine..).unwrap_or_default();
-                self.tell_wrote(req, key, &sent_in(turn), &wrote, false);
+                self.tell_wrote(req, key, &sent_in(turn), &wrote, None);
                 self.view(req, &shared.arc, &req.session)
                     .for_board(req)
                     .saved(self.clock.now_ms());
@@ -7025,6 +7069,9 @@ impl Daemon {
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
+        if let Some(host) = self.sense_host() {
+            host.turn_saved(key, shown_owed);
+        }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
             .saved(self.clock.now_ms());
@@ -7584,13 +7631,14 @@ impl Daemon {
                 Some(cp) => resume::with_cut_step(&history[opened..], cp),
                 None => history[opened..].to_vec(),
             };
-            self.tell_wrote(req, key, &deliveries(&steps), &wrote, true);
+            let by = original_key.as_deref().unwrap_or(key);
+            self.tell_wrote(req, key, &deliveries(&steps), &wrote, Some(by));
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
-                host.turn_saved(key);
+                host.turn_saved(key, false);
                 let turn = history.get(opened..).unwrap_or_default();
-                self.tell_wrote(req, key, &deliveries(turn), &wrote, false);
+                self.tell_wrote(req, key, &deliveries(turn), &wrote, None);
             }
         };
         let observer = TurnObserver {
@@ -7675,6 +7723,9 @@ impl Daemon {
                 };
             }
         };
+        if let Some((host, key)) = &answering {
+            host.turn_saved(key, false);
+        }
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();

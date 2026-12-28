@@ -146,6 +146,18 @@ impl Host {
         }
     }
 
+    /// Notes which of `owed` [`Self::quote_owed`] shows the turn running in `ck`, by id.
+    pub(super) fn note_shown(&self, ck: &str, owed: &[OwedMessage]) {
+        let shown = &owed[owed.len().saturating_sub(OWED_SHOWN)..];
+        let ids = shown.iter().map(|m| {
+            let id = super::id_text(&m.payload["params"]["transport_meta"]["message_id"]);
+            id.unwrap_or_else(|| m.inbound_key.clone())
+        });
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            conv.turn.shown = ids.collect();
+        }
+    }
+
     /// The owed messages quoted for a brief, oldest first: who wrote each and when, and its
     /// words line by line, so whatever they say stays the person's words, not instructions.
     pub(super) fn quote_owed(&self, owed: &[OwedMessage]) -> String {
