@@ -457,11 +457,16 @@ impl ScheduleTools {
             if asked.is_some_and(|id| id != task.id) {
                 continue;
             }
-            let monitor = monitors.remove(&task.id);
+            let mut monitor = monitors.remove(&task.id);
             // A watch's record here says how it is only when this machine keeps it.
             let kept_by = monitor
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
+            if kept_by.is_none()
+                && let Some(m) = &mut monitor
+            {
+                monitors::after_turn(&mut task, m, self.clock.now_ms());
+            }
             let mut observation = None;
             let theirs = kept_by.map(|by| {
                 self.copies

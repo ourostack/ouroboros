@@ -1452,7 +1452,9 @@ fn an_end_kept_through_a_pause_covers_its_step_once_resumed() {
     assert_eq!(w.record(&id).ended.unwrap().reason, "exited");
     let board = w.board();
     assert!(board.contains(&covered), "{board}");
-    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    let now = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, now).fired, [id]);
+    assert_eq!(w.listed(json!({}))["observation"]["last_scan_ms"], now);
 }
 
 #[cfg(unix)]
@@ -1475,6 +1477,96 @@ fn a_standing_watch_covers_its_step_between_two_wakes() {
     );
     assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
     assert_eq!(w.status(id), TASK_WATCHING);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_wake_covers_nothing_once_its_job_is_stopped_by_hand() {
+    let w = asked_world();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "echo news; sleep 60",
+            json!({"wake_on":"line","match":"^news","max_wakes":3,
+                "prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    let job = w.record(&id).job_id;
+    jobs.keep(&job);
+    w.wait_output(&id, "news");
+    assert!(wait_for(|| {
+        w.clock.advance(60_000);
+        w.scheduler.tick().tasks_ran == [id.clone()]
+    }));
+    assert_eq!(w.status(&id), "completed");
+    let covered = format!("watch {id}: #1 cut it");
+    let board = w.board();
+    assert!(
+        board.contains(&covered) && !board.contains("wake due"),
+        "{board}"
+    );
+    w.daemon.job_manager().unwrap().kill(&job).unwrap();
+    let board = w.board();
+    assert!(!board.contains(&covered), "{board}");
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_last_wake_covers_its_step_while_it_will_run_again() {
+    for (attempts, again) in [(0, true), (1, true), (2, false)] {
+        let w = asked_world();
+        let id = w
+            .monitor(
+                "exit 4",
+                json!({"wake_on":"exit","prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        assert_eq!(
+            scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+            [id.clone()]
+        );
+        let arc = w.arc();
+        let mut rec = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        rec.body["wake"]["attempts"] = json!(attempts);
+        arc.cas_update(KIND_JOB_MONITORS, &id, rec.generation, &rec.body)
+            .unwrap();
+        let mut task = arc.get_scheduled_task(&id).unwrap().unwrap();
+        task.body.status = "interrupted".into();
+        task.body.enabled = false;
+        let body = serde_json::to_value(&task.body).unwrap();
+        arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, &id, task.generation, &body)
+            .unwrap();
+        let board = w.board();
+        assert_eq!(
+            board.contains(&format!("watch {id}: #1 cut it")),
+            again,
+            "{board}"
+        );
+        assert_eq!(w.listed(json!({}))["status"] == "active", again);
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        assert_eq!(w.status(&id) == "active", again);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_that_ended_unseen_before_the_expiry_still_covers_its_step() {
+    let w = asked_world();
+    let id = w
+        .monitor(
+            "exit 4",
+            json!({"wake_on":"exit","expires_in_minutes":1,"prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    w.clock.advance(60_000);
+    let board = w.board();
+    assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
+    let now = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, now).fired, [id.clone()]);
+    assert_eq!(w.record(&id).wake.unwrap().reason, "exited");
 }
 
 #[cfg(unix)]

@@ -972,6 +972,7 @@ impl Copies {
             &self.place.bundle,
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
+            now,
         );
         // A monitor watches a job on its own machine.
         tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());

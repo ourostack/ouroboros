@@ -393,6 +393,12 @@ impl View<'_> {
         for r in self.arc.list(KIND_JOB_MONITORS)? {
             watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
         }
+        for t in &mut tasks {
+            if let Some(m) = watches.get_mut(&t.id) {
+                monitors::after_turn(t, m, now_ms);
+            }
+        }
+        let groups = ouro_hands::jobs::JobGroups::default();
         let tasks_by_id: HashMap<_, _> = tasks.iter().map(|t| (&t.id, t)).collect();
         let mut steps = HashMap::new();
         for ask in &mut board.asked {
@@ -430,8 +436,13 @@ impl View<'_> {
             if t.status == TASK_PAUSED && watch.is_some_and(ours) {
                 board.paused_watches.push((t.id.clone(), t.prompt.clone()));
             }
-            let over =
-                |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
+            let over = |m: &JobMonitor| {
+                !ours(m)
+                    || (now_ms >= m.expires_at_ms && {
+                        let seen = monitors::Observation::here(self.arc, &groups, &t.id, m);
+                        monitors::deadline(m, seen).is_some()
+                    })
+            };
             monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
         });
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
@@ -460,7 +471,6 @@ impl View<'_> {
                 }
             }
         }
-        let groups = ouro_hands::jobs::JobGroups::default();
         let line = |what: String, obs: monitors::Observation, standing: bool| WatchLine {
             what,
             observation: if obs.wake_due() {
@@ -489,9 +499,7 @@ impl View<'_> {
                 let now = match task.status.as_str() {
                     "active" => "wake queued; ",
                     "running" => "wake running; ",
-                    TASK_WATCHING => "wake due; ",
-                    // The wake's turn has ended.
-                    _ => "",
+                    _ => "wake due; ",
                 };
                 if let Some(rest) = watch.observation.strip_prefix("wake due; ") {
                     watch.observation = format!("{now}{rest}");

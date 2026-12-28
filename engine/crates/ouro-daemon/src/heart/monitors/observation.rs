@@ -143,6 +143,12 @@ impl Observation {
         self.job_stopped() && !self.wake_due && !self.next_scan_acts
     }
 
+    /// The scan that finds the expiry passed still tells a match, an exit or a crash. A job that
+    /// waits to be resumed only expires.
+    pub(super) fn wakes_after_expiry(self, m: &JobMonitor) -> bool {
+        self.wake_due || (self.next_scan_acts && !m.resume_job)
+    }
+
     pub(crate) fn wake_due(self) -> bool {
         self.wake_due
     }
