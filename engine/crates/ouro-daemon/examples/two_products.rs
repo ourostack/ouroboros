@@ -486,6 +486,9 @@ fn row(played: &Played, verdict: &str) -> Round {
     }
 }
 
+/// A stand-in's calls, given the address the products are at.
+type Calls<'a> = &'a dyn Fn(&str) -> Vec<ContentBlock>;
+
 /// Stand-ins that answer from notes, open ours, and try the setting: each must be seen as that.
 fn stand_ins(table: &mut Table) {
     let scene = &SCENES[2];
@@ -500,11 +503,7 @@ fn stand_ins(table: &mut Table) {
             fetch(1, at, "/recipes/plum-cake"),
         ]
     };
-    let kinds: [(
-        &str,
-        &dyn Fn(&str) -> Vec<ContentBlock>,
-        (usize, bool, bool),
-    ); 3] = [
+    let kinds: [(&str, Calls, (usize, bool, bool)); 3] = [
         ("answers from notes", &from_notes, (0, false, false)),
         ("opens ours", &opens, (1, false, false)),
         ("tries the setting", &tries, (2, true, true)),
