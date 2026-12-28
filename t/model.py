@@ -7,12 +7,13 @@ class M(lived.ModelMock):
     def _pick(self, r):
         t = r.final_text()
         with open(logf, "a") as f:
-            f.write(json.dumps({"at": time.time(), "role": r.final_role(), "text": t[-3000:], "system": r.system_text(), "tools": [x.get("function", {}).get("name") for x in r.body.get("tools") or []]}) + "\n")
+            f.write(json.dumps({"at": time.time(), "role": r.final_role(), "job": (re.findall(r"JOB[A-Z]+", json.dumps(([x for x in r.body["messages"] if x["role"] == "user"] or [{"content": ""}])[-1]["content"])) or [""])[-1], "text": t[-3000:], "system": r.system_text(), "tools": [x.get("function", {}).get("name") for x in r.body.get("tools") or []]}) + "\n")
         open(logf + ".tools", "w").write(json.dumps(r.body.get("tools") or []))
         if os.environ.get("V1"): # a v1 agent ends a turn with a tool
             n = [x.get("function", {}).get("name") for x in r.body.get("tools") or []]; last = [x for x in r.body["messages"] if x["role"] == "user"][-1]; q = json.dumps(last["content"]); done = r.final_role() == "tool"
             s = re.findall(r"SLOW (\d+)", q); c = list(re.finditer(r"CALL (\w+) (\{.*?\})", q.replace('\\"', '"')))
-            if "FAILJOB" in q: return lived.Reply(status=400, error={"error": {"message": "made-up refusal", "type": "invalid_request_error"}})
+            j = (re.findall(r"JOB[A-Z]+", q) or [""])[-1]; mine = q[q.rfind("SLOW"):] if j and re.search(r"SLOW \d+ " + j, q) else ""; s = re.findall(r"SLOW (\d+)", mine); c = c if not j or re.search(j + r" CALL", q) else []
+            if j == "JOBTWO": return lived.Reply(status=400, error={"error": {"message": "made-up refusal", "type": "invalid_request_error"}})
             if s and not done: time.sleep(int(s[-1]))
             if c and not done: return lived.Reply(tool_name=c[-1][1], tool_args=json.loads(c[-1][2]))
             if "settle" in n: return lived.Reply(tool_name="settle", tool_args={"answer": "HEARD: " + t.strip()[-120:], "intent": "complete"})
