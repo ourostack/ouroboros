@@ -797,7 +797,10 @@ impl SenseHandler for FoundLater {
 /// turn had read, and not what the person has written since (ouroboros#4314).
 #[test]
 fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
-    for wrote_again in [false, true] {
+    let own = "side:imessage:imessage:q1";
+    // One that follows up adds when it began, and may start from what came back.
+    let again = "side:back:imessage:imessage:q1@1800000000000";
+    for (key, wrote_again) in [(own, false), (own, true), (again, true)] {
         let runner = FnRunner::new(|_, _| TurnReply::Silent);
         let rig = rig_with(runner.clone(), imessage);
         let phone = Arc::new(FoundLater::default());
@@ -809,7 +812,6 @@ fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
             assert!(rig.host.wait_idle(T));
         };
         write("q1", "m1", "When?");
-        let key = "side:imessage:imessage:q1";
         let sent = rig.host.send_proactive("imessage", "room", ANSWER, key);
         assert!(sent.unwrap_err().contains("unconfirmed"));
         if wrote_again {
