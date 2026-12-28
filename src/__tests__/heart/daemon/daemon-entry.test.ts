@@ -198,13 +198,15 @@ vi.mock("../../../heart/daemon/daemon-tombstone", () => ({
   writeDaemonTombstone: writeDaemonTombstoneMock,
 }))
 
-const { createMcpStatusCanaryProbeMock } = vi.hoisted(() => ({
+const { createMcpStatusCanaryProbeMock, sensesSeenByProbe } = vi.hoisted(() => ({
   createMcpStatusCanaryProbeMock: vi.fn(),
+  sensesSeenByProbe: new Map<string, () => string>(),
 }))
 
 vi.mock("../../../heart/daemon/mcp-canary", () => ({
-  createMcpStatusCanaryProbe: (options: { agent: string; ignoreOverviewHealth?: boolean }) => {
+  createMcpStatusCanaryProbe: (options: { agent: string; ignoreOverviewHealth?: boolean }, senses: () => string) => {
     createMcpStatusCanaryProbeMock(options)
+    sensesSeenByProbe.set(options.agent, senses)
     return {
       name: `mcp-canary:${options.agent}`,
       check: async () => ({ ok: true }),
@@ -829,6 +831,17 @@ describe("daemon entrypoint", () => {
     expect(createMcpStatusCanaryProbeMock).toHaveBeenCalledWith(
       expect.objectContaining({ agent: "ouroboros", ignoreOverviewHealth: true }),
     )
+    await daemonOptions.healthMonitor.runChecks()
+    // One check per agent for the daemon's life, so what it remembers lasts from round to round.
+    expect(createMcpStatusCanaryProbeMock).toHaveBeenCalledTimes(2)
+    // Each is told how its own agent's senses are, so a change in them makes it ask again.
+    vi.mocked(daemonOptions.senseManager.listSenseRows).mockReturnValue([
+      { agent: "slugger", sense: "bluebubbles", enabled: true, status: "running" },
+      { agent: "slugger", sense: "teams", enabled: false, status: "running" },
+      { agent: "ouroboros", sense: "mail", enabled: true, status: "error" },
+    ])
+    expect(sensesSeenByProbe.get("slugger")!()).toBe("bluebubbles:running,teams:disabled")
+    expect(sensesSeenByProbe.get("ouroboros")!()).toBe("mail:error")
     await expect(daemonOptions.router.send({
       from: "slugger",
       to: "ouroboros",

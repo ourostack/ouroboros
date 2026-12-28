@@ -66,6 +66,49 @@ function writeWrapperScript(
   chmodSync(scriptPath, 0o755)
 }
 
+/**
+ * The unattended updater switches versions without touching `~/.ouro-cli/bin`, so each daemon that starts from an
+ * installed version puts that version's launcher there. The launcher runs older versions too, so a rollback needs nothing.
+ * Returns whether it replaced one. A daemon started from anywhere else, or a machine with no launcher, is left alone.
+ */
+export function refreshInstalledLauncher(options: { homeDir: string; runningFrom: string }): boolean {
+  const cliHome = path.join(options.homeDir, ".ouro-cli")
+  const launcherPath = path.join(cliHome, "bin", "ouro-launcher.js")
+  try {
+    const versions = fs.realpathSync(path.join(cliHome, "versions"))
+    if (!fs.realpathSync(options.runningFrom).startsWith(versions + path.sep)) return false
+    if (fs.readFileSync(launcherPath, "utf8") === OURO_RECOVERY_LAUNCHER_SCRIPT) return false
+  } catch {
+    return false
+  }
+  const next = `${launcherPath}.next-${process.pid}`
+  try {
+    fs.writeFileSync(next, OURO_RECOVERY_LAUNCHER_SCRIPT, { mode: 0o755 })
+    fs.renameSync(next, launcherPath)
+  } catch (error) {
+    try {
+      fs.unlinkSync(next)
+    } catch {
+      // It was never written, or something else has that name.
+    }
+    emitNervesEvent({
+      level: "warn",
+      component: "daemon",
+      event: "daemon.ouro_launcher_refresh_failed",
+      message: "could not replace the ouro launcher with this version's",
+      meta: { launcherPath, error: String(error) },
+    })
+    return false
+  }
+  emitNervesEvent({
+    component: "daemon",
+    event: "daemon.ouro_launcher_refreshed",
+    message: "replaced the ouro launcher with this version's",
+    meta: { launcherPath },
+  })
+  return true
+}
+
 function detectShellProfile(homeDir: string, shell: string | undefined, platform?: string): string | null {
   if (!shell) return null
   const base = path.basename(shell)

@@ -21,6 +21,7 @@ import type { DaemonSenseManagerLike, DaemonSenseRow } from "./sense-manager"
 import { getRuntimeMetadata } from "./runtime-metadata"
 import { detectRuntimeMode } from "./runtime-mode"
 import { applyPendingUpdates, registerUpdateHook } from "../versioning/update-hooks"
+import { refreshInstalledLauncher } from "../versioning/ouro-path-installer"
 import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getPackageVersion } from "../../mind/bundle-manifest"
@@ -1145,6 +1146,7 @@ export class OuroDaemon {
       throw new Error(`another daemon already answers on ${this.socketPath}; stop it with ouro stop, or start this one with its own --socket`)
     }
     const containerPolicy = readContainerRuntimePolicy()
+    if (containerPolicy?.updates !== "disabled") refreshInstalledLauncher({ homeDir: os.homedir(), runningFrom: __dirname })
     // Register update hooks and apply pending updates before starting agents
     registerUpdateHook(bundleMetaHook)
     registerUpdateHook(agentConfigV2Hook)
@@ -2634,8 +2636,21 @@ export class OuroDaemon {
     await this.processManager.startAgent(command.agent)
     const message = this.buildPrivateRuntimeWorkerWakeMessage(command, decision, externalEvent)
     if (this.processManager.dispatchToAgent) {
-      await this.processManager.dispatchToAgent(command.agent, message)
-      void this.retryFailedMessages(command.agent)
+      const finished = this.processManager.dispatchToAgent(command.agent, message)
+      // `ouro msg` has queued its message and ignores the result. Waiting for the turn would keep its whole process, over
+      // 100 MB, in memory beside the job it started.
+      if (command.kind === "private.wake" && command.triggerSource === "operator-cli") {
+        void finished.then(() => this.retryFailedMessages(command.agent), (error) => emitNervesEvent({
+          level: "warn",
+          component: "daemon",
+          event: "daemon.operator_message_turn_failed",
+          message: "the turn started for an ouro msg message failed",
+          meta: { agent: command.agent, error: String(error) },
+        }))
+      } else {
+        await finished
+        void this.retryFailedMessages(command.agent)
+      }
     } else this.processManager.sendToAgent?.(command.agent, message)
     return {
       ok: true,
