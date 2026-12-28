@@ -362,6 +362,15 @@ fn grade(
     model: &str,
     judge: &dyn ModelExecutor,
 ) -> Result<String, String> {
+    if scene.case == "filing"
+        && !world.evidence.iter().any(|v| {
+            v["reply"]
+                .as_str()
+                .is_some_and(|text| !is_silent_reply(text))
+        })
+    {
+        return Err("no filing reply; round unscored".into());
+    }
     if !observed(scene, world) {
         return Ok("missed effect".into());
     }
@@ -533,6 +542,13 @@ fn main() -> ExitCode {
                     let no = grade(scene, &bad, "synthetic", &ControlJudge(scene, "FAIL"))?;
                     if good.evidence.is_empty()
                         || bad.evidence.is_empty()
+                        || grade(
+                            scene,
+                            &World::default(),
+                            "synthetic",
+                            &ControlJudge(scene, "PASS"),
+                        )
+                        .is_ok()
                         || !good.events.is_empty()
                         || !bad.events.is_empty()
                         || !scene.axes.iter().all(|axis| {
