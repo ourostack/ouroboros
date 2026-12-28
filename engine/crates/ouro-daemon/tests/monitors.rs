@@ -1632,20 +1632,20 @@ fn a_line_one_run_prints_twice_wakes_twice_before_and_after_a_relaunch() {
 fn lines_a_lost_job_had_printed_are_read_before_it_is_started_again() {
     let w = world();
     let Some(id) = w.monitor(
-        "[ -f ran ] || { touch ran; head -c 9000000 /dev/zero | tr '\\0' x; echo; echo FOUND it; }; sleep 60",
-        json!({"wake_on": "line", "match": "^FOUND", "max_wakes": 2}),
+        "[ -f ran ] || { touch ran; echo FOUND one; head -c 9000000 /dev/zero | tr '\\0' x; echo; echo FOUND two; }; sleep 60",
+        json!({"wake_on": "line", "match": "^FOUND", "max_wakes": 1}),
     ) else {
         return;
     };
-    w.wait_output(&id, "FOUND it");
+    w.wait_output(&id, "FOUND two");
     lose_job(&w, &id);
-    // The first scan reads only part of the log, so the new job waits for the rest.
+    // The first scan reads only part of the log, so the wake and the new job wait for the rest.
     assert!(w.scheduler.tick().tasks_ran.is_empty());
     assert_eq!(w.record(&id).relaunches, 0);
     assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
     let monitor = w.record(&id);
     assert_eq!(monitor.relaunches, 1);
-    assert_eq!(monitor.wake.unwrap().lines, ["FOUND it"]);
+    assert_eq!(monitor.wake.unwrap().lines, ["FOUND one", "FOUND two"]);
     w.call("cancel_scheduled_task", json!({"id": id}));
     w.scheduler.tick();
 }
