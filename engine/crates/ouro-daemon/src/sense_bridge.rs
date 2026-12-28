@@ -357,12 +357,11 @@ impl DaemonTurnRunner {
                     told.push(id.clone());
                 }
             }
-            if read_ms.is_some() {
-                if let Some(id) = said.message_id.as_ref()
-                    && !read_ids.contains(id)
-                {
-                    read_ids.push(id.clone());
-                }
+            if read_ms.is_some()
+                && let Some(id) = said.message_id.as_ref()
+                && !read_ids.contains(id)
+            {
+                read_ids.push(id.clone());
             }
             last_read.clone_from(&said.message_id);
             inbound.push(said);
