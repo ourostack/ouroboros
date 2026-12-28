@@ -8,6 +8,7 @@ import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
 import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
 import { withCode } from "./tool-error-code";
+import { valueHider } from "./hidden-values";
 import { assertRelationshipToolOwner } from "./tool-arguments";
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice } from "./tool-limits";
 
@@ -242,13 +243,15 @@ export const shellToolDefinitions: ToolDefinition[] = [
       const baseTimeout = requestedTimeout > 0 ? requestedTimeout : configDefault
       const timeout = Math.min(baseTimeout, MAX_TIMEOUT)
       const home = shellHome(ctx)
+      const hider = valueHider(ctx)
       const raw = await new Promise<string>((resolve, reject) => {
         const finish: ShellCallback = (error, stdout, stderr) => {
           if (error) {
             // A failing command's output gets the same tail cap and saved file, and the agent sees all of it: how it ended,
             // what it printed and what it complained about. Node's own message keeps only stderr.
-            const out = tailWithNotice(stdout, home)
-            const err = tailWithNotice(stderr, home)
+            hider.reread()
+            const out = tailWithNotice(hider.hide(stdout), home)
+            const err = tailWithNotice(hider.hide(stderr), home)
             error.message = shellFailureText(error, timeout, out, err)
             emitNervesEvent({ level: "info", component: "tools", event: "tool.shell_failed", message: "a shell command failed; its exit, stdout and stderr go back to the agent", meta: { code: typeof error.code === "number" ? error.code : null, killed: Boolean(error.killed) } })
             reject(Object.assign(error, { stdout: out, stderr: err }))
@@ -260,7 +263,8 @@ export const shellToolDefinitions: ToolDefinition[] = [
         child.stdin?.end()
       })
 
-      const output = tailWithNotice(raw, home)
+      // Hidden before the output is cut and saved: a cut could split a key, and read_file opens the saved copy later.
+      const output = tailWithNotice(hider.reread().hide(raw), home)
       if (destructivePatterns.length > 0) {
         return `${output}\n\n--- destructive pattern detected: ${destructivePatterns.join(", ")} ---`
       }

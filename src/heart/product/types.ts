@@ -366,6 +366,20 @@ export interface ProductTools {
    * machine. Keep the words the same while that is the same: a call is refused when its tool changed after it was offered.
    */
   select?(input: ProductToolSelectionInput): readonly ToolDefinition[]
+  /**
+   * The saved keys and passwords that must never reach a conversation. Core hides each one in what any tool gives back, and in
+   * the copy `shell` saves of a long output, and puts `[hidden: <name>; read it into a variable]` there instead. The command
+   * itself still gets the real one. A value that could be an ordinary word (under 8 characters, or a word under 16) is hidden
+   * only right after a label such as `password=`. Asked before and after each call, so read them fresh each time. When this
+   * throws, the tool's whole output is held back, so return an empty list when nothing is saved yet.
+   */
+  hiddenValues?(input: { agentName: string; agentRoot: string }): readonly ProductHiddenValue[]
+}
+
+export interface ProductHiddenValue {
+  /** Which key it is, in words that help the agent find it, such as `Sonarr's API key`. The agent sees this. */
+  name: string
+  value: string
 }
 
 export interface ProductToolSelectionInput {
