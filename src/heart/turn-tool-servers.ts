@@ -22,6 +22,7 @@ function joinedTools(entry: McpServerView, offered: OfferedTools): string {
 export class TurnToolServers {
   private joined: McpServerView[] = []
   private readonly everJoined = new Set<string>()
+  private readonly firstCallTaken = new Set<string | undefined>()
 
   /**
    * `admits` says whether the turn may be offered a tool whose name fits. A server none of whose tools it may use is
@@ -64,6 +65,13 @@ export class TurnToolServers {
   /** Whether this server came up after the turn began. */
   joinedLate(server: string | undefined): boolean {
     return server !== undefined && this.everJoined.has(server)
+  }
+
+  /** True the first time only: once a server's first call has run, or has been given steps to run in, it has no more claim on the budget. */
+  takeFirstCall(server: string | undefined): boolean {
+    const first = !this.firstCallTaken.has(server)
+    this.firstCallTaken.add(server)
+    return first
   }
 
   /** The missing server that a tool of this name would come from, when the turn may use that tool. */
