@@ -398,12 +398,18 @@ impl Host {
             key: &errand.key(),
         };
         let runner = &self.inner.runner;
-        match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
-            Ok(()) => "said",
-            // It arrived, and only its record failed.
-            Err(_) if self.side_words(&errand.key()).is_some_and(|(at, _)| at) => "said",
-            Err(_) => "not delivered",
+        let sent = runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed);
+        let kept = self.inner.store.get_side_effect(&errand.key());
+        let receipt = kept.ok().flatten().and_then(|kept| kept.receipt);
+        // With a receipt it arrived, and only its record failed.
+        if sent.is_err() && receipt.is_none() {
+            return "not delivered";
         }
+        if let Some(to) = &request.reply_to {
+            let receipt = receipt.unwrap_or_default();
+            self.told_arrived(to, request.group.as_ref(), &text, &receipt);
+        }
+        "said"
     }
 
     /// Journals what `errand` took, to come in again once its side turn ends. Active until then,

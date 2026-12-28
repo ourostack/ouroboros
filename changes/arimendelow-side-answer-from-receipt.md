@@ -1,0 +1,1 @@
+An agent on ouro-v2 no longer counts a message as answered when its reply never reached the chat, for example because it was overtaken, refused or never confirmed. It is told it still owes that message an answer. Replies that did arrive are remembered with their time and message id.

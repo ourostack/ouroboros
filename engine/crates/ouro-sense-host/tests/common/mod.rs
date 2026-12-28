@@ -3,9 +3,12 @@ use ouro_core::exec::{CancelToken, Clock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::host::{Host, HostParts, Said};
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
-use ouro_sense_host::runner::{ApprovalDecision, FrictionNote, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::runner::{
+    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
+};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::sync::{Arc, Condvar, Mutex};
@@ -331,6 +334,8 @@ pub struct FnRunner {
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
+    /// The conversation and words of each answer the host said arrived.
+    pub arrived: Mutex<Vec<(String, Said)>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -344,6 +349,7 @@ impl FnRunner {
             resume: Box::new(|_| TurnReply::Silent),
             friction: Mutex::default(),
             left_out: Mutex::default(),
+            arrived: Mutex::default(),
             wrote: false.into(),
         })
     }
@@ -363,6 +369,10 @@ impl TurnRunner for FnRunner {
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
+    }
+    fn arrived(&self, to: &ReplyTo, _: Option<&GroupChat>, said: &Said) {
+        let told = (to.conversation_id.clone(), said.clone());
+        self.arrived.lock().unwrap().push(told);
     }
     fn left_out(
         &self,
