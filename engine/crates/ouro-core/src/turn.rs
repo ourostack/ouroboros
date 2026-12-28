@@ -5876,9 +5876,26 @@ struct DriveContext<'a, 'b, 'c> {
     suspended_successor_generation: Option<u64>,
 }
 
-/// Runs the turn's steps. When a second look fails or runs out of time or budget, the turn still
-/// ends the way it was about to: its reply goes out, or the `rest` that waited runs.
+/// Runs the turn's steps. A second look that added nothing leaves nothing in the history.
 fn drive(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    usage: &mut Usage,
+    dctx: &mut DriveContext<'_, '_, '_>,
+) -> Result<TurnOutcome, TurnError> {
+    let outcome = drive_to_end(deps, cfg, history, usage, dctx)?;
+    if let TurnOutcome::Completed { text, .. } = &outcome
+        && forget_quiet_look(history, text)
+    {
+        persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
+    }
+    Ok(outcome)
+}
+
+/// When a second look fails or runs out of time or budget, the turn still ends the way it was
+/// about to: its reply goes out, or the `rest` that waited runs.
+fn drive_to_end(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
@@ -6496,6 +6513,60 @@ fn last_look(history: &[Message], mut step: impl FnMut(usize, &Message)) -> Opti
     None
 }
 
+/// Takes a second look that came to nothing out of `history`, so the conversation reads as it would
+/// have without one. `reply` is what the turn ended with. False when the look stays: it wrote or
+/// did something, or shares its message with something else.
+fn forget_quiet_look(history: &mut Vec<Message>, reply: &str) -> bool {
+    let Some(look) = last_look(history, |_, _| ()) else {
+        return false;
+    };
+    let silent = |text: &str| text.trim().is_empty() || crate::is_silent_reply(text);
+    let is_result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+    let is_look = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN));
+    let is_line = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if crate::waiting::is_line(text));
+    let (before, after) = (&history[..look], &history[look + 1..]);
+    let blocks = &history[look].content;
+    if blocks.iter().all(is_look) {
+        let same = finished_reply(before)
+            .is_some_and(|said| said == reply || silent(&said) && silent(reply));
+        let quiet = |m: &Message| {
+            !m.proactive_outbound
+                && match m.role {
+                    Role::Assistant => (m.tool_uses().iter())
+                        .all(|(_, name, input)| *name == "rest" && only_ends(input)),
+                    _ => m.content.iter().all(is_result),
+                }
+        };
+        if !same || !after.iter().all(quiet) {
+            return false;
+        }
+        history.truncate(look);
+        return true;
+    }
+    // The look put a `rest` off, and the turn then ended with nothing but another.
+    let only_rests = |m: &Message| {
+        let asked = m.tool_uses();
+        silent(&m.text()) && asked.len() == 1 && asked[0].1 == "rest"
+    };
+    let [asked, result] = after else {
+        return false;
+    };
+    let put_off = before.last().is_some_and(only_rests)
+        && blocks.iter().all(|b| is_result(b) || is_line(b))
+        && only_rests(asked)
+        && result.content.iter().all(is_result);
+    if put_off {
+        history.drain(look - 1..=look);
+    }
+    put_off
+}
+
+/// Whether a `rest` with this input only ends the turn, and does nothing else, such as react.
+fn only_ends(input: &serde_json::Value) -> bool {
+    let keys = input.as_object();
+    keys.is_none_or(|input| input.keys().all(|key| key == "reason"))
+}
+
 /// The input of the `rest` that the second look `history` still answers put off.
 fn put_off_rest(history: &[Message]) -> Option<serde_json::Value> {
     let look = last_look(history, |_, _| ())?;
@@ -7017,8 +7088,7 @@ fn process_calls(
             }
             // The turn ends with the reply it already wrote, so there is no rest to record, unless
             // this one also does something, such as react.
-            let only_ends = |input: &serde_json::Map<_, _>| input.keys().all(|k| k == "reason");
-            if replied && calls[i].input.as_object().is_none_or(only_ends) {
+            if replied && only_ends(&calls[i].input) {
                 results.push(ContentBlock::tool_result(
                     &calls[i].id,
                     "Your reply goes out.",
