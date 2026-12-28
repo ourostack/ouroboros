@@ -2777,6 +2777,15 @@ describe("runAgent tool loop guard", () => {
         const stagnatedAtCeiling = await run(vi.fn().mockRejectedValue(new Error("boom")))
         expect(stagnatedAtCeiling.outcome).toBe("settled")
         expect(stagnatedAtCeiling.endedAtStepLimitWithProgress).toBeUndefined()
+
+        // Hard ceiling hit WITH recent progress, on a closing call that was turned down: eligible!
+        mockCreate.mockReset()
+        for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`shut_${i}`, `v${i}`))
+        mockCreate.mockReturnValueOnce(restCall("not offered here"))
+        mockCreate.mockReturnValueOnce(settleCall("ceiling report"))
+        const turnedDown = await run(vi.fn().mockResolvedValue("ok"))
+        expect(turnedDown.outcome).toBe("settled")
+        expect(turnedDown.endedAtStepLimitWithProgress).toBe(true)
       } finally {
         resetConfigCache()
       }

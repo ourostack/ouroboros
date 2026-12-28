@@ -2138,6 +2138,7 @@ async function runCountedTurn(
   let lastProgressIteration = 0;
   let lastLoopGuardIteration = 0;
   const progressedRecently = (): boolean => lastProgressIteration > 0 && lastProgressIteration >= providerIterations - STEP_BUDGET_EXTENSION
+  const stoppedWhileProgressing = (): boolean => stepBudget >= stepBudgetCeiling && progressedRecently() && lastLoopGuardIteration < lastProgressIteration
   let stepReportIteration: number | null = null;
   let stepBudgetExhaustedWithProgress = false;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
@@ -2177,7 +2178,7 @@ async function runCountedTurn(
   const dispatchedRequiredToolCalls = new Set<string>();
   const closesTurn = (calls: readonly { name: string }[]): boolean => calls.length === 1 && (calls[0].name === "settle" || calls[0].name === "rest")
   const isClosing = (assistant: OpenAI.ChatCompletionAssistantMessageParam): boolean =>
-    closesTurn((assistant.tool_calls ?? []).map((call) => ({ name: call.type === "function" ? call.function.name : "" })))
+    closesTurn((assistant.tool_calls ?? []).map((call) => (call as OpenAI.ChatCompletionMessageFunctionToolCall).function))
   let lastReportsTurnedDown = 0
   /** Closes every tool but the one that reports, from the next step on. */
   const startLastReport = (): void => {
@@ -2185,7 +2186,7 @@ async function runCountedTurn(
     if (!tool) throw new Error(`provider iteration limit exhausted at response ${providerIterations} with no way to report`)
     stepReportIteration = providerIterations + 1
     stepReportTool = tool
-    stepBudgetExhaustedWithProgress = stepBudget >= stepBudgetCeiling && progressedRecently() && lastLoopGuardIteration < lastProgressIteration
+    stepBudgetExhaustedWithProgress = stoppedWhileProgressing()
     turnTally.stepBudgetExhausted()
     emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up at a closing call; requesting a ${tool}-only progress report`, meta: { stepBudget, providerIterations, progressedRecently: stepBudgetExhaustedWithProgress } })
   }
@@ -2842,9 +2843,7 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard()
         stepReportIteration = providerIterations + 1
         stepReportTool = wrapUpTool
-        stepBudgetExhaustedWithProgress = stepBudget >= stepBudgetCeiling
-          && progressedRecently()
-          && lastLoopGuardIteration < lastProgressIteration
+        stepBudgetExhaustedWithProgress = stoppedWhileProgressing()
         rejectAttempt(msg, [
           ...result.toolCalls.map((tc) => ({ role: "tool" as const, tool_call_id: tc.id, content: "not executed: the step budget for this turn is used up." })),
           { role: "user", content: wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION },
