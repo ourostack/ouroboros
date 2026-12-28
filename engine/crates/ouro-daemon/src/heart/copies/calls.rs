@@ -940,7 +940,8 @@ impl Copies {
             "once it hears of it on this version of Ouro or a newer one"
         };
         Ok(format!(
-            "{} The cancel is saved, and that machine stops the watch and its job {once}.",
+            "{} The cancel is saved, and that machine stops the watch and its job {once}. \
+             For matched lines you hadn't had, cancel it again after that.",
             watch.unconfirmed()
         ))
     }
@@ -962,7 +963,9 @@ impl Copies {
         } else {
             format!("`{id}` isn't on this machine, and {on}")
         };
-        let maybe = if watch.known {
+        let maybe = if watch.known && watch.runs == Some(false) {
+            "so any matched lines you hadn't had are still there"
+        } else if watch.known {
             "so its job may still be running there"
         } else {
             "so it may be there"
