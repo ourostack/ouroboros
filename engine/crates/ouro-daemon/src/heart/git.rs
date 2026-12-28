@@ -29,11 +29,21 @@ pub fn address(
 /// Runs `command` for at most `limit` and returns its stdout, or what went wrong. It ends early
 /// once `stop` is set, and is asked to end before it is killed, so git can take its locks away.
 pub fn run_until(
-    mut command: Command,
+    command: Command,
     stdin: Option<&str>,
     limit: Duration,
     stop: &AtomicBool,
 ) -> Result<String, String> {
+    bytes_until(command, stdin, limit, stop).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// `run_until`, with stdout as it came. As a string, what isn't UTF-8 in it is replaced.
+pub fn bytes_until(
+    mut command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let io = |e: std::io::Error| format!("{name}: {e}");
     ouro_core::exec::find_program(&mut command);
@@ -80,12 +90,13 @@ pub fn run_until(
         let mut bytes = Vec::new();
         let _ = file.seek(SeekFrom::Start(0));
         let _ = file.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     };
     if status.success() {
         return Ok(read(&mut out));
     }
     let said = read(&mut err);
+    let said = String::from_utf8_lossy(&said);
     let said = said.trim();
     Err(format!(
         "{name}: {}",

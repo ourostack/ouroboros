@@ -18,7 +18,7 @@ use std::{fs, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{address, git_in, run_until};
+use ouro_daemon::heart::git::{address, bytes_until, git_in, run_until};
 use serde_json::{Value, json};
 
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -168,6 +168,17 @@ impl Repo<'_> {
         limit: Duration,
         stop: &AtomicBool,
     ) -> Result<String, String> {
+        self.bytes(args, stdin, limit, stop)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn bytes(
+        &self,
+        args: &[&str],
+        stdin: Option<&str>,
+        limit: Duration,
+        stop: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("the daemon stopped before this was done".into());
         }
@@ -188,7 +199,7 @@ impl Repo<'_> {
         c.args(args);
         // What git says is read here, so it says it untranslated.
         c.env("LC_ALL", "C");
-        run_until(c, stdin, limit, stop)
+        bytes_until(c, stdin, limit, stop)
     }
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
@@ -840,7 +851,8 @@ impl Repo<'_> {
         Err(half_done(&unsure.join(", ")))
     }
 
-    /// Whether a file's text and the change from `old` to `target` merge without a conflict.
+    /// Whether a file's text and the change from `old` to `target` merge without a conflict. Yes
+    /// too when git can't merge them, as with a binary file: then nobody knows that they conflict.
     fn merges(&self, path: &str, old: &Entries, target: &Entries) -> Result<bool, String> {
         let (Some(old), Some(target)) = (old.get(path), target.get(path)) else {
             return Ok(false);
@@ -850,17 +862,20 @@ impl Repo<'_> {
         let has = self.git(&["hash-object", "-w", "--", path])?;
         let id = |entry: &str| entry.get(7..).unwrap_or_default().to_string();
         let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
-        let mut files = Vec::new();
+        let (mut files, mut texts) = (Vec::new(), Vec::new());
         for (name, id) in [("has", has), ("old", id(old)), ("target", id(target))] {
             let file = scratch.path().join(name);
-            let text = self.run(&["cat-file", "blob", &id], None, SHORT, self.stopped)?;
-            fs::write(&file, text).map_err(|e| e.to_string())?;
+            let text = self.bytes(&["cat-file", "blob", &id], None, SHORT, self.stopped)?;
+            fs::write(&file, &text).map_err(|e| e.to_string())?;
             files.push(file);
+            texts.push(text);
         }
-        let mut merge = vec!["merge-file", "-p", "-q"];
+        let mut merge = vec!["merge-file", "-q"];
         let names: Vec<_> = files.iter().map(|f| f.to_string_lossy()).collect();
         merge.extend(names.iter().map(AsRef::as_ref));
-        Ok(self.run(&merge, None, SHORT, self.stopped).is_ok())
+        // A conflict fails too, but only after git wrote it into the first file.
+        Ok(self.run(&merge, None, SHORT, self.stopped).is_ok()
+            || fs::read(&files[0]).map_err(|e| e.to_string())? == texts[0])
     }
 
     /// Moves the bundle from a half-replaced state to `goal`, while the branch is at `local`, or
@@ -1033,14 +1048,11 @@ impl Repo<'_> {
         let has = not_live_db(&file)
             .and_then(fs::read)
             .map_err(|e| format!("could not read {path}: {e}"))?;
-        // `run` replaces what isn't UTF-8, and the cut can be inside a character.
-        let has = String::from_utf8_lossy(&has);
-        let has = has.trim_end_matches(char::REPLACEMENT_CHARACTER);
         let ids: BTreeSet<&str> = known.iter().filter_map(|k| k.get(path)?.get(7..)).collect();
         for id in ids {
             let as_file = ["cat-file", "--filters", &format!("--path={path}"), id];
-            let whole = self.run(&as_file, None, SHORT, self.stopped)?;
-            if whole.starts_with(has) {
+            let whole = self.bytes(&as_file, None, SHORT, self.stopped)?;
+            if whole.starts_with(&has) {
                 return Ok(true);
             }
         }
@@ -1844,6 +1856,44 @@ exec cat
         );
         assert_eq!(w.sh("git -C remote.git show main:a.md"), "remote");
         assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+    }
+
+    /// A record both sides changed in the same place, with the remote's already staged. `old`,
+    /// `remote` and `daemon` are `printf` formats.
+    fn clashing_record(old: &str, remote: &str, daemon: &str) -> World {
+        let w = World::new();
+        w.sh(&format!(
+            r"cd other && mkdir arc && printf '{old}' > arc/x
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && printf '{remote}' > arc/x
+               git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo files $at $to $to > state/bundle-sync-interrupted
+               git read-tree $to && printf '{daemon}' > arc/x",
+        ));
+        w
+    }
+
+    #[test]
+    fn a_later_edit_that_is_not_utf_8_is_told_from_the_remotes() {
+        let w = clashing_record(r"caf\351\n", r"caf\350\n", r"caf\352\n");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git show main:arc/x | od -An -to1 | tr -d ' '"),
+            "143141146352012"
+        );
+    }
+
+    #[test]
+    fn a_binary_record_is_not_put_over_the_remotes() {
+        let w = clashing_record(r"old\0", r"remote\0", r"daemon\0");
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert!(!w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+        let kept = w.sh("cd twin.ouro && { cat arc/x; git show HEAD:arc/x; } | tr -d '\\0'");
+        assert!(kept.contains("daemon"), "{kept}");
     }
 
     /// A merge that stopped after `a.md`, a card save that committed, and what the daemon wrote.
