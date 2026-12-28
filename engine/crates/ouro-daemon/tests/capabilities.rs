@@ -1,4 +1,4 @@
-use ouro_core::policy::{PolicyDecision, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, PolicyDecision, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Effect, ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::credentials::{CredentialManager, MemoryVaultBackend, VaultSecretBackend};
@@ -569,6 +569,56 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
         .unwrap();
     assert_eq!(suspended_turn.status, "awaiting_approval");
     assert!(suspended_turn.approval.is_some());
+}
+
+/// The server would refuse a call that only a friend approved, so a friend's answer leaves the
+/// request for the owner.
+#[test]
+fn a_friend_cannot_use_up_an_approval_that_needs_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = base_bundle(
+        dir.path(),
+        json!({"mcpServers": {"payments": {
+            "command": current_exe(),
+            "args": helper_args("serve_fake_mcp_child"),
+            "requireApproval": true
+        }}}),
+    );
+    let d = Daemon::open(&root).unwrap();
+    // `ouro-v2 approvals` answers as `Own` unless it is told otherwise.
+    for owner in [Trust::Own, Trust::Family] {
+        let mut turn = TurnRequest::new(
+            &format!("chat:sam-{}", owner.as_str()),
+            "/tool mcp__payments__browser_tabs {}",
+        );
+        turn.trust = Trust::Friend;
+        let card = d
+            .run_turn(&turn, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        let mut answer = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Friend,
+        };
+        let friends = d.resume(&turn, &answer, &SyntheticModel);
+        assert!(friends.is_err(), "{friends:?}");
+
+        answer.actor_trust = owner;
+        turn.trust = owner;
+        let done = d.resume(&turn, &answer, &SyntheticModel).unwrap();
+        assert_eq!(done.status, "completed", "{owner:?}");
+        let sessions = root.join("state/sessions");
+        let ran = std::fs::read_dir(sessions)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter(|text| text.contains("tabs: [0]"))
+            .count();
+        assert_eq!(ran, if owner == Trust::Own { 1 } else { 2 });
+    }
 }
 
 fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {
