@@ -2509,6 +2509,8 @@ impl Host {
             }
         } else {
             let status = store.turn_attempt(turn_key).ok().flatten();
+            let unanswered = store.flag(&format!("unanswered:{turn_key}"));
+            let stopped = unanswered.unwrap_or(false);
             for steer in absorbed {
                 match status.as_ref().map(|turn| turn.status) {
                     // A bound of no attempts abandons it now.
@@ -2517,7 +2519,7 @@ impl Host {
                         let _ = store.fail_turn(&steer.key, why, 0);
                     }
                     // The person stopped it as it came to wait ([`Self::stop_waiting`]).
-                    Some(TurnStatus::Completed) => self.end_stopped(&steer.key),
+                    Some(TurnStatus::Completed) if stopped => self.end_stopped(&steer.key),
                     _ => {}
                 }
             }
@@ -2564,7 +2566,7 @@ impl Host {
                     convs.remove(ck);
                 }
             }
-            (absorbed, following, unseen, stopped)
+            (absorbed, following, unseen, stopped && !goes_on)
         };
         self.report_unseen(&unseen);
         (absorbed, following, stopped)
@@ -4036,20 +4038,16 @@ impl Host {
         }
     }
 
-    /// Ends the turn `key`, if it waits to be tried again, with the messages it had read: the
-    /// person stopped it. As with a turn cancelled while it ran, nobody is owed an answer. Says
-    /// whether it waited.
+    /// Ends the turn `key`, if it is still to run, with the messages it had read: the person stopped
+    /// it. As with a turn cancelled while it ran, nobody is owed an answer. Says whether it was.
+    /// The store decides, so a replay that is just being taken up finds it ended and never runs.
     fn stop_waiting(&self, key: &str) -> bool {
-        {
-            // Locked as in [`Self::claim_replays`], so a poll has either claimed it or never will.
-            let _active = lock(&self.inner.active_keys);
-            if self.inner.replays.booking(key).is_none() {
-                return false;
-            }
-            self.inner.replays.remove(key);
+        let waits = (self.inner.store.turn_attempt(key))
+            .is_ok_and(|turn| turn.is_some_and(|turn| turn.status == TurnStatus::Pending));
+        if waits {
+            self.end_stopped(key);
         }
-        self.end_stopped(key);
-        true
+        waits
     }
 
     /// Ends the turn `key`, which isn't running, and the messages it had read, owing nobody an
@@ -4058,7 +4056,6 @@ impl Host {
         let store = &self.inner.store;
         let read = store.joined_to(key).unwrap_or_default();
         for key in read.iter().map(String::as_str).chain([key]) {
-            self.inner.replays.remove(key);
             // Starting it clears why it failed, which would leave it owed.
             let ended = match store.begin_turn(key, u32::MAX, self.now()) {
                 Ok(TurnStart::Started { .. }) => store
@@ -4069,6 +4066,8 @@ impl Host {
             if let Err(e) = ended {
                 self.alert("turn_stop_unrecorded", key, &e.to_string());
             }
+            // Only now, so that a turn settling meanwhile sees that it waits or that it ended.
+            self.inner.replays.remove(key);
         }
     }
 

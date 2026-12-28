@@ -766,6 +766,18 @@ fn stopping_a_turn_whose_wait_is_over_but_has_not_started_ends_it() {
 }
 
 #[test]
+fn stopping_a_failed_turn_that_no_replay_is_booked_for_ends_it() {
+    let provider = Arc::new(Provider::default());
+    let (rig, _clock) = rig(provider.runner(), |c| c.outage_replay.backoff_ms = vec![]);
+    let (client, _rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    barge(&rig, &client, Some("m1"));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn stopping_a_turn_that_waits_ends_it_and_no_other() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
