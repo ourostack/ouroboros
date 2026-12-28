@@ -5398,6 +5398,7 @@ mod reading {
         };
         assert!(teams.sense.send_inbound(&next).unwrap().accepted);
         w.pass(MINUTE, &up);
+        assert!(first.host.wait_idle(Duration::from_secs(30)));
         assert_eq!(kind(&up), "steer_delivered");
         // Its machine goes to sleep: the note isn't left here, where no turn would read it.
         w.pass(5 * MINUTE, &[&second]);
@@ -5634,8 +5635,8 @@ mod only_one_has {
         let answered = |texts: usize| {
             for _ in 0..20 {
                 if sent.lock().unwrap().len() < texts {
-                    // The host asks every 2 real seconds whether it may answer, and two minutes
-                    // unasked on this clock would start its wait again.
+                    // The host asks only every 2 real seconds whether it may answer. Without a
+                    // real wait, all these passes can end before it asks again.
                     w.pass_for_chats(30 * SECOND, &up);
                 }
             }
