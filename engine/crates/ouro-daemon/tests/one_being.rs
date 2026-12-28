@@ -2977,12 +2977,25 @@ fn a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit() 
     let opening = |key: &str, text: &str, context: &str| {
         attach_turn_context(&Message::user_text(text), context).with_id(format!("turn:{key}"))
     };
+    let mut interrupted = opening(
+        "retry",
+        "check the time",
+        "chat: group\ntrust: Family\n- About Biscuit, Pat said: \"no calls after six\"",
+    );
+    interrupted
+        .content
+        .push(ContentBlock::text("[harness: now] private opening update"));
     let history = [
-        opening(
-            "retry",
-            "check the time",
-            "chat: group\ntrust: Family\n- About Biscuit, Pat said: \"no calls after six\"",
-        ),
+        interrupted,
+        Message::assistant(vec![ContentBlock::tool_use(
+            "first",
+            "sense_status",
+            json!({}),
+        )]),
+        Message::user(vec![
+            ContentBlock::tool_result("first", "saved result", false),
+            ContentBlock::text("[harness: now] private step update"),
+        ]),
         Message::assistant(vec![ContentBlock::tool_use("c", "sense_status", json!({}))]),
         opening(
             "later",
@@ -3003,11 +3016,15 @@ fn a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit() 
         .unwrap();
     let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
     assert!(
-        sent.contains("sense_status") && sent.contains("bring a map"),
+        sent.contains("sense_status")
+            && sent.contains("saved result")
+            && sent.contains("bring a map"),
         "{sent}"
     );
     assert!(!sent.contains("no calls after six"), "{sent}");
     assert!(!sent.contains("keep my job private"), "{sent}");
+    assert!(!sent.contains("private opening update"), "{sent}");
+    assert!(!sent.contains("private step update"), "{sent}");
 }
 
 #[test]
