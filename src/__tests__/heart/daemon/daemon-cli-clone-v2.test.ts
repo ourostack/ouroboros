@@ -24,11 +24,11 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], { cwd, stdio: "pipe" }).toString()
 }
 
-function publish(agentJson: object, meta: object = { engine: "rust-v2" }): void {
+function publish(agentJson: object, meta: object | null = { engine: "rust-v2" }): void {
   const source = path.join(home, "source")
   fs.mkdirSync(source)
   fs.writeFileSync(path.join(source, "agent.json"), JSON.stringify(agentJson))
-  fs.writeFileSync(path.join(source, "bundle-meta.json"), JSON.stringify(meta))
+  if (meta) fs.writeFileSync(path.join(source, "bundle-meta.json"), JSON.stringify(meta))
   git(source, "init", "-q", "-b", "main")
   git(source, "add", "-A")
   git(source, "commit", "-q", "-m", "agent")
@@ -76,13 +76,13 @@ describe("ouro clone for an agent on ouro-v2", () => {
   })
 
   it("knows an agent on ouro-v2 by its notes on the remote when git doesn't carry the file that says so", async () => {
-    publish({ version: 2, enabled: true }, { runtimeVersion: "1" })
+    publish({ version: 2, enabled: true }, null)
     git(home, `--git-dir=${remote}`, "update-ref", "refs/ouro/copies/machine_old", "main")
     const { done, runV2Command } = run(["clone", remote])
     await done
     expect(runV2Command).toHaveBeenCalledWith("clone", ["clone", remote, "--agent", "ada"])
     // Until ouro-v2 has run it here, only this keeps v1 from taking it for its own.
-    expect(JSON.parse(fs.readFileSync(path.join(bundle(), "bundle-meta.json"), "utf-8"))).toEqual({ runtimeVersion: "1", engine: "rust-v2" })
+    expect(JSON.parse(fs.readFileSync(path.join(bundle(), "bundle-meta.json"), "utf-8"))).toEqual({ engine: "rust-v2" })
   })
 
   it("has the person at the terminal unlock a locked vault first, and goes on when run again after a stop", async () => {
