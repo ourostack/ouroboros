@@ -1117,15 +1117,15 @@ mod tests {
 
     #[test]
     fn someone_with_two_addresses_is_read_at_the_newest() {
-        let chat = |id: u64, name: &str, address: &str| {
+        let chat = |id: u64, name: &str, address: &str, day: &str| {
             json!({"id": id, "contact_name": name, "participants": [address], "identifier": address,
-                "last_message_at": format!("2026-12-2{}T09:00:00Z", 6 - id)})
+                "last_message_at": format!("{day}T09:00:00Z")})
         };
         let mac = Mac::new(json!({
             "chats.list": {"result": {"chats": [
-                chat(4, "Sam Lee", "samlee@example.com"),
-                chat(5, "Sam", "sam@example.com"),
-                chat(6, "Sam", "+15550143"),
+                chat(4, "Sam Lee", "samlee@example.com", "2026-12-22"),
+                chat(5, "Sam", "sam@example.com", "2026-12-21"),
+                chat(6, "Sam", "+15550143", "2026-12-20"),
             ]}},
             "messages.history": {"result": {"messages": [
                 {"created_at": "2026-12-21T09:00:00Z", "sender_name": "Sam", "text": "Meet at the orchard."}
@@ -1138,7 +1138,7 @@ mod tests {
             "{read}"
         );
         assert!(!read.contains("Sam Lee"), "{read}");
-        println!("{read}");
+        writeln!(std::io::stdout().lock(), "Synthetic read_chat:\n{read}").unwrap();
     }
 
     #[test]
@@ -1146,7 +1146,7 @@ mod tests {
         for id in ["any;+;c9a0", "imessage:any;-;+15550142"] {
             let own = busy_mac().call(json!({ "chat": id })).unwrap_err();
             assert!(own.contains("`peek_session` reads"), "{own}");
-            println!("{own}");
+            writeln!(std::io::stdout().lock(), "Synthetic read_chat: {own}").unwrap();
         }
     }
 

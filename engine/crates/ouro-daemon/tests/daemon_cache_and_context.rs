@@ -928,7 +928,12 @@ fn check_undated_guest_cut(custom: bool) {
     }
     let notice = cut_notice(&calls[1]);
     assert_eq!(notice, format!("{CUT} Turn times unknown."));
-    println!("Friend retry (custom executor: {custom}): {notice}");
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
+        "Synthetic Friend retry (custom executor: {custom}): {notice}"
+    )
+    .unwrap();
 }
 
 #[test]

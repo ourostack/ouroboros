@@ -250,6 +250,8 @@ fn a_guest_turn_answers_from_its_own_chat() {
 
 #[test]
 fn a_turn_is_shown_only_tools_that_can_answer_it() {
+    use std::io::Write;
+
     let w = world();
     let all = w.offered(Trust::Family);
     let visible = |tools: &[ToolDescriptor], name: &str| tools.iter().any(|t| t.name == name);
@@ -275,13 +277,15 @@ fn a_turn_is_shown_only_tools_that_can_answer_it() {
         }
         // The owner may approve this one, so a guest can still ask for it.
         assert!(visible(&shown, "send_money"));
-        println!(
-            "{trust:?}: family_request={}, peek_session={}, voice_call={}, send_money (approval)={}",
+        writeln!(
+            std::io::stdout().lock(),
+            "Synthetic {trust:?}: family_request={}, peek_session={}, voice_call={}, send_money (approval)={}",
             visible(&shown, "family_request"),
             visible(&shown, "peek_session"),
             visible(&shown, "voice_call"),
             visible(&shown, "send_money")
-        );
+        )
+        .unwrap();
     }
     // Every guest is shown the same list, so a group of them keeps its prompt cache.
     let names = |trust| -> Vec<String> { w.offered(trust).into_iter().map(|t| t.name).collect() };
