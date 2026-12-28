@@ -1026,7 +1026,7 @@ fn moved_a_job(turn: &[Message]) -> bool {
     let blocks = || turn.iter().flat_map(|m| &m.content);
     blocks().any(|block| match block {
         ContentBlock::ToolUse { id, name, input }
-            if name == "hand_off" && input["job"].is_string() =>
+            if name == "hand_off" && text(input, "job").is_some() =>
         {
             blocks().any(|b| {
                 matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
@@ -1081,6 +1081,7 @@ mod tests {
         assert_eq!(news(&hand_off(job.clone(), false)), None);
         // Neither of these moved a job.
         assert!(news(&hand_off(job, true)).is_some());
-        assert!(news(&hand_off(json!({"id": "x", "say": "Go on"}), false)).is_some());
+        let told = json!({"job": "", "id": "x", "say": "Go on"});
+        assert!(news(&hand_off(told, false)).is_some());
     }
 }
