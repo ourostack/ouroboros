@@ -756,7 +756,8 @@ mod tests {
         let home = home_with_desk();
         let away = home.path().join("away");
         fs::rename(root(home.path()), &away).unwrap();
-        let bundle = agent(json!({"name": "a"}));
+        let lane = json!({"provider": "synthetic", "model": "m"});
+        let bundle = agent(json!({"name": "a", "outward": lane, "inner": lane}));
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));
         let has = || daemon.extensions().skills.get("start-task").is_some();
