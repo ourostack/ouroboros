@@ -14,7 +14,7 @@ use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, ScheduledTask, TASK_WATCHING, WakeOn,
     format_iso8601_utc,
 };
-use ouro_core::{OsRng, ToolContext, random_hex};
+use ouro_core::{OsRng, ToolContext, given, random_hex};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
@@ -43,11 +43,10 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn number(input: &Value, key: &str, default: u64, min: u64) -> Result<u64, String> {
-    match input.get(key) {
-        None | Some(Value::Null) => Ok(default),
+    match given(input, key) {
+        None => Ok(default),
         Some(v) => v
             .as_u64()
-            .filter(|n| *n >= min)
             .ok_or_else(|| format!("`{key}` must be a whole number, {min} or more")),
     }
 }

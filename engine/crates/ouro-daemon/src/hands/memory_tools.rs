@@ -19,7 +19,9 @@ use ouro_arc::{
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -138,15 +140,12 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
 }
 
 fn parse_limit(input: &Value) -> Result<usize, String> {
-    match input.get("limit") {
-        None | Some(Value::Null) => Ok(DEFAULT_MEMORY_LIMIT),
+    match given(input, "limit") {
+        None => Ok(DEFAULT_MEMORY_LIMIT),
         Some(v) => {
             let raw = v
                 .as_u64()
                 .ok_or_else(|| "`limit` must be a positive integer".to_string())?;
-            if raw == 0 {
-                return Err("`limit` must be at least 1".into());
-            }
             Ok(usize::try_from(raw)
                 .unwrap_or(MAX_MEMORY_LIMIT)
                 .min(MAX_MEMORY_LIMIT))
@@ -895,10 +894,8 @@ fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String
     if steps.is_empty() {
         return Err(format!("`{id}` has no steps; use `close` with the outcome"));
     }
-    if !input["step_number"].is_null() {
-        let n = input["step_number"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok());
+    if let Some(n) = given(input, "step_number") {
+        let n = n.as_u64().and_then(|n| usize::try_from(n).ok());
         let Some(n) = n.filter(|n| (1..=steps.len()).contains(n)) else {
             return Err(format!(
                 "`step_number` must be an original step number for `{id}` (1 to {})",
