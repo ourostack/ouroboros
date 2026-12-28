@@ -1081,6 +1081,10 @@ impl Copies {
         let mut kept = receipt.clone();
         // As a sense's own receipt names it.
         kept["external_message_id"] = receipt["message_id"].clone();
+        // Who was in the chat then is not who is there when this is read again.
+        if let Some(kept) = kept.as_object_mut() {
+            kept.remove("people");
+        }
         let now = self.clock.now_ms();
         let keep = |key: &str| self.store.record_sent_elsewhere(key, &kept, now).is_ok();
         if keep(key) && keep(&call.key) {
@@ -1897,6 +1901,20 @@ mod tests {
             ));
         }
         assert!(store.get_record(KIND_CALLS, &call.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn who_was_in_the_chat_is_told_once_and_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let receipt = json!({"message_id": "m1", "people": ["Pat"]}).to_string();
+        let told = copy.keep_receipt(&call, "key", &receipt);
+        assert!(told.contains("Pat"), "{told}");
+        let kept = copy.store.get_side_effect("key").unwrap().unwrap();
+        let kept = kept.receipt.unwrap();
+        assert_eq!(kept["message_id"], "m1");
+        assert!(kept.get("people").is_none(), "{kept}");
     }
 
     #[test]

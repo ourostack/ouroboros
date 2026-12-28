@@ -37,6 +37,8 @@ pub struct Recorder {
     /// What `sense.repair` changed; `None` keeps the SDK's "nothing to repair" default, and
     /// `Some(None)` answers that nothing needed it.
     pub repair: Mutex<Option<Option<String>>>,
+    /// What an action answers, when not just that it was done.
+    pub answer: Mutex<Option<serde_json::Value>>,
 }
 
 impl SenseHandler for Recorder {
@@ -63,7 +65,9 @@ impl SenseHandler for Recorder {
     }
     fn execute_action(&self, r: &ActionRequest) -> ActionResult {
         self.executed.lock().unwrap().push(r.request_id.clone());
-        ActionResult::ok(&r.request_id, serde_json::json!({"done": true}))
+        let answer = self.answer.lock().unwrap().clone();
+        let done = || serde_json::json!({"done": true});
+        ActionResult::ok(&r.request_id, answer.unwrap_or_else(done))
     }
     fn probe(&self) -> Result<String, RpcError> {
         match self.probe.lock().unwrap().clone() {

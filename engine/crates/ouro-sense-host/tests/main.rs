@@ -10,6 +10,7 @@ mod live_steering;
 mod outage_replay;
 mod outbound_media;
 mod owed_inbound;
+mod people;
 mod relay;
 mod reply_context;
 mod side;

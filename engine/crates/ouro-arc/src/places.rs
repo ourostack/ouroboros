@@ -10,6 +10,7 @@
 
 use crate::error::Result;
 use crate::machine::remembered;
+use crate::util::sha256_hex;
 use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
 use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
@@ -109,6 +110,14 @@ impl Source {
     }
 }
 
+/// A line of a diary or friend file is known by its words, for the files are plain text that git
+/// merges, people edit and the agent moves lines between: neither file nor position lasts. Each
+/// machine has records of its own, so two that write the same words never disagree over a file.
+fn line_key(machine: &str, line: &str) -> String {
+    let known_by = format!("{machine}\n{}", line.trim());
+    format!("lines/{}", sha256_hex(known_by.as_bytes()))
+}
+
 // Both a kind (obligations/inner) and an id may contain slashes.
 fn record_key(kind: &str, id: &str) -> String {
     format!("{}-{kind}/{id}", kind.len())
@@ -139,7 +148,11 @@ impl Tx<'_> {
     }
 
     fn saved_source(&self, kind: &str, id: &str) -> Result<Source> {
-        let kept = self.get_record(SOURCES, &record_key(kind, id))?;
+        self.source_at(&record_key(kind, id))
+    }
+
+    fn source_at(&self, key: &str) -> Result<Source> {
+        let kept = self.get_record(SOURCES, key)?;
         let read = kept.and_then(|r| serde_json::from_value(r.body).ok());
         Ok(read.unwrap_or_default())
     }
@@ -161,12 +174,59 @@ impl ArcStore {
         self.read_transaction(|tx| tx.session_source(session, at_ms))
     }
 
-    pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Result<Source> {
+    /// Where what a tool saves for `ctx` comes from. Not knowing it is no reason to refuse the work.
+    pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Source {
         self.source_for_session(ctx.starting_session(), Some(at_ms))
+            .unwrap_or_default()
     }
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {
         self.read_transaction(|tx| tx.saved_source(kind, id))
+    }
+
+    /// Keeps where each line of `text`, about to be written on this machine, comes from. Called
+    /// before the text is saved, so that no line is ever there with its source lost on the way.
+    /// The same words from two places are from neither for certain.
+    pub fn keep_line_sources(&self, text: &str, source: &Source) -> Result<()> {
+        let value = serde_json::to_value(source)?;
+        let unknown = serde_json::to_value(Source::default())?;
+        self.transaction(|tx| {
+            let Some(machine) = remembered(tx)? else {
+                return Ok(());
+            };
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let key = line_key(&machine, line);
+                match tx.get_record(SOURCES, &key)? {
+                    None => tx.put_record(SOURCES, &key, &value)?,
+                    Some(kept) => {
+                        let known = serde_json::from_value::<Source>(kept.body);
+                        if known.is_ok_and(|known| known.agrees_with(source)) {
+                            continue;
+                        }
+                        tx.cas_update(SOURCES, &key, kept.generation, &unknown)?
+                    }
+                };
+            }
+            Ok(())
+        })
+    }
+
+    /// Where `line` comes from, if this machine wrote it. `lines` is every line now in the diary
+    /// and notes: words there twice may also be from before this was kept, from another machine or
+    /// from somebody's own edit, so nobody can say which of them the kept source is for.
+    pub fn line_source<'a>(
+        &self,
+        line: &str,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Source> {
+        let same = lines.into_iter().filter(|l| l.trim() == line.trim());
+        if same.take(2).count() != 1 {
+            return Ok(Source::default());
+        }
+        self.read_transaction(|tx| match remembered(tx)? {
+            Some(machine) => tx.source_at(&line_key(&machine, line)),
+            None => Ok(Source::default()),
+        })
     }
 
     /// An old peer's task may arrive before the note with its source. Do not rewrite the

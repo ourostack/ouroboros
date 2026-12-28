@@ -52,6 +52,8 @@ pub struct NewJob {
     pub command: String,
     pub sandbox_profile: String,
     pub log_path: String,
+    /// Where it was started from. Not in [`JobRecord`], which queries and tools show.
+    pub source: crate::Source,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +141,13 @@ fn build_job(row: JobRow) -> Result<JobRecord> {
     })
 }
 
+/// Starts the keys in `runtime_blobs` under which jobs' sources are.
+pub(crate) const JOB_SOURCE: &str = "job_source:";
+
+fn source_key(job_id: &str) -> String {
+    format!("{JOB_SOURCE}{job_id}")
+}
+
 impl ArcStore {
     /// A log label, never an authorization check. A random salt local to this database keeps
     /// someone with just the logs from guessing a chat or phone number by hashing candidates.
@@ -190,8 +199,27 @@ impl ArcStore {
                     remembered(tx)?
                 ],
             )?;
+            // A job stays on its machine, and so does its source: this table is never exported.
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2)",
+                params![source_key(&job.job_id), serde_json::to_string(&job.source)?],
+            )?;
             Ok(())
         })
+    }
+
+    /// Where a job was started from: unknown for one from before this was kept.
+    pub fn job_source(&self, job_id: &str) -> Result<crate::Source> {
+        let kept: Option<String> = self
+            .lock_conn()
+            .query_row(
+                "SELECT body FROM runtime_blobs WHERE key = ?1",
+                [source_key(job_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let read = kept.and_then(|body| serde_json::from_str(&body).ok());
+        Ok(read.unwrap_or_default())
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>> {
