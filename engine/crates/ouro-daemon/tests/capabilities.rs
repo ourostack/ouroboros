@@ -828,6 +828,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             sense_host: Arc::new(std::sync::Mutex::new(None)),
             skills: Arc::new(d.extensions().skills.clone()),
             mcp_tools: Arc::clone(d.mcp_tools()),
+            reader: None,
             runtime_info: ouro_daemon::RuntimeIntrospection::default(),
             session_locks: Default::default(),
             steering: None,

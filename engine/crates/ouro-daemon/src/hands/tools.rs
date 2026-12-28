@@ -2738,6 +2738,8 @@ pub struct BaseToolsSpec<'a> {
     pub sense_host: Arc<Mutex<Option<Host>>>,
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
+    /// The agent's own model, which reads what a memory search finds and picks what matters.
+    pub reader: Option<Arc<crate::hands::memory_reader::MemoryReader>>,
     pub runtime_info: RuntimeIntrospection,
     /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
     pub session_locks: SessionLocks,
@@ -2918,7 +2920,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.store),
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
-    );
+    )
+    .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
