@@ -284,7 +284,7 @@ pub trait TurnRunner: Send + Sync {
     }
 
     /// Whether the model's provider refused the agent's sign-in when a turn last asked it, so
-    /// messages wait unanswered. Senses are told with each heartbeat.
+    /// messages go unanswered. Senses are told with each heartbeat.
     fn model_refused(&self) -> bool {
         false
     }

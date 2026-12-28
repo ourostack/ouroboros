@@ -1524,7 +1524,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             Some("address_unproved") => "its address doesn't reach its sense-teams",
             Some("other_bot") => "its sense-teams serves another bot",
             Some("sense_unhealthy") if w["model_login_rejected"] == true && w["proved"] == true => {
-                "the model provider refuses its sign-in, so messages there wait unanswered"
+                "the model provider refuses its sign-in, so messages there go unanswered"
             }
             Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
             Some(_) => "its sense-teams' health can't be read",
@@ -2011,7 +2011,7 @@ fn moving_off_a_tunnel_job(copy: &Value, bot_on_it: bool) -> Line {
         };
         return line(
             format!(
-                "{n}'s stable address reaches its sense-teams, but the model provider refuses its sign-in, so messages there wait unanswered; launchd there still has {job} loaded"
+                "{n}'s stable address reaches its sense-teams, but the model provider refuses its sign-in, so messages there go unanswered; launchd there still has {job} loaded"
             ),
             format!(
                 "renew the sign-in on {n} (the `teams` line of `ouro-v2 doctor` there gives the command) before you go on with the move; {leave}"

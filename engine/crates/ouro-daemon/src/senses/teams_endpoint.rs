@@ -173,7 +173,7 @@ pub struct Word {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unproved: Option<Unready>,
     /// The model provider refuses the agent's sign-in there, so Teams messages that reach it
-    /// wait unanswered. Its address may work all the same.
+    /// go unanswered. Its address may work all the same.
     // Beside `why` rather than a code of its own there, which a copy too old to know it could not
     // read, and with it the whole note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

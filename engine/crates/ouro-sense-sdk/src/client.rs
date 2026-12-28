@@ -325,7 +325,7 @@ impl SenseClient {
     }
 
     /// Whether the host's last heartbeat answer said that the agent's model provider refuses its
-    /// sign-in: messages sent in are taken and wait unanswered.
+    /// sign-in: messages sent in are taken and go unanswered.
     pub fn model_login_rejected(&self) -> bool {
         lock(&self.shared.state).model_login_rejected
     }

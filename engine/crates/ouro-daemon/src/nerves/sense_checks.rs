@@ -37,7 +37,7 @@ pub mod codes {
     pub const SENSE_DISCONNECTED: &str = "sense_disconnected";
     /// The sense told the daemon it is broken, or needs setting up.
     pub const SENSE_REPORTS_ERROR: &str = "sense_reports_error";
-    /// The model provider refuses the agent's sign-in, so the sense's messages wait unanswered.
+    /// The model provider refuses the agent's sign-in, so the sense's messages go unanswered.
     pub const SENSE_MODEL_REJECTED: &str = "sense_model_rejected";
     /// Replies on the sense went out with no delivery receipt.
     pub const SENSE_SENDS_UNCONFIRMED: &str = "sense_sends_unconfirmed";
@@ -298,7 +298,7 @@ fn verdict(
     // Only for Teams so far (ourostack/ouroboros#3266): it answers every message with HTTP 200, so
     // nobody there can tell that none is answered.
     let refused = id == "teams" && entry["model_login_rejected"] == true;
-    const REFUSED: &str = "the model provider refuses the agent's sign-in, so messages are taken in and wait unanswered";
+    const REFUSED: &str = "the model provider refuses the agent's sign-in, so messages are taken in and go unanswered";
     let status = entry["health"]["status"].as_str().unwrap_or("ready");
     if matches!(status, "error" | "needs_config") {
         let detail = entry["health"]["detail"]
@@ -328,7 +328,7 @@ fn verdict(
             format!("connected, but {REFUSED}"),
             codes::SENSE_MODEL_REJECTED,
             format!(
-                "sign in again: {renew}; the waiting messages are answered after that. `ouro-v2 doctor --probe` asks every configured model, in case another one's sign-in is the lost one"
+                "sign in again: {renew}; a message that still waits is answered after that. `ouro-v2 doctor --probe` asks every configured model, in case another one's sign-in is the lost one"
             ),
             RepairActor::AgentRunnable,
         );

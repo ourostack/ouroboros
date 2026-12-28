@@ -57,7 +57,7 @@ pub struct HealthReport {
     #[serde(default)]
     pub teams_ok: bool,
     /// The agent's model provider refuses its sign-in, as the host said in its last heartbeat
-    /// answer: messages are taken in and wait unanswered.
+    /// answer: messages are taken in and go unanswered.
     #[serde(default)]
     pub model_login_rejected: bool,
     /// Conversation references saved to the conversations file, so proactive sends survive a

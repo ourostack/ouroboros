@@ -533,7 +533,7 @@ pub struct PauseParams {
 pub struct HeartbeatAnswer {
     #[serde(flatten)]
     pub meta: HostMeta,
-    /// The agent's model provider refuses its sign-in, so messages are taken in and wait
+    /// The agent's model provider refuses its sign-in, so messages are taken in and go
     /// unanswered. A host too old to say leaves it out.
     #[serde(default)]
     pub model_login_rejected: bool,
