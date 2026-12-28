@@ -122,8 +122,8 @@ pub fn history_writer(state: &Path) -> std::io::Result<Option<File>> {
 /// for it. Each local task created or ended and each save of such a task's history raises `mark`, in
 /// the database and then, once that has committed, in this file beside it. So a copy put back in
 /// place has a lower mark, unless none of that changed after it was taken, and a backup that
-/// `ouro-v2` made has none. One put back as a new file, or on another machine, has another identity. So has this file, if an old
-/// one is put back too. A restart or a crash changes none of them.
+/// `ouro-v2` made has none. One put back as a new file, or on another machine, has another identity.
+/// So has this file, if an old one is put back too. A restart or a crash changes none of them.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Custody {
     db: String,
@@ -526,7 +526,8 @@ fn settled(
 }
 
 // The agent's own working. Anything else, such as a sense, an MCP server or a shell command, may
-// answer with the receipt of something it sent, so its result always stays.
+// answer with the receipt of something it sent, so its result always stays. A shell command marked
+// `repeatable` is no exception: a send whose key makes a repeat harmless is marked so too.
 const WORKING_TOOLS: [&str; 16] = [
     "append_file",
     "apply_patch",
@@ -545,12 +546,6 @@ const WORKING_TOOLS: [&str; 16] = [
     "web_search",
     "write_file",
 ];
-
-// A shell command counts only when the agent marked it `repeatable`: one that only reads, or is
-// harmless to run twice.
-fn only_working(name: &str, input: &Value) -> bool {
-    WORKING_TOOLS.contains(&name) || name == "shell" && input["repeatable"] == true
-}
 
 // Preserve every message, call, delivery and final reply. Only replace the text of a paired
 // working result, failed or not. Unknown extensions must round-trip too.
@@ -587,12 +582,13 @@ fn shorten(raw: &str, turns: &BTreeSet<String>) -> Result<Option<String>> {
         }
         for (block, b) in m.content.iter().enumerate() {
             match b {
-                ContentBlock::ToolUse {
-                    id, name, input, ..
-                } => {
+                ContentBlock::ToolUse { id, name, .. } => {
                     if m.role != Role::Assistant
                         || calls
-                            .insert(id.as_str(), (name.as_str(), only_working(name, input)))
+                            .insert(
+                                id.as_str(),
+                                (name.as_str(), WORKING_TOOLS.contains(&name.as_str())),
+                            )
                             .is_some()
                     {
                         return Ok(None);
