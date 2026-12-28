@@ -840,7 +840,11 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> {
     let heard = root.join("heard.jsonl");
     move || {
         let heard = std::fs::read_to_string(&heard).unwrap_or_default();
-        let heard = heard.lines().map(|line| {
+        // The server writes a line in pieces, so the last may be unfinished.
+        let finished = heard
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        let heard = finished.map(|line| {
             let event: Value = serde_json::from_str(line).unwrap();
             let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
             (part("from"), part("messageId"), part("text"))
