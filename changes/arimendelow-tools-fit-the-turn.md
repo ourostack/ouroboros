@@ -1,0 +1,3 @@
+- A turn begun by someone below Family no longer lists the agent's private tools, such as `peek_session`, `recall_memory` and those of its MCP servers, which always refused it. A tool the owner can approve is still listed.
+- `read_chat` given a contact's whole name opens their newest 1:1 chat when they have one for each address, and names the others. Given the id of one of the agent's own chats, it says to use `peek_session`.
+- `steer_session` and `peek_session` accept a Mac's name with or without `.local`.

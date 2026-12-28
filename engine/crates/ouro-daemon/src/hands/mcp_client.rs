@@ -539,6 +539,15 @@ impl ToolContract {
         }
     }
 
+    /// The least trust any call of this tool is answered at.
+    fn needs(&self) -> Trust {
+        match &self.needs_family {
+            // The server names the arguments it keeps to Family; a call without them is fine.
+            Value::Null | Value::Bool(false) | Value::Array(_) => Trust::Own,
+            _ => Trust::Family,
+        }
+    }
+
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
     /// Family.
     fn below_family(&self, call: &str, args: &Value, trust: Trust) -> Option<String> {
@@ -3028,7 +3037,8 @@ impl ToolExecutor for McpClientTools {
                         tool_description(&slot.entry.name, tool),
                         normalize_input_schema(&tool.input_schema),
                     )
-                    .with_effect(effect, confirm),
+                    .with_effect(effect, confirm)
+                    .needing(ToolContract::of(tool, confirm).needs()),
                 );
             }
         }

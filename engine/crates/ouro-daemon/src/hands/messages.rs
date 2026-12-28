@@ -324,9 +324,15 @@ impl Chats {
     }
 
     /// The one chat `wanted` means: its number, its name, or the people in it. A chat of exactly
-    /// those people comes before one that has others too.
-    fn find(&self, wanted: &str) -> Result<&Value, String> {
+    /// those people comes before one that has others too. When `wanted` is somebody's whole name
+    /// and they have a 1:1 chat for each of their addresses, that is the newest; the rest follow.
+    fn find(&self, wanted: &str) -> Result<(&Value, Vec<&Value>), String> {
         let wanted = wanted.trim().to_lowercase();
+        if wanted.contains(";-;") || wanted.contains(";+;") {
+            return Err(format!(
+                "`{wanted}` is the id of one of your own chats, which `peek_session` reads. Your person's copy of a chat has another id: here, name the people in it, you included."
+            ));
+        }
         let asked: Vec<&str> = wanted
             .split(',')
             .map(str::trim)
@@ -336,6 +342,9 @@ impl Chats {
         let handles = |c: &Value| -> Vec<String> {
             serde_json::from_value(c["participants"].clone()).unwrap_or_default()
         };
+        // Only a 1:1 chat has a contact name.
+        let one_person =
+            |c: &Value| text(c, "contact_name").is_some_and(|n| n.to_lowercase() == wanted);
         let exactly = |c: &Value| {
             let people = handles(c);
             people.len() == asked.len()
@@ -347,9 +356,10 @@ impl Chats {
             let has = |w: &&str| people.contains(w) || handles(c).iter().any(|h| self.is(h, w));
             !asked.is_empty() && asked.iter().all(has)
         };
-        let tiers: [&dyn Fn(&Value) -> bool; 4] = [
+        let tiers: [&dyn Fn(&Value) -> bool; 5] = [
             &|c| wanted.parse::<u64>().is_ok_and(|id| c["id"] == id),
             &|c| named(c) == wanted,
+            &one_person,
             &exactly,
             &|c| has_all(c) || named(c).contains(&wanted),
         ];
@@ -359,7 +369,10 @@ impl Chats {
             .find(|found| !found.is_empty())
             .unwrap_or_default();
         match found[..] {
-            [one] => Ok(one),
+            [one] => Ok((one, Vec::new())),
+            [newest, ref rest @ ..] if one_person(newest) && named(newest) != wanted => {
+                Ok((newest, rest.to_vec()))
+            }
             [] => Err(format!(
                 "no chat on this Mac is called `{wanted}` or has those people. Someone with no 1:1 chat here is known only by number or email. Leave `chat` out to list the chats."
             )),
@@ -524,7 +537,7 @@ impl MessagesTools {
             Value::String(name) => name.clone(),
             number => number.to_string(),
         };
-        let chat = chats.find(&wanted)?;
+        let (chat, same_name) = chats.find(&wanted)?;
         let wants: Option<fn(&Value) -> bool> = match text(input, "files") {
             None => None,
             Some("voice_notes") => Some(is_voice_note),
@@ -573,6 +586,12 @@ impl MessagesTools {
             None => "No messages here.".into(),
         };
         let mut head = format!("{fresh}\n{}\n{older}\n", chats.line(chat));
+        for other in same_name {
+            head += &format!(
+                "Not read, though the name is the same: {}\n",
+                chats.line(other)
+            );
+        }
         if wants.is_some() {
             let files = files_in(&messages);
             let denied = |f: &Value| {
@@ -669,7 +688,8 @@ impl ToolExecutor for MessagesTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
         ]
     }
 
@@ -1092,6 +1112,34 @@ mod tests {
         for unsure in ["pat, rivera", "Riv"] {
             let several = mac.call(json!({ "chat": unsure })).unwrap_err();
             assert!(several.contains("fits 3 chats"), "{several}");
+        }
+    }
+
+    #[test]
+    fn someone_with_two_addresses_is_read_at_the_newest() {
+        let chat = |id: u64, name: &str, address: &str| json!({"id": id, "contact_name": name, "participants": [address], "identifier": address});
+        let mac = Mac::new(json!({
+            "chats.list": {"result": {"chats": [
+                chat(4, "Sam Lee", "samlee@example.com"),
+                chat(5, "Sam", "sam@example.com"),
+                chat(6, "Sam", "+15550143"),
+            ]}},
+            "messages.history": {"result": {"messages": []}},
+        }));
+        let read = mac.call(json!({"chat": "sam"})).unwrap();
+        assert_eq!(mac.asked.lock().unwrap()[1]["params"]["chat_id"], 5);
+        assert!(
+            read.contains("Not read, though the name is the same: chat 6: Sam (+15550143)"),
+            "{read}"
+        );
+        assert!(!read.contains("Sam Lee"), "{read}");
+    }
+
+    #[test]
+    fn an_id_from_the_agents_own_chats_is_sent_to_peek_session() {
+        for id in ["any;+;c9a0", "imessage:any;-;+15550142"] {
+            let own = busy_mac().call(json!({ "chat": id })).unwrap_err();
+            assert!(own.contains("`peek_session` reads"), "{own}");
         }
     }
 
