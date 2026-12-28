@@ -659,14 +659,13 @@ impl ReleaseTransport for HttpsReleaseTransport {
             let resp = match req.call() {
                 Ok(r) => r,
                 Err(ureq::Error::Status(404, _)) => return Err(missing(&current)),
-                Err(ureq::Error::Status(403, _)) => {
-                    if self.github_token.is_none() {
-                        return Err(format!(
-                            "GitHub Releases API returned HTTP 403 for `{current}` (likely unauthenticated GitHub API rate limit); set `GITHUB_TOKEN` or `GH_TOKEN` in your environment and retry"
-                        ));
-                    }
-                    return Err(format!(
-                        "GitHub Releases API returned HTTP 403 for `{current}` (rate limit or insufficient token permissions)"
+                Err(ureq::Error::Status(status @ (403 | 429), resp)) => {
+                    return Err(refused(
+                        status,
+                        resp,
+                        &current,
+                        self.github_token.is_some(),
+                        SystemClock.now_ms() / 1000,
                     ));
                 }
                 Err(e) => {
@@ -716,6 +715,56 @@ impl ReleaseTransport for HttpsReleaseTransport {
             .map_err(|e| format!("download failed for `{url}`: {e}"))?;
         Self::read_capped(resp.into_reader(), max_bytes)
     }
+}
+
+/// How a problem starts when GitHub refused only because too much was asked.
+pub(crate) const RATE_LIMITED: &str = "GitHub's rate limit";
+/// Part of that problem when nobody was signed in, which signing in gets past.
+pub(crate) const ANONYMOUS: &str = "for requests from here that aren't signed in";
+
+/// Why GitHub refused a release lookup, and when it answers again if it said so.
+fn refused(status: u16, resp: ureq::Response, url: &str, signed_in: bool, now: i64) -> String {
+    let number = |name: &str| resp.header(name)?.trim().parse::<i64>().ok();
+    let resets = number("retry-after")
+        .map(|wait| now.saturating_add(wait))
+        .or_else(|| {
+            (number("x-ratelimit-remaining") == Some(0))
+                .then(|| number("x-ratelimit-reset"))
+                .flatten()
+        });
+    let limited = status == 429
+        || resets.is_some()
+        || HttpsReleaseTransport::read_capped(resp.into_reader(), MAX_API_BYTES).is_ok_and(
+            |body| {
+                String::from_utf8_lossy(&body)
+                    .to_lowercase()
+                    .contains("rate limit")
+            },
+        );
+    if !limited {
+        return format!(
+            "GitHub Releases API returned HTTP {status} for `{url}` (insufficient permissions)"
+        );
+    }
+    let who = if signed_in {
+        "for this GitHub sign-in"
+    } else {
+        ANONYMOUS
+    };
+    let when = match resets {
+        Some(at) => {
+            // Rounded up, so trying at the minute it names is never too early.
+            let minute = at.max(now).saturating_add(59) / 60;
+            format!(
+                "it resets at {:02}:{:02} UTC, in {} min",
+                minute / 60 % 24,
+                minute % 60,
+                (minute * 60 - now + 59) / 60
+            )
+        }
+        None => "GitHub didn't say when it resets; it is usually within the hour".into(),
+    };
+    format!("{RATE_LIMITED} {who} is used up (HTTP {status}); {when}")
 }
 
 #[derive(Debug, Clone)]
@@ -787,10 +836,39 @@ impl InstallReport {
     }
 }
 
+/// A first install of the release the running program was unpacked with, made when GitHub couldn't
+/// be asked for the newest one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpackedInstall {
+    pub version: String,
+    pub from: PathBuf,
+    pub install_dir: PathBuf,
+    pub installed_binaries: Vec<String>,
+    /// Why GitHub couldn't be asked.
+    pub lookup_problem: String,
+}
+
+impl UnpackedInstall {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "current_version": NOT_INSTALLED,
+            "installed_version": self.version,
+            "updated": true,
+            // Its files were copied as they are, not checked against the published checksums.
+            "verified": false,
+            "installed_from": self.from.to_string_lossy(),
+            "install_dir": self.install_dir.to_string_lossy(),
+            "installed_binaries": self.installed_binaries,
+            "lookup_problem": self.lookup_problem,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum UpdateResult {
     Check(CheckReport),
     Installed(InstallReport),
+    InstalledUnpacked(UnpackedInstall),
     UpToDate(CheckReport),
 }
 
@@ -1435,11 +1513,102 @@ fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<Releas
     Err("no published `v2-*` GitHub Releases found".into())
 }
 
+/// A first install must not overwrite a partial installation or a file that appeared while it ran.
+/// Only an explicit tag authorizes that replacement.
+fn require_fresh(install_dir: &Path, staged: &[(String, PathBuf)]) -> Result<(), String> {
+    for (name, _) in staged {
+        if !matches!(install_dir.join(name).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "cannot verify a fresh destination for {name}; check the installed files before choosing --version"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn staging_dir(install_dir: &Path) -> Result<StagingDirGuard, String> {
+    // Stage inside `install_dir` so final `rename` is guaranteed same-filesystem atomic.
+    let dir = install_dir.join(format!(
+        ".ouro-v2-update-staging-{}-{}",
+        std::process::id(),
+        random_hex(&OsRng, 8)
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create staging directory `{}`: {e}", dir.display()))?;
+    Ok(StagingDirGuard(dir))
+}
+
+/// The one release that every program in `from` belongs to. `None` if one is missing or from
+/// another build.
+fn unpacked_release(from: &Path, target: ReleaseTarget) -> Option<String> {
+    use ouro_daemon::installation::Record;
+    let mut release: Option<(String, String)> = None;
+    for name in ouro_core::build::release_binaries() {
+        let path = from.join(format!("{name}{}", target.exe_suffix));
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let record = Record::read_binary(&path, name)?;
+        let this = (
+            record.tag.filter(|tag| validate_tag(tag).is_ok())?,
+            record.commit,
+        );
+        if release.get_or_insert_with(|| this.clone()) != &this {
+            return None;
+        }
+    }
+    release.map(|(tag, _)| tag)
+}
+
+fn install_unpacked(
+    from: &Path,
+    version: String,
+    install_dir: &Path,
+    target: ReleaseTarget,
+    lookup_problem: String,
+) -> Result<UpdateResult, String> {
+    let staging = staging_dir(install_dir)?;
+    for name in ouro_core::build::release_binaries() {
+        let name = format!("{name}{}", target.exe_suffix);
+        // The bytes alone: a copy would keep a browser's quarantine mark, which stops a sense
+        // from starting. A release this downloads has none either.
+        std::fs::read(from.join(&name))
+            .and_then(|bytes| std::fs::write(staging.0.join(&name), bytes))
+            .map_err(|e| format!("cannot copy {name} from {}: {e}", from.display()))?;
+    }
+    let mut staged = Vec::new();
+    collect_staged_binaries(&staging.0, 0, target.exe_suffix, &mut staged)?;
+    if unpacked_release(&staging.0, target).as_ref() != Some(&version) {
+        return Err(format!(
+            "the release in {} changed while it was being copied, so nothing was installed",
+            from.display()
+        ));
+    }
+    require_fresh(install_dir, &staged)?;
+    Ok(UpdateResult::InstalledUnpacked(UnpackedInstall {
+        version,
+        from: from.to_owned(),
+        install_dir: install_dir.to_owned(),
+        installed_binaries: install_binaries_atomically(install_dir, &staged, true)?,
+        lookup_problem,
+    }))
+}
+
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
 /// release from GitHub Releases using `transport`.
 pub fn run_update(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
+) -> Result<UpdateResult, String> {
+    run_update_beside(opts, transport, default_install_dir().ok().as_deref())
+}
+
+/// [`run_update`], with the folder the running program is in.
+fn run_update_beside(
+    opts: &UpdateOptions,
+    transport: &dyn ReleaseTransport,
+    beside: Option<&Path>,
 ) -> Result<UpdateResult, String> {
     validate_repo(&opts.repo)?;
     if let Some(tag) = &opts.requested_version {
@@ -1484,7 +1653,22 @@ pub fn run_update(
             ))?,
             tag,
         )?,
-        None => latest_release(transport, &opts.repo)?,
+        None => match latest_release(transport, &opts.repo) {
+            Ok(release) => release,
+            Err(problem) => {
+                // A first install has a release at hand already: the one this program came in.
+                if let Some(dir) = &install_dir
+                    && current_version == NOT_INSTALLED
+                    && !opts.check_only
+                    && opts.repo == DEFAULT_REPO
+                    && let Some(from) = beside
+                    && let Some(version) = unpacked_release(from, opts.target)
+                {
+                    return install_unpacked(from, version, dir, opts.target, problem);
+                }
+                return Err(problem);
+            }
+        },
     };
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
 
@@ -1530,19 +1714,8 @@ pub fn run_update(
     let archive_bytes = transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES)?;
     let verified_sha256 = verify_sha256(&archive_bytes, &expected_sha256)?;
 
-    // Stage inside `install_dir` so final `rename` is guaranteed same-filesystem atomic.
-    let staging_dir = install_dir.join(format!(
-        ".ouro-v2-update-staging-{}-{}",
-        std::process::id(),
-        random_hex(&OsRng, 8)
-    ));
-    std::fs::create_dir_all(&staging_dir).map_err(|e| {
-        format!(
-            "cannot create staging directory `{}`: {e}",
-            staging_dir.display()
-        )
-    })?;
-    let _cleanup = StagingDirGuard(staging_dir.clone());
+    let staging = staging_dir(&install_dir)?;
+    let staging_dir = &staging.0;
 
     let archive_file = staging_dir.join(&archive_asset.name);
     std::fs::write(&archive_file, &archive_bytes)
@@ -1590,17 +1763,8 @@ pub fn run_update(
         }
     }
 
-    // A first install must not overwrite a partial installation or a file that appeared
-    // during the download. Only an explicit tag authorizes that replacement.
     if current_version == NOT_INSTALLED && opts.requested_version.is_none() {
-        for (name, _) in &staged_binaries {
-            if !matches!(install_dir.join(name).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err(format!(
-                    "cannot verify a fresh destination for {name}; check the installed files before choosing --version"
-                ));
-            }
-        }
+        require_fresh(&install_dir, &staged_binaries)?;
     }
     let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries, true)?;
     let held = previous::hold_if_older(
@@ -1721,6 +1885,129 @@ mod tests {
             }
         }
         std::fs::read(&archive_path).unwrap()
+    }
+
+    #[test]
+    fn a_first_install_uses_the_unpacked_release_when_github_cant_be_asked() {
+        let target = current_target().unwrap();
+        let sha = "1".repeat(40);
+        let stamp = |name: &str, tag: &str| {
+            let name = match name {
+                "ouro-v2" => String::new(),
+                sense => format!("{sense}:"),
+            };
+            format!("\x1eouro-v2-build:{name}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let unpacked = dir.path().join("unpacked");
+        std::fs::create_dir(&unpacked).unwrap();
+        let file = |name: &str| unpacked.join(format!("{name}{}", target.exe_suffix));
+        for name in ouro_core::build::release_binaries() {
+            std::fs::write(file(name), stamp(name, "v2-alpha.7")).unwrap();
+        }
+        std::fs::write(unpacked.join("README.md"), "notes").unwrap();
+        let offline = MockTransport {
+            json_map: BTreeMap::new(),
+            bytes_map: BTreeMap::new(),
+        };
+        let bin = dir.path().join("bin");
+        let mut opts = UpdateOptions {
+            current_version: "v2-alpha.7".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(bin.clone()),
+            target,
+        };
+        let run = |opts: &UpdateOptions| run_update_beside(opts, &offline, Some(&unpacked));
+
+        // Neither a chosen version, another repository nor a check gets what is at hand.
+        opts.requested_version = Some("v2-alpha.8".into());
+        assert!(run(&opts).is_err());
+        opts.requested_version = None;
+        opts.repo = "someone/else".into();
+        assert!(run(&opts).is_err());
+        opts.repo = DEFAULT_REPO.into();
+        opts.check_only = true;
+        assert!(run(&opts).is_err());
+        opts.check_only = false;
+
+        // Nor does a folder with a program missing or from another release.
+        let mail = file("sense-mail");
+        std::fs::remove_file(&mail).unwrap();
+        assert!(run(&opts).unwrap_err().contains(NOT_THERE));
+        std::fs::write(&mail, stamp("sense-mail", "v2-alpha.6")).unwrap();
+        assert!(run(&opts).is_err());
+        assert!(!bin.exists());
+        std::fs::write(&mail, stamp("sense-mail", "v2-alpha.7")).unwrap();
+
+        // Half an installation is left as it is.
+        std::fs::create_dir(&bin).unwrap();
+        let theirs = bin.join(format!("sense-mail{}", target.exe_suffix));
+        std::fs::write(&theirs, "theirs").unwrap();
+        assert!(run(&opts).unwrap_err().contains("sense-mail"));
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+        std::fs::remove_file(&theirs).unwrap();
+
+        let UpdateResult::InstalledUnpacked(done) = run(&opts).unwrap() else {
+            panic!("the unpacked release should be installed");
+        };
+        assert_eq!(done.version, "v2-alpha.7");
+        assert_eq!(done.from, unpacked);
+        assert!(done.lookup_problem.contains(NOT_THERE));
+        for name in ouro_core::build::release_binaries() {
+            let installed = bin.join(format!("{name}{}", target.exe_suffix));
+            assert_eq!(
+                std::fs::read(&installed).unwrap(),
+                std::fs::read(file(name)).unwrap()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = installed.metadata().unwrap().permissions().mode();
+                assert_ne!(mode & 0o111, 0, "{name} must be executable");
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(&bin).unwrap().count(),
+            done.installed_binaries.len()
+        );
+        // An install that is there already isn't a first one.
+        assert!(run(&opts).is_err());
+    }
+
+    #[test]
+    fn a_refused_lookup_says_when_github_answers_again() {
+        let says = |status: u16, headers: &str, body: &str, signed_in: bool| {
+            let raw = format!("HTTP/1.1 {status} No\r\n{headers}\r\n{body}");
+            // The clock reads 02:35:10 UTC.
+            refused(
+                status,
+                raw.parse().unwrap(),
+                "https://api.github.com/x",
+                signed_in,
+                1_798_425_310,
+            )
+        };
+        let used_up = "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1798426801\r\n";
+        let anonymous = says(403, used_up, "", false);
+        assert!(anonymous.contains(ANONYMOUS), "{anonymous}");
+        assert!(
+            anonymous.ends_with("it resets at 03:01 UTC, in 26 min"),
+            "{anonymous}"
+        );
+        assert!(!says(403, used_up, "", true).contains(ANONYMOUS));
+        let wait = says(429, "retry-after: 60\r\n", "", true);
+        assert!(wait.ends_with("it resets at 02:37 UTC, in 2 min"), "{wait}");
+        let unsaid = says(403, "", "API rate limit exceeded", false);
+        assert!(unsaid.contains("within the hour"), "{unsaid}");
+        let denied = says(
+            403,
+            "x-ratelimit-remaining: 41\r\nx-ratelimit-reset: 1798426801\r\n",
+            "no",
+            true,
+        );
+        assert!(!denied.starts_with(RATE_LIMITED), "{denied}");
     }
 
     #[test]
@@ -2625,7 +2912,7 @@ esac
             .unwrap();
         assert_eq!(bytes, b"asset-bytes");
 
-        // 2. Without token: HTTP 403 surfaces a clear rate-limit hint naming GITHUB_TOKEN / GH_TOKEN.
+        // 2. Without token: HTTP 403 says it is the limit on requests that aren't signed in.
         let mut unauthed = HttpsReleaseTransport::new("0.1.0").with_github_token(None);
         unauthed.allow_http_in_tests = true;
         unauthed.api_origin_override = Some(format!("http://{api_addr}"));
@@ -2636,11 +2923,8 @@ esac
             ))
             .unwrap_err();
         assert!(err.contains("HTTP 403"), "{err}");
-        assert!(err.contains("rate limit"), "{err}");
-        assert!(
-            err.contains("GITHUB_TOKEN") && err.contains("GH_TOKEN"),
-            "{err}"
-        );
+        assert!(err.starts_with(RATE_LIMITED), "{err}");
+        assert!(err.contains(ANONYMOUS), "{err}");
 
         api_handle.join().unwrap();
         cdn_handle.join().unwrap();
