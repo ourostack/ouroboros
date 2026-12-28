@@ -1,7 +1,7 @@
 //! On Windows, an entry in the account's `Run` key starts an agent's daemon at each sign-in. `up`
 //! writes it, as it writes a Mac's LaunchAgent, and `down` leaves it for the next sign-in.
 
-use crate::minder::not_anothers;
+use crate::minder::is_anothers;
 use ouro_daemon::heart::launchd::Runner;
 use std::path::{Path, PathBuf};
 
@@ -53,10 +53,17 @@ pub(crate) fn keep(
     if kept.as_ref() == Some(&wanted) {
         return Ok(None);
     }
-    not_anothers(&name, kept.as_deref().and_then(starts), bundle)?;
+    if let Some(theirs) = kept.as_deref().and_then(starts)
+        && is_anothers(&theirs, bundle)
+    {
+        return Err(format!(
+            "Windows already starts another agent of this name at sign-in, the one at {}; rename or remove one of them",
+            theirs.display()
+        ));
+    }
     if wanted.encode_utf16().count() > LONGEST {
         return Err(format!(
-            "Windows runs at most {LONGEST} characters at sign-in, and this is longer: {wanted}"
+            "Windows runs at most {LONGEST} characters at sign-in, and this is longer: {wanted}; move the agent to a folder with a shorter path"
         ));
     }
     run(
@@ -111,6 +118,11 @@ mod tests {
         assert!(refused.contains("another agent of this name"), "{refused}");
         assert_eq!(kept(&run, "me", &theirs), Ok(false));
         assert_eq!(kept(&run, "me", &mine), Ok(true));
+        // The program moved.
+        let moved = Path::new("new/ouro-v2.exe");
+        assert!(keep(&run, "me", &mine, moved).unwrap().is_some());
+        let now = entry.borrow().clone().unwrap();
+        assert!(now.starts_with("\"new/ouro-v2.exe\""), "{now}");
     }
 
     #[test]

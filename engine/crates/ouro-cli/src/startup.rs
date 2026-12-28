@@ -14,6 +14,28 @@ pub(crate) fn valid_name(agent: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
 }
 
+const LAUNCHING: &str = "state/daemon.launching";
+
+/// Held by an `up` from before it launches a daemon until that answers: a daemon takes its own
+/// startup lock only once it runs. `None` when another `up` holds it, or it can't be
+/// made, which is no reason not to start.
+pub(crate) fn launching(bundle: &Path) -> Option<fs::File> {
+    fs::create_dir_all(bundle.join("state")).ok()?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(bundle.join(LAUNCHING))
+        .ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
+pub(crate) fn launch_pending(bundle: &Path) -> bool {
+    fs::File::open(bundle.join(LAUNCHING))
+        .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+}
+
 pub(crate) fn unit_agent(agent: &str) -> String {
     agent.replace(' ', "\\x20")
 }

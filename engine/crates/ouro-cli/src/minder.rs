@@ -471,21 +471,19 @@ pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
     }
 }
 
+pub(crate) fn is_anothers(theirs: &Path, bundle: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    theirs.join("agent.json").exists() && real(theirs) != real(bundle)
+}
+
 /// Refuses to take a job from another agent of the same name, such as the real one a test copied.
 /// One whose bundle is gone has no use for it.
-pub(crate) fn not_anothers(
-    job: &str,
-    theirs: Option<PathBuf>,
-    bundle: &Path,
-) -> Result<(), String> {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn not_anothers(job: &str, theirs: Option<PathBuf>, bundle: &Path) -> Result<(), String> {
     match theirs {
-        Some(theirs) if theirs.join("agent.json").exists() && real(&theirs) != real(bundle) => {
-            Err(format!(
-                "{job} minds another agent of this name, at {}",
-                theirs.display()
-            ))
-        }
+        Some(theirs) if is_anothers(&theirs, bundle) => Err(format!(
+            "{job} minds another agent of this name, at {}",
+            theirs.display()
+        )),
         _ => Ok(()),
     }
 }

@@ -2450,6 +2450,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
             .iter()
             .any(|folder| root.parent() == Some(folder.as_path()));
+    let launching = (running.is_none() && !has(p, "foreground"))
+        .then(|| startup::launching(&root))
+        .flatten();
     let startup = if managed && startup::valid_name(&agent) {
         startup::prepare(&agent, &root, running.is_some())
     } else {
@@ -2458,8 +2461,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let startup_problem = startup.as_ref().err().cloned();
     let (systemd_unit, startup_message) = startup.unwrap_or_else(|why| {
         let again = shortest_name(&root);
-        let said =
-            format!(" Couldn't confirm automatic startup: {why}. Retry `{TOOL_NAME} up {again}`.");
+        let said = format!(
+            " Couldn't confirm automatic startup: {why}. Fix that, then run `{TOOL_NAME} up {again}` again."
+        );
         (None, said)
     });
     let finish = || {
@@ -2775,6 +2779,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     };
     let launch_agent = by_launchd.ok().flatten();
     let spawned = if launch_agent.is_some() || systemd_unit.is_some() {
+        // `down` stops the service itself.
+        drop(launching);
         Ok(())
     } else {
         let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
@@ -3127,6 +3133,30 @@ fn after(sentence: &str) -> String {
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
+    let deadline = Instant::now() + UP_ANSWERS;
+    let until_started = |starting: &dyn Fn() -> bool, stays: &str| {
+        while starting() {
+            if Instant::now() > deadline {
+                let problem = format!("the daemon for `{agent}` is still starting.{stays}");
+                let fix = format!(
+                    "wait a minute, then run `{TOOL_NAME} down --bundle {}` again",
+                    root.display()
+                );
+                return Err(refused(Box::new(failure(
+                    "down",
+                    "still_starting",
+                    problem,
+                    fix,
+                ))));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    };
+    // Before the services are stopped, because that `up` may be about to start one.
+    if let Err(still) = until_started(&|| startup::launch_pending(root), "") {
+        return still;
+    }
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
     let systemd_unit = match startup::stop(agent, root) {
         Ok(unit) => unit,
@@ -3181,17 +3211,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         String::new()
     };
     // A starting daemon has no record of its own yet to stop it by.
-    let starting = Instant::now() + UP_ANSWERS;
-    while Startup::in_progress(root) {
-        if Instant::now() > starting {
-            let problem = format!("the daemon for `{agent}` is still starting.{stays}");
-            let fix = format!(
-                "run `{TOOL_NAME} down --bundle {0}` again once `{TOOL_NAME} status --bundle {0}` no longer says it is starting",
-                root.display()
-            );
-            return refused(Box::new(failure("down", "still_starting", problem, fix)));
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    if let Err(still) = until_started(&|| Startup::in_progress(root), &stays) {
+        return still;
     }
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(

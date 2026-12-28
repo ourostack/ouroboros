@@ -400,6 +400,100 @@ fn down_stops_a_daemon_that_is_still_starting() {
     assert_eq!(down["data"]["was_running"], true, "{down}");
 }
 
+/// An agent `up` starts without a model account, and stops at the end.
+struct Started {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Started {
+    fn new(folder: &str, agent: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(format!("{folder}/{agent}.ouro"));
+        let lane = json!({"provider": "github-copilot", "model": "m1"});
+        let made = json!({"name": agent, "desk": false, "outward": lane, "inner": lane});
+        write(&root, "agent.json", &made.to_string());
+        write(&root, "psyche/SOUL.md", "I keep promises.");
+        Self { dir, root }
+    }
+
+    fn run(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+        command
+            .args(args)
+            .arg("--json")
+            .arg("--bundle")
+            .arg(&self.root)
+            .env("HOME", self.dir.path())
+            .env("USERPROFILE", self.dir.path())
+            .env_remove("OURO_AGENT_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        command
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.run(&["down"]).output();
+    }
+}
+
+#[test]
+fn down_waits_for_a_daemon_that_was_only_just_launched() {
+    let agent = Started::new("elsewhere", &format!("launched-{}", std::process::id()));
+    // Outside `AgentBundles`, so this never touches this computer's own jobs.
+    let mut up = agent.run(&["up"]).spawn().unwrap();
+    let lock = agent.root.join("state/daemon.launching");
+    while !std::fs::File::open(&lock).is_ok_and(|lock| lock.try_lock_shared().is_err()) {
+        assert!(up.try_wait().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let down = agent.run(&["down"]).output().unwrap();
+    up.wait().unwrap();
+    assert!(down.status.success(), "{down:?}");
+    let down: Value = serde_json::from_slice(&down.stdout).unwrap();
+    assert_eq!(down["data"]["was_running"], true, "{down}");
+    assert!(!agent.root.join("state/daemon.json").exists());
+}
+
+/// Writes a real entry under a name of its own and takes it away again.
+#[cfg(windows)]
+#[test]
+fn a_plain_up_starts_at_each_windows_sign_in_and_down_says_so() {
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    struct Entry(String);
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            let _ = Command::new("reg")
+                .args(["delete", KEY, "/v", &self.0, "/f"])
+                .output();
+        }
+    }
+    let name = format!("signin-{}", std::process::id());
+    let agent = Started::new("AgentBundles", &name);
+    let entry = Entry(format!("Ouro {name}"));
+    let said = |verb: &str| {
+        let out = agent.run(&[verb]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let up = said("up");
+    assert!(
+        up.contains("Windows starts it each time you sign in"),
+        "{up}"
+    );
+    let kept = Command::new("reg")
+        .args(["query", KEY, "/v", &entry.0])
+        .output()
+        .unwrap();
+    let kept = String::from_utf8_lossy(&kept.stdout).into_owned();
+    assert!(kept.contains(" up --bundle "), "{kept}");
+    assert!(kept.contains(&format!("{name}.ouro")), "{kept}");
+    let down = said("down");
+    assert!(down.contains("or the next sign-in"), "{down}");
+}
+
 #[test]
 fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
     let dir = tempfile::tempdir().unwrap();
