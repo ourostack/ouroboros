@@ -1,0 +1,1 @@
+- The note about an open card no longer quotes a message template from a code block indented by four spaces. Before, only blocks marked with ``` or ~~~ were left out.
