@@ -3052,13 +3052,28 @@ fn the_new_strand_is_told_which_files_the_old_one_had_changed() {
 
 #[test]
 fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
-    let (sent, asked, _, _) = played(vec![
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
         Act::Halfway("It is"),
         Act::Halfway("It is"),
         Act::Halfway("It is"),
         Act::Say(REPLY),
     ]);
-    assert_eq!(sent, [REPLY]);
+    let hands = QuietTools::new(&root) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    until("the second start", &root, || model.asked().len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    clock.advance(15_000);
+    until("a reply", &root, || !outbox.0.lock().unwrap().is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    sense.shutdown();
+    host.shutdown();
+    let asked = model.asked();
     assert_eq!(asked.len(), 4);
     assert!(!asked[2].contains("stood still"), "{}", asked[2]);
     assert!(
@@ -3066,4 +3081,66 @@ fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
         "{}",
         asked[3]
     );
+}
+
+/// Each step it saved let it start again, so it was asked again for ever, with no wait and nobody
+/// told (ouroboros#4308).
+#[test]
+fn a_turn_that_keeps_dying_a_step_further_on_waits_longer_each_time_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    // Sam owns the agent.
+    let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "imessage", "externalId": SAM},
+            {"provider": "local", "externalId": "sam"}]});
+    std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
+    let tools = QuietTools::new(&root);
+    let (note, hang) = (Act::Call("note", json!({})), Act::Call("hang", json!({})));
+    let model = Scene::new(vec![
+        note.clone(),
+        hang.clone(),
+        note.clone(),
+        hang.clone(),
+        Act::Say("No news."),
+        note,
+        hang,
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
+    let store = daemon.arc_store().unwrap();
+    let sent = || outbox.0.lock().unwrap().clone();
+    let starts = || store.turn_attempt(CHAT).unwrap().unwrap().attempts;
+    let stuck = "My answer has got stuck 2 times, so I haven't finished it yet. \
+                 I'm still trying, with a wait between tries.";
+
+    say(&sense, "m1", "note it", NOON);
+    until("the second hang", &root, || model.asked().len() == 4);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!((starts(), model.asked().len()), (2, 4), "it waits");
+    assert_eq!(sent(), [stuck]);
+
+    // Meanwhile the chat is free.
+    say(&sense, "m2", "any news?", NOON);
+    until("the newer answer", &root, || sent().len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sent(), [stuck, "No news."]);
+
+    clock.advance(15_000);
+    until("the third hang", &root, || model.asked().len() == 7);
+    assert!(host.wait_idle(PATIENCE));
+    clock.advance(59_000);
+    assert_eq!(host.poll_outage_replays(), 0, "the next wait is a minute");
+    assert_eq!((starts(), sent().len()), (3, 2));
+    clock.advance(1_000);
+    until("the answer", &root, || sent().len() == 3);
+    until_over(&store, &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sent(), [stuck, "No news.", REPLY]);
+    assert_eq!(starts(), 4);
+    tools.release();
+    sense.shutdown();
+    host.shutdown();
 }
