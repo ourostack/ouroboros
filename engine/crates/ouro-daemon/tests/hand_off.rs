@@ -1122,6 +1122,9 @@ fn a_result_comes_back_even_when_telling_the_tool_more_was_cut_off() {
     for part in ["may have been told or not", "Tram A is in."] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    kit.set("status", "exit 1");
+    let (text, _) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(text.contains("couldn't be read"), "{text}");
 }
 
 #[cfg(unix)]

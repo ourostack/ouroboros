@@ -27,6 +27,7 @@ use ouro_core::{CancelToken, ContentBlock, Message, OsRng, Role, ToolContext, Tr
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Instant;
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,7 +564,7 @@ fn run_stop(
     cancel: &CancelToken,
 ) -> String {
     let (settled, how) = match tools.run(id, run, Do::Stop, cancel) {
-        Ok(_) if run.cut_off => (
+        Ok(_) if run.handle.is_none() => (
             true,
             format!(
                 "may still be running: its `start` was cut off, so `stop` could only go by the \
@@ -823,6 +824,7 @@ fn say(
              that is over."
         ));
     }
+    let began = Instant::now();
     let mut unread = None;
     if tool.is_some() {
         let tools = tools.ok_or("its coding tool can't be reached from here")?;
@@ -838,7 +840,10 @@ fn say(
                     }
                 }
                 Err(why) => {
-                    unread = Some(why);
+                    unread = Some(format!(
+                        "Where it stood before this couldn't be read, so a question or a result \
+                         from just before may be missing: {why}"
+                    ));
                     break;
                 }
             }
@@ -882,7 +887,9 @@ fn say(
                 (new, old) => new.or(old),
             };
             tool.unheard = result.clone();
-            tool.busy_until_ms = busy_until(now_ms);
+            // The looks before this may have taken minutes.
+            let looked_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(0);
+            tool.busy_until_ms = busy_until(now_ms + looked_ms);
             (job.moved_ms, job.quiet, job.ended) = (now_ms, false, None);
             (task.status, task.enabled) = (TASK_WATCHING.into(), true);
         } else {
@@ -931,7 +938,8 @@ fn say(
                 true => format!(
                     "It may have been told or not: {why}. You are woken when it has news. \
                      `list_scheduled_tasks` with this `id` has what it shows, so look there before \
-                     you say it again.{until_now}"
+                     you say it again.{}{until_now}",
+                    unread.map_or_else(String::new, |why| format!("\n{why}"))
                 ),
                 false => format!("Not told. {why}{until_now}"),
             });
@@ -945,10 +953,7 @@ fn say(
         told["until_now"] = json!(result);
     }
     if let Some(why) = unread {
-        told["unread"] = json!(format!(
-            "Where it stood before this couldn't be read, so a question or a result from just \
-             before may be missing: {why}"
-        ));
+        told["unread"] = json!(why);
     }
     Ok(told)
 }
