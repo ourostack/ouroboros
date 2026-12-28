@@ -913,7 +913,16 @@ fn run() -> Result<(), String> {
         .or_else(|| bundle_state_dir(Some(&token_file), a.socket.as_deref().map(Path::new)));
     let bundle = state_dir.as_deref().and_then(bundle_of);
     let vault = bundle.as_deref().and_then(KeyVault::of);
+    // The daemon restarts a sense that doesn't connect, unless it says it is waiting.
+    let say_waiting = || {
+        if let Some(bundle) = &bundle
+            && let Err(e) = ouro_sense_sdk::waiting::waiting(bundle, sense_a2a::SENSE_ID)
+        {
+            eprintln!("sense-a2a: could not say it is waiting: {e}");
+        }
+    };
     let opened = loop {
+        say_waiting();
         match open_or_restore(
             store.as_ref(),
             &id_key,
@@ -941,6 +950,7 @@ fn run() -> Result<(), String> {
     }
     if let Some(bundle) = &bundle {
         let said = loop {
+            say_waiting();
             match sign_for_new_key(bundle, vault.as_ref(), &opened.identity) {
                 Ok(said) => break said,
                 // No peer accepts the new key before this, so it waits, as for a lost key above.

@@ -7,6 +7,7 @@ use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::ReconnectPolicy;
+use ouro_sense_sdk::waiting::is_waiting;
 use std::path::Path;
 use std::sync::PoisonError;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -143,7 +144,7 @@ impl Recovery<'_> {
         let mut failed = None;
         // A job a failed reload let go of, which nothing else would load again.
         let mut unloaded = None;
-        // Looks in a row that found no job here, which aren't tries.
+        // Looks in a row that found nothing to restart, which aren't tries.
         let mut looks = 0;
         loop {
             let (tries, told) = self.daemon.silent_restarts(self.id);
@@ -157,14 +158,24 @@ impl Recovery<'_> {
                 continue;
             }
             let bundle = self.daemon.bundle().root();
+            let was_unloaded = unloaded.is_some();
             let job = match unloaded.take() {
                 Some(job) => Ok(job),
                 None => sense_job(self.run, self.agents_dir, bundle, self.id),
             };
-            // It may run on another machine, or launchd was too busy to say.
-            let Ok(job) = job else {
-                looks += 1;
-                continue;
+            // With no job here it may run on another machine, or launchd was too busy to say.
+            // One that waits on purpose isn't hung, and restarting it can't help.
+            let waits = is_waiting(bundle, self.id);
+            let job = match job {
+                Ok(job) if !waits => job,
+                job => {
+                    unloaded = job.ok().filter(|_| was_unloaded);
+                    looks += 1;
+                    if tries > 0 {
+                        self.note(tries, told);
+                    }
+                    continue;
+                }
             };
             looks = 0;
             let able = job.loadable(self.run);
@@ -180,15 +191,21 @@ impl Recovery<'_> {
             if done.is_err() && !job.loaded(self.run) {
                 unloaded = Some(job);
             }
-            let now_ms = self.daemon.clock().now_ms();
-            let all = self.daemon.silent_restarts.lock();
-            all.unwrap_or_else(PoisonError::into_inner)
-                .insert(self.id.into(), (tries + 1, now_ms, told || tell));
+            let now_ms = self.note(tries + 1, told || tell);
             let done = done.map_err(|why| self.daemon.redactor().redact(&why));
             failed = done.as_ref().err().cloned();
             let event = restarted(self.id, "its launchd job", done, now_ms);
             self.daemon.sink.emit(event);
         }
+    }
+
+    /// Keeps how many tries there were and whether the agent was told, as of now, which it returns.
+    fn note(&self, tries: u32, told: bool) -> u64 {
+        let now_ms = self.daemon.clock().now_ms();
+        let all = self.daemon.silent_restarts.lock();
+        all.unwrap_or_else(PoisonError::into_inner)
+            .insert(self.id.into(), (tries, now_ms, told));
+        now_ms
     }
 
     /// Whether the agent still has this sense on. One it can't tell about counts as on.
@@ -484,6 +501,32 @@ mod tests {
         let told = mac.told();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].0, 15 * MIN + 30_000);
+    }
+
+    #[test]
+    fn a_look_that_fails_late_does_not_have_the_agent_told_again() {
+        let mac = Mac::new();
+        mac.silent("mail", || {
+            // Time passes between the steps too, so an hour's wait ends past the hour.
+            mac.clock.advance(1);
+            if mac.clock.now_ms() > 10 * 60 * MIN && mac.clock.now_ms() < 11 * 60 * MIN {
+                mac.unread.set(1);
+            }
+            false
+        });
+        assert_eq!(mac.told().len(), 1);
+    }
+
+    #[test]
+    fn a_sense_that_waits_on_purpose_is_left_alone_until_it_stops_saying_so() {
+        let mac = Mac::new();
+        let bundle = mac.daemon.bundle().root();
+        ouro_sense_sdk::waiting::waiting(bundle, "mail").unwrap();
+        mac.gone("mail", STARTING, || false);
+        assert!(mac.starts.borrow().is_empty() && mac.told().is_empty());
+        std::fs::write(bundle.join("state/sense-waiting/mail"), "1").unwrap();
+        mac.gone("mail", STARTING, || !mac.starts.borrow().is_empty());
+        assert_eq!(mac.starts.borrow().len(), 1);
     }
 
     #[test]
