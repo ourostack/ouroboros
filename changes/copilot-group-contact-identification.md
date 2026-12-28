@@ -1,4 +1,3 @@
-Ambiguous duplicate friend addresses now stay unbound instead of being assigned to whichever
-record is read first. Held messages tell the agent the conflicting friend names without starting a
-turn for the sender. Participant-scoped contact-card lookup and cross-address linking remain
-unavailable until the pinned Messages helper exposes that data safely.
+- When someone new writes in iMessage, or is in a group chat, the agent looks up the people in that chat in the contacts of the family member whose Messages it can read, on this Mac or another of its machines. It sees "saved as Kit in Pat's contacts" beside the number, and a saved name never gives anyone trust.
+- A friend who writes from a new number or email is answered as that friend when the same card has an address already on their record, and the card's other addresses are added to that record. If a card fits two records, nothing is merged and the agent is told both names.
+- If the contacts can't be read, chats go on as before.

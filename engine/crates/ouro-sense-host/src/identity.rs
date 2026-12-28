@@ -124,14 +124,21 @@ pub struct Participant {
     pub handle: String,
     /// `(name, friend_id)` when a friend record claims the handle.
     pub friend: Option<(String, String)>,
+    /// What the family member's contacts say of the handle ([`FriendDirectory::saved_as`]), when no
+    /// record claims it or more than one might.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
 }
 
 impl Participant {
-    /// `Ari (friend_id: ari)` for a known friend, else the raw handle.
+    /// `Ari (friend_id: ari)` for a known friend, else the raw handle, with the name a family
+    /// member saved for it.
     pub fn label(&self) -> String {
-        match &self.friend {
-            Some((name, id)) => format!("{name} (friend_id: {id})"),
-            None => self.handle.clone(),
+        match (&self.friend, &self.saved) {
+            (Some((name, id)), None) => format!("{name} (friend_id: {id})"),
+            (Some((name, id)), Some(saved)) => format!("{name} (friend_id: {id}; {saved})"),
+            (None, Some(saved)) => format!("{} ({saved})", self.handle),
+            (None, None) => self.handle.clone(),
         }
     }
 }
@@ -154,6 +161,12 @@ pub(crate) fn is_group(transport: &str, meta: &serde_json::Value) -> bool {
     })
 }
 
+/// The handles of the people `transport_meta` says are in the chat.
+pub(crate) fn handles(meta: &serde_json::Value) -> Vec<String> {
+    let handles = meta["participants"].as_array().into_iter().flatten();
+    handles.filter_map(text).map(str::to_string).collect()
+}
+
 /// The group an inbound came from, including the native group kinds on Telegram and Teams.
 pub fn group_chat(
     directory: &dyn FriendDirectory,
@@ -165,14 +178,16 @@ pub fn group_chat(
         return None;
     }
     let mut participants: Vec<Participant> = Vec::new();
-    let handles = meta
-        .get("participants")
-        .and_then(serde_json::Value::as_array);
-    for handle in handles.into_iter().flatten().filter_map(text) {
+    for handle in handles(meta) {
         if participants.iter().all(|p| p.handle != handle) {
-            let friend = directory.lookup_in_tenant(transport, handle, tenant);
+            let friend = directory.lookup_in_tenant(transport, &handle, tenant);
+            let saved = directory.saved_as(transport, &handle);
             participants.push(Participant {
-                handle: handle.into(),
+                handle,
+                // A friend's record already names them.
+                saved: saved
+                    .filter(|s| friend.is_none() || s.unsure.is_some())
+                    .map(|s| s.to_string()),
                 friend: friend.map(|f| (f.name, f.id)),
             });
         }

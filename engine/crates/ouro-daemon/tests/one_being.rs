@@ -403,6 +403,7 @@ fn a_group_rest_names_the_question_still_owed_even_when_someone_else_speaks() {
     req.group = Some(GroupChat {
         name: Some("Book club".into()),
         participants: vec![Participant {
+            saved: None,
             handle: OWNER.into(),
             friend: Some(("Pat".into(), "pat".into())),
         }],
@@ -2982,6 +2983,7 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
         .unwrap();
     }
     let who = |handle: &str, id: &str| Participant {
+        saved: None,
         handle: handle.into(),
         friend: Some((id.into(), id.into())),
     };

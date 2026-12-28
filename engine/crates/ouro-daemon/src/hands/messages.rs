@@ -920,29 +920,6 @@ mod tests {
     }
 
     #[test]
-    fn a_group_shows_the_names_its_family_member_saved() {
-        let chat = json!({
-            "id": 7,
-            "participants": ["+15550100001", "+15550100002"]
-        });
-        let chats = Chats {
-            list: vec![chat],
-            names: BTreeMap::from([
-                ("+15550100001".into(), "Kit".into()),
-                ("+15550100002".into(), "Pat".into()),
-            ]),
-        };
-
-        assert_eq!(
-            chats.people(&chats.list[0]),
-            [
-                "Kit (saved as Kit in the family member's contacts)",
-                "Pat (saved as Pat in the family member's contacts)"
-            ]
-        );
-    }
-
-    #[test]
     fn a_chat_reads_oldest_first_and_says_how_fresh_the_copy_is() {
         let mac = busy_mac();
         let text = mac
