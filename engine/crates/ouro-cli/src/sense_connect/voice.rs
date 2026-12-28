@@ -673,8 +673,8 @@ impl Connect<'_> {
             let read = answer.into_reader().take(1 << 20).read_to_end(&mut sound);
             read.map_err(|_| (0, format!("{model} broke off")))?;
             // Now and then it answers with silence, where no sample passes 60: issue 3862.
-            let loud = |two: &[u8]| i16::from_le_bytes([two[0], two[1]]).unsigned_abs() > 500;
-            return match sound.chunks_exact(2).any(loud) {
+            let loud = |two: &[u8; 2]| i16::from_le_bytes(*two).unsigned_abs() > 500;
+            return match sound.as_chunks().0.iter().any(loud) {
                 true => Ok(()),
                 false => Err((0, format!("{model} sent no speech"))),
             };
