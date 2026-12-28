@@ -52,9 +52,10 @@ struct Settings {
 /// What a git step says when another git command holds the index. It changed nothing then.
 const HELD: &str = "index.lock': File exists";
 
-/// What `git merge --ff-only` says when it stops before it changes any file or the index.
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
+
+/// What `git merge --ff-only` says when it stops before it changes any file or the index.
 const UNTOUCHED: [&str; 5] = [
     "would be overwritten by merge",
     "would be removed by merge",
