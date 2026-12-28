@@ -469,7 +469,9 @@ impl ControlServer {
             default_lane: config.default_lane,
             started_at_ms,
             events: Arc::clone(&events),
-            stop: Arc::clone(&stop),
+            // Keep listening until request_shutdown joins the scheduler. A refused connection
+            // tells `up` the old daemon is gone, even if its process id is still in use.
+            stop: Arc::default(),
             accept: OnceLock::new(),
             write_descriptor: config.write_descriptor,
             scheduler: Mutex::new(None),
@@ -888,6 +890,18 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
                 "Forbidden",
                 "forbidden_origin",
                 "Host and Origin must be loopback",
+            ),
+        );
+        return;
+    }
+    if state.stop.load(Ordering::SeqCst) && check_bearer(state, &req) {
+        let _ = write_http(
+            &mut stream,
+            &HttpResp::err(
+                503,
+                "Service Unavailable",
+                "daemon_stopping",
+                "the daemon is stopping; wait for it to finish before trying again",
             ),
         );
         return;
@@ -2640,6 +2654,14 @@ impl ControlClient {
 
     pub fn health(&self) -> std::result::Result<Value, String> {
         expect_200(self.get("/v1/health"))
+    }
+
+    /// A stopping daemon still owns the bundle, but won't take new work.
+    pub fn is_stopping(&self) -> std::result::Result<bool, String> {
+        match self.get("/v1/health") {
+            Ok((503, body)) if body["error"]["code"] == "daemon_stopping" => Ok(true),
+            other => expect_200(other).map(|_| false),
+        }
     }
 
     pub fn status(&self) -> std::result::Result<Value, String> {
