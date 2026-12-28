@@ -2964,18 +2964,47 @@ fn a_handed_back_teams_message_both_copies_failed_to_answer_is_still_each_ones_t
         assert!(copy.copies.done(&keys[0]));
         assert_ne!(copy.copies.given(&keys[0]), Say::Done);
     }
-    // The studio's arrived after all, so the mini leaves it at that.
-    let (sent, receipt) = (
-        format!("out:{}:1", keys[0]),
-        json!({"external_message_id": "m1"}),
-    );
-    b.store
-        .record_receipt(&sent, &receipt, w.clock.now_ms())
-        .unwrap();
-    w.clock.advance(1);
-    b.copies.beat();
-    a.copies.beat();
-    assert_eq!(a.copies.given(&keys[0]), Say::Done);
+}
+
+/// The studio's side turn said nothing and handed the message back, and its answer then arrived.
+#[test]
+fn a_handed_back_teams_answer_that_arrived_settles_it_for_the_other_copy() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let now = w.clock.now_ms();
+    let taken = "teams:default:one";
+    let back = format!("{}{taken}", ouro_sense_host::host::BACK);
+    let payload = json!({"params": {"conversation_id": "c"}});
+    for key in [taken, &back] {
+        let event = ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        b.store.record_inbound(&event, now).unwrap();
+        b.store.begin_turn(key, 1, now).unwrap();
+        b.store.complete_turn(key).unwrap();
+    }
+    let sent = format!("out:{back}:1");
+    let attempt = ouro_arc::SideEffectAttempt {
+        idempotency_key: &sent,
+        action: "send_message",
+        digest: "digest-1",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    b.store.begin_side_effect(&attempt, now).unwrap();
+    let hear = || {
+        w.clock.advance(1);
+        b.copies.beat();
+        a.copies.beat();
+        a.copies.given(&back)
+    };
+    assert_ne!(hear(), Say::Done, "it may not have arrived");
+    let receipt = json!({"external_message_id": "m1"});
+    b.store.record_receipt(&sent, &receipt, now).unwrap();
+    assert_eq!(hear(), Say::Done);
 }
 
 #[test]
