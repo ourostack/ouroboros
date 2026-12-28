@@ -41,6 +41,8 @@ export interface ReleaseSourceDeps {
   githubOnly?: boolean
   /** Runs before npm is started, when the release can't share an installed version's dependencies; throws to stop there. */
   beforeNpm?: () => void
+  /** Called with the installed versions that have the release's dependencies, before it is unpacked; may remove some of them. */
+  beforeUnpack?: (donors: string[]) => void
   /** Per-source lookup time limit; defaults to 15 s. `ouro up` passes a short one. */
   lookupTimeoutMs?: number
   /**
@@ -384,7 +386,7 @@ async function downloadVerified(url: string, algorithm: "sha256" | "sha512", dig
   return file
 }
 
-type InstallDeps = Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "download" | "beforeNpm"> & Partial<Pick<ReleaseSourceDeps, "fetchJson">>
+type InstallDeps = Pick<ReleaseSourceDeps, "execFile" | "githubOnly" | "download" | "beforeNpm" | "beforeUnpack"> & Partial<Pick<ReleaseSourceDeps, "fetchJson">>
 
 const PACKAGE_IN_PREFIX = path.join("node_modules", ...CLI_PACKAGE.split("/"))
 
@@ -430,24 +432,29 @@ async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHom
     const { dist } = await deps.fetchJson(`${NPMJS_REGISTRY}${CLI_PACKAGE.replace("/", "%2f")}/${version}`, LOOKUP_TIMEOUT_MS) as { dist: { tarball: string; integrity: string } }
     tarball = await downloadVerified(dist.tarball, "sha512", Buffer.from(dist.integrity.replace(/^sha512-/, ""), "base64").toString("hex"), folder, deps)
   }
-  await deps.execFile("tar", ["-xzof", tarball, "-C", folder], { timeoutMs: INSTALL_TIMEOUT_MS })
-  fs.rmSync(tarball)
-  const packageRoot = path.join(folder, PACKAGE_IN_PREFIX)
-  fs.mkdirSync(path.dirname(packageRoot), { recursive: true })
-  fs.renameSync(path.join(folder, "package"), packageRoot)
-
-  const wanted = lockedDependencies(packageRoot)
+  const unpack = (...only: string[]) => deps.execFile("tar", ["-xzof", tarball, "-C", folder, ...only], { timeoutMs: INSTALL_TIMEOUT_MS })
+  await unpack("package/npm-shrinkwrap.json")
+  const wanted = lockedDependencies(path.join(folder, "package"))
   const lean = readHostSelfUpdateConfig(cliHome)?.lean === true
   const versions = path.join(cliHome, "versions")
   // Not from `version` itself: an install over it is there to repair it.
-  const donor = fs.readdirSync(versions).filter((name) => name !== version).map((name) => path.join(versions, name)).find((prefix) => {
-    const installed = path.join(prefix, PACKAGE_IN_PREFIX)
+  const donors = fs.readdirSync(versions).filter((name) => {
+    if (name === version) return false
+    const installed = path.join(versions, name, PACKAGE_IN_PREFIX)
     return wanted !== null && lockedDependencies(installed)?.key === wanted.key
       // It has to hold them all: npm puts them elsewhere when it installs from a downloaded tarball, and a lean install
       // left the optional ones out, which only a lean machine can do without.
       && [...wanted.required, ...(lean ? [] : wanted.optional)].every((folder) => fs.existsSync(path.join(installed, folder)))
   })
-  if (!donor) throw new Error("no installed version has the same dependencies")
+  if (donors.length === 0) throw new Error("no installed version has the same dependencies")
+  deps.beforeUnpack?.(donors)
+  const donor = donors.map((name) => path.join(versions, name)).find((prefix) => fs.existsSync(prefix))!
+
+  await unpack()
+  fs.rmSync(tarball)
+  const packageRoot = path.join(folder, PACKAGE_IN_PREFIX)
+  fs.mkdirSync(path.dirname(packageRoot), { recursive: true })
+  fs.renameSync(path.join(folder, "package"), packageRoot)
   linkMissing(path.join(donor, PACKAGE_IN_PREFIX, "node_modules"), path.join(packageRoot, "node_modules"))
   linkMissing(path.join(donor, "node_modules", ".bin"), path.join(folder, "node_modules", ".bin"))
   // npm makes a package's commands executable when it installs them; the tarball doesn't.
