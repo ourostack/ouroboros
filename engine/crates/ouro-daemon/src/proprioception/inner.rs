@@ -224,7 +224,7 @@ fn read_body(
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
     arc.give_up_unknown(day_ago, now)?;
-    let (abandoned, unknown) = arc.failing_counts(day_ago)?;
+    let (abandoned, unknown) = arc.failures_since(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
     let heartbeat = session == "habit:heartbeat";
@@ -294,7 +294,7 @@ fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, bool)> {
 struct Reading {
     running: usize,
     abandoned: u64,
-    unknown: u64,
+    unknown: Vec<ouro_arc::UnconfirmedSend>,
     chats: Vec<OwedChat>,
     streaks: Vec<fix::Streak>,
     /// When each promise is due, its kind and id, and why nothing is set to keep it.
@@ -513,6 +513,23 @@ impl Reading {
         last.open = open;
         if last.at.is_none_or(|at| now > at) {
             last.at = Some(now);
+            let count = unknown.len() as u64;
+            if let Some((raised, usual)) = last.unknown.rise(count) {
+                let summary = format!("{count} unconfirmed sends in 24h");
+                let mut warning = format!(
+                    "{summary} (usual {usual}) — check each chat with peek_session before sending again:"
+                );
+                for send in unknown {
+                    let recipient = label(
+                        send.recipient
+                            .as_deref()
+                            .unwrap_or("recipient not recorded"),
+                    );
+                    let reason = label(send.reason.as_deref().unwrap_or("no delivery receipt"));
+                    warning.push_str(&format!("\n  - {recipient}: {reason}"));
+                }
+                changes.add("failing", raised, summary, warning);
+            }
             for (level, n, kind, what, action) in [
                 (
                     &mut last.abandoned,
@@ -520,13 +537,6 @@ impl Reading {
                     "failing",
                     "abandoned turns in 24h",
                     "inspect turn_attempts with arc_query",
-                ),
-                (
-                    &mut last.unknown,
-                    unknown,
-                    "failing",
-                    "unconfirmed sends in 24h",
-                    "check side_effect_journal with arc_query before retrying",
                 ),
                 (
                     &mut last.running,
@@ -628,6 +638,66 @@ mod tests {
     }
 
     #[test]
+    fn an_unconfirmed_send_warning_pairs_each_chat_with_its_reason_and_omits_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
+        let read = |now| {
+            sense(
+                &arc,
+                dir.path(),
+                &[],
+                "habit:heartbeat",
+                None,
+                None,
+                &Vec::new,
+                now,
+            )
+        };
+        for (key, chat, why) in [
+            ("a", "orchard", "sense did not answer in time"),
+            ("b", "garden", "reply lost\non disconnect"),
+            ("c", "kitchen", "helper offline"),
+        ] {
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            let payload = serde_json::json!({
+                "transport":"imessage", "conversation_id":chat, "text":"private message"
+            });
+            arc.begin_side_effect_with_payload(&attempt, &payload, None, 1)
+                .unwrap();
+            if key == "c" {
+                assert!(arc.record_failed_send(key, Some(1), why, 2).unwrap());
+            } else {
+                arc.unconfirmed_send(key, why, false, 2).unwrap();
+            }
+        }
+        assert!(!read(3).contains("unconfirmed sends"));
+        let body = read(4);
+        assert!(body.contains("2 unconfirmed sends in 24h"), "{body}");
+        for (chat, why) in [
+            ("imessage:orchard", "sense did not answer in time"),
+            ("imessage:garden", "reply lost on disconnect"),
+        ] {
+            assert!(
+                body.lines()
+                    .any(|line| line.contains(chat) && line.contains(why)),
+                "{body}"
+            );
+        }
+        assert!(
+            !body.contains("kitchen") && !body.contains("private message"),
+            "{body}"
+        );
+        assert!(!read(5).contains("unconfirmed sends"));
+        eprintln!("{body}");
+    }
+
+    #[test]
     fn only_a_send_that_became_unknown_in_the_last_day_shows_and_a_stale_one_is_given_up() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
@@ -668,6 +738,10 @@ mod tests {
         read(day + 5);
         let body = read(day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
+        assert!(
+            body.contains("recipient not recorded: no delivery receipt"),
+            "{body}"
+        );
     }
 
     #[test]

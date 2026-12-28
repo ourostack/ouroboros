@@ -1709,6 +1709,109 @@ fn a_turn_gets_the_send_message_address_only_when_a_send_there_lands_in_its_sess
     client.shutdown();
 }
 
+#[test]
+fn offline_before_handoff_leaves_the_key_free_but_never_relabels_an_earlier_send() {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(clock, echo_runner(), |_| {});
+    let send = || rig.host.send_proactive("chat", "room", "hello", "offline");
+    assert!(send().unwrap_err().contains("not connected"));
+    assert!(rig.store.get_side_effect("offline").unwrap().is_none());
+    let (client, rec) = connected(&rig, text_caps());
+    rig.host.notices().set_paused(true, 1).unwrap();
+    assert!(send().unwrap_err().contains("paused"));
+    rig.host.notices().set_paused(false, 2).unwrap();
+    let receipt = send().unwrap();
+    assert_eq!(rec.texts(), ["hello"]);
+    rig.host.shutdown();
+    assert!(send().is_err());
+    let row = rig.store.get_side_effect("offline").unwrap().unwrap();
+    assert_eq!(row.receipt.unwrap()["external_message_id"], receipt);
+    let events = rig
+        .store
+        .flight_events(&ouro_arc::day_from_ms(row.attempted_at_ms))
+        .unwrap();
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"] == "side_effect.failed")
+        .collect();
+    assert_eq!(failed.len(), 2);
+    assert!(failed[1]["reason"].as_str().unwrap().contains("paused"));
+    assert_eq!(failed[0]["idempotency_key"], "offline");
+    assert!(
+        failed[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not connected")
+    );
+    client.shutdown();
+}
+
+#[test]
+fn disconnecting_before_handoff_is_different_from_losing_the_answer() {
+    use ouro_sense_host::host::Host;
+
+    #[derive(Default)]
+    struct StopBeforeWrite(Mutex<Option<Host>>);
+    impl TurnRunner for StopBeforeWrite {
+        fn sending(&self, _: &str) {
+            if let Some(host) = self.0.lock().unwrap().take() {
+                host.shutdown();
+            }
+        }
+        fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+            unreachable!()
+        }
+        fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+            unreachable!()
+        }
+    }
+    for before in [false, true] {
+        let runner = Arc::new(StopBeforeWrite::default());
+        let rig = rig_with(runner.clone(), |_| {});
+        let (client, rec) = connected(&rig, text_caps());
+        if before {
+            *runner.0.lock().unwrap() = Some(rig.host.clone());
+        } else {
+            let host = rig.host.clone();
+            *rec.during.lock().unwrap() = Some(Box::new(move || host.shutdown()));
+        }
+        let key = "tool:send_message:cut";
+        let error = rig
+            .host
+            .send_proactive("chat", "room", "hello", key)
+            .unwrap_err();
+        let row = rig.store.get_side_effect(key).unwrap().unwrap();
+        let events = rig
+            .store
+            .flight_events(&ouro_arc::day_from_ms(row.attempted_at_ms))
+            .unwrap();
+        let failed = events.iter().find(|e| e["event"] == "side_effect.failed");
+        assert!(row.receipt.is_none());
+        if before {
+            assert!(rec.texts().is_empty());
+            assert_eq!(row.status, SideEffectStatus::Cleared);
+            assert!(rig.store.flag(&format!("refused:{key}")).unwrap());
+            assert!(error.contains("nothing was sent"), "{error}");
+            assert!(
+                failed.unwrap()["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("closed")
+            );
+        } else {
+            wait_for("the sense took the message", || rec.texts() == ["hello"]);
+            assert_eq!(row.status, SideEffectStatus::Unknown);
+            assert!(failed.is_none());
+            assert!(
+                error.contains("unconfirmed") && error.contains("Check"),
+                "{error}"
+            );
+            assert!(!error.contains("failed to deliver"), "{error}");
+        }
+        client.shutdown();
+    }
+}
+
 /// A sense that refuses every send.
 struct Refusing;
 

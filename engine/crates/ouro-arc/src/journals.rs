@@ -443,6 +443,15 @@ fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
     flag_in(tx, &format!("refused:{key}"))
 }
 
+fn set_refused(tx: &Tx<'_>, key: &str, now_ms: u64) -> Result<()> {
+    set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+    tx.conn().execute(
+        "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+        params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
+    )?;
+    Ok(())
+}
+
 fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
     Ok(tx.conn().query_row(
         "SELECT EXISTS(SELECT 1 FROM control_flags WHERE name = ?1 AND value = 1)",
@@ -1609,6 +1618,59 @@ impl ArcStore {
         })
     }
 
+    /// A refusal before dispatch proves nothing about an earlier or concurrent send.
+    /// Before an attempt, log the failure without claiming the key: a waiting relay still needs it.
+    pub fn record_failed_send(
+        &self,
+        key: &str,
+        attempt: Option<u32>,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let row = load_side_effect(tx, key)?;
+            match (&row, attempt) {
+                (None, None) => {}
+                (Some(rec), Some(1))
+                    if rec.action == "sense.outbound"
+                        && rec.status == SideEffectStatus::Attempted
+                        && rec.attempts == 1 =>
+                {
+                    set_refused(tx, key, now_ms)?;
+                }
+                _ => return Ok(false),
+            }
+            tx.append_flight_event(
+                &day_from_ms(now_ms),
+                &json!({
+                    "event": "side_effect.failed",
+                    "idempotency_key": key,
+                    "action": "sense.outbound",
+                    "digest": row.as_ref().map(|r| &r.digest),
+                    "attempts": attempt.unwrap_or_default(),
+                    "reason": reason,
+                    "at_ms": now_ms,
+                }),
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// For the copy answering a fresh send request. A cleared attempt alone could be
+    /// an old unknown that aged out. Check its refusal in the same snapshot.
+    pub fn send_never_left(&self, key: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let Some(row) = load_side_effect(tx, key)? else {
+                return Ok(true);
+            };
+            Ok(row.action == "sense.outbound"
+                && row.status == SideEffectStatus::Cleared
+                && row.attempts == 1
+                && row.receipt.is_none()
+                && terminal_refusal(tx, key)?)
+        })
+    }
+
     /// The target, which knows this key, says no attempt at it ever happened or will. Finish
     /// the reply's turn in the same transaction so recovery cannot replay it after a crash.
     pub fn record_refusal(&self, key: &str, turn_key: Option<&str>, now_ms: u64) -> Result<()> {
@@ -1638,7 +1700,7 @@ impl ArcStore {
                 }
                 note_send_check(tx, key, "iMessage refused the send.", false)?;
             }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            set_refused(tx, key, now_ms)?;
             let mark = |name: String| -> Result<()> {
                 tx.conn().execute(
                     "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
@@ -1646,7 +1708,6 @@ impl ArcStore {
                 )?;
                 Ok(())
             };
-            mark(format!("refused:{key}"))?;
             if let Some(inbound) = turn_key
                 && let Some(turn) = load_turn(tx, inbound)?
             {
@@ -1674,11 +1735,7 @@ impl ArcStore {
                     "only an unconfirmed send can be refused late",
                 ));
             }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
-            tx.conn().execute(
-                "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
-                params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
-            )?;
+            set_refused(tx, key, now_ms)?;
             flight(tx, now_ms, "side_effect.cleared", &rec)
         })
     }

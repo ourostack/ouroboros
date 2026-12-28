@@ -330,6 +330,34 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
 }
 
 #[test]
+fn a_refusal_before_handoff_cannot_clear_a_newer_attempt_or_a_lost_answer() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let key = "tool:send_message:test";
+    let mut send = attempt(key, true, false);
+    send.action = "sense.outbound";
+    assert!(store.send_never_left(key).unwrap());
+    store.begin_side_effect(&send, 1).unwrap();
+    assert!(!store.send_never_left(key).unwrap());
+    let newer = store.retry_with_same_key(key, 2).unwrap();
+    for attempt in [Some(1), Some(newer), None] {
+        assert!(!store.record_failed_send(key, attempt, "closed", 3).unwrap());
+    }
+    assert!(store.expire_attempt(key, newer, 4).unwrap());
+    assert!(!store.record_failed_send(key, Some(1), "closed", 5).unwrap());
+    assert_eq!(
+        store.get_side_effect(key).unwrap().unwrap().status,
+        SideEffectStatus::Unknown
+    );
+    assert!(!store.flag(&format!("refused:{key}")).unwrap());
+    assert!(!store.send_never_left(key).unwrap());
+    send.idempotency_key = "cleared";
+    store.begin_side_effect(&send, 6).unwrap();
+    store.clear_side_effect("cleared", 7).unwrap();
+    assert!(!store.send_never_left("cleared").unwrap());
+}
+
+#[test]
 fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     let b = bundle();
     let store = store_in(b.path());
