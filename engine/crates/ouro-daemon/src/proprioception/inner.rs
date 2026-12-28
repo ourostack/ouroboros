@@ -270,20 +270,27 @@ fn read_body(
     Ok(changes.render(arc, heartbeat))
 }
 
-/// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and whether
-/// another of its copies was told instead. One that waits for another copy to be told isn't said.
-fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, bool)> {
+/// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and what to
+/// do. One that waits for another copy to be told isn't said.
+fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, &'static str)> {
     let agent = root.file_stem().unwrap_or_default().to_string_lossy();
     let own = ["copilot", "mcp"].map(|area| format!("{agent} {area}: {}", peers::SIGN_IN_ENDS));
     let ending = |end: peers::Ending| {
-        let name = own.iter().find_map(|own| end.key.strip_prefix(own))?;
-        let name = name.to_string();
-        let elsewhere = match end.quiet.as_deref() {
-            None => false,
-            Some(peers::ELSEWHERE) => true,
+        let [copilot, server] = own.each_ref().map(|own| end.key.strip_prefix(own));
+        let todo = match end.quiet.as_deref() {
+            None => {
+                "replace it while it still works, and ask your person only once; `ouro-v2 doctor --probe` says how"
+            }
+            // Doctor takes a newer Copilot token from the vault by itself; a tool server keeps its own.
+            Some(peers::ELSEWHERE) if server.is_some() => {
+                "another of your copies was told and asks your person if it must, so don't ask too; this machine keeps the old sign-in until you sign in here with what that copy got, and `ouro-v2 doctor --probe` says how"
+            }
+            Some(peers::ELSEWHERE) => {
+                "another of your copies was told and has it, so don't ask your person too"
+            }
             Some(_) => return None,
         };
-        Some((name, end.ends_ms, elsewhere))
+        Some((copilot.or(server)?.to_string(), end.ends_ms, todo))
     };
     peers::endings(root, now)
         .into_iter()
@@ -304,7 +311,7 @@ struct Reading {
     disk: Option<Disk>,
     expires: Option<u64>,
     /// The sign-ins that end soon ([`sign_ins_ending`]).
-    ends: Vec<(String, u64, bool)>,
+    ends: Vec<(String, u64, &'static str)>,
     now: u64,
     heartbeat: bool,
 }
@@ -465,26 +472,21 @@ impl Reading {
                         format!("coming due: inner provider token {when} — check automatic renewal on the next request; use sense_status if it fails"));
             }
         }
-        for (name, at, elsewhere) in &ends {
+        for (name, at, todo) in &ends {
             let what = format!(
                 "the `{}` sign-in ends on {}",
                 label(name),
                 ouro_arc::format_iso8601_utc(*at)
             );
-            let who = if *elsewhere {
-                "another of your copies was told and has it, so don't ask your person too"
-            } else {
-                "replace it while it still works, and ask your person only once; `ouro-v2 doctor --probe` says how"
-            };
             if fresh(key(&["sign_in", name, &at.to_string()])) {
                 changes.add(
                     "sign_in",
                     1,
                     "a sign-in ends soon".into(),
-                    format!("coming due: {what} — {who}"),
+                    format!("coming due: {what} — {todo}"),
                 );
             } else {
-                changes.obligations.push(format!("{what}: {who}"));
+                changes.obligations.push(format!("{what}: {todo}"));
             }
         }
         if let Some(disk) = disk.filter(|d| d.total_bytes > 0) {
@@ -834,7 +836,8 @@ mod tests {
         let again = read(Some(peers::ELSEWHERE), 3);
         assert!(
             again.starts_with("body: steady — the `github-copilot` sign-in ends on")
-                && again.contains("don't ask your person too"),
+                && again.contains("don't ask your person too")
+                && again.contains("this machine keeps the old sign-in"),
             "{again}"
         );
         assert!(read(None, 20 * HOUR_MS).contains("call rest"));

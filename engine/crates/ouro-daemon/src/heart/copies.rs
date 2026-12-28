@@ -2040,7 +2040,10 @@ pub fn end_left_to_another(
         .iter()
         .filter_map(|copy| copy["ends_told"].as_array())
         .flatten()
-        .filter(|end| end["key"] == key && end["ends_ms"] == ends_ms)
+        .filter(|end| {
+            let same = |at| peers::same_end(at, ends_ms);
+            end["key"] == key && end["ends_ms"].as_u64().is_some_and(same)
+        })
         .map(|end| end["cut_off"] != true)
         .peekable();
     if (left && told.peek().is_none()) || told.any(|asked| asked) {
