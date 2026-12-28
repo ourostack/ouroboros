@@ -15,6 +15,12 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(super) const PREFIX: &str = "habit-pause-";
+
+pub(crate) fn is_question(key: &str) -> bool {
+    key.strip_prefix("scheduled:")
+        .is_some_and(|s| s.starts_with(PREFIX))
+}
+
 const END_HELP: &str = "set `pause_until` to a time with a zone (2027-01-04T12:00:00Z), owner/repo#12, a GitHub issue or pull request URL, or `permanent` for no reminder";
 // 12 hours: Ouroboros in #4042 on 2026-12-27, ask before the reported 13-hour delay; derived from the incident.
 const DEFAULT_REVIEW_MS: u64 = 12 * 60 * 60_000;

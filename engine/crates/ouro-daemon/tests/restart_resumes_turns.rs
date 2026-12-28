@@ -1782,6 +1782,12 @@ fn only_a_turn_still_wanted_goes_on_after_a_restart() {
 
 #[test]
 fn a_superseded_pause_question_cannot_resume_after_a_second_restart() {
+    for cancelled in [false, true] {
+        restart_after_pause_change(cancelled);
+    }
+}
+
+fn restart_after_pause_change(cancelled: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     std::fs::create_dir_all(root.join("habits")).unwrap();
@@ -1795,6 +1801,9 @@ fn a_superseded_pause_question_cannot_resume_after_a_second_restart() {
         let key = format!("{session}:{}", task.next_run_ms.unwrap());
         cut_off(&store, &session, &key, 1, false);
         store.note_turn_step(&key).unwrap();
+        if cancelled {
+            store.cancel_scheduled_task(&task.id).unwrap();
+        }
         key
     };
     std::fs::write(
@@ -1812,7 +1821,11 @@ fn a_superseded_pause_question_cannot_resume_after_a_second_restart() {
         );
         assert_eq!(
             store.turn_attempt(&key).unwrap().unwrap().status,
-            TurnStatus::Completed
+            if cancelled {
+                TurnStatus::Abandoned
+            } else {
+                TurnStatus::Completed
+            }
         );
     }
 }

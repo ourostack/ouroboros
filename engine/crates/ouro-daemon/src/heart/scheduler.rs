@@ -2280,7 +2280,7 @@ mod pause_comparison {
         std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
         std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
         let lane = json!({"provider":"synthetic","model":"synthetic-1"});
-        let cfg = json!({"name":"review","outward":lane,"inner":lane});
+        let cfg = json!({"name":"review","autoUpdate":false,"outward":lane,"inner":lane});
         std::fs::write(root.join("agent.json"), cfg.to_string()).unwrap();
         let ids = ["timed", "open", "merged", "default", "heartbeat"];
         for id in ids {
