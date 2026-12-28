@@ -218,13 +218,18 @@ fn an_a2a_key_comes_back_for_its_own_identity_only() {
 }
 
 #[test]
-fn a_channel_is_kept_once_and_the_newest_wins() {
+fn a_channel_is_kept_once_and_only_replaced_when_it_may_be() {
     let (home, server) = (home(), StandIn::start(EMAIL, "channels"));
     let vault = server.vault(home.path(), "ada");
     assert!(vault.channel("telegram").unwrap().is_none());
-    vault.save_channel("telegram", "first").unwrap();
-    vault.save_channel("telegram", "second").unwrap();
-    vault.save_channel("mail", "other").unwrap();
+    let any = |_: &str| true;
+    vault.save_channel("telegram", "first", &any).unwrap();
+    vault.save_channel("telegram", "second", &any).unwrap();
+    vault.save_channel("mail", "other", &any).unwrap();
+    let only_first = |now: &str| now == "first";
+    vault
+        .save_channel("telegram", "third", &only_first)
+        .unwrap();
     let kept = vault.channel("telegram").unwrap().unwrap();
     assert_eq!(kept.as_str(), "second");
 }

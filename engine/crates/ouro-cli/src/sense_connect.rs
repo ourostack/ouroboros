@@ -512,7 +512,10 @@ impl Connect<'_> {
         let app = given(bot.app_id).or_else(|| had.clone());
         let app = id("Application (client) ID", "--app-id", app)?;
         let tenants = match bot.tenant {
-            Some(tenants) => tenants.split_whitespace().map(str::to_string).collect(),
+            Some(tenants) if self.bringing.is_some() => {
+                tenants.split_whitespace().map(str::to_string).collect()
+            }
+            Some(tenant) => vec![tenant.to_string()],
             None => self.options_named("--allowed-tenant"),
         };
         let tenants = match tenants.is_empty() {
@@ -977,10 +980,31 @@ impl Connect<'_> {
 
     /// The other machine that has this channel, when one does.
     fn elsewhere(&self) -> Result<Option<String>, Stop> {
-        if !(self.copies)().is_array() {
-            return Ok(None);
-        }
         let word = agent_word(self.bundle);
+        let copies = (self.copies)();
+        if !copies.is_array() {
+            // Nobody asked for this one channel, so nobody vouched that no other machine has it.
+            return match self.bringing {
+                None => Ok(None),
+                Some(_) => Err((
+                    format!(
+                        "`{}` can't see its other machines, because {}, so one may still have it on {}; nothing was changed",
+                        self.agent,
+                        match copies["off"].as_str() {
+                            Some(copies::NO_REMOTE) => "its bundle's git has no remote",
+                            Some(copies::NO_MACHINE_ID) => "this one has no id",
+                            _ => "its sync is off",
+                        },
+                        self.channel.name
+                    ),
+                    format!(
+                        "fix that and restart it, then run `{}` again; or, if no other machine has it, run `{}`",
+                        carry::command(self.bundle),
+                        self.command()
+                    ),
+                )),
+            };
+        }
         let unknown = |why: &str, fix: String| {
             Err((
                 format!(

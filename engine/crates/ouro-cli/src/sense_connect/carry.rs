@@ -16,6 +16,8 @@ const LOOK: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(600);
 /// 2 min: Claude 12-28, what the daemon gives its vault too; a guess.
 const VAULT: Duration = Duration::from_secs(120);
+/// 30 s: Claude 12-28, a lookup takes well under a second unless macOS is asking somebody; a guess.
+const KEYCHAIN: Duration = Duration::from_secs(30);
 /// What each job starts with before its channel's own options: its program, the daemon's socket
 /// and its token.
 const COMMON: usize = 5;
@@ -106,13 +108,12 @@ pub(super) fn save(
     sense: &str,
     record: &Value,
 ) -> Result<(), ouro_vault::VaultError> {
-    let kept = vault.channel(sense)?;
-    let kept: Option<Value> = kept.and_then(|kept| serde_json::from_str(&kept).ok());
     let at = |record: &Value| record["changed"].as_u64();
-    if kept.is_some_and(|kept| at(&kept) >= at(record)) {
-        return Ok(());
-    }
-    vault.save_channel(sense, &Zeroizing::new(record.to_string()))
+    let older = |kept: &str| {
+        let kept = serde_json::from_str::<Value>(kept).ok();
+        kept.is_none_or(|kept| at(&kept) < at(record))
+    };
+    vault.save_channel(sense, &Zeroizing::new(record.to_string()), &older)
 }
 
 /// What became of one channel.
@@ -151,6 +152,15 @@ impl Brought {
                 None if outcome.state == OutcomeState::Queued => {
                     Self::new(channel, "restarting", text)
                 }
+                // Only a person can point a bot in Azure, and nothing here shows that it is done.
+                None if channel.id == "teams" => Self::stopped(
+                    channel,
+                    (
+                        "it is connected here, and Microsoft may still send its messages elsewhere"
+                            .into(),
+                        text,
+                    ),
+                ),
                 None => Self::new(channel, "here", text),
             },
             Ok(_) => Self::new(channel, "here", String::new()),
@@ -288,7 +298,12 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
         }
     };
     let lines = brought.iter().map(|b| match &b.fix {
-        Some(fix) => format!("{}: {}. To fix it: {fix}.", b.sense, b.text),
+        Some(fix) => format!(
+            "{}: {}. To fix it: {}.",
+            b.sense,
+            b.text,
+            fix.trim_end_matches('.')
+        ),
         None => format!("{}: {}", b.sense, b.text),
     });
     let mut text = lines.collect::<Vec<_>>().join("\n");
@@ -305,8 +320,8 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
     out.findings = brought.iter().any(|b| b.fix.is_some());
     out.postcondition = Postcondition {
         checked: !is("restarting"),
-        holds: (!is("restarting")).then_some(!out.findings),
-        how: "watched each channel stay connected and say it works".into(),
+        holds: (!is("restarting")).then_some(brought.iter().all(|b| b.state == "here")),
+        how: "whether every channel is connected here and says it works".into(),
     };
     if is("restarting") {
         out.state = OutcomeState::Queued;
@@ -377,7 +392,7 @@ impl Connect<'_> {
         let service = format!("ouroboros-v2.{}", self.agent);
         let mut secrets = serde_json::Map::new();
         for account in self.accounts() {
-            let secret = self.keychain.get(&service, &account)?;
+            let secret = self.kept_here(&service, &account)?;
             let secret = secret.ok_or_else(|| format!("{account} is not in the login keychain"))?;
             secrets.insert(account, secret.into());
         }
@@ -403,6 +418,11 @@ impl Connect<'_> {
         Ok(Some(record))
     }
 
+    fn kept_here(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        let end = Instant::now() + KEYCHAIN;
+        self.keychain.get_before(service, account, end)
+    }
+
     fn already(&self, sense: &Value) -> Brought {
         let status = sense["health"]["status"].as_str().unwrap_or_default();
         if ["error", "needs_config"].contains(&status) {
@@ -410,7 +430,13 @@ impl Connect<'_> {
             let detail = detail.unwrap_or("it reports an error");
             return Brought::stopped(self.channel, self.stuck(detail));
         }
-        Brought::new(self.channel, "here", "it works here already.".into())
+        let text = match self.channel.id {
+            "teams" => {
+                "it is connected here already. Messages reach it once the bot's address in Azure leads here."
+            }
+            _ => "it works here already.",
+        };
+        Brought::new(self.channel, "here", text.into())
     }
 
     /// Sets this channel up from `record`, unless another computer has it.
@@ -449,9 +475,20 @@ impl Connect<'_> {
         let set_up = self.plist().exists();
         let secret = |account: &str| {
             // Someone may have given this computer a newer one since.
-            let here = || self.keychain.get(&service, account).ok().flatten();
+            let here = match set_up {
+                true => self.kept_here(&service, account).map_err(|e| {
+                    (
+                        format!("the login keychain can't be used: {e}; nothing was changed"),
+                        format!(
+                            "unlock the login keychain, then run `{}`",
+                            command(self.bundle)
+                        ),
+                    )
+                })?,
+                false => None,
+            };
             let kept = || record["secrets"][account].as_str().map(str::to_string);
-            let secret = set_up.then(here).flatten().or_else(kept);
+            let secret = here.or_else(kept);
             secret.ok_or_else(|| {
                 (
                     "what the vault keeps of it is not whole; nothing was changed".to_string(),

@@ -135,9 +135,21 @@ impl AgentVault {
     }
 
     fn write(&self, name: &str, username: &str, text: &str, notes: &str) -> Result<(), VaultError> {
+        self.write_over(name, username, text, notes, &|_| true)
+    }
+
+    fn write_over(
+        &self,
+        name: &str,
+        username: &str,
+        text: &str,
+        notes: &str,
+        replaces: &dyn Fn(&str) -> bool,
+    ) -> Result<(), VaultError> {
         let opened = unlock::open(&self.unlocks, &self.at)?;
         let wanted = || self.wanted();
-        opened.settle(client::lock(&opened.client).save(name, username, text, notes, &wanted))
+        let mut client = client::lock(&opened.client);
+        opened.settle(client.save(name, username, text, notes, replaces, &wanted))
     }
 
     /// An error once nobody waits for this job any more.
