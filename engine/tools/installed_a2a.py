@@ -74,6 +74,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
         elif len(body) > 1024 * 1024:
             self.reply({"error": "payload_too_large"}, 413)
         else:
+            self.server.submissions += 1
             self.server.inbox[did] = [{"queueId": "q1", "message": json.loads(body)}]
             self.reply({"taskId": "q1", "state": "submitted"}, 202)
 
@@ -176,6 +177,7 @@ def check_file_delivery(test, installed, root):
         with tempfile.TemporaryDirectory(dir=root) as tmp, ExitStack() as stack:
             server = stack.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Relay))
             server.inbox, server.allowed = {}, {}
+            server.submissions = 0
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             stack.callback(thread.join)
@@ -206,9 +208,15 @@ def check_file_delivery(test, installed, root):
                     test.assertEqual((bob.state / "session-media" / digest).read_bytes(), image)
                 print(f"A2A installed pair: {route}, 380 KiB PNG: " +
                       ("text-only peer got the caption and sender saw the warning" if legacy else "turn image matches"))
+                wait_for("relay acknowledgment", lambda: not server.inbox.get(bob.did))
+                expected = 1 if route == "direct" else 2
+                wait_for("receiver intake", lambda: len(list((bob.home / "seen").glob("*.json"))) == expected)
+                before = set((bob.home / "seen").glob("*.json"))
+                test.assertEqual(server.submissions, expected - 1)
                 refused = alice.send(bob, f"oversized-{route}", image.ljust(512 * 1024 + 1, b"x"))
                 test.assertTrue(refused["is_error"])
                 test.assertIn("512 KiB", refused["content"])
                 test.assertFalse(bob.turns(f"oversized-{route}"))
-                wait_for("relay acknowledgment", lambda: not server.inbox.get(bob.did))
+                test.assertEqual(server.submissions, expected - 1)
+                test.assertEqual(set((bob.home / "seen").glob("*.json")), before)
                 print(f"A2A installed pair: {route}, oversized file refused with limit; no caption")
