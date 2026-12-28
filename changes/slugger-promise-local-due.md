@@ -1,1 +1,2 @@
 - `track_promise` takes a deadline in local time. Give `due` as `2026-12-21T12:00` or `9am` with `time_zone`, an IANA zone or a friend's name, and the reply says the deadline back in that zone. The agent no longer converts it to UTC by hand.
+- `schedule_task` and `track_promise` refuse a local time that also names a zone or offset they would have ignored, such as `2026-12-21T09:00[America/New_York]` with `time_zone`.
