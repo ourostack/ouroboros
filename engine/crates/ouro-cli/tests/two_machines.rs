@@ -112,6 +112,10 @@ impl Machine {
     }
 
     fn start_with(&mut self, flags: &[&str]) {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.home.join("daemon.log"));
         let daemon = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .current_dir(self.root())
             .args(["up", "--foreground"])
@@ -124,7 +128,7 @@ impl Machine {
             .env_remove("OURO_AGENT_HOME")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(log.unwrap())
             .spawn()
             .unwrap();
         let pid = daemon.id();
@@ -373,6 +377,184 @@ fn a_copy_the_remote_refuses_or_never_hears_says_so_and_still_answers() {
         let record: Value = serde_json::from_str(&there).unwrap();
         assert_eq!(record["stopped"], true);
     }
+}
+
+#[test]
+fn doctor_gives_the_remote_s_own_words_for_a_note_it_refuses_until_it_takes_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let hook = private_remote(dir.path()).join("hooks/pre-receive");
+    // It takes all but the notes, so a push of the bundle works.
+    let refuses = "#!/bin/sh\nwhile read -r _ _ ref; do\n  case \"$ref\" in refs/ouro/copies/*)\n    echo 'Notes are not welcome here.'\n    exit 1 ;;\n  esac\ndone\n";
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, refuses).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a = Machine::new(dir.path(), "desk", "desk");
+    let flags = ["--synthetic", "--sense-socket", "state/test.sock"];
+    let copies = |a: &Machine| {
+        let report = run(&a.home, &a.root(), &["doctor"])["data"].clone();
+        let lines = report["lines"].as_array().unwrap();
+        let line = lines.iter().find(|l| l["area"] == "copies").unwrap();
+        let since = report["local_copies"][0]["failed_since_ms"].as_u64();
+        (line.clone(), since)
+    };
+    let refused = |a: &Machine, words: &str| {
+        wait_for("the refusal in doctor", Duration::from_secs(150), || {
+            let (line, since) = copies(a);
+            let says = line["says"].as_str().unwrap();
+            says.contains(words)
+                .then_some((line.clone(), since.unwrap()))
+        })
+    };
+    let logged = |a: &Machine, what: &str| {
+        let log = std::fs::read_to_string(a.home.join("daemon.log")).unwrap();
+        log.lines().filter(|l| l.contains(what)).count()
+    };
+
+    a.start_with(&flags);
+    let (line, since) = refused(&a, "Notes are not welcome here");
+    assert_eq!(line["problem"], "copy_not_heard", "{line}");
+    assert_eq!(line["ok"], false);
+    assert!(line["says"].as_str().unwrap().contains(" since 20"));
+    let fix = line["fix"].as_str().unwrap();
+    assert!(fix.contains("refs/ouro/copies/*"), "{fix}");
+    assert!(!fix.contains("ouro-v2 up"), "it runs: {fix}");
+
+    // Another start, after a crash or a plain stop: this daemon's own reason, and the first time.
+    let crash = |a: &mut Machine| {
+        let mut daemon = a.daemon.take().unwrap();
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+    };
+    let stop = |a: &mut Machine| {
+        assert_eq!(run(&a.home, &a.root(), &["down"])["ok"], true);
+        assert!(a.daemon.take().unwrap().wait().unwrap().success());
+    };
+    for (words, end) in [
+        ("Not today.", &crash as &dyn Fn(&mut Machine)),
+        ("Never.", &stop as &dyn Fn(&mut Machine)),
+    ] {
+        end(&mut a);
+        std::fs::write(&hook, refuses.replace("Notes are not welcome here.", words)).unwrap();
+        a.start_with(&flags);
+        assert_eq!(refused(&a, words).1, since);
+        assert_eq!(logged(&a, "notes_failing"), 1);
+        assert_eq!(logged(&a, "notes_working_again"), 0);
+    }
+
+    // Then it mends by itself, at the next try of a copy on its own, a minute on.
+    std::fs::remove_file(&hook).unwrap();
+    wait_for("a note that goes out", Duration::from_secs(150), || {
+        let (line, since) = copies(&a);
+        let says = line["says"].as_str().unwrap();
+        (since.is_none() && says.starts_with("desk.local (here): alive")).then_some(())
+    });
+    assert_eq!(logged(&a, "notes_failing"), 1);
+    assert_eq!(logged(&a, "notes_working_again"), 1);
+}
+
+#[test]
+fn advice_on_failing_notes_fits_whether_the_copy_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    std::fs::rename(&remote, dir.path().join("away")).unwrap();
+    let mut a = Machine::new(dir.path(), "desk", "desk");
+    let sibling = a.home.join("usual.ouro");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::copy(a.root().join("agent.json"), sibling.join("agent.json")).unwrap();
+    a.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    let (home, root) = (a.home.clone(), a.root());
+    let pid = a.daemon.as_ref().unwrap().id().to_string();
+    let line = |bundle: &Path, area: &str| {
+        let report = run(&home, bundle, &["doctor"])["data"].clone();
+        let mut lines = report["lines"].as_array().unwrap().iter();
+        lines.find(|l| l["area"] == area).cloned()
+    };
+    let fix = |line: &Value| line["fix"].as_str().unwrap_or_default().to_string();
+    let signal = |what: &str| {
+        let told = Command::new("kill").args([what, &pid]).status();
+        assert!(told.unwrap().success());
+    };
+    wait_for("the sibling's advice", Duration::from_secs(30), || {
+        let line = line(&sibling, "local copy")?;
+        fix(&line).contains("refs/ouro/copies/*").then_some(())
+    });
+
+    // Frozen: it runs and can't answer.
+    signal("-STOP");
+    let own = line(&root, "copies").unwrap();
+    signal("-CONT");
+    let says = own["says"].as_str().unwrap();
+    assert!(says.contains("daemon runs but didn't answer"), "{own}");
+    assert!(says.contains("can't publish its note"), "{own}");
+    assert!(!fix(&own).contains("ouro-v2 up"), "{own}");
+
+    let mut daemon = a.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let dead = line(&sibling, "local copy").unwrap();
+    assert!(
+        fix(&dead).starts_with("start it with `ouro-v2 up --bundle"),
+        "{dead}"
+    );
+}
+
+#[test]
+fn a_copy_that_can_t_keep_a_record_logs_why_its_notes_fail_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    std::fs::rename(&remote, dir.path().join("away")).unwrap();
+    let mut a = Machine::new(dir.path(), "desk", "desk");
+    std::fs::write(a.home.join(".ouro-cli/copies"), "").unwrap();
+    a.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    let failing = || {
+        let log = std::fs::read_to_string(a.home.join("daemon.log")).unwrap();
+        let lines = log.lines().filter(|l| l.contains("notes_failing"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    wait_for("the log says why", Duration::from_secs(30), || {
+        failing()
+            .first()
+            .map(|l| assert!(l.contains("remote.git"), "{l}"))
+    });
+    // Long enough for the daemon to look at it many times.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(failing().len(), 1);
+}
+
+#[test]
+fn notes_switched_off_after_a_refusal_are_not_called_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    std::fs::rename(&remote, dir.path().join("away")).unwrap();
+    let mut a = Machine::new(dir.path(), "desk", "desk");
+    let flags = ["--synthetic", "--sense-socket", "state/test.sock"];
+    a.start_with(&flags);
+    let own = |a: &Machine| run(&a.home, &a.root(), &["doctor"])["data"]["local_copies"][0].clone();
+    let failing = |a: &Machine| own(a)["note_problem"].is_string().then_some(());
+    wait_for("the failure", Duration::from_secs(30), || failing(&a));
+    let mut daemon = a.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    // Nothing runs, so nothing sends its next note by itself.
+    let down = run(&a.home, &a.root(), &["doctor"])["data"].clone();
+    let lines = down["lines"].as_array().unwrap();
+    let line = lines.iter().find(|l| l["area"] == "copies").unwrap();
+    let fix = line["fix"].as_str().unwrap();
+    assert!(fix.starts_with("start it with `ouro-v2 up"), "{line}");
+
+    let agent = a.root().join("agent.json");
+    let text = std::fs::read_to_string(&agent).unwrap();
+    let mut agent_json: Value = serde_json::from_str(&text).unwrap();
+    agent_json["sync"]["enabled"] = json!(false);
+    std::fs::write(&agent, agent_json.to_string()).unwrap();
+    a.start_with(&flags);
+    wait_for("the failure to clear", Duration::from_secs(30), || {
+        own(&a)["note_problem"].is_null().then_some(())
+    });
+    let log = std::fs::read_to_string(a.home.join("daemon.log")).unwrap();
+    assert!(log.contains("notes_failing"), "{log}");
+    assert!(!log.contains("notes_working_again"), "{log}");
 }
 
 #[test]
