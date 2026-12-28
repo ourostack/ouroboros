@@ -198,7 +198,7 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
 /// Whether task `id` is a handed-off job or the wake that tells of one.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
-fn is_of_one(id: &str) -> bool {
+pub(crate) fn is_of_one(id: &str) -> bool {
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 

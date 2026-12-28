@@ -388,6 +388,32 @@ fn a_promise_can_rest_on_a_job_until_it_is_over() {
 }
 
 #[test]
+fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
+    let w = world(model(|prompt, request| {
+        Ok(if has_result(request) || prompt.contains("What is open?") {
+            say("Looked.")
+        } else {
+            call("ask", "hand_off", json!({"ask": "Which year?"}))
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    let ask = json!({"status": "asked", "words": "compare the trams", "keptBy": id,
+        "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
+    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
+    let mut req = TurnRequest::new("cli:board", "What is open?");
+    req.trust = Trust::Family;
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    let request = w.model.requests().pop().unwrap();
+    let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
+    let seen = texts.join("\n");
+    assert!(seen.contains(&format!("- on {id} (")), "{seen}");
+    assert!(!seen.contains("nothing I can see"), "{seen}");
+}
+
+#[test]
 fn a_job_stays_with_the_machine_it_was_handed_off_on() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     w.arc().set_machine("mini").unwrap();
