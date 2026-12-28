@@ -292,7 +292,12 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) -> U
     check_jobs(agent, bundle, report, &launchd::system)
 }
 
-fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::Runner<'_>) -> UpdateJob {
+fn check_jobs(
+    agent: &str,
+    bundle: &Path,
+    report: &mut Value,
+    runner: launchd::Runner<'_>,
+) -> UpdateJob {
     let run = |program: &str, args: &[&str]| runner(program, args).ok();
     let Some(uid) = run("id", &["-u"]) else {
         return UpdateJob::Unreadable;
@@ -305,7 +310,7 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
         std::env::current_exe().ok().as_deref(),
         uid,
         &agents_dir,
-        &launchd::system,
+        runner,
     );
     let ran = jobs.iter().any(|j| {
         j.loaded
@@ -608,10 +613,13 @@ mod tests {
                     assert!(configured, "do not require a desktop for a headless daemon");
                     desktop.clone()
                 }
-                ("launchctl", ["print", _]) => Err("service not loaded".into()),
+                ("launchctl", ["print", _]) => Err("Could not find service".into()),
                 _ => unreachable!(),
             };
-            check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
+            let update = check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
+            if configured {
+                assert_eq!(update, UpdateJob::Unloaded);
+            }
             report
         };
         let missing = report(true, Err("Could not find domain for user gui: 501".into()));
