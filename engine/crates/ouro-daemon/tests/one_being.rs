@@ -945,7 +945,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
             && seen.contains("0 done, nobody linked: #1 book the boat; #2 tell Sam"),
         "{seen}"
     );
-    assert!(seen.contains("nothing is set to keep it"), "{seen}");
+    assert!(seen.contains("no card or task for the whole ask"), "{seen}");
     assert!(!board("chat-sam", "friend-sam").contains(&line));
 
     let step = |id: &serde_json::Value, step: &str| {
@@ -960,7 +960,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     let seen = board(OWNER_CHAT, "friend-owner");
     assert!(
         seen.contains(&line)
-            && seen.contains("1 done, nobody linked: #2 tell Sam; nothing is set to keep it ["),
+            && seen.contains("1 done, nobody linked: #2 tell Sam; no card or task for the whole ask ["),
         "{seen}"
     );
     let last = step(&id, "tell Sam").unwrap();
