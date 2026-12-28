@@ -215,7 +215,8 @@ ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 sessions --agent <agent> --json
 ouro-v2 sessions --agent <agent> --show <session-id>
-ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
+ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "status check" --json   # one real turn on the live model, kept in the agent's record
+ouro-v2 time-turns --count 100 --json   # time the engine on a throwaway agent; no real agent, no paid model
 ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
 ouro-v2 flight XY123 2027-03-04 --agent <agent>   # where a flight stands, and the call that watches it
@@ -223,6 +224,8 @@ ouro-v2 models --agent <agent> --json   # models the agent's credential can use,
 ouro-v2 models --agent <agent> --test --json   # ask each model the lanes have, live, and say how to fix one that doesn't answer
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
 ```
+
+To time the engine, idle or while the machine is busy, use `ouro-v2 time-turns`. It times the build you run it from, so to time a change run your branch's `target/release/ouro-v2`. It sends `--count` messages, one after another, to an agent it makes and deletes, with the offline model, so what it shows is the engine's own part of a reply. A run that is interrupted leaves its folder, `ouro-time-turns-…`, among the machine's temporary files. `run-turn` uses the agent's live model and keeps every turn in its record. With `--synthetic` the model is offline, and the turn is kept all the same.
 
 After restoring `state/ouro.db`, you can list and read conversations without starting the daemon or recreating `state/sessions`. The list uses the database history where one exists and includes histories saved only on disk. It orders stored conversations by their latest journal entry and disk-only conversations by file time. Conversations with no known time come last, in session ID order. Counts and previews exclude refused turns. If a history needs the journal to check for refusals and the journal is unavailable, the command reports an error rather than showing unchecked messages.
 

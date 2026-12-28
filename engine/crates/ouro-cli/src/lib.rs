@@ -44,6 +44,7 @@ mod serve;
 mod serve_v1;
 mod startup;
 mod sync;
+mod time_turns;
 pub mod updater;
 
 use ax::{
@@ -809,7 +810,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "run-turn",
         aliases: &[],
-        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming, and wait until it ends, however long it takes and through a restart of the daemon",
+        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming, and wait until it ends, however long it takes and through a restart of the daemon. The turn uses the agent's live model and is kept in its record, as one with `--synthetic` is too. To time the engine, use `ouro-v2 time-turns`",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -834,7 +835,10 @@ const COMMANDS: &[Command] = &[
                 "local",
                 "Run locally even if ouro-daemon is running for this bundle",
             ),
-            SYNTHETIC,
+            Flag::bool_opt(
+                "synthetic",
+                "Use the offline synthetic model instead of the lane's provider; the turn is still kept in the agent's record",
+            ),
             CRED_STDIN,
             CRED_FILE,
             ALLOW_ENV,
@@ -848,6 +852,23 @@ const COMMANDS: &[Command] = &[
             "turn_failed",
         ],
         example: "ouro-v2 run-turn --agent default --message 'hello' --json",
+    },
+    Command {
+        name: "time-turns",
+        aliases: &[],
+        summary: "Time the engine's own part of a reply: sends messages to a throwaway agent with the offline model, says how long they took and deletes it. No real agent is used and no model is paid; needs no bundle",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[Flag::number(
+            "count",
+            1,
+            time_turns::MOST,
+            "How many messages to time, one after another, each in a conversation of its own (default: 100)",
+        )],
+        refusals: &["timing_failed"],
+        example: "ouro-v2 time-turns --count 100 --json",
     },
     Command {
         name: "chat",
@@ -4940,6 +4961,10 @@ fn execute(
     if p.command == "hatch" {
         return Ok(hatch::run(p));
     }
+    // It makes its own agent, and must never be handed a real one.
+    if p.command == time_turns::COMMAND {
+        return Ok(time_turns::command(p));
+    }
 
     let bundle_dir = match resolve_bundle_dir(p) {
         Ok(dir) => dir,
@@ -6402,7 +6427,8 @@ fn execute_for_bundle(
                 match live_turn(&client, &daemon, &req, body) {
                     Ok(v) => {
                         let root = daemon.bundle().root();
-                        let out = turn_outcome("run-turn", root, session, &v);
+                        let mut out = turn_outcome("run-turn", root, session, &v);
+                        time_turns::kept(p, true, &daemon, lane, session, &mut out);
                         ExecResult::Outcome {
                             text: turn_text(&out, &v),
                             outcome: Box::new(out),
@@ -6459,7 +6485,8 @@ fn execute_for_bundle(
                     Ok(r) => {
                         let v = r.to_json();
                         let root = daemon.bundle().root();
-                        let out = turn_outcome("run-turn", root, session, &v);
+                        let mut out = turn_outcome("run-turn", root, session, &v);
+                        time_turns::kept(p, false, &daemon, lane, session, &mut out);
                         ExecResult::Outcome {
                             text: turn_text(&out, &v),
                             outcome: Box::new(out),
@@ -6875,7 +6902,7 @@ fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Ou
     } else {
         Output {
             stdout: format!("{text}\n"),
-            stderr: String::new(),
+            stderr: time_turns::kept_note(outcome),
             exit,
         }
     }
