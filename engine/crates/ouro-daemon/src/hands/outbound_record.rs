@@ -459,7 +459,7 @@ fn holds_note(message: &Message, id: &str) -> bool {
 }
 
 /// How the id of a recorded send starts.
-const SEND_MARK: &str = "send:";
+pub(crate) const SEND_MARK: &str = "send:";
 
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -760,8 +760,9 @@ pub(crate) fn waiting_guidance(
             }
             let id = record.history_id();
             // Left in the queue: the history keeps it once the turn is over.
-            if viewer.is_guest()
-                && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+            if (!record.tracks_note_id && cancel.defers_note(&id))
+                || (viewer.is_guest()
+                    && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer)))
             {
                 continue;
             }
