@@ -36,8 +36,8 @@ use crate::{
 };
 use ouro_arc::{
     ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitInput, HabitReceipt,
-    KIND_HABITS, KIND_SCHEDULED_TASKS, Record, ScheduleExpr, ScheduledTask, bundle_db_path,
-    extract_habit_status, format_iso8601_utc,
+    KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record, ReminderRelay, ScheduleExpr,
+    ScheduledTask, bundle_db_path, extract_habit_status, format_iso8601_utc,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
@@ -610,8 +610,7 @@ fn build_habit_prompt(
 }
 
 /// The conversation a one-shot reminder must reach (`target_sense` and
-/// `target_conversation_id` both set). Such a reminder is done only once a `send_message`
-/// receipt shows it was delivered there.
+/// `target_conversation_id` both set). A hand-off waits for its own delivery.
 pub(crate) fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
     if !task.one_shot {
         return None;
@@ -655,10 +654,18 @@ fn reminder_attempt(
     Ok(u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1))
 }
 
+const WAITING_FOR_CHAT: &str = "Waiting for the busy chat to send the reminder.";
+
+fn handed_receipt_id(task_id: &str, due: u64) -> String {
+    format!("rcpt-{task_id}-{due}-relay")
+}
+
 /// How a run of a reminder with a delivery target settles.
 enum ReminderVerdict {
     /// Delivered to its target.
     Delivered,
+    /// The chat owns the send. Keep this occurrence claimed until its relay settles.
+    Handed,
     /// The turn chose to send nothing, for this reason: a decision, so it is not run again.
     Rested(String),
     /// Cancelled (or taken over) while it ran: an explicit skip, so it is not run again.
@@ -693,6 +700,7 @@ fn build_scheduled_task_prompt(
                 "Delivery target: sense=`{sense}`, conversation_id=`{conv}`. Your reply here \
                  reaches no one: deliver this reminder with the `send_message` tool. It is done \
                  once that send succeeds, or once you `rest` because they don't need it, with why. \
+                 If the result says `handed`, the chat takes it from here. Don't resend it. \
                  If you end any other way it runs again, so don't rest when a send failed. To send \
                  it later, schedule a new reminder with `schedule_task`, then rest.\n{retry_line}"
             )
@@ -1091,12 +1099,27 @@ impl BackgroundScheduler {
             self.undo_quiet_hours(arc, now_ms, report);
         }
 
-        let due = arc.list_scheduled_tasks().map_or(0, |tasks| {
-            let due = |t: &&ScheduledTask| {
-                t.enabled && t.status == "active" && t.next_run_ms.is_some_and(|at| at <= now_ms)
-            };
-            tasks.iter().filter(due).count()
-        });
+        let tasks = match arc.list_scheduled_tasks() {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                return;
+            }
+        };
+        let mut due = 0;
+        for task in &tasks {
+            if task.status == "running"
+                && let Err(e) = self.settle_handoff(arc, task, false, report)
+            {
+                report.errors.push(e.to_string());
+            }
+            if task.enabled
+                && task.status == "active"
+                && task.next_run_ms.is_some_and(|at| at <= now_ms)
+            {
+                due += 1;
+            }
+        }
         let waiting = self.held_up(due, now_ms);
         let held_up = waiting.is_some();
         self.waits(TASKS, waiting);
@@ -1146,6 +1169,25 @@ impl BackgroundScheduler {
             let run_session = format!("scheduled:{}", claimed.task.id);
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
+            seen_task_ids.push(claimed.task.id.clone());
+            // The previous daemon can still own the sender while the new one starts.
+            if self.daemon.is_session_taken(&run_session) {
+                self.leave_busy(arc, &claimed, now_ms, report);
+                continue;
+            }
+            // A restart reclaimed this occurrence. Its message can still be queued even if
+            // the scheduler stopped before saving the turn's receipt.
+            match self.settle_handoff(arc, &claimed.task, true, report) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    if let Err(e) = arc.release_scheduled_task_claim(&claimed) {
+                        report.errors.push(e.to_string());
+                    }
+                    return;
+                }
+            }
             // One that watches a job is known on this machine alone.
             let returns = !claimed.task.one_shot
                 && crate::heart::monitors::of(arc, &claimed.task.id).is_none();
@@ -1159,12 +1201,6 @@ impl BackgroundScheduler {
             if given_up.contains(&run_key) || copies.is_some_and(|c| c.ran(&run_key)) {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));
-                continue;
-            }
-            seen_task_ids.push(claimed.task.id.clone());
-            // Asked before the run starts, so that one that can't go on doesn't use up a start.
-            if self.daemon.is_session_taken(&run_session) {
-                self.leave_busy(arc, &claimed, now_ms, report);
                 continue;
             }
             let Some(start) = start else {
@@ -1183,6 +1219,105 @@ impl BackgroundScheduler {
             }
             runs += 1;
         }
+    }
+
+    /// A relay either sends the line, hears it in the chat's answer, or finishes without
+    /// confirming it. The relay already wakes the agent about an omission or doubtful send;
+    /// report that here rather than starting a competing retry.
+    fn settle_handoff(
+        &self,
+        arc: &ArcStore,
+        task: &ScheduledTask,
+        reclaimed: bool,
+        report: &mut TickReport,
+    ) -> ouro_arc::Result<bool> {
+        let (Some((sense, chat)), Some(due), Some(claim)) = (
+            reminder_target(task),
+            task.next_run_ms,
+            task.claim_token.as_deref(),
+        ) else {
+            return Ok(false);
+        };
+        let run = crate::heart::copies::task_run(&task.id, due);
+        // Do not sample the set of lines until the sender has stopped adding to it.
+        if !reclaimed
+            && self
+                .daemon
+                .is_session_taken(&format!("scheduled:{}", task.id))
+        {
+            return Ok(true);
+        }
+        if reclaimed && let Some(copies) = self.daemon.copies() {
+            copies.recover_forwarded_reminder(&run)?;
+        }
+        let id = handed_receipt_id(&task.id, due);
+        let saved = arc.get_record(KIND_HABIT_RECEIPTS, &id)?;
+        // The worker writes this only after its last tool. Read it before sampling
+        // delivery so the first line cannot settle a turn still handing over more.
+        if !reclaimed && saved.is_none() {
+            return Ok(false);
+        }
+        let Some(relay) = arc.reminder_handoffs(&run)?.outcome else {
+            return Ok(false);
+        };
+        // Recovery can release an old sender after the hand-off receipt was saved.
+        // Retire it before a later wake of the same monitor can resume it.
+        arc.retire_recovered_sender(&run)?;
+        if relay == ReminderRelay::Waiting && !reclaimed {
+            return Ok(true);
+        }
+        let mut receipt: HabitReceipt = match saved {
+            Some(_) if relay == ReminderRelay::Waiting => return Ok(true),
+            Some(rec) => serde_json::from_value(rec.body)?,
+            None => HabitReceipt::new(
+                id,
+                &task.id,
+                "scheduled_task",
+                task.last_run_ms.unwrap_or(due),
+                "handed",
+                0,
+                WAITING_FOR_CHAT,
+                false,
+            ),
+        };
+        if relay == ReminderRelay::Waiting {
+            arc.record_habit_receipt(&receipt)?;
+            return Ok(true);
+        }
+        let delivered = relay == ReminderRelay::Delivered;
+        let diagnostic = format!(
+            "Reminder `{}` ({}) was handed to {sense} conversation `{chat}`, but its delivery \
+             was not confirmed. Check that conversation before sending it again.",
+            task.title, task.id
+        );
+        if delivered {
+            receipt.outcome = "completed".into();
+            receipt.summary = "The busy chat sent the reminder.".into();
+        } else {
+            receipt.outcome = "undelivered".into();
+            receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
+        }
+        if !arc.finish_handed_reminder(claim, &receipt)? {
+            return Ok(true);
+        }
+        self.daemon.mark_snapshots_dirty();
+        let now = self.daemon.clock().now_ms();
+        if !delivered {
+            self.emit(
+                TelemetryEvent::new("scheduler", "reminder_delivery_failed", Level::Error, now)
+                    .attr("task_id", task.id.as_str())
+                    .attr("target_sense", sense)
+                    .attr("conversation_id", chat)
+                    .attr("diagnostic", diagnostic.as_str()),
+            );
+            report.errors.push(diagnostic);
+        }
+        self.publish_event(
+            "scheduler_task_settled",
+            json!({"task_id": task.id, "outcome": receipt.outcome, "delivered": delivered}),
+            now,
+        );
+        Ok(true)
     }
 
     /// Puts back a claimed task whose own session is still in a turn, to be claimed again later.
@@ -1353,6 +1488,26 @@ impl BackgroundScheduler {
         };
 
         let finished_ms = self.daemon.clock().now_ms();
+        let run = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
+        let handed = if target.is_some() {
+            let relays = self
+                .daemon
+                .copies()
+                .map_or(Ok(()), |copies| copies.recover_forwarded_reminder(&run))
+                .and_then(|()| arc.reminder_handoffs(&run));
+            match relays {
+                Ok(relays) => relays.outcome.is_some(),
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    if let Err(e) = arc.release_scheduled_task_claim(&claimed) {
+                        report.errors.push(e.to_string());
+                    }
+                    return true;
+                }
+            }
+        } else {
+            false
+        };
         let verdict = target.as_ref().map(|(sense, conv)| {
             // The turn may still name it by the DID its notes hold.
             let there = |d: &Delivered| {
@@ -1360,7 +1515,7 @@ impl BackgroundScheduler {
                     || address(&d.conversation_id)
                         .is_some_and(|now| d.sense == *sense && now == *conv)
             };
-            if delivered.iter().any(there) {
+            if !handed && delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;
             }
             let current = arc
@@ -1375,6 +1530,9 @@ impl BackgroundScheduler {
             if !still_claimed {
                 let status = current.map_or_else(|| "deleted".to_string(), |t| t.status);
                 return ReminderVerdict::Skipped(status);
+            }
+            if handed {
+                return ReminderVerdict::Handed;
             }
             if outcome_str == "refused" {
                 return ReminderVerdict::Undelivered {
@@ -1458,12 +1616,19 @@ impl BackgroundScheduler {
         if no_model {
             outcome_str = NO_MODEL.into();
         }
-        let receipt = HabitReceipt::new(
+        let receipt_id = if matches!(verdict, Some(ReminderVerdict::Handed)) {
+            outcome_str = "handed".into();
+            summary = WAITING_FOR_CHAT.into();
+            handed_receipt_id(&claimed.task.id, occurrence_ms)
+        } else {
             format!(
                 "rcpt-{}-{finished_ms}-{}",
                 claimed.task.id,
                 random_hex(&OsRng, 4)
-            ),
+            )
+        };
+        let receipt = HabitReceipt::new(
+            receipt_id,
             claimed.task.id.clone(),
             "scheduled_task",
             finished_ms,
@@ -1474,11 +1639,15 @@ impl BackgroundScheduler {
         );
         if let Err(e) = arc.record_scheduled_receipt(&key, &receipt) {
             report.errors.push(e.to_string());
+            if handed && let Err(e) = arc.release_scheduled_task_claim(&claimed) {
+                report.errors.push(e.to_string());
+            }
         }
         let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let mut retry_at_ms = None;
         let mut diagnostic = None;
         match &verdict {
+            Some(ReminderVerdict::Handed) => {}
             Some(ReminderVerdict::Skipped(status)) => {
                 self.emit(
                     TelemetryEvent::new("scheduler", "reminder_skipped", Level::Info, finished_ms)
@@ -1585,6 +1754,7 @@ impl BackgroundScheduler {
         self.daemon.mark_snapshots_dirty();
         let delivered_to_target = verdict
             .as_ref()
+            .filter(|_| !handed)
             .map(|v| matches!(v, ReminderVerdict::Delivered));
         let mut ran =
             TelemetryEvent::new("scheduler", "scheduled_task_ran", Level::Info, finished_ms)

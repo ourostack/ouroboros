@@ -69,6 +69,9 @@ pub struct Call {
     pub input: Value,
     /// What its first try was sent under here.
     key: String,
+    /// The occurrence asking for this text, before its session is named abroad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder: Option<String>,
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
@@ -281,8 +284,9 @@ pub(super) struct Calls {
     answers: Mutex<HashMap<(String, u64), (Answer, bool)>>,
     /// The files of the calls to make, by the call's id: `None` while they come down.
     files: Mutex<HashMap<String, Option<Files>>>,
-    /// The slow calls being made now, by id.
-    slow: Mutex<HashSet<String>>,
+    /// Slow calls by id and forwarded reminders by send key. Only a live dispatch
+    /// can still enqueue a relay after the admission deadline.
+    in_flight: Mutex<HashSet<String>>,
     /// Some files came down, or a slow call has its answer, since the last look.
     look_now: AtomicBool,
 }
@@ -291,6 +295,10 @@ pub(super) struct Calls {
 type Files = (tempfile::TempDir, Value);
 
 impl Calls {
+    pub(super) fn sending(&self, key: &str) -> bool {
+        lock(&self.in_flight).contains(key)
+    }
+
     /// Whether this copy makes other copies' calls.
     pub(super) fn made_here(&self) -> bool {
         self.makes.get().is_some()
@@ -754,7 +762,7 @@ impl Copies {
             return Err(tool.undone(why));
         }
         match self.ask(&mut call, cancel) {
-            End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
+            End::Said(Ok(receipt)) => self.keep_receipt(&call, key, &receipt),
             // Only once that machine can't find it again.
             End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
             End::Said(Err(e)) if e.never_sent => Err(tool.unknown(e.why)),
@@ -957,6 +965,7 @@ impl Copies {
             trust,
             input: input.clone(),
             key: String::new(),
+            reminder: None,
             at_ms: now,
             left_ms: now,
         };
@@ -984,6 +993,28 @@ impl Copies {
     /// Leaves `call` for its machine and waits for how it ends.
     fn ask(&self, call: &mut Call, cancel: &CancelToken) -> End {
         call.left_ms = self.clock.now_ms();
+        // Recovery and the receiver must use the very same last possible start.
+        if call.reminder.is_some() {
+            let save = || -> ouro_arc::Result<()> {
+                let rec = self
+                    .store
+                    .get_record(KIND_CALLS, &call.id)?
+                    .ok_or_else(|| ouro_arc::ArcError::NotFound {
+                        kind: KIND_CALLS.into(),
+                        id: call.id.clone(),
+                    })?;
+                self.store.cas_update(
+                    KIND_CALLS,
+                    &call.id,
+                    rec.generation,
+                    &serde_json::to_value(&*call)?,
+                )?;
+                Ok(())
+            };
+            if let Err(e) = save() {
+                return End::Never(e.to_string());
+            }
+        }
         let at = format!("{CALLS}{}/{}", call.to, call.id);
         let mut left = Err(String::new());
         let began = std::time::Instant::now();
@@ -1013,10 +1044,39 @@ impl Copies {
         }
     }
 
+    /// When the caller stopped before it heard back, the durable request still names
+    /// the exact send to ask about. Never make another call to find out.
+    pub(crate) fn recover_forwarded_reminder(&self, run: &str) -> ouro_arc::Result<()> {
+        for rec in self.store.list(KIND_CALLS)? {
+            if rec.body["reminder"] != run {
+                continue;
+            }
+            let call: Call = serde_json::from_value(rec.body)?;
+            if let Some(send) = sent_key(&call.session, &call.id, &call.input) {
+                self.store.forward_reminder(
+                    run,
+                    &call.to,
+                    &send,
+                    Some(call.left_ms.saturating_add(SILENT)),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps the receipt of `call` as this machine's own send under `key`, and under the first
     /// try's, so a turn that a restart starts over finds it.
-    fn keep_receipt(&self, call: &Call, key: &str, receipt: &str) -> String {
+    fn keep_receipt(&self, call: &Call, key: &str, receipt: &str) -> Result<String, NoReceipt> {
         let mut receipt: Value = serde_json::from_str(receipt).unwrap_or_else(|_| json!({}));
+        if receipt["handed"] == true
+            && let Some(run) = &call.reminder
+        {
+            let send = sent_key(&call.session, &call.id, &call.input)
+                .ok_or_else(|| call.tool.unknown("could not identify the handed message"))?;
+            self.store
+                .forward_reminder(run, &call.to, &send, None)
+                .map_err(|e| call.tool.unknown(e))?;
+        }
         receipt["via"] = json!(call.to_name);
         let mut kept = receipt.clone();
         // As a sense's own receipt names it.
@@ -1026,7 +1086,7 @@ impl Copies {
         if keep(key) && keep(&call.key) {
             self.forget(call);
         }
-        receipt.to_string()
+        Ok(receipt.to_string())
     }
 
     /// Forgets `call` once the other machine can't find it any more. Whether it can't.
@@ -1061,7 +1121,10 @@ impl Copies {
             };
             // The window tells when the same words under a NEW key are a new message.
             // It never settles the original call, which a restart may still ask about.
-            if call.key != key && now.saturating_sub(call.at_ms) >= SAME_CALL {
+            // Separate wakes can ask for the same words in the same session.
+            if call.key != key
+                && (call.reminder.is_some() || now.saturating_sub(call.at_ms) >= SAME_CALL)
+            {
                 continue;
             }
             let same = call.session == session && call.input == *input;
@@ -1146,6 +1209,25 @@ impl Copies {
         };
         let left_before = before.is_some();
         let (to, to_name) = before.map_or(has, Ok).map_err(|why| tool.undone(why))?;
+        let mut reminder = None;
+        if tool == For::SendMessage
+            && !has_files(input)
+            && input["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+            && let Some(task) = session.strip_prefix("scheduled:")
+            && let Some(rec) = self
+                .store
+                .get_scheduled_task(task)
+                .map_err(|e| tool.undone(e))?
+            && rec.body.status == "running"
+            && let Some(due) = rec.body.next_run_ms
+            && let Some((target, chat)) = crate::heart::scheduler::reminder_target(&rec.body)
+            && let Ok(dest) = crate::hands::tools::destination(input)
+            && (dest.sense, dest.conversation_id) == (target, chat)
+        {
+            reminder = Some(task_run(task, due));
+        }
         let call = Call {
             id,
             tool,
@@ -1156,6 +1238,7 @@ impl Copies {
             trust,
             input: input.clone(),
             key: key.into(),
+            reminder,
             at_ms: now,
             left_ms: now,
         };
@@ -1248,10 +1331,10 @@ impl Copies {
                 Some((_, true)) => continue,
                 Some((answer, false)) => answer,
                 None if call.tool.is_slow() => {
-                    let begun = lock(&self.calls.slow).insert(call.id.clone());
+                    let begun = lock(&self.calls.in_flight).insert(call.id.clone());
                     // One may have ended since the look above, and said nobody was called.
                     if begun && lock(&self.calls.answers).contains_key(&this) {
-                        lock(&self.calls.slow).remove(&this.0);
+                        lock(&self.calls.in_flight).remove(&this.0);
                     } else if begun {
                         let daemon = Arc::clone(&daemon);
                         std::thread::spawn(move || {
@@ -1262,15 +1345,28 @@ impl Copies {
                                 lock(&copies.calls.answers).insert(this.clone(), (answer, false));
                                 copies.calls.look_now.store(true, Ordering::SeqCst);
                             }
-                            lock(&copies.calls.slow).remove(&this.0);
+                            lock(&copies.calls.in_flight).remove(&this.0);
                         });
                     }
                     continue;
                 }
-                None => match self.make(&daemon, call.clone()) {
-                    Some(answer) => answer,
-                    None => continue,
-                },
+                None => {
+                    let send = call
+                        .reminder
+                        .as_ref()
+                        .and_then(|_| sent_key(&call.session, &call.id, &call.input));
+                    if let Some(key) = &send
+                        && !lock(&self.calls.in_flight).insert(key.clone())
+                    {
+                        continue;
+                    }
+                    let answer = self.make(&daemon, call.clone());
+                    if let Some(key) = &send {
+                        lock(&self.calls.in_flight).remove(key);
+                    }
+                    let Some(answer) = answer else { continue };
+                    answer
+                }
             };
             let at = format!("{ANSWERS}{}/{}", call.from, call.id);
             let left = self.leave(&at, &answer).is_ok();
@@ -1284,6 +1380,20 @@ impl Copies {
         let sense = &sense.trim().to_string();
         let host = daemon.sense_host();
         let connected = host.as_ref().is_some_and(|h| h.is_connected(sense));
+        let forwarded = call
+            .reminder
+            .as_ref()
+            .and_then(|run| sent_key(&call.session, &call.id, &call.input).map(|send| (run, send)));
+        if connected
+            && let Some((run, send)) = &forwarded
+            && let Err(e) = self.store.expect_forwarded_reminder(run, &call.from, send)
+        {
+            return Some(Answer {
+                id: call.id,
+                left_ms: call.left_ms,
+                said: Err(call.tool.unknown(e)),
+            });
+        }
         let too_old = |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
         let made_before = self.made_before(host.as_ref(), sense, &call);
         // Kept until the message has gone.
@@ -1349,6 +1459,24 @@ impl Copies {
                 call.tool.unknown(why)
             }
         });
+        if let Some((_, send)) = forwarded
+            && said.as_ref().is_err_and(|error| error.never_sent)
+            && let Err(e) = self.store.set_flag(
+                &format!("reminder-unsent:{send}"),
+                true,
+                self.clock.now_ms(),
+            )
+        {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "reminder_refusal_not_saved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", e.to_string()),
+            );
+        }
         Some(Answer {
             id: call.id,
             left_ms: call.left_ms,
@@ -1653,6 +1781,7 @@ mod tests {
             session: abroad("cli:test"),
             trust: Trust::Family,
             key,
+            reminder: None,
             input,
             at_ms: 10,
             left_ms: 10,
@@ -1946,6 +2075,31 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_reminder_cannot_answer_the_same_words_at_a_later_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let mut call = message();
+        call.session = abroad("scheduled:train");
+        call.reminder = Some("scheduled:train:10".into());
+        copy.store
+            .put_record(KIND_CALLS, &call.id, &json!(call))
+            .unwrap();
+        assert_eq!(
+            copy.unanswered(&call.session, &call.key, &call.input)
+                .unwrap(),
+            Some(call.clone())
+        );
+        assert_eq!(
+            copy.unanswered(&call.session, "next-wake", &call.input)
+                .unwrap(),
+            None
+        );
+        let mut changed = call.input.clone();
+        changed["text"] = json!("other words");
+        assert!(copy.unanswered(&call.session, &call.key, &changed).is_err());
+    }
+
+    #[test]
     fn a_call_record_that_cannot_be_read_holds_up_only_its_own_message() {
         let dir = tempfile::tempdir().unwrap();
         let copy = copy(dir.path());
@@ -1954,6 +2108,8 @@ mod tests {
         copy.store.put_record(KIND_CALLS, "bad", &unread).unwrap();
         assert!(copy.carries(true, "cli:test", &call.key, &call.input));
         assert!(!copy.carries(true, "cli:test", "another", &call.input));
+        copy.recover_forwarded_reminder("scheduled:unrelated:10")
+            .unwrap();
     }
 
     #[test]
