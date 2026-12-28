@@ -506,12 +506,15 @@ export async function installRelease(
     })
     return source
   }
+  const failures: InstallFailure[] = []
   const shared = fs.mkdtempSync(path.join(staging, `${version}-`))
-  let sharedFailure: string | undefined
   try {
     return finish(shared, await buildFromInstalled(version, lookup, cliHome, shared, deps), true)
   } catch (error) {
-    if (!(error instanceof SharingUnavailable) && !timedOut(error)) sharedFailure = failureTail(message(error))
+    // An unavailable donor isn't a failed attempt. A download, verification or unpacking failure is.
+    if (!(error instanceof SharingUnavailable)) {
+      failures.push({ detail: `shared install: ${failureTail(message(error))}`, notServedYet: false, timedOut: timedOut(error) })
+    }
     emitNervesEvent({
       component: "daemon",
       event: "daemon.self_update_needs_npm",
@@ -529,7 +532,6 @@ export async function installRelease(
     ...(github ? [["github", [github.tarballUrl as string]] as [ReleaseSourceName, string[]]] : []),
     ["npmjs", [`${CLI_PACKAGE}@${version}`, "--registry", NPMJS_REGISTRY]],
   ]
-  const failures: InstallFailure[] = []
   for (const [source, spec] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
     const folder = fs.mkdtempSync(path.join(staging, `${version}-`))
     // A small machine keeps none of npm's downloads: they came to 137 MB on a KVM with 973 MB of storage.
@@ -556,10 +558,6 @@ export async function installRelease(
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })
     }
-  }
-  // A real failure before npm (for example a digest mismatch) rules out a timeout-only pass.
-  if (sharedFailure !== undefined && failures.some(failure => failure.timedOut)) {
-    failures.unshift({ detail: `shared install: ${sharedFailure}`, notServedYet: false, timedOut: false })
   }
   throw new ReleaseInstallError(version, failures)
 }
