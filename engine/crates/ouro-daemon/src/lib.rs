@@ -2677,6 +2677,8 @@ impl Daemon {
         if let Some(machine) = machine.or_else(|| ouro_core::turn::local_machine_id().ok()) {
             arc.set_machine(&machine)?;
         }
+        // Before any sense connects and asks what may be sent again.
+        arc.restore_given_up()?;
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.

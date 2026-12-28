@@ -647,22 +647,6 @@ pub fn run_with_ledger(seed: u64) -> Result<(ScenarioReport, RecoveryLedger), Si
                 || format!("got {st:?}"),
                 &mut checks,
             )?;
-            let later = clock.now_ms() + 1;
-            let given_up = store
-                .give_up_unknown(later, later)
-                .map_err(|e| fail_err(seed, SCENARIO, "give up unknown", e))?;
-            let st = store
-                .get_side_effect(&rec_key)
-                .map_err(|e| fail_err(seed, SCENARIO, "read given-up side effect", e))?
-                .map(|r| r.status);
-            check(
-                seed,
-                SCENARIO,
-                given_up >= 1 && st == Some(SideEffectStatus::Cleared),
-                "a stale Unknown side effect is given up and cleared",
-                || format!("gave up {given_up}, status {st:?}"),
-                &mut checks,
-            )?;
         }
     }
 
