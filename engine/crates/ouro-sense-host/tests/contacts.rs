@@ -3,14 +3,16 @@
 use crate::common::*;
 use ouro_core::exec::Trust;
 use ouro_sense_host::config::TransportBinding;
-use ouro_sense_host::contacts::{Card, Contacts};
-use ouro_sense_host::friends::{FriendRecord, reachable_address, same_address};
+use ouro_sense_host::contacts::{Card, Contacts, SavedContacts};
+use ouro_sense_host::friends::{
+    FriendDirectory, FriendRecord, StaticFriends, reachable_address, same_address,
+};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::client::SenseClient;
 use ouro_sense_sdk::{Capabilities, InboundParams};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PHONE: &str = "+15550100001";
 const EMAIL: &str = "kit@example.test";
@@ -42,6 +44,7 @@ fn card(name: &str, addresses: &[&str]) -> Card {
         name: name.into(),
         whose: Some("Pat".into()),
         addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        shared: Vec::new(),
     }
 }
 
@@ -198,6 +201,80 @@ fn two_possible_matches_merge_nothing() {
     assert!(shared_book.linked.lock().unwrap().is_empty());
     client.shutdown();
     other_client.shutdown();
+}
+
+#[test]
+fn a_shared_address_gives_nobody_anothers_trust() {
+    let dad = friend("dad", Trust::Family, "imessage-handle", EMAIL);
+    let shared = |phone: &str| Card {
+        shared: vec![EMAIL.into()],
+        ..card("Dad", &[phone])
+    };
+    let cards = vec![shared("+15550100003"), shared(PHONE)];
+    let (rig, book) = rig_with_cards(vec![dad], cards);
+    let (client, rec) = connected(&rig, text_caps());
+
+    let mut message = in_group(PHONE, "one");
+    message.transport_meta["participants"] = json!([PHONE, EMAIL]);
+    client.send_inbound(&message).unwrap();
+    held(&rig, "one");
+    // The record that has it is still its own.
+    message = in_group(EMAIL, "two");
+    client.send_inbound(&message).unwrap();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert!(rec.texts()[0].starts_with("dad Family"));
+    assert!(rig.host.wait_idle(T));
+    assert!(book.linked.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+/// The friends and their cards on their own, for a test that sets the time.
+fn directory(
+    patience: Duration,
+    read: impl Fn(&[String]) -> Result<Vec<Card>, String> + Send + Sync + 'static,
+) -> SavedContacts {
+    let contacts = SavedContacts::new(Arc::new(StaticFriends(vec![kit()])));
+    let book = Book {
+        read: Box::new(read),
+        asked: Mutex::default(),
+        linked: Mutex::default(),
+    };
+    contacts.read_from(Arc::new(book), patience);
+    contacts
+}
+
+#[test]
+fn contacts_that_failed_are_read_again_a_minute_later() {
+    let up = Arc::new(Mutex::new(false));
+    let is_up = Arc::clone(&up);
+    let contacts = directory(T, move |_| match *is_up.lock().unwrap() {
+        true => Ok(vec![card("Kit", &[PHONE, EMAIL])]),
+        false => Err("asleep".to_string()),
+    });
+    let found = |now_ms| {
+        contacts.look_up(PHONE, &[], now_ms);
+        contacts.lookup("imessage", PHONE).map(|f| f.id)
+    };
+    assert_eq!(found(0), None);
+    *up.lock().unwrap() = true;
+    assert_eq!(found(59_999), None);
+    assert_eq!(found(60_000).as_deref(), Some("kit"));
+}
+
+#[test]
+fn a_chat_waits_at_length_once_for_contacts_that_dont_answer() {
+    let patience = Duration::from_secs(5);
+    let contacts = directory(patience, |_| {
+        std::thread::sleep(Duration::from_secs(60));
+        Ok(Vec::new())
+    });
+    let waited = |now_ms| {
+        let from = Instant::now();
+        contacts.look_up(PHONE, &[], now_ms);
+        from.elapsed()
+    };
+    assert!(waited(0) >= patience);
+    assert!(waited(1) < patience);
 }
 
 #[test]

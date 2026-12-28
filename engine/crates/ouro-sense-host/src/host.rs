@@ -2660,22 +2660,10 @@ impl Host {
         let p = &job.params;
         let screened = p.transport_meta["screened_sender"].as_str();
         let who = screened.unwrap_or(&p.sender_external_id);
-        let matching = self.inner.friends.matching_in_tenant(
-            &p.transport,
-            &p.sender_external_id,
-            tenant_of(p),
-        );
         let saved = self
             .inner
             .friends
             .saved_as(&p.transport, &p.sender_external_id);
-        let ambiguous = (matching.len() > 1 && saved.is_none()).then(|| {
-            matching
-                .iter()
-                .map(|friend| friend.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        });
         let let_in = match screened {
             Some(who) if who.ends_with("(unverified)") => {
                 "nothing proves that address wrote it, so it can't be let in"
@@ -2693,12 +2681,6 @@ impl Host {
         let told = match saved {
             // Whoever saved the name could have put anything in it.
             Some(saved) => format!("{told}. They are {}", saved.to_string().replace('\n', " ")),
-            None => told,
-        };
-        let told = match ambiguous {
-            Some(names) => format!(
-                "{told}. Multiple friend records claim this address ({names}); nobody was merged"
-            ),
             None => told,
         };
         let note = json!({

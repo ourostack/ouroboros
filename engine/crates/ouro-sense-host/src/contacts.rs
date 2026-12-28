@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 /// How long what the contacts say of an address is used before they are read again.
 /// 1 h: Claude 12-27, a card changes rarely and a read can cross machines; a guess
 const READ_AGAIN: u64 = 3_600_000;
+/// The same after a read that failed: the other Mac may only just have woken.
+/// 1 min: Claude 12-28, soon enough for a person's next message; a guess
+const TRY_AGAIN: u64 = 60_000;
+/// How long a message waits for such a second read, as the rest of its chat waits with it.
+/// 15 s: Claude 12-28, the other Mac asks for work every 10 s; a guess
+const FOR_ANOTHER_TRY: Duration = Duration::from_secs(15);
 /// How long a turn that starts anyway waits for the cards, which only add names to it.
 /// 2 s: Claude 12-27, enough for a read on this Mac, not for one on another; a guess
 const FOR_NAMES: Duration = Duration::from_secs(2);
@@ -28,11 +34,15 @@ pub struct Card {
     pub whose: Option<String>,
     /// The numbers and emails on it that no card of someone else has, written as iMessage does.
     pub addresses: Vec<String>,
+    /// Those asked for that someone else's card has too, which say nothing of who has them.
+    #[serde(default)]
+    pub shared: Vec<String>,
 }
 
 impl Card {
     fn has(&self, address: &str) -> bool {
-        self.addresses.iter().any(|a| same_address(a, address))
+        let mut all = self.addresses.iter().chain(&self.shared);
+        all.any(|a| same_address(a, address))
     }
 }
 
@@ -46,8 +56,11 @@ pub trait Contacts: Send + Sync {
 
 #[derive(Default)]
 struct Looked {
-    at_ms: u64,
+    /// When to read again.
+    due_ms: u64,
     reading: bool,
+    /// Whether a message has waited its full time and got nothing.
+    waited: bool,
     cards: Vec<Card>,
 }
 
@@ -89,22 +102,25 @@ impl SavedContacts {
         };
         let mut people = vec![sender.to_string()];
         people.extend(others.iter().filter(|o| *o != sender).cloned());
-        let unread: Vec<String> = {
+        let known = |person: &String| self.friends.lookup("imessage", person).is_some();
+        let is_known = known(&people[0]);
+        let (unread, waited) = {
             let mut looked = lock(&self.looked.0);
             let due = |p: &&String| {
                 looked
                     .get(*p)
-                    .is_none_or(|l| !l.reading && now_ms.saturating_sub(l.at_ms) >= READ_AGAIN)
+                    .is_none_or(|l| !l.reading && now_ms >= l.due_ms)
             };
             let unread: Vec<String> = people.iter().filter(due).cloned().collect();
             for person in &unread {
                 let entry = looked.entry(person.clone()).or_default();
-                (entry.at_ms, entry.reading) = (now_ms, true);
+                (entry.due_ms, entry.reading) = (now_ms + READ_AGAIN, true);
             }
-            unread
+            let entry = looked.entry(sender.to_string()).or_default();
+            let waited = entry.waited;
+            entry.waited |= entry.reading && !is_known;
+            (unread, waited)
         };
-        let known = |person: &String| self.friends.lookup("imessage", person).is_some();
-        let is_known = self.friends.lookup("imessage", sender).is_some();
         let asks = !unread.is_empty();
         if asks {
             let (contacts, book) = (Arc::clone(&source.contacts), Arc::clone(&self.looked));
@@ -116,14 +132,23 @@ impl SavedContacts {
                     entry.reading = false;
                     if let Ok(Ok(cards)) = &said {
                         entry.cards = cards.iter().filter(|c| c.has(person)).cloned().collect();
+                        entry.waited = false;
+                    } else {
+                        entry.due_ms = now_ms + TRY_AGAIN;
                     }
                 }
                 book.1.notify_all();
             });
         }
         // Cards add nothing to a chat of people the records already name, so it doesn't wait.
+        // Nor does it wait at length twice for contacts that don't answer: whoever else is in the
+        // chat waits too.
         if !is_known || (asks && !people.iter().all(known)) {
-            let patience = if is_known { FOR_NAMES } else { source.patience };
+            let patience = match (is_known, waited) {
+                (false, false) => source.patience,
+                (false, true) if asks => FOR_ANOTHER_TRY,
+                _ => FOR_NAMES,
+            };
             self.wait_for(&people, patience);
         }
         self.save_addresses(source, &people);
@@ -156,7 +181,7 @@ impl SavedContacts {
         for person in people {
             let cards = self.cards_of(person);
             let fits = self.fits(person, &cards);
-            let ([friend], false) = (&fits[..], differ(&cards)) else {
+            let ([friend], true) = (&fits[..], one_person(&cards, person)) else {
                 continue;
             };
             if friend.revoked() {
@@ -215,11 +240,11 @@ impl SavedContacts {
     }
 }
 
-/// Whether `cards` are of different people, so none says who has the address they share.
-fn differ(cards: &[Card]) -> bool {
-    cards
-        .windows(2)
-        .any(|two| !two[0].name.eq_ignore_ascii_case(&two[1].name))
+/// Whether `cards` are all of one person, who alone has `address`.
+fn one_person(cards: &[Card], address: &str) -> bool {
+    let shared = |c: &Card| c.shared.iter().any(|a| same_address(a, address));
+    let named_alike = |two: &[Card]| two[0].name.eq_ignore_ascii_case(&two[1].name);
+    !cards.iter().any(shared) && cards.windows(2).all(named_alike)
 }
 
 impl FriendDirectory for SavedContacts {
@@ -235,27 +260,12 @@ impl FriendDirectory for SavedContacts {
         if known.is_some() || transport != "imessage" {
             return known;
         }
-        let mut fits = self.matching_in_tenant(transport, external_id, tenant);
-        (fits.len() == 1).then(|| fits.remove(0))
-    }
-
-    fn matching_in_tenant(
-        &self,
-        transport: &str,
-        external_id: &str,
-        tenant: Option<&str>,
-    ) -> Vec<FriendRecord> {
-        let matching = self
-            .friends
-            .matching_in_tenant(transport, external_id, tenant);
-        if !matching.is_empty() || transport != "imessage" {
-            return matching;
-        }
         let cards = self.cards_of(external_id);
-        if cards.is_empty() || differ(&cards) {
-            return Vec::new();
+        if cards.is_empty() || !one_person(&cards, external_id) {
+            return None;
         }
-        self.fits(external_id, &cards)
+        let mut fits = self.fits(external_id, &cards);
+        (fits.len() == 1).then(|| fits.remove(0))
     }
 
     fn saved_as(&self, transport: &str, external_id: &str) -> Option<SavedAs> {
@@ -270,7 +280,7 @@ impl FriendDirectory for SavedContacts {
         let whose = first.whose.as_deref().unwrap_or("the family member");
         let name = format!("saved as {} in {whose}'s contacts", names.join(" and as "));
         let fits = self.fits(external_id, &cards);
-        let unsure = (fits.len() > 1 && names.len() == 1).then(|| {
+        let unsure = (fits.len() > 1 && one_person(&cards, external_id)).then(|| {
             let ids = fits
                 .iter()
                 .map(|f| format!("{} (friend_id: {})", f.name, f.id));

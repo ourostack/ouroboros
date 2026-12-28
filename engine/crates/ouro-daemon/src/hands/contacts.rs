@@ -110,15 +110,38 @@ fn whose(friends: &dyn FriendDirectory, home: &Path) -> Option<String> {
     found.or_else(|| friends.owner()).map(|f| f.name)
 }
 
-/// The cards in `home`'s contacts with any of `addresses`, each with only the addresses that no
-/// differently named card has: a landline two people share says nothing of which one it is.
+/// A card as one of the databases has it.
+struct Saved {
+    name: String,
+    addresses: Vec<String>,
+}
+
+impl Saved {
+    fn has(&self, address: &str) -> bool {
+        self.addresses.iter().any(|a| same_address(a, address))
+    }
+
+    /// Whether `other` is this card again, as a second account keeps it: the same name and the
+    /// same addresses. A father and son can share a name and an email, so less than that isn't.
+    fn is_copy_of(&self, other: &Self) -> bool {
+        let within = |a: &Self, b: &Self| a.addresses.iter().all(|address| b.has(address));
+        self.name.eq_ignore_ascii_case(&other.name) && within(self, other) && within(other, self)
+    }
+}
+
+/// The cards in `home`'s contacts with any of `addresses`, each with the addresses that nobody
+/// else's card has: a landline two people share says nothing of which one it is.
 fn read(home: &Path, addresses: &[String], whose: Option<&str>) -> Result<Vec<Card>, String> {
     let mut all = Vec::new();
     let mut failed = None;
     let books = books(home)?;
     for book in &books {
         match cards_in(book) {
-            Ok(cards) => all.extend(cards),
+            Ok(cards) => all.extend(
+                cards
+                    .into_iter()
+                    .map(|(name, addresses)| Saved { name, addresses }),
+            ),
             // A card in an unread account could be a second person with the same address.
             Err(e) => failed = Some(format!("can't read this Mac's contacts: {e}")),
         }
@@ -126,22 +149,17 @@ fn read(home: &Path, addresses: &[String], whose: Option<&str>) -> Result<Vec<Ca
     if let Some(why) = failed {
         return Err(why);
     }
-    let has = |card: &(String, Vec<String>), a: &str| card.1.iter().any(|b| same_address(a, b));
-    let asked = |card: &&(String, Vec<String>)| addresses.iter().any(|a| has(card, a));
+    let asked = |card: &&Saved| addresses.iter().any(|a| card.has(a));
     let cards = all.iter().filter(asked).map(|card| {
-        let other = |a: &str| {
-            let mut others = all.iter().filter(|c| !c.0.eq_ignore_ascii_case(&card.0));
-            others.any(|c| has(c, a))
-        };
-        // One that was asked for stays, so the host sees that it is on two people's cards.
-        let kept = card
-            .1
-            .iter()
-            .filter(|a| addresses.iter().any(|asked| same_address(asked, a)) || !other(a));
+        let elses = |a: &String| all.iter().any(|c| c.has(a) && !c.is_copy_of(card));
+        let (mut shared, own): (Vec<String>, _) = card.addresses.iter().cloned().partition(elses);
+        // The host is told of a shared address only when it asked for it.
+        shared.retain(|a| addresses.iter().any(|asked| same_address(asked, a)));
         Card {
-            name: card.0.clone(),
+            name: card.name.clone(),
             whose: whose.map(str::to_string),
-            addresses: kept.cloned().collect(),
+            addresses: own,
+            shared,
         }
     });
     Ok(cards.collect())
@@ -278,6 +296,49 @@ mod tests {
             .map(|c| c.0)
             .collect();
         assert_eq!(names, ["Kit Rivera", "Lee"]);
+    }
+
+    #[test]
+    fn an_address_two_people_share_is_nobodys_even_when_both_are_in_the_chat() {
+        let (dad, lee, family) = ("+15550100001", "+15550100002", "home@example.test");
+        for lee_is in ["Lee", "Dad"] {
+            let home = tempfile::tempdir().unwrap();
+            let people: &[(&str, &[&str])] = &[("Dad", &[dad, family]), (lee_is, &[lee, family])];
+            account(home.path(), "Sources/one", people);
+            let cards = read(home.path(), &[family.into(), lee.into()], None).unwrap();
+            let cards: Vec<_> = cards.into_iter().map(|c| (c.addresses, c.shared)).collect();
+            let only = |a: &str| vec![a.to_string()];
+            assert_eq!(
+                cards,
+                [(only(dad), only(family)), (only(lee), only(family))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_father_and_son_of_one_name_in_two_accounts_are_two_people() {
+        let (phone, family) = ("+15550100001", "home@example.test");
+        let home = tempfile::tempdir().unwrap();
+        account(home.path(), "Sources/one", &[("John Smith", &[family])]);
+        account(
+            home.path(),
+            "Sources/two",
+            &[("John Smith", &[phone, family])],
+        );
+        let cards = read(home.path(), &[phone.into()], None).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].addresses, [phone]);
+    }
+
+    #[test]
+    fn a_card_kept_in_two_accounts_is_one_person() {
+        let home = tempfile::tempdir().unwrap();
+        let both: &[&str] = &["+15550100001", "kit@example.test"];
+        account(home.path(), "Sources/one", &[("Kit", both)]);
+        account(home.path(), "Sources/two", &[("Kit", both)]);
+        let cards = read(home.path(), &["+15550100001".into()], None).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().all(|c| c.shared.is_empty()));
     }
 
     #[test]

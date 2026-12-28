@@ -208,25 +208,6 @@ pub trait FriendDirectory: Send + Sync {
         tenant: Option<&str>,
     ) -> Option<FriendRecord>;
 
-    /// Every friend record that claims an address, so callers can report ambiguity without
-    /// treating the first matching file as authoritative.
-    fn matching_in_tenant(
-        &self,
-        transport: &str,
-        external_id: &str,
-        tenant: Option<&str>,
-    ) -> Vec<FriendRecord> {
-        self.records()
-            .into_iter()
-            .filter(|friend| {
-                friend
-                    .external_ids
-                    .iter()
-                    .any(|id| id.matches(transport, external_id, tenant))
-            })
-            .collect()
-    }
-
     fn lookup(&self, transport: &str, external_id: &str) -> Option<FriendRecord> {
         self.lookup_in_tenant(transport, external_id, None)
     }
@@ -278,11 +259,14 @@ impl FriendDirectory for StaticFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        let mut matches = self
-            .matching_in_tenant(transport, external_id, tenant)
-            .into_iter();
-        let record = matches.next()?;
-        matches.next().is_none().then_some(record)
+        self.0
+            .iter()
+            .find(|f| {
+                f.external_ids
+                    .iter()
+                    .any(|e| e.matches(transport, external_id, tenant))
+            })
+            .cloned()
     }
 
     fn records(&self) -> Vec<FriendRecord> {
@@ -329,11 +313,12 @@ impl FriendDirectory for BundleFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        let mut matches = self
-            .matching_in_tenant(transport, external_id, tenant)
-            .into_iter();
-        let record = matches.next()?;
-        matches.next().is_none().then_some(record)
+        self.read_all().into_iter().find(|record| {
+            record
+                .external_ids
+                .iter()
+                .any(|e| e.matches(transport, external_id, tenant))
+        })
     }
 
     fn current_did(&self, external_id: &str) -> Option<String> {
