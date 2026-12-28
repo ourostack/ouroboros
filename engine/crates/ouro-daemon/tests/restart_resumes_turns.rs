@@ -1310,14 +1310,99 @@ fn a_message_no_turn_has_read_yet_is_not_settled_by_the_next_answer() {
     }
 }
 
+/// A turn that goes on from a saved step is given its message again, with the messages owed in the
+/// chat, only when another turn ran since. Otherwise it never sees one whose turn failed
+/// meanwhile, so what it writes doesn't settle that one.
+#[test]
+#[cfg(unix)]
+fn a_turn_that_goes_on_settles_an_owed_message_only_when_it_is_shown_it() {
+    for another in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let _heard = listened_on(&root, "0.1.0-alpha.66");
+        let mut steps = vec![vec![("note", json!({}))]];
+        if another {
+            let rest = json!({"reason": "seen", "react": "heart"});
+            steps.extend([vec![sends("sam", "and that")], vec![("rest", rest)]]);
+        }
+        steps.push(vec![sends("sam", ANSWER)]);
+        let model = FailsOnce::new(1, steps);
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+        let store = ArcStore::open_bundle(&root).unwrap();
+        say(&sense, "m1", "note it", NOON);
+        until("never failed", &root, || {
+            let turn = store.turn_attempt(CHAT).unwrap();
+            turn.is_some_and(|turn| turn.last_error.is_some())
+        });
+        if another {
+            say(&sense, "m2", READ[0], NOON);
+            until_over(&store, &["imessage:imessage:m2"]);
+        }
+        *model.refuses.lock().unwrap() = Some(UNREAD);
+        say(&sense, "m3", UNREAD, NOON);
+        until_over(&store, &["imessage:imessage:m3"]);
+        *model.refuses.lock().unwrap() = None;
+        let before = model.asked.lock().unwrap().len();
+        let answer = || events_of(&root).into_iter().find(|e| e["text"] == ANSWER);
+        until("never tried again", &root, || {
+            clock.advance(MIN);
+            answer().is_some()
+        });
+        let shown = model.asked.lock().unwrap()[before].contains(&format!("> {UNREAD}"));
+        assert_eq!(shown, another);
+        let (read, left) = match another {
+            false => (json!(["m1"]), vec!["m3"]),
+            true => (json!(["m3"]), vec![]),
+        };
+        assert_eq!(answer().unwrap()["read"], read, "another turn: {another}");
+        assert_eq!(owed(&events_of(&root), true), left);
+        assert!(host.wait_idle(PATIENCE));
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// A turn is shown the ten newest owed messages, so an older one stays owed.
+#[test]
+#[cfg(unix)]
+fn an_owed_message_too_old_to_be_shown_is_not_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let model = FailsOnce::new(usize::MAX, vec![vec![sends("sam", ANSWER)]]);
+    *model.refuses.lock().unwrap() = Some("note it");
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, ..) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for n in 1..=11 {
+        say(&sense, &format!("m{n}"), &format!("note it {n}"), NOON);
+        until_over(&store, &[&format!("imessage:imessage:m{n}")]);
+    }
+    *model.refuses.lock().unwrap() = None;
+    say(&sense, "m12", READ[0], NOON);
+    let answer = || events_of(&root).into_iter().find(|e| e["text"] == ANSWER);
+    until("no answer", &root, || answer().is_some());
+    let read: Vec<_> = (2..=12).map(|n| format!("m{n}")).collect();
+    assert_eq!(answer().unwrap()["read"], json!(read));
+    assert_eq!(owed(&events_of(&root), true), ["m1"]);
+    assert!(host.wait_idle(PATIENCE));
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// A [`Script`] whose request `at` fails, as when the provider is down, and is asked again later.
+#[cfg(unix)]
 struct FailsOnce {
     at: usize,
     script: Arc<Script>,
+    /// Words no request may hold: one that does fails for good.
+    refuses: Mutex<Option<&'static str>>,
     /// What each request held.
     asked: Mutex<Vec<String>>,
 }
 
+#[cfg(unix)]
 impl FailsOnce {
     fn new(at: usize, steps: Vec<Vec<(&'static str, Value)>>) -> Arc<Self> {
         let script = Script::new(steps, Ok("NO_REPLY"));
@@ -1325,18 +1410,25 @@ impl FailsOnce {
         Arc::new(Self {
             at,
             script,
+            refuses: Mutex::default(),
             asked: Mutex::default(),
         })
     }
 }
 
+#[cfg(unix)]
 impl ModelExecutor for FailsOnce {
     fn complete(&self, req: &ModelRequest, stop: &CancelToken) -> Result<ModelStream, ModelError> {
+        let told = serde_json::to_string(&req.messages).unwrap();
+        let refused = (self.refuses.lock().unwrap()).is_some_and(|words| told.contains(words));
         let nth = {
             let mut asked = self.asked.lock().unwrap();
-            asked.push(serde_json::to_string(&req.messages).unwrap());
+            asked.push(told);
             asked.len() - 1
         };
+        if refused {
+            return Err(ModelError::Invalid("not supported".into()));
+        }
         if nth == self.at {
             return Err(ModelError::Unavailable("busy".into()));
         }

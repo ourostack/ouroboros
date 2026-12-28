@@ -954,7 +954,7 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
         gate.wait_reached(if wrote { 3 } else { 2 });
         let answer = "chat:chat-dm:decision";
         let returned = ["chat:chat-dm:extra", "chat:chat-dm:last"];
-        rig.host.turn_saved(answer);
+        rig.host.turn_saved(answer, true);
         for key in returned {
             assert_eq!(rig.store.joined_turn(key).unwrap().as_deref(), Some(answer));
         }
@@ -1703,18 +1703,18 @@ fn a_message_in_a_turns_saved_steps_is_its_own_until_it_ends_without_an_answer()
         client.send_inbound(&dm("k1", "one")).unwrap();
         gate.wait_reached(1);
         client.send_inbound(&dm("k2", "two")).unwrap();
-        rig.host.turn_saved(&one);
+        rig.host.turn_saved(&one, true);
         assert_eq!(joined(&two), None, "the turn hasn't read it yet");
         gate.release();
         gate.wait_reached(2);
-        rig.host.turn_saved(&one);
+        rig.host.turn_saved(&one, true);
         assert_eq!(joined(&two).as_ref(), Some(&one));
         client.send_inbound(&dm("k3", "three")).unwrap();
         gate.release();
         gate.wait_reached(3);
         // The turn answers with `send_message` before its steps are saved.
         rig.host.turn_wrote("chat-dm:c1");
-        rig.host.turn_saved(&one);
+        rig.host.turn_saved(&one, true);
         assert_eq!(joined(&three).as_ref(), Some(&one));
         gate.release();
         assert!(rig.host.wait_idle(T));
@@ -1756,15 +1756,15 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     let opened: Vec<_> = opened.iter().map(|opened| said(&opened.said)).collect();
     assert_eq!(opened, [one("m1", "one"), one("m2", "two")]);
     say("m3", "three");
-    rig.host.turn_saved(turn);
+    rig.host.turn_saved(turn, true);
     let first = reads.try_recv().unwrap();
     let first_two = matches!(&first, Told::Saved(ids) if ids == &["m1", "m2"]);
     assert!(first_two, "the turn hasn't read m3 yet: {first:?}");
     assert!(reads.try_recv().is_err());
     gate.release();
     gate.wait_reached(2);
-    rig.host.turn_saved(turn);
-    rig.host.turn_saved(turn);
+    rig.host.turn_saved(turn, true);
+    rig.host.turn_saved(turn, true);
     let wrote = [Some("a1".to_string()), None].map(|message_id| Said {
         message_id,
         text: "wrote".into(),

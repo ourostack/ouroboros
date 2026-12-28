@@ -6638,9 +6638,17 @@ impl Daemon {
                 }
             }
         }
+        let mut shown_owed = true;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
-            Found::Steps { start, ask } => Some((start, ask)),
+            Found::Steps {
+                start,
+                ask,
+                repeats,
+            } => {
+                shown_owed = repeats;
+                Some((start, ask))
+            }
             Found::Reply(text) => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
@@ -6992,7 +7000,7 @@ impl Daemon {
                     );
                 }
                 if let Some(host) = self.sense_host() {
-                    host.turn_saved(key);
+                    host.turn_saved(key, shown_owed);
                 }
                 let turn = history.get(mine..).unwrap_or_default();
                 self.tell_wrote(req, key, &sent_in(turn), &wrote, None);
@@ -7062,7 +7070,7 @@ impl Daemon {
             })?;
         history_gen.set(new_gen);
         if let Some(host) = self.sense_host() {
-            host.turn_saved(key);
+            host.turn_saved(key, shown_owed);
         }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
@@ -7628,7 +7636,7 @@ impl Daemon {
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
-                host.turn_saved(key);
+                host.turn_saved(key, false);
                 let turn = history.get(opened..).unwrap_or_default();
                 self.tell_wrote(req, key, &deliveries(turn), &wrote, None);
             }
@@ -7716,7 +7724,7 @@ impl Daemon {
             }
         };
         if let Some((host, key)) = &answering {
-            host.turn_saved(key);
+            host.turn_saved(key, false);
         }
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);

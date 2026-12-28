@@ -351,7 +351,7 @@ struct Turn {
     opening: Job,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
-    /// The ids of the owed messages it is shown.
+    /// The ids of the owed messages the host gave it with its message.
     shown: Vec<String>,
 }
 
@@ -1473,7 +1473,9 @@ impl Host {
 
     /// Notes that the turn answering `turn_key` saved its steps, with every message it had taken
     /// in by then: after a restart it goes on from them, and isn't given those messages again.
-    pub fn turn_saved(&self, turn_key: &str) {
+    /// `shown_owed` is whether its prompt held the owed messages the host gave it: one that goes
+    /// on from a saved step can leave them out.
+    pub fn turn_saved(&self, turn_key: &str, shown_owed: bool) {
         let read = self.on_turn(turn_key, |turn| {
             let new = (turn.read()).filter(|job| !job.saved && !job.is_handed());
             let new = new.map(|job| {
@@ -1487,7 +1489,8 @@ impl Host {
         }
         let shown = self.on_turn(turn_key, |turn| {
             turn.tell_read();
-            turn.tell.is_some().then(|| turn.shown.clone())
+            let shown = || turn.shown.iter().filter(|_| shown_owed).cloned();
+            turn.tell.is_some().then(|| shown().collect::<Vec<_>>())
         });
         let Some(mut ids) = shown.flatten() else {
             return;
