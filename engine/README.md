@@ -196,6 +196,22 @@ On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, thro
 
 `"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them, and for `ouro` on a Mac with no v1 agent. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
 
+### When a release turns out bad
+
+Try the case that fails on the release before it too. If it works there, mark the bad one:
+
+```
+engine/tools/mark-release v2-2.0.7 --works-on v2-2.0.6 --case "a message sent during a restart is lost"
+```
+
+If it fails there too, going back doesn't help, so ship a fix instead. Machines go back to the newest release without a mark, so the tool refuses while an unmarked one lies between the two you name. When a newer release is already out they go there instead, so try the case on the newest one too: if it works there, name it with `--fixed-in`; if it fails there too, give both tags in one command. The mark is the first line of that release's notes on GitHub, so anyone reading the release sees it; `mark-release <tag> --clear` takes it off.
+
+- **Machines not on it yet** skip it. `ouro-v2 update` and the hourly job take the newest release without a mark, and `ouro-v2 update` says what it skipped and why.
+- **Macs already on it** go back at their next hourly check, to the newest release without a mark, which is a newer one when the fix is already out. They don't wait for a lull, only for an agent that is restarting or doesn't answer, and turns that were running go on from their last saved step. Doctor's `update` line turns red, so the agent hears what happened, and turns green when a newer release installs or the mark comes off.
+- **Linux and Windows** have no hourly job. `ouro-v2 update` goes back there too, when someone runs it.
+
+`ouro-v2 update --version <tag>` installs a marked release anyway, and automatic updates then leave it for 7 days. Any other wait, such as the 7 days after `rollback`, doesn't keep a Mac on a marked release: it moves to a good one before it and goes on waiting, or to a newer one when none before it works here. It never goes back past the release the mark says works, nor to the one someone rolled back from. Each release gets one try on a Mac: one that failed there isn't tried again. A mark that can't be read changes nothing on any machine; the update fails and says what the line should look like. Builds from before marks existed don't know them.
+
 ### Going back to an earlier build
 
 `ouro-v2 rollback` puts back the build the last install replaced and restarts each agent onto it; running it again undoes that. Every install that replaces a build keeps it in `.ouro-v2-previous` beside the binaries, one build deep. For any other release, run `ouro-v2 update --version <tag>`.
@@ -526,4 +542,4 @@ cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 50
 
 Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
 
-Each merge to `main` that changes the engine's source is released by that workflow as the next `v2-X.Y.Z`. Merges that land while a release is running share the next one. Never push a `v2-*` tag by hand: it releases nothing, and the numbering skips past it. To withdraw a release, delete the release but keep its tag, so its number isn't used again.
+Each merge to `main` that changes the engine's source is released by that workflow as the next `v2-X.Y.Z`. Merges that land while a release is running share the next one. Never push a `v2-*` tag by hand: it releases nothing, and the numbering skips past it. To withdraw a release, [mark it bad](#when-a-release-turns-out-bad): deleting it wouldn't send back the machines already on it.
