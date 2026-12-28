@@ -1511,6 +1511,7 @@ mod tests {
     use super::*;
     use ouro_daemon::credentials::MemoryKeychain;
     use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     mod mail;
@@ -2554,9 +2555,22 @@ mod tests {
     }
 
     /// An address on this Mac that nothing listens on.
+    /// A port only the caller has. Tests run side by side, so none is given twice, and all are
+    /// below the ones systems hand out (Linux from 32768, macOS and Windows from 49152): a test
+    /// server or an outgoing connection could take one of those before the caller binds it.
     fn free() -> String {
-        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        at.local_addr().unwrap().to_string()
+        static GIVEN: AtomicUsize = AtomicUsize::new(0);
+        let ports = 20_000..32_768;
+        // Test runs that share a machine start in different places.
+        let start = std::process::id() as usize * 97;
+        for _ in ports.clone() {
+            let next = start + GIVEN.fetch_add(1, Ordering::Relaxed);
+            let at = format!("127.0.0.1:{}", ports.start + next % ports.len());
+            if std::net::TcpListener::bind(&at).is_ok() {
+                return at;
+            }
+        }
+        panic!("no free port from {} to {}", ports.start, ports.end - 1);
     }
 
     #[test]
