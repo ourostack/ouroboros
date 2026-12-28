@@ -2964,6 +2964,18 @@ fn a_handed_back_teams_message_both_copies_failed_to_answer_is_still_each_ones_t
         assert!(copy.copies.done(&keys[0]));
         assert_ne!(copy.copies.given(&keys[0]), Say::Done);
     }
+    // The studio's arrived after all, so the mini leaves it at that.
+    let (sent, receipt) = (
+        format!("out:{}:1", keys[0]),
+        json!({"external_message_id": "m1"}),
+    );
+    b.store
+        .record_receipt(&sent, &receipt, w.clock.now_ms())
+        .unwrap();
+    w.clock.advance(1);
+    b.copies.beat();
+    a.copies.beat();
+    assert_eq!(a.copies.given(&keys[0]), Say::Done);
 }
 
 #[test]

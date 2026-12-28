@@ -1830,14 +1830,13 @@ impl OtherCopies for Copies {
 
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
-        // What a side turn handed back is still the message it took.
+        // What a side turn handed back is still the message it took, though a note lists each apart.
         let message = answers(key);
         let message = message.strip_prefix(BACK).unwrap_or(message);
         let sense = message.split(':').next().unwrap_or_default();
         let lands = ANSWERED_WHERE_IT_LANDS.contains(&sense);
-        let key = if lands { message } else { key };
         let gave = |t: &RecentTurn| t.went_out == Some(true) && (!lands || answer_arrived(t));
-        if state.any_says(key, gave) {
+        if state.any_says(key, gave) || (lands && state.any_says(message, gave)) {
             Say::Done
         } else if state.unsure(self.clock.now_ms()) {
             Say::Wait
