@@ -1644,11 +1644,13 @@ impl Host {
             let _guard = lock(&self.inner.idle.0);
             self.inner.idle.1.notify_all();
         }
-        self.inner.replays.stop();
+        self.inner.replays.halt();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             l.close();
         }
+        // After the links, or a resend no sense confirms would hold this for its whole timeout.
+        self.inner.replays.stop();
     }
 
     fn now(&self) -> u64 {
@@ -5063,7 +5065,10 @@ impl Host {
                         ("wait_ms", json!(wait_ms)),
                     ],
                 );
-                std::thread::sleep(Duration::from_millis(wait_ms));
+                if !self.inner.replays.pause(Duration::from_millis(wait_ms)) {
+                    // It stays `attempted`, for the next start's recovery to settle.
+                    return false;
+                }
                 let store = &self.inner.store;
                 if let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
                     retry = Some(attempt);
