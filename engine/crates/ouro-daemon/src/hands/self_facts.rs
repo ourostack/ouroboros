@@ -86,7 +86,9 @@ pub(crate) fn carried_by(sense: &str, bundle: &Path) -> Option<Vec<&'static str>
             vec!["a relay between agents, which sees only sealed messages"]
         }
         "events" => {
-            vec!["the relay, if the agent's settings name one, which hears of outside events and of no chat"]
+            vec![
+                "the relay, if the agent's settings name one, which hears of outside events and of no chat",
+            ]
         }
         "a2a" | "ahp" | "cli" | "mcp" => Vec::new(),
         _ => return None,
