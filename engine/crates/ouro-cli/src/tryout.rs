@@ -12,6 +12,15 @@ pub(crate) fn make(folder: &Path) -> std::io::Result<PathBuf> {
     let root = folder.join(format!("{NAME}.ouro"));
     std::fs::create_dir_all(folder)?;
     std::fs::create_dir(&root)?;
+    if let Err(why) = fill(&root) {
+        // Left half made, it would be taken for somebody's on the next try.
+        let _ = std::fs::remove_dir_all(&root);
+        return Err(why);
+    }
+    Ok(root)
+}
+
+fn fill(root: &Path) -> std::io::Result<()> {
     std::fs::create_dir(root.join("psyche"))?;
     let lane = json!({"provider": SYNTHETIC_PROVIDER, "model": "synthetic-1"});
     let agent = json!({
@@ -32,8 +41,7 @@ pub(crate) fn make(folder: &Path) -> std::io::Result<PathBuf> {
         &format!("{:#}\n", json!({"engine": "rust-v2"})),
     )?;
     // Last, so a copy that stopped halfway is never taken for an agent that can run.
-    write("agent.json", &format!("{agent:#}\n"))?;
-    Ok(root)
+    write("agent.json", &format!("{agent:#}\n"))
 }
 
 /// Whether the agent whose agent.json is `agent` answers with the stand-in model.
@@ -56,12 +64,19 @@ pub(crate) fn about(root: &Path) -> String {
     )
 }
 
-/// Adds [`about`] to the answer of an `up` that worked.
+/// Adds [`about`] to the answer of the `up` that starts it.
 pub(crate) fn explain(root: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+    *text = format!("{}\n{text}", about(root));
     if out.exit_code() != EXIT_DONE {
+        if let Some(error) = &mut out.error {
+            error.problem = format!(
+                "made `{NAME}`, an agent to try, in {}, but it didn't start: {}",
+                root.display(),
+                error.problem
+            );
+        }
         return;
     }
-    *text = format!("{}\n{text}", about(root));
     out.summary = format!(
         "Made `{NAME}`, an agent with no AI behind it that repeats back what it is told, and started it."
     );

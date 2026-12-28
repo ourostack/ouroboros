@@ -1315,7 +1315,9 @@ fn command_help(c: &Command) -> String {
         .map(|a| (format!("<{}>", a.name), a.description))
         .collect();
     takes.extend(c.flags.iter().map(|f| (flag_usage(f), f.description)));
-    takes.push(("--json".into(), "Print one line of JSON instead of text"));
+    if !c.protocol {
+        takes.push(("--json".into(), "Print one line of JSON instead of text"));
+    }
     let mut text = format!("{}\n\nUsage: {}\n", c.summary, command_usage(c));
     for (what, does) in takes {
         text.push_str(&format!("\n  {what}\n      {does}"));
@@ -4940,6 +4942,12 @@ fn execute_for_bundle(
                             }
                             Reached::Gone => {
                                 obj.insert("status".into(), json!("stopped"));
+                                if obj["ready"] == json!(true) {
+                                    obj.insert(
+                                        "message".into(),
+                                        json!(format!("Agent `{agent}` is stopped")),
+                                    );
+                                }
                                 None
                             }
                         };
@@ -4955,10 +4963,13 @@ fn execute_for_bundle(
                     }
                     let ready = data["ready"] == json!(true);
                     let stopped = matches!(reached, Reached::Gone);
+                    // Starting it here too would run it twice.
+                    let on_v1 = stopped && ouro_update::runs_on_v1(root);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
                         match (stopped, ready) {
+                            _ if on_v1 => "not running on ouro-v2",
                             (true, true) => "stopped",
                             (true, false) => "stopped, and can't start yet",
                             (false, true) => "ready",
@@ -4973,7 +4984,11 @@ fn execute_for_bundle(
                     );
                     let mut lines = vec![headline.clone()];
                     if stopped {
-                        lines.push(if ready {
+                        lines.push(if on_v1 {
+                            format!(
+                                "  it is an agent on v1; see it with: ouro status --agent {agent}"
+                            )
+                        } else if ready {
                             format!("  start it: `{TOOL_NAME} up`")
                         } else {
                             format!("  see what is wrong: `{TOOL_NAME} doctor`")
@@ -5045,11 +5060,11 @@ fn execute_for_bundle(
                             "see how to repair the stuck work the self-healing counters found",
                         ));
                     }
-                    if stopped && ready {
+                    if stopped && ready && !on_v1 {
                         out.next
                             .push(next_step(format!("{TOOL_NAME} up --json"), "start it"));
                     }
-                    if ready {
+                    if ready && !on_v1 {
                         out.next.push(next_step(
                             format!("{TOOL_NAME} run-turn --message <text> --json"),
                             "run a turn",
