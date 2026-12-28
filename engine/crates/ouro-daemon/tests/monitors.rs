@@ -1525,6 +1525,30 @@ fn a_job_that_finished_as_its_watch_was_paused_covers_its_step_once_resumed() {
 
 #[cfg(unix)]
 #[test]
+fn a_standing_watch_whose_command_was_killed_as_it_paused_starts_again_once_resumed() {
+    let w = world();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "sleep 60",
+            json!({"wake_on":"line","match":"^RED","max_wakes":5}),
+        )
+        .unwrap();
+    w.tune(&id, "paused");
+    let job = w.job(&id);
+    w.arc()
+        .set_job_status(&job.job_id, job.generation, JobStatus::Exited, Some(137))
+        .unwrap();
+    w.tune(&id, "watching");
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    let watch = w.record(&id);
+    jobs.keep(&watch.job_id);
+    assert_ne!(watch.job_id, job.job_id);
+    assert!(watch.wake.is_none() && watch.ended.is_none(), "{watch:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_standing_watch_covers_its_step_between_two_wakes() {
     let w = asked_world();
     let (made, error) = w.call(
