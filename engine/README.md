@@ -170,6 +170,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 | `sign_in` | The provider refuses the sign-in, or none it can use is stored, and no fallback answered. It stands until a model answers or the lane or its credential changes, and `last_ms_ago` says how old the last refusal is. |
 | `credential_store` | The sign-in can't be read yet, as while the vault is locked after a restart. |
 | `bundle` | The bundle has a mistake that stops every turn. |
+| `stopping` | The daemon is finishing its work and won't accept new messages. |
 | `not_running` | No daemon runs here. |
 
 The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading the status asks no model. A pause doesn't change it, since a paused agent still replies.

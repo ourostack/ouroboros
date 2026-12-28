@@ -157,6 +157,8 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
     assert_eq!(data["sense_socket"], "synthetic.sock");
     assert_eq!(data["daemon_running"], true);
     assert_eq!(data["ready"], false);
+    assert_eq!(data["can_answer"], false);
+    assert_eq!(data["cannot_answer"]["reason"], "stopping");
     let (status, body) = during_shutdown.unwrap();
     assert_eq!(status, 503);
     assert_eq!(body["error"]["code"], "daemon_stopping");
