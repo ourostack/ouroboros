@@ -18,6 +18,7 @@ const fs = require("fs")
 const os = require("os")
 const path = require("path")
 const edge = require("./edge-devtools.cjs")
+const { parseVaultJson } = require("./vault-json.cjs")
 
 const VAULT_AGENT = "slugger"
 const VAULT_ITEM = "ops/github/arimendelow"
@@ -39,10 +40,10 @@ function removeProfile(profile, say = (line) => process.stderr.write(`${line}\n`
 
 /** The owner's GitHub item from the vault: { username, password, passkey, item }. passkey is null before enrolment. */
 async function readOwner({ vault = loadVault } = {}) {
-  const item = JSON.parse(await vault().getRawSecret(VAULT_ITEM, "password"))
+  const item = parseVaultJson(await vault().getRawSecret(VAULT_ITEM, "password"), `vault:${VAULT_AGENT}:${VAULT_ITEM}`)
   const { password, passkey } = item.secretFields
   if (!item.publicFields?.username) throw new Error(`vault:${VAULT_AGENT}:${VAULT_ITEM} needs a public username field`)
-  return { username: item.publicFields.username, password, passkey: passkey ? JSON.parse(passkey) : null, item }
+  return { username: item.publicFields.username, password, passkey: passkey ? parseVaultJson(passkey, `vault:${VAULT_AGENT}:${VAULT_ITEM} field passkey`) : null, item }
 }
 
 /** Adds the passkey to the owner's vault item, keeping every other field. */

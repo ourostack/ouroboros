@@ -304,6 +304,13 @@ describe("github owner browser", () => {
     await expect(gh.readOwner({ vault: () => ({ getRawSecret: async () => JSON.stringify({ secretFields: {} }) }) })).rejects.toThrow("needs a public username field")
   })
 
+  it("names what isn't JSON in the vault without quoting it", async () => {
+    const vault = (text: string) => () => ({ getRawSecret: async () => text })
+    await expect(gh.readOwner({ vault: vault("sk-made-up-key") })).rejects.toThrow(/^vault:slugger:ops\/github\/arimendelow is not valid JSON$/)
+    await expect(gh.readOwner({ vault: vault(JSON.stringify({ publicFields: { username: "owner" }, secretFields: { passkey: "sk-made-up-key" } })) }))
+      .rejects.toThrow(/^vault:slugger:ops\/github\/arimendelow field passkey is not valid JSON$/)
+  })
+
   it("names its commands when given an unknown one", async () => {
     await expect(gh.main(["nope"])).rejects.toThrow("usage: github-owner-browser.cjs enrol | check")
   })
