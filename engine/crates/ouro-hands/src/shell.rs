@@ -387,7 +387,8 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id you can still check after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
+            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id you can still check after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
+            if cfg!(windows) { " in cmd" } else { " in bash" },
             size(self.spec.limits.max_capture_bytes)
         );
         vec![

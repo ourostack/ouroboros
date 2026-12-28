@@ -1,0 +1,1 @@
+Your agent's shell commands now run in bash, so a command that checks output with a backslash in it, such as a Windows path, no longer loses part of it on a Mac and reports something as missing when it's there.

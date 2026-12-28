@@ -159,7 +159,10 @@ impl JobManager {
     ) -> Result<CommandSpec, JobError> {
         // Only the agent's command gets normal checkout modes. The job's outer shell
         // keeps the daemon's mask when it writes the exit file.
-        const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
+        //
+        // It runs in bash, as agents write it: `echo` in a Mac's `/bin/sh` drops everything after a
+        // `\c`. Looked for here because a container may have none.
+        const RUN: &str = r#"umask 022 && if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi"#;
         let mut cmd = if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], cwd)
         } else if let Some(exit) = exit {
