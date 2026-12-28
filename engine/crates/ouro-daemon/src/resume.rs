@@ -14,6 +14,8 @@ use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::path::Path;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -242,11 +244,12 @@ pub(crate) fn approval_origin(
 /// cut lands inside a later turn, keep its opening too: otherwise its reply
 /// would become the interrupted turn's reply.
 pub(crate) fn held_before(
+    root: &Path,
     store: &ArcStore,
     session: &str,
     history: &[Message],
     dropped: usize,
-) -> ouro_arc::Result<Vec<Message>> {
+) -> crate::Result<Vec<Message>> {
     let mut held = Vec::new();
     if dropped == 0 {
         return Ok(held);
@@ -255,18 +258,33 @@ pub(crate) fn held_before(
     if approvals.is_empty() {
         return Ok(held);
     }
+    // A refusal covers every attempt of the key, even if only the retry has
+    // an approval and the trim cuts through an earlier partial reply.
+    let mut keys = HashSet::new();
+    let mut opening = None;
+    for message in history {
+        if let Some(key) = turn_key(message) {
+            opening = Some(key);
+        }
+        if message.role == Role::Assistant
+            && message.has_tool_use()
+            && message.id.is_some()
+            && approvals
+                .iter()
+                .any(|cp| cp.assistant_message_id == message.id)
+        {
+            keys.insert(opening);
+        }
+    }
+    let holds_receipt = crate::outbound_record::pending_receipts(root, session)?;
     let mut start = 0;
     while start < dropped.min(history.len()) {
         let end = (start + 1..history.len())
             .find(|&i| turn_key(&history[i]).is_some())
             .unwrap_or(history.len());
-        if (!held.is_empty() && end > dropped)
-            || history[start..end].iter().any(|m| {
-                m.role == Role::Assistant
-                    && m.has_tool_use()
-                    && m.id.is_some()
-                    && approvals.iter().any(|cp| cp.assistant_message_id == m.id)
-            })
+        if keys.contains(&turn_key(&history[start]))
+            || holds_receipt(&history[start..end])
+            || (!held.is_empty() && end > dropped)
         {
             held.extend_from_slice(&history[start..dropped.min(end)]);
         }

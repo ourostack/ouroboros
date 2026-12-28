@@ -6970,8 +6970,13 @@ impl Daemon {
             let mut saved = if dropped == 0 {
                 kept.clone()
             } else {
-                let mut held =
-                    resume::held_before(&shared.arc, &req.session, chat_history.stored(), dropped)?;
+                let mut held = resume::held_before(
+                    self.bundle().root(),
+                    &shared.arc,
+                    &req.session,
+                    chat_history.stored(),
+                    dropped,
+                )?;
                 // This snapshot predates unseen(). Only keep_untold may put a notice back.
                 for message in &mut held {
                     message.pending_trim = None;
@@ -7030,6 +7035,7 @@ impl Daemon {
         let mut dropped = trim.messages_dropped;
         let mut waiting = |history: &[Message]| {
             let mut held = resume::held_before(
+                self.bundle().root(),
                 &shared.arc,
                 &req.session,
                 chat_history.stored(),
@@ -7601,6 +7607,7 @@ impl Daemon {
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut saved = looped.saved(history);
             let mut held = resume::held_before(
+                self.bundle().root(),
                 &shared.arc,
                 &req.session,
                 history,
@@ -9017,9 +9024,136 @@ mod approval_durability_tests {
         daemon.run_turn(&later, &SyntheticModel).unwrap();
         let messages = daemon.load_history("chat").unwrap();
         let dropped = messages.len() - 1;
-        let held =
-            resume::held_before(&daemon.arc_store().unwrap(), "chat", &messages, dropped).unwrap();
+        let held = resume::held_before(
+            daemon.bundle().root(),
+            &daemon.arc_store().unwrap(),
+            "chat",
+            &messages,
+            dropped,
+        )
+        .unwrap();
         assert_eq!(held, messages[..dropped]);
+    }
+
+    #[test]
+    fn an_intervening_trim_keeps_the_first_attempt_hidden_after_a_refused_retry() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let mut first = TurnRequest::new("chat", "ship v9");
+        first.inbound_key = Some("original".into());
+        first.trust = Trust::Family;
+        let interrupted = ScriptedModel::new(Box::new(|_, step| {
+            if step == 0 {
+                return Ok(vec![
+                    ModelEvent::TextDelta("PRIVATE partial reply".into()),
+                    ModelEvent::Stop(StopReason::MaxTokens),
+                ]);
+            }
+            Err(ModelError::InvalidRequest("interrupted".into()))
+        }));
+        let error = daemon.run_turn(&first, &interrupted).unwrap_err();
+        assert!(error.to_string().contains("interrupted"));
+        let answer = ask_to_ship(&daemon, "chat");
+
+        // The new question puts the prompt just over budget, cutting the first opening.
+        let target = daemon.budget("synthetic-outward").target_tokens();
+        daemon.save_measured_prompt_tokens("chat", Some(target as u64));
+        let mut later = TurnRequest::new("chat", "unrelated question");
+        later.inbound_key = Some("later".into());
+        assert_eq!(
+            daemon
+                .run_turn(&later, &SyntheticModel)
+                .unwrap()
+                .trimmed_messages,
+            1
+        );
+        let refusing = ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let report = daemon
+            .decide_approval(&answer, None, LaneName::Outward, &refusing)
+            .unwrap();
+        assert_eq!(report.status, "refused");
+        let saved = daemon.load_history("chat").unwrap();
+        let visible = saved
+            .iter()
+            .filter(|m| m.removed.is_none())
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(visible.contains("unrelated question"));
+        assert!(!visible.contains("PRIVATE partial reply"));
+    }
+
+    #[test]
+    fn an_intervening_trim_cannot_replay_an_older_send_after_a_newer_one() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let queue = root.join("state/outbound-records/chat");
+        let pending = |id: &str, text: &str, sent_at_ms: u64| {
+            std::fs::create_dir_all(&queue).unwrap();
+            let record = json!({
+                "session": "chat", "delivery_id": id, "via": "send_message",
+                "text": text, "sent_at_ms": sent_at_ms, "tracks_note_id": true,
+                "guidance": format!("[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] {text}")
+            });
+            std::fs::write(queue.join(format!("{id}.json")), record.to_string()).unwrap();
+        };
+        let turn = |key: &str| {
+            let mut req = TurnRequest::new("chat", "what changed?");
+            req.inbound_key = Some(key.into());
+            req.trust = Trust::Family;
+            req
+        };
+        let next = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("independent reply".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        pending("one", "first delivery", 1_000_000);
+        daemon.run_turn(&turn("b"), &next).unwrap();
+        pending("two", "second delivery", 1_000_001);
+        daemon.run_turn(&turn("c"), &next).unwrap();
+        // Queue files can outlive their turns' saves while the approval blocks the drain.
+        pending("one", "first delivery", 1_000_000);
+        pending("two", "second delivery", 1_000_001);
+        // An unread delivery also keeps the batch pending on stores that can
+        // otherwise settle an entirely recorded batch without writing history.
+        pending("three", "fresh delivery", 1_000_002);
+        // Leave room for the two messages of C, but not B's reply.
+        let target = daemon.budget("synthetic-outward").target_tokens();
+        daemon.save_measured_prompt_tokens("chat", Some((target * 5 / 2) as u64));
+        let report = daemon.run_turn(&turn("d"), &next).unwrap();
+        assert_eq!(report.trimmed_messages, 4);
+        let shown = serde_json::to_string(&next.requests().last().unwrap().messages).unwrap();
+        assert!(shown.contains("second delivery"));
+        assert_eq!(shown.matches("fresh delivery").count(), 1);
+        assert!(
+            !shown.contains("first delivery"),
+            "replayed the earlier send"
+        );
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        daemon
+            .decide_approval(&answer, None, LaneName::Outward, &model)
+            .unwrap();
+        let saved = serde_json::to_string(&daemon.load_history("chat").unwrap()).unwrap();
+        assert_eq!(saved.matches("first delivery").count(), 1);
+        assert_eq!(saved.matches("second delivery").count(), 1);
+        assert_eq!(saved.matches("fresh delivery").count(), 1);
+        assert!(saved.find("first delivery").unwrap() < saved.find("second delivery").unwrap());
+        assert!(saved.find("second delivery").unwrap() < saved.find("fresh delivery").unwrap());
+        assert!(!outbound_record::has_pending_records(&root, "chat").unwrap());
     }
 
     #[test]

@@ -737,6 +737,35 @@ fn load_pending(
     Ok(pending)
 }
 
+/// A trim must leave a queued delivery's receipt with its own turn until the
+/// drain can settle it. Only pre-ID records can be identified by words alone.
+pub(crate) fn pending_receipts(
+    bundle_root: &Path,
+    session: &str,
+) -> crate::Result<impl Fn(&[Message]) -> bool> {
+    let pending =
+        load_pending(bundle_root, session).map_err(|detail| crate::DaemonError::History {
+            path: pending_dir(bundle_root, session),
+            detail,
+        })?;
+    let mut ids = HashSet::new();
+    let mut legacy = Vec::new();
+    for (_, record) in pending {
+        ids.insert(record.history_id());
+        if !record.tracks_note_id
+            && let Some(words) = record.guidance
+        {
+            legacy.push(words);
+        }
+    }
+    Ok(move |turn: &[Message]| {
+        turn.iter().any(|m| {
+            m.id.as_ref().is_some_and(|id| ids.contains(id))
+                || m.read_notes.iter().any(|id| ids.contains(id))
+        }) || legacy.iter().any(|words| holds_guidance(turn, words))
+    })
+}
+
 /// Gives a turn's first step the guidance waiting for `session` that its history doesn't hold, and
 /// later steps nothing. For a turn that goes on from an open call: the history takes no record
 /// while that call has no result. It is news, because steering would skip a call just approved.
