@@ -9,4 +9,6 @@ mod private_files;
 mod shell_results;
 mod skills_tools;
 mod tool_ergonomics;
+#[cfg(unix)]
+mod tool_file_modes;
 mod tools;
