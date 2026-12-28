@@ -270,6 +270,13 @@ fn seed_history(root: &Path, session: &str, messages: &[Message]) {
     );
 }
 
+/// A bundle in which a refused request of five messages loses its first three. It counts as twice
+/// its room, so a fifth of the messages is 40% of that; at a margin of 20 rounding decides
+/// whether a fourth goes too.
+fn three_of_five_go(root: &Path) -> PathBuf {
+    bundle(root, json!({"context": {"contextMargin": 19}}))
+}
+
 /// Earlier turns of a long conversation: an objective, a decision and a next action, each with
 /// about `pad` bytes of routine progress after it. The first user turn carries the evidence a
 /// saved turn does.
@@ -496,7 +503,7 @@ fn a_turn_reports_the_prompt_cache_reads_and_writes_of_all_its_steps() {
 #[test]
 fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
+    let root = three_of_five_go(dir.path());
     let mut earlier = earlier_turns(6_000);
     earlier[2] = attach_turn_context(&earlier[2], "time_utc: 2025-12-31T11:00:00Z");
     seed_history(&root, "ledger", &earlier);
@@ -1059,7 +1066,7 @@ fn an_undated_cut_gives_a_guest_no_invented_times_or_family_lookup() {
 #[test]
 fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
+    let root = three_of_five_go(dir.path());
     seed_history(&root, "ledger", &earlier_turns(6_000));
     let (d, _) = daemon(&root);
     let model = Scripted::new(|n, _| match n {
@@ -1386,7 +1393,7 @@ fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_do
         dir.path(),
         json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
     );
-    let earlier = earlier_turns(12_000);
+    let earlier = earlier_turns(4_000);
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Noted.", usage(20_000, 10, 13_000, 7_000)));
@@ -1425,7 +1432,8 @@ fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
         let model = Scripted::new(move |n, _| match n {
             0 => reply("Noted.", usage(40_000, 10, 0, 0)),
             1 => tool_call("call-1", "fetch_report", after_cut),
-            2 => Err(ModelError::InvalidRequest("no".into())),
+            // The refused request is sent again once, repaired.
+            2 | 3 => Err(ModelError::InvalidRequest("no".into())),
             _ => reply("Here.", usage(10_000, 10, 0, 0)),
         });
 
@@ -1703,7 +1711,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
     // assistant message at index 2. Normal resume MUST succeed cleanly.
     {
         let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
+        let root = three_of_five_go(dir.path());
         seed_history(&root, "ledger", &earlier_turns(4_000));
         let (d, _) = daemon(&root);
         let pay_runs = Arc::new(AtomicUsize::new(0));
@@ -1777,7 +1785,7 @@ fn a_mid_turn_trim_before_approval_suspend_resumes_and_expires_cleanly() {
     // assistant message!
     {
         let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
+        let root = three_of_five_go(dir.path());
         seed_history(&root, "ledger", &earlier_turns(4_000));
         let (d, clock) = daemon(&root);
         let pay_runs = Arc::new(AtomicUsize::new(0));
