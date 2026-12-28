@@ -366,9 +366,12 @@ pub struct JobMonitor {
     /// How the job ended, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<MonitorEnd>,
-    /// Times the command was started again after its process vanished.
+    /// Times the command was started again after its process vanished, since it last ran well.
     #[serde(default)]
     pub relaunches: u32,
+    /// When a command started again was first seen running. Unset once it has run well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_since_ms: Option<u64>,
     /// The wake whose turn is queued or running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<MonitorWake>,
