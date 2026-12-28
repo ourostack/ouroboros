@@ -5391,22 +5391,8 @@ impl Host {
         if idempotency_key.trim().is_empty() {
             return Err("idempotency_key must not be empty".into());
         }
-        self.check_unprompted(sense_id)?;
-        let transport = self.unprompted_transport(sense_id);
-        // A send tried before keeps the address it was journaled with, so its key still matches.
-        let kept = self
-            .inner
-            .store
-            .get_side_effect_and_payload(idempotency_key);
-        let kept = kept.ok().and_then(|(_, sent)| sent);
-        let conversation_id = match kept {
-            Some(sent) if sent.payload["conversation_id"] == conversation_id => {
-                conversation_id.into()
-            }
-            _ => self.address_now(&transport, conversation_id),
-        };
-        let link = self.link_for(sense_id).map_err(|error| {
-            let reason = failure_detail(&self.inner.config.redactor, &error.to_string());
+        let refused = |why: String| {
+            let reason = failure_detail(&self.inner.config.redactor, &why);
             if let Err(e) =
                 self.inner
                     .store
@@ -5420,15 +5406,33 @@ impl Host {
                 return format!("{reason}. Could not save the outcome: {e}");
             }
             reason
-        })?;
+        };
+        self.check_unprompted(sense_id).map_err(refused)?;
+        let transport = self.unprompted_transport(sense_id);
+        // A send tried before keeps the address it was journaled with, so its key still matches.
+        let kept = self
+            .inner
+            .store
+            .get_side_effect_and_payload(idempotency_key);
+        let kept = kept.ok().and_then(|(_, sent)| sent);
+        let conversation_id = match kept {
+            Some(sent) if sent.payload["conversation_id"] == conversation_id => {
+                conversation_id.into()
+            }
+            _ => self.address_now(&transport, conversation_id),
+        };
+        let link = self
+            .link_for(sense_id)
+            .map_err(|error| refused(error.to_string()))?;
         if !attachments.is_empty() && !link.capabilities.media_upload {
-            return Err(format!(
+            return Err(refused(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
-            ));
+            )));
         }
         for m in attachments {
-            media::check_staged(&self.inner.config.media, m)
-                .map_err(|e| format!("attachment `{}` is not ready to send: {e}", m.name))?;
+            media::check_staged(&self.inner.config.media, m).map_err(|e| {
+                refused(format!("attachment `{}` is not ready to send: {e}", m.name))
+            })?;
         }
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
@@ -5841,17 +5845,28 @@ impl Host {
                     }
                     return Err(message);
                 }
-                let _ = store.quarantine_side_effect(idempotency_key, self.now());
+                let message = format!(
+                    "Delivery unconfirmed through `{sense_id}`: {}. Check the chat before sending again.",
+                    detail.trim_end_matches('.')
+                );
                 self.emit(
                     "outbound_uncertain",
                     Level::Warn,
                     &[
                         ("sense_id", json!(sense_id)),
                         ("key", json!(idempotency_key)),
-                        ("error", json!(e.to_string())),
+                        ("error", json!(detail)),
                     ],
                 );
-                Err(format!("sense `{sense_id}` failed to deliver: {e}"))
+                if let Err(error) = store.quarantine_side_effect(idempotency_key, self.now()) {
+                    self.alert(
+                        "outbound_uncertainty_not_saved",
+                        idempotency_key,
+                        &error.to_string(),
+                    );
+                    return Err(format!("{message} Could not save the outcome: {error}"));
+                }
+                Err(message)
             }
         }
     }

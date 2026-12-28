@@ -3388,6 +3388,63 @@ fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
 }
 
 #[test]
+fn a_refusal_before_handoff_on_another_copy_releases_the_words_only_when_nothing_went() {
+    struct RefuseOnce(AtomicBool);
+    impl SenseHandler for RefuseOnce {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if self.0.swap(false, SeqCst) {
+                let mut error = RpcError::new(code::RETRYABLE, "helper offline");
+                error.data = Some(json!({"nothing_sent":true}));
+                return Err(error);
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "accepted".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let w = World::new();
+    let (mut first, mut second) = (w.start("mini"), w.start("studio"));
+    w.takes_teams_for_imessage(&mut first);
+    w.takes_teams_for_imessage(&mut second);
+    first.sense = w.connect_as(
+        "imessage",
+        &first,
+        Capabilities::default(),
+        Arc::new(RefuseOnce(true.into())),
+    );
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let send = |key: &'static str| {
+        let copies = second.copies.clone();
+        until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "cli:here",
+                    Trust::Family,
+                    key,
+                    &json!({"sense":"imessage","conversation_id":"room","text":"ready"}),
+                    &[],
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    let failed = send("first").unwrap_err();
+    assert!(
+        failed.never_sent && failed.why.contains("helper offline"),
+        "{failed:?}"
+    );
+    assert!(!failed.why.contains("may have gone out"), "{failed:?}");
+    let receipt: Value = serde_json::from_str(&send("second").unwrap()).unwrap();
+    assert_eq!(receipt["delivered"], true);
+}
+
+#[test]
 fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     let (w, first, second, teams) = teams_on_the_first();
     let on = second.copies.senses_elsewhere();

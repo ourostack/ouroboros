@@ -1717,6 +1717,9 @@ fn offline_before_handoff_leaves_the_key_free_but_never_relabels_an_earlier_send
     assert!(send().unwrap_err().contains("not connected"));
     assert!(rig.store.get_side_effect("offline").unwrap().is_none());
     let (client, rec) = connected(&rig, text_caps());
+    rig.host.notices().set_paused(true, 1).unwrap();
+    assert!(send().unwrap_err().contains("paused"));
+    rig.host.notices().set_paused(false, 2).unwrap();
     let receipt = send().unwrap();
     assert_eq!(rec.texts(), ["hello"]);
     rig.host.shutdown();
@@ -1731,7 +1734,8 @@ fn offline_before_handoff_leaves_the_key_free_but_never_relabels_an_earlier_send
         .iter()
         .filter(|e| e["event"] == "side_effect.failed")
         .collect();
-    assert_eq!(failed.len(), 1);
+    assert_eq!(failed.len(), 2);
+    assert!(failed[1]["reason"].as_str().unwrap().contains("paused"));
     assert_eq!(failed[0]["idempotency_key"], "offline");
     assert!(
         failed[0]["reason"]
@@ -1798,6 +1802,11 @@ fn disconnecting_before_handoff_is_different_from_losing_the_answer() {
             wait_for("the sense took the message", || rec.texts() == ["hello"]);
             assert_eq!(row.status, SideEffectStatus::Unknown);
             assert!(failed.is_none());
+            assert!(
+                error.contains("unconfirmed") && error.contains("Check"),
+                "{error}"
+            );
+            assert!(!error.contains("failed to deliver"), "{error}");
         }
         client.shutdown();
     }

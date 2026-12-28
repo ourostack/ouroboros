@@ -756,7 +756,10 @@ impl Copies {
             End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
             // Only once that machine can't find it again.
             End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
-            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(e.why)),
+            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(format!(
+                "could not withdraw the request from {}",
+                call.to_name
+            ))),
             End::Said(Err(e)) => Err(e),
             End::Never(why) if !asked && self.withdraw(&call) => Err(tool.undone(format!(
                 "{} has `{sense}`, but this couldn't be handed to it ({why})",
@@ -1327,8 +1330,7 @@ impl Copies {
             }
             let key = sent_key(&call.session, &call.id, &call.input)?;
             let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
-            let row = self.store.get_side_effect(&key).ok()?;
-            Some(!was_handed && row.is_none())
+            Some(!was_handed && self.store.send_never_left(&key).ok()?)
         };
         let said = said.map_err(|why| {
             if again {

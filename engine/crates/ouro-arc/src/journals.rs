@@ -1537,7 +1537,7 @@ impl ArcStore {
     }
 
     /// A refusal before dispatch proves nothing about an earlier or concurrent send.
-    /// With no link, log the failure without claiming the key: a waiting relay still needs it.
+    /// Before an attempt, log the failure without claiming the key: a waiting relay still needs it.
     pub fn record_failed_send(
         &self,
         key: &str,
@@ -1571,6 +1571,21 @@ impl ArcStore {
                 }),
             )?;
             Ok(true)
+        })
+    }
+
+    /// For the copy answering a fresh send request. A cleared attempt alone could be
+    /// an old unknown that aged out. Check its refusal in the same snapshot.
+    pub fn send_never_left(&self, key: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let Some(row) = load_side_effect(tx, key)? else {
+                return Ok(true);
+            };
+            Ok(row.action == "sense.outbound"
+                && row.status == SideEffectStatus::Cleared
+                && row.attempts == 1
+                && row.receipt.is_none()
+                && terminal_refusal(tx, key)?)
         })
     }
 

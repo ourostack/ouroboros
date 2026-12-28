@@ -336,7 +336,9 @@ fn a_refusal_before_handoff_cannot_clear_a_newer_attempt_or_a_lost_answer() {
     let key = "tool:send_message:test";
     let mut send = attempt(key, true, false);
     send.action = "sense.outbound";
+    assert!(store.send_never_left(key).unwrap());
     store.begin_side_effect(&send, 1).unwrap();
+    assert!(!store.send_never_left(key).unwrap());
     let newer = store.retry_with_same_key(key, 2).unwrap();
     for attempt in [Some(1), Some(newer), None] {
         assert!(!store.record_failed_send(key, attempt, "closed", 3).unwrap());
@@ -348,6 +350,11 @@ fn a_refusal_before_handoff_cannot_clear_a_newer_attempt_or_a_lost_answer() {
         SideEffectStatus::Unknown
     );
     assert!(!store.flag(&format!("refused:{key}")).unwrap());
+    assert!(!store.send_never_left(key).unwrap());
+    send.idempotency_key = "cleared";
+    store.begin_side_effect(&send, 6).unwrap();
+    store.clear_side_effect("cleared", 7).unwrap();
+    assert!(!store.send_never_left("cleared").unwrap());
 }
 
 #[test]
