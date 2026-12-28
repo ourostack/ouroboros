@@ -1810,8 +1810,8 @@ class World:
             self._run.mkdir(path.parent)
             path.write_text("#!/bin/sh\n")
             path.chmod(0o755)
-        if ctx.desk is not None:
-            shutil.copytree(ctx.desk, self.home / DESK_CACHE)
+        if self.ctx.desk is not None:
+            shutil.copytree(self.ctx.desk, self.home / DESK_CACHE)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -1833,6 +1833,15 @@ class World:
             raise
 
     def __exit__(self, *exc: Any) -> None:
+        try:
+            self._leave(*exc)
+        except Exception as err:
+            if exc[1] is None:
+                raise
+            # What went wrong inside is the result; this only adds to it.
+            log(f"scenario {self.label}: could not tidy up: {type(err).__name__}: {err}")
+
+    def _leave(self, *exc: Any) -> None:
         if isinstance(exc[1], KeyboardInterrupt):
             # An interrupted command can still have a reply in the pipe.
             # Let EOF stop the children rather than starting another request.
@@ -5447,25 +5456,28 @@ def fetch_desk(ctx: Context, into: Path) -> Optional[str]:
     scenario can't fail because this machine lost GitHub for a minute (ouroboros#3944). Returns why
     there is none. A daemon that won't start is left for the scenarios to report."""
     for attempt in range(1, DESK_FETCH_TRIES + 1):
-        with World(f"desk-{attempt}", ctx) as w:
-            try:
+        started = False
+        try:
+            with World(f"desk-{attempt}", ctx) as w:
                 w.start_daemon(FIRST_START_SECONDS)
-            except (HarnessError, OSError) as err:
-                log(f"no Desk for the scenarios to share: {str(err).splitlines()[0]}")
-                return None
-            releases = w.home / DESK_CACHE
+                started = True
+                releases = w.home / DESK_CACHE
 
-            def came() -> List[Path]:
-                # A release is moved here whole, with its stamp already in it.
-                return list(releases.glob("[!.]*/desk/.ouro-desk.json"))
+                def came() -> List[Path]:
+                    # A release is moved here whole, with its stamp already in it.
+                    return list(releases.glob("[!.]*/desk/.ouro-desk.json"))
 
-            if wait_until(came, DESK_FETCH_SECONDS):
+                if not wait_until(came, DESK_FETCH_SECONDS):
+                    raise HarnessError("it did not download")
                 release = came()[0].parent.parent
-                shutil.copytree(release, into / release.name)
+                shutil.copytree(release, into / release.name, dirs_exist_ok=True)
                 ctx.desk = into
                 log(f"Desk downloaded on try {attempt}")
-                return None
-        log(f"Desk did not download on try {attempt} of {DESK_FETCH_TRIES}")
+        except Exception as err:  # A world that failed is kept; trouble tidying one up is only told.
+            why = str(err).splitlines()[0] if str(err) else type(err).__name__
+            log(f"Desk, try {attempt} of {DESK_FETCH_TRIES}: {why}")
+        if ctx.desk is not None or not started:
+            return None
     return (f"could not download Desk from GitHub in {DESK_FETCH_TRIES} tries of "
             f"{DESK_FETCH_SECONDS:.0f}s, so no scenario ran. {why_no_desk()}")
 
@@ -5569,8 +5581,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds, artifacts_dir)
     first_starts = warm_up(ctx)
-    with tempfile.TemporaryDirectory(prefix="ouro-lived-in-desk-") as kept:
-        no_desk = fetch_desk(ctx, Path(kept))
+    # A private owner holds the shared Desk, so it goes even if this script is killed.
+    shared = AgentRun("desk", "kept", MAX_SOCKET_PATH_BYTES, False, CLI_SECONDS)
+    try:
+        no_desk = fetch_desk(ctx, shared.root / "kept")
         if no_desk:
             log(f"error: {no_desk}")
             if args.summary:
@@ -5578,6 +5592,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     handle.write(f"### Lived-in release gate: did not run\n\nIt {no_desk}.\n")
             return 2
         results = run(ids, ctx)
+    finally:
+        try:
+            shared.finish(False)
+        except Exception as err:
+            log(f"could not tidy up the shared Desk: {type(err).__name__}: {err}")
     build = describe_build(bin_dir)
     build["first_start_seconds"] = first_starts
     card = build_scorecard(results, args.mode, build)

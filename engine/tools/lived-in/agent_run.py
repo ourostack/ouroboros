@@ -410,14 +410,16 @@ def _serve(pipe: Connection, caller: int) -> None:
             # A caller killed partway through a message gives recv() a short
             # read (OSError), not a clean EOF. Both end this private run.
             pass
-        processes.close()
-        if sys.platform == "linux":
-            try:
-                _stop_adopted()
-            except OSError as err:  # Still remove the files.
-                print(f"[lived-in] could not stop every process of {root}: {err}", file=sys.stderr)
-        if not keep:
-            files.remove()
+        try:
+            processes.close()
+        finally:  # One that won't stop is still an error, but keeps neither the rest nor the files.
+            if sys.platform == "linux":
+                try:
+                    _stop_adopted()
+                except OSError as err:
+                    print(f"[lived-in] could not stop every process of {root}: {err}", file=sys.stderr)
+            if not keep:
+                files.remove()
 
 
 if __name__ == "__main__":

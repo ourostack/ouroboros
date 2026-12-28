@@ -2079,13 +2079,14 @@ class ScorecardTests(unittest.TestCase):
                     self.assertTrue((cache / "abc123/desk/.ouro-desk.json").is_file())
 
     def test_a_gate_without_desk_says_so_and_runs_no_scenario(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="w", dir="/tmp") as tmp:
             for name in li.BINARIES:
                 (Path(tmp) / name).write_text("#!/bin/sh\n")
                 (Path(tmp) / name).chmod(0o755)
             summary = Path(tmp) / "summary.md"
             scenario = mock.Mock()
             with mock.patch.dict(li.SCENARIOS, {"A": scenario}), \
+                    mock.patch.dict(os.environ, TMPDIR=tmp), \
                     mock.patch.object(li, "warm_up", return_value={}), \
                     mock.patch.object(li, "DESK_FETCH_SECONDS", 0.05), \
                     mock.patch.object(li, "why_no_desk", return_value="No answer."), \
@@ -2106,38 +2107,6 @@ class ScorecardTests(unittest.TestCase):
         refused = subprocess.CalledProcessError(128, "git", stderr="fatal: not our ref abc\n")
         self.assertIn("(fatal: not our ref abc)", git(refused))
         self.assertIn("look at how this build fetches Desk", git(None))
-
-    def test_a_daemon_that_will_not_start_is_left_to_the_scenarios(self) -> None:
-        def broken(world: li.World, timeout: float) -> None:
-            raise li.HarnessError("ouro-v2 exited during startup:")
-
-        ctx = li.Context(Path("."))
-        with tempfile.TemporaryDirectory() as kept, mock.patch.object(li, "log") as logged, \
-                mock.patch.object(li.World, "start_daemon", broken):
-            self.assertIsNone(li.fetch_desk(ctx, Path(kept)))
-        self.assertIn("ouro-v2 exited during startup:", logged.call_args[0][0])
-        self.assertIsNone(ctx.desk)
-
-    def test_a_failed_warm_up_is_recorded_and_the_run_goes_on(self) -> None:
-        def never_connects(world: li.World, timeout: float) -> None:
-            raise li.HarnessError("sense-imessage never connected:\nlog tail")
-
-        def cannot_run(world: li.World, timeout: float) -> None:
-            raise PermissionError("not executable")
-
-        with mock.patch.object(li.World, "start_daemon", lambda world, timeout: None), \
-                mock.patch.object(li.World, "start_sense", never_connects), \
-                mock.patch.object(li, "log") as logged:
-            seconds = li.warm_up(li.Context(Path(".")))
-        self.assertEqual(set(seconds), {"ouro-v2", "error"})
-        self.assertEqual(seconds["error"], "sense-imessage never connected:")
-        self.assertIn("; sense-imessage never connected:", logged.call_args[0][0])
-        with mock.patch.object(li.World, "start_daemon", cannot_run), \
-                mock.patch.object(li, "log") as logged:
-            seconds = li.warm_up(li.Context(Path(".")))
-        self.assertEqual(seconds, {"error": "PermissionError: not executable"})
-        self.assertEqual(logged.call_args[0][0],
-                         "first starts: none; PermissionError: not executable")
 
 
 def _swallow(fn: Any) -> None:

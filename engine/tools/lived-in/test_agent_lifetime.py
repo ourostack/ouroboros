@@ -425,6 +425,92 @@ echo result
         self.assertIn(str(roots[0]), err.getvalue())
         self.assertTrue((roots[0] / "artifacts.json").is_file())
 
+    def desk(self, daemon, wait=0.05):
+        """`fetch_desk` with `daemon` in place of `World.start_daemon`: the Desk it got, the
+        lines it logged and the worlds it left."""
+        ctx = li.Context(self.base)
+        with mock.patch.object(li.World, "start_daemon", daemon), \
+                mock.patch.object(li, "DESK_FETCH_SECONDS", wait), \
+                mock.patch.object(li, "why_no_desk", return_value="No answer."), \
+                mock.patch.object(li, "log") as logged:
+            why = li.fetch_desk(ctx, self.base / "kept")
+        return why, ctx.desk, [c.args[0] for c in logged.call_args_list], \
+            sorted(self.base.glob("ouro-lived-in-desk-*"))
+
+    def test_a_daemon_that_will_not_start_is_left_to_the_scenarios(self):
+        def broken(world, timeout):
+            raise li.HarnessError("ouro-v2 exited during startup:\nlog tail")
+
+        why, desk, lines, [root] = self.desk(broken)
+        self.assertEqual((why, desk), (None, None))
+        self.assertIn("ouro-v2 exited during startup:", lines[-1])
+        self.assertTrue(any(str(root) in line for line in lines))
+
+    def test_a_desk_that_never_comes_keeps_each_world_that_waited(self):
+        why, desk, _, roots = self.desk(lambda world, timeout: None)
+        self.assertIn("could not download Desk", why)
+        self.assertIsNone(desk)
+        self.assertEqual(len(roots), li.DESK_FETCH_TRIES)
+
+    def busy(self):
+        """Every world tidies up, then says it could not."""
+        finish = li.World.finish
+
+        def fails(world, *args):
+            finish(world, *args)
+            raise RuntimeError("busy")
+
+        return mock.patch.object(li.World, "finish", fails)
+
+    def test_trouble_tidying_up_does_not_lose_a_desk_that_came(self):
+        def comes(world, timeout):
+            release = world.home / li.DESK_CACHE / "abc123/desk"
+            release.mkdir(parents=True)
+            (release / ".ouro-desk.json").write_text("{}")
+
+        with self.busy():
+            why, desk, lines, _ = self.desk(comes, 5)
+        self.assertEqual((why, desk), (None, self.base / "kept"))
+        self.assertIn("busy", lines[-1])
+
+    def test_trouble_tidying_up_does_not_replace_what_went_wrong(self):
+        with self.busy(), \
+                mock.patch.object(li, "log") as logged, \
+                self.assertRaisesRegex(li.HarnessError, "no reply"):
+            with li.World("A", li.Context(self.base)):
+                raise li.HarnessError("no reply")
+        self.assertIn("could not tidy up: RuntimeError: busy", logged.call_args[0][0])
+
+    def test_a_process_that_will_not_stop_does_not_keep_the_folder(self):
+        code = ("import subprocess, sys, agent_run\n"
+                "real = agent_run._Group.stop\n"
+                "def stop(self):\n"
+                "    real(self)\n"
+                "    raise subprocess.TimeoutExpired(self.child.args, 5)\n"
+                "agent_run._Group.stop = stop\n"
+                "sys.argv = ['agent_run.py', *sys.argv[1:]]\n"
+                "with agent_run.Connection(int(sys.argv[1])) as channel:\n"
+                "    agent_run._serve(channel, int(sys.argv[2]))\n")
+        ours, theirs = agent_run.socket.socketpair()
+        with ours, theirs:
+            owner = subprocess.Popen(
+                [sys.executable, "-B", "-c", code, str(theirs.fileno()), str(os.getpid())],
+                pass_fds=[theirs.fileno()], cwd=Path(__file__).parent,
+                stderr=subprocess.PIPE, text=True)
+            theirs.close()
+            with agent_run.Connection(ours.detach()) as pipe:
+                pipe.send(("start", "stuck", "a.ouro", li.MAX_SOCKET_PATH_BYTES, False))
+                root = pipe.recv()
+                pipe.send(("mkdir", Path("logs")))
+                self.assertIsNone(pipe.recv())
+                pipe.send(("spawn", ["/bin/sleep", "20"], {}, root / "logs/sleep.log"))
+                pid = pipe.recv()[1]
+            err = owner.communicate(timeout=30)[1]
+        self.assertNotEqual(owner.returncode, 0)
+        self.assertIn("TimeoutExpired", err)
+        self.assertFalse(li.pid_alive(pid))
+        self.assertFalse(root.exists())
+
     def test_a_failed_warm_up_is_recorded_and_the_run_goes_on(self):
         problem = li.HarnessError("sense-imessage never connected:\nlog tail")
         with mock.patch.object(li.World, "start_daemon"), \
