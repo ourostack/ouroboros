@@ -4,7 +4,7 @@
 
 use crate::common::*;
 use ouro_core::exec::{
-    CancelToken, Effort, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    Alive, CancelToken, Effort, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelResponse, ModelStream, SeqRng, StopReason, ThinkingConfig, collect_response_streaming,
 };
 use ouro_core::message::ContentBlock;
@@ -20,7 +20,7 @@ use ouro_providers::{
     parse_http_date_ms, quota_retry_after_ms, retry_after_hint_ms, retry_after_ms_at,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`, the RFC 9110 example date, in epoch milliseconds.
 const RFC_DATE_MS: u64 = 784_111_777_000;
@@ -738,6 +738,56 @@ fn cancel_stops_retrying_before_and_during_a_wait() {
     assert!(ThreadSleeper.sleep(1, &CancelToken::new()));
 }
 
+/// Notes what is alive in the turn at every request and every wait.
+struct Notes {
+    inner: Arc<dyn ModelExecutor>,
+    alive: Mutex<Vec<Alive>>,
+}
+
+impl ModelExecutor for Notes {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.alive.lock().unwrap().push(c.alive_inside());
+        self.inner.complete(r, c)
+    }
+}
+
+impl Sleeper for Notes {
+    fn sleep(&self, _ms: u64, c: &CancelToken) -> bool {
+        self.alive.lock().unwrap().push(c.alive_inside());
+        true
+    }
+}
+
+#[test]
+fn a_reply_asked_for_again_midway_counts_as_alive_while_it_waits_and_is_asked() {
+    let t = Arc::new(FakeTransport::new());
+    let mut cut = vec![msg_start()];
+    cut.extend(text_block(0, "Hello "));
+    t.push(FakeResponse::sse(&sse(&cut)));
+    t.push(FakeResponse::sse(&ok_stream("world!")));
+    let notes = Arc::new(Notes {
+        inner: Arc::new(anthropic(&t)),
+        alive: Mutex::default(),
+    });
+    let exec = RetryingExecutor::new(
+        notes.clone(),
+        RetryPolicy::default(),
+        Arc::new(ManualClock::new(0)),
+        Arc::new(SeqRng::default()),
+        notes.clone(),
+        Arc::new(MemorySink::default()),
+    );
+    let cancel = CancelToken::new();
+    let stream = exec.complete(&req("claude-opus-4-7"), &cancel).unwrap();
+    // The turn itself holds the first request open, so only the wait and the second one count.
+    notes.alive.lock().unwrap().clear();
+    let said: Vec<_> = stream.map(Result::unwrap).collect();
+    assert_eq!(text_of(&said), "Hello world!");
+    let alive = notes.alive.lock().unwrap().clone();
+    assert_eq!(alive, [Alive::ModelOpen, Alive::ModelOpen]);
+    assert_eq!(cancel.alive_inside(), Alive::Nothing);
+}
+
 #[test]
 fn stream_dropped_before_any_output_is_retried_and_the_tool_runs_once() {
     let x = harness(RetryPolicy::default());
@@ -957,7 +1007,6 @@ fn claude_stream_interruption_retries_only_the_unfinished_step() {
     use ouro_core::redact::SecretRedactor;
     use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn_streaming};
     use ouro_core::{Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
-    use std::sync::Mutex;
 
     #[derive(Default)]
     struct Reads(Mutex<Vec<String>>);
