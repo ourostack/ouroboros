@@ -648,7 +648,7 @@ public struct OuroCompanionView: View {
                     case .cares:
                         VStack(alignment: .leading, spacing: 14) {
                             OuroCard("What Ouro cares about", description: "Ouro's own page. Only Ouro writes it.") {
-                                if let note = state.caresPage == nil ? "Ouro hasn't sent this page yet." : state.caresPage?.note {
+                                if let note = state.caresPage == nil ? (state.isLoading ? "Loading this page." : "This page didn't load. Refresh to try again.") : state.caresPage?.note {
                                     Text(note)
                                         .font(.callout)
                                         .foregroundStyle(.secondary)
@@ -1079,11 +1079,11 @@ private struct MarkdownMessageView: View {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
                 let line = String(rawLine)
                 if line.hasPrefix("### ") {
-                    inlineMarkdown(String(line.dropFirst(4))).font(.subheadline.weight(.semibold))
+                    inlineMarkdown(String(line.dropFirst(4))).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 } else if line.hasPrefix("## ") {
-                    inlineMarkdown(String(line.dropFirst(3))).font(.headline)
+                    inlineMarkdown(String(line.dropFirst(3))).font(.headline).accessibilityAddTraits(.isHeader)
                 } else if line.hasPrefix("# ") {
-                    inlineMarkdown(String(line.dropFirst(2))).font(.title3.weight(.semibold))
+                    inlineMarkdown(String(line.dropFirst(2))).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("•")
