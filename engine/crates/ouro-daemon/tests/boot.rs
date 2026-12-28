@@ -288,6 +288,50 @@ fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
     }
 }
 
+/// A keychain that takes a write while it refuses reads, as when a person denies the read.
+#[cfg(not(windows))]
+#[derive(Default)]
+struct WriteOnlyKeychain(Mutex<Vec<String>>);
+
+#[cfg(not(windows))]
+impl ouro_daemon::KeychainBackend for WriteOnlyKeychain {
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+        Err("the read was denied".into())
+    }
+    fn set(&self, _: &str, _: &str, secret: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(secret.into());
+        Ok(())
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn backend_name(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_api_key_that_cannot_be_read_here_is_replaced_only_when_asked() {
+    let keychain = Arc::new(WriteOnlyKeychain::default());
+    let manager = CredentialManager::new("denied", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(|_: &str| {
+            Ok(Some("sk-synthetic-vault".to_string().into()))
+        }));
+    let refused = manager
+        .store_from_provider_vault("anthropic", false)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("the read was denied"), "{refused}");
+    assert!(refused.contains("--replace"), "{refused}");
+    assert!(keychain.0.lock().unwrap().is_empty());
+    manager
+        .store_from_provider_vault("anthropic", true)
+        .unwrap();
+    assert_eq!(*keychain.0.lock().unwrap(), ["sk-synthetic-vault"]);
+}
+
 /// A keychain whose credential is replaced, and the daemon told, while its first read is running.
 #[derive(Default)]
 struct ReplacedMidRead {
