@@ -23,7 +23,7 @@ pub fn read_friends(friends: &Path) -> Vec<(PathBuf, Result<Value, String>)> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "json") && path.is_file())
+        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) && path.is_file())
         .collect();
     paths.sort();
     let read = |path: PathBuf| {
@@ -244,10 +244,9 @@ impl Snapshot {
 
     /// The parts of its record a new key or handle would change, which only a person can settle.
     fn binding(&self) -> Value {
-        if self.text("kind", "human") != "agent" {
-            return Value::Null;
-        }
-        let meta = &self.record.get("agentMeta").cloned().unwrap_or_default();
+        let agent = self.text("kind", "human") == "agent";
+        let meta = self.record.get("agentMeta").filter(|_| agent);
+        let meta = &meta.cloned().unwrap_or_default();
         let mut identity = meta["identity"].clone();
         if let Some(identity) = identity.as_object_mut() {
             identity.remove("pinnedAt");
@@ -352,6 +351,11 @@ fn join(text: &str, id: &str) -> Result<Value, String> {
             .map(|(k, v)| (k.clone(), v.clone())))
         .collect()
     });
+    // A key change either copy followed stays followed, or the peer's older messages lose their owner.
+    let retired: Map<String, Value> = (rows.iter())
+        .filter_map(|row| row.record.get("retiredDids")?.as_object().cloned())
+        .flatten()
+        .collect();
     // What has no rule comes from the record written last.
     let latest = rows.iter().max_by_key(|r| r.text("updatedAt", ""));
     let last = |key: &str| latest.and_then(|r| r.record.get(key));
@@ -364,7 +368,7 @@ fn join(text: &str, id: &str) -> Result<Value, String> {
         "admissionState": ADMISSION[lowest(2)],
         "externalIds": handles.into_values().filter_map(|c| c.into_iter().next()).collect::<Vec<_>>(),
         "notes": both_notes(notes),
-        "retiredDids": last("retiredDids"),
+        "retiredDids": retired,
         "createdAt": last("createdAt"),
         "updatedAt": last("updatedAt"),
     }))

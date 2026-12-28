@@ -59,6 +59,15 @@ fn a_change_made_knowing_the_other_wins() {
     assert_eq!(pat["admissionState"], "active");
 }
 
+/// One copy learned it's an agent before anyone knew the agent's key: that's no disagreement.
+#[test]
+fn a_person_the_other_copy_calls_an_agent_without_a_key_is_still_joined() {
+    let [mut a, b] = copies();
+    a["kind"] = json!("agent");
+    a["agentMeta"] = json!({"bundleName": "pat"});
+    assert_eq!(read(&[a, b]).unwrap()["name"], "Pat");
+}
+
 #[test]
 fn different_notes_under_one_key_are_both_kept() {
     let [mut a, mut b] = copies();

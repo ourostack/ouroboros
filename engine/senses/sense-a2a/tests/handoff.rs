@@ -145,6 +145,18 @@ fn a_followed_key_change_outlives_a_merge_with_another_copy() {
     assert_eq!(ids[0]["externalId"], new.did);
     assert_eq!(merged["trustLevel"], "friend");
     assert_eq!(merged["retiredDids"][&old.did], new.did);
+
+    // And one that arrives while the file still holds both records.
+    std::fs::write(&file, format!("{base}\n{other}\n")).unwrap();
+    assert!(follow(&bundle.files, &new.did, &carried).unwrap().is_some());
+    let text = std::fs::read_to_string(&file).unwrap();
+    let merged = ouro_core::friend_files::read_friend(&text, "peer").unwrap();
+    let ids = merged["externalIds"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{text}");
+    assert_eq!(ids[0]["externalId"], new.did);
+    assert_eq!(merged["trustLevel"], "friend");
+    assert_eq!(merged["retiredDids"][&old.did], new.did);
+    assert_eq!(follow(&bundle.files, &new.did, &carried), Ok(None));
 }
 
 #[test]
