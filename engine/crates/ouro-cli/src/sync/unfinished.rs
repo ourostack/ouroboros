@@ -441,6 +441,24 @@ mod tests {
         assert!(said.contains("only on this machine"), "{said}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_save_killed_partway_does_not_stop_the_next() {
+        let w = World::new();
+        // Only the save reads the waiting script through this, and it kills the git that does.
+        w.sh(r#"cd twin.ouro && echo half > run.py && touch state/stop
+                echo 'run.py filter=stop' > .git/info/attributes
+                git config filter.stop.clean 'if test -e state/stop; then rm state/stop; kill -9 $PPID; fi; cat'"#);
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(!w.bundle().join("state/stop").exists());
+        assert_eq!(refs(&w), "", "that save was lost");
+        assert!(w.line().1.contains("only on this machine"));
+
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(saved(&w, "run.py"), "half");
+        assert!(!on_main(&w).contains("run.py"));
+    }
+
     #[test]
     fn a_script_uses_another_by_file_name_or_by_module() {
         assert!(uses("sh ./bin/take-in.sh now", "x/take-in.sh"));
