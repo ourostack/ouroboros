@@ -2002,7 +2002,7 @@ mod tests {
 
     #[test]
     fn texts_another_agent_gets_stay_with_it() {
-        let its = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let its = std::net::TcpListener::bind(free()).unwrap();
         let port = its.local_addr().unwrap().port();
         let hook = format!("http://127.0.0.1:{port}/webhook?secret=its-own");
         let texts = Texts::new(std::slice::from_ref(&hook));
