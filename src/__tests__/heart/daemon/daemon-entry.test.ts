@@ -1311,11 +1311,23 @@ describe("daemon entrypoint", () => {
     expect(providerCredentials.readProviderCredentialPool("slugger")).toBe(cached)
   })
 
-  it("logs startup Sentinel failures after provider credential warm-up settles", async () => {
+  async function importDaemonEntryWithFailingSentinel() {
     vi.resetModules()
     listEnabledBundleAgentsMock.mockReturnValue(["slugger"])
     writeAgentConfig("slugger")
-    const emitNervesEvent = vi.fn()
+    const checkingProvider = Promise.withResolvers<void>()
+    const providerReady = Promise.withResolvers<{ ok: true }>()
+    checkAgentConfigWithProviderHealthMock.mockImplementation(() => {
+      checkingProvider.resolve()
+      return providerReady.promise
+    })
+    const refreshContextLossSentinel = vi.fn(async () => {
+      throw "sentinel offline"
+    })
+    const errorLogged = Promise.withResolvers<void>()
+    const emitNervesEvent = vi.fn(({ event }: { event: string }) => {
+      if (event === "daemon.startup_sentinel_error") errorLogged.resolve()
+    })
 
     vi.spyOn(process, "exit").mockImplementation(((code?: number) => code as never) as any)
     vi.spyOn(process, "on").mockImplementation(((_event: string, _cb: () => void) => process) as any)
@@ -1341,18 +1353,35 @@ describe("daemon entrypoint", () => {
         stopAll = vi.fn(async () => undefined)
       },
     }))
-    vi.doMock("../../../heart/context-loss-sentinel", () => ({
-      refreshContextLossSentinel: vi.fn(async () => {
-        throw "sentinel offline"
-      }),
-    }))
+    vi.doMock("../../../heart/context-loss-sentinel", () => ({ refreshContextLossSentinel }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 
     await importDaemonEntry()
+    return {
+      checkingProvider: checkingProvider.promise,
+      finishWarmup: () => providerReady.resolve({ ok: true }),
+      refreshContextLossSentinel,
+      emitNervesEvent,
+      errorLogged: errorLogged.promise,
+    }
+  }
 
-    await vi.waitFor(() => {
-      expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
+  describe("with a failing startup Sentinel", () => {
+    let startup: Awaited<ReturnType<typeof importDaemonEntryWithFailingSentinel>>
+
+    // 60 s: tooling drain 2026-12-27, keep cold transforms out of the test's 5 s; measured 20 s to import.
+    beforeEach(async () => {
+      startup = await importDaemonEntryWithFailingSentinel()
+    }, 60_000)
+
+    it("logs startup Sentinel failures after provider credential warm-up settles", async () => {
+      await startup.checkingProvider
+      expect(startup.refreshContextLossSentinel).not.toHaveBeenCalled()
+      startup.finishWarmup()
+      await startup.errorLogged
+      expect(startup.refreshContextLossSentinel).toHaveBeenCalledWith("slugger", expect.any(String), expect.objectContaining({ trigger: "daemon_startup" }))
+      expect(startup.emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
         level: "error",
         event: "daemon.startup_sentinel_error",
         meta: {
