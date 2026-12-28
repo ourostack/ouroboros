@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // Fake providers inject credit, auth, 429/overload and network errors so the turn's automatic fallback is exercised end to end.
@@ -111,7 +113,7 @@ vi.mock("../../mind/note-search", () => ({
 
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks } from "../../heart/core"
-import { resetProviderFallbackState, setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
+import { setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
 
 function setConfig(providerFallback?: Array<{ provider: "minimax" | "anthropic"; model: string }>): void {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -192,7 +194,10 @@ describe("automatic provider fallback within a turn", () => {
     mockRefreshPool.mockClear()
     credentialRecords.missing.clear()
     notices.length = 0
-    resetProviderFallbackState()
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const root = fs.mkdtempSync(join(tmpdir(), "turn-fallback-"))
+    fs.mkdirSync(join(root, "state"))
+    vi.mocked(identity.getAgentRoot).mockReturnValue(root)
     setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice) })
     const core = await import("../../heart/core")
     core.resetProviderRuntime()
@@ -278,7 +283,9 @@ describe("automatic provider fallback within a turn", () => {
     expect(result.errorClassification).toBe("auth-failure")
     expect(callbacks.errors.filter((error) => error.severity === "terminal")).toHaveLength(1)
     expect(eventsNamed("engine.provider_served")).toEqual([])
-    expect(notices).toEqual([])
+    // Nobody got an answer, and waiting won't fix credit or a key, so the owner hears it without a model.
+    expect(eventsNamed("engine.provider_chain_failed")).toHaveLength(1)
+    expect(notices).toEqual([expect.objectContaining({ text: expect.stringContaining("I can't answer anyone right now: Claude is out of credit or over its usage limit, and MiniMax is") })])
   })
 
   it("skips a fallback entry with no credentials", async () => {

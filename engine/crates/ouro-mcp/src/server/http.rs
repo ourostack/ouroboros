@@ -1,6 +1,6 @@
 //! Loopback-only Streamable HTTP server for [`McpServer`], hand-written on `std::net`.
 
-use super::{Connection, McpServer};
+use super::{Connection, Delivery, McpServer};
 use crate::SUPPORTED_VERSIONS;
 use crate::error::{McpError, Result};
 use crate::jsonrpc::{INVALID_REQUEST, PARSE_ERROR, RpcError, response_err};
@@ -115,6 +115,7 @@ struct Resp {
     reason: &'static str,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
+    delivery: Delivery,
 }
 
 impl Resp {
@@ -124,6 +125,7 @@ impl Resp {
             reason,
             headers: Vec::new(),
             body: Vec::new(),
+            delivery: Delivery::default(),
         }
     }
 
@@ -292,7 +294,8 @@ fn serve_connection(state: &State, stream: TcpStream) {
         Err(ReadError::Reply(r)) => r,
         Err(ReadError::Gone) => return,
     };
-    let _ = write_response(&mut stream, &resp);
+    resp.delivery
+        .finish(write_response(&mut stream, &resp).is_ok());
 }
 
 fn host_is_loopback(value: &str) -> bool {
@@ -387,7 +390,13 @@ fn post(state: &State, req: &Req) -> Resp {
         if lock(&state.sessions).len() >= MAX_SESSIONS {
             return Resp::status(503, "Service Unavailable");
         }
-        (Arc::new(Connection::new()), true)
+        (
+            Arc::new(Connection {
+                conversation: super::v1::Session::http(),
+                ..Connection::new()
+            }),
+            true,
+        )
     } else {
         let Some(id) = session_header(req) else {
             return Resp::error(
@@ -404,7 +413,8 @@ fn post(state: &State, req: &Req) -> Resp {
     };
     let is_request =
         message.get("method").is_some() && message.get("id").is_some_and(|i| !i.is_null());
-    let reply = state.server.handle(&conn, message);
+    let delivery = Delivery::default();
+    let reply = state.server.handle_tracked(&conn, message, &delivery);
     let Some(reply) = reply.filter(|_| is_request) else {
         return Resp::status(202, "Accepted");
     };
@@ -413,6 +423,11 @@ fn post(state: &State, req: &Req) -> Resp {
     } else {
         Resp::json(200, "OK", &reply)
     };
+    if !conn.begin_write(&reply) {
+        delivery.finish(false);
+        return Resp::status(202, "Accepted");
+    }
+    resp.delivery = delivery;
     if new_session && reply.get("result").is_some() {
         let id = random_hex(&OsRng, 16);
         lock(&state.sessions).insert(id.clone(), conn);

@@ -235,7 +235,7 @@ pub(super) fn tool_args(input: &Value) -> String {
 
 /// `read_file src/lib.rs`: a tool call by its name and its most telling argument.
 pub(super) fn tool_label(name: &str, input: &Value) -> String {
-    let args = tool_args(input);
+    let args = tool_args(&ouro_core::deed(name, input));
     if args.is_empty() {
         name.to_string()
     } else {
@@ -916,6 +916,8 @@ mod tests {
             tool_label("read_file", &json!({"path": "src/lib.rs"})),
             "read_file src/lib.rs"
         );
+        let send = json!({"as_said": "Kit asked when.", "conversation_id": "chat-kit"});
+        assert_eq!(tool_label("send_message", &send), "send_message chat-kit");
         assert_eq!(
             tool_finished(
                 "read_file src/lib.rs",

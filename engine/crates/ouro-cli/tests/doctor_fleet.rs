@@ -287,3 +287,110 @@ fn one_sense_is_only_checked_where_it_runs() {
         );
     }
 }
+
+/// A run of the fleet's doctor with a `gh` of its own first on its `PATH`, which stands in for
+/// GitHub: what it says about the newest mail probe, and when it can't be asked. Mail is blamed for
+/// a failed probe only, and stays red for the agent until one passes.
+#[cfg(unix)]
+#[test]
+fn github_that_cannot_be_asked_is_never_told_as_mail_being_down() {
+    use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let root = h.join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    write(
+        &root.join("agent.json"),
+        &json!({"name": "here", "outward": lane, "inner": lane,
+                "senses": {"cli": {"enabled": true}}})
+        .to_string(),
+    );
+    write(&root.join("psyche/SOUL.md"), "I answer.");
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        &json!({"agents": [{"agent": "here"}], "infra": [
+            {"name": "mail-mx", "github_run": "o/r/mx-probe.yml", "max_hours": 3,
+             "fix": "inbound mail is probably down"}]})
+        .to_string(),
+    );
+    let gh = h.join("tools/gh");
+    let github = |script: &str| {
+        write(&gh, &format!("#!/bin/sh\n{script}\n"));
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let ran = |conclusion: &str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        // Ended a minute from now, so later than anything told in this test.
+        let at = ouro_arc::format_iso8601_utc(now.unwrap().as_millis() as u64 + 60_000);
+        let run = json!({"conclusion": conclusion, "created_at": at, "updated_at": at,
+            "html_url": "https://run"});
+        github(&format!("echo '{run}'"));
+    };
+    let config = ControlConfig {
+        write_descriptor: true,
+        ..ControlConfig::default()
+    };
+    let daemon = std::sync::Arc::new(Daemon::open(&root).unwrap());
+    let model = std::sync::Arc::new(SyntheticModel);
+    let server = ControlServer::start(daemon, model, None, config).unwrap();
+
+    let mut path = vec![h.join("tools")];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(path).unwrap();
+    let doctor = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--all"])
+            .args(args)
+            .env("HOME", h)
+            .env("PATH", &path)
+            .env_remove("OURO_AGENT_HOME")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The line a person reads, then what the agent was told.
+    let look = || {
+        let text = doctor(&[]);
+        let line = text.lines().find(|l| l.contains("mail-mx")).unwrap();
+        println!("{line}");
+        let outcome: Value = serde_json::from_str(&doctor(&["--tell", "here", "--json"])).unwrap();
+        let told = &outcome["data"]["told"];
+        assert_eq!(told["error"], Value::Null, "{told}");
+        (
+            line.to_string(),
+            told["new_red"].clone(),
+            told["cleared"].clone(),
+        )
+    };
+    let limited = "echo 'gh: API rate limit exceeded for user ID 1. If you reach out to GitHub Support for help, please include the request ID. (HTTP 403)' >&2; exit 1";
+
+    ran("success");
+    let (line, ..) = look();
+    assert!(
+        line.contains("green") && line.ends_with("succeeded"),
+        "{line}"
+    );
+    for refused in [limited, "echo 'gh: HTTP 503' >&2; exit 1"] {
+        github(refused);
+        let (line, new_red, cleared) = look();
+        assert!(line.contains("unproven  couldn't check: GitHub"), "{line}");
+        assert!(!line.contains("mail is probably down"), "{line}");
+        assert_eq!((new_red, cleared), (json!(0), json!(0)));
+    }
+    ran("failure");
+    let (line, new_red, _) = look();
+    assert!(line.ends_with("inbound mail is probably down"), "{line}");
+    assert_eq!(new_red, 1);
+    github(limited);
+    let (line, new_red, cleared) = look();
+    assert!(
+        line.contains("red") && line.contains("; since then couldn't check"),
+        "{line}"
+    );
+    assert_eq!((new_red, cleared), (json!(0), json!(0)));
+    ran("success");
+    let (_, new_red, cleared) = look();
+    assert_eq!((new_red, cleared), (json!(0), json!(1)));
+    drop(server);
+}

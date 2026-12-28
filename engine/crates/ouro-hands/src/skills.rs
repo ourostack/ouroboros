@@ -15,8 +15,7 @@
 //! once, every value on one line. The `name` must be kebab-case and equal its
 //! directory name. Symlinks inside a skills directory are rejected.
 //!
-//! [`SkillRegistry`] merges the embedded built-in `skill-management` skill,
-//! bundle-local skills and plugin skills using only the filesystem (no
+//! [`SkillRegistry`] merges the embedded built-in skills, bundle-local skills and plugin skills using only the filesystem (no
 //! network). A bundle skill may shadow a built-in one (recorded in
 //! [`SkillRegistry::shadowed`]); every other name collision is a
 //! [`SkillConflict`].
@@ -31,7 +30,17 @@ use serde_json::{Value, json};
 
 use crate::plugins::{MAX_FILE_BYTES, Plugin, PluginError, is_kebab_name, read_limited};
 
-const BUILTIN_SKILL_MANAGEMENT: &str = include_str!("../skills/skill-management/SKILL.md");
+/// The skills every agent has, by folder name.
+const BUILTIN_SKILLS: [(&str, &str); 2] = [
+    (
+        "set-up-an-agent",
+        include_str!("../skills/set-up-an-agent/SKILL.md"),
+    ),
+    (
+        "skill-management",
+        include_str!("../skills/skill-management/SKILL.md"),
+    ),
+];
 
 /// Where a skill came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,15 +201,17 @@ fn load_skill_dir(dir: &Path, source: &Source) -> Result<Skill, PluginError> {
     Ok(skill)
 }
 
-/// The embedded `skill-management` skill.
+/// The embedded skills.
 pub fn builtin_skills() -> Result<Vec<Skill>, PluginError> {
-    let skill = Skill::parse(BUILTIN_SKILL_MANAGEMENT, Source::Builtin).map_err(|reason| {
-        PluginError::InvalidSkill {
-            path: PathBuf::from("builtin:skill-management/SKILL.md"),
-            reason,
-        }
-    })?;
-    Ok(vec![skill])
+    BUILTIN_SKILLS
+        .into_iter()
+        .map(|(name, text)| {
+            Skill::parse(text, Source::Builtin).map_err(|reason| PluginError::InvalidSkill {
+                path: PathBuf::from(format!("builtin:{name}/SKILL.md")),
+                reason,
+            })
+        })
+        .collect()
 }
 
 /// Two skills claimed the same name and neither may shadow the other.

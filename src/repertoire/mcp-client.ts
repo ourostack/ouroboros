@@ -40,9 +40,11 @@ interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown }
 }
 
+/** JSON-RPC's own code for a method the server doesn't have. */
+const METHOD_NOT_FOUND = -32601
 const MCP_PROTOCOL_VERSION = "2024-11-05"
-const DEFAULT_REQUEST_TIMEOUT = 10_000
-const DEFAULT_TOOL_CALL_TIMEOUT = 30_000
+// Covers a server's start too: Desk's took more than 10 s on a small, busy machine, and giving up there leaves the turn without its tools.
+const DEFAULT_REQUEST_TIMEOUT = 30_000
 const MIN_TOOL_CALL_TIMEOUT = 1_000
 
 export function isMcpTransportError(error: unknown): boolean {
@@ -148,7 +150,11 @@ export class McpClient {
         params.cursor = cursor
       }
 
-      const result = await this.sendRequest("tools/list", params) as {
+      const result = await this.sendRequest("tools/list", params).catch((error: unknown) => {
+        // A server with only prompts or resources has no such method. It is up, and has no tools.
+        if ((error as { code?: unknown }).code === METHOD_NOT_FOUND) return { tools: [] }
+        throw error
+      }) as {
         tools: McpToolInfo[]
         nextCursor?: string
       }
@@ -164,7 +170,7 @@ export class McpClient {
   /** A tool that searches slow services may declare a longer timeout; it is clamped to 1 s .. 10 min. */
   private declaredToolTimeout(name: string): number {
     const declared = this.cachedTools?.find((tool) => tool.name === name)?._meta?.[MCP_TOOL_TIMEOUT_META_KEY]
-    if (typeof declared !== "number" || !Number.isFinite(declared)) return DEFAULT_TOOL_CALL_TIMEOUT
+    if (typeof declared !== "number" || !Number.isFinite(declared)) return DEFAULT_REQUEST_TIMEOUT
     return Math.min(Math.max(Math.round(declared), MIN_TOOL_CALL_TIMEOUT), MAX_TOOL_CALL_TIMEOUT)
   }
 
@@ -337,7 +343,7 @@ export class McpClient {
     }
 
     if (response.error) {
-      pending.reject(new Error(response.error.message))
+      pending.reject(Object.assign(new Error(response.error.message), { code: response.error.code }))
     } else {
       pending.resolve(response.result)
     }

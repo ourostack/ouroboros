@@ -7,9 +7,12 @@
 //! reach the store with the turn's own CAS-guarded checkpoints and save ([`ChatHistory::apply`]),
 //! so they never race the turn that made them.
 
+use crate::outbound_record::TakenSends;
+use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
-use ouro_core::{ToolExecutor, ToolOutcome};
+use ouro_core::{ToolExecutor, ToolOutcome, Trust, deed};
+use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,15 +25,33 @@ const PREVIEW_CHARS: usize = 160;
 pub struct ChatHistory {
     /// The stored history as the turn loaded it; its indexes are the items' numbers.
     stored: Vec<Message>,
+    /// The same items as this turn may see them ([`heard_by`]).
+    shown: Vec<Message>,
+    guest: bool,
     /// Item number to its new mark: `Some(why)` removes it, `None` puts it back.
     edits: Mutex<BTreeMap<usize, Option<String>>>,
     redactor: Arc<SecretRedactor>,
 }
 
 impl ChatHistory {
-    pub fn new(stored: Vec<Message>, redactor: Arc<SecretRedactor>) -> Self {
+    pub fn new(
+        stored: Vec<Message>,
+        redactor: Arc<SecretRedactor>,
+        viewer: Trust,
+        room: Option<&ReplyTo>,
+    ) -> Self {
+        let shown = heard_by(
+            viewer,
+            room,
+            &stored,
+            stored.len(),
+            &TakenSends::of(&stored),
+        )
+        .into_owned();
         Self {
             stored,
+            shown,
+            guest: viewer.is_guest(),
             edits: Mutex::default(),
             redactor,
         }
@@ -38,6 +59,11 @@ impl ChatHistory {
 
     fn edits(&self) -> std::sync::MutexGuard<'_, BTreeMap<usize, Option<String>>> {
         self.edits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The turn's view before trimming, including the part no longer in the loop's history.
+    pub(crate) fn shown(&self) -> &[Message] {
+        &self.shown
     }
 
     /// Marks in `history`, the history about to be saved, each item this turn removed or put
@@ -60,15 +86,18 @@ impl ChatHistory {
     }
 
     fn line(&self, item: usize) -> String {
-        let m = &self.stored[item];
+        let m = &self.shown[item];
         let role = match m.role {
             Role::User => "user",
             Role::Assistant => "assistant",
         };
-        let removed = self
-            .current(item)
-            .map(|why| format!(" [removed: {why}]"))
-            .unwrap_or_default();
+        // A turn above a guest may have written why.
+        let theirs = self.guest && !self.edits().contains_key(&item);
+        let removed = match self.current(item) {
+            Some(_) if theirs => " [removed]".into(),
+            Some(why) => format!(" [removed: {why}]"),
+            None => String::new(),
+        };
         format!("{item} {role}{removed}: {}", self.preview(m))
     }
 
@@ -76,12 +105,17 @@ impl ChatHistory {
         if m.removed.as_deref() == Some(crate::resume::REFUSED) {
             return "[refused turn]".into();
         }
+        if m.removed.as_deref() == Some(NOT_FOR_GUESTS) {
+            return format!("[{NOT_FOR_GUESTS}]");
+        }
         let text = m
             .content
             .iter()
             .map(|b| match b {
                 ContentBlock::Text { text, .. } => text.clone(),
-                ContentBlock::ToolUse { name, input, .. } => format!("[call {name} {input}]"),
+                ContentBlock::ToolUse { name, input, .. } => {
+                    format!("[call {name} {}]", deed(name, input))
+                }
                 ContentBlock::ToolResult { content, .. } => format!("[result {content}]"),
                 ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
                     "[thinking]".into()
@@ -227,7 +261,38 @@ mod tests {
     use super::*;
 
     fn tool(stored: Vec<Message>) -> ChatHistory {
-        ChatHistory::new(stored, Arc::new(SecretRedactor::new()))
+        ChatHistory::new(stored, Arc::new(SecretRedactor::new()), Trust::Own, None)
+    }
+
+    #[test]
+    fn a_sent_message_is_previewed_by_what_it_said() {
+        let send = json!({"as_said": "Kit asked. ".repeat(20), "text": "Dinner is at 7."});
+        let send = ContentBlock::tool_use("s", "send_message", send);
+        let said = tool(vec![Message::assistant(vec![send])]).run(&json!({}));
+        let said = said.unwrap();
+        assert!(
+            said.contains("Dinner is at 7.") && !said.contains("Kit"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_guest_is_shown_no_more_of_an_item_than_its_requests_carry() {
+        let found = ContentBlock::tool_result("look", "FOUND", false);
+        let mut stored = vec![Message::user_text("Apples?"), Message::user(vec![found])];
+        stored.push(Message::user_text("Pears?"));
+        stored[2].removed = Some("WHY".into());
+        for (viewer, told) in [(Trust::Friend, false), (Trust::Own, true)] {
+            let redactor = Arc::new(SecretRedactor::new());
+            let tool = ChatHistory::new(stored.clone(), redactor, viewer, None);
+            let said = tool.run(&json!({})).unwrap();
+            assert!(
+                said.contains("0 user: Apples?") && said.contains("1 user"),
+                "{said}"
+            );
+            assert_eq!(said.contains("FOUND"), told, "{viewer:?}: {said}");
+            assert_eq!(said.contains("[removed: WHY]"), told, "{viewer:?}: {said}");
+        }
     }
 
     fn stored() -> Vec<Message> {

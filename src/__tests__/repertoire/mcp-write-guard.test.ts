@@ -24,8 +24,8 @@ const ctxFor = (friendId: string, profileId = "sanctuary-agent-peer", name = "Fr
 const write = { kind: "movie", action: "set_upgrade", dry_run: false, owner_words: "do it" }
 
 describe("guardMcpArgs", () => {
-  it("only the media quality and release profile tools and the blocklist are owner-only", () => {
-    expect([...OWNER_ONLY_WRITE_TOOLS]).toEqual(["media_quality_profile", "media_release_profile", "media_blocklist"])
+  it("only the media quality profile, release profile, audio rule and blocklist tools are owner-only", () => {
+    expect([...OWNER_ONLY_WRITE_TOOLS]).toEqual(["media_quality_profile", "media_release_profile", "media_audio_rule", "media_blocklist"])
   })
 
   it("lets the owner apply and stamps who asked, ignoring any caller the model wrote", () => {
@@ -66,6 +66,8 @@ describe("guardMcpArgs", () => {
   it("keeps a reminder filed for a replay identity a rehearsal when it fires, open or closed, and leaves the household's alone", () => {
     fs.mkdirSync(path.join(root, "awaiting", ".done"), { recursive: true })
     const file = (name: string, friendId: string) => fs.writeFileSync(path.join(root, "awaiting", `${name}.md`), `---\ncondition: look again\ncadence: 1d\nalert: a2a\nmode: full\nmax_age: null\nstatus: pending\ncreated_at: 2026-12-24T19:36:26.000Z\nfiled_from: a2a\nfiled_for_friend_id: ${friendId}\nfiled_from_key: k\n---\n\nlook again\n`)
+    fs.mkdirSync(path.join(root, "friends"), { recursive: true })
+    fs.writeFileSync(path.join(root, "friends", "ari.json"), JSON.stringify({ id: "ari", trustLevel: "family" }))
     file("rehearsal", "replay-1"); file(".done/closed", "replay-1"); file("household", "ari")
     // The reminder's turn runs as the agent itself, so there is no friend in its context.
     const tick = (autonomousAwaitName: string, toolName = "media_blocklist_stalled") => guardMcpArgs({ toolName, declaresDryRun: toolName === "media_diagnose_and_fix", args: {}, ctx: { signin: async () => undefined, agentRoot: root, autonomousAwaitName } as any })
@@ -114,6 +116,7 @@ describe("guardMcpArgs", () => {
       ["media_quality_profile", { kind: "movie", action: "set_upgrade", dry_run: false }, "dry_run"],
       ["media_quality_profile", { kind: "movie", action: "set_upgrade" }, "dry_run"],
       ["media_release_profile", { kind: "series", action: "set", dry_run: "false" }, "dry_run"],
+      ["media_audio_rule", { action: "fix_shelf", dry_run: false, owner_words: "do it" }, "dry_run"],
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: [7] }, "remove_ids"],
       // A bare id instead of a list is still a removal.
       ["media_blocklist", { kind: "series", service_id: 3, remove_ids: 7 }, "remove_ids"],
@@ -174,7 +177,7 @@ describe("guardMcpArgs", () => {
       expect(callerRung(friend)).toBe("friend")
       expect(callerRung(ctxFor("x"))).toBe("friend")
       expect(callerRung(undefined)).toBe("friend")
-      expect(Object.keys(FAMILY_ONLY_ARGUMENTS).sort()).toEqual(["media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_quality_profile", "media_release_profile"])
+      expect(Object.keys(FAMILY_ONLY_ARGUMENTS).sort()).toEqual(["media_audio_rule", "media_blocklist", "media_blocklist_stalled", "media_fill_missing", "media_quality_profile", "media_release_profile"])
     })
   })
 })

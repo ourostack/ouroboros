@@ -61,12 +61,22 @@ pub struct DaemonDescriptor {
     pub token: String,
     pub agent: String,
     pub started_at_ms: u64,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_process: Option<WindowsDaemonProcess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense_socket: Option<String>,
     /// The sense socket file's id on Windows (`<volume>:<id>` in hex), so a later daemon removes
     /// only that very file after this one dies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense_socket_id: Option<String>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsDaemonProcess {
+    identity: ouro_sandbox::WindowsProcessIdentity,
+    bundle_id: Option<String>,
 }
 
 impl DaemonDescriptor {
@@ -76,6 +86,64 @@ impl DaemonDescriptor {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Only a positive identification lets a new daemon take over a stale Windows socket.
+    #[cfg(windows)]
+    pub fn windows_process_gone(&self) -> bool {
+        use ouro_sandbox::WindowsProcess;
+        match ouro_sandbox::windows_process(self.pid) {
+            WindowsProcess::Gone => true,
+            WindowsProcess::Unknown => false,
+            WindowsProcess::Running => self.windows_process.as_ref().is_some_and(|owner| {
+                owner
+                    .identity
+                    .replaced(self.pid, crate::heart::copies::host_id())
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn may_contact(&self, root: &Path) -> bool {
+        // A custom socket could be anywhere. Legacy records lack the identity needed
+        // to rule out a running daemon before asking it, even when its socket moved.
+        self.windows_process.is_none()
+            || (self.belongs_to_bundle(root) && !self.windows_process_gone())
+    }
+
+    #[cfg(windows)]
+    pub fn belongs_to_bundle(&self, root: &Path) -> bool {
+        if let Some(id) = self
+            .windows_process
+            .as_ref()
+            .and_then(|p| p.bundle_id.as_ref())
+        {
+            return ouro_sandbox::windows_file(root).is_ok_and(|file| file.id_text() == *id);
+        }
+        // Older daemons recorded the socket path but no directory identity.
+        self.sense_socket.as_deref().is_none_or(|socket| {
+            Path::new(socket).strip_prefix(root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+        })
+    }
+
+    /// Keep a new daemon from publishing a replacement between the comparison and removal.
+    #[cfg(windows)]
+    pub fn remove_if_current(&self, root: &Path) -> std::io::Result<()> {
+        let path = Self::path_for(root);
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let lock = Startup::lock(root)?;
+        if read_descriptor(root).as_ref() != Some(self) {
+            return Err(std::io::Error::other("the daemon record changed"));
+        }
+        std::fs::remove_file(path)?;
+        drop(lock);
+        Ok(())
     }
 }
 
@@ -124,15 +192,20 @@ impl Startup {
     const LOCK: &str = "state/daemon.starting";
     const OWNER: &str = "state/daemon.starting.owner";
 
-    pub fn begin(root: &Path) -> std::io::Result<Self> {
-        let state = root.join("state");
-        std::fs::create_dir_all(&state)?;
+    fn lock(root: &Path) -> std::io::Result<std::fs::File> {
         let lock = std::fs::File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(root.join(Self::LOCK))?;
         lock.try_lock()?;
+        Ok(lock)
+    }
+
+    pub fn begin(root: &Path) -> std::io::Result<Self> {
+        let state = root.join("state");
+        std::fs::create_dir_all(&state)?;
+        let lock = Self::lock(root)?;
         let pid = std::process::id();
         let info = ouro_sandbox::inspect_process(pid)
             .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
@@ -403,6 +476,15 @@ impl ControlServer {
                 token: token.clone(),
                 agent: daemon.bundle().agent.name.clone(),
                 started_at_ms,
+                #[cfg(windows)]
+                windows_process: Some(WindowsDaemonProcess {
+                    identity: ouro_sandbox::WindowsProcessIdentity::current(
+                        crate::heart::copies::host_id(),
+                    ),
+                    bundle_id: ouro_sandbox::windows_file(daemon.bundle().root())
+                        .ok()
+                        .map(|file| file.id_text()),
+                }),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
             };
@@ -983,6 +1065,8 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     "pid": std::process::id(),
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
                     "paused": state.daemon.is_paused(),
+                    // A minder outside asks whether the timers still move (`ouro-v2 mind`).
+                    "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
                 }),
             )
         }
@@ -998,7 +1082,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                         obj.insert("sense_socket".into(), json!(sock));
                     }
                     let now_ms = state.daemon.clock().now_ms();
-                    obj.insert("detached_turns".into(), json!(state.turns.detached(now_ms)));
+                    let active = state.daemon.active_turns(state.sense_host.as_ref());
+                    obj.insert(
+                        "detached_turns".into(),
+                        json!(state.turns.detached(&active, now_ms)),
+                    );
                 }
                 HttpResp::json(200, "OK", &data)
             }
@@ -1228,6 +1316,17 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                 },
             )
         }
+        ("POST", ["v1", "senses", id, "restart"]) => {
+            let answer = state.daemon.start_restarting_sense(&percent_decode(id));
+            HttpResp::json(
+                200,
+                "OK",
+                &match answer {
+                    Ok(()) => json!({"ok": true}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                },
+            )
+        }
         ("POST", ["v1", "senses", id, "send"]) => {
             let sense_id = percent_decode(id);
             let body = match parse_json_body(&req.body) {
@@ -1313,7 +1412,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     Err(e) if e.why.contains("paused") => {
                         HttpResp::err(409, "Conflict", "sense_paused", &e.why)
                     }
-                    Err(e) if e.never_sent => {
+                    Err(e)
+                        if e.never_sent && !e.why.contains(crate::heart::copies::FOR_ANOTHER) =>
+                    {
                         HttpResp::err(503, "Service Unavailable", "sense_disconnected", &e.why)
                     }
                     Err(e) => HttpResp::err(502, "Bad Gateway", "outbound_failed", &e.why),
@@ -2135,6 +2236,18 @@ impl ModelExecutor for TurnModel {
         self.turn.stopped()
     }
 
+    fn hand_over(&self, other: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
+        Arc::new(Self {
+            inner: other,
+            turn: self.turn.clone(),
+            narration: self.narration.clone(),
+        })
+    }
+
+    fn identity(&self) -> *const () {
+        self.inner.identity()
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -2609,7 +2722,7 @@ impl ControlClient {
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
-    /// ("repair", for `doctor --fix`): `{ok, says}` (`says` null when it has none or repaired nothing) or
+    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has none or repaired nothing) or
     /// `{ok: false, error}`.
     pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(
@@ -2642,6 +2755,18 @@ impl ControlClient {
     }
 
     pub fn action(&self, name: &str, body: &Value) -> std::result::Result<Value, String> {
+        // A frozen daemon may not read this until another command has saved the opposite choice.
+        let mut stamped;
+        let body = if matches!(name, "pause" | "resume")
+            && body.is_object()
+            && body.get("requested_at_ms").is_none()
+        {
+            stamped = body.clone();
+            stamped["requested_at_ms"] = json!(ouro_core::Clock::now_ms(&ouro_core::SystemClock));
+            &stamped
+        } else {
+            body
+        };
         expect_200(self.post_turn(
             &format!("/v1/actions/{}", percent_encode_segment(name)),
             body,
@@ -2680,20 +2805,22 @@ fn percent_encode_segment(s: &str) -> String {
 fn parse_client_resp(
     resp: std::result::Result<ureq::Response, ureq::Error>,
 ) -> std::result::Result<(u16, Value), String> {
-    match resp {
-        Ok(r) => {
-            let status = r.status();
-            let text = r.into_string().unwrap_or_default();
-            let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-            Ok((status, v))
+    let response = match resp {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
+    };
+    let status = response.status();
+    let text = response.into_string().map_err(|e| {
+        let problem = format!("could not read the daemon's reply: {e}");
+        // Callers distinguish a refusal from a lost answer by the HTTP prefix.
+        if (200..300).contains(&status) {
+            problem
+        } else {
+            format!("HTTP {status}: {problem}")
         }
-        Err(ureq::Error::Status(code, r)) => {
-            let text = r.into_string().unwrap_or_default();
-            let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-            Ok((code, v))
-        }
-        Err(ureq::Error::Transport(t)) => Err(t.to_string()),
-    }
+    })?;
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    Ok((status, value))
 }
 
 fn expect_200(
@@ -2805,7 +2932,7 @@ mod tests {
     use super::turn_watchdog::step;
     use super::*;
     use crate::SyntheticModel;
-    use ouro_arc::{ArcStore, BackupReceipt, KIND_CARES};
+    use ouro_arc::{ArcStore, BackupReceipt, KIND_EPISODES};
     use ouro_core::ManualClock;
     use sha2::Sha256;
     use std::fs;
@@ -2949,7 +3076,7 @@ mod tests {
         );
     }
 
-    /// A daemon on a fresh bundle at `T0`, with one care, serving the Control API.
+    /// A daemon on a fresh bundle at `T0`, with one episode, serving the Control API.
     fn serve(dir: &Path) -> (PathBuf, Arc<ManualClock>, Arc<Daemon>, ControlServer) {
         let root = dir.join("keeper.ouro");
         write_bundle(&root);
@@ -2959,13 +3086,14 @@ mod tests {
                 .unwrap()
                 .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>),
         );
+        daemon.capture_test_telemetry();
         daemon
             .arc_store()
             .unwrap()
             .put_record(
-                KIND_CARES,
-                "care-1",
-                &json!({"title": "Keep Tuesdays free"}),
+                KIND_EPISODES,
+                "tuesday",
+                &json!({"summary": "Kept Tuesday free"}),
             )
             .unwrap();
         let server = ControlServer::start(
@@ -3082,7 +3210,12 @@ mod tests {
         let restored = scratch.path().join("ouro.db");
         fs::copy(&first, &restored).unwrap();
         let store = ArcStore::open(&restored).unwrap();
-        assert!(store.get_record(KIND_CARES, "care-1").unwrap().is_some());
+        assert!(
+            store
+                .get_record(KIND_EPISODES, "tuesday")
+                .unwrap()
+                .is_some()
+        );
 
         let event = next_backup_event(&events);
         assert_eq!(event["ts_ms"], T0);
@@ -3223,10 +3356,22 @@ mod tests {
             token: "t".into(),
             agent: "keeper".into(),
             started_at_ms: T0,
+            #[cfg(windows)]
+            windows_process: None,
             sense_socket: None,
             sense_socket_id: None,
         };
         write_descriptor(dir.path(), &desc).unwrap();
+        #[cfg(windows)]
+        {
+            let mut previous = desc.clone();
+            previous.token = "previous".into();
+            assert!(previous.remove_if_current(dir.path()).is_err());
+            let starting = Startup::begin(dir.path()).unwrap();
+            assert!(desc.remove_if_current(dir.path()).is_err());
+            drop(starting);
+            assert_eq!(read_descriptor(dir.path()), Some(desc.clone()));
+        }
         remove_descriptor(dir.path(), 8);
         assert_eq!(read_descriptor(dir.path()), Some(desc));
         remove_descriptor(dir.path(), 7);
@@ -3693,6 +3838,7 @@ mod tests {
         });
         step("reading the detached turn's status");
         let seen = server.client().status().unwrap()["detached_turns"][0].clone();
+        assert_eq!(seen["state"], "running");
         assert_eq!(seen["model_steps"], 2);
         assert_eq!(seen["last_tool"], "arc_query");
         assert_eq!(seen["running_ms"], 15 * 60_000);
@@ -4014,7 +4160,11 @@ mod tests {
                 if end < head.len() {
                     assert!(!result.starts_with("HTTP "), "partial header: {result}");
                 } else {
-                    assert_eq!(result, "HTTP 500: request failed", "after {end} bytes");
+                    assert!(
+                        result.starts_with("HTTP 500: could not read the daemon's reply: "),
+                        "after {end} bytes: {result}"
+                    );
+                    assert!(!result.contains("turn failed: cancelled"), "{result}");
                 }
             }
         }
@@ -4048,6 +4198,76 @@ mod tests {
         );
         // As above: shutting down waits for the task that tells the agent.
         model.go.store(true, Ordering::SeqCst);
+    }
+
+    /// On 2026-12-27 a watch took the queued one for a turn that had stalled.
+    #[test]
+    fn a_turn_queued_behind_a_working_one_says_so_and_has_no_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, clock, _daemon, server, working) = stalled(dir.path());
+        let body = json!({"message": "and then this"}).to_string();
+        let mut queued = TcpStream::connect(server.local_addr()).unwrap();
+        write!(
+            queued,
+            "POST /v1/conversations/desk/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            server.bearer_token(),
+            body.len()
+        )
+        .unwrap();
+        drop(working);
+        let detached = || server.client().status().unwrap()["detached_turns"].clone();
+        until("the working turn's client gone", || {
+            detached().as_array().unwrap().len() == 1
+        });
+        assert_eq!(detached()[0]["state"], "running");
+        until("the second turn listed", || {
+            server.state.turns.listed("desk") == 2
+        });
+        clock.advance(50 * 60_000);
+        drop(queued);
+        until("both clients gone", || {
+            detached().as_array().unwrap().len() == 2
+        });
+        let seen = detached();
+        assert_eq!(seen[0]["state"], "running", "{seen}");
+        assert_eq!(seen[0]["model_steps"], 2);
+        assert!(seen[0]["since_progress_ms"].is_number(), "{seen}");
+        let waits = &seen[1];
+        assert_eq!(waits["state"], "queued", "{seen}");
+        assert_eq!(waits["waiting_ms"], 50 * 60_000);
+        assert_eq!(waits["waits_for_session"], "desk");
+        assert_eq!(waits["model_steps"], 0);
+        for left_out in ["since_progress_ms", "running_ms"] {
+            assert!(waits.get(left_out).is_none(), "{left_out}: {seen}");
+        }
+        model.go.store(true, Ordering::SeqCst);
+        until("both turns done", || server.state.turns.listed("desk") == 0);
+    }
+
+    /// After `ouro-v2 auth` or a lane edit the daemon gives the lane another executor.
+    #[test]
+    fn a_turn_on_a_replaced_executor_is_still_counted_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _clock, daemon, server, first) = stalled(dir.path());
+        model.go.store(true, Ordering::SeqCst);
+        until("the first turn done", || {
+            server.state.turns.listed("desk") == 0
+        });
+        drop(first);
+        let replaced = daemon.live_lanes().on_outward(Arc::new(Stalls::default()));
+        *lock(&daemon.live_lanes) = Arc::new(replaced);
+        std::thread::scope(|s| {
+            let client = server.client();
+            let asked = s.spawn(move || {
+                let body = json!({"session": "den", "message": "again"});
+                drop(client.post_message("den", &body));
+            });
+            until("its two model steps", || {
+                server.state.turns.steps("den") == Some(2)
+            });
+            assert!(server.client().cancel_turn("den").is_ok());
+            asked.join().unwrap();
+        });
     }
 
     #[test]

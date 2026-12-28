@@ -1,7 +1,9 @@
 //! The Windows file facts the sense socket relies on, read from real files on a Windows runner.
 #![cfg(windows)]
 
-use ouro_sandbox::{WindowsProcess, remove_windows_socket, windows_file, windows_process};
+use ouro_sandbox::{
+    WindowsProcess, WindowsProcessIdentity, remove_windows_socket, windows_file, windows_process,
+};
 
 #[test]
 fn a_windows_file_is_told_by_its_own_id_and_tag() {
@@ -71,4 +73,23 @@ fn a_process_is_gone_only_when_windows_says_so() {
     for not_a_pid in [0, 7] {
         assert_eq!(windows_process(not_a_pid), WindowsProcess::Unknown);
     }
+}
+
+/// Windows gives an exited process's id to another, so an id in use proves nothing about a
+/// process from before that one started.
+#[test]
+fn a_process_whose_id_another_has_now_is_gone() {
+    let own = WindowsProcessIdentity::current("fixture");
+    assert!(!own.replaced(std::process::id(), "fixture"));
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "pause"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let other = own.replaced(child.id(), "fixture");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(other);
+    assert!(!own.replaced(0, "fixture"));
 }

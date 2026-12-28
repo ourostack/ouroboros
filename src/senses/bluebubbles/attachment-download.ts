@@ -1,4 +1,5 @@
 import { DownloadTooLargeError, readBoundedResponse } from "../../heart/attachments/downloaded-store"
+import os from "node:os"
 import * as path from "node:path"
 import { MAX_ATTACHMENT_DOWNLOAD_BYTES_IMAGE } from "../../heart/attachments/image-normalize"
 import { emitNervesEvent } from "../../nerves/runtime"
@@ -27,11 +28,15 @@ function buildBlueBubblesApiUrl(baseUrl: string, endpoint: string, password: str
 }
 
 function inferContentType(attachment: BlueBubblesAttachmentSummary, responseType?: string | null): string | undefined {
+  const declared = attachment.mimeType?.trim().toLowerCase()
+  // Keep the photo hint for both this turn and later describe_image calls.
+  // Linux verifies the actual bytes before passing a declared JPEG through.
+  if (declared && /^image\/(?:hei[cf]|jpe?g)\b/.test(declared) && os.platform() === "linux") return declared
   const normalizedResponseType = responseType?.split(";")[0]?.trim().toLowerCase()
   if (normalizedResponseType) {
     return normalizedResponseType
   }
-  return attachment.mimeType?.trim().toLowerCase() || undefined
+  return declared || undefined
 }
 
 export function isBlueBubblesImageAttachment(

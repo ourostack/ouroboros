@@ -2,6 +2,7 @@
 //! A Family turn may also name any other file on the machine, as its shell can. Below that, a path
 //! that resolves (through `..` or a symlink) outside the root is refused before anything is touched.
 
+use crate::plain::{self, How};
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
@@ -63,51 +64,83 @@ const OWNERS: [&str; 14] = [
     "vault",
 ];
 
-/// What in a bundle holds people's messages and the agent's notes about them. A guest's turn can't
-/// open, list or search it, except for the files sent in its own chat and its [`Place::temp`].
-const PRIVATE: [&str; 13] = [
-    ".git", "a2a", "arc", "awaiting", "desk", "diary", "facts", "friends", "journal", "state",
-    "tasks", "trips", "vault",
-];
+/// All that a guest's turn may open, list or search in a bundle, besides the files sent in its own
+/// chat and its [`Place::temp`]. An agent makes folders the engine has never heard of, so this names
+/// what is shared, never what is private.
+const SHARED: &str = "skills";
 
 /// Where a tool set works: `root`, the workspace, and the agent's `bundle`. They are one folder,
 /// except in an editor's session, whose workspace is the repository it has open. `store` says
 /// which files were sent in which chat; without one, a guest opens none of them.
 #[derive(Clone)]
 pub struct Place {
-    pub root: PathBuf,
-    pub bundle: PathBuf,
-    pub store: Option<Arc<ArcStore>>,
+    pub(crate) root: PathBuf,
+    /// The real folder `root` was at the start.
+    real: PathBuf,
+    bundle: PathBuf,
+    store: Option<Arc<ArcStore>>,
 }
 
 impl<P: Into<PathBuf>> From<P> for Place {
     fn from(root: P) -> Self {
         let root = root.into();
-        Self {
-            bundle: root.clone(),
-            root,
-            store: None,
-        }
+        Self::new(root.clone(), root, None)
     }
 }
 
 impl Place {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        bundle: impl Into<PathBuf>,
+        store: Option<Arc<ArcStore>>,
+    ) -> Self {
+        let root = root.into();
+        Self {
+            real: root.canonicalize().unwrap_or(root.clone()),
+            root,
+            bundle: bundle.into(),
+            store,
+        }
+    }
+
+    /// The workspace's real path. Below Family it must still be the folder it was at the start.
+    pub(crate) fn root(&self, trust: Trust) -> Result<PathBuf, String> {
+        match self.root.canonicalize() {
+            Ok(real) if trust == Trust::Family || real == self.real => Ok(real),
+            Ok(_) => Err(format!(
+                "a link now leads `{}`, the workspace, to another folder than at the start, so nothing was opened. Fix: have the owner put the folder back, or start again if the change was theirs",
+                self.root.display()
+            )),
+            Err(e) => Err(format!("workspace root is unavailable: {e}")),
+        }
+    }
+
     fn bundle(&self) -> PathBuf {
         self.bundle.canonicalize().unwrap_or(self.bundle.clone())
     }
 
-    /// Whether `path`, an absolute one, is in one of the bundle's `folders`.
-    fn is_in(&self, folders: &[&str], path: &Path) -> bool {
-        let bundle = self.bundle();
-        // The file's real name when it exists. A new one is compared without case, since `Hooks.json`
-        // is `hooks.json` on most Macs.
+    /// The agent's bundle as it was given, whose folder name is the agent's.
+    pub(crate) fn bundle_path(&self) -> &Path {
+        &self.bundle
+    }
+
+    /// What in the bundle's top folder `path`, an absolute one, is or is inside.
+    fn top(&self, path: &Path) -> Option<String> {
         let real = path.canonicalize().unwrap_or_else(|_| path.into());
-        let Ok(rel) = real.strip_prefix(&bundle) else {
-            return false;
-        };
-        let name = rel.iter().next().unwrap_or_default().to_string_lossy();
-        let name = name.to_uppercase().to_lowercase();
-        folders.contains(&name.as_str())
+        let rel = real.strip_prefix(self.bundle()).ok()?;
+        Some(rel.iter().next()?.to_string_lossy().into())
+    }
+
+    /// Whether `path` is one of the bundle's [`OWNERS`]. Names are compared without case, since a new
+    /// `Hooks.json` is `hooks.json` on most Macs.
+    fn is_owners(&self, path: &Path) -> bool {
+        let top = self.top(path).map(|t| t.to_uppercase().to_lowercase());
+        top.is_some_and(|t| OWNERS.contains(&t.as_str()))
+    }
+
+    /// Whether `path` is in the bundle and isn't [`SHARED`] with guests.
+    fn is_private(&self, path: &Path) -> bool {
+        self.top(path).is_some_and(|t| t != SHARED)
     }
 
     fn chat(&self, ctx: &ToolContext) -> String {
@@ -117,7 +150,8 @@ impl Place {
     /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, since what one
     /// person's work leaves there is theirs.
     pub(crate) fn temp(&self, ctx: &ToolContext) -> PathBuf {
-        let temp = self.bundle().join("state/tmp");
+        let state = self.bundle().join("state");
+        let temp = state.canonicalize().unwrap_or(state).join("tmp");
         if !ctx.trust.is_guest() {
             return temp;
         }
@@ -125,12 +159,12 @@ impl Place {
         temp.join(chat.iter().map(|b| format!("{b:02x}")).collect::<String>())
     }
 
-    /// The folders a walk leaves out of a turn at `trust`: for a guest, the [`PRIVATE`] ones.
+    /// What a walk leaves out of a turn at `trust`: for a guest, the bundle's private files.
     fn hidden(&self, trust: Trust) -> Vec<PathBuf> {
         let entries = trust.is_guest().then(|| std::fs::read_dir(self.bundle()));
         let entries = entries.into_iter().flatten().flatten().flatten();
         let paths = entries.map(|e| e.path());
-        paths.filter(|p| self.is_in(&PRIVATE, p)).collect()
+        paths.filter(|p| self.is_private(p)).collect()
     }
 
     /// The files people sent in the chat of `ctx`'s turn.
@@ -145,36 +179,35 @@ impl Place {
     }
 
     /// What a sandboxed command in `ctx`'s turn may read. A guest's command reads the workspace
-    /// less what is [`PRIVATE`], and the files sent in its chat.
+    /// less the bundle's private files, and the files sent in its chat.
     pub(crate) fn readable(&self, ctx: &ToolContext) -> Vec<PathBuf> {
         if !ctx.trust.is_guest() {
-            return vec![self.root.clone()];
+            return vec![self.real.clone()];
         }
-        let mut found = self.less(&PRIVATE);
+        let mut found = self.less(|p| self.is_private(p));
         found.extend(self.sent_here(ctx));
         found
     }
 
     /// What a sandboxed command in a turn at `trust` may write: the workspace, less the bundle's
-    /// [`OWNERS`]. What it may write it may also read, so a guest's is less what is [`PRIVATE`] too.
+    /// [`OWNERS`]. What it may write it may also read, so a guest's is less its private files too.
     pub(crate) fn writable(&self, trust: Trust) -> Vec<PathBuf> {
-        let private: &[&str] = if trust.is_guest() { &PRIVATE } else { &[] };
-        self.less(&[&OWNERS, private].concat())
+        self.less(|p| self.is_owners(p) || trust.is_guest() && self.is_private(p))
     }
 
-    /// The workspace less the bundle's `folders`. A sandbox only ever allows, so a folder that
-    /// holds any of them is granted entry by entry.
-    fn less(&self, folders: &[&str]) -> Vec<PathBuf> {
+    /// The workspace less what in the bundle is `held` out. A sandbox only ever allows, so a folder
+    /// that holds any of it is granted entry by entry.
+    fn less(&self, held: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         let bundle = self.bundle();
         let mut found = Vec::new();
-        let mut open = vec![self.root.canonicalize().unwrap_or(self.root.clone())];
+        let mut open = vec![self.real.clone()];
         while let Some(path) = open.pop() {
             if bundle.starts_with(&path) {
                 let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
                 // A link could lead back to what is held out.
                 let real = entries.filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()));
                 open.extend(real.map(|e| e.path()));
-            } else if !self.is_in(folders, &path) {
+            } else if !held(&path) {
                 found.push(path);
             }
         }
@@ -184,10 +217,7 @@ impl Place {
 
 /// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
 pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
-    let started = ctx
-        .session_id
-        .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
-    let started = started.last().unwrap_or_default();
+    let started = ctx.starting_session();
     let task = started.strip_prefix("scheduled:").zip(store);
     let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
     let made_in = task.and_then(|task| task.body.created_by_session);
@@ -202,7 +232,7 @@ pub(crate) enum Access {
 
 /// The file `requested` names for `ctx`'s turn: anywhere on the machine for Family, whose turns act
 /// as the owner. Everyone else stays inside the workspace, and writes nothing in the bundle's
-/// [`OWNERS`], but for its [`Place::temp`]. A guest opens nothing [`PRIVATE`] but that and the files
+/// [`OWNERS`], but for its [`Place::temp`]. A guest opens nothing private but that and the files
 /// sent in its chat, and isn't told what is there. Nobody reaches the running database. A leading
 /// `~/` is the home folder.
 pub(crate) fn reach(
@@ -213,6 +243,9 @@ pub(crate) fn reach(
 ) -> Result<PathBuf, String> {
     let trust = ctx.trust;
     let root = &place.root;
+    if trust < Trust::Family {
+        place.root(trust)?;
+    }
     let named = match (requested.strip_prefix('~'), std::env::home_dir()) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -233,22 +266,24 @@ pub(crate) fn reach(
             "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
         )),
         _ if trust.is_guest()
-            && place.is_in(&PRIVATE, &at)
+            && place.is_private(&at)
             && !own_temp
             && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
-                "`{requested}` is private: it is where the agent keeps people's messages and its notes, and this turn began with a guest ({trust:?} trust). Fix: use the files sent in this chat, by the path they came with, or work elsewhere in the workspace; the owner can ask in their own chat."
+                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can ask in their own chat for anything else.",
+                place.temp(ctx).display()
             ))
         }
         Ok(path)
             if trust < Trust::Family
                 && access == Access::Write
                 && !own_temp
-                && place.is_in(&OWNERS, &path) =>
+                && place.is_owners(&path) =>
         {
             Err(format!(
-                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write elsewhere in the workspace, use `schedule_task` for work that repeats, or have the owner ask in their own chat."
+                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
+                place.temp(ctx).display()
             ))
         }
         found => found,
@@ -375,23 +410,15 @@ pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&out).map_err(|e| format!("bad glob: {e}"))
 }
 
-fn walk(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
+fn walk(dir: &Path, trust: Trust, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
+    for (path, is_dir) in plain::list(dir, trust).unwrap_or_default() {
+        if skip.contains(&path) {
             continue;
-        };
-        if kind.is_dir() {
-            if entry.file_name() != ".git" && !skip.contains(&path) {
-                walk(&path, skip, out);
-            }
-        } else if kind.is_file() {
+        }
+        if !is_dir {
             out.push(path);
+        } else if !path.ends_with(".git") {
+            walk(&path, trust, skip, out);
         }
         if out.len() > MAX_WALK_FILES {
             return;
@@ -402,18 +429,23 @@ fn walk(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
 /// Regular files under `dir` in sorted order, skipping `.git`, the privacy-guarded folders of the
 /// owner's home and what `place` hides from a turn at `trust`, and whether the walk stopped at its file limit before seeing them all.
 pub(crate) fn files_under(place: &Place, trust: Trust, dir: &Path) -> (Vec<PathBuf>, bool) {
+    // The workspace itself can be inside the bundle. A chat's own folder was let through by `reach`.
+    let temp = place.bundle().join("state/tmp");
+    if trust.is_guest() && place.is_private(dir) && !dir.starts_with(temp) {
+        return (Vec::new(), false);
+    }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let mut skip = home.map_or_else(Vec::new, |h| ouro_sandbox::protected_folders(Path::new(&h)));
     skip.extend(place.hidden(trust));
-    files_under_skipping(dir, &skip)
+    files_under_skipping(dir, trust, &skip)
 }
 
 /// [`files_under`] with the folders to leave out given. A workspace that is itself inside one
 /// is still walked: only a folder met on the way down is skipped, so macOS never asks about
 /// Desktop or the Music library because the workspace is the whole home.
-fn files_under_skipping(dir: &Path, skip: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+fn files_under_skipping(dir: &Path, trust: Trust, skip: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     let mut files = Vec::new();
-    walk(dir, skip, &mut files);
+    walk(dir, trust, skip, &mut files);
     let capped = files.len() > MAX_WALK_FILES;
     files.truncate(MAX_WALK_FILES);
     (files, capped)
@@ -441,7 +473,7 @@ pub(crate) fn same_name_hint(place: &Place, trust: Trust, requested: &str) -> St
     let name = Path::new(requested.trim())
         .file_name()
         .map(|n| n.to_string_lossy().into_owned());
-    let (Some(name), Ok(canonical)) = (name, place.root.canonicalize()) else {
+    let (Some(name), Ok(canonical)) = (name, place.root(trust)) else {
         return ".".into();
     };
     let (files, _) = files_under(place, trust, &canonical);
@@ -478,7 +510,7 @@ fn text_of(place: &Place, trust: Trust, requested: &str, path: &Path) -> Result<
     if meta.is_dir() {
         return Err(format!("`{requested}` is a directory, not a file"));
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = plain::read(path, trust).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_string())
 }
 
@@ -576,10 +608,6 @@ impl FsTools {
         }
     }
 
-    fn root(&self) -> Result<PathBuf, String> {
-        self.place.root.canonicalize().map_err(|e| e.to_string())
-    }
-
     fn read_file(&self, a: &Value, ctx: &ToolContext) -> Result<String, String> {
         let requested = str_arg(a, "path")?;
         let path = reach(&self.place, requested, ctx, Access::Read)?;
@@ -600,13 +628,13 @@ impl FsTools {
                 MAX_SCAN_BYTES >> 20
             ));
         }
-        let mut reader = text::open(&path).map_err(|e| e.to_string())?;
+        let mut reader = text::open(&path, ctx.trust).map_err(|e| e.to_string())?;
         if text::looks_binary(&mut reader).map_err(|e| e.to_string())? {
             return Err(format!(
                 "`{requested}` is a binary file (it contains NUL bytes); read_file shows text, and view_image shows images"
             ));
         }
-        let total = text::count_lines(&path).map_err(|e| e.to_string())?;
+        let total = text::count_lines(&path, ctx.trust).map_err(|e| e.to_string())?;
         if total == 0 {
             return Ok("[the file is empty: 0 lines]".into());
         }
@@ -670,17 +698,13 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let (bytes, shown) = (content.len(), rel(&self.root()?, &path));
+        let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {
-            let mut file = std::fs::OpenOptions::new();
-            let file = file.create(true).read(true).append(true).open(&path);
+            let file = plain::open(&path, ctx.trust, How::Append);
             let mut last = *b"\n";
             file.and_then(|mut f| {
-                if had > 0 {
+                if f.metadata()?.len() > 0 {
                     f.seek(SeekFrom::End(-1))?;
                     f.read_exact(&mut last)?;
                 }
@@ -694,7 +718,7 @@ impl FsTools {
                 "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
             )
         } else {
-            std::fs::write(&path, content).map_err(|e| e.to_string())?;
+            plain::replace(&path, ctx.trust, content.as_bytes()).map_err(|e| e.to_string())?;
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
                 had => format!(
@@ -718,7 +742,7 @@ impl FsTools {
             return Err("`old` must not be empty".into());
         }
         let text = text_of(&self.place, ctx.trust, requested, &path)?;
-        let display = rel(&self.root()?, &path);
+        let display = rel(&self.place.root(ctx.trust)?, &path);
 
         // `read_file` shows lines without their `\r`, so a multi-line `old` copied from it
         // carries plain newlines; in a CRLF file the same text is there with `\r\n`.
@@ -755,7 +779,7 @@ impl FsTools {
                 } else {
                     text.replacen(wanted.as_ref(), &replacement, 1)
                 };
-                std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+                plain::replace(&path, ctx.trust, updated.as_bytes()).map_err(|e| e.to_string())?;
                 // Where each replacement now starts: earlier ones shift the later ones.
                 let shift =
                     replacement.matches('\n').count() as i64 - wanted.matches('\n').count() as i64;
@@ -777,7 +801,7 @@ impl FsTools {
 
     fn glob(&self, a: &Value, trust: Trust) -> Result<String, String> {
         let re = glob_regex(str_arg(a, "pattern")?)?;
-        let root = self.root()?;
+        let root = self.place.root(trust)?;
         let found: Vec<String> = files_under(&self.place, trust, &root)
             .0
             .iter()
@@ -939,11 +963,11 @@ mod tests {
         let skip = ouro_sandbox::protected_folders(&home);
         let names =
             |files: Vec<PathBuf>| -> Vec<String> { files.iter().map(|p| rel(&home, p)).collect() };
-        let (files, capped) = files_under_skipping(&home, &skip);
+        let (files, capped) = files_under_skipping(&home, Trust::Own, &skip);
         assert!(!capped);
         assert_eq!(names(files), vec!["code/c.txt", "notes.txt"]);
         // A workspace inside a guarded folder is the owner's choice and is walked.
-        let (files, _) = files_under_skipping(&home.join("Desktop"), &skip);
+        let (files, _) = files_under_skipping(&home.join("Desktop"), Trust::Own, &skip);
         assert_eq!(names(files), vec!["Desktop/a.txt"]);
     }
 
@@ -994,6 +1018,7 @@ mod tests {
         assert_eq!(opens("mail:robin", 0), ["state/r/plan.pdf"]);
         assert_eq!(opens("mail:sam#7", 0), ["state/t/plan.pdf"]);
         assert_eq!(opens("mail:sam/sub-1/sub-2", 2), ["state/s/plan.pdf"]);
+        assert_eq!(opens("mail:sam#side", 0), ["state/s/plan.pdf"]);
         // A chat that only looks like a child of another opens nothing.
         assert!(opens("mail:sam/sub-1", 0).is_empty());
         // A reminder opens what the chat that asked for it does.

@@ -97,6 +97,13 @@ fn request_body_shape() {
     assert_eq!(b["max_output_tokens"], json!(999));
     assert_eq!(b["reasoning"], json!({"effort":"medium"}));
     assert_eq!(b["tools"].as_array().unwrap().len(), 10);
+    for tool in b["tools"].as_array().unwrap() {
+        assert_eq!(
+            tool["strict"],
+            json!(false),
+            "left out, optional fields become required"
+        );
+    }
     assert_eq!(b["input"][2]["type"], "function_call");
     assert_eq!(b["input"][2]["arguments"], "{\"a\":1}");
     assert_eq!(

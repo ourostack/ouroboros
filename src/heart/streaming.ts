@@ -1,3 +1,4 @@
+import { heldBackForMark, printedCallAt } from "./printed-tool-calls";
 import type OpenAI from "openai";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ChannelCallbacks } from "./core";
@@ -57,6 +58,8 @@ export interface TurnResult {
   /** Provider control metadata only; refusal text is not retained. */
   termination?: { finishReason: ProviderFinishReason | null; refused: boolean };
   settleStreamed?: boolean;
+  /** The text held a tool call the model wrote out instead of making; `content` ends where it began. */
+  printedToolCall?: boolean;
   settleFinalization?: SettleParserFinishResult;
 }
 
@@ -596,13 +599,20 @@ function toResponsesUserContent(
  */
 export function sendableToolCall(call: OpenAI.ChatCompletionMessageToolCall): OpenAI.ChatCompletionMessageToolCall {
   if (call.type !== "function") return call
-  const name = call.function.name.replace(/[^a-zA-Z0-9_-]/g, "_") || "unnamed"
+  const fn = sendableToolFunction(call.function)
+  return fn === call.function ? call : { ...call, function: fn }
+}
+
+type ToolFunction = OpenAI.ChatCompletionMessageFunctionToolCall["function"]
+
+export function sendableToolFunction(fn: ToolFunction): ToolFunction {
+  const name = fn.name.replace(/[^a-zA-Z0-9_-]/g, "_") || "unnamed"
   let args = "{}"
   try {
-    const parsed: unknown = JSON.parse(call.function.arguments)
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = call.function.arguments
+    const parsed: unknown = JSON.parse(fn.arguments)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = fn.arguments
   } catch { /* unparseable arguments go out as {} */ }
-  return name === call.function.name && args === call.function.arguments ? call : { ...call, function: { ...call.function, name, arguments: args } }
+  return name === fn.name && args === fn.arguments ? fn : { ...fn, name, arguments: args }
 }
 
 export function toResponsesInput(
@@ -692,6 +702,8 @@ export async function streamChatCompletion(
   callbacks: ChannelCallbacks,
   signal?: AbortSignal,
   eagerSettleStreaming = true,
+  /** The provider's own markup for a tool call. Text from the first mark on is never shown. */
+  callMarks: readonly string[] = [],
 ): Promise<TurnResult> {
   emitNervesEvent({
     component: "engine",
@@ -723,10 +735,17 @@ export async function streamChatCompletion(
   let inThinkTag = false;
   const OPEN_TAG = "<think>";
   const CLOSE_TAG = "</think>";
+  // Where in `content` the model began to write a tool call out as text; everything from there on is dropped.
+  let printedFrom = -1;
+  const emitText = (text: string): void => {
+    if (text) textOutput.emit(text);
+  };
 
   function processContentBuf(flush: boolean): void {
     while (contentBuf.length > 0) {
-      if (inThinkTag) {
+      if (printedFrom !== -1) {
+        contentBuf = "";
+      } else if (inThinkTag) {
         const end = contentBuf.indexOf(CLOSE_TAG);
         if (end !== -1) {
           const reasoning = contentBuf.slice(0, end);
@@ -753,28 +772,21 @@ export async function streamChatCompletion(
         }
       } else {
         const start = contentBuf.indexOf(OPEN_TAG);
-        if (start !== -1) {
-          const text = contentBuf.slice(0, start);
-          if (text) textOutput.emit(text);
+        const mark = printedCallAt(contentBuf, callMarks);
+        if (mark !== -1 && (start === -1 || mark < start)) {
+          emitText(contentBuf.slice(0, mark));
+          printedFrom = content.length - contentBuf.length + mark;
+          contentBuf = "";
+        } else if (start !== -1) {
+          emitText(contentBuf.slice(0, start));
           contentBuf = contentBuf.slice(start + OPEN_TAG.length);
           inThinkTag = true;
         } else {
-          // Check if buffer ends with a partial <think> prefix
-          if (!flush) {
-            let retain = 0;
-            for (let i = 1; i < OPEN_TAG.length && i <= contentBuf.length; i++) {
-              if (contentBuf.endsWith(OPEN_TAG.slice(0, i))) retain = i;
-            }
-            if (retain > 0) {
-              const text = contentBuf.slice(0, -retain);
-              if (text) textOutput.emit(text);
-              contentBuf = contentBuf.slice(-retain);
-              return;
-            }
-          }
-          // All content, flush it
-          textOutput.emit(contentBuf);
-          contentBuf = "";
+          // The buffer may end with the first characters of a <think> tag or a mark: hold them until the rest arrives.
+          const retain = flush ? 0 : heldBackForMark(contentBuf, [OPEN_TAG, ...callMarks]);
+          emitText(contentBuf.slice(0, contentBuf.length - retain));
+          contentBuf = contentBuf.slice(contentBuf.length - retain);
+          if (retain > 0) return;
         }
       }
     }
@@ -888,12 +900,13 @@ export async function streamChatCompletion(
   }
 
   return {
-    content,
+    content: printedFrom === -1 ? content : content.slice(0, printedFrom),
     toolCalls: completedToolCalls,
     outputItems: [],
     usage,
     ...(finishReason !== null || refused ? { termination: { finishReason, refused } } : {}),
     settleStreamed: answerStreamer.streamed,
+    ...(printedFrom === -1 ? {} : { printedToolCall: true }),
     ...(settleFinalization ? { settleFinalization } : {}),
   };
 }

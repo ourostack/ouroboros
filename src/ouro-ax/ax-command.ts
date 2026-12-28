@@ -130,8 +130,9 @@ interface PersonOnly {
   reason: string;
   how: string;
   /**
-   * A link to who asked that only the person do this: a maintainer's decision, a platform's policy or the account
-   * owner's setting. `help --json` carries it, and the X-ray fails a person-only word without one (`cli.gate-source`).
+   * A link to the page that shows the decision is a person's or a platform's: a maintainer's decision, a platform's
+   * policy or the account owner's setting. `help --json` carries it, and the X-ray fails a person-only word without
+   * one (`cli.gate-source`).
    */
   source?: string;
 }
@@ -149,7 +150,7 @@ interface PersonSwitch {
   reason: string;
   how: string;
   on(ctx: RunContext): boolean | Promise<boolean>;
-  /** A link to who asked for the switch; `help --json` carries it, and the X-ray fails a switch without one (`cli.gate-source`). */
+  /** A link to whose decision the switch is; `help --json` carries it, and the X-ray fails a switch without one (`cli.gate-source`). */
   source?: string;
 }
 
@@ -336,7 +337,7 @@ const unlessOf = (spec: { unless?: string | readonly string[] }): readonly strin
 
 /** A gate's `source`, refused when it is not one https link to a page. */
 function sourceOf(where: string, value: unknown): void {
-  if (!isGateSource(value)) throw new Error(`${where} is ${JSON.stringify(value)}, not a link to who asked for the gate. Fix: source: "https://<the decision, issue or policy that asked for it>", or remove the gate.`);
+  if (!isGateSource(value)) throw new Error(`${where} is ${JSON.stringify(value)}, not a link to whose decision the gate is. Fix: source: "https://<the person's decision or the platform's policy>", or remove the gate.`);
 }
 
 /**

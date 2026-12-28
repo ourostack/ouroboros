@@ -1,0 +1,1 @@
+- Bundle sync goes on by itself when the same change was committed in two copies and one of them built on it: it keeps the later version of the file. Files that the two sides really changed differently still wait for the agent, and doctor names them.

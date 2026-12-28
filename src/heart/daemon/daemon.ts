@@ -21,12 +21,13 @@ import type { DaemonSenseManagerLike, DaemonSenseRow } from "./sense-manager"
 import { getRuntimeMetadata } from "./runtime-metadata"
 import { detectRuntimeMode } from "./runtime-mode"
 import { applyPendingUpdates, registerUpdateHook } from "../versioning/update-hooks"
+import { refreshInstalledLauncher } from "../versioning/ouro-path-installer"
 import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getPackageVersion } from "../../mind/bundle-manifest"
 import { CLI_UPDATE_DIST_TAG, fetchNpmDistTagsRegistryJson, startUpdateChecker, stopUpdateChecker } from "../versioning/update-checker"
 import { execSync } from "child_process"
-import { drainPending, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
+import { countRetriedMessages, drainPending, getPrivateRuntimePendingDir, hasPendingMessages, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
 import {
   handleAgentCatchup, handleAgentCheckGuidance,
   handleAgentCheckScope, handleAgentDelegate, handleAgentGetContext,
@@ -37,6 +38,7 @@ import {
 import { getAlwaysOnSenseNames } from "@ouro.bot/friends"
 import { getSharedMcpManager, shutdownSharedMcpManager } from "../../repertoire/mcp-manager"
 import { mcpToolsAsDefinitions } from "../../repertoire/mcp-tools"
+import { leaveCommandsRunning } from "../../repertoire/stop-process-tree"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { buildAgentProviderVisibility, providerVisibilityStatusRows, type ProviderStatusRow } from "../provider-visibility"
 import { resolveEffectiveProviderBinding } from "../provider-binding-resolver"
@@ -66,7 +68,11 @@ import type { LettersCommand, LettersWriter } from "../letters/writer"
 import { FrontendSessionService, lazyFrontendAuthority } from "../frontend-session-service"
 import { frontendSocketPathForDaemon, startFrontendSocketServer, type FrontendSocketServer } from "../frontend-socket"
 import { FrontendJournalStore } from "../frontend-journal"
-import { cadenceRetrySuffix, evaluateCadenceDue } from "./cadence"
+import { cadenceDueSinceMs, cadenceRetrySuffix, evaluateCadenceDue } from "./cadence"
+import { PrivateRuntimeDispatchTimeoutError } from "./process-manager"
+
+/** The habit wakes that come from a clock rather than from someone asking. */
+const TIMER_HABIT_SOURCES: readonly string[] = ["habit-overdue", "habit-cron", "habit-launchd"]
 
 const PIDFILE_PATH = path.join(os.homedir(), ".ouro-cli", "daemon.pids")
 
@@ -912,6 +918,8 @@ const STATE_RETENTION_FIRST_DELAY_MS = 10 * 60_000
 const LETTER_EXPIRY_TICK_MS = 60_000
 /** Matches EXPIRY_GRACE_MS in the letters writer, which daemon.ts doesn't load at start. */
 const LETTER_EXPIRY_GRACE_MS = 10 * 60_000
+/** How long after start the daemon looks for messages that were already waiting. */
+const WAITING_MESSAGES_DELAY_MS = 120_000
 const STATE_RETENTION_INTERVAL_MS = 24 * 60 * 60_000
 const UPDATER_AGENT_WATCH_FIRST_DELAY_MS = 5 * 60_000
 const UPDATER_AGENT_WATCH_INTERVAL_MS = 60 * 60_000
@@ -945,6 +953,7 @@ export class OuroDaemon {
   private server: net.Server | null = null
   private frontendSocketServer: FrontendSocketServer | null = null
   private socketIdentity: SocketIdentity | null = null
+  private waitingMessagesTimer: ReturnType<typeof setTimeout> | null = null
   private senseAutostartTimer: ReturnType<typeof setTimeout> | null = null
   private externalEventReconcileTimer: ReturnType<typeof setInterval> | null = null
   private letterExpiryTimer: ReturnType<typeof setInterval> | null = null
@@ -969,10 +978,13 @@ export class OuroDaemon {
   private readonly nativeHabitRunner?: OuroDaemonOptions["nativeHabitRunner"]
   private readonly nativeHabitMatch?: OuroDaemonOptions["nativeHabitMatch"]
   private readonly nativeHabitClaims = new Set<string>()
+  private readonly retryingMessages = new Set<string>()
   private readonly authenticatedSchedulerPokes = new WeakMap<object, SchedulerOrigin>()
   private readonly schedulerFireVerifier?: OuroDaemonOptions["schedulerFireVerifier"]
   private readonly schedulerFireConsumer?: OuroDaemonOptions["schedulerFireConsumer"]
   private readonly orphanStartupDrain: (socketPath: string) => Promise<void>
+  /** The habit runs this daemon started, by receipt. One that failed or was cut off is taken out. */
+  private readonly habitRuns = new Map<string, { habit: string; ended: boolean }>()
   private readonly socketAnswering: (socketPath: string) => Promise<boolean>
   private readonly externalEventSourceReadiness: (agent: string, source: string) => Promise<void>
   private readonly hasLocalAgentBundle: (agent: string) => boolean
@@ -1135,6 +1147,7 @@ export class OuroDaemon {
       throw new Error(`another daemon already answers on ${this.socketPath}; stop it with ouro stop, or start this one with its own --socket`)
     }
     const containerPolicy = readContainerRuntimePolicy()
+    if (containerPolicy?.updates !== "disabled") refreshInstalledLauncher({ homeDir: os.homedir(), runningFrom: __dirname })
     // Register update hooks and apply pending updates before starting agents
     registerUpdateHook(bundleMetaHook)
     registerUpdateHook(agentConfigV2Hook)
@@ -1218,6 +1231,7 @@ export class OuroDaemon {
     await this.scheduler.reconcile?.()
     await this.drainPendingBundleMessages()
     await this.drainPendingSenseMessages()
+    this.scheduleWaitingMessages()
     try {
       this.frontendSocketServer = await this.frontendSocketServerFactory({
         socketPath: this.frontendSocketPath,
@@ -1244,6 +1258,39 @@ export class OuroDaemon {
       })
     }, delayMs)
     this.updaterAgentWatchTimer.unref?.()
+  }
+
+  /**
+   * Messages that were waiting when the last daemon went would otherwise wait for the agent's next wake. The delay lets
+   * start-up finish first: after a crash a job runs in a second process, and a small machine may not hold both at once.
+   */
+  private scheduleWaitingMessages(): void {
+    this.waitingMessagesTimer = setTimeout(() => {
+      for (const { name } of this.processManager.listAgentSnapshots()) {
+        if (hasPendingMessages(this.privateRuntimePendingDir(name))) void this.wakeForWaitingMessage(name, "messages were waiting when Ouro started").catch((error) => this.warnMessageRetry(name, error))
+      }
+    }, WAITING_MESSAGES_DELAY_MS)
+    this.waitingMessagesTimer.unref?.()
+  }
+
+  private privateRuntimePendingDir(agent: string): string {
+    return getPrivateRuntimePendingDir(agent, path.join(this.bundlesRoot, `${agent}.ouro`))
+  }
+
+  private wakeForWaitingMessage(agent: string, reason: string): Promise<DaemonResponse> {
+    const id = randomUUID()
+    return this.handlePrivateRuntimeWake({
+      kind: "private.wake",
+      agent,
+      reason,
+      triggerSource: "message-retry",
+      idempotencyKey: `message-retry:${agent}:${id}`,
+      originRefs: [{ kind: "message-retry", id }],
+    })
+  }
+
+  private warnMessageRetry(agent: string, error: unknown): void {
+    emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.message_retry_error", message: "a waiting message's turn failed again; the next wake goes on from there", meta: { agent, error: String(error) } })
   }
 
   // Waits after start so a restart isn't slowed by it; a failed pass is logged by retention and tried again tomorrow.
@@ -1590,6 +1637,7 @@ export class OuroDaemon {
       meta: { socketPath: this.socketPath },
     })
 
+    leaveCommandsRunning()
     this.frontendSessionService.cancelAllTurns()
     if (this.frontendSocketServer) {
       await this.frontendSocketServer.stop()
@@ -1599,6 +1647,8 @@ export class OuroDaemon {
     stopUpdateChecker()
     this.scheduler.stop?.()
     this.healthMonitor.stopPeriodicChecks?.()
+    if (this.waitingMessagesTimer) clearTimeout(this.waitingMessagesTimer)
+    this.waitingMessagesTimer = null
     if (this.senseAutostartTimer) {
       clearTimeout(this.senseAutostartTimer)
       this.senseAutostartTimer = null
@@ -1996,6 +2046,70 @@ export class OuroDaemon {
     }
   }
 
+  /**
+   * A habit's wake. A timer's wake waits while a run of the habit is going, so one that ends well is not followed by
+   * another. A stop or a crash can cut a run off after its occurrence is spent and before it is recorded as done, so the
+   * next timer wake is refused as its duplicate. If that run is gone and no other was tried, it runs again once.
+   */
+  private async handleHabitWake(command: Extract<DaemonCommand, { kind: "private.wake" }>, habit: HabitFile): Promise<DaemonResponse> {
+    if (TIMER_HABIT_SOURCES.includes(String(command.triggerSource))
+      && [...this.habitRuns.values()].some((run) => !run.ended && run.habit === `${command.agent}:${habit.name}`)) {
+      emitNervesEvent({
+        component: "daemon",
+        event: "daemon.habit_wake_still_running",
+        message: "habit wake skipped because an earlier run of it is still going",
+        meta: { agent: command.agent, habitName: habit.name, triggerSource: command.triggerSource },
+      })
+      return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "an earlier run of it is still going" })
+    }
+    const response = await this.startHabitRun(command, habit)
+    const refused = (response.data as { decision?: PrivateTurnDecision } | undefined)?.decision
+    if (!refused?.duplicateOf || !this.onlyRunWasLost(command.agent, habit, refused.duplicateOf)) return response
+    emitNervesEvent({
+      level: "warn",
+      component: "daemon",
+      event: "daemon.habit_lost_run_again",
+      message: "a habit run was cut off before it finished; running it again once",
+      meta: { agent: command.agent, habitName: habit.name, lostReceiptId: refused.duplicateOf },
+    })
+    return this.startHabitRun({ ...command, idempotencyKey: `${refused.idempotencyKey}:again` }, habit)
+  }
+
+  private async startHabitRun(command: Extract<DaemonCommand, { kind: "private.wake" }>, habit: HabitFile): Promise<DaemonResponse> {
+    const run = { habit: `${command.agent}:${habit.name}`, ended: false }
+    let receiptId = ""
+    const over = (endedWell: boolean): void => {
+      if (endedWell) run.ended = true
+      else this.habitRuns.delete(receiptId)
+    }
+    try {
+      const response = await this.handlePrivateRuntimeWake(command, (decision) => {
+        receiptId = decision.receiptId
+        this.habitRuns.set(receiptId, run)
+      })
+      over(true)
+      return response
+    } catch (error) {
+      if (error instanceof PrivateRuntimeDispatchTimeoutError) void error.over.then(over)
+      else over(false)
+      throw error
+    }
+  }
+
+  /** Whether the habit is still due, the run behind `receiptId` is gone (none is going), and no other timer run was tried since it fell due. */
+  private onlyRunWasLost(agent: string, habit: HabitFile, receiptId: string): boolean {
+    if (this.habitRuns.get(receiptId)?.ended) return false
+    const nowMs = Date.now()
+    if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)?.due) return false
+    const sinceMs = cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)
+    const ledgerPath = privateTurnLedgerPath(agent, { bundlesRoot: this.bundlesRoot, ...this.privateRuntimePolicyDeps })
+    const tried = readPrivateTurnLedger(ledgerPath).filter((row) => row.executable
+      && TIMER_HABIT_SOURCES.includes(row.triggerSource)
+      && row.originRefs.some((ref) => ref.kind === "habit" && ref.id === habit.name)
+      && Date.parse(row.decidedAt) >= sinceMs)
+    return tried.length === 1
+  }
+
   private async runNativeRsvpHabit(
     command: Pick<Extract<DaemonCommand, { kind: "habit.poke" | "habit.probe" }>, "agent" | "habitName">,
     trigger: HabitRunTrigger,
@@ -2384,7 +2498,7 @@ export class OuroDaemon {
               if (!runtimeEvidenceByAgent.has(record.agent)) {
                 const snapshot = this.processManager.listAgentSnapshots().find((candidate) =>
                   candidate.name === record.agent && candidate.channel === "private-runtime"
-                    && candidate.status === "running" && candidate.pid !== null && candidate.startedAt !== null,
+                    && candidate.status === "running" && candidate.startedAt !== null,
                 )
                 runtimeEvidenceByAgent.set(record.agent, snapshot?.startedAt ? { observedAt: snapshot.startedAt } : null)
               }
@@ -2454,6 +2568,27 @@ export class OuroDaemon {
     }
   }
 
+  /**
+   * A message that was in a failed turn is read alone (`claimPending`), so each one needs a turn. They follow a turn that
+   * ended well, and stop at the first that leaves as many waiting: whatever is wrong then may be no message's fault.
+   */
+  private async retryFailedMessages(agent: string): Promise<void> {
+    if (this.retryingMessages.has(agent)) return
+    this.retryingMessages.add(agent)
+    try {
+      const dir = this.privateRuntimePendingDir(agent)
+      for (let waiting = countRetriedMessages(dir), left; waiting > 0; waiting = left) {
+        await this.wakeForWaitingMessage(agent, "a message is waiting that an earlier turn failed on")
+        left = countRetriedMessages(dir)
+        if (left >= waiting) return
+      }
+    } catch (error) {
+      this.warnMessageRetry(agent, error)
+    } finally {
+      this.retryingMessages.delete(agent)
+    }
+  }
+
   private async handlePrivateRuntimeWake(
     command: Extract<DaemonCommand, { kind: "private.wake" | "inner.wake" }>,
     beforeDispatch?: (decision: PrivateTurnDecision) => void | Promise<void>,
@@ -2502,8 +2637,23 @@ export class OuroDaemon {
     await beforeDispatch?.(decision)
     await this.processManager.startAgent(command.agent)
     const message = this.buildPrivateRuntimeWorkerWakeMessage(command, decision, externalEvent)
-    if (this.processManager.dispatchToAgent) await this.processManager.dispatchToAgent(command.agent, message)
-    else this.processManager.sendToAgent?.(command.agent, message)
+    if (this.processManager.dispatchToAgent) {
+      const finished = this.processManager.dispatchToAgent(command.agent, message)
+      // `ouro msg` has queued its message and ignores the result. Waiting for the turn would keep its whole process, over
+      // 100 MB, in memory beside the job it started.
+      if (command.kind === "private.wake" && command.triggerSource === "operator-cli") {
+        void finished.then(() => this.retryFailedMessages(command.agent), (error) => emitNervesEvent({
+          level: "warn",
+          component: "daemon",
+          event: "daemon.operator_message_turn_failed",
+          message: "the turn started for an ouro msg message failed",
+          meta: { agent: command.agent, error: String(error) },
+        }))
+      } else {
+        await finished
+        void this.retryFailedMessages(command.agent)
+      }
+    } else this.processManager.sendToAgent?.(command.agent, message)
     return {
       ok: true,
       message: `woke private runtime for ${command.agent}`,
@@ -2856,7 +3006,7 @@ export class OuroDaemon {
           trigger: scheduledHabit.trigger,
           resolution,
         })
-        return this.handlePrivateRuntimeWake(command)
+        return this.handleHabitWake(command, resolution.habit)
       }
       case "chat.connect":
         await this.processManager.startAgent(command.agent)
@@ -2994,13 +3144,13 @@ export class OuroDaemon {
         if (isRsvpHabitName(command.habitName)) {
           return this.runNativeRsvpHabit(command, trigger, resolution.occurrenceId)
         }
-        return this.handlePrivateRuntimeWake(buildHabitPrivateWakeCommand({
+        return this.handleHabitWake(buildHabitPrivateWakeCommand({
           agent: command.agent,
           habitName: command.habitName,
           trigger,
           sourceRef: { kind: "daemon-command", id: "habit.poke" },
           occurrenceId: resolution.occurrenceId,
-        }))
+        }), resolution.habit)
       }
       case "habit.probe": {
         if (!isValidHabitProbeCommand(command)) {
@@ -3105,7 +3255,7 @@ export class OuroDaemon {
           if (!mcpManager) {
             return { ok: true, data: [], message: "no MCP servers configured" }
           }
-          return { ok: true, data: mcpManager.entries.map(({ server, tools, pluginId }) => ({ server, tools, pluginId })) }
+          return { ok: true, data: mcpManager.entries.map(({ server, tools, pluginId, missing }) => ({ server, tools, pluginId, ...(missing ? { missing } : {}) })) }
         })
       }
       case "mcp.call": {

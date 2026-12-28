@@ -90,15 +90,16 @@ describe("formatActiveWorkFrame (selfhood framing)", () => {
               lastActivityMs: Date.parse("2026-07-08T20:48:25.328Z"),
               activitySource: "friend-facing",
               lastInboundAt: "2026-07-08T20:48:25.328Z",
-              lastOutboundAt: "2026-07-08T20:48:51.709Z",
-              unansweredInboundCount: 0,
+              lastOutboundAt: "2026-07-08T20:59:00.000Z",
+              lastReplyAt: "2026-07-08T20:48:01.709Z",
+              unansweredInboundCount: 1,
             },
           ],
         },
       }))
 
       expect(result).toContain("## contact timing")
-      expect(result).toContain("freshest friend-facing contact: Ari/bluebubbles/chat:any;-;owner@example.test; last inbound 11m ago; i last replied 11m ago; reach there: their phone (iMessage): they can tap an approval, pay or decide; no terminal, desktop browser or other machine")
+      expect(result).toContain("freshest friend-facing contact: Ari/bluebubbles/chat:any;-;owner@example.test; last inbound 11m ago; i last replied 11m ago; 1 unanswered inbound message; reach there: their phone (iMessage): they can tap an approval, pay or decide; no terminal, desktop browser or other machine")
     } finally {
       vi.useRealTimers()
     }
@@ -122,6 +123,7 @@ describe("formatActiveWorkFrame (selfhood framing)", () => {
             activitySource: "mtime-fallback",
             lastInboundAt: null,
             lastOutboundAt: null,
+            lastReplyAt: null,
             unansweredInboundCount: 0,
           },
         ],
@@ -363,6 +365,7 @@ describe("formatActiveWorkFrame (selfhood framing)", () => {
             lastActivityAt: "2026-03-21T09:00:00.000Z",
             lastActivityMs: Date.parse("2026-03-21T09:00:00.000Z"),
             activitySource: "friend-facing",
+            unansweredInboundCount: 1,
           },
         ],
       } as any,

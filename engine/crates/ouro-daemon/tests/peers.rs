@@ -1,13 +1,14 @@
 //! Peers watch peers: an A2A peer that stops answering is dark after three missed checks, the
 //! agent is woken once with the machine and how to bring it back, and the peer's return is one
-//! event line.
+//! event line. One whose daemon still runs has only lost its link to this machine.
 
 use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    CHECK_EVERY, DARK_AFTER, Peer, READ_EVERY, SAY_AGAIN, Seen, check, dark_prompt, doctor_said,
-    names_an_upgrade, observe, peers, probe_card, recovery, report, spawn, told, watch_own,
+    CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, SAY_AGAIN, Seen, check, daemon_answers,
+    dark_prompt, doctor_said, names_an_upgrade, observe, peers, probe_card, recovery, report,
+    spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -37,6 +38,11 @@ fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
         std::fs::write(dir.join("peers.json"), peers.to_string()).unwrap();
     }
     root
+}
+
+/// The peer's machine can't be asked about its daemon.
+fn unasked(_: &str, _: &str) -> Option<bool> {
+    None
 }
 
 fn idle(_: &str) -> bool {
@@ -106,72 +112,382 @@ fn a_peer_is_dark_after_three_misses_and_back_when_it_answers() {
     };
     let mut seen = Seen::default();
     for _ in 1..DARK_AFTER {
-        assert_eq!(observe(&mut seen, &peer, false, &idle), None);
+        assert_eq!(observe(&mut seen, &peer, false, &|| None, &idle), None);
     }
     assert_eq!(
-        observe(&mut seen, &peer, false, &idle).as_deref(),
+        observe(&mut seen, &peer, false, &|| None, &idle).as_deref(),
         Some("a2a Ouroboros dark aris-mac-mini")
     );
     assert_eq!(
-        observe(&mut seen, &peer, false, &idle),
+        observe(&mut seen, &peer, false, &|| None, &idle),
         None,
         "dark is said once"
     );
     assert_eq!(
-        observe(&mut seen, &peer, true, &idle).as_deref(),
+        observe(&mut seen, &peer, true, &|| None, &idle).as_deref(),
         Some("a2a Ouroboros back aris-mac-mini")
     );
-    assert_eq!(observe(&mut seen, &peer, true, &idle), None);
+    assert_eq!(observe(&mut seen, &peer, true, &|| None, &idle), None);
     assert_eq!(seen, Seen::default());
     // One miss and an answer is no event.
-    assert_eq!(observe(&mut seen, &peer, false, &idle), None);
-    assert_eq!(observe(&mut seen, &peer, true, &idle), None);
+    assert_eq!(observe(&mut seen, &peer, false, &|| None, &idle), None);
+    assert_eq!(observe(&mut seen, &peer, true, &|| None, &idle), None);
 }
 
-#[test]
-fn the_dark_prompt_tells_a_dead_agent_from_a_gone_machine() {
-    let peer = Peer {
+fn mini() -> Peer {
+    Peer {
         name: "Ouroboros".into(),
         did: "did:key:z6MkA".into(),
         card_url: MINI.into(),
         host: "aris-mac-mini".into(),
+    }
+}
+
+/// Every wake for a peer says what this machine saw, and why.
+fn prompt(fault: Fault, tailnet: Option<bool>) -> String {
+    let how = recovery(&mini(), fault, tailnet, &|host| host == "aris-mac-mini");
+    let text = dark_prompt(&mini(), DARK_AFTER, "timed out", fault, &how);
+    for want in [
+        "Ouroboros, your A2A peer on aris-mac-mini, ",
+        "no good answer for at least 3 minutes",
+        "timed out",
+        "`a2a Ouroboros back aris-mac-mini`",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    text
+}
+
+#[test]
+fn a_peer_whose_machine_cannot_be_asked_may_be_fine_so_this_side_comes_first() {
+    for (tailnet, state) in [
+        (
+            Some(true),
+            "still on the tailnet, so the machine is up: ssh in",
+        ),
+        (
+            Some(false),
+            "off the tailnet too, so the machine is down or frozen",
+        ),
+        (None, "check whether aris-mac-mini is up"),
+    ] {
+        let text = prompt(Fault::Unknown, tailnet);
+        let at = |want: &str| {
+            let at = text.find(want);
+            at.unwrap_or_else(|| panic!("missing {want:?} in {text}"))
+        };
+        let order = [
+            at("on your side or on aris-mac-mini isn't known"),
+            at("Start on your own side"),
+            at("Only if your side is right, turn to aris-mac-mini"),
+            at(state),
+            at("`housesitter status aris-mac-mini`"),
+            at("once you have seen that aris-mac-mini or its agent is down"),
+            at("`gh pr list --author @me --state open`"),
+        ];
+        assert!(order.is_sorted(), "{text}");
+    }
+    // A machine without a KVM is offered only what reaches it, and a proxy only itself.
+    let on = |host: &str| Peer {
+        host: host.into(),
+        ..mini()
     };
-    let kept = |host: &str| host == "aris-mac-mini";
-    let says = |tailnet| {
-        dark_prompt(
-            &peer,
-            DARK_AFTER,
-            "timed out",
-            &recovery(&peer.host, tailnet, &kept),
-        )
+    let text = recovery(&on("ouroboros-host"), Fault::Unknown, None, &no_kvm);
+    assert!(!text.contains("housesitter"), "{text}");
+    assert!(text.contains("If ssh doesn't answer, it needs someone at the machine"));
+    let proxy = recovery(&on("127.0.0.1"), Fault::Unknown, None, &no_kvm);
+    assert!(proxy.starts_with("Whether the fault is on your side or the peer's isn't known"));
+    assert!(proxy.contains("Start on your own side: check that its `url`"));
+}
+
+#[test]
+fn a_peer_whose_machine_says_its_daemon_is_down_is_to_be_brought_back() {
+    let text = prompt(Fault::Daemon, Some(true));
+    for want in [
+        "answered ssh and said the agent's daemon isn't running",
+        "let it finish",
+        "restart the agent's daemon",
+        "`gh pr list --author @me --state open`",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    assert!(!text.contains("your own side"), "{text}");
+}
+
+/// 2026-12-23: a wrong address in this agent's own proxy was reported as a healthy peer's machine
+/// being dark, with word to restart it and take over its work.
+#[test]
+fn a_broken_link_to_a_running_peer_is_not_a_dark_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let proxied = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:18922"}]);
+    let daemon = a2a_daemon(dir.path(), proxied);
+    let (linked, runs) = (Cell::new(true), Cell::new(Some(true)));
+    let asked = RefCell::new(Vec::new());
+    let look = |times: u32| -> Vec<String> {
+        let probe = |_: &Peer| match linked.get() {
+            true => Ok(json!({"name": "slugger", "metadata": {"ouro": {"machine": "far-mac"}}})),
+            false => Err("connection refused".to_string()),
+        };
+        let there = |host: &str, agent: &str| {
+            asked.borrow_mut().push(format!("{agent} on {host}"));
+            runs.get()
+        };
+        (0..times)
+            .flat_map(|_| check(&daemon, &probe, &there, &idle, &no_kvm, &no_doctor).unwrap())
+            .collect()
     };
-    let (up, gone, unknown) = (says(Some(true)), says(Some(false)), says(None));
-    for text in [&up, &gone, &unknown] {
-        for want in [
-            "Ouroboros, your A2A peer on aris-mac-mini, has not answered for 3 minutes",
-            "timed out",
-            "`housesitter status aris-mac-mini`",
-            "don't start a second one",
-            "If aris-mac-mini and its agent are both up, check that its `url`",
-            "`gh pr list --author @me --state open`",
-            "`a2a Ouroboros back aris-mac-mini`",
-        ] {
-            assert!(text.contains(want), "missing {want:?} in {text}");
+    let wakes = || {
+        let mut tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        tasks.sort_by_key(|t| (t.status == "active", t.created_at_ms));
+        tasks
+    };
+    assert!(look(1).is_empty());
+    linked.set(false);
+    assert!(look(1).is_empty());
+    assert!(asked.borrow().is_empty(), "one miss asks nobody");
+    assert!(look(DARK_AFTER - 2).is_empty());
+    assert_eq!(look(1), ["a2a Slugger link-broken far-mac"]);
+    assert_eq!(*asked.borrow(), ["slugger on far-mac"; 2]);
+    let told = wakes();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].title, "Your link to Slugger on far-mac is broken");
+    let text = &told[0].prompt;
+    assert!(text.contains("don't restart it or take over its work"));
+    assert!(text.contains("Start on your own side"));
+    for wrong in [
+        "gh pr list",
+        "restart the agent's daemon",
+        "bringing it back",
+    ] {
+        assert!(!text.contains(wrong), "{wrong:?} in {text}");
+    }
+    let doctor = report(&daemon, None, &probe_card, &no_kvm).unwrap();
+    let peer = &doctor["peers"][0];
+    assert_eq!(
+        (&peer["dark"], &peer["link_broken"]),
+        (&json!(false), &json!(true))
+    );
+    assert!(peer["fix"].as_str().unwrap().contains("is running"));
+
+    // Said once. A machine that can't be asked for a moment changes nothing.
+    assert!(look(5).is_empty());
+    runs.set(None);
+    assert!(look(DARK_AFTER - 1).is_empty());
+    runs.set(Some(true));
+    assert!(look(1).is_empty());
+
+    // Its daemon stops behind the broken link: dark within minutes, in place of the first wake.
+    runs.set(Some(false));
+    assert!(look(DARK_AFTER - 1).is_empty());
+    assert_eq!(look(1), ["a2a Slugger dark far-mac"]);
+    let told = wakes();
+    assert_eq!(told.len(), 2);
+    assert_eq!(told[0].status, "cancelled");
+    assert_eq!(told[1].title, "Slugger on far-mac is dark");
+    assert!(told[1].prompt.contains("restart the agent's daemon"));
+
+    linked.set(true);
+    assert_eq!(look(1), ["a2a Slugger back far-mac"]);
+    assert!(wakes().iter().all(|t| t.status == "cancelled"));
+    // And a link that mends is heard and cancels its wake too.
+    linked.set(false);
+    runs.set(Some(true));
+    assert_eq!(look(DARK_AFTER), ["a2a Slugger link-broken far-mac"]);
+    linked.set(true);
+    assert_eq!(look(1), ["a2a Slugger back far-mac"]);
+    assert!(wakes().iter().all(|t| t.status == "cancelled"));
+}
+
+#[test]
+fn a_ship_wakes_nobody_while_the_new_daemon_waits_for_its_senses() {
+    let mut seen = Seen::default();
+    let mut miss = |runs, ships: bool| observe(&mut seen, &mini(), false, &|| runs, &|_| ships);
+    for runs in [None, Some(false), Some(false), Some(true), Some(true)] {
+        assert_eq!(miss(runs, true), None);
+    }
+    assert!(miss(Some(true), false).unwrap().contains("link-broken"));
+}
+
+/// The lines for a peer whose card never answers while its machine says each of `runs` in turn.
+fn verdicts(runs: &[Option<bool>]) -> (Vec<(usize, String)>, Seen) {
+    let mut seen = Seen::default();
+    let said = runs.iter().enumerate().filter_map(|(n, runs)| {
+        let line = observe(&mut seen, &mini(), false, &|| *runs, &idle)?;
+        let what = line.split(' ').nth(2).unwrap().to_string();
+        Some((n + 1, what))
+    });
+    (said.collect(), seen)
+}
+
+#[test]
+fn one_answer_settles_nothing_and_a_wrong_verdict_is_corrected() {
+    const UP: Option<bool> = Some(true);
+    const DOWN: Option<bool> = Some(false);
+    let link = |n: usize| (n, "link-broken".to_string());
+    let dark = |n: usize| (n, "dark".to_string());
+
+    // A plain outage is dark at the third miss. A restart caught by one check is not.
+    let (said, seen) = verdicts(&[None, DOWN, DOWN]);
+    assert_eq!(said, [dark(3)]);
+    assert!(seen.daemon_down);
+    assert_eq!(verdicts(&[None, UP, DOWN, UP, UP]).0, [link(5)]);
+
+    // This machine's VPN drops, so nothing can be asked; it returns and the `url` is still wrong.
+    let (said, seen) = verdicts(&[None, None, None, None, UP, UP, UP, UP]);
+    assert_eq!(said, [dark(3), link(7)]);
+    assert!(seen.link_broken && !seen.dark);
+    // The same with its daemon down: no second wake, and doctor knows why.
+    let (said, seen) = verdicts(&[None, None, None, DOWN, DOWN]);
+    assert_eq!(said, [dark(3)]);
+    assert!(seen.daemon_down);
+
+    // The machine can't be asked for a while behind a broken link.
+    let (said, _) = verdicts(&[None, UP, UP, None, None, None, UP, UP, UP]);
+    assert_eq!(said, [link(3), dark(6), link(9)]);
+
+    // A daemon that keeps crashing, caught running now and then, is not a broken link.
+    let (said, _) = verdicts(&[None, UP, UP, DOWN, UP, DOWN, UP, DOWN, UP, DOWN, UP]);
+    assert_eq!(said, [link(3), dark(8)]);
+    assert_eq!(verdicts(&[None, UP, DOWN, UP, DOWN, UP]).0, [dark(5)]);
+
+    // A slow machine that can say it only now and then is believed, and corrects a wrong verdict.
+    assert_eq!(verdicts(&[None, UP, None, UP, None, UP, None]).0, [link(4)]);
+    let slow = [vec![None, DOWN, DOWN], [UP, UP, None].repeat(4)].concat();
+    assert_eq!(verdicts(&slow).0, [dark(3), link(7)]);
+    // What it said before it went silent for an hour doesn't count once it is back.
+    let rebooted = [vec![None, None, None, UP, UP], vec![None; 60], vec![UP; 3]].concat();
+    assert_eq!(verdicts(&rebooted).0, [dark(3), link(68)]);
+    // One that said its daemon was down, then that it runs, and then nothing, isn't said to be down.
+    let (said, seen) = verdicts(&[None, UP, UP, DOWN, DOWN, UP, UP, None, None, None, None]);
+    assert_eq!(said, [link(3), dark(10)]);
+    assert!(!seen.daemon_down);
+
+    // However often the link dropped before, an outage behind it is told within minutes.
+    let drops = [[UP; 20], [None; 20]].concat().repeat(8);
+    for (gone, checks) in [(DOWN, 3), (None, 12)] {
+        let ends = [drops.clone(), vec![UP; 20]].concat();
+        let (said, _) = verdicts(&[ends.clone(), vec![gone; 20]].concat());
+        assert_eq!(said.last(), Some(&dark(ends.len() + checks)));
+    }
+    // One that comes and goes for hours wakes the agent less and less.
+    let comes_and_goes = [[UP; 3], [None; 3]].concat().repeat(40);
+    assert_eq!(verdicts(&comes_and_goes).0.len(), 3);
+}
+
+/// Whatever a machine said before, a steady answer gets the right verdict within minutes.
+#[test]
+fn every_history_settles_on_the_right_verdict() {
+    const ANSWERS: [Option<bool>; 3] = [Some(true), Some(false), None];
+    let mut histories = vec![Vec::new()];
+    for _ in 0..7 {
+        let longer = histories.iter().flat_map(|h: &Vec<Option<bool>>| {
+            ANSWERS.map(|answer| h.iter().copied().chain([answer]).collect())
+        });
+        histories = longer.collect();
+    }
+    for history in histories {
+        for (steady, want) in ANSWERS.into_iter().zip(["link-broken", "dark", "dark"]) {
+            let checks = if steady == Some(false) { 3 } else { 12 };
+            let answers = [history.clone(), vec![steady; checks]].concat();
+            let (said, _) = verdicts(&answers);
+            let last = said.last().map(|(_, what)| what.as_str());
+            assert_eq!(last, Some(want), "{answers:?}: {said:?}");
         }
     }
-    assert!(up.contains("still on the tailnet, so the machine is up and its agent is not: ssh in"));
-    assert!(up.contains("If an upgrade or restart of the agent is running there, let it finish"));
-    assert!(gone.contains("off the tailnet too, so the machine is down or frozen"));
-    assert!(gone.contains("`tailscale ping aris-mac-mini`"));
-    assert!(unknown.contains("`tailscale ping aris-mac-mini`"));
-    // A machine without a KVM is offered only what reaches it, and a proxy only itself.
-    for tailnet in [Some(true), Some(false), None] {
-        let text = recovery("ouroboros-host", tailnet, &kept);
-        assert!(!text.contains("housesitter"), "{text}");
-        assert!(text.contains("If ssh doesn't answer, it needs someone at the machine"));
+}
+
+#[test]
+fn a_peer_already_dark_in_an_older_record_still_loads() {
+    let old = json!({"misses": 9, "dark": true, "wake": "t1", "machine": "far-mac"});
+    let mut seen: Seen = serde_json::from_value(old).unwrap();
+    let mut look = || observe(&mut seen, &mini(), false, &|| Some(true), &idle);
+    assert_eq!((look(), look()), (None, None));
+    assert_eq!(look().unwrap(), "a2a Ouroboros link-broken aris-mac-mini");
+}
+
+/// Such a record doesn't name the agent, so its machine is asked by the name in the peers file.
+#[test]
+fn an_older_records_wrong_verdict_is_corrected_too() {
+    for (runs, want) in [
+        (true, vec!["a2a Slugger link-broken far-mac"]),
+        (false, vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:9"}]);
+        let daemon = a2a_daemon(dir.path(), listed);
+        let events = daemon.bundle().root().join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let old = json!({"Slugger": {"misses": 9, "dark": true, "machine": "far-mac"}});
+        std::fs::write(events.join("a2a-peers.json"), old.to_string()).unwrap();
+        let probe = |_: &Peer| Err("connection refused".to_string());
+        let there = |host: &str, agent: &str| {
+            assert_eq!((host, agent), ("far-mac", "Slugger"));
+            Some(runs)
+        };
+        let look = || check(&daemon, &probe, &there, &idle, &no_kvm, &no_doctor).unwrap();
+        let said: Vec<String> = (0..DARK_AFTER).flat_map(|_| look()).collect();
+        assert_eq!(said, want);
+        let kept = std::fs::read_to_string(events.join("a2a-peers.json")).unwrap();
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(
+            kept["Slugger"]["daemon_down"], false,
+            "a guessed name proves no outage"
+        );
     }
-    let proxy = recovery("127.0.0.1", None, &kept);
-    assert!(proxy.starts_with("Check the agent, or the proxy to it"));
+}
+
+#[test]
+fn a_running_peer_whose_sense_lost_its_daemon_is_mended_there() {
+    let text = prompt(Fault::Sense, Some(true));
+    for want in [
+        "Your link to it works",
+        "So look on aris-mac-mini",
+        "mend the a2a sense",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    for wrong in ["your own side", "can't be reached"] {
+        assert!(!text.contains(wrong), "{wrong:?} in {text}");
+    }
+    // Told when the machine couldn't be asked; that its daemon runs is no second wake.
+    // One told only that the fault can be on either side does hear it.
+    for (alone_at_first, news) in [(true, None), (false, Some("link-broken"))] {
+        let mut seen = Seen {
+            sense_alone: alone_at_first,
+            ..Seen::default()
+        };
+        for _ in 0..DARK_AFTER {
+            observe(&mut seen, &mini(), false, &|| None, &idle);
+        }
+        assert!(seen.dark);
+        seen.sense_alone = true;
+        let said: Vec<String> = (0..DARK_AFTER)
+            .filter_map(|_| observe(&mut seen, &mini(), false, &|| Some(true), &idle))
+            .collect();
+        assert_eq!(said.first().and_then(|l| l.split(' ').nth(2)), news);
+        assert!(seen.link_broken && !seen.dark);
+    }
+}
+
+#[test]
+fn a_machine_says_whether_its_daemon_answers() {
+    let says = |data: Value| daemon_answers(&json!({"data": data}), "slugger");
+    assert_eq!(
+        says(json!({"agent": "Slugger", "daemon_running": true})),
+        Some(true)
+    );
+    assert_eq!(
+        says(json!({"agent": "slugger", "daemon_running": false})),
+        Some(false)
+    );
+    let hung = json!({"agent": "slugger", "daemon_running": true,
+        "daemon_silent": {"pid": 7, "why": "timed out"}});
+    assert_eq!(says(hung), None, "a loaded machine's daemon is slow too");
+    assert_eq!(
+        says(json!({"agent": "butler", "daemon_running": true})),
+        None
+    );
+    assert_eq!(says(json!(null)), None, "a refusal says nothing about it");
 }
 
 #[cfg(unix)]
@@ -218,19 +534,22 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     .unwrap();
     for _ in 1..DARK_AFTER {
         assert!(
-            check(&daemon, &probe, &idle, &no_kvm, &no_doctor)
+            check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor)
                 .unwrap()
                 .is_empty()
         );
     }
     assert_eq!(
-        check(&daemon, &probe, &idle, &no_kvm, &no_doctor).unwrap(),
+        check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap(),
         vec!["a2a Ouroboros dark aris-mac-mini"]
     );
     let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     let task = &tasks[0];
-    assert_eq!(task.title, "Ouroboros on aris-mac-mini is dark");
+    assert_eq!(
+        task.title,
+        "Ouroboros on aris-mac-mini can't be reached from here"
+    );
     assert!(task.one_shot && task.enabled && task.status == "active");
     assert_eq!(
         task.next_run_ms,
@@ -245,7 +564,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     // A daemon that starts again reads what was seen: no second wake while it stays dark.
     let again = Daemon::open(&root).unwrap();
     assert!(
-        check(&again, &probe, &idle, &no_kvm, &no_doctor)
+        check(&again, &probe, &unasked, &idle, &no_kvm, &no_doctor)
             .unwrap()
             .is_empty()
     );
@@ -261,7 +580,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
 
     mini_up.set(true);
     assert_eq!(
-        check(&again, &probe, &idle, &no_kvm, &no_doctor).unwrap(),
+        check(&again, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap(),
         vec!["a2a Ouroboros back aris-mac-mini"]
     );
     let log = std::fs::read_to_string(events_log_path(&root)).unwrap();
@@ -288,7 +607,9 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
         };
         let upgrading = |host: &str| host == "sanctuary" && shipping.get();
         (0..times)
-            .flat_map(|_| check(&daemon, &probe, &upgrading, &no_kvm, &no_doctor).unwrap())
+            .flat_map(|_| {
+                check(&daemon, &probe, &unasked, &upgrading, &no_kvm, &no_doctor).unwrap()
+            })
             .collect()
     };
     let wakes = || {
@@ -311,7 +632,7 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
     assert_eq!(look(2), ["a2a Butler dark sanctuary"]);
     assert_eq!(wakes().len(), 1);
     assert!(
-        wakes()[0].1.contains("has not answered for 7 minutes"),
+        wakes()[0].1.contains("for at least 7 minutes"),
         "{}",
         wakes()[0].1
     );
@@ -331,7 +652,7 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
         .filter(|w| w.0 == "active")
         .collect::<Vec<_>>();
     assert_eq!(live.len(), 1);
-    assert!(live[0].1.contains("has not answered for 30 minutes"));
+    assert!(live[0].1.contains("for at least 30 minutes"));
 }
 
 #[test]
@@ -369,14 +690,19 @@ fn a_peer_whose_senses_outlive_its_daemon_is_dark() {
                     ..peer.clone()
                 })
             };
-            check(&daemon, &probe, &idle, &no_kvm, &no_doctor).unwrap()
+            check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap()
         })
         .collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[0].starts_with("a2a Slugger dark"), "{lines:?}");
     assert!(lines[1].starts_with("a2a Slugger back"), "{lines:?}");
     let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
-    assert!(tasks[0].prompt.contains("its daemon does not"));
+    let text = &tasks[0].prompt;
+    assert!(text.contains("its daemon does not"), "{text}");
+    assert!(
+        text.contains("Your link to it works") && !text.contains("your own side"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -390,6 +716,7 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
         check(
             &daemon,
             &|_: &Peer| Ok(card.clone()),
+            &unasked,
             &idle,
             &no_kvm,
             &no_doctor,
@@ -400,6 +727,7 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
         check(
             &daemon,
             &|_: &Peer| Err("refused".into()),
+            &unasked,
             &idle,
             &no_kvm,
             &no_doctor,
@@ -417,7 +745,10 @@ fn a_dark_peer_behind_a_proxy_is_named_by_its_last_card() {
     }
     assert_eq!(miss(), ["a2a Slugger dark ouroboros-host"]);
     let task = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
-    assert_eq!(task[0].title, "Slugger on ouroboros-host is dark");
+    assert_eq!(
+        task[0].title,
+        "Slugger on ouroboros-host can't be reached from here"
+    );
     assert!(task[0].prompt.contains("`tailscale ping ouroboros-host`"));
     let doctor = report(&daemon, None, &probe_card, &no_kvm).unwrap();
     assert_eq!(doctor["peers"][0]["host"], "ouroboros-host");
@@ -433,6 +764,7 @@ fn a_bundle_without_peers_writes_nothing() {
         check(
             &daemon,
             &|_: &Peer| Err("unused".into()),
+            &unasked,
             &idle,
             &no_kvm,
             &no_doctor
@@ -524,15 +856,23 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
     assert_eq!(report(&off, None, &probe, &no_kvm), None);
     let daemon = a2a_daemon(dir.path(), two_peers());
     for _ in 0..DARK_AFTER {
-        check(&daemon, &probe, &idle, &no_kvm, &no_doctor).unwrap();
+        check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap();
     }
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["dark"], true);
     let fix = got["peers"][0]["fix"].as_str().unwrap();
-    assert_eq!(fix, recovery("aris-mac-mini", None, &no_kvm));
+    assert_eq!(
+        fix,
+        recovery(
+            &peers(daemon.bundle().root())[0],
+            Fault::Unknown,
+            None,
+            &no_kvm
+        )
+    );
     assert_eq!(
         got["peers"][1],
-        json!({"name": "The-Butler", "host": "sanctuary", "dark": false, "elsewhere": null, "fix": null, "error": null,
+        json!({"name": "The-Butler", "host": "sanctuary", "dark": false, "link_broken": false, "elsewhere": null, "fix": null, "error": null,
             "doctor_read_ago_ms": null, "doctor_error": null})
     );
 }
@@ -566,7 +906,7 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
         *answer.borrow_mut() = lines;
         clock.advance(READ_EVERY.as_millis() as u64);
         assert!(
-            check(&daemon, &probe, &idle, &no_kvm, &doctor)
+            check(&daemon, &probe, &unasked, &idle, &no_kvm, &doctor)
                 .unwrap()
                 .is_empty()
         );
@@ -592,7 +932,7 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     assert!(first[0].prompt.contains("has 1 line(s)"));
 
     // Within the half hour it isn't asked again.
-    check(&daemon, &probe, &idle, &no_kvm, &doctor).unwrap();
+    check(&daemon, &probe, &unasked, &idle, &no_kvm, &doctor).unwrap();
     assert_eq!(asked.borrow().len(), 1);
 
     // The same problem, older, wakes nobody; nor does a read that fails, which doctor shows.
@@ -635,7 +975,7 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
     clock.advance(half_hour);
     let now_ms = daemon.clock().now_ms();
     told(daemon.bundle().root(), &["ouroboros"], now_ms).unwrap();
-    check(&daemon, &probe, &idle, &no_kvm, &doctor).unwrap();
+    check(&daemon, &probe, &unasked, &idle, &no_kvm, &doctor).unwrap();
     assert_eq!(asked.borrow().len(), before);
     let got = report(&daemon, None, &probe, &no_kvm).unwrap();
     assert_eq!(got["peers"][0]["doctor_read_ago_ms"], 0);

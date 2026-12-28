@@ -262,6 +262,10 @@ pub(crate) fn build_body_with_limit(
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.input_schema,
+                        // Left out, OpenAI makes optional fields required where it can, and the
+                        // model fills in the ones it doesn't want:
+                        // https://developers.openai.com/api/docs/guides/function-calling#strict-mode
+                        "strict": false,
                     })
                 })
                 .collect(),

@@ -504,19 +504,21 @@ export class NativeVaultReader {
       message: existingId ? "updating a vault item natively" : "creating a vault item natively",
       meta: { email: this.email, update: existingId !== undefined },
     })
+    let keptFields = 0
     const answer = await this.withSession(async (session) => {
       if (!session.userId) throw new NativeVaultUnsupportedError("writes with an access token that names no user")
       const itemKeyString = existing ? stringField(existing, "key") : undefined
       const baseKey = orgKey ?? session.userKey
       const key = itemKeyString ? decryptKey(itemKeyString, baseKey, "item key") : baseKey
       const login = field(existing, "login")
-      const kept = field(existing, "fields")
-      const isKept = (entry: unknown) => !write.fields!.some(({ name }) => name === decryptText(field(entry, "name"), key))
+      const held = field(existing, "fields")
+      const kept = write.fields && Array.isArray(held) ? held.filter((entry) => !write.fields!.some(({ name }) => name === decryptText(field(entry, "name"), key))) : []
+      keptFields = kept.length
       const body: Json = {
         ...(existing ? Object.fromEntries(PRESERVED_CIPHER_FIELDS.map((name) => [name, field(existing, name) ?? null])) : { folderId: null, favorite: false, reprompt: 0, fields: null, passwordHistory: null }),
         ...(write.fields ? {
           fields: [
-            ...(Array.isArray(kept) ? kept.filter(isKept) : []),
+            ...kept,
             ...write.fields.map(({ name, value, hidden }) => ({ type: hidden ? 1 : 0, name: encryptCipherString(name, key), value: encryptCipherString(value, key), linkedId: null })),
           ],
         } : {}),
@@ -543,7 +545,10 @@ export class NativeVaultReader {
       })
     })
     this.cache = null
-    if (!ok(answer)) throw new Error(`vault ${existingId ? "update" : "create"} for ${this.email} failed: HTTP ${answer.status}${serverMessage(answer)}`)
+    if (!ok(answer)) {
+      const failed = `vault ${existingId ? "update" : "create"} for ${this.email} failed`
+      throw tooLong(failed, answer, write, keptFields) ?? new Error(`${failed}: HTTP ${answer.status}${serverMessage(answer)}`)
+    }
     const id = stringField(readJson(answer), "id")
     if (!id) throw new Error(`vault ${existingId ? "update" : "create"} for ${this.email} returned no item id`)
     emitNervesEvent({
@@ -839,11 +844,66 @@ function readJson(response: VaultHttpResponse): Json {
 
 const ok = (response: VaultHttpResponse): boolean => response.status >= 200 && response.status < 300
 
-/** The server's own explanation of a refused request, when it gave one. */
+/** An encrypted value, which a server's explanation could repeat. */
+const CIPHER_STRING = /\d\.[A-Za-z0-9+/=|]{16,}/g
+
+/** The server's own explanation of a refused request, when it gave one: its message, then each field it refused and why. */
 function serverMessage(response: VaultHttpResponse): string {
   const body = readJson(response)
   const message = stringField(field(body, "errorModel"), "message") ?? stringField(body, "message")
-  return message ? ` ${message}` : ""
+  const reasons = refusedFields(body).map(({ path, reason }) => (path ? `${path}: ${reason}` : reason)).filter((reason) => reason !== message)
+  const said = [...(message ? [message] : []), ...reasons].join(" ")
+  return said ? ` ${said.replace(CIPHER_STRING, "[encrypted value]")}` : ""
+}
+
+/** Bitwarden's `validationErrors`: which part of the request it refused, such as `Cipher.Login.Password`, and why. */
+function refusedFields(body: Json): Array<{ path: string; reason: string }> {
+  const refused = field(body, "validationErrors")
+  if (!refused || typeof refused !== "object") return []
+  return Object.entries(refused).flatMap(([path, reasons]) =>
+    (Array.isArray(reasons) ? reasons : [reasons]).filter((reason): reason is string => typeof reason === "string").map((reason) => ({ path, reason })))
+}
+
+/** The most UTF-8 bytes whose type-2 cipher string is at most `limit` characters: see encryptCipherString. */
+export function bytesThatFit(limit: number): number {
+  // "2.", a 16-byte IV and a 32-byte MAC in base64, and two bars take 72 characters; AES-CBC pads by 1 to 16 bytes.
+  const encrypted = Math.floor((limit - 72) / 4) * 3
+  return Math.floor(encrypted / 16) * 16 - 1
+}
+
+/** The server refused a value for its length. The message names the field and both sizes, never the value. */
+export class NativeVaultTooLongError extends Error {
+  readonly bytes: number
+  readonly fits: number
+  readonly oneLine: boolean
+  constructor(where: string, what: string, value: string, readonly secret: boolean, limit: number) {
+    const bytes = Buffer.byteLength(value)
+    const fits = bytesThatFit(limit)
+    super(`${where}: ${what} is too long. It is ${bytes} bytes, and at most ${fits} fit (${limit} characters once encrypted).`)
+    this.name = "NativeVaultTooLongError"
+    this.bytes = bytes
+    this.fits = fits
+    this.oneLine = !/[\r\n]/.test(value)
+  }
+}
+
+/** The value of `write` the server refused as too long, when that is why it refused. `kept` custom fields come before the written ones. */
+function tooLong(where: string, response: VaultHttpResponse, write: NativeLoginWrite, kept: number): NativeVaultTooLongError | null {
+  for (const { path, reason } of refusedFields(readJson(response))) {
+    const limit = Number(/maximum encrypted value length of (\d+)/.exec(reason)?.[1])
+    if (!limit) continue
+    const at = /(?:^|\.)Fields\[(\d+)\]\.Value$/i.exec(path)
+    const custom = at ? write.fields?.[Number(at[1]) - kept] : undefined
+    const values: Record<string, { what: string; value: string | null; secret: boolean }> = {
+      "login.password": { what: "the password", value: write.password, secret: true },
+      notes: { what: "the notes text", value: write.notes, secret: false },
+      "login.username": { what: "the username", value: write.username, secret: false },
+      name: { what: "the item's name", value: write.name, secret: false },
+    }
+    const refused = custom ? { what: `the field "${custom.name}"`, ...custom, secret: custom.hidden } : values[path.toLowerCase().replace(/^ciphers?(?:\[\d+\])?\./, "")]
+    if (refused?.value) return new NativeVaultTooLongError(where, refused.what, refused.value, refused.secret, limit)
+  }
+  return null
 }
 
 const sharedReaders = new Map<string, NativeVaultReader>()

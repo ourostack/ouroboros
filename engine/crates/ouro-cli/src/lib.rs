@@ -13,6 +13,7 @@ mod acp;
 mod auto_update;
 pub mod ax;
 mod backup_cli;
+mod can_answer;
 mod cancel_cli;
 pub mod chat;
 mod doctor_build;
@@ -23,11 +24,14 @@ mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
+mod first_backup;
 mod flight_cli;
+mod hatch;
 mod launchd_check;
 mod mcp_cli;
 mod memory;
 mod memory_cli;
+mod minder;
 mod models_cli;
 mod ouro_update;
 mod peer_board_cli;
@@ -36,6 +40,7 @@ mod restart_cli;
 mod sense_connect;
 mod serve;
 mod serve_v1;
+mod startup;
 mod sync;
 pub mod updater;
 
@@ -57,7 +62,7 @@ use ouro_daemon::nerves::surface_usage::{
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
     SenseSocketServer, SyntheticModel, TrustSource, TurnRequest, build_sense_host,
-    default_sense_socket_path, nerves::imessage_health, read_descriptor, remove_descriptor,
+    default_sense_socket_path, nerves::imessage_health, read_descriptor,
 };
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -65,7 +70,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -268,7 +273,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "up",
         aliases: &[],
-        summary: "Start ouro-daemon on loopback with bearer auth and verify /v1/health. Where a LaunchAgent runs this agent, launchd starts it, unless a flag asks for another setup",
+        summary: "Start the daemon and check its health. Plain up sets up automatic startup on Mac and Linux and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -306,7 +311,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "down",
         aliases: &[],
-        summary: "Stop a running ouro-daemon, write its continuity snapshots and keep it stopped until `up` or, where a LaunchAgent runs it, the next login. To start it again at once, use restart",
+        summary: "Stop the daemon until `up` or its next automatic start at login or boot. To start it again at once, use restart",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -318,7 +323,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "restart",
         aliases: &[],
-        summary: "Restart the daemon and its senses on the binaries and settings now on disk; safe to run from inside the agent, whose running turns go on after it",
+        summary: "Restart the daemon and its senses on the binaries and settings now on disk, or one sense with --sense; safe to run from inside the agent, whose running turns go on after it",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -327,12 +332,62 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             AGENT,
             Flag::str_opt(
+                "sense",
+                "Restart only this sense, such as mail, and leave the daemon and the other senses running",
+            ),
+            Flag::str_opt(
                 "replacing",
                 "Set by the restart this command starts: when the daemon being replaced started",
             ),
         ],
         refusals: &["bundle_unreadable", "restart_failed"],
         example: "ouro-v2 restart --agent me --json",
+    },
+    Command {
+        name: "mind",
+        aliases: &[],
+        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::number(
+                "wait",
+                1,
+                120,
+                "Seconds the daemon has to answer each look, 1 to 120 (default: 30)",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "restart_failed", "unsupported_target"],
+        example: "ouro-v2 mind --agent me --json",
+    },
+    Command {
+        name: "hatch",
+        aliases: &[],
+        summary: "Make somebody their own agent on this computer from a file of answers, test its model account, start it and connect their Telegram; run again after a stop, it carries on from there. The file is JSON with agentName, humanName, helpWith, computer, provider and credentials, and can have manner, model and talk",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[Flag::str_req(
+            "answers",
+            "The answers file; the `set-up-an-agent` skill shows one, and so does the error for a file that isn't there",
+        )],
+        refusals: &[
+            "no_home",
+            "answers_wrong",
+            "other_computer",
+            "computer_cant",
+            "model_not_ready",
+            "bundle_exists",
+            "bundle_not_made",
+            "bundle_unreadable",
+            "hatch_unfinished",
+        ],
+        example: "ouro-v2 hatch --answers ./answers.json --json",
     },
     Command {
         name: "connect-messages",
@@ -948,6 +1003,35 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 mcp list --agent me",
     },
     Command {
+        name: "mcp updates",
+        aliases: &[],
+        summary: "Pin one Friends MCP server to its exact version, or let it follow new releases again, as it does by default. A new release is tried before it replaces the running one",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "server",
+            description: "The server's name, as `ouro-v2 mcp list` shows it",
+            required: true,
+            rest: false,
+            listed_by: Some("mcp list"),
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag {
+                required: true,
+                ..Flag::enum_opt(
+                    "mode",
+                    &["auto", "pinned"],
+                    "auto follows published releases; pinned keeps the version in agent.json",
+                )
+            },
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "mcp_updates_failed"],
+        example: "ouro-v2 mcp updates friends --mode auto --agent me",
+    },
+    Command {
         name: "mcp call",
         aliases: &[],
         summary: "Run one tool on one of the agent's MCP servers and print its answer; a tool that needs the person's approval is refused",
@@ -1547,11 +1631,16 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             });
         };
         if spec.takes_value && value.as_deref().is_none_or(|v| v.is_empty()) {
+            let example = if command.name == "restart" && name == "sense" {
+                "ouro-v2 restart --sense <name>"
+            } else {
+                command.example
+            };
             return Err(Usage {
                 thing: format!("--{name}"),
                 problem: format!("--{name} requires a value"),
-                fix: format!("pass `--{name} <value>`, e.g. `{}`", command.example),
-                valid: vec![command.example.to_string()],
+                fix: format!("pass `--{name} <value>`, e.g. `{example}`"),
+                valid: vec![example.to_string()],
             });
         }
         if !spec.values.is_empty()
@@ -1892,6 +1981,24 @@ fn model_for(
     }
 }
 
+/// Saves the pause where the daemon reads it, for when no daemon answers.
+fn save_pause(daemon: &Daemon, pause: bool) -> Result<(), String> {
+    daemon
+        .set_paused(pause)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Asks a daemon that answers to pause or resume. It gets as long as any quick request, not the
+/// minutes a turn may take.
+fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
+    client
+        .clone()
+        .with_turn_timeout(ControlClient::DEFAULT_READ_TIMEOUT)
+        .action(if pause { "pause" } else { "resume" }, &json!({}))
+        .map(|_| ())
+}
+
 type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
 /// The daemon a bundle's `state/daemon.json` names.
@@ -1909,6 +2016,10 @@ impl Reached {
         let Some(desc) = read_descriptor(root) else {
             return Self::Gone;
         };
+        #[cfg(windows)]
+        if !desc.may_contact(root) {
+            return Self::Gone;
+        }
         let client = ControlClient::from_descriptor(&desc);
         match client.clone().with_read_timeout(wait).health() {
             Ok(_) => Self::Live(desc, client),
@@ -1933,8 +2044,16 @@ impl Reached {
 
 /// Whether the daemon `desc` names is still there. One that is only slow doesn't refuse a
 /// connection; where one is refused, its process id may be another program's by now.
-fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
-    ouro_core::turn::is_os_pid_alive(desc.pid) && !nobody_listens(&desc.addr)
+pub(crate) fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+    !process_exited(desc) && !nobody_listens(&desc.addr)
+}
+
+fn process_exited(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+    #[cfg(windows)]
+    if desc.windows_process.is_some() {
+        return desc.windows_process_gone();
+    }
+    !ouro_core::turn::is_os_pid_alive(desc.pid)
 }
 
 pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
@@ -1993,7 +2112,7 @@ fn wait_for_daemon(
 }
 
 /// Whether `addr` refuses a connection. A daemon that is only slow doesn't.
-fn nobody_listens(addr: &str) -> bool {
+pub(crate) fn nobody_listens(addr: &str) -> bool {
     let Ok(addr) = addr.parse() else {
         return true;
     };
@@ -2272,7 +2391,7 @@ fn refused(outcome: Box<OutcomeBuilder>) -> ExecResult {
 
 /// After a crash another listener can take the port before the old descriptor is replaced.
 fn previous_daemon_exited(root: &Path) -> bool {
-    read_descriptor(root).is_some_and(|desc| !ouro_core::turn::is_os_pid_alive(desc.pid))
+    read_descriptor(root).is_some_and(|desc| process_exited(&desc))
 }
 
 fn starting_status(agent: String) -> ExecResult {
@@ -2290,6 +2409,9 @@ fn starting_status(agent: String) -> ExecResult {
         format!("{TOOL_NAME} status --json"),
         "check whether the daemon is ready",
     ));
+    if let Some(data) = &mut out.data {
+        can_answer::settle(data);
+    }
     ExecResult::Outcome {
         outcome: Box::new(out),
         text,
@@ -2312,6 +2434,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
+    let uses_synthetic = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
+    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    let minded = || {
+        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
+        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
+        let wanted = kept && !uses_synthetic && !has(p, "foreground");
+        if wanted {
+            minder::for_up(&root, &agent)
+        } else {
+            String::new()
+        }
+    };
     // Never a second daemon beside one that is only slow.
     let running = if previous_daemon_exited(&root) {
         None
@@ -2333,11 +2468,30 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             Err(silent) => return *silent,
         }
     };
+    let custom = UP_SETUP.iter().any(|name| has(p, name));
+    let managed = !custom
+        && !has(p, "foreground")
+        && !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|folder| root.parent() == Some(folder.as_path()));
+    let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
+        startup::prepare(&agent, &root, running.is_some())
+    } else {
+        (None, String::new())
+    };
+    let finish = || {
+        let minder = minded();
+        let backup = managed.then(|| first_backup::for_up(&root)).flatten();
+        let said = backup.as_ref().map_or("", |b| b.message.as_str());
+        (format!("{startup_message}{minder}{said}"), backup)
+    };
     if let Some((desc, _)) = running {
+        let (how, backup) = finish();
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "Daemon for `{agent}` is already running at http://{}.",
+                "Daemon for `{agent}` is already running at http://{}.{how}",
                 desc.addr
             ),
         );
@@ -2358,6 +2512,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "url": desc.base_url(),
             "sense_socket": desc.sense_socket,
             "already_running": true,
+            "systemd_unit": systemd_unit,
+            "first_backup": backup,
         }));
         out.next = vec![
             next_step(
@@ -2370,13 +2526,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             ),
         ];
         return ExecResult::Outcome {
-            text: format!("daemon {agent} already running at http://{}", desc.addr),
+            text: format!(
+                "daemon {agent} already running at http://{}{}",
+                desc.addr,
+                after(how.trim_end_matches('.'))
+            ),
             outcome: Box::new(out),
         };
     }
 
-    let uses_synthetic = has(p, "synthetic")
-        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     if has(p, "foreground") {
         let starting = match Startup::begin(&root) {
             Ok(starting) => starting,
@@ -2612,7 +2770,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     // A LaunchAgent has its own arguments, so launchd starts only a daemon nothing else is asked of.
-    let by_launchd = if UP_SETUP.iter().any(|name| has(p, name)) {
+    let by_launchd = if custom || systemd_unit.is_some() {
         Ok(None)
     } else {
         launchd::start(
@@ -2633,7 +2791,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     let launch_agent = by_launchd.ok().flatten();
-    let spawned = if launch_agent.is_some() {
+    let spawned = if launch_agent.is_some() || systemd_unit.is_some() {
         Ok(())
     } else {
         let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
@@ -2670,6 +2828,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
+            let (setup, backup) = finish();
+            let how = format!("{how}{setup}");
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -2692,6 +2852,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
                 "launch_agent": launch_agent,
+                "systemd_unit": systemd_unit,
+                "first_backup": backup,
             }));
             out.next = vec![
                 next_step(
@@ -2982,6 +3144,16 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
+    let systemd_unit = match startup::stop(agent, root) {
+        Ok(unit) => unit,
+        Err(problem) => {
+            let fix = format!(
+                "check `systemctl --user status`, then retry `ouro-v2 down {}`",
+                shortest_name(root)
+            );
+            return refused(Box::new(failure("down", "stop_failed", problem, fix)));
+        }
+    };
     // First, because launchd starts a daemon that only stops again within seconds.
     let unloaded = launchd::stop(
         &launchd::system,
@@ -3001,20 +3173,28 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         }
     };
     // launchd ends the daemon with a signal, which leaves its descriptor in place.
-    let by_launchd = answered && launch_agent.is_some();
-    let stays = launch_agent.as_ref().map_or_else(String::new, |label| {
+    let by_service = answered && (launch_agent.is_some() || systemd_unit.is_some());
+    let stays = if let Some(unit) = &systemd_unit {
+        format!(
+            " systemd ({unit}) won't start it until `{TOOL_NAME} up {}` or its next boot or login.",
+            shortest_name(root)
+        )
+    } else if let Some(label) = &launch_agent {
         format!(
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
             shortest_name(root)
         )
-    });
+    } else {
+        String::new()
+    };
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
-        out.data =
-            Some(json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent}));
+        out.data = Some(
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
+        );
         out.next = vec![next_step(
             format!("{TOOL_NAME} up --bundle {} --json", root.display()),
             "start the daemon",
@@ -3024,10 +3204,24 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             outcome: Box::new(out),
         };
     };
+    #[cfg(windows)]
+    if !desc.belongs_to_bundle(root) {
+        return refused(Box::new(failure(
+            "down",
+            "sense_socket_unconfirmed",
+            format!("kept the daemon record: it doesn't identify this copy of `{agent}`"),
+            format!(
+                "check the original bundle path with `{TOOL_NAME} status --bundle <path>` before stopping it"
+            ),
+        )));
+    }
     let client = ControlClient::from_descriptor(&desc);
+    #[cfg(windows)]
+    let shut_ok = !process_exited(&desc) && client.shutdown().is_ok();
+    #[cfg(not(windows))]
     let shut_ok = client.shutdown().is_ok();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while (shut_ok || !by_launchd) && Instant::now() < deadline && read_descriptor(root).is_some() {
+    while (shut_ok || !by_service) && Instant::now() < deadline && read_descriptor(root).is_some() {
         std::thread::sleep(Duration::from_millis(25));
     }
     // Without its record, nothing could find a daemon that still runs.
@@ -3040,10 +3234,46 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
     }
-    remove_descriptor(root, desc.pid);
+    // A copied record can point to another bundle. Only use the path we can derive here.
+    #[cfg(windows)]
+    if let Some(socket) = desc.sense_socket.as_deref()
+        && read_descriptor(root).as_ref() == Some(&desc)
+    {
+        let expected = default_sense_socket_path(root);
+        if Path::new(socket) != expected
+            || (!ouro_daemon::clear_dead_sense_socket(daemon, &expected)
+                && !matches!(std::fs::symlink_metadata(&expected), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        {
+            return refused(Box::new(failure(
+                "down",
+                "sense_socket_unconfirmed",
+                format!(
+                    "kept the daemon record: cannot confirm and remove `{socket}` for `{agent}`"
+                ),
+                format!(
+                    "check the bundle and socket path before retrying `{TOOL_NAME} down --bundle {}`; for a custom socket, start with the original `--sense-socket` path",
+                    root.display()
+                ),
+            )));
+        }
+    }
+    #[cfg(windows)]
+    if let Err(error) = desc.remove_if_current(root) {
+        return refused(Box::new(failure(
+            "down",
+            "stop_failed",
+            format!("could not remove the daemon record for `{agent}`: {error}"),
+            format!(
+                "check `{TOOL_NAME} status --bundle {}` before retrying",
+                root.display()
+            ),
+        )));
+    }
+    #[cfg(not(windows))]
+    ouro_daemon::remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
-        if shut_ok || by_launchd {
+        if shut_ok || by_service {
             format!(
                 "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.{stays}",
                 desc.pid
@@ -3068,8 +3298,9 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     out.data = Some(json!({
         "agent": agent,
         "pid": desc.pid,
-        "was_running": shut_ok || by_launchd,
+        "was_running": shut_ok || by_service,
         "launch_agent": launch_agent,
+        "systemd_unit": systemd_unit,
     }));
     out.next = vec![next_step(
         format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -3574,12 +3805,19 @@ fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
 
 /// Restarts each agent here that would start from the build in `dir` but still runs another one,
 /// once per agent for its daemon and senses together, and says so in `out` and `text`.
-fn restart_onto(dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+/// `but` is an agent the caller restarts itself.
+fn restart_onto(dir: &Path, but: Option<&Path>, out: &mut OutcomeBuilder, text: &mut String) {
     let home = env_agent_home().or_else(|| user_home_dir().map(|h| h.join("AgentBundles")));
-    restart_in(home, dir, out, text);
+    restart_in(home, dir, but, out, text);
 }
 
-fn restart_in(home: Option<PathBuf>, dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+fn restart_in(
+    home: Option<PathBuf>,
+    dir: &Path,
+    but: Option<&Path>,
+    out: &mut OutcomeBuilder,
+    text: &mut String,
+) {
     let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
     let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
     let Some(commit) = build.filter(|c| !c.is_empty()) else {
@@ -3587,7 +3825,12 @@ fn restart_in(home: Option<PathBuf>, dir: &Path, out: &mut OutcomeBuilder, text:
     };
     let bundles = home.and_then(|h| std::fs::read_dir(h).ok());
     let mut receipts = Vec::new();
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let but = but.and_then(real);
     for root in bundles.into_iter().flatten().flatten().map(|e| e.path()) {
+        if but.is_some() && real(&root) == but {
+            continue;
+        }
         let answer = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
             Reached::Gone => continue,
             Reached::Silent(desc, why) => Err((desc.agent, why)),
@@ -3693,7 +3936,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
                 checked: true, holds: Some(true),
                 how: "verified each staged binary's SHA-256 and build record, rechecked the inputs, confirmed origin/main contains the commit, then installed the set".into(),
             };
-            restart_onto(Path::new(dir), &mut out, &mut text);
+            restart_onto(Path::new(dir), None, &mut out, &mut text);
             (out, text)
         }
         Err(problem) => {
@@ -3739,15 +3982,19 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-/// How long a starting daemon waits for Node and its Desk.
-const DESK_AT_START: Duration = Duration::from_secs(10);
-/// How long `up` waits for the daemon it started: those, then 15 seconds to start.
-const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
+/// 10 s: Copilot 2026-12-27, keep the old wait for Node, which only runs servers; derived.
+const NODE_AT_START: Duration = Duration::from_secs(10);
+/// 60 s: Copilot 2026-12-27, give a cold `up` the same deadline as a restart; derived.
+const UP_ANSWERS: Duration = restart_cli::COMES_BACK;
+/// 45 s: Copilot 2026-12-27, reserve the usual 15 seconds for the rest of startup; derived.
+const DESK_AT_START: Duration = UP_ANSWERS.saturating_sub(Duration::from_secs(15));
 
 /// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's
-/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon starts. The daemon starts without
-/// them when that takes longer than `limit` or fails. Node is tried until it comes, and the servers
-/// that wait for it then start; Desk's own servers get it if it isn't there when they start.
+/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon
+/// starts, so its first turn has their skills. The daemon starts without them when that takes longer
+/// than `limit` or fails: an agent on a slow line still answers, and gets the skills once they come.
+/// Node is tried until it comes, and the servers that wait for it then start; Desk's own servers get
+/// it if it isn't there when they start.
 fn prepare_desk(daemon: &Daemon, limit: Duration) {
     /// As long as a voice note's or a video's tools wait (`MediaPolicy::set_up_retry`).
     const TRY_AGAIN: Duration = Duration::from_secs(60);
@@ -3755,8 +4002,9 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) {
     let agent = &daemon.bundle().agent;
     let (desk, plugins) = (agent.desk, agent.plugins.clone());
     let own = daemon.bundle().root().join("desk");
-    let (done, fetched) = std::sync::mpsc::channel();
-    let node_done = done.clone();
+    let (node_done, node) = mpsc::channel();
+    let (done, fetched) = mpsc::channel();
+    let start = Instant::now();
     std::thread::spawn(move || {
         let tools = ouro_core::tools::Tools::of_this_computer();
         while tools.can_get("node") {
@@ -3771,32 +4019,65 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) {
         let _ = node_done.send(Ok(()));
     });
     std::thread::spawn(move || {
-        let _ = done.send(home.map_or(Ok(()), |home| {
-            use ouro_daemon::hands::desk;
-            if desk {
-                std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
-            }
-            desk::fetch(&home, desk, &plugins)
-        }));
+        let Some(home) = home else {
+            let _ = done.send(Ok(()));
+            return;
+        };
+        if desk && let Err(e) = std::fs::create_dir_all(&own) {
+            let _ = done.send(Err(format!("{}: {e}", own.display())));
+            return;
+        }
+        ouro_daemon::hands::desk::fetch(&home, desk, &plugins, |result| {
+            let _ = done.send(result);
+        });
     });
-    let until = Instant::now() + limit;
-    // Node and Desk, whichever comes first.
-    let both =
-        [(); 2].map(|()| fetched.recv_timeout(until.saturating_duration_since(Instant::now())));
-    let why = both.into_iter().find_map(|got| match got {
-        Ok(got) => got.err(),
-        Err(_) => Some("the download is slow and goes on in the background".into()),
-    });
-    let Some(why) = why else { return };
-    daemon.telemetry_sink().emit(
-        ouro_core::telemetry::TelemetryEvent::new(
-            "daemon",
-            "desk_not_ready",
-            ouro_core::telemetry::Level::Warn,
-            daemon.clock().now_ms(),
-        )
-        .attr("error", why),
+    use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
+    let log = RedactingSink::new(
+        EchoSink::stderr(daemon.telemetry_sink(), Level::Warn),
+        daemon.redactor(),
     );
+    finish_desk(node, fetched, start, limit, |why| {
+        log.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "desk_not_ready",
+                Level::Warn,
+                daemon.clock().now_ms(),
+            )
+            .attr("error", why),
+        );
+    });
+}
+
+/// Waits for Node a little, and for Desk and the plugins up to `limit`. `warn` hears of each that
+/// didn't come.
+fn finish_desk(
+    node: mpsc::Receiver<Result<(), String>>,
+    fetched: mpsc::Receiver<Result<(), String>>,
+    start: Instant,
+    limit: Duration,
+    mut warn: impl FnMut(String),
+) {
+    match node.recv_timeout(NODE_AT_START.min(limit).saturating_sub(start.elapsed())) {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => warn(why),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn("Node is still downloading in the background".into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn("Node setup stopped without reporting a result".into());
+        }
+    }
+    match fetched.recv_timeout(limit.saturating_sub(start.elapsed())) {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => warn(why),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn("the download is slow and goes on in the background".into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn("Desk and plugin setup stopped without reporting a result".into());
+        }
+    }
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
@@ -4341,7 +4622,7 @@ fn execute(
                 out.data = Some(rep.to_json());
                 let dir = opts.install_dir.clone();
                 if let Some(dir) = dir.or_else(|| updater::default_install_dir().ok()) {
-                    restart_onto(&dir, &mut out, &mut text);
+                    restart_onto(&dir, None, &mut out, &mut text);
                 }
                 ExecResult::Outcome {
                     outcome: Box::new(out),
@@ -4385,7 +4666,7 @@ fn execute(
                     ),
                     "confirm the installed binary version",
                 )];
-                restart_onto(&ins.install_dir, &mut out, &mut text);
+                restart_onto(&ins.install_dir, None, &mut out, &mut text);
                 ExecResult::Outcome {
                     outcome: Box::new(out),
                     text,
@@ -4433,6 +4714,14 @@ fn execute(
         });
     }
 
+    if p.command == "restart" && has(p, "sense") && has(p, "replacing") {
+        return Err(Usage {
+            thing: "--sense".into(),
+            problem: "`--sense` can't be combined with `--replacing`".into(),
+            fix: "leave out `--replacing` to restart only one sense".into(),
+            valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
     if p.command == "doctor"
         && flag(p, "sense").is_some()
         && let Some(other) = ["all", "fix", "tell"].into_iter().find(|o| has(p, o))
@@ -4473,6 +4762,11 @@ fn execute(
         return Ok(connect_messages());
     }
 
+    // The agent isn't there yet: the answers say which one to make.
+    if p.command == "hatch" {
+        return Ok(hatch::run(p));
+    }
+
     let bundle_dir = match resolve_bundle_dir(p) {
         Ok(dir) => dir,
         Err(Ok(o)) => {
@@ -4485,6 +4779,10 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
+    // Before the bundle is opened: a frozen daemon may hold its database.
+    if p.command == "mind" {
+        return Ok(minder::command(&bundle_dir, flag(p, "wait")));
+    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
@@ -4543,7 +4841,7 @@ fn execute_for_bundle(
             if let Reached::Live(desc, client) = &reached {
                 match live_status(&client.clone().with_read_timeout(SOON)) {
                     Ok(status) if status["ready"].is_boolean() && status["agent"] == agent => {
-                        answer = Some(Ok((status, true)));
+                        answer = Some(Ok(status));
                     }
                     Ok(_) => {
                         answer = Some(Err(DaemonError::ControlApi(
@@ -4559,57 +4857,56 @@ fn execute_for_bundle(
                     Err(_) => reached = Reached::Gone,
                 }
             }
-            let silent = match &reached {
-                Reached::Silent(desc, why) => Some((desc.pid, why.clone())),
-                _ => None,
-            };
-            let live = reached.live();
-            let fetched = answer.unwrap_or_else(|| daemon.status().map(|v| (v, false)));
-            match fetched {
-                Ok((mut data, daemon_running)) => {
+            match answer.unwrap_or_else(|| daemon.status()) {
+                Ok(mut data) => {
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
-                    let healing = imessage_health::self_healing_scorecard(
-                        &daemon,
-                        daemon_running.then_some(&data),
-                    );
+                    let live = matches!(reached, Reached::Live(..));
+                    let healing =
+                        imessage_health::self_healing_scorecard(&daemon, live.then_some(&data));
                     if let Some(obj) = data.as_object_mut() {
-                        let running = daemon_running || silent.is_some();
-                        obj.insert("daemon_running".into(), json!(running));
-                        if let Some((pid, why)) = &silent {
-                            obj.insert("ready".into(), json!(false));
-                            obj.insert("status".into(), json!("not_answering"));
-                            obj.insert("daemon_silent".into(), json!({"pid": pid, "why": why}));
+                        let running = match &reached {
+                            Reached::Live(desc, _) => {
+                                obj.insert("daemon_addr".into(), json!(desc.addr));
+                                Some(desc)
+                            }
+                            Reached::Silent(desc, why) => {
+                                obj.insert("ready".into(), json!(false));
+                                obj.insert("status".into(), json!("not_answering"));
+                                obj.insert(
+                                    "daemon_silent".into(),
+                                    json!({"pid": desc.pid, "why": why}),
+                                );
+                                Some(desc)
+                            }
+                            Reached::Gone => None,
+                        };
+                        obj.insert("daemon_running".into(), json!(running.is_some()));
+                        if let Some(sock) = running.and_then(|desc| desc.sense_socket.as_ref()) {
+                            obj.entry("sense_socket").or_insert_with(|| json!(sock));
                         }
                         obj.insert("self_healing".into(), healing.to_json());
                         obj.insert(
                             "lanes".into(),
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
                         );
-                        if let Some((desc, _)) = &live {
-                            obj.insert("daemon_addr".into(), json!(desc.addr));
-                            if let Some(sock) = &desc.sense_socket {
-                                obj.entry("sense_socket".to_string())
-                                    .or_insert_with(|| json!(sock));
-                            }
-                        }
                     }
                     let ready = data["ready"] == json!(true);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
                         if ready { "ready" } else { "not ready" },
-                        match (&live, &silent) {
-                            (Some((desc, _)), _) => format!(" (daemon up at {})", desc.addr),
-                            (None, Some((pid, _))) =>
-                                format!(" (daemon running, pid {pid}, not answering)"),
-                            (None, None) => String::new(),
+                        match &reached {
+                            Reached::Live(desc, _) => format!(" (daemon up at {})", desc.addr),
+                            Reached::Silent(desc, _) =>
+                                format!(" (daemon running, pid {}, not answering)", desc.pid),
+                            Reached::Gone => String::new(),
                         }
                     );
                     let mut lines = vec![headline.clone()];
-                    if daemon_running {
+                    if live {
                         let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(
                             "  build: {}",
@@ -4623,6 +4920,13 @@ fn execute_for_bundle(
                             lines.push(format!("    Fix: {fix}"));
                         }
                         data["build"] = build;
+                    }
+                    can_answer::settle(&mut data);
+                    let mut headline = headline;
+                    if let Some(why) = can_answer::signed_out_line(daemon.bundle().root(), &data) {
+                        headline = headline.replacen(": ready", ": can't answer new messages", 1);
+                        lines[0].clone_from(&headline);
+                        lines.insert(1, why);
                     }
                     for view in &lanes {
                         lines.push(format!(
@@ -4925,7 +5229,7 @@ fn execute_for_bundle(
             }));
             declared.extend(
                 daemon
-                    .prompt_sections()
+                    .prompt_sections(Trust::Family)
                     .into_iter()
                     .map(|(name, _)| Surface {
                         kind: "prompt".into(),
@@ -5272,19 +5576,32 @@ fn execute_for_bundle(
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }
-            let reached = Reached::look(daemon.bundle().root(), SOON);
-            let silent = matches!(reached, Reached::Silent(..));
-            let live = reached.live();
-            if has(p, "pause") || has(p, "resume") {
-                let want_pause = has(p, "pause");
-                let op_res = match &live {
-                    Some((_, client)) => client
-                        .action(if want_pause { "pause" } else { "resume" }, &json!({}))
-                        .map(|_| ()),
-                    None => daemon
-                        .set_paused(want_pause)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
+            let root = daemon.bundle().root();
+            let want = if has(p, "pause") {
+                Some(true)
+            } else if has(p, "resume") {
+                Some(false)
+            } else {
+                None
+            };
+            let mut reached = Reached::look(root, SOON);
+            if let Some(pause) = want {
+                let asked = match &reached {
+                    Reached::Live(_, client) => Some(ask_to_pause(client, pause)),
+                    _ => None,
+                };
+                let op_res = match asked {
+                    Some(Ok(())) => Ok(()),
+                    // It may have stopped answering since it was looked for, or only its answer
+                    // was lost. Asking twice does no more than asking once.
+                    Some(Err(_)) => {
+                        reached = Reached::look(root, SOON);
+                        match &reached {
+                            Reached::Live(_, client) => ask_to_pause(client, pause),
+                            _ => save_pause(&daemon, pause),
+                        }
+                    }
+                    None => save_pause(&daemon, pause),
                 };
                 if let Err(msg) = op_res {
                     let o = OutcomeBuilder::failed(
@@ -5311,12 +5628,17 @@ fn execute_for_bundle(
                     });
                 }
             }
-            let data = match &live {
-                Some((_, client)) => client
-                    .senses()
-                    .unwrap_or_else(|_| daemon.senses_snapshot(None)),
-                None => daemon.senses_snapshot(None),
+            let told = matches!(reached, Reached::Live(..));
+            let seen = match &reached {
+                Reached::Live(_, client) => client.senses().ok(),
+                _ => None,
             };
+            if told && seen.is_none() {
+                reached = Reached::look(root, SOON);
+            }
+            let silent = matches!(reached, Reached::Silent(..));
+            let asked = seen.is_some();
+            let data = seen.unwrap_or_else(|| daemon.senses_snapshot(None));
             let paused = data["paused"] == json!(true);
             let mut text = format!(
                 "{}; the notices it sends are {}",
@@ -5328,6 +5650,18 @@ fn execute_for_bundle(
                     "; the daemon is running but not answering, so which are connected isn't known",
                 );
             }
+            // Messages owed to a conversation go out when the daemon hears of a resume, or when
+            // their sense next reconnects.
+            let unheard = want.filter(|_| silent && !told);
+            match unheard {
+                Some(true) => text.push_str(
+                    ". The pause is saved, but the daemon hasn't confirmed it. It reads the setting before each notice",
+                ),
+                Some(false) => text.push_str(
+                    ". The resume is saved, but the daemon hasn't confirmed it. Some messages the pause held back may wait until it does",
+                ),
+                None => {}
+            }
             let mut out = OutcomeBuilder::done("senses", &text);
             out.target = Some(AxRef {
                 kind: "agent".into(),
@@ -5335,17 +5669,52 @@ fn execute_for_bundle(
                 name: None,
             });
             out.data = Some(data);
-            out.next = vec![next_step(
-                format!(
-                    "{TOOL_NAME} senses {} --json",
-                    if paused { "--resume" } else { "--pause" }
-                ),
-                if paused {
-                    "resume outbound notices"
-                } else {
-                    "pause outbound notices without calling a model"
-                },
-            )];
+            let holds = want.is_none_or(|pause| pause == paused);
+            let how = if asked {
+                Some("asked the running daemon")
+            } else if told && want.is_some() {
+                Some("the running daemon made the change")
+            } else if matches!(reached, Reached::Gone) {
+                Some(
+                    "read the setting saved in state/ouro.db, which the daemon reads when it starts; none is running",
+                )
+            } else {
+                None
+            };
+            out.postcondition = Postcondition {
+                checked: how.is_some(),
+                holds: how.map(|_| holds),
+                how: how
+                    .unwrap_or(
+                        "read the setting saved in state/ouro.db; the running daemon didn't answer",
+                    )
+                    .into(),
+            };
+            if unheard.is_some() || !holds {
+                out.state = OutcomeState::Uncertain;
+            }
+            out.next = vec![if let Some(pause) = unheard {
+                next_step(
+                    format!(
+                        "{TOOL_NAME} senses --bundle {} {} --json",
+                        root.display(),
+                        if pause { "--pause" } else { "--resume" }
+                    ),
+                    "ask again once the daemon answers, so it confirms this",
+                )
+            } else {
+                next_step(
+                    format!(
+                        "{TOOL_NAME} senses {} --json",
+                        if paused { "--resume" } else { "--pause" }
+                    ),
+                    if paused {
+                        "resume outbound notices"
+                    } else {
+                        "pause outbound notices without calling a model"
+                    },
+                )
+            }];
             ExecResult::Outcome {
                 outcome: Box::new(out),
                 text,
@@ -5656,6 +6025,7 @@ fn execute_for_bundle(
         "obligations" => memory_cli::obligations(p, &daemon, &agent)?,
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
         "mcp list" => mcp_cli::list(&daemon, &agent),
+        "mcp updates" => mcp_cli::updates(p, &daemon, &agent),
         "mcp call" => mcp_cli::call(p, &daemon),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
@@ -6294,9 +6664,16 @@ fn record_cli_use(p: &Parsed, exit: i32) {
     if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {
         let _ = resolve_bundle_dir(p);
     }
-    let Some(desc) = p.bundle.get().and_then(|dir| read_descriptor(dir)) else {
+    let Some(root) = p.bundle.get() else {
         return;
     };
+    let Some(desc) = read_descriptor(root) else {
+        return;
+    };
+    #[cfg(windows)]
+    if !desc.may_contact(root) || (p.command == "down" && !desc.belongs_to_bundle(root)) {
+        return;
+    }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
     let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
     let _ = client.record_use(
@@ -6311,6 +6688,56 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_does_not_stand_in_for_desk_and_a_slow_desk_does_not_stop_the_daemon() {
+        let (node_done, node) = mpsc::channel();
+        let (_held, fetched) = mpsc::channel();
+        node_done.send(Err("Node unavailable".into())).unwrap();
+        node_done.send(Ok(())).unwrap();
+        let mut warnings = Vec::new();
+        finish_desk(node, fetched, Instant::now(), Duration::ZERO, |why| {
+            warnings.push(why);
+        });
+        assert_eq!(warnings[0], "Node unavailable");
+        assert!(warnings[1].contains("in the background"), "{warnings:?}");
+    }
+
+    #[test]
+    fn lost_setup_workers_are_not_reported_as_a_successful_fetch() {
+        let (_, node) = mpsc::channel();
+        let (_, fetched) = mpsc::channel();
+        let mut warnings = Vec::new();
+        finish_desk(node, fetched, Instant::now(), DESK_AT_START, |why| {
+            warnings.push(why);
+        });
+        assert!(warnings[0].contains("Node setup stopped"));
+        assert!(warnings[1].contains("Desk and plugin setup stopped"));
+    }
+
+    #[test]
+    fn desk_can_arrive_after_nodes_deadline_and_a_finished_failure_allows_offline_work() {
+        for result in [Ok(()), Err("offline".to_string())] {
+            let (_held, node) = mpsc::channel();
+            let (done, fetched) = mpsc::channel();
+            let mut warnings = Vec::new();
+            let start = Instant::now() - NODE_AT_START;
+            finish_desk(node, fetched, start, DESK_AT_START, |why| {
+                // Sent only once Desk is being waited for: Node's limit, Desk's too before
+                // #3787, is over by then.
+                if warnings.is_empty() {
+                    let (done, result) = (done.clone(), result.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        done.send(result).unwrap();
+                    });
+                }
+                warnings.push(why);
+            });
+            assert!(warnings[0].contains("Node"));
+            assert_eq!(warnings.get(1), result.as_ref().err());
+        }
+    }
 
     #[test]
     fn an_update_names_an_agent_whose_daemon_did_not_answer() {
@@ -6335,6 +6762,7 @@ mod tests {
         restart_in(
             Some(dir.path().join("agents")),
             dir.path(),
+            None,
             &mut out,
             &mut text,
         );
@@ -6423,7 +6851,7 @@ mod tests {
                         &d.redactor(),
                     )
                 },
-                &|_, _| Err("offline fixture".into()),
+                &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
             )
         }
 

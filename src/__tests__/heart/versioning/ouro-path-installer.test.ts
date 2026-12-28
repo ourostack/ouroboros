@@ -1,6 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest"
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest"
+import * as fs from "fs"
+import * as os from "os"
 import * as path from "path"
-import { installOuroCommand, diagnoseOuroPath, type OuroPathInstallerDeps } from "../../../heart/versioning/ouro-path-installer"
+import { installOuroCommand, diagnoseOuroPath, refreshInstalledLauncher, type OuroPathInstallerDeps } from "../../../heart/versioning/ouro-path-installer"
 import { OURO_RECOVERY_LAUNCHER_SCRIPT, OURO_WRAPPER_SCRIPT } from "../../../heart/versioning/ouro-recovery-launcher"
 import { emitNervesEvent } from "../../../nerves/runtime"
 
@@ -760,5 +762,53 @@ describe("installOuroCommand — versioned CLI layout", () => {
     expect(written["/home/test/.local/bin/ouro"]).toContain("ouro-launcher.js")
     // Modern path was NOT rewritten
     expect(written["/home/test/.ouro-cli/bin/ouro"]).toBeUndefined()
+  })
+})
+
+describe("refreshInstalledLauncher", () => {
+  const OLD = "#!/usr/bin/env node\n// an older release's launcher\n"
+  let homeDir: string
+  let runningFrom: string
+  let launcher: string
+
+  beforeEach(() => {
+    vi.mocked(emitNervesEvent).mockClear()
+    homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-launcher-refresh-"))
+    runningFrom = path.join(homeDir, ".ouro-cli", "versions", "2.0.0", "dist")
+    launcher = path.join(homeDir, ".ouro-cli", "bin", "ouro-launcher.js")
+    fs.mkdirSync(runningFrom, { recursive: true })
+    fs.mkdirSync(path.dirname(launcher), { recursive: true })
+  })
+  afterEach(() => { fs.rmSync(homeDir, { recursive: true, force: true }) })
+
+  it("puts the running version's launcher where an update left an older one", () => {
+    fs.writeFileSync(launcher, OLD, { mode: 0o755 })
+
+    expect(refreshInstalledLauncher({ homeDir, runningFrom })).toBe(true)
+    expect(fs.readFileSync(launcher, "utf8")).toBe(OURO_RECOVERY_LAUNCHER_SCRIPT)
+    expect(fs.readdirSync(path.dirname(launcher))).toEqual(["ouro-launcher.js"])
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "daemon.ouro_launcher_refreshed" }))
+
+    expect(refreshInstalledLauncher({ homeDir, runningFrom })).toBe(false)
+  })
+
+  it("leaves the launcher alone for a daemon that runs from anywhere else, and makes none where there is none", () => {
+    expect(refreshInstalledLauncher({ homeDir, runningFrom })).toBe(false)
+    expect(fs.existsSync(launcher)).toBe(false)
+
+    fs.writeFileSync(launcher, OLD)
+    expect(refreshInstalledLauncher({ homeDir, runningFrom: homeDir })).toBe(false)
+    expect(fs.readFileSync(launcher, "utf8")).toBe(OLD)
+  })
+
+  it("keeps the old launcher and says so when it cannot write the new one", () => {
+    fs.writeFileSync(launcher, OLD)
+    // Something in the way of the new file fails the write on every platform, for root too.
+    fs.mkdirSync(`${launcher}.next-${process.pid}`)
+    fs.writeFileSync(path.join(`${launcher}.next-${process.pid}`, "x"), "")
+
+    expect(refreshInstalledLauncher({ homeDir, runningFrom })).toBe(false)
+    expect(fs.readFileSync(launcher, "utf8")).toBe(OLD)
+    expect(emitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ level: "warn", event: "daemon.ouro_launcher_refresh_failed" }))
   })
 })

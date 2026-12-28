@@ -2,6 +2,7 @@
 //! WebP files (up to 5 MiB) directly into the conversation as `ContentBlock::Media` pixels.
 
 use crate::fs::{Access, Place, reach};
+use crate::plain::{self, How};
 use ouro_core::{
     ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
 };
@@ -37,12 +38,13 @@ impl VisionTools {
 
         let claimed_mime = match input.get("mime_type") {
             None | Some(Value::Null) => None,
+            // Some models fill every field, so a blank one says nothing about the image.
+            Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(v) => {
                 let raw = v
                     .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "`mime_type` must be a non-empty string".to_string())?
+                    .ok_or_else(|| "`mime_type` must be a string".to_string())?
+                    .trim()
                     .to_ascii_lowercase();
                 if !is_supported_mime(&raw) {
                     return Err(format!(
@@ -53,11 +55,7 @@ impl VisionTools {
             }
         };
 
-        let root = self
-            .place
-            .root
-            .canonicalize()
-            .map_err(|e| format!("workspace root is unavailable: {e}"))?;
+        let root = self.place.root(ctx.trust)?;
         let path = reach(&self.place, requested, ctx, Access::Read)?;
 
         let meta =
@@ -76,8 +74,8 @@ impl VisionTools {
         }
 
         let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        let file =
-            std::fs::File::open(&path).map_err(|e| format!("cannot open `{requested}`: {e}"))?;
+        let file = plain::open(&path, ctx.trust, How::Read)
+            .map_err(|e| format!("cannot open `{requested}`: {e}"))?;
         file.take(MAX_IMAGE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read `{requested}`: {e}"))?;

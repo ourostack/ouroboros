@@ -876,6 +876,33 @@ describe("private-runtime-worker", () => {
   // ── lastRun runtime-state tests ───────────────────────────────────
 
   describe("lastRun update after habit turn", () => {
+    it("leaves a habit that a stop cut off, and one still queued, due", async () => {
+      const stop = new AbortController()
+      let stopped!: (result: unknown) => void
+      const runTurn = vi.fn(() => new Promise((resolve) => { stopped = resolve }))
+      const worker = createPrivateRuntimeWorker(runTurn, undefined, undefined, stop.signal)
+      const running = worker.run("habit", undefined, "daily-reflection")
+      const queued = worker.run("habit", undefined, "heartbeat")
+      const both = Promise.allSettled([running, queued])
+      await vi.waitFor(() => expect(runTurn).toHaveBeenCalledOnce())
+      stop.abort(new Error("stopping"))
+      stopped({ turnOutcome: "aborted" })
+      expect((await both).map((one) => one.status)).toEqual(["rejected", "rejected"])
+      expect(runTurn).toHaveBeenCalledOnce()
+      expect(mockRecordHabitRun).not.toHaveBeenCalled()
+    })
+
+    it("records a habit that ended by itself during a stop, and starts nothing after it", async () => {
+      const stop = new AbortController()
+      const runTurn = vi.fn(async () => { stop.abort(new Error("stopping")); return { turnOutcome: "settled" } })
+      const worker = createPrivateRuntimeWorker(runTurn, undefined, undefined, stop.signal)
+      const both = await Promise.allSettled([worker.run("habit", undefined, "daily-reflection"), worker.run("habit", undefined, "heartbeat")])
+      expect(both.map((one) => one.status)).toEqual(["fulfilled", "rejected"])
+      expect(runTurn).toHaveBeenCalledOnce()
+      expect(mockRecordHabitRun).toHaveBeenCalledOnce()
+      expect(mockRecordHabitRun.mock.calls[0]?.[1]).toBe("daily-reflection")
+    })
+
     it("records habit lastRun in runtime state after a habit turn", async () => {
       const runTurn = vi.fn().mockResolvedValue(undefined)
       const worker = createPrivateRuntimeWorker(runTurn)

@@ -847,13 +847,14 @@ export function isDaemonTimeoutError(error: unknown): boolean {
 
 export function formatMcpResponse(command: McpListCliCommand | McpCallCliCommand, response: DaemonResponse): string {
   if (command.kind === "mcp.list") {
-    const allTools = response.data as Array<{ server: string; tools: Array<{ name: string; description: string }> }> | undefined
+    const allTools = response.data as Array<{ server: string; tools: Array<{ name: string; description: string }>; missing?: { state: "starting" | "failed"; reason: string } }> | undefined
     if (!allTools || allTools.length === 0) {
       return response.message ?? "no tools available from connected MCP servers"
     }
     const lines: string[] = []
     for (const entry of allTools) {
       lines.push(`[${entry.server}]`)
+      if (entry.missing) lines.push(`  not up: ${entry.missing.reason}${entry.missing.state === "starting" ? "; it's being started again" : ""}`)
       for (const tool of entry.tools) {
         lines.push(`  ${tool.name}: ${tool.description}`)
       }

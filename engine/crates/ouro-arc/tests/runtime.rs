@@ -343,6 +343,7 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     other.retry_with_same_key(key, 3).unwrap();
     assert!(store.retry_planned_attempt(key, generation, 4).is_err());
     assert!(!store.expire_attempt(key, generation, 4).unwrap());
+    assert!(store.record_attempt_refusal(key, generation, 4).is_err());
     assert!(
         store
             .record_attempt_receipt(key, generation, &late, 4)
@@ -353,6 +354,11 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
         SideEffectStatus::Attempted
     );
     assert!(other.expire_attempt(key, generation + 1, 5).unwrap());
+    assert!(
+        store
+            .record_attempt_refusal(key, generation + 1, 6)
+            .is_err()
+    );
     assert!(
         store
             .record_attempt_receipt(key, generation + 1, &late, 6)
@@ -856,6 +862,20 @@ fn control_flags_persist() {
     assert!(s.flag("paused").unwrap());
     s.set_flag("paused", false, 6).unwrap();
     assert!(!s.flag("paused").unwrap());
+}
+
+#[test]
+fn delayed_flags_keep_request_order_across_connections() {
+    let b = bundle();
+    let daemon = store_in(b.path());
+    let cli = store_in(b.path());
+    assert!(daemon.set_flag_if_newer("paused", true, 10).unwrap());
+    cli.set_flag("paused", false, 20).unwrap();
+    assert!(!daemon.set_flag_if_newer("paused", true, 15).unwrap());
+    assert!(!daemon.set_flag_if_newer("paused", true, 20).unwrap());
+    assert!(!cli.flag("paused").unwrap());
+    assert!(daemon.set_flag_if_newer("paused", true, 21).unwrap());
+    assert!(cli.flag("paused").unwrap());
 }
 
 #[test]

@@ -375,6 +375,30 @@ fn a_file_that_cannot_be_read_stops_the_send_before_anything_goes_out() {
 }
 
 #[test]
+fn a_file_refused_at_the_end_of_a_stream_does_not_hide_the_words_that_went() {
+    let bb = BlueBubbles::start();
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    let gone = dir.path().join("gone.png");
+    let handler = bb.handler();
+    let stream = |kind, key: &str, files: &[(&str, &Path)]| {
+        let mut p = message_with(key, "Here it is", files);
+        p.kind = kind;
+        p.stream_id = Some("s".into());
+        handler.outbound(p)
+    };
+    stream(OutboundKind::StreamStart, "k-open", &[]).unwrap();
+    bb.uploads.lock().unwrap().push_back(500);
+    for (key, file) in [("k-gone", &gone), ("k-refused", &photo)] {
+        let err = stream(OutboundKind::StreamFinal, key, &[("a.png", file)]).unwrap_err();
+        assert_eq!(err.data, Some(json!({"partial": true})), "{err:?}");
+        assert!(!err.message.contains("nothing was sent"), "{err:?}");
+        assert!(err.message.contains("already sent"), "{err:?}");
+    }
+}
+
+#[test]
 fn an_upload_error_without_a_matching_rejection_does_not_release_another_post() {
     for status in [502, 503] {
         let bb = BlueBubbles::start();
@@ -405,8 +429,16 @@ fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
     let message = message_with("k-retry", "both", &[("a.png", &a), ("b.png", &b)]);
 
     bb.uploads.lock().unwrap().extend([200, 500]);
-    assert!(handler.outbound(message.clone()).is_err());
+    let mixed = handler.outbound(message.clone()).unwrap_err();
+    assert!(mixed.message.contains("Accepted: file 1. Not sent: file 2"));
+    assert_eq!(mixed.data.unwrap()["partial"], true);
     assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 1));
+    // A receipt check, unlike crash recovery, cannot retry the refused file or start the caption.
+    let before = bb.calls().len();
+    let partial = handler.outbound_receipt(message.clone()).unwrap_err();
+    assert_eq!(partial.code, code::UNCONFIRMED);
+    assert!(partial.message.contains("Accepted: file 1"));
+    assert_eq!(bb.calls().len(), before);
     assert!(
         !bb.calls()
             .iter()

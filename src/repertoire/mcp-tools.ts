@@ -90,7 +90,7 @@ export function mcpToolsAsDefinitions(view: McpTurnView): ToolDefinition[] {
   if (!view) return []
 
   return view.entries.flatMap((entry) => {
-    if (entry.declared) warnUnservedDeclarations(entry)
+    if (entry.declared && !entry.missing) warnUnservedDeclarations(entry)
     return entry.tools.flatMap((tool): ToolDefinition[] => {
       const served = mcpToolSchema(entry, tool)
       // The bundle's own declaration, when it has one: the model sees the declared description, parameters and card.

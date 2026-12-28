@@ -71,3 +71,48 @@ it.each([new Error("failed startup"), "primitive failure"])("reports real startu
   await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
   expect(boot.log).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.entry_error" }))
 })
+
+it("tells the daemon why it failed, and exits only once that is sent", async () => {
+  boot.start.mockRejectedValue(new Error("no owner on record"))
+  vi.spyOn(console, "error").mockImplementation(() => undefined)
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+  const { send, connected } = process
+  const sent = vi.fn()
+  try {
+    Object.assign(process, { send: sent, connected: true })
+    await import("../../senses/telegram-entry")
+    await vi.waitFor(() => expect(sent).toHaveBeenCalledWith({ type: "ouro.exitReason", reason: "no owner on record" }, undefined, undefined, expect.any(Function)))
+    expect(exit).not.toHaveBeenCalled()
+    sent.mock.calls[0]![3]()
+    expect(exit).toHaveBeenCalledWith(1)
+  } finally {
+    Object.assign(process, { send, connected })
+  }
+})
+
+it("says why when an error ends it after it started", async () => {
+  boot.start.mockResolvedValue({ run: vi.fn(async () => undefined), stop: vi.fn(async () => undefined) })
+  const listeners = new Map<string, (error?: unknown) => void>()
+  vi.spyOn(process, "once").mockImplementation(((event: string, listener: () => void) => { listeners.set(event, listener); return process }) as typeof process.once)
+  const said = vi.spyOn(console, "error").mockImplementation(() => undefined)
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+  await import("../../senses/telegram-entry")
+  listeners.get("uncaughtException")!(new Error("broke later"))
+  await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
+  expect(said).toHaveBeenCalledWith("broke later")
+})
+
+it.each([["is gone", { connected: false, send: vi.fn() }], ["never started it", { connected: true, send: undefined }]])("still exits when the daemon %s", async (_what, daemon) => {
+  boot.start.mockRejectedValue(new Error("no owner on record"))
+  vi.spyOn(console, "error").mockImplementation(() => undefined)
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+  const { send, connected } = process
+  try {
+    Object.assign(process, daemon)
+    await import("../../senses/telegram-entry")
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
+    if (daemon.send) expect(daemon.send).not.toHaveBeenCalled()
+  } finally {
+    Object.assign(process, { send, connected })
+  }
+})

@@ -27,6 +27,7 @@ use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::git::{address, git_in, run_until};
 use crate::heart::monitors::{self, Watched};
+use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -53,6 +54,7 @@ mod promises;
 mod sends;
 
 mod calls;
+pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -129,6 +131,10 @@ struct Note {
     promises: Option<promises::Promises>,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
+    /// Where those came from, as it is kept there: a source this build can't read must not cost
+    /// the whole note. A task that isn't here has none there, or its build doesn't say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    task_sources: BTreeMap<String, Value>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -152,6 +158,9 @@ struct Note {
     /// Its build reads and steers a session for another machine.
     #[serde(default)]
     takes_session_calls: bool,
+    /// Its build takes a text to the agent that another machine has first ([`texts`]).
+    #[serde(default)]
+    takes_texts: bool,
     /// The tools that read what only some machines have ([`Here::answers`]). Missing from a build
     /// that can't be asked.
     #[serde(default)]
@@ -172,6 +181,17 @@ struct Note {
     /// it went ([`sends`]). None is an old build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sends: Option<Vec<sends::Sent>>,
+    /// The sign-ins that end soon that the agent was told of there.
+    #[serde(default)]
+    ends_told: Vec<EndTold>,
+}
+
+/// A sign-in's end the agent was told of ([`peers::Ending`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct EndTold {
+    key: String,
+    ends_ms: u64,
+    told_ms: u64,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -233,6 +253,29 @@ impl Here {
                 .unwrap_or_default(),
             messages_home,
         }
+    }
+}
+
+/// Where a copy stands in doing something once for all of them ([`Copies::turn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// No other copy was heard this week, or the bundle isn't synced.
+    Alone,
+    /// No live copy stands before this one.
+    First,
+    /// A live copy does it first. That one may be unable to, so wait for it once, not for ever.
+    Later,
+    /// It hasn't yet read who else is up.
+    Unsure,
+}
+
+/// [`Copies::turn`] of the agent in `bundle`. A synced bundle whose copies can't be followed may
+/// have others all the same, so this one doesn't count as alone.
+pub fn turn_of(copies: Option<&Copies>, bundle: &Path, what: &str) -> Turn {
+    match (copies, Place::find(bundle)) {
+        (Some(copies), _) => copies.turn(what),
+        (None, Err(SYNC_OFF | NO_REMOTE)) => Turn::Alone,
+        (None, _) => Turn::First,
     }
 }
 
@@ -442,6 +485,8 @@ struct State {
     without_since: HashMap<String, u64>,
     /// Since when this copy's note on the remote says it has each sense.
     told_ms: HashMap<String, u64>,
+    /// What the last note said about Teams.
+    told_teams: Option<teams_endpoint::Word>,
     absences: HashMap<String, Absence>,
     /// When the vault was last asked for the key, and whether it gave it.
     vault: Option<(u64, bool)>,
@@ -935,7 +980,12 @@ impl Copies {
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
         let watches = monitors::kept_here(store, &tasks);
-        let watching = monitors::watched(store, &self.place.bundle, &tasks);
+        let watching = monitors::watched(
+            store,
+            &self.place.bundle,
+            &tasks,
+            store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
+        );
         // A monitor watches a job on its own machine.
         tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
         // Until the task is settled, how its run ended is not the last word on it.
@@ -984,6 +1034,7 @@ impl Copies {
             turns,
             receipts,
             promises: Some(self.promises(now)?),
+            task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
             turns_since_ms,
             given_up,
@@ -992,12 +1043,22 @@ impl Copies {
             takes_files: self.calls.made_here(),
             takes_phone_calls: self.calls.made_here() && here.phones,
             takes_session_calls: self.calls.made_here(),
+            takes_texts: self.calls.made_here(),
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
             addresses: here.addresses,
             shown: self.shown_lately(now),
             sends: Some(self.sends_here(now)),
+            ends_told: peers::endings(&self.place.bundle, now)
+                .into_iter()
+                .filter(|end| end.quiet.is_none())
+                .map(|end| EndTold {
+                    key: end.key,
+                    ends_ms: end.ends_ms,
+                    told_ms: end.at_ms,
+                })
+                .collect(),
         })
     }
 
@@ -1008,7 +1069,7 @@ impl Copies {
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
-        let senses = note.senses;
+        let (senses, teams) = (note.senses, note.teams);
         // The remote can show the note before push returns, even if the reply is lost.
         for (sense, ms) in note.without {
             if ms >= SILENT {
@@ -1031,6 +1092,7 @@ impl Copies {
             let mut state = lock(&self.state);
             state.noted_ms = now;
             state.promises.send_all = false;
+            state.told_teams = teams;
             let told = self.clock.now_ms();
             state.told_ms.retain(|sense, _| senses.contains(sense));
             for sense in senses {
@@ -1346,6 +1408,23 @@ impl Copies {
         !state.unsure(now) && now.saturating_sub(state.read_ms) < SILENT
     }
 
+    /// Where this copy stands, as far as it knows, in doing `what` once for all of them.
+    pub fn turn(&self, what: &str) -> Turn {
+        let now = self.clock.now_ms();
+        let own = place_in_line(&self.place.machine, what);
+        let state = lock(&self.state);
+        let mut up = state.peers.values().filter(|p| p.alive(now));
+        if state.unsure(now) {
+            Turn::Unsure
+        } else if state.unread.is_empty() && !state.heard_within(now, FORGOTTEN) {
+            Turn::Alone
+        } else if up.all(|p| own < place_in_line(&p.note.machine, what)) {
+            Turn::First
+        } else {
+            Turn::Later
+        }
+    }
+
     /// Has the note go out now.
     fn kick(&self) {
         *lock(&self.kicked.0) = true;
@@ -1354,7 +1433,7 @@ impl Copies {
 
     /// Brings this copy's tasks up to date with what the others say of them.
     pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
-        let theirs: Vec<ScheduledTask> = {
+        let theirs = {
             let state = lock(&self.state);
             let mut theirs = Vec::new();
             for note in state.peers.values().map(|p| &p.note) {
@@ -1372,14 +1451,21 @@ impl Copies {
                     }
                     task.claim_token = None;
                     task.claimed_at_ms = None;
-                    theirs.push(task);
+                    let source = note.task_sources.get(&task.id).cloned();
+                    theirs.push((task, source));
                 }
             }
             theirs
         };
-        for task in theirs {
+        for (task, source) in theirs {
+            let learn = |task: &ScheduledTask| match &source {
+                Some(source) => self.store.learn_task_source(task, source),
+                None => Ok(()),
+            };
             match self.store.get_scheduled_task(&task.id)? {
                 Some(known) => {
+                    // It may have come first from a copy whose build drops the source.
+                    learn(&task)?;
                     let ended = |t: &ScheduledTask| !t.enabled || t.status != "active";
                     let further = how_far(&task) > how_far(&known.body)
                         && (!paused_here(&known.body) || ended(&task));
@@ -1397,6 +1483,7 @@ impl Copies {
                 }
                 None => {
                     self.store.create_scheduled_task(&task)?;
+                    learn(&task)?;
                 }
             }
         }
@@ -1654,14 +1741,21 @@ impl Copies {
         } else {
             let _ = self.have_key();
         }
-        let connected = (self.here)().senses;
-        let (noted, hears_more) = {
+        let here = (self.here)();
+        let connected = here.senses;
+        let (noted, news) = {
             let state = lock(&self.state);
             let more = connected.iter().any(|s| !state.told_ms.contains_key(s));
-            (state.noted_ms, more)
+            // Doctor reads the note, so someone moving the bot sees each step a beat or two after
+            // the look that found it.
+            let same = match (&here.teams, &state.told_teams) {
+                (Some(now), Some(told)) => now.says_the_same(told),
+                (now, told) => now.is_none() && told.is_none(),
+            };
+            (state.noted_ms, more || !same)
         };
         let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
-        if first || hears_more || due || !self.alone() {
+        if first || news || due || !self.alone() {
             let _ = self.publish(false);
         }
         let alone = self.alone();
@@ -1834,12 +1928,17 @@ pub fn report_at(place: &Place, now: u64) -> Value {
             let here = n.machine == place.machine;
             // One on its own writes seldom.
             let late = SILENT + if here { LONE_NOTE } else { 2 * MINUTE };
+            let alive = !n.stopped && now.saturating_sub(n.at_ms) < late;
+            // One that went down sooner may not have asked its person.
+            let had_its_turn = |end: &EndTold| {
+                alive || n.at_ms.saturating_sub(end.told_ms) >= peers::READ_EVERY.as_millis() as u64
+            };
             json!({
                 "machine": n.machine,
                 "name": n.name,
                 "host": Some(&n.host).filter(|h| !h.is_empty()),
                 "here": here,
-                "alive": !n.stopped && now.saturating_sub(n.at_ms) < late,
+                "alive": alive,
                 "stopped": n.stopped,
                 "seen_s_ago": ago(n.at_ms),
                 "acted_s_ago": n.acted_ms.map(ago),
@@ -1849,6 +1948,9 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})
                 }).collect::<Vec<_>>(),
                 "teams": n.teams,
+                "ends_told": n.ends_told.iter().map(|end| json!({
+                    "key": end.key, "ends_ms": end.ends_ms, "cut_off": !had_its_turn(end)
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1857,6 +1959,36 @@ pub fn report_at(place: &Place, now: u64) -> Value {
             "seen_s_ago": ago(*at)})
     }));
     json!(copies)
+}
+
+/// Whether, by [`report`], this copy leaves the telling of a sign-in's end to another: one was told
+/// it ([`peers::ELSEWHERE`]), or a live one is before this one in line for it ([`peers::HELD`]).
+/// `left` is that this copy left it to one that was told before, which still holds when that one's
+/// note is gone. One that went down soon after it was told may not have asked, so it doesn't count.
+pub fn end_left_to_another(
+    copies: &Value,
+    key: &str,
+    ends_ms: u64,
+    left: bool,
+) -> Option<&'static str> {
+    let copies = copies.as_array().map_or(&[][..], Vec::as_slice);
+    let (here, others): (Vec<&Value>, Vec<&Value>) =
+        copies.iter().partition(|copy| copy["here"] == true);
+    let mut told = others
+        .iter()
+        .filter_map(|copy| copy["ends_told"].as_array())
+        .flatten()
+        .filter(|end| end["key"] == key && end["ends_ms"] == ends_ms)
+        .map(|end| end["cut_off"] != true)
+        .peekable();
+    if (left && told.peek().is_none()) || told.any(|asked| asked) {
+        return Some(peers::ELSEWHERE);
+    }
+    let place = |copy: &&Value| Some(place_in_line(copy["machine"].as_str()?, key));
+    let own = here.first().and_then(place)?;
+    let mut live = others.iter().filter(|copy| copy["alive"] == true);
+    live.any(|copy| place(copy).is_some_and(|theirs| theirs < own))
+        .then_some(peers::HELD)
 }
 
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.
@@ -1958,4 +2090,107 @@ pub fn health(copies: &Value) -> Health {
         problem,
         ..Health::default()
     }
+}
+
+#[test]
+fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
+    use crate::proprioception::{now_board::View, steering::Steering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let copy = |name: &str| {
+        let bundle = dir.path().join(name);
+        let store = ArcStore::open_bundle(&bundle).unwrap();
+        std::fs::write(bundle.join("agent.json"), "{}").unwrap();
+        let place = Place {
+            bundle,
+            machine: name.into(),
+            name: name.into(),
+            host: name.into(),
+            remote: String::new(),
+            vault: None,
+        };
+        Copies::new(
+            place,
+            store,
+            Arc::new(ouro_core::ManualClock::new(now)),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        )
+    };
+    let (here, peer) = (copy("here"), copy("studio"));
+    let ask = json!({"status":"asked", "words":"prepare proofs", "origin":{"friendId":"pat"},
+        "steps":[{"step":"front"}, {"step":"back"}]});
+    here.store
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &ask)
+        .unwrap();
+    let prompt = format!(
+        "{}\nPromise-Step: proof#2",
+        "read the instructions ".repeat(10)
+    );
+    let task = json!({"id":"print", "title":"Watch", "prompt":prompt, "schedule":"once",
+        "enabled":true, "one_shot":true, "status":ouro_arc::TASK_WATCHING});
+    let monitor = json!({"job_id":"j", "command":"wait", "cwd":"/", "wake_on":"exit",
+        "expires_at_ms":now+1, "max_wakes":1});
+    peer.store
+        .put_record(KIND_SCHEDULED_TASKS, "print", &task)
+        .unwrap();
+    peer.store
+        .put_record(ouro_arc::KIND_JOB_MONITORS, "print", &monitor)
+        .unwrap();
+    let hear = |note: Value| {
+        let mut state = lock(&here.state);
+        state.settle_until = now;
+        state.read_ms = now;
+        let note = serde_json::from_value(note).unwrap();
+        state
+            .peers
+            .insert("studio".into(), Peer::new(note, now, None));
+    };
+    let steering = Steering::new(Default::default(), Default::default());
+    let view = View {
+        arc: &here.store,
+        bundle_root: &here.place.bundle,
+        steering: &steering,
+        session: "cli:reader",
+        friend_id: None,
+        whole: true,
+        copies: Some(&here),
+        hours: 3,
+    };
+    let board = |at| view.board(at, None).render().unwrap();
+    let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
+    hear(note.clone());
+    let seen = board(now);
+    assert!(
+        seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
+        "{seen}"
+    );
+    assert!(board(now + 1).contains("nobody linked: #1 front; #2 back"));
+    note["watching"] = json!([{"what":"Promise-Step: proof#2", "cards":[], "standing":true}]);
+    hear(note);
+    assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+    // The last wake can still be waiting for its starter to finish. A match
+    // outlives the deadline for new matches, but an expiry notice isn't work.
+    for reason in ["expired", "matched"] {
+        let kind = ouro_arc::KIND_JOB_MONITORS;
+        let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["wakes"] = json!(1);
+        row.body["wake"] = json!({"reason":reason,"at_ms":now,"last":true});
+        peer.store
+            .cas_update(kind, "print", row.generation, &row.body)
+            .unwrap();
+        hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+        assert_eq!(
+            board(now + 1).contains("watch print on studio: #2 back"),
+            reason == "matched"
+        );
+    }
+    peer.store
+        .set_flag(crate::PAUSE_CONTROL_FLAG, true, now)
+        .unwrap();
+    let note = peer.note(now, false).unwrap();
+    assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
+    hear(serde_json::to_value(note).unwrap());
+    assert!(board(now).contains("nobody linked: #1 front; #2 back"));
 }

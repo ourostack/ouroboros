@@ -604,12 +604,31 @@ export function formatMcpStatusDoctorResult(result: McpStatusCanaryResult, agent
   return lines.join("\n")
 }
 
-export function createMcpStatusCanaryProbe(options: Omit<McpStatusCanaryOptions, "spawnImpl">): SenseProbe {
+/** How long a healthy answer lasts. */
+export const MCP_CANARY_HEALTHY_MS = 60 * 60_000
+/** A failed check is repeated after this, then after twice as long each time, up to the longest wait. */
+export const MCP_CANARY_RETRY_MS = 2 * 60_000
+export const MCP_CANARY_LONGEST_RETRY_MS = 10 * 60_000
+
+/**
+ * Each check starts a whole Ouro process, and the health monitor asks every minute, so the last answer stands for a
+ * while. `senses` is what the daemon itself knows about the agent's senses: when that changes, the bridge is asked again
+ * at once, so a sense that fails or recovers never waits for the old answer to run out.
+ */
+export function createMcpStatusCanaryProbe(options: McpStatusCanaryOptions, senses: () => string, now: () => number = Date.now): SenseProbe {
+  let last: { until: number; senses: string; result: Awaited<ReturnType<SenseProbe["check"]>> } | null = null
+  let retryMs = MCP_CANARY_RETRY_MS
   return {
     name: `mcp-canary:${options.agent}`,
     check: async () => {
-      const result = await runMcpStatusCanary(options)
-      return { ok: result.ok, detail: result.summary }
+      const seen = senses()
+      if (last && last.senses === seen && now() < last.until) return last.result
+      if (last?.senses !== seen) retryMs = MCP_CANARY_RETRY_MS
+      const canary = await runMcpStatusCanary(options)
+      const result = { ok: canary.ok, detail: canary.summary }
+      last = { until: now() + (canary.ok ? MCP_CANARY_HEALTHY_MS : retryMs), senses: seen, result }
+      retryMs = canary.ok ? MCP_CANARY_RETRY_MS : Math.min(retryMs * 2, MCP_CANARY_LONGEST_RETRY_MS)
+      return result
     },
   }
 }

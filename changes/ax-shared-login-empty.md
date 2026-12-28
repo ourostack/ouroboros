@@ -1,0 +1,1 @@
+An agent whose vault has no Bitwarden account yet now gets an empty list from `shared_login`, with what to set up, instead of an error. Asking for one login by name still says it isn't set up, and so does the list when only half of the setup is there.

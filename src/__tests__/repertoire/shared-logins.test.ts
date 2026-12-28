@@ -304,6 +304,43 @@ describe("sharing a secret", () => {
     expect(writes(server)).toHaveLength(0)
   })
 
+  it("says a secret is too long, how much fits and what to do instead, without any of it", async () => {
+    const { account, agent } = await shared()
+    const options: { refuseWrites?: Record<string, string[]> } = {}
+    const server = fakeBitwarden(account, options)
+    const refusal = async (path: string, limit: number) => {
+      options.refuseWrites = { [path]: [`The field X exceeds the maximum encrypted value length of ${limit} characters.`] }
+      return (await shareSecret(agent, ITEM, server.deps).catch((error: Error) => error) as Error).message
+    }
+    vaultItems.set(ITEM, { username: "box-user", password: "made-up-".repeat(546) })
+    const said = await refusal("Cipher.Login.Password", 5000)
+    expect(said).toContain("the password is too long. It is 4368 bytes, and at most 3695 fit (5000 characters once encrypted). Nothing was changed in Bitwarden.")
+    // Its own item: `vault item set` would replace everything else this one holds.
+    expect(said).toContain(`ouro vault item set --agent ${agent} --item 'parts/${ITEM}' --secret-field password --secret-field password-part-2\nouro vault share --agent ${agent} --item 'parts/${ITEM}'`)
+    expect(said).toContain("secure note in Bitwarden, which holds up to 7439 bytes")
+    expect(said).not.toContain("made-up")
+
+    // Too long for a secure note too.
+    vaultItems.set(ITEM, { password: "made-up-".repeat(1000) })
+    const longer = await refusal("Cipher.Login.Password", 5000)
+    expect(longer).toContain("in 3 parts")
+    expect(longer).toContain("--secret-field password --secret-field password-part-2 --secret-field password-part-3\n")
+    expect(longer).not.toContain("secure note")
+
+    // The command's prompt takes one line, so a key of several lines isn't sent there.
+    vaultItems.set(ITEM, { password: "made-up\n".repeat(546) })
+    const lines = await refusal("Cipher.Login.Password", 5000)
+    expect(lines).not.toContain("vault item set")
+    expect(lines).toContain("secure note in Bitwarden")
+
+    vaultItems.set(ITEM, { password: "p", notes: "made-up-".repeat(1000) })
+    const notes = await refusal("Cipher.Notes", 10_000)
+    expect(notes).toContain(`Shorten it in ${agent}'s vault, then share it again.`)
+    expect(notes).not.toContain("--secret-field")
+
+    expect(await refusal("Cipher.OrganizationId", 0)).toContain("HTTP 400 The model state is invalid. Cipher.OrganizationId: ")
+  })
+
   it("says so when the server took the write but doesn't have it", async () => {
     const { account, agent } = await shared()
     await expect(shareSecret(agent, ITEM, fakeBitwarden(account, { dropWrites: true }).deps)).rejects.toThrow("reading it back did not give the same values")

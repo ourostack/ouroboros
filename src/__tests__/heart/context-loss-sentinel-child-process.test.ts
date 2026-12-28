@@ -1,3 +1,5 @@
+import * as fs from "node:fs"
+import * as path from "node:path"
 import { describe, expect, it } from "vitest"
 
 import {
@@ -44,25 +46,34 @@ function configuredLane(lane: "outward" | "inner", generatedAt: string) {
   }
 }
 
+/** Start together with the other process, so their refreshes really overlap. */
+async function meetPeer(agentRoot: string, id: string, peer: string): Promise<void> {
+  fs.writeFileSync(path.join(agentRoot, `${id}.started`), "", "utf-8")
+  while (!fs.existsSync(path.join(agentRoot, `${peer}.started`))) await new Promise((resolve) => setTimeout(resolve, 2))
+}
+
 describe.skipIf(!process.env.SENTINEL_AGENT_ROOT)("child Sentinel refresh", () => {
-  it("writes one receipt from a separate process", async () => {
+  it("writes its receipts from a separate process", async () => {
     const agentRoot = process.env.SENTINEL_AGENT_ROOT!
-    const receiptId = process.env.SENTINEL_RECEIPT_ID!
-    const generatedAt = process.env.SENTINEL_GENERATED_AT!
-    const delayBeforeWriteMs = Number(process.env.SENTINEL_DELAY_MS ?? "0")
+    const id = process.env.SENTINEL_RECEIPT_ID!
+    const rounds = Number(process.env.SENTINEL_ROUNDS ?? "0")
+    if (process.env.SENTINEL_PEER_ID) await meetPeer(agentRoot, id, process.env.SENTINEL_PEER_ID)
 
-    await refreshContextLossSentinel("slugger", agentRoot, {
-      trigger: process.env.SENTINEL_TRIGGER as any,
-      now: () => new Date(generatedAt),
-      createReceiptId: () => receiptId,
-      providerVisibility: providerVisibility(generatedAt) as any,
-      daemonHealthResults: [
-        { name: "agent-processes", status: "ok", message: "all managed agents running" },
-      ],
-      gitStatus: () => ({ ok: true, porcelain: "" }),
-      delayBeforeWriteMs,
-    })
-
-    expect(readContextLossSentinelView(agentRoot, { limit: 10 }).history.map((entry) => entry.id)).toContain(receiptId)
-  })
+    for (let round = 0; round < Math.max(rounds, 1); round += 1) {
+      const receiptId = rounds ? `${id}-${round}` : id
+      const generatedAt = new Date(Date.parse(process.env.SENTINEL_GENERATED_AT!) + round * 1_000).toISOString()
+      await refreshContextLossSentinel("slugger", agentRoot, {
+        trigger: process.env.SENTINEL_TRIGGER as any,
+        now: () => new Date(generatedAt),
+        createReceiptId: () => receiptId,
+        providerVisibility: providerVisibility(generatedAt) as any,
+        daemonHealthResults: [
+          { name: "agent-processes", status: "ok", message: "all managed agents running" },
+        ],
+        gitStatus: () => ({ ok: true, porcelain: "" }),
+      })
+    }
+    const lastId = rounds ? `${id}-${rounds - 1}` : id
+    expect(readContextLossSentinelView(agentRoot, { limit: 100 }).history.map((entry) => entry.id)).toContain(lastId)
+  }, 50_000)
 })

@@ -68,18 +68,37 @@ export interface CommittedApprovalProposal {
   decisionToken: string
 }
 
-/** Use the tool's question only when every blank can be filled with one short line from this call. */
+/** Characters a person can't see, or that change how the rest reads, shown as their codes. */
+const plainly = (text: string): string => text.replace(/[^\P{C}\n\t]|[\u2028\u2029]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)
+
+/** Every argument of the call, each on its own line. One the question already names, as "Run this command?" does, needs no label. */
+function argumentsInFull(question: string, args: Record<string, unknown>): string {
+  const rows = Object.entries(args).map(([name, value]) => {
+    const text = plainly(typeof value === "string" ? value : String(JSON.stringify(value)))
+    const named = new RegExp(`\\b${name.replace(/\W/gu, "\\$&")}\\b`, "u").test(question)
+    return { named, line: named ? text : `${plainly(name)}: ${text.replace(/\n/gu, "\n  ")}` }
+  })
+  const lines = [...rows.filter((r) => r.named), ...rows.filter((r) => !r.named)].map((r) => r.line)
+  return lines.length > 0 ? `\n\n${lines.join("\n")}` : ""
+}
+
+/** Use the tool's question only when every blank can be filled with one short line from this call. A last blank `<arguments>` lists them all. */
 export function formatApprovalPrompt(toolName: string, args: Record<string, unknown>, declaredConfirm?: string): string {
+  const lists = declaredConfirm?.endsWith(" <arguments>")
+  if (lists) {
+    const asked = declaredConfirm!.slice(0, -" <arguments>".length)
+    return `${asked}${argumentsInFull(asked, args)}`
+  }
   let unfilled = declaredConfirm === undefined
   const question = declaredConfirm?.replace(/<([^<>]+)>/gu, (blank, name: string) => {
     const value = args[name]
     // 128: the bound the container question had here from the start, kept when the rule became every tool's (2026-12-23).
-    // Unsure it's the best number; a value over it is still shown, among the exact arguments.
+    // Unsure it's the best number; a value over it is still shown, among the listed arguments.
     if (typeof value === "string" && value.length > 0 && value.length <= 128 && !value.includes("\n")) return value
     unfilled = true
     return blank
   })
-  return question === undefined || unfilled ? `Approve ${toolName} with exact arguments ${JSON.stringify(args)}?` : question
+  return question === undefined || unfilled ? `Allow ${toolName}?${argumentsInFull("", args)}` : question
 }
 
 export class ApprovalExecutionIndeterminateError extends Error {

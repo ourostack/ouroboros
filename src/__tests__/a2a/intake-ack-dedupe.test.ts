@@ -7,9 +7,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { didKeyIdentityFromEd25519, ready, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
-import { startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
+import { A2A_TURN_TIMEOUT_MS, startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
 import { deliverSealedA2AChat, sendSealedA2AChat } from "../../a2a/client"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
+import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
 import { INTAKE_DEDUPE_RETENTION_MS, openIntakeDedupe } from "../../a2a/intake-dedupe"
 import * as inboundJournal from "../../senses/inbound-journal"
 import { openInboundJournal } from "../../senses/inbound-journal"
@@ -75,6 +76,140 @@ const sealedParams = (client: DidKeyIdentity, to: A2AIdentity, text: string, con
   return { message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: sealed.parts }, ...(configuration ? { configuration } : {}) }
 }
 const plain = (text: string, configuration?: Record<string, unknown>) => ({ message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: [{ text }] }, ...(configuration ? { configuration } : {}) })
+
+describe("waiting for an A2A answer", () => {
+  it("allows a silent older peer both the queue and turn windows at the HTTP layer", async () => {
+    const { client, cardUrl } = await agent(async () => ({ response: "answer" }))
+    await (await fetch(cardUrl)).text()
+    const held = globalThis as unknown as Record<symbol, { dispatch: (options: { method: string; headersTimeout?: number; bodyTimeout?: number }, handler: unknown) => boolean }>
+    const dispatch = vi.spyOn(held[Symbol.for("undici.globalDispatcher.2")] ?? held[Symbol.for("undici.globalDispatcher.1")]!, "dispatch")
+    try {
+      await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })
+      const posts = dispatch.mock.calls.map(([options]) => options).filter((request) => request.method === "POST")
+      expect(posts).toHaveLength(1)
+      expect(posts[0]?.headersTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+      expect(posts[0]?.bodyTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+    } finally {
+      dispatch.mockRestore()
+    }
+  })
+
+  it("keeps the same sealed request alive past five minutes and returns just its answer", async () => {
+    const started = gate()
+    const turn = gate()
+    const { client, cardUrl, tmp } = await agent(async () => {
+      started.open()
+      await turn.opened
+      return { response: "finished once" }
+    })
+    let posts = 0
+    let progress = ""
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const response = await fetch(url, init)
+      if (init?.method !== "POST") return response
+      posts++
+      expect(response.headers.get("content-type")).toContain("application/json")
+      return new Response(response.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          progress += new TextDecoder().decode(chunk)
+          controller.enqueue(chunk)
+        },
+      })))
+    }
+    // Exercise both Node fetch idle windows (waiting for headers, then between body chunks) over real HTTP.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
+    const seen = new FileA2ASeenLedger(path.join(tmp.bundlesRoot, "client"))
+    const reply = sendSealedA2AChat({ cardUrl, text: "work", identity: client, seen, conversationId: "one", fetchImpl })
+    try {
+      await started.opened
+      for (const seconds of [270, 40, 231]) {
+        const before = progress.length
+        await vi.advanceTimersByTimeAsync(seconds * 1000)
+        await vi.waitFor(() => expect(progress.length).toBeGreaterThan(before))
+        expect(progress.trim()).toBe("")
+        expect(openInboundJournal(tmp.agentRoot, "a2a").pending()).toHaveLength(1)
+      }
+    } finally {
+      turn.open()
+      vi.useRealTimers()
+    }
+    expect(await reply).toMatchObject({ text: "finished once", peerDid: tmp.identity.did, conversationId: "one" })
+    expect(posts).toBe(1)
+    const message = taskOf(JSON.parse(progress)).status.message!
+    expect(await openChatMessage({ sodium, self: client, message, senderDid: tmp.identity.did, senderEd25519Pub: tmp.identity.ed25519Pub, seen }))
+      .toEqual({ ok: false, reason: "replayed" })
+  })
+
+  it("returns the peer's actual deadline failure after a full turn in the queue and a full turn running", async () => {
+    const started = gate()
+    const queued = gate()
+    const { client, cardUrl } = await agent(async (input) => {
+      queued.open()
+      await started.opened
+      input.onTurnStart?.()
+      return new Promise(() => undefined)
+    })
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
+    try {
+      const sent = sendSealedA2AChat({ cardUrl, text: "long work", identity: client, sodium })
+      const result = expect(sent).rejects.toMatchObject({ code: -32000, message: expect.stringContaining("stopped after 600 s without finishing") })
+      await queued.opened
+      await vi.advanceTimersByTimeAsync(599_000)
+      started.open()
+      await vi.advanceTimersByTimeAsync(600_000)
+      await result
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["waits its turn", "runs"])("finishes a turn whose sender disconnects while it %s, keeps the answer and records that it was never delivered", async (when) => {
+    const reached = gate()
+    const release = gate()
+    const action = vi.fn()
+    let signal: AbortSignal | undefined
+    const { server, tmp, cardUrl, client } = await agent(async (input) => {
+      signal = input.signal
+      if (when === "runs") input.onTurnStart?.()
+      reached.open()
+      await release.opened
+      if (when !== "runs") input.onTurnStart?.()
+      action()
+      return { response: "done" }
+    })
+    const send = { text: notice("act once"), identity: client, sodium, cardUrl }
+    const sent = sendSealedA2AChat(send)
+    await reached.opened
+    const journal = openInboundJournal(tmp.agentRoot, "a2a")
+    const [pending] = journal.pending()
+    server.server.closeAllConnections()
+    await expect(sent).rejects.toThrow(/may already have run.*before sending again/i)
+    release.open()
+    await vi.waitFor(() => expect(journal.outcome(pending!.id)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("never got the reply") }))
+    expect(signal?.aborted).toBe(false)
+    const tasks = path.join(tmp.agentRoot, "state", "a2a", "tasks")
+    expect(fs.readdirSync(tasks).map((name) => (JSON.parse(fs.readFileSync(path.join(tasks, name), "utf-8")) as A2ATask).status.state)).toEqual(["TASK_STATE_COMPLETED"])
+    expect((await sendSealedA2AChat(send)).text).toContain("Already have this")
+    expect(action).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([[true, "Already have this"], [false, "ran now"]])("after a crash, a keyed resend of a message whose turn had begun (%s) hears: %s", async (began, heard) => {
+    const reached = gate()
+    const { tmp, cardUrl, client } = await agent(async (input) => {
+      if (began) input.onTurnStart?.()
+      reached.open()
+      return new Promise((_resolve, reject) => { input.signal!.addEventListener("abort", () => reject(input.signal!.reason), { once: true }) })
+    })
+    const send = { text: notice("act once"), identity: client, sodium }
+    const lost = sendSealedA2AChat({ ...send, cardUrl }).catch((error: unknown) => error)
+    await reached.opened
+    // The next process finds the message as a crash left it: the first one never records an outcome.
+    const next = await agent(async () => ({ response: "ran now" }), tmp)
+    await next.server.replayed
+    expect((await sendSealedA2AChat({ ...send, cardUrl: next.cardUrl })).text).toContain(heard)
+    void lost
+  })
+})
 
 describe("an A2A message that asks to be answered once taken", () => {
   it("is acknowledged before the turn ends, and the turn still runs to an answer", async () => {

@@ -198,13 +198,15 @@ vi.mock("../../../heart/daemon/daemon-tombstone", () => ({
   writeDaemonTombstone: writeDaemonTombstoneMock,
 }))
 
-const { createMcpStatusCanaryProbeMock } = vi.hoisted(() => ({
+const { createMcpStatusCanaryProbeMock, sensesSeenByProbe } = vi.hoisted(() => ({
   createMcpStatusCanaryProbeMock: vi.fn(),
+  sensesSeenByProbe: new Map<string, () => string>(),
 }))
 
 vi.mock("../../../heart/daemon/mcp-canary", () => ({
-  createMcpStatusCanaryProbe: (options: { agent: string; ignoreOverviewHealth?: boolean }) => {
+  createMcpStatusCanaryProbe: (options: { agent: string; ignoreOverviewHealth?: boolean }, senses: () => string) => {
     createMcpStatusCanaryProbeMock(options)
+    sensesSeenByProbe.set(options.agent, senses)
     return {
       name: `mcp-canary:${options.agent}`,
       check: async () => ({ ok: true }),
@@ -829,6 +831,17 @@ describe("daemon entrypoint", () => {
     expect(createMcpStatusCanaryProbeMock).toHaveBeenCalledWith(
       expect.objectContaining({ agent: "ouroboros", ignoreOverviewHealth: true }),
     )
+    await daemonOptions.healthMonitor.runChecks()
+    // One check per agent for the daemon's life, so what it remembers lasts from round to round.
+    expect(createMcpStatusCanaryProbeMock).toHaveBeenCalledTimes(2)
+    // Each is told how its own agent's senses are, so a change in them makes it ask again.
+    vi.mocked(daemonOptions.senseManager.listSenseRows).mockReturnValue([
+      { agent: "slugger", sense: "bluebubbles", enabled: true, status: "running" },
+      { agent: "slugger", sense: "teams", enabled: false, status: "running" },
+      { agent: "ouroboros", sense: "mail", enabled: true, status: "error" },
+    ])
+    expect(sensesSeenByProbe.get("slugger")!()).toBe("bluebubbles:running,teams:disabled")
+    expect(sensesSeenByProbe.get("ouroboros")!()).toBe("mail:error")
     await expect(daemonOptions.router.send({
       from: "slugger",
       to: "ouroboros",
@@ -959,7 +972,7 @@ describe("daemon entrypoint", () => {
 
     await expect(processManagerOptions.configCheck("slugger")).resolves.toEqual({ ok: true })
     expect(checkAgentConfig).toHaveBeenCalledWith("slugger", expect.any(String))
-    expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) })
+    expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function), tryBackups: true })
     const supervisorOptions = supercronicMocks.options.mock.calls[0]?.[0] as { onFatal: (error: Error) => void }
     // This daemon runs no product agent, so the container's one crontab carries the name of the agent it does run.
     expect(supervisorOptions).toMatchObject({ crontabPath: expect.stringMatching(/scheduler\/slugger\.crontab$/u) })
@@ -1076,7 +1089,7 @@ describe("daemon entrypoint", () => {
 
     await importDaemonEntry()
 
-    await vi.waitFor(() => expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) }))
+    await vi.waitFor(() => expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function), tryBackups: true }))
     expect(productMocks.prepare).not.toHaveBeenCalled()
     expect(start).not.toHaveBeenCalled()
     expect(refreshContextLossSentinel).not.toHaveBeenCalled()
@@ -2356,7 +2369,11 @@ describe("daemon entrypoint", () => {
     expect(processManagerCtor).toHaveBeenCalledWith(expect.objectContaining({
       workerMaxOldSpaceMb: 160,
       workerIdleMs: 600_000,
+      // A second runtime beside the daemon doesn't fit on a small host, so its worker runs inside it.
+      agents: expect.arrayContaining([expect.objectContaining({ startInProcess: expect.any(Function) })]),
     }))
+    const [{ startInProcess }] = (processManagerCtor.mock.calls[0]![0] as { agents: Array<{ startInProcess: () => { pid?: number } | null }> }).agents
+    expect(startInProcess()?.pid).toBeUndefined()
     // Senses inherit the heap cap but do not get idle unload (long-lived listeners stay up).
     expect(senseManagerCtor).toHaveBeenCalledWith(expect.objectContaining({
       workerMaxOldSpaceMb: 160,

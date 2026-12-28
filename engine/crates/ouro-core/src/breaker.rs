@@ -1,6 +1,7 @@
 //! Tells the agent when it repeats itself, and ends a turn that has stopped getting anywhere. A
 //! turn that keeps getting somewhere has no step limit.
 
+use crate::message::deed;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -89,7 +90,7 @@ impl LoopBreaker {
         result: &str,
         took: Duration,
     ) -> (Option<String>, Option<BreakReason>) {
-        let asked = input.to_string();
+        let asked = deed(name, input).to_string();
         let result = digest(["", result]);
         let made = self.made.entry(digest([name, &asked])).or_default();
         let same = made.0 == result;

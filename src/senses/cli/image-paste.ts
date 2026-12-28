@@ -17,11 +17,12 @@ import { getAgentName, getAgentRoot } from "../../heart/identity"
 import { renderAttachmentBlock } from "../../heart/attachments/render"
 import { cacheRecentAttachment } from "../../heart/attachments/store"
 import { materializeAttachment } from "../../heart/attachments/materialize"
+import { needsPhotoCheck } from "../../heart/attachments/image-normalize"
 import { buildCliLocalFileAttachmentRecord } from "../../heart/attachments/sources/cli-local-file"
 import type { AttachmentRecord } from "../../heart/attachments/types"
 
 /** Matches image file extensions (case-insensitive) */
-export const IMAGE_EXTENSION_REGEX = /\.(png|jpe?g|gif|webp)$/i
+export const IMAGE_EXTENSION_REGEX = /\.(png|jpe?g|gif|webp|hei[cf])$/i
 
 /** Check whether a string (possibly backslash-escaped) ends with an image extension */
 export function isImagePath(str: string): boolean {
@@ -50,6 +51,9 @@ function extensionToMediaType(ext: string): string {
       return "image/gif"
     case ".webp":
       return "image/webp"
+    case ".heic":
+    case ".heif":
+      return `image/${ext.slice(1).toLowerCase()}`
     default:
       return "image/png"
   }
@@ -146,7 +150,7 @@ export function replacePathsWithRefs(input: string): { text: string; images: Map
   const images = new Map<number, string>()
   // Match absolute paths: start with /, contain non-whitespace or backslash-escaped chars,
   // end with an image extension. The (?:\\.|\S) alternation allows `\ ` sequences.
-  const pathRegex = /(?:\/(?:\\.|[^\s])+\.(?:png|jpe?g|gif|webp))/gi
+  const pathRegex = /(?:\/(?:\\.|[^\s])+\.(?:png|jpe?g|gif|webp|hei[cf]))/gi
   let counter = 0
   const text = input.replace(pathRegex, (match) => {
     counter++
@@ -172,6 +176,9 @@ function extensionForMediaType(mediaType: string): string {
       return ".gif"
     case "image/webp":
       return ".webp"
+    case "image/heic":
+    case "image/heif":
+      return `.${mediaType.slice(6)}`
     default:
       return ".png"
   }
@@ -208,8 +215,7 @@ async function persistClipboardImage(
 /**
  * Build OpenAI content parts from text + image map.
  * For each image in the map, reads the file and creates an `image_url` content part.
- * Images that fail to read are silently skipped.
- * Returns `[{ type: "text", text }]` when no images resolve.
+ * Keep an explanation in the turn if a photo cannot be read or converted.
  */
 export async function resolveImageContent(
   text: string,
@@ -229,7 +235,12 @@ export async function resolveImageContent(
   const results = await Promise.all(
     entries.map(async ([, absolutePath]) => {
       const image = await tryReadImage(absolutePath)
-      if (!image) return null
+      if (!image) {
+        if (/\.(?:hei[cf]|jpe?g)$/i.test(absolutePath)) {
+          return { notice: `${path.basename(absolutePath)}: The photo is empty or unreadable. Ask for a new JPEG or PNG copy.` }
+        }
+        return null
+      }
 
       const sourcePath = image.fromClipboard || !await pathExists(absolutePath)
         ? await persistClipboardImage(agentRoot, absolutePath, image)
@@ -257,7 +268,10 @@ export async function resolveImageContent(
           mediaType: materialized.mimeType ?? image.mediaType,
           base64: Buffer.from(normalizedBuffer).toString("base64"),
         }
-      } catch {
+      } catch (error) {
+        if (needsPhotoCheck(image.mediaType, attachment.displayName, image.buffer)) {
+          return { notice: `${attachment.displayName}: ${error instanceof Error ? error.message : String(error)}` }
+        }
         return {
           attachment,
           mediaType: image.mediaType,
@@ -267,8 +281,11 @@ export async function resolveImageContent(
     }),
   )
 
+  const notices: string[] = []
   for (const result of results) {
-    if (result) {
+    if (result?.notice) {
+      notices.push(result.notice)
+    } else if (result) {
       parts.push({
         type: "image_url" as const,
         image_url: { url: `data:${result.mediaType};base64,${result.base64}` },
@@ -278,11 +295,11 @@ export async function resolveImageContent(
 
   // Always include the text part
   const attachmentBlock = renderAttachmentBlock(cachedAttachments)
-  const textWithAttachments = [text, attachmentBlock].filter(Boolean).join("\n")
+  const textWithAttachments = [text, attachmentBlock, ...notices].filter(Boolean).join("\n")
   parts.push({ type: "text" as const, text: textWithAttachments || text })
 
   // If no images resolved, return just text
-  if (parts.length === 1) {
+  if (parts.length === 1 && notices.length === 0) {
     return [{ type: "text" as const, text }]
   }
 

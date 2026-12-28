@@ -4,6 +4,7 @@ import { EventEmitter } from "events"
 import {
   DaemonProcessManager,
   type DaemonManagedAgent,
+  PrivateRuntimeDispatchTimeoutError,
 } from "../../../heart/daemon/process-manager"
 import * as nervesRuntime from "../../../nerves/runtime"
 
@@ -198,6 +199,23 @@ describe("daemon process manager", () => {
     const lastCall = onSnapshotChange.mock.calls[onSnapshotChange.mock.calls.length - 1]
     expect(lastCall?.[0].name).toBe("slugger")
     expect(lastCall?.[0].status).toBe("running")
+  })
+
+  it("logs why a sense says it is exiting, even when the message arrives after the exit", async () => {
+    const child = new MockChild()
+    spawn.mockReturnValue(child)
+    now.mockReturnValue(1_000)
+    const emit = vi.spyOn(nervesRuntime, "emitNervesEvent")
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("slugger")
+    for (const other of [null, "not an object", { type: "ouro.exitReason" }]) child.emit("message", other)
+    child.emit("exit", 1, null)
+    child.emit("message", { type: "ouro.privateRuntimeDispatchResult", dispatchId: "too-late", ok: true })
+    child.emit("message", { type: "ouro.exitReason", reason: "no owner on record, token 12345678:abcdefghijklmnopqrstuvwxyz0123456789" })
+    expect(emit.mock.calls.map(([event]) => event).filter((event) => event.event === "daemon.agent_exit_reason")).toEqual([expect.objectContaining({
+      level: "error", message: "slugger stopped because of an error: no owner on record, token [REDACTED:telegram_bot_token]", meta: { error: "no owner on record, token [REDACTED:telegram_bot_token]", agent: "slugger", pid: 4321 },
+    })])
+    emit.mockRestore()
   })
 
   it("sends runtime credential bootstrap over IPC after spawning", async () => {
@@ -2264,6 +2282,29 @@ describe("daemon process manager", () => {
     await expect(dispatch).rejects.toThrow("private-runtime dispatch failed")
 
     sendCallback?.(new Error("late IPC callback"))
+  })
+
+  it("tells whoever waited for a timed-out dispatch when its turn is over", async () => {
+    const child = new MockChild()
+    spawn.mockReturnValue(child)
+    now.mockReturnValue(1_000)
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("slugger")
+    const timedOut = async () => {
+      const dispatch = manager.dispatchToAgent("slugger", { type: "habit" }, { timeoutMs: 10 }).catch((error) => error)
+      const { dispatchId } = child.send.mock.calls.at(-1)?.[0] as { dispatchId: string }
+      timers.at(-1)?.cb()
+      const error = await dispatch
+      expect(error).toBeInstanceOf(PrivateRuntimeDispatchTimeoutError)
+      return { dispatchId, over: (error as PrivateRuntimeDispatchTimeoutError).over }
+    }
+    const [well, cancelled, lost] = [await timedOut(), await timedOut(), await timedOut()]
+    child.emit("message", { type: "ouro.privateRuntimeDispatchResult", dispatchId: well.dispatchId, ok: true })
+    child.emit("message", { type: "ouro.privateRuntimeDispatchResult", dispatchId: cancelled.dispatchId, ok: false, error: "cancelled" })
+    await expect(well.over).resolves.toBe(true)
+    await expect(cancelled.over).resolves.toBe(false)
+    child.emit("exit", 1, null)
+    await expect(lost.over).resolves.toBe(false)
   })
 
   it("drops a timed-out startup dispatch when startup eventually succeeds", async () => {

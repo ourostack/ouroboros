@@ -2,6 +2,7 @@
 //! `flight_events` retention compaction + `VACUUM`.
 
 use crate::error::{ArcError, Result};
+use crate::places::SOURCES;
 use crate::schema;
 use crate::store::{ArcStore, OpenPhase};
 use crate::util::{day_from_ms, to_i64};
@@ -35,6 +36,7 @@ pub const QUERYABLE_TABLES: &[&str] = &[
     "habit_receipts",
     "context_loss_sentinel",
     "flight_events",
+    "daemon_events",
     "evolution_trace_lines",
     "arc_records",
     "jobs",
@@ -70,9 +72,11 @@ const HOUSEKEEPING: &[&str] = &["generation", "source_path", "source_sha256"];
 /// Columns that hold a JSON document, whose fields can be asked for like columns.
 const DOCUMENTS: &[&str] = &["body", "payload", "receipt"];
 
-/// The session a message belongs to.
-const SESSION: &str =
-    "coalesce(payload->>'$.session', transport || ':' || (payload->>'$.params.conversation_id'))";
+/// The session a message belongs to. A thread is its own, except where
+/// [`crate::UNIFIED_THREAD_TRANSPORTS`] keeps it in the chat's.
+const SESSION: &str = "coalesce(payload->>'$.session', transport || ':' || \
+     (payload->>'$.params.conversation_id') || CASE WHEN transport = 'imessage' \
+     THEN '' ELSE coalesce('#' || (payload->>'$.params.thread_id'), '') END)";
 /// Where a `turn_attempts` row's message is.
 const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key";
 /// Where what a `side_effect_journal` row sent is.
@@ -110,10 +114,18 @@ const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
     ("side_effect_journal", &["sense"], "payload->>'$.transport'", SENT),
     ("side_effect_journal", &["conversation_id"], "payload->>'$.conversation_id'", SENT),
     ("side_effect_journal", &["text"], "payload->>'$.text'", SENT),
+    ("side_effect_journal", &["session_id", "session_key"], "coalesce(receipt->>'$.session', \
+        (SELECT (payload->>'$.transport') || ':' || (payload->>'$.conversation_id') || \
+         CASE WHEN payload->>'$.transport' = 'imessage' \
+         THEN '' ELSE coalesce('#' || (payload->>'$.thread_id'), '') END \
+         FROM main.side_effect_payloads AS sent \
+         WHERE sent.idempotency_key = side_effect_journal.idempotency_key))", ""),
     ("flight_events", &["payload"], "body", ""),
     ("flight_events", &["kind", "event"], "coalesce(body->>'$.event', body->>'$.kind')", ""),
     ("flight_events", &["created_at_ms", "ts_ms"], "coalesce(body->>'$.at_ms', \
         CAST(unixepoch(body->>'$.recordedAt', 'subsec') * 1000 AS INTEGER))", ""),
+    ("scheduled_tasks", &["last_run_at_ms"], "body->>'$.last_run_ms'", ""),
+    ("scheduled_tasks", &["next_run_at_ms"], "body->>'$.next_run_ms'", ""),
     ("jobs", &["id"], "job_id", ""),
     ("evolution_trace_lines", &["id"], "case_id", ""),
     ("counters", &["id", "key"], "name", ""),
@@ -454,10 +466,11 @@ fn execute_readonly_stmt(
     let mut columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let col_count = columns.len();
     // `SELECT *` also returns the names a table was given; one that only repeats a column is noise.
-    let repeats: Vec<Option<usize>> = (columns.iter())
-        .map(|name| {
+    let repeats: Vec<Option<usize>> = (columns.iter().enumerate())
+        .map(|(at, name)| {
             let sql = given.values().find_map(|names| names.get(name))?;
-            columns.iter().position(|column| column == sql)
+            let column = columns.iter().position(|column| column == sql);
+            column.filter(|column| *column != at)
         })
         .collect();
     let mut rows_iter = stmt.query(params_from_iter(bind))?;
@@ -508,6 +521,24 @@ fn execute_readonly_stmt(
     })
 }
 
+/// What a query sees of `table`: all of it, but for where records came from ([`crate::places`]).
+fn shown(table: &str) -> String {
+    match table {
+        "arc_records" => format!("main.{table} WHERE kind <> '{SOURCES}'"),
+        _ => format!("main.{table}"),
+    }
+}
+
+/// `sql` with `main.arc_records` as plain `arc_records`, for which a query gets a view.
+fn unqualified(sql: &str) -> String {
+    const MAIN: &str = "main.";
+    let mut sql = sql.to_string();
+    while let Some(at) = sql.to_ascii_lowercase().find("main.arc_records") {
+        sql.replace_range(at..at + MAIN.len(), "");
+    }
+    sql
+}
+
 /// For one query: each table, as the query writes it, with the names it was given and their SQL.
 type Given = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -528,6 +559,17 @@ fn execute_by_name(
         .collect();
     let mut given = Given::new();
     let mut read_as = BTreeMap::new();
+    let unqualified = unqualified(sql);
+    let mut sql = sql;
+    let pragma = |sql: &str| {
+        sql.get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("pragma"))
+    };
+    if tables.contains_key("arc_records") && !pragma(sql) {
+        sql = &unqualified;
+        given.insert("arc_records".into(), BTreeMap::new());
+        name_tables(conn, &given, &tables)?;
+    }
     loop {
         let ran = execute_readonly_stmt(conn, sql, bind.to_vec(), opts, parse_json_cols, &given);
         let msg = match ran {
@@ -580,19 +622,29 @@ fn execute_by_name(
                 detail: format!("{msg}. {}", there.join(". ")),
             });
         }
-        for (said, names) in &given {
-            let names: String = (names.iter())
-                .map(|(name, sql)| format!(", {sql} AS \"{name}\""))
-                .collect();
-            // A view on this connection alone, in memory. The file itself is open read-only, and
-            // `query_only`, which would refuse the view too, is back on before the query runs.
-            conn.execute_batch(&format!(
-                "PRAGMA query_only = OFF; DROP VIEW IF EXISTS temp.{said}; \
-                 CREATE TEMP VIEW {said} AS SELECT *{names} FROM main.{}; PRAGMA query_only = ON;",
-                tables[said]
-            ))?;
-        }
+        name_tables(conn, &given, &tables)?;
     }
+}
+
+/// Gives each table in `given` its names, for the statement that uses them.
+fn name_tables(
+    conn: &Connection,
+    given: &Given,
+    tables: &BTreeMap<String, &'static str>,
+) -> Result<()> {
+    for (said, names) in given {
+        let names: String = (names.iter())
+            .map(|(name, sql)| format!(", {sql} AS \"{name}\""))
+            .collect();
+        // A view on this connection alone, in memory. The file itself is open read-only, and
+        // `query_only`, which would refuse the view too, is back on before the query runs.
+        conn.execute_batch(&format!(
+            "PRAGMA query_only = OFF; DROP VIEW IF EXISTS temp.{said}; \
+             CREATE TEMP VIEW {said} AS SELECT *{names} FROM {}; PRAGMA query_only = ON;",
+            shown(tables[said])
+        ))?;
+    }
+    Ok(())
 }
 
 /// Where a name a table doesn't have was found.
@@ -624,7 +676,7 @@ fn find_name(conn: &Connection, table: &str, name: &str) -> Result<Option<Found>
         return Ok(None);
     }
     // A view has no `rowid` unless it is given one.
-    if wanted == "rowid" {
+    if wanted == "rowid" || wanted == "oid" {
         return found("rowid".into());
     }
     if let Some(column) = (columns(conn, table)?.into_iter()).find(|c| plain(c) == wanted) {
@@ -647,7 +699,7 @@ fn find_name(conn: &Connection, table: &str, name: &str) -> Result<Option<Found>
         rows,
     }) = same
     {
-        let all = conn.query_row(&format!("SELECT count(*) FROM main.{table}"), [], |r| {
+        let all = conn.query_row(&format!("SELECT count(*) FROM {}", shown(table)), [], |r| {
             r.get(0)
         })?;
         return Ok(Some(Found {
@@ -687,9 +739,10 @@ fn fields(conn: &Connection, table: &str) -> Result<Vec<Field>> {
             continue;
         }
         let mut stmt = conn.prepare(&format!(
-            "SELECT key, count(*) FROM main.{table}, json_each({document}) \
+            "SELECT key, count(*) FROM (SELECT * FROM {}), json_each({document}) \
              WHERE json_type({document}) = 'object' AND key NOT GLOB '*[^A-Za-z0-9_]*' \
-             GROUP BY key ORDER BY count(*) DESC, key"
+             GROUP BY key ORDER BY count(*) DESC, key",
+            shown(table)
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok(Field {
@@ -783,7 +836,7 @@ pub fn query_readonly_table(
     let order_by = match table {
         "flight_events" => "day DESC, seq DESC",
         "evolution_trace_lines" => "case_id ASC, seq ASC",
-        "inbound_journal" => "seq DESC",
+        "inbound_journal" | "daemon_events" => "seq DESC",
         "turn_attempts" => "last_started_ms DESC, inbound_key ASC",
         "side_effect_journal" => "attempted_at_ms DESC, idempotency_key ASC",
         "jobs" => "start_time_ns DESC, job_id ASC",
@@ -821,9 +874,11 @@ pub fn inspect_db_stats(db_path: &Path) -> Result<DbStats> {
     if exists {
         let conn = open_readonly_connection(db_path)?;
         for &table in QUERYABLE_TABLES {
-            if let Ok(count) = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
-                r.get::<_, i64>(0)
-            }) {
+            if let Ok(count) =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {}", shown(table)), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            {
                 tables.insert(table.to_string(), u64::try_from(count).unwrap_or(0));
             }
         }

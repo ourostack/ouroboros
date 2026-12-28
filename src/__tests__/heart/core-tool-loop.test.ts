@@ -92,9 +92,9 @@ vi.mock("../../mind/note-search", () => ({
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, ProviderRuntime, RunAgentOptions } from "../../heart/core"
-import type { TurnResult } from "../../heart/streaming"
+import type { ResponseItem, TurnResult } from "../../heart/streaming"
 import type { ToolDefinition } from "../../repertoire/tools-base"
-import { houseRestartTool, houseStatusTool, loadSampleProductNow, sampleToolsWithCeiling } from "../test-helpers/sample-product"
+import { houseRestartTool, houseStatusTool, loadSampleProductNow, ownerRestartTools, sampleToolsWithCeiling } from "../test-helpers/sample-product"
 
 async function setupMinimax() {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -313,6 +313,52 @@ describe("relationship-scoped canonical option boundaries", () => {
     })
     expect(authorize).toHaveBeenCalledWith("house_status", {})
     expect(custom).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: "write_file", args: { path: "/mock/repo/caretaker/agent.json", content: "fixture" }, reason: "guardrail-blocked", failed: true },
+    { name: "write_file", args: { path: "/mock/repo/caretaker/agent.json", content: "fixture" }, reason: "guardrail-blocked", failed: false },
+    { name: "house_restart", args: { container: "fixture" }, reason: "routine_action_denied", failed: true },
+    { name: "write_file", args: { path: "note.txt", content: "fixture" }, reason: "relationship revoked", failed: false, denyAt: 1 },
+    { name: "habit_cancel", args: { habit: "fixture", evidence: `capture:${"a".repeat(64)}` }, reason: "[delegated command] refused", failed: true, denyAt: 2 },
+  ])("a $reason refusal preserves the prior failure state ($failed) on repeat", async ({ name, args, reason, failed, denyAt }) => {
+    await loadSampleProductNow({ tools: ownerRestartTools })
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
+    const { runAgent } = await import("../../heart/core")
+    const request = { role: "user" as const, content: "Apply the fixture change." }
+    const messages: ChatCompletionMessageParam[] = [request]
+    if (failed) messages.push(
+      { role: "assistant", tool_calls: [{ type: "function", id: "earlier", function: { name, arguments: JSON.stringify(args) } }] },
+      { role: "tool", tool_call_id: "earlier", content: "error: change failed" },
+    )
+    const live = context()
+    let checks = 0
+    const toolContext = {
+      ...live,
+      house: { standing: { kind: "denied", reason: "[delegated command] permission expired" } },
+      relationshipAuthorization: {
+        ...live.relationshipAuthorization, profileId: "sample-owner", advertisedToolNames: [name, "settle"],
+        authorizeTool: (tool: string) => tool === name && ++checks === denyAt
+          ? { allowed: false as const, reason }
+          : { allowed: true as const, receiptId: "fixture" },
+      },
+    }
+    const execTool = vi.fn()
+    const options = { tools: [resolveToolDefinition(name)!.tool], toolContext, execTool, toolChoiceRequired: false }
+    mockCreate.mockReturnValueOnce(call(name, args)).mockReturnValueOnce(call("settle", { answer: "I couldn't make the change.", intent: "blocked" }))
+    const first = await runAgent(messages, makeCallbacks(), "telegram", undefined, options)
+    expect(first.outcome).toBe("blocked")
+    expectRefusalKept(messages, `selection-${name}`, reason)
+    expectRefusalKept(messages, `selection-${name}`, "not run:")
+    if (name === "habit_cancel") expect(first.completion?.answer).toBe("relationship authorization required: [delegated command] refused (code: not-allowed)")
+
+    messages.push(request)
+    mockCreate.mockReset().mockImplementation(() => makeStream([makeChunk("Nothing changed.")]))
+    const result = await runAgent(messages, makeCallbacks(), "telegram", undefined, options)
+    const offered = mockCreate.mock.calls[0][0].tools.map((tool: { function: { name: string } }) => tool.function.name)
+    expect(offered).toEqual(failed ? [name] : expect.arrayContaining(["settle"]))
+    expect(result.outcome).toBe(failed ? "blocked" : "settled")
+    expect(execTool).not.toHaveBeenCalled()
   })
 
   it("refuses a turn whose own tool list has one its relationship was not granted, before the model is called", async () => {
@@ -1032,12 +1078,15 @@ describe("runAgent tool loop guard", () => {
     expect(JSON.stringify(captureGeneratedMessages.mock.calls[0]?.[0])).not.toContain("current request")
   })
 
-  it("retains the same required evidence through tool-loop and no-tool retry payloads", async () => {
+  it.each([
+    ["as <think> text", () => makeChunk("<think>thinking without a required tool</think>")],
+    ["in its own field", () => ({ choices: [{ delta: { reasoning_content: "thinking without a required tool" } }] })],
+  ])("retains the same required evidence through tool-loop and no-tool retry payloads, with the thinking %s", async (_how, onlyThinking) => {
     const providerPayloads: any[][] = []
     mockCreate
       .mockImplementationOnce((request: any) => {
         providerPayloads.push(request.messages)
-        return makeStream([makeChunk("<think>thinking without a required tool</think>")])
+        return makeStream([onlyThinking()])
       })
       .mockImplementationOnce((request: any) => {
         providerPayloads.push(request.messages)
@@ -1389,7 +1438,10 @@ describe("runAgent tool loop guard", () => {
     expect(system).toContain("current user speech:\n- stop the synthetic recurring report")
   })
 
-  it("delivers an accepted non-streamed settle through callbacks when no output buffer exists", async () => {
+  it.each([
+    ["cli", "(delivered)"],
+    ["a2a", "(reply prepared; delivery unconfirmed)"],
+  ] as const)("records only what %s knows when an accepted settle reaches the callback", async (channel, receipt) => {
     const appendToolOutput = vi.fn()
     vi.doMock("../../heart/providers/minimax", () => ({
       createMinimaxProviderRuntime: () => ({
@@ -1420,13 +1472,13 @@ describe("runAgent tool loop guard", () => {
       const result = await runAgent(
         [{ role: "user", content: "finish this turn" }],
         callbacks,
-        "cli",
+        channel,
         undefined,
         { toolChoiceRequired: true, skipKeptNotes: true },
       )
 
       expect(callbacks.onTextChunk).toHaveBeenCalledWith("delivered after validation")
-      expect(appendToolOutput).toHaveBeenCalledWith("call_non_streamed_settle", "(delivered)")
+      expect(appendToolOutput).toHaveBeenCalledWith("call_non_streamed_settle", receipt)
       expect(result).toMatchObject({
         outcome: "settled",
         completion: { answer: "delivered after validation", intent: "complete" },
@@ -3351,6 +3403,50 @@ describe("runAgent tool loop guard", () => {
       expect(views).toHaveLength(4)
       expectRefusalKept(views[3] as unknown[], "refused", "malformed JSON")
       expectRefusalKept(messages, "refused", "malformed JSON")
+    })
+
+    it.each([
+      {
+        original: { name: "functions.probe", arguments: "{}" },
+        replay: { name: "functions_probe", arguments: "{}" },
+        refusal: 'rejected: this tool was not advertised for this channel; no handler was executed.\nOriginal tool name: "functions.probe" (replayed as "functions_probe"). (code: unknown-tool)',
+      },
+      {
+        original: { name: "probe", arguments: "{" },
+        replay: { name: "probe", arguments: "{}" },
+        refusal: 'invalid tool arguments: malformed JSON\nOriginal arguments: "{" (replayed as "{}"). (code: invalid-arguments)',
+      },
+      {
+        // The same strings in the opposite fields are neither a known tool nor bare JSON punctuation.
+        original: { name: "{", arguments: "functions.probe" },
+        replay: { name: "_", arguments: "{}" },
+        refusal: "rejected: this tool was not advertised for this channel; no handler was executed.\nThe replay uses a substitute tool name.\nThe replay uses substitute arguments. (code: unknown-tool)",
+      },
+    ])("distinguishes the original call from its first replay without quoting private input: $original", async ({ original, replay, refusal }) => {
+      const { runAgent } = await import("../../heart/core")
+      const { toResponsesInput } = await import("../../heart/streaming")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "What did you call?" }]
+      const { runtime, views } = runtimeFor([response("", [{ id: "refused", ...original }]), response("stopped")], messages)
+      let nativeRetry: ResponseItem[] = []
+      runtime.resetTurnState = (history) => {
+        if (views.length === 1) nativeRetry = toResponsesInput(history).input
+      }
+      const execTool = vi.fn()
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool, providerRuntimeOverride: runtime })
+
+      expect(execTool).not.toHaveBeenCalled()
+      expect(messages.slice(1, 3)).toMatchObject([
+        { role: "assistant", tool_calls: [{ id: "refused", function: original }] },
+        { role: "tool", tool_call_id: "refused", content: refusal },
+      ])
+      expect.soft(views[1]?.slice(-2)).toMatchObject([
+        { role: "assistant", tool_calls: [{ id: "refused", function: replay }] },
+        { role: "tool", tool_call_id: "refused", content: refusal },
+      ])
+      expect.soft(nativeRetry.slice(-2)).toMatchObject([
+        { type: "function_call", call_id: "refused", ...replay },
+        { type: "function_call_output", call_id: "refused", output: refusal },
+      ])
     })
 
     it("sends a kept refused call in a form every provider takes, and saves it exactly as it was made", async () => {

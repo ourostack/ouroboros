@@ -5,6 +5,7 @@ use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
 use crate::origins::unowned_limit_diagnostics;
 use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
+use ouro_core::Trust;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -21,6 +22,9 @@ pub const PSYCHE_FILES: [&str; 5] = [
     "TACIT.md",
     "ASPIRATIONS.md",
 ];
+
+/// The psyche files a guest's turn is shown: who the agent is. Any other stays the agent's own.
+pub const GUEST_PSYCHE: [&str; 4] = ["SOUL.md", "IDENTITY.md", "LORE.md", "ASPIRATIONS.md"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
@@ -1018,6 +1022,11 @@ impl Bundle {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The psyche files a turn of `trust` is shown: all of them, or [`GUEST_PSYCHE`] for a guest.
+    pub fn psyche_for(&self, trust: Trust) -> impl Iterator<Item = &PsycheFile> {
+        (self.psyche.iter()).filter(move |f| !trust.is_guest() || GUEST_PSYCHE.contains(&f.name))
     }
 
     pub fn diagnostics(&self) -> &[Diagnostic] {

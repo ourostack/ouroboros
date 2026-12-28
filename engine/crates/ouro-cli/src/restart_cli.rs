@@ -9,7 +9,7 @@ use crate::{
     ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
     read_descriptor,
 };
-use ouro_core::ouro_cli::agent_word;
+use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
@@ -161,6 +161,11 @@ pub(crate) fn wait(limit: Duration, pause: Duration, mut done: impl FnMut() -> b
 pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let bundle = daemon.bundle().root();
     let agent = daemon.bundle().agent.name.as_str();
+    if let Some(id) = flag(p, "sense") {
+        let selected = crate::shortest_name(bundle);
+        let check = format!("{TOOL_NAME} doctor {selected} --sense {}", shell_word(id));
+        return one_sense(agent, id, check, restart_sense(bundle, id));
+    }
     let here = Restart {
         run: &launchd::system,
         old: last_started(bundle),
@@ -183,25 +188,87 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     }
 }
 
+/// Restarts one sense's launchd job. The running daemon does it, since a sandboxed caller can't;
+/// with none running, or one too old to know how, this process does.
+fn restart_sense(bundle: &Path, id: &str) -> Result<(), String> {
+    if let Some(desc) = read_descriptor(bundle) {
+        match ControlClient::from_descriptor(&desc).ask_sense(id, "restart") {
+            Ok(answer) if answer["ok"] == true => return Ok(()),
+            Ok(answer) => return Err(answer["error"].as_str().unwrap_or("it failed").into()),
+            Err(e) if e.starts_with("HTTP 404") || nobody_there(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    launchd::restart_sense(bundle, id).map(drop)
+}
+
+fn one_sense(agent: &str, id: &str, check: String, result: Result<(), String>) -> ExecResult {
+    if let Err(why) = result {
+        return reply(
+            failure("restart", "restart_failed", why, format!("run `{check}`")),
+            String::new(),
+        );
+    }
+    let summary = format!(
+        "Restarting sense-{id} for `{agent}`; the daemon and the other senses keep running."
+    );
+    let mut out = OutcomeBuilder::done("restart", &summary);
+    out.target = Some(AxRef {
+        kind: "sense".into(),
+        id: id.into(),
+        name: Some(agent.into()),
+    });
+    out.state = OutcomeState::Queued;
+    out.postcondition = Postcondition {
+        checked: false,
+        holds: None,
+        how: "its launchd job is being restarted; whether it reconnected has not been checked"
+            .into(),
+    };
+    out.next = vec![next_step(&check, "see that the sense reconnected")];
+    reply(out, format!("{summary} `{check}` says whether it is back."))
+}
+
 /// Starts a restart of `agent`'s daemon and senses and returns once launchd has it, without
 /// waiting for the new daemon. The running daemon submits it, since a sandboxed caller can't;
 /// with none running, or one too old to know how, this process does. On an error nothing was
 /// stopped.
 pub(crate) fn submit(agent: &str, bundle: &Path) -> Result<(), String> {
+    submit_with(
+        bundle,
+        |desc| {
+            ControlClient::from_descriptor(desc)
+                .action("restart", &json!({}))
+                .map(drop)
+        },
+        |old| launchd::submit_restart(&launchd::system, &launchd::agents_dir(), agent, bundle, old),
+    )
+}
+
+fn submit_with(
+    bundle: &Path,
+    ask: impl FnOnce(&ouro_daemon::DaemonDescriptor) -> Result<(), String>,
+    local: impl FnOnce(u64) -> Result<(), String>,
+) -> Result<(), String> {
     let mut unreachable = None;
-    if let Some(desc) = read_descriptor(bundle) {
-        match ControlClient::from_descriptor(&desc).action("restart", &json!({})) {
-            Ok(_) => return Ok(()),
+    let old = if let Some(desc) = read_descriptor(bundle) {
+        match ask(&desc) {
+            Ok(()) => return Ok(()),
             Err(e) if e.starts_with("HTTP 404") || nobody_there(&e) => {}
             Err(e) if e.starts_with("HTTP ") => {
                 return Err(e.trim_start_matches("HTTP 409: ").to_string());
             }
+            // A lost answer may follow a successful submission. A definite
+            // refusal above still needs the job, which reloads the senses too.
+            Err(_) if last_started(bundle) > desc.started_at_ms => return Ok(()),
             Err(e) => unreachable = Some(e),
         }
-    }
-    let (run, agents) = (&launchd::system, launchd::agents_dir());
-    let old = last_started(bundle);
-    launchd::submit_restart(run, &agents, agent, bundle, old).map_err(|e| {
+        // Use the same launchd job key even if the descriptor has gone.
+        desc.started_at_ms
+    } else {
+        0
+    };
+    local(old).map_err(|e| {
         match unreachable {
             Some(why) => format!(
                 "{e}. The daemon does this when it can be reached, and it could not be: {why}. A shell below Family trust has no network: run this from the owner's chat or terminal"
@@ -268,7 +335,7 @@ fn up(bundle: &Path, more: &[&str]) -> Result<(), String> {
 
 /// Whether `command` is what a plain `up` starts in the background: started again the same way,
 /// nothing its starter chose is lost.
-fn plain_up(command: &str) -> bool {
+pub(crate) fn plain_up(command: &str) -> bool {
     let Some((_, rest)) = command.split_once(" up --foreground --bundle ") else {
         return false;
     };
@@ -642,6 +709,62 @@ mod tests {
             panic!("restart answers an outcome")
         };
         (outcome.state.as_str(), text.clone())
+    }
+
+    #[test]
+    fn one_sense_missing_a_name_never_suggests_restarting_everything() {
+        let args = ["restart", "--agent", "sample", "--sense", "--json"];
+        let result = crate::run(&args.map(String::from), &mut std::io::empty());
+        assert_eq!(result.exit, crate::ax::EXIT_USAGE);
+        let out: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        let error = &out["error"];
+        for suggestion in [
+            &error["fix"],
+            &error["repair"]["action"],
+            &error["valid"][0],
+        ] {
+            assert!(
+                suggestion.as_str().unwrap().contains("--sense <name>"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_sense_cannot_be_combined_with_replacing_the_daemon() {
+        let args = [
+            "restart",
+            "--sense",
+            "mail",
+            "--replacing",
+            "100",
+            "--agent",
+            "sample",
+        ];
+        let result = crate::run(&args.map(String::from), &mut std::io::empty());
+        assert_eq!(result.exit, crate::ax::EXIT_USAGE);
+        assert!(
+            result.stderr.contains("leave out `--replacing`"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn one_sense_reports_the_request_not_a_daemon_restart_or_a_reconnection() {
+        let check = "ouro-v2 doctor --agent slugger --sense mail";
+        let one = |result| one_sense("slugger", "mail", check.into(), result);
+        let ExecResult::Outcome { outcome, text } = one(Ok(())) else {
+            panic!("expected a restart receipt")
+        };
+        assert_eq!(outcome.state.as_str(), "queued");
+        assert_eq!(outcome.target.as_ref().unwrap().id, "mail");
+        assert!(!outcome.postcondition.checked);
+        assert_eq!(outcome.next[0].command, check);
+        assert!(text.contains(check) && text.contains("keep running"));
+        let refusal = one(Err("not loaded".into()));
+        let (state, text) = said(&refusal);
+        assert_eq!(state, "failed");
+        assert!(text.contains("not loaded") && text.contains(check));
     }
 
     #[test]
@@ -1143,6 +1266,69 @@ mod tests {
         assert_eq!(turns_running(dir.path()), None);
         let e = submit("nobody", dir.path()).unwrap_err();
         assert!(e.contains("Family trust"), "{e}");
+    }
+
+    #[test]
+    fn a_lost_restart_reply_does_not_restart_the_replacement() {
+        let dir = described("127.0.0.1:1");
+        let bundle = dir.path();
+        let result = submit_with(
+            bundle,
+            |desc| {
+                let mut replacement = desc.clone();
+                replacement.started_at_ms += 1;
+                ouro_daemon::write_descriptor(bundle, &replacement).unwrap();
+                Err("could not read the daemon's reply: unexpected EOF".into())
+            },
+            |_| panic!("the replacement must not be restarted"),
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn a_refused_restart_still_submits_the_original_job_to_reload_senses() {
+        for refusal in [
+            "HTTP 404: no route",
+            "HTTP 401: denied",
+            "Connection refused",
+        ] {
+            let dir = described("127.0.0.1:1");
+            let bundle = dir.path();
+            let submitted = Cell::new(None);
+            let result = submit_with(
+                bundle,
+                |desc| {
+                    let mut replacement = desc.clone();
+                    replacement.started_at_ms += 1;
+                    ouro_daemon::write_descriptor(bundle, &replacement).unwrap();
+                    Err(refusal.into())
+                },
+                |old| {
+                    submitted.set(Some(old));
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(submitted.get(), Some(7), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_local_restart_uses_the_same_job_while_the_descriptor_is_gone() {
+        let dir = described("127.0.0.1:1");
+        let bundle = dir.path();
+        let result = submit_with(
+            bundle,
+            |desc| {
+                ouro_daemon::remove_descriptor(bundle, desc.pid);
+                Err("the connection closed".into())
+            },
+            |old| {
+                assert_eq!(old, 7);
+                Err("local restart unavailable".into())
+            },
+        );
+        assert!(result.unwrap_err().contains("local restart unavailable"));
     }
 
     #[test]

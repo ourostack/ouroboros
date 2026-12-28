@@ -1,7 +1,8 @@
 //! `ouro-hands`: everything the agent does to the world. Built-in tools (shell with
 //! restart-surviving background jobs, filesystem, web, search, vision, sub-agent tools) and the
-//! Agent Plugins 1.0 loader with its embedded `skill-management` skill.
+//! Agent Plugins 1.0 loader with its embedded skills.
 
+pub mod alarms;
 mod amazon;
 mod diagnose;
 pub mod fs;
@@ -11,12 +12,14 @@ pub mod jobs;
 mod monitor;
 pub use monitor::Request as MonitorRequest;
 pub mod patch;
+mod plain;
 pub mod plugins;
 pub mod search;
 pub mod shell;
 pub mod skills;
 mod text;
 pub mod toolset;
+mod vault_pipe;
 pub mod vision;
 pub mod web;
 

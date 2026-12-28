@@ -11,6 +11,7 @@ pub mod health_publisher;
 pub mod keychain;
 pub mod media;
 pub mod offset;
+pub mod polled;
 pub mod protocol;
 mod retired;
 pub mod testing;

@@ -7,14 +7,16 @@
 //! `<turn_context>` blocks, tool calls, tool results, thinking and summaries are left out, and the
 //! result goes through the secret redactor. It is orientation, not a gate: nothing is held back.
 
+use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
-use ouro_core::{ContentBlock, Message, Role};
+use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
-use ouro_sense_host::host::split_headings;
+use ouro_sense_host::host::{HANDED_BACK, split_headings};
 use ouro_sense_host::identity::GroupChat;
-use ouro_sense_host::runner::is_silent_reply;
+use ouro_sense_host::runner::{ReplyTo, is_silent_reply};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// How many of the latest messages the person (or people) sent are shown.
@@ -33,6 +35,7 @@ const LIVE_WINDOW_MS: u64 = 60 * 60 * 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Said {
     from_agent: bool,
+    has_send_header: bool,
     who: String,
     at_ms: Option<u64>,
     message_id: Option<String>,
@@ -42,16 +45,80 @@ struct Said {
 
 /// The recent exchange in the chat whose turns run in `session` (`{sense}:{conversation_id}`),
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
-pub fn recent_exchange(daemon: &Daemon, session: &str, now_ms: u64) -> String {
+/// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
+pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
     let history = daemon
         .arc_store()
         .map_err(|e| e.to_string())
         .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session));
     let text = match history {
-        Ok(messages) => render_recent_exchange(session, &messages, now_ms),
+        Ok(messages) => {
+            let room = room_in(session);
+            let heard = heard_by(
+                viewer,
+                room.as_ref(),
+                &messages,
+                messages.len(),
+                &TakenSends::of(&messages),
+            );
+            render_recent_exchange(session, &heard, now_ms)
+        }
         Err(error) => format!("Recent exchange in this chat ({session}): unreadable ({error})."),
     };
     daemon.redactor().redact(&text)
+}
+
+/// The tool the turn running in `session` called last, redacted, when a turn of trust `viewer`
+/// may hear it. Calls are saved before they run.
+pub(crate) fn last_tool(daemon: &Daemon, session: &str, viewer: Trust) -> Option<String> {
+    let arc = daemon.arc_store().ok()?;
+    let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
+    let heard = heard_by(
+        viewer,
+        room_in(session).as_ref(),
+        &history,
+        history.len(),
+        &TakenSends::of(&history),
+    );
+    let turn = &heard[crate::resume::opened(&history)..];
+    let (_, tool, input) = turn.iter().rev().find_map(|m| m.tool_uses().pop())?;
+    Some(shown(daemon, tool, input))
+}
+
+/// The tools turn `key` called in `session`, in order and redacted. `None` when its steps can't be
+/// read.
+pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<String>> {
+    let arc = daemon.arc_store().ok()?;
+    let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
+    let (start, _, end) = crate::resume::span(&history, key)?;
+    let calls = history[start..end].iter().flat_map(Message::tool_uses);
+    Some(
+        calls
+            .map(|(_, tool, input)| shown(daemon, tool, input))
+            .collect(),
+    )
+}
+
+fn shown(daemon: &Daemon, tool: &str, input: &serde_json::Value) -> String {
+    let input = ouro_core::deed(tool, input).to_string();
+    let input: String = input.chars().take(RECENT_TEXT_CHARS).collect();
+    daemon.redactor().redact(&format!("{tool} {input}"))
+}
+
+/// The chat `req` answers. An approval given from the CLI names none, but its session does.
+pub(crate) fn room_of(req: &crate::TurnRequest) -> Option<ReplyTo> {
+    req.reply_to.clone().or_else(|| room_in(&req.session))
+}
+
+/// The chat whose turns run in `session`.
+fn room_in(session: &str) -> Option<ReplyTo> {
+    let (sense, chat) = session.split_once(':')?;
+    Some(ReplyTo {
+        sense: sense.into(),
+        conversation_id: chat.into(),
+        message_id: None,
+        in_reply_to: None,
+    })
 }
 
 /// The chat's stored history, read without changing anything: the SQLite copy when there is
@@ -96,6 +163,10 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
     let mut out = format!("Recent exchange in this chat ({session}), oldest first:");
     for i in shown {
         let s = &said[i];
+        if s.has_send_header {
+            out.push_str(&format!("\n- {}", one_line(&s.text)));
+            continue;
+        }
         let when = match s.at_ms {
             Some(at) => format!(
                 "{} ago ({})",
@@ -110,18 +181,35 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
 }
 
 /// Every plain-text message in `messages`, in order, with who said it and when.
-fn plain_messages(
-    messages: &[Message],
-    reply: Option<&ouro_sense_host::runner::ReplyTo>,
-) -> Vec<Said> {
+fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
     let mut mid_reply = false;
+    let sends = TakenSends::of(messages);
     for (index, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
         }
         let context = turn_context_of(m);
+        // Another session's message to this chat, told to the turn that was running.
+        let taken = m
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text, .. } if m.role == Role::User && sends.holds(text) => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .map(|text| Said {
+                from_agent: true,
+                has_send_header: true,
+                who: "you (sent on your own)".into(),
+                at_ms: None,
+                message_id: None,
+                inbound_key: None,
+                text: text.into(),
+            });
         let skip = usize::from(context.is_some());
         if let Some(room) = reply
             && index > 0
@@ -136,6 +224,7 @@ fn plain_messages(
             {
                 out.push(Said {
                     from_agent: true,
+                    has_send_header: false,
                     who: "you".into(),
                     at_ms: turn_at,
                     message_id: None,
@@ -150,6 +239,7 @@ fn plain_messages(
                 ContentBlock::ToolResult { .. } | ContentBlock::CompactionSummary { .. }
             )
         }) {
+            out.extend(taken);
             continue;
         }
         let text: Vec<&str> = m
@@ -162,11 +252,8 @@ fn plain_messages(
             })
             .filter(|text| {
                 mid_reply |= text.starts_with(CONTINUE_PROMPT);
-                ![CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON]
-                    .iter()
-                    .any(|prompt| text.starts_with(prompt))
-                    && !text.starts_with(ouro_mind::now::NEWS_PREFIX)
-                    && !text.starts_with(crate::outbound_record::NOTE_PREFIX)
+                // A recorded send is the agent's own message, private line and all.
+                m.proactive_outbound || !harness_wrote(text)
             })
             .collect();
         let mut words = text.join(" ");
@@ -175,6 +262,7 @@ fn plain_messages(
             out.pop();
             words = steer.trim().into();
         }
+        out.extend(taken);
         match m.role {
             Role::User => {
                 let evidence = context.map(evidence_of).unwrap_or_default();
@@ -183,6 +271,7 @@ fn plain_messages(
                 if !text.trim().is_empty() {
                     out.push(Said {
                         from_agent: false,
+                        has_send_header: false,
                         who: evidence.1.unwrap_or_else(|| "them".to_string()),
                         at_ms: turn_at,
                         message_id: evidence.2,
@@ -194,19 +283,23 @@ fn plain_messages(
             Role::Assistant if !is_silent_reply(&words) => {
                 // The output token limit cut one reply into several messages.
                 if std::mem::take(&mut mid_reply)
-                    && let Some(cut) = out.last_mut().filter(|said| said.from_agent)
+                    && let Some(cut) = out
+                        .last_mut()
+                        .filter(|said| said.from_agent && !said.has_send_header)
                 {
                     cut.text.push_str(&words);
                     continue;
                 }
                 let (who, at_ms) = if m.proactive_outbound {
-                    // Recorded as `[you sent this via <how>] <text>`, outside any turn here.
+                    // A proactive send never inherits the preceding turn's time.
                     ("you (sent on your own)".to_string(), None)
                 } else {
                     ("you".to_string(), turn_at)
                 };
                 out.push(Said {
                     from_agent: true,
+                    has_send_header: m.proactive_outbound
+                        && words.starts_with(crate::outbound_record::SENT_PREFIX),
                     who,
                     at_ms,
                     message_id: None,
@@ -218,6 +311,174 @@ fn plain_messages(
         }
     }
     out
+}
+
+/// Whether the harness, not a person, put `text` on the user side.
+fn harness_wrote(text: &str) -> bool {
+    [
+        CONTINUE_PROMPT,
+        THOUGHT_ONLY_PROMPT,
+        CUT_CALL_PROMPT,
+        GO_ON,
+        ouro_mind::now::NEWS_PREFIX,
+        crate::outbound_record::NOTE_PREFIX,
+        crate::outbound_record::UNSAVED_PREFIX,
+        crate::outbound_record::SENT_PREFIX,
+        ouro_sense_host::host::BRIEF,
+    ]
+    .iter()
+    .chain(&ouro_sense_host::host::CARRY_ON)
+    .any(|start| text.starts_with(start))
+        || ouro_sense_host::relay::holds_handed(text)
+        || ouro_core::waiting::is_line(text)
+}
+
+/// Why a message is left out of a guest's request.
+pub(crate) const NOT_FOR_GUESTS: &str = "from a turn of higher trust";
+
+/// `history` as a turn of trust `viewer` is sent it: [`left_in`], without the name of any other
+/// chat for a guest.
+pub(crate) fn heard_by<'h>(
+    viewer: Trust,
+    room: Option<&ReplyTo>,
+    history: &'h [Message],
+    start: usize,
+    sends: &TakenSends,
+) -> Cow<'h, [Message]> {
+    let mut heard = left_in(viewer, room, history, start, sends);
+    if viewer.is_guest() {
+        hide_sessions(&mut heard, room);
+    }
+    heard
+}
+
+/// What of `history` a turn of trust `viewer` may hear, borrowed when that is all of it. Each
+/// turn's own steps stay with it, and a guest's turn gets what was said in the chat by those above
+/// it. A turn whose trust isn't on record counts as above it. From `start` on, the messages are
+/// the running turn's. Each message keeps its place; one with nothing left is marked removed, in
+/// this copy only.
+pub(crate) fn left_in<'h>(
+    viewer: Trust,
+    room: Option<&ReplyTo>,
+    history: &'h [Message],
+    start: usize,
+    sends: &TakenSends,
+) -> Cow<'h, [Message]> {
+    if !viewer.is_guest() {
+        return Cow::Borrowed(history);
+    }
+    let start = start.min(history.len());
+    let mut heard = Cow::Borrowed(history);
+    let mut from = 0;
+    while from < start {
+        // A note was left between turns, so it belongs to none of them.
+        let note = |m: &Message| m.id.as_deref().and_then(crate::outbound_record::note_trust);
+        let opens = |m: &Message| turn_context_of(m).is_some() || note(m).is_some();
+        let left = note(&history[from]);
+        let end = (from + 1..start)
+            .find(|&i| left.is_some() || opens(&history[i]))
+            .unwrap_or(start);
+        let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
+        if of.is_none_or(|trust| trust > viewer) {
+            keep_said(&mut heard.to_mut()[from..end], room, sends);
+        }
+        from = end;
+    }
+    heard
+}
+
+/// A turn's opening evidence, cut to when it was, who wrote and their trust.
+fn when_and_who(block: &str) -> Option<String> {
+    let kept = ["time_utc:", "sender:", "trust:"]
+        .iter()
+        .filter_map(|key| block.lines().find(|line| line.starts_with(key)));
+    ouro_mind::prompt::render_turn_context(&kept.collect::<Vec<_>>().join("\n"))
+}
+
+/// The trust in a turn's opening evidence.
+fn trust_of(block: &str) -> Option<Trust> {
+    let line = block.lines().find_map(|l| l.strip_prefix("trust: "))?;
+    Trust::ALL
+        .into_iter()
+        .find(|&trust| line.starts_with(crate::format_trust(trust)))
+}
+
+/// Leaves only what was said in the chat in `turn`, the messages of one turn. A turn that wrote
+/// to the chat with `send_message` said only that there ([`ouro_core::waiting`]).
+fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
+    let sent: Vec<Vec<String>> = (0..turn.len())
+        .map(|i| match room {
+            Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
+            None => Vec::new(),
+        })
+        .collect();
+    let wrote = sent.iter().any(|texts| !texts.is_empty());
+    // Nobody hears how a habit's run ends.
+    let unheard = (turn.first().and_then(turn_context_of))
+        .is_some_and(|block| block.lines().any(|line| line == "sense: habit"));
+    // A text handed back unsent reached no one, whichever turn sent before it.
+    let handed_back = |m: &Message| {
+        m.content.iter().any(|b| {
+            matches!(b, ContentBlock::Text { text, .. }
+                if text.starts_with(ouro_core::waiting::NOT_SENT))
+        })
+    };
+    let back: Vec<bool> = (1..=turn.len())
+        .map(|next| turn.get(next).is_some_and(handed_back))
+        .collect();
+    for ((m, sent), back) in turn.iter_mut().zip(sent).zip(back) {
+        // What was sent to this chat from another session.
+        if m.proactive_outbound {
+            continue;
+        }
+        let evidence = turn_context_of(m).map(when_and_who);
+        let mut content = std::mem::take(&mut m.content);
+        if m.role == Role::Assistant {
+            let unsent = wrote
+                || unheard
+                || back
+                || content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+            content.retain(|b| {
+                matches!(b, ContentBlock::Text { text, .. } if !unsent && !is_silent_reply(text))
+            });
+            content.extend(sent.into_iter().map(ContentBlock::text));
+        } else {
+            content.drain(..usize::from(evidence.is_some()));
+            content.retain_mut(|b| match b {
+                // What another session sent this chat while the turn ran was said here too.
+                ContentBlock::Text { text, .. } if sends.holds(text) => true,
+                ContentBlock::Text { text, .. } if !harness_wrote(text) => {
+                    *text = without_notes(spoken(text));
+                    !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
+                }
+                ContentBlock::Media { .. } => true,
+                _ => false,
+            });
+            if let Some(evidence) = evidence.flatten()
+                && !content.is_empty()
+            {
+                content.insert(0, ContentBlock::text(evidence));
+            }
+        }
+        if content.is_empty() {
+            m.removed.get_or_insert_with(|| NOT_FOR_GUESTS.into());
+        }
+        m.content = content;
+    }
+}
+
+/// `text` without what a side turn's hand-back says of it ([`HANDED_BACK`]).
+fn without_notes(text: &str) -> String {
+    let (mut kept, mut rest) = (String::new(), text);
+    while let Some((before, note)) = rest.split_once(HANDED_BACK[0]) {
+        kept += before;
+        rest = note
+            .split_once(HANDED_BACK[1])
+            .map_or("", |(_, after)| after);
+    }
+    kept + rest
 }
 
 /// Owed messages arrive quoted before the new message. They are listed separately from
@@ -245,6 +506,7 @@ pub(crate) fn turn_taking(
     if !req.clean_context && !current.trim().is_empty() {
         said.push(Said {
             from_agent: false,
+            has_send_header: false,
             who: one_line(req.sender_name.as_deref().unwrap_or("someone")),
             at_ms: Some(now),
             message_id: req.reply_to.as_ref().and_then(|to| to.message_id.clone()),
@@ -441,7 +703,9 @@ fn one_line(text: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::outbound_record::{live_guidance, note_text, send_id};
     use ouro_mind::prompt::attach_turn_context;
+    use serde_json::json;
 
     fn t0() -> u64 {
         ouro_arc::parse_iso8601_utc_ms("2025-12-10T09:00:00Z").unwrap()
@@ -604,6 +868,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_recorded_send_speaks_for_itself_in_the_recent_exchange() {
+        let words = "[you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.";
+        let history = [
+            Message::assistant_text(words).with_proactive_outbound(),
+            inbound("Guest", t0(), &format!("You wrote: {words}")),
+        ];
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(text.contains(&format!("\n- {words}\n")), "{text}");
+        assert!(
+            text.ends_with(&format!("Guest: You wrote: {words}")),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn shows_who_said_what_and_when_and_leaves_out_harness_content() {
         let history = vec![
             inbound("Ari", t0() - 3_600_000, "Is dinner booked?"),
@@ -615,6 +894,7 @@ mod tests {
                 ],
                 id: None,
                 read_notes: Vec::new(),
+                pending_trim: None,
                 wait: None,
                 proactive_outbound: false,
                 removed: None,
@@ -630,6 +910,7 @@ mod tests {
                 }],
                 id: None,
                 read_notes: Vec::new(),
+                pending_trim: None,
                 wait: None,
                 proactive_outbound: false,
                 removed: None,
@@ -681,5 +962,315 @@ mod tests {
         }
         assert!(text.contains('…'));
         assert!(text.chars().count() < 2_400);
+    }
+
+    /// A turn's messages: its opening, a step that looks something up and writes to the chat, and
+    /// its last words.
+    fn turn(trust: &str, asked: &str, sent: Option<&str>) -> Vec<Message> {
+        let mut opening = Message::user_text(asked);
+        let evidence = format!("time_utc: now\nsender: Robin (friend_id: robin)\ntrust: {trust}");
+        let block = ouro_mind::prompt::render_turn_context(&format!("{evidence}\nBOARD")).unwrap();
+        opening.content.insert(0, ContentBlock::text(block));
+        let mut calls = vec![
+            ContentBlock::text("THINKING ALOUD"),
+            ContentBlock::tool_use("look", "read_file", json!({"path": "LOOKED"})),
+        ];
+        let mut results = vec![ContentBlock::tool_result("look", "FOUND", false)];
+        for (id, chat, text) in [
+            ("here", "orchard", sent),
+            ("there", "other", Some("ELSEWHERE")),
+        ] {
+            let Some(text) = text else { continue };
+            let to = json!({"sense": "chat", "conversation_id": chat, "text": text});
+            calls.push(ContentBlock::tool_use(id, "send_message", to));
+            results.push(ContentBlock::tool_result(
+                id,
+                r#"{"delivered": true}"#,
+                false,
+            ));
+        }
+        results.extend(
+            [
+                "and pears?",
+                "[harness: now] NEWS",
+                "[from your own session elsewhere] NOTE",
+                "[you sent this to this chat via the app at now] HELD",
+                "[from your session elsewhere, for this chat; HANDED",
+                "[You are answering beside yourself. BRIEF",
+                "[Sam has waited 40 s for your reply; WAITED",
+            ]
+            .map(ContentBlock::text),
+        );
+        let (calls, results) = (Message::assistant(calls), Message::user(results));
+        vec![
+            opening,
+            calls,
+            results,
+            Message::assistant_text("LAST WORDS"),
+        ]
+    }
+
+    fn heard(viewer: Trust, history: &[Message]) -> (Vec<Message>, String) {
+        let room = ReplyTo {
+            sense: "chat".into(),
+            conversation_id: "orchard".into(),
+            message_id: None,
+            in_reply_to: None,
+        };
+        let heard = heard_by(
+            viewer,
+            Some(&room),
+            history,
+            history.len(),
+            &TakenSends::of(history),
+        )
+        .into_owned();
+        let sent = format!("{:?}", ouro_core::message::sendable_messages(&heard));
+        (heard, sent)
+    }
+
+    #[test]
+    fn a_chats_words_are_shared_and_steps_are_not() {
+        for (trust, viewer) in [
+            ("Family (saved)", Trust::Friend),
+            ("Own (your own work) (task)", Trust::Friend),
+            ("Friend (saved)", Trust::Acquaintance),
+        ] {
+            let history = turn(trust, "Apples?", None);
+            let (kept, sent) = heard(viewer, &history);
+            assert_eq!(kept.len(), history.len(), "each message keeps its number");
+            for said in ["sender: Robin", "Apples?", "and pears?", "LAST WORDS"] {
+                assert!(sent.contains(said), "{said}: {sent}");
+            }
+            for unsaid in [
+                "BOARD",
+                "ALOUD",
+                "LOOKED",
+                "FOUND",
+                "ELSEWHERE",
+                "NEWS",
+                "NOTE",
+                "HELD",
+                "HANDED",
+                "BRIEF",
+                "WAITED",
+            ] {
+                assert!(!sent.contains(unsaid), "{unsaid}: {sent}");
+            }
+            // Once a turn writes with `send_message`, its last words reach no one.
+            let (_, sent) = heard(viewer, &turn(trust, "Apples?", Some("Two baskets.")));
+            assert!(
+                sent.contains("Two baskets.") && !sent.contains("LAST WORDS"),
+                "{sent}"
+            );
+            assert!(!sent.contains("ELSEWHERE"), "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_send_a_turn_was_handed_is_shown_to_guests_and_in_the_recent_exchange() {
+        let mut history = turn("Family (saved)", "Apples?", None);
+        let exchange = |history: &[Message]| render_recent_exchange("chat:orchard", history, 0);
+        // Nothing on record says a send reached this turn, so the line proves nothing.
+        assert!(!heard(Trust::Friend, &history).1.contains("HELD"));
+        assert!(!exchange(&history).contains("HELD"));
+
+        // Nor does the id of another send.
+        let line = "[you sent this to this chat via the app at now] HELD";
+        history[0].read_notes = vec![send_id("key", "[you sent this to this chat via x] No")];
+        assert!(!heard(Trust::Friend, &history).1.contains("HELD"));
+        assert!(!exchange(&history).contains("HELD"));
+
+        // The id can be on any message: a turn that went on after an approval saves it later.
+        history[3].read_notes = vec![send_id("key", line)];
+        let (_, sent) = heard(Trust::Friend, &history);
+        assert_eq!(sent.matches("HELD").count(), 1, "{sent}");
+        assert!(!sent.contains("NEWS") && !sent.contains("NOTE"), "{sent}");
+        let exchange = exchange(&history);
+        assert_eq!(exchange.matches("HELD").count(), 1, "{exchange}");
+        assert!(exchange.contains(&format!("\n- {line}")), "{exchange}");
+    }
+
+    #[test]
+    fn a_guests_turn_never_sees_the_name_of_another_chat() {
+        const AT: u64 = 1_766_241_000_000;
+        // One line from each writer, about session `from`. The first notes had no time.
+        let lines = |from: &str| {
+            let handed = ouro_sense_host::relay::Handed {
+                from,
+                text: "THREE",
+                in_reply_to: None,
+                key: "k",
+            };
+            [
+                note_text(from, AT, "ONE [at noon]"),
+                live_guidance("the Control API", Some(from), AT, "TWO"),
+                handed.framed(),
+                format!("[from your own session {from}] FOUR, at 2026-12-20T14:30:00Z]"),
+            ]
+        };
+        let sam = lines("imessage:Sam at +15550100");
+        // This chat's own side turn, and words that only look like a name.
+        let ours = live_guidance("send_message", Some("chat:orchard#side"), AT, "FIVE");
+        let plain = live_guidance("send_message", None, AT, "Back from lunch at one");
+        for trust in ["Friend (saved)", "Family (saved)"] {
+            let mut history = turn(trust, "Apples?", None);
+            // Read by the running turn, with the send's receipt on another message.
+            let read = sam.iter().chain([&ours]).map(ContentBlock::text);
+            history[2].content.extend(read);
+            history[3].read_notes = vec![send_id("key", &sam[1])];
+            // Left while no turn ran.
+            history.push(Message::user_text(&sam[0]).with_id("note:x:1"));
+            for line in [&sam[1], &ours, &plain] {
+                history.push(Message::assistant_text(line).with_proactive_outbound());
+            }
+            let (kept, sent) = heard(Trust::Friend, &history);
+            assert!(!sent.contains("+15550100"), "{sent}");
+            let elsewhere = lines("elsewhere");
+            // Only what was said in the chat is left of a turn above the guest's.
+            let left = if trust.starts_with("Friend") { 4 } else { 2 };
+            for line in elsewhere[..left].iter().chain([&ours, &plain]) {
+                assert!(sent.contains(&format!("{line:?}")), "{line}: {sent}");
+            }
+            let taken = TakenSends::of(&kept);
+            assert!(taken.holds(&elsewhere[1]), "its receipt follows the line");
+            for viewer in [Trust::Own, Trust::Family] {
+                assert_eq!(heard(viewer, &history).0, history);
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_can_type_a_line_that_looks_like_the_harnesss() {
+        // The place a time would start is inside the `é`.
+        let typed = "[from your own session éaaaaaaaaaaaaaaaaaaaaaaa] hi";
+        let (_, sent) = heard(Trust::Friend, &turn("Friend (saved)", typed, None));
+        assert!(sent.contains("] hi"), "{sent}");
+    }
+
+    #[test]
+    fn a_guest_hears_that_a_turn_above_it_sent_a_file_and_not_which() {
+        for text in ["", "The map."] {
+            let send = json!({"sense": "chat", "conversation_id": "orchard", "text": text,
+                "attachments": [{"path": "desk/SECRET.png", "name": "SECRET"}]});
+            let mut history = turn("Family (saved)", "Got a map?", None);
+            history[1] =
+                Message::assistant(vec![ContentBlock::tool_use("m", "send_message", send)]);
+            let receipt = ContentBlock::tool_result("m", r#"{"delivered": true}"#, false);
+            history[2] = Message::user(vec![receipt]);
+            let (_, sent) = heard(Trust::Friend, &history);
+            assert!(
+                sent.contains("[you sent a file here]") && sent.contains(text),
+                "{sent}"
+            );
+            assert!(
+                !sent.contains("SECRET") && !sent.contains("LAST WORDS"),
+                "{sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_without_a_reply_address_answers_the_chat_its_session_names() {
+        let mut req = crate::TurnRequest::new("chat:orchard", "approve");
+        let room = room_of(&req).unwrap();
+        assert_eq!((&*room.sense, &*room.conversation_id), ("chat", "orchard"));
+        let asked_in = ReplyTo {
+            message_id: Some("m1".into()),
+            ..room
+        };
+        req.reply_to = Some(asked_in.clone());
+        assert_eq!(room_of(&req), Some(asked_in));
+        assert_eq!(room_of(&crate::TurnRequest::new("owner", "approve")), None);
+    }
+
+    #[test]
+    fn a_turn_no_higher_than_the_viewer_stays_whole_and_an_unmarked_one_does_not() {
+        let friend = turn("Friend (saved)", "Apples?", None);
+        for viewer in [Trust::Friend, Trust::Own, Trust::Family] {
+            assert_eq!(heard(viewer, &friend).0, friend);
+        }
+        let family = turn("Family (saved)", "Plums?", None);
+        let both = [family.clone(), friend.clone()].concat();
+        let (kept, _) = heard(Trust::Friend, &both);
+        assert_eq!(kept[family.len()..], friend);
+        // The turn's own messages are never cut, and nor is anything for the agent itself.
+        assert_eq!(
+            *heard_by(Trust::Friend, None, &both, 0, &TakenSends::default()),
+            both
+        );
+        assert_eq!(heard(Trust::Own, &both).0, both);
+        let unmarked = [
+            Message::user_text("Hi"),
+            Message::user(vec![ContentBlock::tool_result("old", "FOUND", false)]),
+            Message::assistant_text(ouro_core::SILENT_REPLY),
+            Message::assistant_text("[you sent this via the app] Hello").with_proactive_outbound(),
+        ];
+        let (kept, sent) = heard(Trust::Friend, &unmarked);
+        assert!(
+            sent.contains("Hi") && sent.contains("Hello") && !sent.contains("FOUND"),
+            "{sent}"
+        );
+        assert_eq!(kept.iter().filter(|m| m.removed.is_some()).count(), 2);
+    }
+
+    #[test]
+    fn a_note_belongs_to_whoever_it_is_about_and_not_to_the_turn_before_it() {
+        for before in ["Friend (saved)", "Family (saved)"] {
+            let mut history = turn(before, "Apples?", None);
+            for (id, text) in [
+                (
+                    "note:helper:1",
+                    "[from your own session helper at now] SAM KNOWS",
+                ),
+                (
+                    "unsaved:friend:1",
+                    "[an earlier turn here ended at now] OF A FRIEND",
+                ),
+                (
+                    "unsaved:family:1",
+                    "[an earlier turn here ended at now] OF FAMILY",
+                ),
+                (
+                    "unsaved:1",
+                    "[an earlier turn here ended at now] OF SOMEONE",
+                ),
+            ] {
+                history.push(Message::user_text(text).with_id(id));
+            }
+            let (kept, sent) = heard(Trust::Friend, &history);
+            assert_eq!(kept.len(), history.len());
+            assert!(
+                sent.contains("SAM KNOWS") && sent.contains("OF A FRIEND"),
+                "{sent}"
+            );
+            assert!(
+                !sent.contains("OF FAMILY") && !sent.contains("OF SOMEONE"),
+                "{sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_notes_stay_with_their_turn() {
+        let mut history = turn("Family (saved)", "Apples?", None);
+        history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
+        history.push(Message::assistant_text(ouro_core::SILENT_REPLY));
+        for start in ouro_sense_host::host::CARRY_ON {
+            history.push(Message::user_text(format!("{start}Run `PRUNE`.]")));
+        }
+        let [start, end] = HANDED_BACK;
+        history.push(Message::user_text(format!(
+            "{start} It made these calls: PRUNE. {end}\n[Sent a minute ago]\nPears?"
+        )));
+        let (_, sent) = heard(Trust::Friend, &history);
+        assert!(
+            sent.contains("Apples?") && sent.contains("Pears?"),
+            "{sent}"
+        );
+        assert!(
+            !sent.contains("LAST WORDS") && !sent.contains("PRUNE"),
+            "{sent}"
+        );
     }
 }

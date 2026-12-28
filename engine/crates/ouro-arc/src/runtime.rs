@@ -1,12 +1,13 @@
 //! Digest-bound approval ledger, outbound notice dedup/rate limit state, and counts-only counters.
 
 use crate::error::{ArcError, Result};
-use crate::store::ArcStore;
+use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
 use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use ouro_core::telemetry::{Level, TelemetryEvent};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::sync::Arc;
 
 /// Only the handle for this direct resume has this binding. Sense approvals instead
@@ -572,6 +573,21 @@ impl ArcStore {
             if saved != body {
                 return Err(ArcError::DigestMismatch { key });
             }
+            Ok(())
+        })
+    }
+
+    /// Remember the answering turn independently of the checkpointed tool step.
+    /// A reused call ID may retrieve an earlier receipt but cannot take ownership.
+    pub fn bind_imessage_turn(&self, turn: &str, send: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs(key, body)
+                 SELECT 'send-turn:' || ?1, json_quote(?2)
+                 WHERE NOT EXISTS (SELECT 1 FROM side_effect_journal WHERE idempotency_key = ?1)
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body",
+                params![send, turn],
+            )?;
             Ok(())
         })
     }
@@ -1325,6 +1341,44 @@ impl ArcStore {
             )?;
             Ok(n as u64)
         })
+    }
+
+    /// Records the events `take` gives, in order: only their diagnostic metadata, never their
+    /// attribute maps. An event can come from inside a transaction of this store, so while the
+    /// connection is in use, or another process is writing, this neither waits nor calls `take`.
+    pub fn record_daemon_events(&self, take: impl FnOnce() -> Vec<TelemetryEvent>) -> Result<()> {
+        let Some(conn) = self.try_lock_conn() else {
+            return Ok(());
+        };
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        let begun = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate);
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        let tx = match begun.map_err(ArcError::from) {
+            Err(e) if e.is_busy() => return Ok(()),
+            begun => begun?,
+        };
+        for event in take() {
+            let level = match event.level {
+                Level::Debug => "debug",
+                Level::Info => "info",
+                Level::Warn => "warn",
+                Level::Error => "error",
+            };
+            let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                to_i64(event.ts_ms, "ts_ms")?,
+                level,
+                event.component,
+                event.name,
+                turn_id
+            ])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Counts-only telemetry. Names are short identifiers, never content.

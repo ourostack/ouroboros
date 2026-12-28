@@ -128,6 +128,11 @@ export function productAgentAmong(agents: readonly string[]): string | null {
   return owned.length === 1 ? owned[0]! : null
 }
 
+/** The agent responsible for this machine's scheduled work. Never invent a recipient. */
+export function schedulerAgentAmong(managed: readonly string[]): string | undefined {
+  return productAgentAmong(managed) ?? managed[0]
+}
+
 /** The habit the product runs for this agent under this name, or null. Habit names come from bundle files, so only the product's own entries count. */
 export function productHabit(agentName: string, habitName: string): ProductHabit | null {
   const habits = productFor(agentName)?.habits

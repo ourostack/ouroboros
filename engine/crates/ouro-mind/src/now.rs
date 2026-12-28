@@ -98,11 +98,21 @@ pub struct Asked {
     pub words: String,
     /// How many of its steps are done, and the ones that are not.
     pub done: usize,
-    pub left: Vec<String>,
+    pub left: Vec<Step>,
+    pub paused: bool,
     /// The card or task it is on, or why nothing keeps it. What is live there is [`Work`].
     pub kept_by: Result<String, String>,
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub due: Option<String>,
+}
+
+/// A step keeps its original position even when the others are done or have the same words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub number: usize,
+    pub text: String,
+    /// Only live work that explicitly names this promise and step. Family only.
+    pub by: Vec<String>,
 }
 
 /// What is live on an open card or a task keeping an ask.
@@ -166,6 +176,61 @@ pub struct Waiting {
     pub oldest: String,
 }
 
+/// Only the label meant for the board and an opaque offer id, never the report itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Problems {
+    pub unclaimed: Vec<Named>,
+    pub mine: Vec<Named>,
+    pub local_only: usize,
+    pub elsewhere: usize,
+    pub partial: bool,
+}
+
+// #3623 reported four idle cards. This lane chose four extra cards on 2026-12-25
+// to fit that case on one line; tentative, and never at the expense of an ask.
+// Use the same brief preview for reported problems (#3712).
+const SHOWN: usize = 4;
+
+impl Problems {
+    fn lines(&self, out: &mut Vec<String>) {
+        for (jobs, heading) in [
+            (&self.unclaimed, "Nobody has accepted"),
+            (&self.mine, "Accepted by this board's session, still open"),
+        ] {
+            if jobs.is_empty() {
+                continue;
+            }
+            let mut preview: Vec<_> = jobs
+                .iter()
+                .take(SHOWN)
+                .map(|job| format!("{} [{}]", gist(job.label()), clean(&job.id)))
+                .collect();
+            if jobs.len() > SHOWN {
+                preview.push(format!("{} more", jobs.len() - SHOWN));
+            }
+            out.push(format!("- {heading}: {}", preview.join("; ")));
+        }
+        if let Some(job) = self.unclaimed.first().or(self.mine.first()) {
+            out.push(format!("- Top-level sessions can check a problem with report_friction {{\"check\":\"{}\"}}. Checking does not accept it.", clean(&job.id)));
+        }
+        if self.local_only > 0 {
+            out.push(format!(
+                "- Open reports without a worker offer: {} in desk/_friction/.",
+                self.local_only
+            ));
+        }
+        if self.elsewhere > 0 {
+            out.push(format!(
+                "- Open reports offered on another machine: {}. Check ownership there.",
+                self.elsewhere
+            ));
+        }
+        if self.partial {
+            out.push("- Some problem reports could not be read. Check desk/_friction/ before taking work.".into());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
@@ -175,11 +240,14 @@ pub struct NowBoard {
     pub untold: Vec<Untold>,
     /// Where only Family reads: work keeping asks, and other open cards with nothing live.
     pub work: Vec<Work>,
+    pub problems: Problems,
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
+    /// These explain a deliberate gap in coverage, even without an open card.
+    pub paused_watches: Vec<(String, String)>,
     pub due: Vec<Due>,
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
@@ -209,7 +277,11 @@ impl NowBoard {
             && self.asked.is_empty()
             && self.untold.is_empty()
             && (!self.all_family
-                || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
+                || (self.work.is_empty()
+                    && self.paused_watches.is_empty()
+                    && !self.cards_unknown
+                    && !self.work_unknown
+                    && self.problems == Problems::default()))
             && self.due.is_empty()
             && self.waiting.is_empty()
     }
@@ -248,6 +320,7 @@ impl NowBoard {
             out.push(line);
         }
         out.extend(self.said());
+        let mut show_steps = false;
         for a in self
             .asked
             .iter()
@@ -255,8 +328,8 @@ impl NowBoard {
         {
             let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
             if !a.left.is_empty() {
-                let left: Vec<String> = a.left.iter().map(|s| clean(s)).collect();
-                line.push_str(&format!("; {} done, left: {}", a.done, left.join("; ")));
+                show_steps |= self.all_family;
+                line.push_str(&format!("; {} done, {}", a.done, self.steps(a)));
             }
             if let Some(due) = &a.due {
                 line.push_str(&format!("; due {due}"));
@@ -266,6 +339,15 @@ impl NowBoard {
                 Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
             out.push(format!("{line} [{}]", clean(&a.id)));
+        }
+        if show_steps {
+            out.push(
+                "- Only work naming a step counts. Check for unmarked work before starting. \
+                In a session brief or task/watch prompt put `Promise-Step: id#number` on its own \
+                line per step. When done, use track_promise with action `step`, the [id], \
+                step_number and a note."
+                    .into(),
+            );
         }
         for u in self
             .untold
@@ -287,6 +369,7 @@ impl NowBoard {
             ));
         }
         if self.all_family {
+            self.problems.lines(&mut out);
             self.show_work(&mut out);
         }
         let mut has_unkept = false;
@@ -333,6 +416,40 @@ impl NowBoard {
         (out.len() > 1).then(|| out.join("\n"))
     }
 
+    fn steps(&self, ask: &Asked) -> String {
+        if !self.all_family {
+            let left: Vec<_> = ask.left.iter().map(|s| clean(&s.text)).collect();
+            return format!("left: {}", left.join("; "));
+        }
+        // Keep the gaps first. A task covering several steps needs naming only once.
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for step in &ask.left {
+            let label = format!("#{} {}", step.number, clean(&step.text));
+            groups.entry(&step.by).or_default().push(label);
+        }
+        let mut parts = Vec::new();
+        if ask.paused {
+            parts.push("paused".into());
+        }
+        for (sources, labels) in groups {
+            let who = if !sources.is_empty() {
+                sources
+                    .iter()
+                    .map(|s| gist(s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else if ask.paused {
+                "left".into()
+            } else if self.work_unknown || self.remote_unknown || self.cards_unknown {
+                "coverage unknown".into()
+            } else {
+                "nobody linked".into()
+            };
+            parts.push(format!("{who}: {}", labels.join("; ")));
+        }
+        parts.join("; ")
+    }
+
     fn show_work(&self, out: &mut Vec<String>) {
         if self.cards_unknown {
             out.push("- some cards are unknown: I couldn't read the whole desk".into());
@@ -341,20 +458,26 @@ impl NowBoard {
             out.push("- work on open cards is unknown: I couldn't read all tasks, watches or sessions. Look before starting one.".into());
             return;
         }
+        for (id, what) in &self.paused_watches {
+            out.push(format!(
+                "- watch {} is paused: \"{}\"",
+                clean(id),
+                gist(what)
+            ));
+        }
         let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
         out.extend(live.iter().map(|w| format!("- on {}", w.line())));
-        if idle.is_empty() {
-            return;
-        }
-        if self.remote_unknown {
+        if self.remote_unknown
+            && (!idle.is_empty() || self.asked.iter().any(|a| !a.left.is_empty()))
+        {
             out.push(
                 "- watches on other machines are unknown: I couldn't confirm their latest notes"
                     .into(),
             );
         }
-        // #3623 reported four idle cards. This lane chose four extra cards on 2026-12-25
-        // to fit that case on one line; tentative, and never at the expense of an ask.
-        const SHOWN: usize = 4;
+        if idle.is_empty() {
+            return;
+        }
         let asked: std::collections::HashSet<_> = self
             .asked
             .iter()
@@ -595,6 +718,28 @@ fn clean(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn problem_offers_stay_brief_and_do_not_reach_a_restricted_board_or_news() {
+        let mut board = NowBoard {
+            all_family: true,
+            problems: Problems {
+                unclaimed: (0..7)
+                    .map(|n| named(&format!("job-{n}"), Some("Printer")))
+                    .collect(),
+                partial: true,
+                ..Problems::default()
+            },
+            ..NowBoard::default()
+        };
+        let text = board.render().unwrap();
+        assert!(text.contains("Printer [job-0]") && text.contains("3 more"));
+        assert!(!text.contains("job-4"));
+        assert!(text.contains("could not be read"));
+        assert_eq!(board.render_news(), None);
+        board.all_family = false;
+        assert_eq!(board.render(), None);
+    }
+
     fn named(id: &str, name: Option<&str>) -> Named {
         Named {
             id: id.into(),
@@ -688,6 +833,7 @@ mod tests {
                 who: "Pat".into(),
                 words: "book it".into(),
                 done: 0,
+                paused: false,
                 left: Vec::new(),
                 kept_by: Ok("trips/ferry".into()),
                 due: None,
@@ -736,6 +882,7 @@ mod tests {
                 who: "Pat".into(),
                 words: "book\nit".into(),
                 done: 0,
+                paused: false,
                 left: Vec::new(),
                 kept_by: Ok("trips/boat".into()),
                 due: Some("2026-12-24".into()),
@@ -822,7 +969,12 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "private ask".into(),
-                left: vec!["private step".into()],
+                left: vec![Step {
+                    number: 1,
+                    text: "private step".into(),
+                    by: vec!["watch private-watch".into()],
+                }],
+                paused: false,
                 done: 0,
                 due: None,
                 kept_by: Ok("private/card".into()),
@@ -910,6 +1062,9 @@ mod tests {
         assert_eq!(restricted.render(), None);
         restricted.direct_friend = Some("pat".into());
         let personal = restricted.render().unwrap();
+        restricted.asked[0].left[0].by.clear();
+        assert_eq!(restricted.render().as_deref(), Some(personal.as_str()));
+        assert!(!personal.contains("private-watch") && !personal.contains("Promise-Step"));
         assert!(personal.contains("private ask") && personal.contains("private outcome"));
         assert!(personal.contains("Send Sam the deck") && !personal.contains("Call Sam"));
         assert!(!personal.contains(UNKEPT_NEXT));

@@ -7,7 +7,7 @@
 - **Native Ouro HX Companions:** [macOS SwiftUI](apps/apple/README.md) · [Windows WinUI 3](apps/windows/README.md)
 - **Pinned Agent Plugins 1.0:** [`plugins/`](../plugins/README.md) · [`plugins/marketplace.json`](../plugins/marketplace.json)
 
-> **Status:** Preview on `main` (`ouro-v2`, `v2-*` GitHub prereleases). The shipping npm release (`npx ouro.bot@latest`) continues to serve v1 (`@ouro.bot/cli`) until live shadow/replay cutover gates complete.
+> **Status:** Preview on `main` (`ouro-v2`, `v2-*` GitHub releases). The shipping npm release (`npx ouro.bot@latest`) continues to serve v1 (`@ouro.bot/cli`) until live shadow/replay cutover gates complete.
 
 ## Verified Resource Budgets & Engineering Bar
 
@@ -37,7 +37,7 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 1 | `ouro-providers` | Provider-native streaming adapters (Anthropic, GitHub Copilot, OpenAI/Codex, Azure, MiniMax, generic OpenAI-compatible), dynamic `/models` discovery, adaptive thinking replay, `defer_loading`, opt-in `providerFallback` |
 | 1 | `ouro-vault` | v2's own client for an agent's Bitwarden-compatible vault: this machine's saved unlock (keychain, DPAPI, Secret Service, sealed or plain file, shared with `ouro`), login, sync, and the items v2 keeps there: the Copilot credential, the copies' key, the A2A key and logins people share |
 | 2 | `ouro-mcp` | MCP `2025-11-25` client & server (`stdio`, Streamable HTTP + SSE, `ui://` MCP App Views, OAuth 2.1 PKCE, vault secret injection), ACP server (`acp-serve`) |
-| 2 | `ouro-hands` | The hands: the shell & restart-surviving background jobs, filesystem tools (both reach the whole machine at Family trust and stay in the workspace below it), sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded `skill-management` skill |
+| 2 | `ouro-hands` | The hands: the shell & restart-surviving background jobs, filesystem tools (both reach the whole machine at Family trust and stay in the workspace below it), sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded skills for managing skills and for [setting an agent up for somebody](#set-up-an-agent-for-somebody) |
 | 3 | `ouro-sense-sdk` | Sense Protocol v1 client transport (Unix socket, also AF_UNIX on Windows; Windows named pipe; stdio), authenticated handshake, replay protection, heartbeats, backpressure, authorize-before-execute gate |
 | 3 | `ouro-chat-sense` | Shared DRY chat adapter primitives (threading, typing keepalives, Markdown-safe chunking, reactions, throttled streaming edits with guaranteed finalization) |
 | 3 | `ouro-voice-sense` | Shared DRY realtime voice primitives (`response.cancel` barge-in when the voice model hears the caller talk, socket-drop reconnect + audio buffering, host-owned PSTN caller-ID trust ceiling, path-confined authenticated media serving, call control) |
@@ -46,6 +46,12 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 4 | `ouro-cli` | Thin Ouro AX-conformant `ouro-v2` CLI (`ax: "outcome/1"` `--json` envelopes, concrete error cards, deterministic exit codes `0`/`1`/`2`/`3`) |
 | 5 | `ouro-sim` | Seeded deterministic fault-injection simulator (6 real-crate scenarios: SQLite WAL/snapshot crash recovery, side-effect `attempted`/reconcile crash, 100% provider 429 outage + `/pause` + mechanical compaction, 1,000-notice storm, adversarial plugin spoofing, concurrent turn locks & sub-agent budgets) |
 | 5 | `ouro-eval` | Clean synthetic `.ouro` bundle fixtures, 5 behavioral cutover evals, counts-only telemetry healing, and controlled-runner resource budget benchmarks (`ouro-eval bench`) |
+
+### Where a record came from
+
+The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place beside promises, scheduled tasks and watches. Arc snapshots carry these records under `record_sources/`. A scheduled task also carries its source in the private note exchanged between copies, separately from where it should send a reply.
+
+`Unknown` means nobody noted where it came from, as for every record from before this and what a habit saves; a record's body is never searched for a guess. Sources are evidence only. They do not set access or change search results, and `arc_query` leaves them out.
 
 ### Isolated First-Party Sense Plugins (`senses/`, 7 crates)
 
@@ -74,6 +80,22 @@ cargo build --release --locked --bin ouro-v2
 ./target/release/ouro-v2 help --json
 ```
 
+### Install a release
+
+On a computer without Rust, unpack a release into `~/.local/bin`. This gets the newest one for a Mac with Apple silicon. On another computer, set `TARGET` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
+
+```bash
+TARGET=aarch64-apple-darwin
+URL=$(curl -fsSL "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100" |
+  grep -o "https://[^\"]*/ouro-v2-v2-[^\"]*-$TARGET.tar.gz" | head -n 1)
+mkdir -p "$HOME/.local/bin"
+curl -fsSL "${URL:?GitHub did not list the releases. Try again in an hour}" |
+  tar -xz --strip-components=1 -C "$HOME/.local/bin"
+"$HOME/.local/bin/ouro-v2" --version
+```
+
+If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
+
 ### Install a shared binary
 
 Test a branch in `target/`. To install from source, run this in `engine/` from a clean checkout of a commit on `origin/main`. Choose the directory where your daemon starts `ouro-v2`:
@@ -91,25 +113,60 @@ For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, t
 
 On macOS, grant the few permissions the engine needs once, up front: [macOS permissions](../docs/macos-permissions.md) lists each one, which program asks and what stops working without it.
 
+### Set up an agent for somebody
+
+`ouro-v2 hatch --answers <file>` makes a person their own agent on this computer and starts it. An agent on ouro-v2 can ask them the questions in a chat and, with somebody it trusts as family, run this for them, using its built-in [`set-up-an-agent`](crates/ouro-hands/skills/set-up-an-agent/SKILL.md) skill. The skill shows the answers file and says which accounts work.
+
+The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux they talk to it with `ouro-v2 chat`. On Windows `ouro-v2` can't keep a model credential yet, so `hatch` refuses before it makes anything.
+
 ### Check what is running
 
-Every `ouro-v2 update`, including one that finds nothing new to install, ends by running `ouro-v2 restart` for each agent that starts from that directory and still runs an older daemon or sense. To restart one yourself, run `ouro-v2 restart --agent <agent>`. It reloads the daemon's LaunchAgent and those of its senses at once, and the new daemon goes on with the turns that cut off, each from its last saved step. Nothing is stopped unless `ouro-v2 up --check` says the daemon would start again. A launchd job outside the daemon does the restart and writes what it did to `state/restart.log`, and keeps at it until a daemon answers. `ouro-v2 doctor` is red while no daemon answers after a restart. An agent can run it from its own shell in a Family turn. A daemon that `up` started with no LaunchAgent, as a new agent's is, is stopped and started again by the command itself, or by a process it leaves behind when the daemon is running a turn.
+Every `ouro-v2 update`, including one that finds nothing new to install, ends by running `ouro-v2 restart` for each agent that starts from that directory and still runs an older daemon or sense. To restart one yourself, run `ouro-v2 restart --agent <agent>`. It reloads the daemon's LaunchAgent and those of its senses at once, and the new daemon goes on with the turns that cut off, each from its last saved step. Nothing is stopped unless `ouro-v2 up --check` says the daemon would start again. A launchd job outside the daemon does the restart and writes what it did to `state/restart.log`, and keeps at it until a daemon answers. `ouro-v2 doctor` is red while no daemon answers after a restart. An agent can run it from its own shell in a Family turn. A daemon that `up` started with no LaunchAgent is stopped and started again by the command itself, or by a process it leaves behind when the daemon is running a turn.
+
+On a Mac, `ouro-v2 restart --agent <agent> --sense <name>` restarts one sense and leaves the daemon and the other senses running. `ouro-v2 doctor --agent <agent> --sense <name>` says whether it is back. The daemon restarts a sense by itself when it hangs, which is when it stops sending even heartbeats without exiting. After four missed beats the daemon drops its connection, and if it hasn't reconnected 30 seconds later, ends the process and has launchd start the job again. Further tries load the job afresh, after waits that double up to an hour. After three tries the agent is told, once, and the tries go on until the sense reconnects. A sense turned off in `agent.json`, and one with no loaded job here, such as one that runs on another machine, is left alone. A quiet chat whose sense still sends heartbeats needs no restart. The daemon only does this for a sense that has connected to it: one that was already hung when the daemon started needs `ouro-v2 restart` or `ouro-v2 doctor --fix`.
 
 `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with its launch file, the senses installed alongside it and the commits connected senses report. `data.build.sense_issues` in `--json` distinguishes an older installed file from a running sense that still needs a restart.
 
+`ouro-v2 doctor` marks a connected sense `unproven` when incoming messages are unusually quiet or there is too little history to tell. It compares the silence with that sense's own past ones, over the last 60 days of messages, or the last 64 messages if those go further back. A silence more than three times the second longest is unusual, so nights and weekends count as normal and one long outage doesn't. It can't tell until messages have come on four days, a week or more apart from first to last. Replies, relays, reactions, approval answers, late transcripts, texts handed over by another machine and calls the agent placed don't count as arrivals. In `--json`, `data.senses` reports `incoming` (`usual`, `quiet` or `unproven`), `incoming_gap_ms` and `usual_gap_ms`. Silence alone never makes a sense red or triggers a repair.
+
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
+
+After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready.
 
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 
+### Check whether the agent can answer
+
+`data.ready` covers mistakes in the bundle. **To learn whether the agent can answer a new message now, read `data.can_answer`:**
+
+| `can_answer` | Meaning |
+| --- | --- |
+| `true` | A model answered the last call that says anything about the next one, the lane's own or a `providerFallback` one. |
+| `false` | It can't, and `data.cannot_answer.reason` says why. |
+| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, or the daemon is starting or isn't answering. |
+
+| `cannot_answer.reason` | Meaning |
+| --- | --- |
+| `sign_in` | The provider refuses the sign-in, or none it can use is stored, and no fallback answered. It stands until a model answers or the lane or its credential changes, and `last_ms_ago` says how old the last refusal is. |
+| `credential_store` | The sign-in can't be read yet, as while the vault is locked after a restart. |
+| `bundle` | The bundle has a mistake that stops every turn. |
+| `not_running` | No daemon runs here. |
+
+The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading the status asks no model. A pause doesn't change it, since a paused agent still replies.
+
+`data.detached_turns` lists the turns whose client has gone. Each has a `state`: `running`, `queued` behind the turn that has its session (`waits_for_session`), or `waiting` to start. The last two give `waiting_ms` in place of `running_ms`. `since_progress_ms` is there only once a turn has made a model step.
+
 ### Updates at a lull
 
 `ouro update` updates `ouro` and then runs `ouro-v2 update`, so both are current without waiting for a lull; `ouro update --check` changes nothing.
 
-A daemon on a Mac updates its install by itself. Once an hour it starts a launchd job, `ouro-v2 update --at-lull` (run by hand, that command starts the same job, and launchd keeps it to one at a time), which looks for a newer `v2-*` release through the same SHA-256-verified path as `ouro-v2 update`. The job installs it only at a lull: no turn running in any agent that install starts, and no person has messaged any of them for 15 minutes. A message counts when it comes from a chat, a call or mail. Messages from other agents (A2A) and coding sessions (MCP and the CLI) don't, even when one is handed to a person's chat, and neither do habits, scheduled tasks and sub-agents. Someone typing in the CLI looks the same as a coding session, so they don't count either. After 24 hours of waiting, the job installs the newest release at the first check with no turn running. A newer release doesn't restart the clock. The job waits for a running turn to end and never cuts one off. While it waits, its log gives everything that held it at the last check. It never replaces a build that is as new or newer, such as one you install by hand while it waits.
+A daemon on a Mac updates its install by itself. Once an hour it starts a launchd job, `ouro-v2 update --at-lull` (run by hand, that command starts the same job, and launchd keeps it to one at a time), which looks for a newer `v2-*` release through the same SHA-256-verified path as `ouro-v2 update`. The job installs it only at a lull: no turn running in any agent that install starts, and no person has messaged any of them for 15 minutes. A message counts when it comes from a chat, a call or mail. Messages from other agents (A2A) and coding sessions (MCP and the CLI) don't, even when one is handed to a person's chat, and neither do habits, scheduled tasks and sub-agents. Someone typing in the CLI looks the same as a coding session, so they don't count either.
 
-After the install the job restarts each agent that was running. It checks that each runs the new build, as `ouro-v2 status` shows it, and that every `ouro-v2 doctor` line that was green before is still green. Lines that were already red, such as `copies` on one machine, don't count. If an agent fails either check, the job puts the old binaries back and restarts the agents onto them. Doctor's `update` line then turns red, says which release failed and why, and stays red until another build is installed. The job doesn't try that release again; a newer one installs at the next lull. If the old build can't be seen running again either, the red line gives the commands that put it back by hand. Each run writes what it did to `state/auto-update.log` in the bundle of the agent that started it.
+After 24 hours of waiting, the job installs the newest release at its next check, even with turns running: the restart cuts them off, and the new daemon goes on with each from its last saved step, as after `ouro-v2 restart`. A tool call that was running then comes back as one that may or may not have finished. A newer release doesn't restart the clock. Before the 24 hours are over the job never cuts a turn off to install; it does to put a failed build back. An agent whose daemon runs and doesn't answer still holds the install. While a release waits, doctor's `update` line names it and says since when, what held it at the last check, and from when turns and messages no longer hold it. It never replaces a build that is as new or newer, such as one you install by hand while it waits.
+
+After the install the job restarts each agent that was running. It checks that each runs the new build, as `ouro-v2 status` shows it, and that every `ouro-v2 doctor` line that was green before is still green. Lines that were already red, such as `copies` on one machine, don't count. If an agent fails either check, the job puts the old binaries back and restarts the agents onto them at once, whatever they run. Doctor's `update` line then turns red, says which release failed and why, and stays red until another build is installed. The job doesn't try that release again; a newer one installs at the next lull. If the old build can't be seen running again either, the red line gives the commands that put it back by hand. Each run writes what it did to `state/auto-update.log` in the bundle of the agent that started it.
 
 On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, through `ouro self-update --unattended`, and writes none of v1's launchd jobs. It leaves `ouro` alone where a v1 agent runs or where v1's own update job, `bot.ouro.updater`, is loaded. A failed `ouro` update never stops, rolls back or restarts `ouro-v2`: doctor's `ouro` line turns red, says why, and turns green after a run that works. A lost connection turns it red after three runs in a row, and no run at all after four days. The last result is in `~/.ouro-cli/auto-update-ouro.json`.
 
@@ -159,13 +216,55 @@ ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
-On a Mac where a LaunchAgent runs the agent, `ouro-v2 up` has launchd start it, loading the job when it isn't loaded, and `ouro-v2 down` unloads the job so launchd doesn't start the daemon again until `ouro-v2 up` or the next login. A flag that asks for another setup, such as `--addr` or `--lane`, starts a daemon outside launchd.
+For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
 
-Without a LaunchAgent, `ouro-v2 up` detaches by default (spawning `ouro-v2 up --foreground` — on Windows via PowerShell `Start-Process`) and starts the loopback Control API plus the in-process habit scheduler. `ouro-v2` does not yet ship a built-in OS service installer; pass `--foreground` to supervise it under `launchd`, `systemd`, a container runtime, or Windows Task Scheduler / a service wrapper. On native Windows, the daemon serves `<bundle>\state\sense.sock` as an AF_UNIX socket on Windows 10 1803 and later (older Windows runs without it), and a sense started with `--sense-socket <that path>` connects; a pipe name or a whole `\\.\pipe\<name>` path there opens that pipe. The socket file keeps the permissions of the bundle's `state` folder, where Unix sets `0600`. A stopping daemon removes that file only while Windows still reports it as the very file it made. After a crash or a power loss, `up` removes a file at that path only when it is an AF_UNIX socket, `state/daemon.json` records this path and this file's id for a daemon whose process is gone, and nothing answers on it. Anything else is kept, and `up` asks for a `--sense-socket` path where nothing exists. CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend.
+Run `up` again after an interruption. It finishes setup without replacing a running daemon. `ouro-v2 down` stops the service until the next `up` or automatic start. Flags that ask for a different setup, such as `--addr`, `--lane` or `--credential-stdin`, don't install a daemon service. Synthetic agents get no jobs.
+
+Without a service, `ouro-v2 up` detaches by default (spawning `ouro-v2 up --foreground` — on Windows via PowerShell `Start-Process`) and starts the loopback Control API plus the in-process habit scheduler. Pass `--foreground` to supervise it yourself. On native Windows, the daemon serves `<bundle>\state\sense.sock` as an AF_UNIX socket on Windows 10 1803 and later (older Windows runs without it), and a sense started with `--sense-socket <that path>` connects; a pipe name or a whole `\\.\pipe\<name>` path there opens that pipe. The socket file keeps the permissions of the bundle's `state` folder, where Unix sets `0600`. A stopping daemon removes that file only while Windows still reports it as the very file it made. After a crash or a power loss, `up` removes a file at that path only when it is an AF_UNIX socket, `state/daemon.json` records this path and this file's id for a daemon whose process is gone, and nothing answers on it. Anything else is kept, and `up` asks for a `--sense-socket` path where nothing exists. CLI keychain writes require a vault backend or `--credential-file`/`--credential-stdin`, and confined sandbox profiles require the container backend.
+
+A daemon can freeze and keep running, and launchd and systemd only start one again after it exits. So for an agent kept in `~/AgentBundles` (or `OURO_AGENT_HOME`), `ouro-v2 up` also writes a job that runs `ouro-v2 mind` every minute. On a Mac that job is the LaunchAgent `bot.ouro.v2.<agent>.minder`. On Linux it's the systemd user timer `ouro-v2-minder-<agent>.timer`, which runs only while you're logged in unless `loginctl enable-linger` keeps it going. Windows has no such job yet, and `mind` says so there. Each look gives the daemon 30 seconds to answer `/v1/health` (`--wait` changes that) and checks that its scheduler went round in the last 5 minutes (`scheduler_tick_ms_ago`). Any answer counts as alive, even a 503 from a daemon with too many callers. After three failed looks in a row, each at least 45 seconds after the one before, the minder stops the daemon with SIGKILL and has it started again: by launchd where a LaunchAgent runs it, by `up` where a plain `up` did, or by the systemd service it runs in. It first checks that the process is this agent's daemon and that one of those will start it. If not, it stops nothing, and `mind` fails and says why. When the restart itself fails, `mind` says so and every look tries again (or, for a systemd service, checks whether systemd has), until a daemon answers or someone runs `down`. Turns go on from their last saved step. When the same build freezes twice in ten minutes, the minder first puts back the release before it, as `ouro-v2 rollback` does, but only when that release is older. If an agent of the same name elsewhere already has the job, `up` leaves it alone and says so. It leaves alone a daemon that isn't running, so a daemon stopped with `down` stays stopped. It writes to `state/minder.log` (the journal on Linux) only when it finds something wrong, and keeps its count in `state/minder.json`. To stop minding an agent, unload or disable that job; the next `up` puts it back.
 
 On Windows, the daemon starts a foreground command inside a job that stops its process tree when the daemon dies. A short-lived observer watches a separate, enclosing job and records exit in `state/foreground-jobs`. A replacement daemon waits for proof of exit before the affected conversation or scheduled task runs again. `waiting_for_foreground_exit` in the daemon's status lists sessions still waiting. Other sessions and background jobs can continue.
 
 If both the daemon and observer die before recording exit, a session can stay in doubt. A new boot counts as proof only when the same host reports a changed boot sequence and either reset uptime or newer Windows records for both a full boot and an operating system start. A missing process, elapsed time or a boot attempt alone does not count. Stopping a command cannot undo work it finished before the crash.
+
+On a Mac, `ouro-v2 doctor --json` warns when the agent's LaunchAgent isn't loaded and its user's desktop is missing or can't be checked. `ouro-v2 restart` checks the same `gui/<uid>` domain before it unloads anything.
+
+When a turn is cancelled or a command runs out of time on macOS or Linux, the command's process group gets a quarter of a second to clean up before it is killed. Workers that still hold the command's output open after it ends get the same. A command in a container is stopped at once. If the system refuses to stop the group, `shell` answers `sandbox_cleanup_failed`.
+
+### Start a Windows copy before anyone signs in
+
+Windows Task Scheduler can start `ouro-v2 up --foreground` at boot, with nobody signed in. This starts the daemon. Start external senses separately. If the sandbox is unavailable, the shell stays closed at the default trust.
+
+**1. Check the account and files.** Use a native Windows x64 install and fixed local paths. Have the machine owner provision a dedicated standard local account with **Log on as a batch job** and a non-expiring password. Task Scheduler keeps the password. The registration script does not change account rights or file permissions.
+
+The account needs read access to the install and the lane's provider file, and write access to its bundle. Keep the provider file outside the bundle. Limit both to the account, Administrators and SYSTEM. Don't rely on a desktop keychain, EFS-encrypted files or mapped drives.
+
+**2. Register it and try it.** Stop anything else that runs this bundle. In elevated PowerShell, run [Register-OuroStartup.ps1](tools/Register-OuroStartup.ps1) from the `engine` folder of the source your release was built from. The last line starts the daemon now.
+
+```powershell
+$exe = 'C:\Program Files\Ouro\ouro-v2.exe'
+$bundle = 'C:\Ouro\keeper.ouro'
+$password = Read-Host 'Password for the local Keeper account' -AsSecureString
+$task = .\tools\Register-OuroStartup.ps1 -Account Keeper -Password $password -Executable $exe `
+    -Bundle $bundle -CredentialFile 'C:\Ouro\provider.json'
+Start-ScheduledTask -InputObject $task
+```
+
+**3. Check the copy.** Look for `data.daemon_running` and `data.ready`, both `true`. A running task alone isn't enough. The first start can take a minute while Windows sets the account up.
+
+```powershell
+Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
+& $exe status --bundle $bundle --json
+```
+
+**If it doesn't start:** check `LastTaskResult`. `267011` means the task has never run. Windows can accept a task even when the account can't log on as a batch job. Have the machine owner check that policy and the account's file access. Run `& $exe up --check --bundle $bundle --credential-file 'C:\Ouro\provider.json'` as the task account before retrying. Don't print `state\daemon.json`: it holds the control token.
+
+**If it crashes:** it stays down until the next boot, or until you run `Start-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`.
+
+**To stop it:** run `& $exe down --bundle $bundle` as administrator. To stop it starting at boot too, run `Disable-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`. To retire it or change its paths, stop it and run `Unregister-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`. The files stay, and so do the account and its batch right.
+
+**Check a real restart once on each machine.** The operations owner must restart it, leave everyone signed out and use a remote shell to confirm a new daemon since boot, the expected account in Session 0, both checks in step 3 and a provider reply. The [Windows release check](tools/lived-in/README.md#windows-startup) tests registration and starts the action on demand under the runner account. It cannot prove a real boot.
 
 ### Where a provider credential lives (`ouro-v2`)
 
@@ -175,7 +274,11 @@ If both the daemon and observer die before recording exit, a session can stay in
 
 ### Keep the bundle on its git remote
 
-With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the bundle, merges what its remote has and pushes, when it starts and every 15 minutes. `remote` and `branch` default to `origin` and `main`. If another writer commits locally or pushes first, sync retries up to three times in the same pass. It never force-pushes, never makes a first push to an empty remote, and leaves out files over 50 MB and git repositories inside the bundle. It pushes nothing until the bundle's `.gitignore` lists `state/`. `ouro-v2 doctor` has a `sync` line with the last push and the repository's size: red when a conflict, a refused push or anything else keeps the bundle from its remote, and with a warning after a push over 200 MB. If a file is edited in place at the moment a merge replaces it, the edited copy is kept in `state/bundle-sync-kept` and `doctor` says so.
+Before `ouro hatch` opens a new v2 agent's first chat, `up` makes one private copy of the files hatch created, including its identity, configuration and friend records. It uses the account signed in to `gh` on github.com. It checks the repository's owner and private visibility before pushing, then checks the remote commit. `state/first-backup.json` keeps the receipt. With no account, the agent still starts: run `gh auth login --hostname github.com`, then `ouro-v2 up --agent <agent>` to retry.
+
+To restore the initial files, run `gh repo clone <owner>/<repository> ~/AgentBundles/<agent>.ouro` using the repository `up` printed, then unlock the vault or reconnect the provider. The copy excludes local state, including the live database and unlock material. It doesn't include later changes or turn on periodic sync.
+
+With `"sync": {"enabled": true}` in `agent.json`, the running daemon commits the bundle, merges what its remote has and pushes, when it starts and every 15 minutes. `remote` and `branch` default to `origin` and `main`. If another writer commits locally or pushes first, sync retries up to three times in the same pass. A file both sides changed is settled by itself when one side's copy is an earlier version of the other's, not one it went back to: the later one is kept. Any other file both sides changed waits for the agent, and sync changes no files. It never force-pushes, never makes a first push to an empty remote, and leaves out files over 50 MB and git repositories inside the bundle. It pushes nothing until the bundle's `.gitignore` lists `state/`. `ouro-v2 doctor` has a `sync` line with the last push and the repository's size: red when a conflict, a refused push or anything else keeps the bundle from its remote, and with a warning after a push over 200 MB. If a file is edited in place at the moment a merge replaces it, the edited copy is kept in `state/bundle-sync-kept` and `doctor` says so.
 
 If a local commit stops before it updates the branch, sync can retry the unchanged staged files on the same parent. Files still excluded from sync do not block that retry. If an interrupted update leaves changes that sync cannot safely attribute, sync stops before staging them on the next pass. Check `git status`, compare the index and working files with `HEAD`, and settle the changes. If Git reports a merge in progress, review both sides with `git diff --ours` and `git diff --theirs`, stage your resolution and commit it. If doctor says the checkout differs outside the conflicts, save any unsaved edits separately before restoring the affected paths from `HEAD`. Merge the remote branch, resolve the conflicts, reapply your edits and commit. Sync resumes once the working tree and index are clean.
 
@@ -192,6 +295,12 @@ The other copies leave that work alone while the machine's note is less than 3 m
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
 A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
+
+**Pause a watch without cancelling it.** On the machine shown by `list_scheduled_tasks`, use `tune_watch {"id":"<watch-id>","status":"paused"}`. The scheduler saves the pause, stops the job and holds even an already queued wake across restarts. If a wake is running, wait for that turn to finish and try again. The board and task list say `paused`. Stopping a process by hand does not save a pause.
+
+Set `status` to `watching` with the same id to resume. The watch keeps its unread output or events, pending matches, remaining wakes and original expiry. The scheduler starts a stopped command afresh under its original policy, so scripts need their own checkpoint to keep progress outside the watch. If the deadline passed while paused, the scheduler settles the watch on resume without starting the command. An expired event watch keeps confirmed matches but skips the unread event backlog, whose lines may be undated. `cancel_scheduled_task` ends a paused watch permanently.
+
+When `schedule_task` or `shell` with `wake_on` sets an alarm, `related_alarms` lists the other alarms that name the same work, the one that rested most often first. The same work is a card on one of the agent's desks (`track/slug`), or a GitHub issue or pull request as a link, `owner/repo#123`, `PR 123 on owner/repo` or `gh pr view 123 -R owner/repo`. `fired_24h` counts the turns the alarm started in the last 24 hours. A run started again under the same time counts once, and a match delivered inside a running turn doesn't count. `rested_24h` counts those that ended in `rest`, except after a wait for approval. The turns of an alarm made on another machine are recorded there, so its entry says the counts aren't known. Habits, paused watches, and watches another machine keeps, aren't listed. A guest sees only alarms from the same chat, and only by GitHub item. Nothing is cancelled automatically: pass an alarm's `id` to `cancel_scheduled_task` to stop it.
 
 Commands started by `shell` get `OURO_SESSION_ID` so shared tools can group log entries by session without recording a chat ID or contact details. Foreground commands, background jobs and `wake_on` watches from the same session share one opaque value. It stays the same across restarts and agent renames as long as the agent keeps its local database. A relaunched watch keeps its starter's ID even if it wakes a different chat. Any command can change its environment, so never use this value to grant access.
 
@@ -213,6 +322,8 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
 
 The answer says "Nothing was sent" only when that is certain. If the other machine hasn't answered after 3 and a half minutes, the message is taken back and the answer says it may have gone out. The same message from the same session within 20 hours, with the same files if it had any, asks about that one again, and brings its receipt or sends it once; anything else is a new message. A machine refuses a message left more than 3 minutes ago, so one that wakes up hours later sends nothing old. This needs the machines' clocks to agree to within a minute or so.
+
+When a turn changes machines, the copy checks both the original send and the key it would have used to send for the other machine. An outstanding call is not permission to try a message already attempted here. If the records disagree, the key was used for a different message, or an earlier attempt has no receipt, check the chat with `peek_session` before sending again. The 20-hour window is for new calls with the same words; it does not settle the original call.
 
 `voice_call` goes the same way: the machine with the voice sense phones, and the call's session is there. It writes each call down before it dials, so a repeat of one brings its result and never rings twice, even after a restart. The answer says "Nobody was called" only when that is certain. A pause stops messages, not phone calls, on every machine.
 
@@ -261,9 +372,11 @@ The other copies fetch the new key within about 20 minutes. Until then `ouro-v2 
 
 #### Teams on several copies
 
-A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. An agent with one copy that is not set up for handoffs has no such line. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and another live copy is ready for a handoff for the same bot.
+A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. An agent with one copy that is not set up for handoffs has no such line unless launchd there has a tunnel job loaded (below) or its setup file is there but refused. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and either another live copy is ready for a handoff for the same bot or no other copy is set up for that bot. It is never green while another copy's note can't be read, since that copy may offer the same address, nor while a live copy's machine has a tunnel job loaded or its launchd can't be asked, since such a job may move the bot. A copy set up for another bot doesn't count here: a tunnel job there is taken to be that bot's, and the line says so. The copies need the bundle to sync, even for one machine: without it there is no such line.
 
 A holder counts as lost only on proof. Its address must fail outright 3 looks in a row, 30 seconds apart: its name doesn't resolve, nothing takes the connection, or the tunnel in front of it says its machine is gone. The copy that sees this must prove its own address, read the bot and hear the other copies, the holder must not be heard proving its own address, and no other copy may reach it. A timeout, a silent copy or a copy's note is never proof. Doctor then names the copy first in the copies' order that is ready to take Teams for that bot. In the simulation a dead holder is found lost 3 minutes after its last note; on real machines the reads and answers add their own time.
+
+**One stable address with one copy behind it** is supported: set up one machine as below and point the bot at its address. The line is green while that copy holds the bot and proves its address, and says no copy can take Teams over if it goes down. If two copies offer the address the bot points at, nobody can tell which one gets a message, and the line says so; a second copy needs an address of its own (ourostack/ouroboros#2996).
 
 **No copy moves the bot.** The interfaces that could move it document no conditional write: the Bot Service API's `Bots_Update` (2022-09-15) takes no `If-Match`, and `az bot update` reads the bot and then writes it whole, so a move could undo another made in between. Pointing the bot at the copy doctor names stays a person's decision, and automatic failover waits for a conditional write (ourostack/ouroboros#2996).
 
@@ -279,7 +392,15 @@ A holder counts as lost only on proof. Its address must fail outright 3 looks in
 
 It must be a regular file, in a folder, both owned by you and writable by nobody else; on Windows it isn't trusted yet. The machine's Azure CLI must be signed in to read the bot (`az bot show`), and the address must reach this machine's sense-teams: a copy proves it by sending a fresh nonce through it and finding the nonce in sense-teams' loopback `/health`, so sense-teams must be a build that reports probe nonces. The copies' notes carry digests of the addresses and the app id, never the addresses or Azure names.
 
-**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why.
+**v1's tunnel controller** (launchd's `bot.ouro.teams-tunnel`) points the bot too, so a copy on a machine where launchd has it, or any job with `teams-tunnel` in its label, or where launchd can't be asked, can't take Teams, and doctor says why. When no copy is set up yet and launchd on a live copy's machine has that job loaded, the `teams bot` line says so. A loaded job shows v1 can point the bot from there, not that the bot points there now or that Teams works; the `teams` line checks sense-teams. To move such a machine to the copies, leave v1's job as it is while you prepare, in this order:
+
+1. Give the machine a stable public address that reaches its sense-teams. v1's quick tunnel gets a new address each time it starts, so it can't be that address.
+2. Its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` with that address. The copy still can't report ready while v1's job is loaded, but it checks the address anyway, and the `teams bot` line says whether the address reaches sense-teams.
+3. Cut over in one sitting: point the bot at the stable address, check that a message arrives through it, then retire v1's job, once you know it moves this bot and not another agent's on the same machine. Only then does the copy report ready.
+
+The cutover isn't seamless. Messages sent while the bot is switched can be missed. Stopping the job first takes Teams down while the bot still points at its tunnel, and until the job is retired it may point the bot back at its own tunnel when it restarts.
+
+The line follows a move only for a copy set up for the same bot as the copy that read the bot, and only when that read has the bot on the moving copy or on no copy of that bot. A read that failed, a bot pointing at something that isn't a Teams address, an address two copies offer, a setup file that is refused, another copy's note that can't be read, or a setup that changed since the read is shown as such, never as a move in progress or as ready.
 
 **Not proved live yet**: no real bot, tunnel or second machine has run this. The tests use a made-up registration and made-up addresses.
 
@@ -326,4 +447,6 @@ cargo run --release --locked -p ouro-eval -- run --json
 cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 500
 ```
 
-Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published on `v2-*` tags with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
+Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
+
+Each merge to `main` that changes the engine's source is released by that workflow as the next `v2-X.Y.Z`. Merges that land while a release is running share the next one. Never push a `v2-*` tag by hand: it releases nothing, and the numbering skips past it. To withdraw a release, delete the release but keep its tag, so its number isn't used again.

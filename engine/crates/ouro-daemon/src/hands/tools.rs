@@ -24,7 +24,7 @@ use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
-use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
@@ -32,12 +32,11 @@ use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
-    KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
-    SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms,
-    format_iso8601_utc, inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms,
-    record_time_ms,
+    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
+    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
+    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
+    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -46,10 +45,10 @@ use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng, Rng,
-    SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
+    AS_SAID, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng,
+    Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
     SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
-    random_hex,
+    deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -605,6 +604,13 @@ impl DaemonTools {
         }
         let session = required_str(input, "session")?;
         let guidance = required_str(input, "guidance")?;
+        // A person's words count as theirs, whichever session brings them.
+        let said_by = (input["said_by"].as_str().map(str::trim)).filter(|who| !who.is_empty());
+        let urgent = said_by.is_some() || input["urgent"] == true;
+        let guidance = &match said_by {
+            Some(who) => format!("{who} said: {guidance}"),
+            None => guidance.to_string(),
+        };
         let store = self
             .store
             .as_ref()
@@ -650,15 +656,17 @@ impl DaemonTools {
             let listed = store.record_steer(&id, &session, guidance, now);
             let running = record == SessionRecord::Deferred
                 && steering
-                    .steer(self.host().as_ref(), &session, &tap, Some(&id), now)
+                    .steer(self.host().as_ref(), &session, &tap, Some(&id), urgent, now)
                     .is_ok();
             (id, running, listed)
         };
         let mut out = json!({
             "steered": session,
             "id": id,
-            "seen": if running {
-                "before its running turn's next step; nobody in the chat sees it"
+            "seen": if running && urgent {
+                "before its running turn's next step, instead of any call to act that it hasn't started; nobody in the chat sees it"
+            } else if running {
+                "before its running turn's next step, after the calls it has already decided on (`urgent` puts a note ahead of those); nobody in the chat sees it"
             } else {
                 "when it next runs; nobody in the chat sees it"
             },
@@ -837,9 +845,13 @@ impl DaemonTools {
         let sender = required_str(input, "sender")?;
         // The mail service keeps one with every decision.
         let reason = match &input["reason"] {
-            Value::Null => "No reason given.",
-            _ => required_str(input, "reason")?,
+            Value::Null => "",
+            Value::String(reason) => reason.trim(),
+            _ => return Err("`reason` must be a string".into()),
         };
+        let reason = Some(reason)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("No reason given.");
         let (action, next) = match required_str(input, "decision")? {
             "let_in" => (
                 "allow",
@@ -926,7 +938,9 @@ impl DaemonTools {
             &person.id,
             &person.name,
             required_str(input, "time_zone")?,
-            input["source"].as_str().unwrap_or("agent"),
+            (input["source"].as_str().map(str::trim))
+                .filter(|source| !source.is_empty())
+                .unwrap_or("agent"),
             self.clock.now_ms(),
         )?;
         Ok(out.to_string())
@@ -1009,6 +1023,12 @@ impl DaemonTools {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
         };
+        if let Some(session) = session.as_deref().filter(|s| s.starts_with("imessage:"))
+            && let Some(host) = self.host()
+        {
+            host.check_imessage_sends(session)
+                .map_err(|e| e.to_string())?;
+        }
         let mut moments = store
             .timeline(&Span {
                 session: session.as_deref(),
@@ -1030,6 +1050,8 @@ impl DaemonTools {
                 let sender = || labels.sender(&m.key, &m.session);
                 let (kind, by) = match m.kind {
                     MomentKind::Sent => ("sent", Some(sender().to_string())),
+                    MomentKind::Unconfirmed => ("unconfirmed", Some(sender().to_string())),
+                    MomentKind::NotSent => ("not_sent", Some(sender().to_string())),
                     MomentKind::Steered => {
                         let from = sender();
                         let kind = match store
@@ -1206,7 +1228,7 @@ impl DaemonTools {
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
-            let mut input = input.clone();
+            let mut input = deed("send_message", input).into_owned();
             if !attachments.is_empty() {
                 input["attachments"] = attachments
                     .iter()
@@ -1303,6 +1325,13 @@ impl DaemonTools {
         // One voice per chat: a message from any other session goes out through the turn running
         // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
         if attachments.is_empty() {
+            // The turn there would say it, and nothing checks a turn's own words against this.
+            if sense == IMESSAGE_SENSE
+                && !tried
+                && let Some(why) = host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
+            {
+                return Err(why);
+            }
             let handed = Handed {
                 from: &ctx.session_id,
                 text: goes,
@@ -1312,7 +1341,7 @@ impl DaemonTools {
             let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
                 Relayed::NoRunningTurn => None,
                 Relayed::Handed => Some(
-                    "the turn running in this chat says it, or it goes out as written right after; don't resend it",
+                    "the turn there says it, or it goes out as written; if left out, it comes back to you. Don't resend it",
                 ),
                 Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };
@@ -1324,23 +1353,36 @@ impl DaemonTools {
             let from = &ctx.session_id;
             (copies.before_send(&idempotency_key, sense, conversation_id, from)).err()
         });
-        let sent =
-            self.recorder()
-                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                    let (message_id, replayed) = host.send_proactive_with_receipt(
-                        sense,
-                        conversation_id,
-                        to.in_reply_to,
-                        goes,
-                        &attachments,
-                        &idempotency_key,
-                    )?;
-                    Ok(Sent {
-                        message_id,
-                        replayed,
-                        said: sent_text(text, &attachments),
-                    })
-                });
+        let sent = self
+            .recorder()
+            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                // An approval continuation may not have saved this step yet. Its
+                // cancellation fence still shares the answering turn's mailbox.
+                if sense == IMESSAGE_SENSE
+                    && made_here
+                    && ctx.subagent_depth == 0
+                    && let Some(turn) = host.mailbox_turn(cancel)
+                {
+                    host.store()
+                        .bind_imessage_turn(&turn, &idempotency_key)
+                        .map_err(|e| {
+                            format!("could not save the iMessage turn before sending: {e}")
+                        })?;
+                }
+                let (message_id, replayed) = host.send_proactive_with_receipt(
+                    sense,
+                    conversation_id,
+                    to.in_reply_to,
+                    goes,
+                    &attachments,
+                    &idempotency_key,
+                )?;
+                Ok(Sent {
+                    message_id,
+                    replayed,
+                    said: sent_text(text, &attachments),
+                })
+            });
         if let Some(copies) = copies {
             copies.after_send(&idempotency_key, sent.is_err());
         }
@@ -1362,6 +1404,11 @@ impl DaemonTools {
             host.turn_wrote(&ctx.session_id);
         }
         let mut receipt = sent.receipt(sense, conversation_id);
+        // From the journal, so a retry says when it first went.
+        let journaled = host.store().get_side_effect(&idempotency_key);
+        if let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt) {
+            receipt["delivered_at"] = first["delivered_at"].clone();
+        }
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
         }
@@ -1758,8 +1805,39 @@ impl DaemonTools {
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
 
+    fn friction_receipt(&self, mut result: Value) -> String {
+        if let Some(store) = &self.store
+            && let Some(fp) = result["fingerprint"].as_str()
+            && let Some(since) = result["open_since_ms"].as_u64()
+        {
+            match crate::proprioception::inner::fix::friction_repair(store, fp, since) {
+                Ok(Some(action)) => result["diagnosis"] = json!(action),
+                Ok(None) => {}
+                Err(_) => {
+                    result["diagnosis"] = json!(
+                        "Could not check for a prior diagnosis. Check habit_receipts before starting work."
+                    )
+                }
+            }
+        }
+        self.redactor.redact_value(&result).to_string()
+    }
+
     fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_friend("report_friction")?;
+        let whole = ctx.trust == Trust::Family
+            && ctx.subagent_depth == 0
+            && !ctx.session_id.trim().is_empty()
+            && self
+                .steering
+                .as_ref()
+                .is_some_and(|s| s.whole(&ctx.session_id));
+        let machine = self
+            .store
+            .as_ref()
+            .filter(|_| whole)
+            .and_then(|s| s.machine());
+        let now = self.clock.now_ms();
         let text = |key: &str| {
             input
                 .get(key)
@@ -1767,6 +1845,26 @@ impl DaemonTools {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         };
+        if let Some(id) = text("accept").or(text("check")) {
+            let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
+            let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+            let given = input.as_object().into_iter().flatten();
+            if given.filter(|(_, value)| !blank(value)).count() != 1 {
+                return Err(
+                    "Send only `check` or `accept` with the offer id, separate from a new report."
+                        .into(),
+                );
+            }
+            let taking = text("accept").is_some();
+            let result = crate::nerves::friction::respond(
+                &self.bundle_root,
+                &machine,
+                id,
+                taking.then_some(ctx.session_id.as_str()),
+                now,
+            )?;
+            return Ok(self.friction_receipt(result));
+        }
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
         let severity = text("severity")
             .map(str::to_ascii_lowercase)
@@ -1778,16 +1876,27 @@ impl DaemonTools {
             symptom: self
                 .redactor
                 .redact(text("symptom").ok_or("`symptom` (non-empty string) is required")?),
-            fingerprint: input
-                .get("fingerprint")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            fingerprint: text("fingerprint").map(|s| self.redactor.redact(s)),
             evidence: text("evidence").map(|s| self.redactor.redact(s)),
             suggested_fix: text("suggested_fix").map(|s| self.redactor.redact(s)),
+            board: machine.map(|machine| crate::nerves::friction::BoardOffer {
+                machine,
+                title: match text("board_title") {
+                    Some(title) => ouro_mind::now::gist(&self.redactor.redact(title)),
+                    None => match component.split(':').next() {
+                        Some("tool") => "Tool problem",
+                        Some("mcp") => "MCP problem",
+                        Some("sense") => "Sense problem",
+                        Some("skill") => "Skill problem",
+                        Some("env") => "Environment problem",
+                        _ => "Reported problem",
+                    }
+                    .into(),
+                },
+            }),
         };
-        let now = self.clock.now_ms();
         crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)
-            .map(|v| v.to_string())
+            .map(|v| self.friction_receipt(v))
     }
 
     fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1863,12 +1972,7 @@ impl DaemonTools {
             }
             None => None,
         };
-        for kind in [
-            KIND_OBLIGATIONS,
-            KIND_OBLIGATIONS_INNER,
-            KIND_CARES,
-            KIND_EPISODES,
-        ] {
+        for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_EPISODES] {
             for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {
@@ -1948,7 +2052,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings and turn boundaries, read `daemon_events` (newest first, paired by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -1972,11 +2076,13 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Record a friction report under `desk/_friction/` when a tool, sense, MCP server, skill or sandbox gets in the way. A report with the same fingerprint adds an occurrence, keeps the higher severity, merges evidence and reopens a closed record. Close it with resolve_friction.",
+                "Report a problem with component, severity and symptom. Repeats count once more or reopen the same record. A top-level Family-only session also offers it on this machine's private now board. The receipt says who accepted, if anyone. Send just `check` with the offer id to find existing work, or just `accept` with that id to take it yourself. Close with resolve_friction.",
                 json!({
                     "type": "object",
-                    "required": ["component", "severity", "symptom"],
                     "properties": {
+                        "check": {"type": "string", "description": "Offer id from the now board or receipt. Returns the local file and ownership without adding an occurrence."},
+                        "accept": {"type": "string", "description": "Offer id you are taking responsibility for in this session. Does not replace another worker."},
+                        "board_title": {"type": "string", "description": "Optional short, non-private name to show on the Family board. Otherwise only the type of problem is shown."},
                         "component": {"type": "string", "description": "Affected subsystem or tool (for example `tool:shell`, `mcp:browser`, `sense:teams`, `skill:triage`, or `env:sandbox`)."},
                         "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"], "description": "Operational impact level of the defect."},
                         "symptom": {"type": "string", "description": "Concrete, observable failure or unexpected behavior."},
@@ -1989,7 +2095,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "resolve_friction",
-                "Close friction records in `desk/_friction/` so the queue stays honest. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when tracked work such as an issue, pull request or task now owns it), and a resolution naming the fix or linking the tracked work. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
+                "Close friction records in `desk/_friction/` so the queue stays honest. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when handed to tracked work), and a resolution naming the fix or linking the tracked work. An issue or queued message is not a worker's acceptance. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
                 json!({
                     "type": "object",
                     "required": ["fingerprints", "status", "resolution"],
@@ -2003,15 +2109,16 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out first; the same call again sends it. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
-                    "required": ["sense", "conversation_id"],
+                    "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
+                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
-                        "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
+                        "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
                             "type": "array",
                             "description": "Files to send before the text, each by absolute path (Family trust).",
@@ -2044,13 +2151,15 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "steer_session",
-                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A running turn reads it before its next step; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
+                "Tap another of your sessions on the shoulder with guidance (\"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session", "guidance"],
                     "properties": {
                         "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`). A name several share means the one newest on your board; the result lists the rest in `same_name`. A whole id is quickest: a whole piece of one between its colons (`stock` for `scheduled:stock`, but not `sto`) asks your other machines first, which takes 10 to 20 seconds, and works only when it fits one session."},
                         "guidance": {"type": "string", "description": "What it should know or do. Give a person's exact words and what they were about; mark any idea of your own as yours."},
+                        "said_by": {"type": "string", "description": "Whose words these are, when you're passing on what a person said. They count as if that person wrote there: the running turn reads them before it acts again."},
+                        "urgent": {"type": "boolean", "description": "Set it when your own note can't wait for the calls that turn has already decided on, such as \"I already answered Sam, skip it\". The ones that act and haven't started are skipped, so leave it out for news."},
                         "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always steered where its sense is."}
                     }
                 }),
@@ -2097,7 +2206,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn is running there now. One on another of your machines is read there (`on`); of several, the newest; `also_on` has the rest. `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is unread guidance, `steer_delivered` was read, `steer_undelivered` never will be. `since`, `until` and `limit` have no maximum; `older` is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2364,11 +2473,15 @@ fn phoned(to: &str, purpose: &str) -> String {
     format!("{to}\0{purpose}")
 }
 
+/// What the `voice_call` with `input` does, as its key and its journal digest it.
+pub(crate) fn phoned_by(input: &Value) -> String {
+    let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
+    phoned(word("to"), word("purpose"))
+}
+
 /// The key a `voice_call` made for another machine is journaled under.
 pub(crate) fn phone_key(session_id: &str, call_id: &str, input: &Value) -> String {
-    let word = |name: &str| input[name].as_str().unwrap_or_default().trim();
-    let content = phoned(word("to"), word("purpose"));
-    retry_key("voice_call", session_id, call_id.trim(), &content)
+    retry_key("voice_call", session_id, call_id.trim(), &phoned_by(input))
 }
 
 /// The key `send_message` call `call_id` sends under, its files being those `input` names by what
@@ -2471,16 +2584,9 @@ pub(crate) fn sent_receipt(
         let (Some(record), Some(sent)) = store.get_side_effect_and_payload(&key)? else {
             return Ok(None);
         };
-        let payload = &sent.payload;
-        let digest = Sha256::digest(ouro_sense_sdk::canonical_json(payload).as_bytes());
-        if record.action != ouro_sense_sdk::method::OUTBOUND
-            || record.status != ouro_arc::SideEffectStatus::Receipt
-            || record.digest != format!("{digest:x}")
-            || payload["idempotency_key"] != key
-            || payload["transport"] != IMESSAGE_SENSE
-            || payload["conversation_id"] != to.conversation_id
-            || payload["in_reply_to"] != json!(to.in_reply_to)
-            || payload["text"] != input["text"].as_str().unwrap_or_default()
+        let address = (IMESSAGE_SENSE.into(), to.conversation_id.into());
+        if record.status != ouro_arc::SideEffectStatus::Receipt
+            || !is_same_message(&record, &sent.payload, &to, &address, input)
             || record
                 .receipt
                 .as_ref()
@@ -2494,17 +2600,92 @@ pub(crate) fn sent_receipt(
     let Some(key) = sent_key(session_id, call_id, input) else {
         return Ok(None);
     };
-    let receipt = store.get_side_effect(&key)?.and_then(|row| row.receipt);
-    Ok(receipt.map(delivered))
+    let row = store.get_side_effect(&key)?;
+    Ok(row.and_then(|row| {
+        let receipt = row.receipt?;
+        // Another copy's says whether it delivered the message or handed it to a turn.
+        Some(match row.action == ouro_arc::SENT_ELSEWHERE {
+            true => replayed_elsewhere(receipt),
+            false => delivered(receipt),
+        })
+    }))
+}
+
+/// The receipt another copy gave, as said when it is found again.
+pub(crate) fn replayed_elsewhere(mut receipt: Value) -> String {
+    if receipt["delivered"] == true {
+        receipt["replayed"] = json!(true);
+    }
+    receipt.to_string()
+}
+
+/// Whether `key` was made for the message `input` sends. `None` when a caller chose the key, so
+/// that it says nothing of the message.
+pub(crate) fn key_is_of(key: &str, input: &Value) -> Option<bool> {
+    let (_, content) = key.strip_prefix("tool:send_message:")?.rsplit_once(':')?;
+    // The parts are joined by NULs, so one inside a part could pass for another message.
+    let parts = ["sense", "conversation_id", "in_reply_to", "text"];
+    if parts
+        .iter()
+        .any(|part| input[part].as_str().is_some_and(|v| v.contains('\0')))
+    {
+        return None;
+    }
+    let own = sent_key("", "", input)?;
+    Some(own.rsplit(':').next() == Some(content))
+}
+
+/// Whether `record`, which journaled `payload`, is of the message `input` sends `to` a
+/// destination whose transport and chat are `address` now. Its files are the caller's to compare.
+pub(crate) fn is_same_message(
+    record: &ouro_arc::SideEffectRecord,
+    payload: &Value,
+    to: &Destination<'_>,
+    address: &(String, String),
+    input: &Value,
+) -> bool {
+    let digest = Sha256::digest(ouro_sense_sdk::canonical_json(payload).as_bytes());
+    // The Control API sends to the id as it is given, prefix and all.
+    let given = input["conversation_id"].as_str().unwrap_or_default();
+    record.action == ouro_sense_sdk::method::OUTBOUND
+        && record.digest == format!("{digest:x}")
+        && payload["idempotency_key"] == record.idempotency_key
+        && payload["transport"] == address.0
+        && payload.get("thread_id").is_none_or(Value::is_null)
+        && payload.get("composed_ui").is_none_or(Value::is_null)
+        && [to.conversation_id, &address.1, given]
+            .iter()
+            .any(|chat| payload["conversation_id"] == *chat)
+        && says_the_same(payload, to, input)
+}
+
+/// Whether the message journaled as `payload` has the words of `input` and answers the same one.
+pub(crate) fn says_the_same(payload: &Value, to: &Destination<'_>, input: &Value) -> bool {
+    let text = input["text"].as_str().unwrap_or_default();
+    let went = payload["text"].as_str().unwrap_or_default();
+    // A message to another agent went with what its turn had run (see `receipts::with`).
+    let marked = to.sense == receipts::PEERS && went.contains(receipts::RAN_MARK);
+    let written = |text: &str| {
+        let words = text.split(receipts::RAN_MARK).next();
+        words.unwrap_or_default().trim_end().to_string()
+    };
+    payload["in_reply_to"] == json!(to.in_reply_to)
+        && (went == text || marked && written(went) == written(text))
 }
 
 /// What a `send_message` with `input` says when it went out before, with `receipt`.
 pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
+    // Another machine gave it to a turn there to say, so it may not have been sent.
+    if receipt["handed"] == true {
+        let to = |key: &str| input[key].as_str().unwrap_or_default();
+        return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
+    }
     json!({
         "delivered": true,
         "sense": input["sense"],
         "conversation_id": input["conversation_id"],
         "message_id": receipt["external_message_id"],
+        "delivered_at": receipt["delivered_at"],
         "replayed": true,
     })
     .to_string()
@@ -2532,7 +2713,8 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .unwrap_or(conversation_id);
     let in_reply_to = match &input["in_reply_to"] {
         Value::Null => None,
-        Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
+        // Some models fill every field, so a blank one names no message.
+        Value::String(id) => Some(id.trim()).filter(|id| !id.is_empty()),
         _ => {
             return Err(
                 "`in_reply_to` must be a message id from that conversation (`message_id` in \
@@ -2771,6 +2953,7 @@ pub fn build_base_tools_with_credentials(
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
+        .with_jobs(Arc::clone(&jobs))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
@@ -2786,11 +2969,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
-    let place = Place {
-        root: spec.workspace_root.into(),
-        bundle: spec.bundle_root.into(),
-        store: Some(spec.store),
-    };
+    let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(
@@ -2801,7 +2981,8 @@ pub fn build_base_tools_with_credentials(
     )
     .with_overflow_dir(overflow_dir)
     .with_redactor(Arc::clone(&spec.redactor))
-    .with_clock(Arc::clone(&spec.clock));
+    .with_clock(Arc::clone(&spec.clock))
+    .with_cards(cards);
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
         .with_agent_name(&agent_name)
@@ -3146,6 +3327,27 @@ mod web_search_wiring_tests {
         Arc::new(
             CredentialManager::new("search-agent", Arc::clone(redactor)).with_keychain(keychain),
         )
+    }
+
+    #[test]
+    fn a_kept_receipt_of_a_message_only_handed_over_does_not_say_it_was_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let input = json!({"sense": "teams", "conversation_id": "club", "text": "on my way"});
+        for (call, kept) in [
+            ("handed", json!({"handed": true, "via": "studio"})),
+            (
+                "sent",
+                json!({"delivered": true, "external_message_id": "t1"}),
+            ),
+        ] {
+            let key = sent_key("s1", call, &input).unwrap();
+            store.record_sent_elsewhere(&key, &kept, 1).unwrap();
+            let said = sent_receipt(&store, "s1", "turn", None, call, &input).unwrap();
+            let said: Value = serde_json::from_str(&said.unwrap()).unwrap();
+            assert_eq!(said["delivered"] == true, call == "sent", "{said}");
+            assert_eq!(said["handed"] == true, call == "handed", "{said}");
+        }
     }
 
     #[test]

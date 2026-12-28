@@ -187,6 +187,17 @@ async function evaluatePolicy(
     }
   }
   if (
+    request.triggerSource === "self-update"
+    && request.origin === "daemon.private.wake"
+    && hasNonEmptyOriginRef(originRefs, "update-wait")
+    && hasOriginRef(originRefs, "cli-command", "ouro self-update")
+  ) {
+    return {
+      result: "allow",
+      reason: "an unattended update needs attention",
+    }
+  }
+  if (
     request.triggerSource === "operator-cli"
     && hasOriginRef(originRefs, "cli-command", "ouro msg")
     && hasNonEmptyOriginRef(originRefs, "daemon-receipt")
@@ -194,6 +205,13 @@ async function evaluatePolicy(
     return {
       result: "allow",
       reason: "verified operator CLI message",
+    }
+  }
+  // A waiting message that was in a failed turn: at most MAX_PENDING_FAILED_TRIES each.
+  if (request.triggerSource === "message-retry" && hasNonEmptyOriginRef(originRefs, "message-retry")) {
+    return {
+      result: "allow",
+      reason: "a waiting message's next try",
     }
   }
   if (

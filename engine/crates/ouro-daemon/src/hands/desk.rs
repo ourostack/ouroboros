@@ -77,8 +77,9 @@ pub(crate) fn root(home: &Path) -> PathBuf {
 }
 
 /// Fetches what a starting daemon uses unless this machine has it: the pinned Desk when `desk`,
-/// and the plugins the agent names. Clears the releases no daemon started with lately.
-pub fn fetch(home: &Path, desk: bool, plugins: &[String]) -> Result<(), String> {
+/// and the plugins the agent names. Report that result before touching the retention markers:
+/// a slow cache sweep must not hold up a daemon that has all its skills.
+pub fn fetch(home: &Path, desk: bool, plugins: &[String], ready: impl FnOnce(Result<(), String>)) {
     let lock = lock();
     let cache = cache(home);
     let url = url(&lock);
@@ -87,9 +88,8 @@ pub fn fetch(home: &Path, desk: bool, plugins: &[String]) -> Result<(), String> 
     } else {
         Ok(())
     };
-    let fetched = desk.and_then(|()| fetch_plugins_from(&url, &lock, &cache, plugins));
+    ready(desk.and_then(|()| fetch_plugins_from(&url, &lock, &cache, plugins)));
     clear_old(&cache, &lock.commit, SystemTime::now());
-    fetched
 }
 
 /// Fetches Desk again if its copy is gone.
@@ -733,6 +733,21 @@ mod tests {
         // Its server gets the copy when it starts.
         assert!(told_of_desk(&daemon));
         assert_eq!(server_names(&daemon), ["desk"]);
+    }
+
+    #[test]
+    fn installed_skills_are_ready_before_cache_bookkeeping() {
+        let home = home_with_desk();
+        let release = root(home.path()).parent().unwrap().to_owned();
+        skill(&release.join("rail/skills"), "train-times", "from rail");
+        let used = release.join(USED);
+        let mut ready = false;
+        fetch(home.path(), true, &["rail".into()], |result| {
+            result.unwrap();
+            assert!(!used.exists());
+            ready = true;
+        });
+        assert!(ready && used.is_file());
     }
 
     #[test]

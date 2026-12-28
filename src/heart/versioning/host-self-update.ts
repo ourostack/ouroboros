@@ -74,7 +74,7 @@ export function renderHostSelfUpdateConfig(config: HostSelfUpdateConfig | null):
     `  install: ${config.lean ? "lean (no optional dependencies)" : "full"}, at the lowest CPU and I/O priority`,
     `  waits while MemAvailable is below ${config.minMemAvailableMb} MB`,
     `  keeps ${config.reserveMb} MB free beyond the new version and its 64 MiB headroom`,
-    `  keeps ${config.keepVersions ?? DEFAULT_SELF_UPDATE_KEEP_VERSIONS} versions, current and previous first; when an install would not fit, first removes all but current and previous`,
+    `  keeps ${config.keepVersions ?? DEFAULT_SELF_UPDATE_KEEP_VERSIONS} versions; when space is tight, removes spare versions first, then the previous one if needed; keeps the current version for rollback`,
   ].join("\n")
 }
 
@@ -82,6 +82,37 @@ export function renderHostSelfUpdateConfig(config: HostSelfUpdateConfig | null):
 export function memAvailableBytes(meminfo: string): number | null {
   const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)
   return match ? Number(match[1]) * 1024 : null
+}
+
+/**
+ * What this process can still use, in bytes: MemAvailable, or less where a cgroup limits it. The kernel counts file
+ * cache against that limit and drops it on demand, so `inactive_file` from the group's memory.stat is available too.
+ * Without it, a container that has just unpacked a release looks full for good.
+ */
+export function usableMemoryBytes(memAvailable: number, cgroupFree: number, memoryStat: string | null): number {
+  const cache = /^inactive_file (\d+)$/m.exec(memoryStat ?? "")
+  return Math.min(memAvailable, cgroupFree + Number(cache?.[1] ?? 0))
+}
+
+/** This process's memory.stat under cgroup v2, or null where there is none. */
+export function ownMemoryStat(readFile: (file: string) => string): string | null {
+  try {
+    const group = /^0::(.*)$/m.exec(readFile("/proc/self/cgroup"))
+    return group ? readFile(path.posix.join("/sys/fs/cgroup", group[1]!, "memory.stat")) : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Node's arguments for one unattended pass. The launcher would wait in memory for the whole pass, and the pass counts
+ * that against the room it needs to switch (#3856), so run the selected release itself. The launcher is only needed
+ * to put `CurrentVersion` right when it differs from the recorded choice.
+ */
+export function updaterPassArgs(selected: { entry: string; version: string | null; recorded: string | null; launcher: string }, exists: (file: string) => boolean): string[] {
+  const settled = selected.version !== null && (selected.recorded === null || selected.recorded === selected.version)
+  const start = settled && exists(selected.entry) ? selected.entry : selected.launcher
+  return [start, "self-update", "--unattended"]
 }
 
 /**

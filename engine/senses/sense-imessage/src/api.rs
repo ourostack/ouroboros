@@ -9,7 +9,7 @@ use ouro_sense_sdk::{RpcError, code, now_ms};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_ERROR_BODY_BYTES: u64 = 4_096;
@@ -81,6 +81,63 @@ pub struct BlueBubblesApi {
     own: Mutex<OwnHandles>,
 }
 
+/// Only a message found in the destination chat can reach `selectedMessageGuid`.
+#[derive(Clone)]
+pub(crate) struct ReplyTarget(String);
+
+impl ReplyTarget {
+    pub(crate) fn guid(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Every post in a reply, including a formatting fallback, shares one deadline.
+#[derive(Clone, Copy)]
+pub(crate) struct SendTo<'a> {
+    chat: &'a str,
+    reply: Option<&'a ReplyTarget>,
+    post_by: Instant,
+}
+
+impl<'a> SendTo<'a> {
+    pub(crate) fn new(
+        chat: &'a str,
+        reply: Option<&'a ReplyTarget>,
+        started: Instant,
+        files: usize,
+    ) -> Self {
+        // Copilot 2026-12-27: the host waits 15 s per file (at least one).
+        // Use the existing 10 s verdict budget per file for posts, leaving
+        // time for status, typing cleanup and returning the answer.
+        let budget = crate::outbound::VERDICT_BY * u32::try_from(files.max(1)).unwrap_or(u32::MAX);
+        Self {
+            chat,
+            reply,
+            post_by: started + budget,
+        }
+    }
+
+    fn remaining(self, timeout: Duration) -> Result<Duration, RpcError> {
+        self.post_by
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .map(|left| left.min(timeout))
+            .ok_or_else(|| RpcError {
+                code: code::TERMINAL,
+                message: "The send deadline passed before this part could be posted.".into(),
+                data: Some(json!({"not_sent":true})),
+            })
+    }
+}
+
+fn target_refusal(why: &str) -> RpcError {
+    RpcError {
+        code: code::TERMINAL,
+        message: format!("Nothing was sent. {why}"),
+        data: Some(json!({"not_sent": true, "nothing_sent": true})),
+    }
+}
+
 impl BlueBubblesApi {
     pub fn new(cfg: BlueBubblesConfig) -> Result<Self, String> {
         Self::with_send_health(cfg, Arc::new(SendHealth::new()))
@@ -109,26 +166,37 @@ impl BlueBubblesApi {
             let p = format!("{}/", base.path());
             base.set_path(&p);
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(cfg.timeout)
-            .timeout_read(cfg.timeout)
-            .timeout_write(cfg.timeout)
-            .timeout(cfg.timeout)
-            .redirects(0)
-            // One connection per request. BlueBubbles closes idle keep-alive sockets on its own
-            // clock, and ureq never resends a POST with a body, so a reused socket the server
-            // closed mid-request failed sends (most often a large attachment) as an I/O error.
-            .max_idle_connections(0)
-            .build();
         send_health.register_secret(&cfg.password);
         Ok(Self {
             base,
             timeout: cfg.timeout,
             password: cfg.password,
-            agent,
+            agent: Self::http_agent(cfg.timeout),
             send_health,
             own: Mutex::default(),
         })
+    }
+
+    fn http_agent(timeout: Duration) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .timeout(timeout)
+            .redirects(0)
+            // One connection per request. BlueBubbles closes idle keep-alive sockets on its own
+            // clock, and ureq never resends a POST with a body, so a reused socket the server
+            // closed mid-request failed sends (most often a large attachment) as an I/O error.
+            .max_idle_connections(0)
+            .build()
+    }
+
+    // In ureq 2, Request::timeout cannot shorten the agent's connect timeout.
+    fn agent_for(&self, limit: Option<Duration>) -> ureq::Agent {
+        match limit {
+            Some(left) => Self::http_agent(left.min(self.timeout)),
+            None => self.agent.clone(),
+        }
     }
 
     pub fn send_health(&self) -> Arc<SendHealth> {
@@ -152,20 +220,169 @@ impl BlueBubblesApi {
         Ok(u.to_string())
     }
 
-    fn post_json(&self, path: &str, body: &Value) -> Result<Value, RpcError> {
+    fn post_json(
+        &self,
+        path: &str,
+        body: &Value,
+        to: Option<SendTo<'_>>,
+    ) -> Result<Value, RpcError> {
         let url = self.endpoint(path)?;
+        let payload = body.to_string();
+        let limit = match to {
+            Some(to) => Some(to.remaining(self.timeout)?),
+            None if path == "api/v1/message/query" && body["chatGuid"].is_string() => {
+                Some(self.lookup_budget())
+            }
+            None => None,
+        };
         let resp = self
-            .agent
+            .agent_for(limit)
             .post(&url)
             .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
-        let send = body["chatGuid"].as_str().zip(body["tempGuid"].as_str());
-        json_response(path, resp, &self.password, send)
+            .send_string(&payload);
+        match to {
+            Some(to) => self.message_response(path, resp, to, body["tempGuid"].as_str()),
+            None => handle_json_response(path, resp, &self.password),
+        }
+    }
+
+    // Copilot, 2026-12-27: two seconds is an estimate for local lookups and
+    // typing cleanup. Scale it down for clients with a shorter request timeout.
+    fn lookup_budget(&self) -> Duration {
+        Duration::from_secs(2).min(self.timeout / 6)
+    }
+
+    fn message_response(
+        &self,
+        path: &str,
+        resp: Result<ureq::Response, ureq::Error>,
+        to: SendTo<'_>,
+        temp: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        let send = temp.map(|temp| (to.chat, temp));
+        let mut timed_out = false;
+        json_response(path, resp, &self.password, send, || timed_out = true).map_err(|mut error| {
+            let uncertain = timed_out || (to.reply.is_some() && error.is_retryable());
+            if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
+                return error;
+            }
+            // Only report what the service said. A disconnected helper is
+            // not proof of a crash, and neither proves non-delivery.
+            if timed_out
+                && self
+                    .read("api/v1/server/info", Some(self.lookup_budget()))
+                    .is_ok_and(|info| {
+                        info["status"] == 200 && info["data"]["helper_connected"] == false
+                    })
+            {
+                error
+                    .message
+                    .push_str(". BlueBubbles reports its Messages helper is disconnected");
+            }
+            error.code = code::UNCONFIRMED;
+            error
+                .message
+                .push_str(". Delivery is unknown. Check the chat before sending again.");
+            error
+        })
+    }
+
+    pub(crate) fn reply_target(
+        &self,
+        chat: &str,
+        id: Option<&str>,
+    ) -> Result<Option<ReplyTarget>, RpcError> {
+        id.map(|id| self.resolve_target(chat, id)).transpose()
+    }
+
+    /// Query by prefix, not by recency: an older match also makes a short ID ambiguous.
+    fn resolve_target(&self, chat: &str, id: &str) -> Result<ReplyTarget, RpcError> {
+        let id = id.trim();
+        let unverified = || {
+            target_refusal(
+                "Could not verify the message ID. Check the current conversation_id and that BlueBubbles can read this chat. Use the full message ID.",
+            )
+        };
+        if chat.trim().is_empty()
+            || id.is_empty()
+            || id.contains(['%', '_'])
+            || id.contains(char::is_control)
+        {
+            return Err(target_refusal(
+                "Use the full message ID from the destination chat, without wildcards.",
+            ));
+        }
+        let rows = self
+            .query_messages(
+                json!({
+                    "chatGuid": chat, "with": ["chat"], "limit": ROWS_PER_READ,
+                    "where": [{
+                        "statement": "message.guid LIKE :prefix",
+                        "args": {"prefix": format!("{id}%")},
+                    }],
+                }),
+                true,
+            )
+            .map_err(|_| unverified())?;
+        let mut matches = Vec::new();
+        for (_, row) in &rows {
+            let chats = row["chats"]
+                .as_array()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(unverified)?;
+            if chats
+                .iter()
+                .any(|c| c["guid"].as_str().is_none_or(str::is_empty))
+            {
+                return Err(unverified());
+            }
+            let linked = &chats[0]["guid"];
+            if chats.iter().any(|c| c["guid"] != *linked)
+                || (!row["chatGuid"].is_null() && row["chatGuid"] != *linked)
+            {
+                return Err(unverified());
+            }
+            if linked != chat {
+                continue;
+            }
+            let guid = row["guid"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.starts_with("ouro:")
+                        && !s.contains(char::is_whitespace)
+                        && !s.contains(char::is_control)
+                })
+                .ok_or_else(unverified)?;
+            if guid
+                .get(..id.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(id))
+            {
+                matches.push(guid);
+            }
+        }
+        matches.sort_unstable();
+        matches.dedup();
+        if matches.contains(&id) {
+            return Ok(ReplyTarget(id.into()));
+        }
+        match matches.as_slice() {
+            [] => Err(target_refusal(
+                "No message in this chat matches that ID. Check the latest conversation_id and use the full message_id from that chat's turn context or message heading.",
+            )),
+            [guid] => Ok(ReplyTarget((*guid).into())),
+            _ => {
+                // Copilot, 2026-12-27: three examples keep a broad prefix readable; a UX
+                // estimate, not a limit on which rows count toward ambiguity.
+                let examples = matches[..matches.len().min(3)].join(", ");
+                Err(target_refusal(&format!(
+                    "That ID matches several messages in this chat. Check the message heading and use its full ID. Matches include: {examples}."
+                )))
+            }
+        }
     }
 
     /// Sends a text message (optionally replying to a message guid) and returns the server guid.
-    /// Formatting goes along where the chat can show it. A server that refuses the formatted
-    /// message (BlueBubbles does below macOS 15) sent nothing, so it goes out again plain.
     pub fn send_text(
         &self,
         chat_guid: &str,
@@ -173,16 +390,28 @@ impl BlueBubblesApi {
         reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
-        let send = |formatting: &[StyleRange]| {
-            self.post_text(
-                chat_guid,
-                &bubble.text,
-                formatting,
-                reply_to_guid,
-                temp_guid,
-            )
-        };
-        let outcome = if bubble.formatting.is_empty() || !self.is_imessage(chat_guid, None) {
+        let started = Instant::now();
+        let reply = self.reply_target(chat_guid, reply_to_guid)?;
+        self.send_resolved_text(
+            SendTo::new(chat_guid, reply.as_ref(), started, 0),
+            bubble,
+            temp_guid,
+        )
+    }
+
+    /// Formatting goes along where the chat can show it. A server that refuses the formatted
+    /// message (BlueBubbles does below macOS 15) sent nothing, so it goes out again plain.
+    pub(crate) fn send_resolved_text(
+        &self,
+        to: SendTo<'_>,
+        bubble: &Bubble,
+        temp_guid: &str,
+    ) -> Result<String, RpcError> {
+        let send =
+            |formatting: &[StyleRange]| self.post_text(to, &bubble.text, formatting, temp_guid);
+        let outcome = if bubble.formatting.is_empty()
+            || !self.is_imessage(to.chat, Some(to.remaining(self.lookup_budget())?))
+        {
             send(&[])
         } else {
             send(&bubble.formatting).or_else(|refused| {
@@ -221,25 +450,24 @@ impl BlueBubblesApi {
 
     fn post_text(
         &self,
-        chat_guid: &str,
+        to: SendTo<'_>,
         text: &str,
         formatting: &[StyleRange],
-        reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let mut payload = json!({
-            "chatGuid": chat_guid,
+            "chatGuid": to.chat,
             "tempGuid": temp_guid,
             "message": text,
             "method": "private-api",
         });
-        if let (Some(reply), Some(obj)) = (reply_to_guid, payload.as_object_mut()) {
-            obj.insert("selectedMessageGuid".into(), json!(reply));
+        if let (Some(reply), Some(obj)) = (to.reply, payload.as_object_mut()) {
+            obj.insert("selectedMessageGuid".into(), json!(reply.guid()));
         }
         if let (false, Some(obj)) = (formatting.is_empty(), payload.as_object_mut()) {
             obj.insert("textFormatting".into(), json!(formatting));
         }
-        let body = self.post_json("api/v1/message/text", &payload)?;
+        let body = self.post_json("api/v1/message/text", &payload, Some(to))?;
         Ok(extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()))
     }
 
@@ -254,22 +482,29 @@ impl BlueBubblesApi {
         reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
+        let started = Instant::now();
+        let reply = self.reply_target(chat_guid, reply_to_guid)?;
         let bytes = std::fs::read(file_path).map_err(|e| {
             RpcError::new(
                 code::TERMINAL,
                 format!("cannot read attachment file: {}", e.kind()),
             )
         })?;
-        self.upload(chat_guid, &bytes, filename, mime, reply_to_guid, temp_guid)
+        self.upload(
+            SendTo::new(chat_guid, reply.as_ref(), started, 1),
+            &bytes,
+            filename,
+            mime,
+            temp_guid,
+        )
     }
 
     pub(crate) fn upload(
         &self,
-        chat_guid: &str,
+        to: SendTo<'_>,
         bytes: &[u8],
         filename: &str,
         mime: &str,
-        reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let path = "api/v1/message/attachment";
@@ -291,13 +526,13 @@ impl BlueBubblesApi {
         };
         let mut body = Vec::with_capacity(bytes.len() + 512);
         for (field, val) in [
-            ("chatGuid", chat_guid),
+            ("chatGuid", to.chat),
             ("tempGuid", temp_guid),
             ("name", safe_name.as_str()),
             ("method", "private-api"),
         ]
         .into_iter()
-        .chain(reply_to_guid.map(|guid| ("selectedMessageGuid", guid)))
+        .chain(to.reply.map(|reply| ("selectedMessageGuid", reply.guid())))
         {
             body.extend_from_slice(
                 format!(
@@ -316,14 +551,14 @@ impl BlueBubblesApi {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let resp = self
-            .agent
+            .agent_for(Some(to.remaining(self.timeout)?))
             .post(&url)
             .set(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .send_bytes(&body);
-        let outcome = json_response(path, resp, &self.password, Some((chat_guid, temp_guid)));
+        let outcome = self.message_response(path, resp, to, Some(temp_guid));
         let now = now_ms();
         match outcome {
             Ok(parsed) => {
@@ -347,7 +582,7 @@ impl BlueBubblesApi {
             "backwardsCompatibilityMessage": format!("Edited to: {edited_text}"),
             "partIndex": 0,
         });
-        let outcome = self.post_json(&path, &payload);
+        let outcome = self.post_json(&path, &payload, None);
         let now = now_ms();
         match outcome {
             Ok(_) => {
@@ -368,13 +603,17 @@ impl BlueBubblesApi {
         target_message_guid: &str,
         tapback: &str,
     ) -> Result<String, RpcError> {
+        let started = Instant::now();
+        let target = self.resolve_target(chat_guid, target_message_guid)?;
+        let target_message_guid = target.guid();
         let payload = json!({
             "chatGuid": chat_guid,
             "selectedMessageGuid": target_message_guid,
             "reaction": tapback,
             "partIndex": 0,
         });
-        let body = self.post_json("api/v1/message/react", &payload)?;
+        let to = SendTo::new(chat_guid, Some(&target), started, 0);
+        let body = self.post_json("api/v1/message/react", &payload, Some(to))?;
         Ok(extract_guid(&body).unwrap_or_else(|| format!("react:{target_message_guid}:{tapback}")))
     }
 
@@ -384,7 +623,9 @@ impl BlueBubblesApi {
         let resp = if typing {
             self.agent.post(&url).call()
         } else {
-            self.agent.delete(&url).call()
+            self.agent_for(Some(self.lookup_budget()))
+                .delete(&url)
+                .call()
         };
         let _ = handle_json_response(&path, resp, &self.password)?;
         Ok(())
@@ -402,16 +643,14 @@ impl BlueBubblesApi {
     ) -> Result<Vec<u8>, RpcError> {
         let path = format!("api/v1/attachment/{}/download", encode_segment(guid));
         let url = self.endpoint(&path)?;
-        let mut request = self.agent.get(&url);
-        if let Some(limit) = limit {
-            request = request.timeout(limit.min(self.timeout));
-        }
-        let resp = match request.call() {
+        let resp = match self.agent_for(limit).get(&url).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(s, r)) => {
                 let detail =
                     error_body(r).and_then(|body| extract_json_error_detail(&body, &self.password));
-                return Err(classify_status(&path, s, detail.as_deref()));
+                let mut refused = classify_status(&path, s, detail.as_deref());
+                refused.data = Some(json!({"http_status": s}));
+                return Err(refused);
             }
             Err(ureq::Error::Transport(t)) => return Err(classify_transport(&path, &t)),
         };
@@ -447,11 +686,7 @@ impl BlueBubblesApi {
 
     /// A GET that gives up after `limit` when that is given, else after the usual timeout.
     fn get_json(&self, path: &str, url: &str, limit: Option<Duration>) -> Result<Value, RpcError> {
-        let mut request = self.agent.get(url);
-        if let Some(limit) = limit {
-            request = request.timeout(limit);
-        }
-        handle_json_response(path, request.call(), &self.password)
+        handle_json_response(path, self.agent_for(limit).get(url).call(), &self.password)
     }
 
     fn chat_info(&self, chat_guid: &str, limit: Option<Duration>) -> Result<ChatInfo, RpcError> {
@@ -655,8 +890,8 @@ impl BlueBubblesApi {
     }
 
     fn query_messages(&self, ask: Value, complete: bool) -> Result<Vec<(u64, Value)>, RpcError> {
-        let mut body = self.post_json("api/v1/message/query", &ask)?;
-        let Value::Array(messages) = body["data"].take() else {
+        let mut body = self.post_json("api/v1/message/query", &ask, None)?;
+        let Some(Value::Array(messages)) = body.get_mut("data").map(Value::take) else {
             return Err(Self::unreadable_messages());
         };
         let metadata = &body["metadata"];
@@ -704,8 +939,12 @@ impl BlueBubblesApi {
 
     /// Asks BlueBubbles to post every event to `url`.
     pub fn register_webhook(&self, url: &str) -> Result<(), RpcError> {
-        self.post_json("api/v1/webhook", &json!({"url": url, "events": ["*"]}))
-            .map(drop)
+        self.post_json(
+            "api/v1/webhook",
+            &json!({"url": url, "events": ["*"]}),
+            None,
+        )
+        .map(drop)
     }
 
     /// What Messages says of a text it was given, kept in the send health; `None` while it has
@@ -853,7 +1092,7 @@ fn handle_json_response(
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
 ) -> Result<Value, RpcError> {
-    json_response(path, resp, password, None)
+    json_response(path, resp, password, None, || {})
 }
 
 fn json_response(
@@ -861,36 +1100,54 @@ fn json_response(
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
     send: Option<(&str, &str)>,
+    mut timeout: impl FnMut(),
 ) -> Result<Value, RpcError> {
-    match resp {
+    let (status, body) = match resp {
         Ok(r) => {
-            let text = r.into_string().unwrap_or_default();
+            let text = r.into_string().map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    timeout();
+                    RpcError::new(
+                        code::RETRYABLE,
+                        format!("BlueBubbles request timed out on {path}"),
+                    )
+                } else {
+                    RpcError::new(
+                        code::RETRYABLE,
+                        format!("BlueBubbles response read failed on {path}"),
+                    )
+                }
+            })?;
             if text.trim().is_empty() {
                 return Ok(Value::Null);
             }
             let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-            if let Some(status) = parsed.get("status").and_then(Value::as_u64)
-                && (400..=599).contains(&status)
-            {
-                return Err(response_error(path, status as u16, &parsed, password, send));
+            match parsed.get("status").and_then(Value::as_u64) {
+                Some(status @ 400..=599) => (status as u16, parsed),
+                _ if send.is_some() && parsed["data"]["error"].as_i64().is_some_and(|n| n != 0) => {
+                    return Err(RpcError::new(
+                        code::UNCONFIRMED,
+                        "BlueBubbles returned conflicting delivery evidence; check the chat",
+                    ));
+                }
+                _ => return Ok(parsed),
             }
-            if send.is_some() && parsed["data"]["error"].as_i64().is_some_and(|n| n != 0) {
-                return Err(RpcError::new(
-                    code::UNCONFIRMED,
-                    "BlueBubbles returned conflicting delivery evidence; check the chat",
-                ));
-            }
-            Ok(parsed)
         }
-        Err(ureq::Error::Status(status, r)) => Err(response_error(
-            path,
-            status,
-            &error_body(r).unwrap_or(Value::Null),
-            password,
-            send,
-        )),
-        Err(ureq::Error::Transport(t)) => Err(classify_transport(path, &t)),
+        Err(ureq::Error::Status(status, r)) => (status, error_body(r).unwrap_or(Value::Null)),
+        Err(ureq::Error::Transport(t)) => {
+            if is_timeout_transport(&t) {
+                timeout();
+            }
+            return Err(classify_transport(path, &t));
+        }
+    };
+    if matches!(status, 408 | 504) {
+        timeout();
     }
+    Err(response_error(path, status, &body, password, send))
 }
 
 fn response_error(
@@ -1029,6 +1286,11 @@ fn classify_transport_kind(path: &str, t: &ureq::Transport) -> RpcError {
     }
 }
 
+/// Whether BlueBubbles itself refused a download, as opposed to not being reached.
+pub(crate) fn answered(e: &RpcError) -> bool {
+    e.data.as_ref().is_some_and(|d| d["http_status"].is_u64())
+}
+
 fn classify_status(path: &str, status: u16, detail: Option<&str>) -> RpcError {
     let msg = match detail {
         Some(d) if !d.is_empty() => format!("BlueBubbles HTTP {status} on {path}: {d}"),
@@ -1074,6 +1336,45 @@ pub fn canonical_to_tapback(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorter_request_budget_also_stops_the_tcp_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut api = BlueBubblesApi::new(BlueBubblesConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            password: "test".into(),
+            allow_loopback_http: true,
+            timeout: crate::DEFAULT_REQUEST_TIMEOUT,
+        })
+        .unwrap();
+        // Inject an exhausted budget, not a slow network. Even if the response
+        // times out, a connect made with the original budget reaches accept().
+        let exhausted = Some(Duration::ZERO);
+        assert!(api.read("api/v1/server/info", exhausted).is_err());
+        assert!(api.look_up_verdict("receipt", exhausted).is_err());
+        assert!(api.download("file", 4, exhausted).is_err());
+        api.timeout = Duration::ZERO;
+        assert!(api.reply_target("orchard", Some("bird")).is_err());
+        assert!(api.set_typing("orchard", false).is_err());
+        let reply = ReplyTarget("bird-one".into());
+        let to = SendTo::new("orchard", Some(&reply), Instant::now(), 1);
+        assert!(
+            api.upload(to, b"note", "note.txt", "text/plain", "file")
+                .is_err()
+        );
+        assert!(api.post_text(to, "note", &[], "caption").is_err());
+        let mut connections = 0;
+        loop {
+            match listener.accept() {
+                Ok(_) => connections += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("could not check the loopback listener: {e}"),
+            }
+        }
+        eprintln!("Connections accepted after the request budget expired: {connections}");
+        assert_eq!(connections, 0);
+    }
 
     #[test]
     fn own_addresses_outlive_a_read_that_names_nobody_which_is_soon_tried_again() {

@@ -109,7 +109,6 @@ export interface ContextLossSentinelPaths {
   latestReady: string
   historyDir: string
   receiptsDir: string
-  lock: string
 }
 
 export type ContextLossSentinelGitStatus =
@@ -127,7 +126,6 @@ export interface RefreshContextLossSentinelOptions {
    * runtime writes that the next bundle sync commits, not lost state. Defaults to 60 minutes. */
   bundleDirtyGraceMs?: number
   delayBeforeWriteMs?: number
-  lockTimeoutMs?: number
   homeDir?: string
 }
 
@@ -191,7 +189,6 @@ export function contextLossSentinelPaths(agentRoot: string): ContextLossSentinel
     latestReady: path.join(rootDir, "latest-ready.json"),
     historyDir: path.join(rootDir, "history"),
     receiptsDir: path.join(rootDir, "receipts"),
-    lock: path.join(rootDir, ".write.lock"),
   }
 }
 
@@ -199,71 +196,6 @@ const atomicWriteJson = writeJsonAtomicSync
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function processGone(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch (error) {
-    return (error as { code?: unknown }).code === "ESRCH"
-  }
-}
-
-/**
- * A lock whose writer died (a crash, a reboot) would otherwise block every refresh forever. It is taken over only when it
- * names a process that no longer exists; any other content waits as before. The lock is renamed aside first, so of two
- * waiters only one takes it, and a lock that changed owner in the meantime is put back.
- */
-function breakDeadOwnerLock(lockPath: string): boolean {
-  let owner: string
-  try {
-    owner = fs.readFileSync(lockPath, "utf-8").trim()
-  } catch {
-    return false
-  }
-  if (!/^\d+$/.test(owner) || !processGone(Number(owner))) return false
-  const aside = `${lockPath}.${process.pid}.${Date.now()}.stale`
-  try {
-    fs.renameSync(lockPath, aside)
-  } catch {
-    return false
-  }
-  if (fs.readFileSync(aside, "utf-8").trim() !== owner) {
-    try { fs.linkSync(aside, lockPath) } catch { /* a newer lock exists; it owns the path */ }
-    fs.rmSync(aside, { force: true })
-    return false
-  }
-  fs.rmSync(aside, { force: true })
-  emitNervesEvent({ level: "warn", component: "heart", event: "heart.context_loss_sentinel_stale_lock", message: "took over a context-loss Sentinel lock whose owner process is gone", meta: { owner: Number(owner) } })
-  return true
-}
-
-async function withFileLock<T>(lockPath: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true })
-  const startedAt = Date.now()
-  while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx")
-      try {
-        fs.writeFileSync(fd, `${process.pid}\n`, "utf-8")
-        return await fn()
-      } finally {
-        fs.closeSync(fd)
-        fs.rmSync(lockPath, { force: true })
-      }
-    } catch (error) {
-      const code = String((error as { code?: unknown }).code)
-      if (code !== "EEXIST") {
-        throw error
-      }
-      if (breakDeadOwnerLock(lockPath)) continue
-      if (Date.now() - startedAt > timeoutMs) {
-        throw new Error(`context-loss Sentinel lock timed out: ${lockPath}`)
-      }
-      await sleep(5)
-    }
-  }
 }
 
 function compareReceiptOrder(left: ContextLossSentinelReceipt, right: ContextLossSentinelReceipt): number {
@@ -511,9 +443,10 @@ function receiptOrderFromDetailFile(filePath: string, fileName: string): Context
   } catch {
     // Malformed legacy detail files should not block retention cleanup.
   }
-  const stat = fs.statSync(filePath)
+  // Another process may have pruned it since the listing: it sorts oldest, so it uses up its own removal.
+  const stat = fs.statSync(filePath, { throwIfNoEntry: false })
   return {
-    generatedAt: new Date(stat.mtimeMs).toISOString(),
+    generatedAt: new Date(stat?.mtimeMs ?? 0).toISOString(),
     id: receiptIdFromFileName(fileName)!,
   }
 }
@@ -668,6 +601,17 @@ function configuredProviderSignal(
     )
   }
 
+  if (lane.readiness.status === "failed" && lane.readiness.backup) {
+    const { backup } = lane.readiness
+    return providerSignal(
+      visibility,
+      lane.lane,
+      "watch",
+      `${lane.lane} is answering on its backup, ${backup.provider} / ${backup.model}, because ${lane.provider} failed its live check${lane.readiness.error ? `: ${lane.readiness.error}` : ""}`,
+      repair("agent-runnable", "provider-live-check", "Turns work on the backup. Check whether the main provider answers again.", providerCheckCommand(visibility.agentName, lane.lane)),
+      { provider: lane.provider, model: lane.model, readinessStatus: lane.readiness.status, checkedAt: lane.readiness.checkedAt ?? null, backupProvider: backup.provider, backupModel: backup.model },
+    )
+  }
   if (lane.readiness.status === "failed") {
     return providerSignal(
       visibility,
@@ -1359,66 +1303,77 @@ function recordRecoveredReceiptEvent(agentRoot: string, receipt: ContextLossSent
   })
 }
 
-async function persistReceipt(agentRoot: string, receipt: ContextLossSentinelReceipt, lockTimeoutMs: number): Promise<ContextLossSentinelReceipt> {
+/** An unchanged receipt is not written again, so this is where a blocker another process cleared or left behind is put right. */
+function agreeFlightRecorder(agentRoot: string, receipt: ContextLossSentinelReceipt): void {
+  if (readFlightRecorderResume(agentRoot).blockedBecause.length === 0) recordBlockedReceiptEvent(agentRoot, receipt)
+  else recordRecoveredReceiptEvent(agentRoot, receipt)
+}
+
+/**
+ * Processes write here at the same time with nothing to wait on: each JSON file is replaced whole. Two that finish together
+ * can leave the older receipt as the latest, or the flight recorder disagreeing with it, until the next refresh.
+ */
+function persistReceipt(agentRoot: string, receipt: ContextLossSentinelReceipt): ContextLossSentinelReceipt {
   const paths = contextLossSentinelPaths(agentRoot)
-  return withFileLock(paths.lock, lockTimeoutMs, async () => {
-    ensureSentinelDirs(paths)
-    const existingLatest = readReceiptFile(paths.latest, "latest.json", [])
-    const existingReady = readLatestReady(agentRoot)
-    const watermark = readWatermark(agentRoot)
-    const latestOrder = maxOrder(
+  ensureSentinelDirs(paths)
+  const existingLatest = readReceiptFile(paths.latest, "latest.json", [])
+  const existingReady = readLatestReady(agentRoot)
+  const watermark = readWatermark(agentRoot)
+  const latestOrder = maxOrder(
+    maxOrder(
       maxOrder(
-        maxOrder(
-          existingLatest ? orderFromReceipt(existingLatest) : null,
-          existingReady ? orderFromReceipt(existingReady) : null,
-        ),
-        watermark.latest,
+        existingLatest ? orderFromReceipt(existingLatest) : null,
+        existingReady ? orderFromReceipt(existingReady) : null,
       ),
-      watermark.latestReady,
-    )
-    const latestReadyOrder = maxOrder(
-      maxOrder(existingReady ? orderFromReceipt(existingReady) : null, watermark.latestReady),
-      existingLatest?.verdict === "ready" ? orderFromReceipt(existingLatest) : null,
-    )
-    const nextReady = selectLatestReadyReceipt(existingReady, receipt, latestReadyOrder)
-    syncLatestReadyState(receipt, nextReady)
-    const coalesced = coalescedDaemonHealthReceipt(
-      agentRoot,
-      existingLatest,
-      existingReady,
-      receipt,
-      watermark,
-    )
-    if (coalesced) return coalesced
-    const receiptPath = path.join(paths.receiptsDir, `${receipt.id}.json`)
-    atomicWriteJson(receiptPath, receipt)
-    setReceiptFileMtime(receiptPath, receipt)
-    appendHistory(paths, receipt)
-    let latestAfterWrite = existingLatest ?? receipt
-    if (shouldReplaceLatestReceipt(existingLatest, receipt, latestOrder)) {
-      atomicWriteJson(paths.latest, receipt)
-      updateWatermarkOrder(watermark, "latest", receipt)
-      writeWatermark(agentRoot, watermark)
-      setReceiptFileMtime(paths.latest, receipt)
-      latestAfterWrite = receipt
-      recordBlockedReceiptEvent(agentRoot, receipt)
-      recordRecoveredReceiptEvent(agentRoot, receipt)
-    } else if (existingLatest && nextReady === receipt) {
-      const updatedLatest = syncLatestReadyState(existingLatest, nextReady)
-      atomicWriteJson(paths.latest, updatedLatest)
-      latestAfterWrite = updatedLatest
-    }
-    if (receipt.verdict === "ready" && nextReady === receipt) {
-      atomicWriteJson(paths.latestReady, receipt)
-      updateWatermarkOrder(watermark, "latestReady", receipt)
-      writeWatermark(agentRoot, watermark)
-      setReceiptFileMtime(paths.latestReady, receipt)
-    }
-    const protectedReceiptIds = new Set([receipt.id, latestAfterWrite.id])
-    if (nextReady) protectedReceiptIds.add(nextReady.id)
-    pruneReceiptDetailFiles(paths, protectedReceiptIds)
-    return receipt
-  })
+      watermark.latest,
+    ),
+    watermark.latestReady,
+  )
+  const latestReadyOrder = maxOrder(
+    maxOrder(existingReady ? orderFromReceipt(existingReady) : null, watermark.latestReady),
+    existingLatest?.verdict === "ready" ? orderFromReceipt(existingLatest) : null,
+  )
+  const nextReady = selectLatestReadyReceipt(existingReady, receipt, latestReadyOrder)
+  syncLatestReadyState(receipt, nextReady)
+  const coalesced = coalescedDaemonHealthReceipt(
+    agentRoot,
+    existingLatest,
+    existingReady,
+    receipt,
+    watermark,
+  )
+  if (coalesced) {
+    agreeFlightRecorder(agentRoot, { ...coalesced, generatedAt: receipt.generatedAt })
+    return coalesced
+  }
+  const receiptPath = path.join(paths.receiptsDir, `${receipt.id}.json`)
+  atomicWriteJson(receiptPath, receipt)
+  setReceiptFileMtime(receiptPath, receipt)
+  appendHistory(paths, receipt)
+  let latestAfterWrite = existingLatest ?? receipt
+  if (shouldReplaceLatestReceipt(existingLatest, receipt, latestOrder)) {
+    atomicWriteJson(paths.latest, receipt)
+    updateWatermarkOrder(watermark, "latest", receipt)
+    writeWatermark(agentRoot, watermark)
+    setReceiptFileMtime(paths.latest, receipt)
+    latestAfterWrite = receipt
+    recordBlockedReceiptEvent(agentRoot, receipt)
+    recordRecoveredReceiptEvent(agentRoot, receipt)
+  } else if (existingLatest && nextReady === receipt) {
+    const updatedLatest = syncLatestReadyState(existingLatest, nextReady)
+    atomicWriteJson(paths.latest, updatedLatest)
+    latestAfterWrite = updatedLatest
+  }
+  if (receipt.verdict === "ready" && nextReady === receipt) {
+    atomicWriteJson(paths.latestReady, receipt)
+    updateWatermarkOrder(watermark, "latestReady", receipt)
+    writeWatermark(agentRoot, watermark)
+    setReceiptFileMtime(paths.latestReady, receipt)
+  }
+  const protectedReceiptIds = new Set([receipt.id, latestAfterWrite.id])
+  if (nextReady) protectedReceiptIds.add(nextReady.id)
+  pruneReceiptDetailFiles(paths, protectedReceiptIds)
+  return receipt
 }
 
 export async function refreshContextLossSentinel(
@@ -1431,7 +1386,7 @@ export async function refreshContextLossSentinel(
   if (options.delayBeforeWriteMs && options.delayBeforeWriteMs > 0) {
     await sleep(options.delayBeforeWriteMs)
   }
-  const persistedReceipt = await persistReceipt(agentRoot, receipt, options.lockTimeoutMs ?? 5_000)
+  const persistedReceipt = persistReceipt(agentRoot, receipt)
   emitNervesEvent({
     component: "engine",
     event: "engine.context_loss_sentinel_refreshed",

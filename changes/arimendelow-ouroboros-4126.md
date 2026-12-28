@@ -1,0 +1,1 @@
+A note the agent sends from one of its sessions to another no longer throws away work the other had already decided on. While it saves a file or books a table for you, "the build finished" waits until that's done. Your own words still come first, wherever you said them, and the agent can mark a note of its own urgent.

@@ -173,8 +173,8 @@ describe("frontend approval runtime", () => {
   })
 
   it.each([
-    ["house_restart", { container: "photo-backup" }, undefined, 'Approve house_restart with exact arguments {"container":"photo-backup"}?'],
-    ["shell", { command: "docker restart photo-backup\n", background: false }, "Run <command>?", 'Approve shell with exact arguments {"command":"docker restart photo-backup\\n","background":false}?'],
+    ["house_restart", { container: "photo-backup" }, undefined, "Allow house_restart?\n\ncontainer: photo-backup"],
+    ["shell", { command: "docker restart photo-backup\n", background: false }, "Run <command>?", "Allow shell?\n\ncommand: docker restart photo-backup\n  \nbackground: false"],
   ] as const)("shows the exact %s arguments now and on reload when the selected tool has no usable question", async (name, args, confirm, title) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-approval-"))
     roots.push(root)
@@ -212,7 +212,7 @@ describe("frontend approval runtime", () => {
     roots.push(root)
     const request = turn()
     const args = { command: `docker restart photo-backup${suffix}` }
-    const title = `Approve shell with exact arguments ${JSON.stringify(args)}?`
+    const title = `Run this command?\n\n${args.command}`
     const service = new FrontendSessionService({
       journal: new FrontendJournalStore({ agentRoot: () => root }),
       authority: createFrontendApprovalRuntime({ agentRoot: () => root, settleApproval: async ({ optionId }) => settled(optionId) }),

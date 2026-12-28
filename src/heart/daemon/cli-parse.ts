@@ -5,9 +5,11 @@
  * Each command group has its own parser; parseOuroCommand dispatches.
  */
 
+import { showableCliArgs } from "./cli-arg-redaction"
 import type { ServiceSupervision } from "./linux-service"
 import * as fs from "fs"
 import * as path from "path"
+import valid from "semver/functions/valid"
 import type { AgentProvider } from "../identity"
 import type { ProviderLane } from "../provider-lanes"
 import type { VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
@@ -341,7 +343,8 @@ export function usage(): string {
     "  ouro vault shared-login [--agent <name>] [--item <name or host>]",
     "  ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     "  ouro vault a2a-key [--agent <name>] (--did <did> | --save-from <file>)",
-    "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]",
+    "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--secret-stdin] [--public-field <key=value>] [--note <text>]",
+    "  ouro vault item get --agent <name> --item <path> [--secret-field <name>]",
     "  ouro vault item status [--agent <name>] --item <path>",
     "  ouro vault item list [--agent <name>] [--prefix <path-prefix>]",
     "  ouro vault ops porkbun set [--agent <name>] --account <account>",
@@ -441,6 +444,7 @@ export function usage(): string {
     "  ouro backup verify <file or name> [--agent <name>] [--json]",
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
     "  ouro restart [--agent <name>] [--json]",
+    "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
     "  ouro cancel --session <id> [--agent <name>] [--json]",
     "  ouro approvals [--agent <name>] [--json]",
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
@@ -455,11 +459,13 @@ export function usage(): string {
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
     "  ouro mcp call <server> <tool> [--args '{...}']",
+    "  ouro mcp updates <server> --mode <auto|pinned> [--agent <name>] [--json]",
     "  ouro mcp doctor [--agent <name>] [--json]",
     "  ouro mcp canary [--agent <name>] [--json]",
     "  ouro mcp-serve [--agent <name>] [--friend <id>]",
     "  ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
     "  ouro update [--check]",
+    "  ouro update <installed-version>",
     "  ouro rollback [<version>] [--force]",
     "  ouro version",
     "  ouro clone <remote> [--agent <name>]",
@@ -1254,10 +1260,35 @@ function parseVaultSharedLoginCommand(args: string[]): OuroCliCommand {
 
 function parseVaultItemCommand(args: string[]): OuroCliCommand {
   const action = args[0]
+  if (action === "get") {
+    const usage = "Usage: ouro vault item get --agent <name> --item <path> [--secret-field <name>] | your-command"
+    const flags = new Map<string, string>()
+    for (let i = 1; i < args.length; i += 2) {
+      const flag = args[i]!
+      const value = args[i + 1]?.trim()
+      if (!["--agent", "--item", "--secret-field"].includes(flag) || flags.has(flag) || !value || value.startsWith("--")) throw new Error(usage)
+      flags.set(flag, value)
+    }
+    const agent = flags.get("--agent")
+    if (!agent || !/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(agent) || !flags.has("--item")) throw new Error(usage)
+    const item = normalizeVaultItemName(flags.get("--item"))
+    const field = flags.get("--secret-field")
+    return { kind: "vault.item.get", agent, item, ...(field ? { secretField: normalizeVaultItemFieldName(field) } : {}) }
+  }
   if (action !== "set" && action !== "status" && action !== "list") {
-    throw new Error("Usage: ouro vault item set|status|list [--agent <name>] --item <path>")
+    throw new Error("Usage: ouro vault item set|status|list|get [--agent <name>] --item <path>")
   }
 
+  const secretStdin = args.includes("--secret-stdin")
+  if (secretStdin) {
+    if (action !== "set" || args.indexOf("--secret-stdin") !== args.lastIndexOf("--secret-stdin")) {
+      throw new Error("Use --secret-stdin once on ouro vault item set.")
+    }
+    // The other flags all take values. Don't let a missing one swallow the opt-in or become the destination.
+    if (args.some((arg, i) => arg.startsWith("--") && arg !== "--secret-stdin" && args[i + 1]?.startsWith("--"))) {
+      throw new Error("With --secret-stdin, supply a value for each other flag. Run ouro vault item set --help.")
+    }
+  }
   const { agent, rest } = extractAgentFlag(args.slice(1))
   let item: string | undefined
   let prefix: string | undefined
@@ -1268,7 +1299,9 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]
+    if (token === "--secret-stdin") continue
     if (token === "--item") {
+      if (secretStdin && item) throw new Error("--secret-stdin requires exactly one --item <path>.")
       item = normalizeVaultItemName(rest[i + 1])
       i += 1
       continue
@@ -1322,6 +1355,9 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
   if (action === "status") {
     return { kind: "vault.item.status", ...(agent ? { agent } : {}), item }
   }
+  if (secretStdin && (template || prefix || secretFields.length !== 1 || publicFields.some((field) => field.split("=", 1)[0].trim() === secretFields[0]))) {
+    throw new Error("--secret-stdin requires one --secret-field <name>, separate from any public fields. Omit --template and --prefix.")
+  }
   if (!template && secretFields.length === 0) {
     throw new Error("ouro vault item set requires --secret-field or --template")
   }
@@ -1330,6 +1366,7 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
     ...(agent ? { agent } : {}),
     item,
     ...(template ? { template } : {}),
+    ...(secretStdin ? { secretStdin } : {}),
     ...(secretFields.length > 0 ? { secretFields } : {}),
     ...(publicFields.length > 0 ? { publicFields } : {}),
     ...(note !== undefined ? { note } : {}),
@@ -2188,6 +2225,7 @@ function parseMcpCommand(args: string[]): OuroCliCommand {
 
   // Only ouro-v2 has a machine-readable answer; an agent on v1 gets the text.
   const json = rest.some((word, at) => word === "--json" && rest[at - 1] !== "--args") ? { json: true } : {}
+  if (sub === "updates") return { ...parseV2Command("mcp updates", ["mcp", "updates", ...rest]), ...(agent ? { agent } : {}) }
   if (sub === "list") return { kind: "mcp.list", ...(agent ? { agent } : {}), ...json }
 
   if (sub === "call") {
@@ -3150,6 +3188,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     return parseV2Command("backup", args)
   }
   if (head === "restart") return parseV2Command("restart", args)
+  if (head === "mind") return parseV2Command("mind", args)
   if (head === "cancel") return parseV2Command("cancel", args)
   if (head === "models") return parseV2Command("models", args)
   if (head === "senses") return parseV2Command("senses", args)
@@ -3214,9 +3253,9 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     const force = rest.includes("--force")
     const words = rest.filter((arg) => arg !== "--force")
     const [word] = words
-    // `ouro` releases are numbered 0.1.0-alpha.N and ouro-v2's v2-alpha.N, so the version says which program goes back.
+    // `ouro` releases are numbered 0.1.0-alpha.N and ouro-v2's v2-2.0.N, so the version says which program goes back.
     const version = word && /^(v2-.+|\d+\.\d+\.\d+(-[\w.-]+)?)$/.test(word) ? word : undefined
-    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version>] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-alpha.70 for ouro-v2")
+    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version>] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-2.0.1 for ouro-v2")
     return { kind: "rollback", ...(version ? { version } : {}), ...(force ? { force: true } : {}) }
   }
   if (head === "version") {
@@ -3262,8 +3301,9 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
   if (head === "update") {
     // Not a plain literal, which would put it in PARSER_FLAGS: `ouro dev --check` would then pass the gate and start a build.
+    if (args.length === 2 && second && valid(second) === second) return { kind: "update", version: second }
     const isCheck = (token: string) => /^--check$/.test(token)
-    if (!args.slice(1).every(isCheck)) throw new Error("Usage: ouro update [--check]")
+    if (!args.slice(1).every(isCheck)) throw new Error("Usage: ouro update [--check] | ouro update <installed-version>")
     return { kind: "update", ...(args.length > 1 ? { check: true as const } : {}) }
   }
   if (head === "self-update") {
@@ -3405,5 +3445,5 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   const suggestion = suggestCommand(head)
   const hint = suggestion ? ` Did you mean '${suggestion}'?` : ""
   // The CLI's unknown-door card (cli-manifest.ts serverErrors) names this answer.
-  throw Object.assign(new Error(`Unknown command '${args.join(" ")}'.${hint}\n${usage()}`), { code: "unknown-door" })
+  throw Object.assign(new Error(`Unknown command '${showableCliArgs(args).join(" ")}'.${hint}\n${usage()}`), { code: "unknown-door" })
 }

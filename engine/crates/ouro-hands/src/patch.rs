@@ -7,6 +7,7 @@
 
 use crate::diagnose;
 use crate::fs::{Access, Place, ask_if_every_agent, reach, same_name_hint};
+use crate::plain;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -125,11 +126,7 @@ impl PatchTools {
             return Err("patch contains no file operations".into());
         }
 
-        let canonical_root = self
-            .place
-            .root
-            .canonicalize()
-            .map_err(|e| format!("workspace root is unavailable: {e}"))?;
+        let canonical_root = self.place.root(ctx.trust)?;
 
         // Phase 1: Validate every path, read existing files, and compute final file states in
         // memory without touching disk.
@@ -146,7 +143,7 @@ impl PatchTools {
                     hunk_count,
                 } => {
                     let target = self.contain_file(&canonical_root, path, ctx)?;
-                    if current_state(&staged, &target)?.is_some() {
+                    if current_state(&staged, &target, ctx.trust)?.is_some() {
                         return Err(format!(
                             "patch failed at `{path}`: cannot add file that already exists; change it with hunks against its current text, or replace it whole with write_file"
                         ));
@@ -164,7 +161,7 @@ impl PatchTools {
                 }
                 FileOp::Delete { path, hunks } => {
                     let target = self.contain_file(&canonical_root, path, ctx)?;
-                    let Some(existing) = current_state(&staged, &target)? else {
+                    let Some(existing) = current_state(&staged, &target, ctx.trust)? else {
                         return Err(format!(
                             "patch failed at `{path}`: cannot delete file that does not exist{}",
                             self.missing_hint(&staged, &target, path, ctx.trust)
@@ -198,13 +195,13 @@ impl PatchTools {
                         Some(new_path) => self.contain_file(&canonical_root, new_path, ctx)?,
                         None => src.clone(),
                     };
-                    let Some(existing) = current_state(&staged, &src)? else {
+                    let Some(existing) = current_state(&staged, &src, ctx.trust)? else {
                         return Err(format!(
                             "patch failed at `{path}`: target file does not exist{}",
                             self.missing_hint(&staged, &src, path, ctx.trust)
                         ));
                     };
-                    if dst != src && current_state(&staged, &dst)?.is_some() {
+                    if dst != src && current_state(&staged, &dst, ctx.trust)?.is_some() {
                         return Err(format!(
                             "patch failed at `{path}`: move destination `{}` already exists",
                             move_to.as_deref().unwrap_or_default()
@@ -244,7 +241,7 @@ impl PatchTools {
         let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(staged.len());
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         for path in staged.keys() {
-            let prev = match std::fs::read(path) {
+            let prev = match plain::read(path, ctx.trust) {
                 Ok(bytes) => Some(bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
@@ -264,14 +261,8 @@ impl PatchTools {
                     StagedContent::Present(content) => {
                         if let Some(parent) = path.parent() {
                             record_missing_dirs(&canonical_root, parent, &mut created_dirs);
-                            if let Err(e) = std::fs::create_dir_all(parent) {
-                                return Some(format!(
-                                    "cannot create parent directory for `{}`: {e}",
-                                    rel_path(&canonical_root, path)
-                                ));
-                            }
                         }
-                        if let Err(e) = std::fs::write(path, content.as_bytes()) {
+                        if let Err(e) = plain::replace(path, ctx.trust, content.as_bytes()) {
                             return Some(format!(
                                 "cannot write `{}`: {e}",
                                 rel_path(&canonical_root, path)
@@ -279,7 +270,7 @@ impl PatchTools {
                         }
                     }
                     StagedContent::Deleted => {
-                        if let Err(e) = std::fs::remove_file(path)
+                        if let Err(e) = plain::remove(path, ctx.trust, false)
                             && e.kind() != std::io::ErrorKind::NotFound
                         {
                             return Some(format!(
@@ -298,18 +289,15 @@ impl PatchTools {
             for (path, prev) in backups.into_iter().take(committed).rev() {
                 match prev {
                     Some(bytes) => {
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&path, bytes);
+                        let _ = plain::replace(&path, ctx.trust, &bytes);
                     }
                     None => {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = plain::remove(&path, ctx.trust, false);
                     }
                 }
             }
             for dir in created_dirs.into_iter().rev() {
-                let _ = std::fs::remove_dir(&dir);
+                let _ = plain::remove(&dir, ctx.trust, true);
             }
             return Err(format!("patch commit aborted and rolled back: {err}"));
         }
@@ -386,6 +374,7 @@ fn rel_path(root: &Path, path: &Path) -> String {
 fn current_state(
     staged: &BTreeMap<PathBuf, StagedContent>,
     path: &Path,
+    trust: Trust,
 ) -> Result<Option<String>, String> {
     if let Some(state) = staged.get(path) {
         return Ok(match state {
@@ -398,7 +387,7 @@ fn current_state(
             if !meta.is_file() {
                 return Err(format!("`{}` is not a regular file", path.display()));
             }
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let bytes = plain::read(path, trust).map_err(|e| e.to_string())?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| format!("`{}` is not UTF-8 text", path.display()))?;
             Ok(Some(text))
@@ -1254,7 +1243,7 @@ diff --git a/src/old.rs b/src/old.rs
 -pub const OLD: i32 = 0;
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, diff, Trust::Friend);
+        let out = exec_patch(&tools, diff, Trust::Own);
         assert!(!out.is_error, "{}", out.content);
         assert!(
             out.content
@@ -1347,7 +1336,7 @@ diff --git a/src/old.rs b/src/old.rs
  6
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, diff, Trust::Friend);
+        let out = exec_patch(&tools, diff, Trust::Own);
         assert!(out.is_error, "expected hunk #3 failure");
         assert!(
             out.content.contains("second.txt") && out.content.contains("hunk #3"),
@@ -1383,7 +1372,7 @@ diff --git a/src/old.rs b/src/old.rs
 *** End Patch
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, escape_patch, Trust::Friend);
+        let out = exec_patch(&tools, escape_patch, Trust::Own);
         assert!(out.is_error);
         assert!(out.content.contains("outside"), "{}", out.content);
         assert_eq!(
@@ -1403,7 +1392,7 @@ diff --git a/src/old.rs b/src/old.rs
 +hacked
 *** End Patch
 ";
-            let sym_out = exec_patch(&tools, sym_patch, Trust::Friend);
+            let sym_out = exec_patch(&tools, sym_patch, Trust::Own);
             assert!(sym_out.is_error);
             assert!(sym_out.content.contains("outside"), "{}", sym_out.content);
             assert_eq!(
@@ -1446,7 +1435,7 @@ diff --git a/src/old.rs b/src/old.rs
 \\ No newline at end of file
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, diff, Trust::Friend);
+        let out = exec_patch(&tools, diff, Trust::Own);
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("doc.md")).unwrap(),

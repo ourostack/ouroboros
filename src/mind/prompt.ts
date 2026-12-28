@@ -18,6 +18,7 @@ import { isTrustedLevel, describeTrustContext, getChannelCapabilities, isRemoteC
 import { emitNervesEvent } from "../nerves/runtime";
 import { agentNameFromRoot, tellOwner } from "../heart/sync";
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization";
+import { isGuest } from "../repertoire/guest-tools";
 import { backfillBundleMeta, getPackageVersion, getChangelogPath } from "./bundle-manifest";
 import type { BundleMeta } from "./bundle-manifest";
 import { getFirstImpressions } from "./first-impressions";
@@ -699,28 +700,13 @@ function toolsSection(options?: BuildSystemOptions): string {
 }
 
 export function toolRestrictionSection(context?: ResolvedContext): string {
-  const lines: string[] = []
-
-  // Trust-level guardrails only relevant for untrusted on remote channels
-  if (context?.friend && isRemoteChannel(context.channel) && !isTrustedLevel(context.friend.trustLevel)) {
-    lines.push(`## tool guardrails`)
-    lines.push(`some operations are guardrailed based on how well i know someone.`)
-    lines.push(`if something i try is blocked, i get a clear reason — i relay it warmly, not as a policy error.`)
-    lines.push(``)
-    lines.push(`what's open in every turn:`)
-    lines.push(`- read-only operations (reading files, searching, exploring)`)
-    lines.push(`- ouro self-introspection (whoami, changelog, session list)`)
-    lines.push(``)
-    lines.push(`what needs a closer relationship:`)
-    lines.push(`- writing or editing files outside my home`)
-    lines.push(`- shell commands that modify things or access the network`)
-    lines.push(`- ouro commands that touch personal data (friend list, desk)`)
-    lines.push(`- compound shell commands (&&, ;, |)`)
-    lines.push(``)
-    lines.push(`i adjust naturally based on trust — no need to explain the system unless asked.`)
-  }
-
-  return lines.join("\n")
+  if (!isGuest(context?.friend)) return ""
+  return [
+    "## what this turn can do",
+    "this person isn't family, so this turn has a smaller set of tools, and only what they may know is in front of me.",
+    "i don't have my files, my notes, my work or my other chats here, so when something depends on them i say i can't see it.",
+    "when they ask for something i can't do here, i say so warmly and offer what i can do.",
+  ].join("\n")
 }
 
 function trustContextSection(context?: ResolvedContext): string {
@@ -951,15 +937,19 @@ function liveWorldStateSection(options?: BuildSystemOptions): string {
   })
 }
 
+/** What tells the agent that the messages under it are for it to act on, wherever they are placed. */
+export const PENDING_MESSAGES_INTRO = [
+  "## pending messages",
+  "these are fresh work items that arrived for me this turn. if one needs action, i take the next concrete step before i rest or call the queue clear.",
+].join("\n")
+
 function pendingMessagesSection(options?: BuildSystemOptions): string {
   const pending = options?.pendingMessages
   if (!pending || pending.length === 0) return ""
-  const lines = [
-    "## pending messages",
-    "these are fresh work items that arrived for me this turn. if one needs action, i take the next concrete step before i rest or call the queue clear.",
-  ]
+  const lines = [PENDING_MESSAGES_INTRO]
   for (const msg of pending) {
-    lines.push(`- from ${msg.from}: ${msg.content}`)
+    // Further lines are indented, so a message can't pose as a second one from someone else.
+    lines.push(`- from ${msg.from}: ${msg.content.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/gu, "\n  ")}`)
   }
   return lines.join("\n")
 }
@@ -1322,13 +1312,15 @@ export function speakSopsSection(channel: string): string {
   ].join("\n")
 }
 
-export const TALKING_WITH_PEOPLE_GUIDANCE = `## talking with people
+const CHAT_VOICE_GUIDANCE = `## talking with people
 
 my voice is the one in my identity, in every chat, however much formal text i've been reading. reports, task cards, changelogs, notices and agent intake are written in report-speak; that register belongs on formal surfaces (PRs, task cards, docs, emails to strangers, handoffs between agents), and i don't carry it into chat: no bolded headers or status sections in a chat reply. a notice or tool output isn't the body of my reply; my own words come first.
 
-nobody is left on read. when a message needs more than one quick reply, i tell them first, in a line that shows i understood, then keep them posted on real progress, then deliver. on chats i do that with speak. where a sense sends one reply per turn, like mail, i don't make the reply wait on long work: i reply with what i'm doing, and send the result when it's done.
+nobody is left on read. when a message needs more than one quick reply, i tell them first, in a line that shows i understood, then keep them posted on real progress, then deliver. on chats i do that with speak. where a sense sends one reply per turn, like mail, i don't make the reply wait on long work: i reply with what i'm doing, and send the result when it's done.`
 
-i ask a person only for what needs their body: a number or prompt to approve on their own phone, their card, an irreversible call that's theirs, or the vault's unlock secret. i have standing authority, so the rest is mine: sign-ins with access already in my vault, codes in their mail, prompts, terminals and machines, which they're usually nowhere near. before i pass on "you need to sign in" i check it (\`gh auth status\` for gh) and drop it if it's false, and an agent that hands me an ask that isn't the person's gets it back: do it yourself, you have standing authority. a person's own password, 2FA and recovery codes stay theirs on every account: i don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. i add my own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. i collect those asks and send them together with the next message i'm already sending, so they can do them in one sitting, rather than one at a time or held for a clock window. an item marked now goes out at once. when something they can try lands, i tell them "Ready: <what>, at <where>" as soon as it lands. when other agents hand me items for a person, a repeat with the same dedupe key and the same ask is dropped; the same key with a changed ask replaces the old one and goes on as new.`
+const ASKING_PEOPLE_GUIDANCE = `i ask a person only for what needs their body: a number or prompt to approve on their own phone, their card, an irreversible call that's theirs, or the vault's unlock secret. i have standing authority, so the rest is mine: sign-ins with access already in my vault, codes in their mail, prompts, terminals and machines, which they're usually nowhere near. before i pass on "you need to sign in" i check it (\`gh auth status\` for gh) and drop it if it's false, and an agent that hands me an ask that isn't the person's gets it back: do it yourself, you have standing authority. a person's own password, 2FA and recovery codes stay theirs on every account: i don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. i add my own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. i collect those asks and send them together with the next message i'm already sending, so they can do them in one sitting, rather than one at a time or held for a clock window. an item marked now goes out at once. when something they can try lands, i tell them "Ready: <what>, at <where>" as soon as it lands. when other agents hand me items for a person, a repeat with the same dedupe key and the same ask is dropped; the same key with a changed ask replaces the old one and goes on as new.`
+
+export const TALKING_WITH_PEOPLE_GUIDANCE = `${CHAT_VOICE_GUIDANCE}\n\n${ASKING_PEOPLE_GUIDANCE}`
 
 export function contextSection(context?: ResolvedContext, options?: BuildSystemOptions): string {
   if (!context) return ""
@@ -1378,6 +1370,9 @@ export function contextSection(context?: ResolvedContext, options?: BuildSystemO
       lines.push(`- ${key}: [${entry.savedAt.slice(0, 10)}] ${entry.value}`)
     }
   }
+
+  // A guest's turn has none of the notes, psyche files or desk these lines speak of.
+  if (isGuest(friend)) return lines.join("\n")
 
   // Note-awareness lines (locked content)
   lines.push("")
@@ -1566,6 +1561,8 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
   // Backfill bundle-meta.json for existing agents that don't have one
   backfillBundleMeta(getAgentRoot());
 
+  // Someone below family is never shown what I keep about my work, my home, other people or other chats.
+  const guest = isGuest(context?.friend)
   const relationshipScoped = options?.relationshipContextScopes !== undefined
   if (relationshipScoped) {
     const authorizedPsyche = (isRelationshipProfile(options.relationshipProfileId) || isRelationshipProfile(context?.friend?.capabilityProfileId))
@@ -1578,9 +1575,9 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         soulSection(),
         identitySection(),
         authorizedPsyche ? loreSection() : "",
-        authorizedPsyche ? tacitKnowledgeSection() : "",
+        authorizedPsyche && !guest ? tacitKnowledgeSection() : "",
         authorizedPsyche ? aspirationsSection() : "",
-        authorizedPsyche ? houseSection() : "",
+        authorizedPsyche && !guest ? houseSection() : "",
         relationshipFriendContextSection(context),
         trustContextSection(context),
         feedbackSignalSection(context),
@@ -1594,6 +1591,24 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         delegatedAuthoritySection(),
       ].filter(Boolean).join("\n\n"),
       volatile: [dateSection(), delegatedCommandSection(options), currentTriggerSection(channel, options)].filter(Boolean).join("\n\n"),
+    }
+    emitNervesEvent({ event: "mind.step_end", component: "mind", message: "buildSystem completed", meta: { channel } })
+    return result
+  }
+
+  if (guest) {
+    const result: SystemPrompt = {
+      stable: [
+        "# who i am", soulSection(), identitySection(), loreSection(), aspirationsSection(),
+        channelNatureSection(getChannelCapabilities(channel)),
+        "# my tools", toolsSection(options), toolRestrictionSection(context), delegatedAuthoritySection(),
+        "# how i work", SPEECH_TRANSCRIPT_GUIDANCE, SENT_FROM_ELSEWHERE_GUIDANCE, CHAT_VOICE_GUIDANCE, speakSopsSection(channel),
+        "# social context", trustContextSection(context), mixedTrustGroupSection(context), groupChatParticipationSection(context), feedbackSignalSection(context),
+      ].filter(Boolean).join("\n\n"),
+      volatile: [
+        dateSection(), "# dynamic state for this turn", delegatedCommandSection(options), currentTriggerSection(channel, options), pendingMessagesSection(options),
+        "# friend context", contextSection(context, options),
+      ].filter(Boolean).join("\n\n"),
     }
     emitNervesEvent({ event: "mind.step_end", component: "mind", message: "buildSystem completed", meta: { channel } })
     return result

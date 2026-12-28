@@ -7,7 +7,7 @@
 //! The turn of a task or habit named `boom` panics instead: that run fails, and nothing else does.
 
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_JOB_MONITORS, MemorySearchOptions, ScheduledTask, TASK_WATCHING,
+    ArcStore, KIND_EPISODES, KIND_JOB_MONITORS, MemorySearchOptions, ScheduledTask, TASK_WATCHING,
 };
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
 use ouro_daemon::senses::events::append;
@@ -426,8 +426,10 @@ fn the_process() {
 #[test]
 fn a_long_read_of_the_store_holds_up_neither_status_nor_a_due_task() {
     let w = World::new();
-    let care = json!({"title": "Plant the bulbs"});
-    w.store.put_record(KIND_CARES, "bulbs", &care).unwrap();
+    let episode = json!({"summary": "Planted the bulbs"});
+    w.store
+        .put_record(KIND_EPISODES, "bulbs", &episode)
+        .unwrap();
     w.store.sync_memory_index(None, 1).unwrap();
     w.due("next", 0);
     let (reading, read_began) = mpsc::channel();

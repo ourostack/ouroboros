@@ -162,6 +162,10 @@ impl Host {
     /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
     /// its message, which settles it.
     pub(super) fn may_resend(&self, key: &str) -> Say {
+        self.may_resend_attempt(key, None)
+    }
+
+    pub(super) fn may_resend_attempt(&self, key: &str, attempt: Option<u32>) -> Say {
         let turn = key.strip_prefix("out:").and_then(|k| {
             let k = k.strip_suffix(":whole").unwrap_or(k);
             Some(k.rsplit_once(':')?.0)
@@ -171,8 +175,15 @@ impl Host {
         };
         let say = copies.given(turn);
         if say == Say::Done {
-            let _ = self.inner.store.quarantine_side_effect(key, self.now());
-            let _ = self.inner.store.settle_owed(turn, self.now());
+            let store = &self.inner.store;
+            if let Some(attempt) = attempt {
+                if !matches!(store.expire_attempt(key, attempt, self.now()), Ok(true)) {
+                    return Say::Wait;
+                }
+            } else {
+                let _ = store.quarantine_side_effect(key, self.now());
+            }
+            let _ = store.settle_owed(turn, self.now());
             self.emit(
                 "answered_by_another_copy",
                 Level::Info,

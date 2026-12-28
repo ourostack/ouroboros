@@ -1,0 +1,3 @@
+- `ouro-v2 status` now says whether the agent can answer a new message: `can_answer` is `true`, `false` or `null` for not known yet, and `cannot_answer` gives the reason, such as a refused sign-in with no working fallback. Before, an agent whose sign-in had been refused still read as ready.
+- A turn that only waits its place is now `queued` in `detached_turns`, with how long it has waited and the session it waits for. Before, it looked like a running turn that had stalled. `ouro-v2 doctor` says the same.
+- After `ouro-v2 auth` or a lane edit, a turn asked for over the Control API is counted, stopped and told tool by tool as before. Until now that ended with the edit and came back only with a restart.

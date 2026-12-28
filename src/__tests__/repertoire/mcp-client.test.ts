@@ -101,6 +101,22 @@ describe("McpClient", () => {
   }
 
   describe("connect (initialize handshake)", () => {
+    it("waits 30 seconds for a server that is slow to start before it gives up", async () => {
+      const { McpClient } = await getMcpClient()
+      vi.useFakeTimers()
+      try {
+        const connecting = new McpClient({ command: "slow-server" }).connect()
+        const failed = expect(connecting).rejects.toThrow("MCP request timeout after 30000ms: initialize")
+        await vi.advanceTimersByTimeAsync(29_999)
+        expect(mockProc.kill).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        await failed
+        expect(mockProc.kill).toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it("spawns the process and completes initialize handshake", async () => {
       const { McpClient } = await getMcpClient()
       const client = new McpClient({ command: "my-server", args: ["--port", "3000"], env: { TOKEN: "abc" } })
@@ -212,6 +228,19 @@ describe("McpClient", () => {
       expect(tools).toHaveLength(2)
       expect(tools[0].name).toBe("tool1")
       expect(tools[1].name).toBe("tool2")
+    })
+
+    it.each([
+      ["has no tools when it has no tools/list method", { code: -32601, message: "Method not found" }, []],
+      ["fails when tools/list fails", { code: -32000, message: "not ready" }, "not ready"],
+    ])("a server %s", async (_what, error, outcome) => {
+      const { McpClient } = await getMcpClient()
+      const client = await connectClient(McpClient, mockProc)
+      const listing = client.listTools()
+      await tick()
+      sendResponse(mockProc, { jsonrpc: "2.0", id: lastStdinRequest(mockProc).id, error })
+      if (typeof outcome === "string") await expect(listing).rejects.toThrow(outcome)
+      else expect(await listing).toEqual(outcome)
     })
 
     it("returns cached tools on subsequent calls", async () => {

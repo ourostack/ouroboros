@@ -2,6 +2,7 @@
 import { execSync } from "child_process"
 import * as fs from "fs"
 import * as path from "path"
+import { crashJobOfStrayError, startPrivateRuntimeInProcess } from "../private-runtime-host"
 import { DaemonProcessManager, type RuntimeCredentialBootstrap } from "./process-manager"
 import { readServiceRecord, resolveDaemonWorkerLimits } from "./linux-service"
 import { OuroDaemon, type DaemonHealthResult, type DaemonResponse } from "./daemon"
@@ -25,7 +26,7 @@ import { DaemonSenseManager } from "./sense-manager"
 import { listBundleSyncRows, listHomeBundleAgents, readPrivateRuntimeConfig } from "./agent-discovery"
 import { checkAgentHomes } from "./agent-home"
 import { getRepoRoot, getAgentBundlesRoot, loadAgentConfig } from "../identity"
-import { loadImageProduct, productAgentAmong, productHabit } from "../product/active"
+import { loadImageProduct, productHabit, schedulerAgentAmong } from "../product/active"
 import { appSessionsRecord } from "./app-sessions-record"
 import { detectRuntimeMode } from "./runtime-mode"
 import { HabitScheduler } from "../habits/habit-scheduler"
@@ -133,7 +134,7 @@ const daemonMachineId = daemonMachine.machineId
 const managedAgents = listHomeBundleAgents({ machineId: daemonMachineId })
 // The agent whose name the container's one crontab carries: the product's, under whichever name its bundle has, or the first
 // one here. A container with no agent yet still needs a file to watch.
-const schedulerAgent = productAgentAmong(managedAgents) ?? managedAgents[0] ?? "ouro"
+const schedulerAgent = schedulerAgentAmong(managedAgents) ?? "ouro"
 // Its saved external events follow that name too: a folder left under the other name (by the rename or a rollback) moves over.
 // It must: records left under the other name can't be settled, so a failed move or merge stops the start.
 try {
@@ -305,6 +306,8 @@ const processManager = new DaemonProcessManager({
     entry: "heart/agent-entry.js",
     channel: "private-runtime",
     autoStart: config.autoStart,
+    // A daemon told to unload idle workers is on a machine too small to hold a second runtime beside it.
+    ...(workerLimits.workerIdleMs !== undefined ? { startInProcess: () => startPrivateRuntimeInProcess(agent) } : {}),
     getRuntimeCredentialBootstrap: () => privateRuntimeCredentialBootstrapFor(agent),
     /* v8 ignore next 4 -- wiring: the refreshes keep the cached config when the vault can't be read; both are unit-tested @preserve */
     refreshRuntimeCredentials: async () => {
@@ -478,6 +481,25 @@ const ownerChannelOutageWatcher = new OwnerChannelOutageWatcher({
   displayName: (agent) => { try { return loadAgentConfig({ agentName: agent, agentRoot: path.join(getAgentBundlesRoot(), `${agent}.ouro`) }).displayName ?? agent } catch { return agent } },
 })
 
+// Made once, so each remembers its last answer from round to round.
+const mcpCanaryProbes = managedAgents.map((agent) => createMcpStatusCanaryProbe({
+  agent,
+  socketPath,
+  command: process.execPath,
+  commandArgs: [
+    path.join(__dirname, "ouro-bot-entry.js"),
+    "mcp-serve",
+    "--agent",
+    agent,
+    "--socket",
+    socketPath,
+  ],
+  ignoreOverviewHealth: true,
+}, () => senseManager.listSenseRows()
+  .filter((row) => row.agent === agent)
+  .map((row) => `${row.sense}:${row.enabled ? row.status : "disabled"}`)
+  .join(",")))
+
 const healthMonitor = new HealthMonitor({
   afterChecks: (results) => ownerChannelOutageWatcher.check(results),
   processManager,
@@ -507,20 +529,7 @@ const healthMonitor = new HealthMonitor({
   )],
   senseProbeProvider: () => [
     ...senseManager.listHealthProbes(),
-    ...managedAgents.map((agent) => createMcpStatusCanaryProbe({
-      agent,
-      socketPath,
-      command: process.execPath,
-      commandArgs: [
-        path.join(__dirname, "ouro-bot-entry.js"),
-        "mcp-serve",
-        "--agent",
-        agent,
-        "--socket",
-        socketPath,
-      ],
-      ignoreOverviewHealth: true,
-    })),
+    ...mcpCanaryProbes,
   ],
   alertSink: (message) => {
     emitNervesEvent({
@@ -781,8 +790,19 @@ function setProviderFailed(agent: string, reason: string, fix: string | undefine
   else degradedComponents.push({ component, reason: fullReason, since: new Date().toISOString() })
 }
 
+// Turns work on the backup, so this is its own component: `provider:` fails the container's healthcheck.
+function setOnBackup(agent: string, reason: string, fix: string | undefined, backup: { provider: string; model: string }): void {
+  const since = degradedComponents.find((entry) => entry.component === `backup:${agent}`)?.since ?? new Date().toISOString()
+  clearVaultDegraded(agent)
+  degradedComponents.push({
+    component: `backup:${agent}`,
+    reason: `${reason}. Answering on the backup, ${backup.provider} / ${backup.model}, and trying the main provider again every hour. Fix: ${fix ?? "run 'ouro doctor'"}`,
+    since,
+  })
+}
+
 function clearVaultDegraded(agent: string): void {
-  for (const component of [`vault:${agent}`, `provider:${agent}`]) {
+  for (const component of [`vault:${agent}`, `provider:${agent}`, `backup:${agent}`]) {
     const index = degradedComponents.findIndex((entry) => entry.component === component)
     if (index >= 0) degradedComponents.splice(index, 1)
   }
@@ -797,7 +817,7 @@ async function checkProviderRuntime(agent: string): Promise<ConfigCheckResult> {
     // daemon then knows, and its bootstrap spares each worker and sense a vault CLI run.
     await refreshMachineRuntimeCredentialConfig(agent, daemonMachineId, { preserveCachedOnFailure: true })
     // The ping runs in a child process, so the provider SDK it loads doesn't stay in the daemon.
-    return await checkAgentConfigWithProviderHealth(agent, getAgentBundlesRoot(), { pingProvider: pingProviderInChild })
+    return await checkAgentConfigWithProviderHealth(agent, getAgentBundlesRoot(), { pingProvider: pingProviderInChild, tryBackups: true })
   } catch {
     emitNervesEvent({
       level: "warn",
@@ -816,6 +836,7 @@ async function prepareProviderRuntime(): Promise<void> {
     onDegraded: setVaultDegraded,
     onRecovered: clearVaultDegraded,
     onProviderFailed: setProviderFailed,
+    onBackup: setOnBackup,
   })
   if (failures.length > 0) {
     throw createProviderReadinessPreparationFailure(failures)
@@ -1235,9 +1256,18 @@ let _lastKnownCause: Error | null = null
 const CIRCUIT_BREAKER_WINDOW_MS = 60_000
 const CIRCUIT_BREAKER_MAX = 10
 
+function stopAndExit(): void {
+  const forcedExit = setTimeout(() => process.exit(1), 5_000)
+  forcedExit.unref()
+  void daemon.stop().finally(() => {
+    clearTimeout(forcedExit)
+    process.exit(1)
+  })
+}
+
 process.on("uncaughtException", (error) => {
-  // EPIPE is normal for detached daemon processes — parent closed the pipe
-  if ((error as NodeJS.ErrnoException).code === "EPIPE") return
+  // EPIPE is normal for detached daemon processes — parent closed the pipe. A job that caused one may still wait on it.
+  if ((error as NodeJS.ErrnoException).code === "EPIPE") return crashJobOfStrayError(error, stopAndExit)
 
   _uncaughtCount++
   _lastKnownCause = error
@@ -1263,13 +1293,10 @@ process.on("uncaughtException", (error) => {
       message: `daemon exiting: ${_uncaughtCount} uncaught exceptions in ${CIRCUIT_BREAKER_WINDOW_MS / 1000}s`,
       meta: { uncaughtCount: _uncaughtCount },
     })
-    const forcedExit = setTimeout(() => process.exit(1), 5_000)
-    forcedExit.unref()
-    void daemon.stop().finally(() => {
-      clearTimeout(forcedExit)
-      process.exit(1)
-    })
+    stopAndExit()
+    return
   }
+  crashJobOfStrayError(error, stopAndExit)
 })
 
 process.on("unhandledRejection", (reason) => {
@@ -1284,6 +1311,7 @@ process.on("unhandledRejection", (reason) => {
     message: "unhandled promise rejection in daemon process",
     meta: { reason: error.message, stack: error.stack ?? null },
   })
+  crashJobOfStrayError(error, stopAndExit)
 })
 
 // Catch-all: write tombstone on any exit where we didn't already record the cause.

@@ -582,6 +582,184 @@ describe("McpManager", () => {
     })
   })
 
+  describe("a server that didn't start", () => {
+    beforeEach(() => { vi.useFakeTimers() })
+    afterEach(() => { vi.useRealTimers() })
+
+    /** Each start in turn: true starts, false fails. The last one repeats. */
+    function starts(...outcomes: boolean[]): void {
+      clientFactory = () => {
+        const starting = outcomes.length > 1 ? outcomes.shift()! : outcomes[0]
+        const client = createMockClient(undefined, !starting)
+        clientInstances.push(client)
+        return client
+      }
+    }
+
+    it("is in the view as starting, with why, and gets its tools once it's up", async () => {
+      starts(false, true)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      expect(view.entries[0]).toMatchObject({ server: "ado", tools: [], missing: { state: "starting", reason: "it failed while starting" } })
+      expect(manager.refreshMissing(view)).toBe(view)
+
+      await vi.advanceTimersByTimeAsync(1500)
+      const later = manager.refreshMissing(view)
+      expect(later.entries[0].missing).toBeUndefined()
+      expect(later.entries[0].tools).toHaveLength(3)
+      expect(view.entries[0].tools).toHaveLength(0)
+      expect(manager.refreshMissing(later)).toBe(later)
+      await manager.shutdown()
+    })
+
+    it("is started again when it connected but never listed its tools, though its process is still running", async () => {
+      starts(true)
+      const listing = clientFactory
+      clientFactory = () => {
+        const client = listing()
+        if (clientInstances.length === 1) client.listTools.mockRejectedValue(new Error("MCP request timeout after 10000ms: tools/list"))
+        return client
+      }
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      expect(view.entries[0].missing?.reason).toBe("it took too long to start")
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(clientInstances[0].shutdown).toHaveBeenCalled()
+      expect(manager.refreshMissing(view).entries[0].tools).toHaveLength(3)
+      await manager.shutdown()
+    })
+
+    it("is failed, not starting, once its restarts are used up", async () => {
+      starts(false)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(clientInstances).toHaveLength(6)
+      clientInstances[5]._triggerClose()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(clientInstances).toHaveLength(6)
+      const later = manager.refreshMissing(view)
+      expect(later.entries[0].missing).toEqual({ state: "failed", reason: "it failed while starting" })
+      await expect(manager.waitForStart(later, "ado")).resolves.toBeUndefined()
+      await manager.shutdown()
+    })
+
+    it("lets every turn that waits go on when its next start finishes, and only then", async () => {
+      starts(false, false, true)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      let waited = 0
+      void manager.waitForStart(view, "ado").then(() => { waited++ })
+      void manager.waitForStart(view, "ado", new AbortController().signal).then(() => { waited++ })
+      await vi.advanceTimersByTimeAsync(500)
+      expect(waited).toBe(0)
+      await vi.advanceTimersByTimeAsync(600)
+      expect(waited).toBe(2)
+      expect(manager.refreshMissing(view).entries[0].missing?.state).toBe("starting")
+      await manager.shutdown()
+    })
+
+    it("doesn't wait for a server that is up or unknown, or for a turn that is over", async () => {
+      starts(false, true)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" }, mail: { command: "mail-server" } }))!
+      const over = new AbortController()
+      over.abort()
+      await manager.waitForStart(view, "mail")
+      await manager.waitForStart(view, "nobody")
+      await manager.waitForStart(view, "ado", over.signal)
+      expect(clientInstances).toHaveLength(2)
+      await manager.shutdown()
+    })
+
+    it("stops the wait when the turn is aborted or the manager shuts down", async () => {
+      starts(false)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      const stop = new AbortController()
+      const aborted = manager.waitForStart(view, "ado", stop.signal)
+      stop.abort()
+      await aborted
+      const closing = manager.waitForStart(view, "ado")
+      await manager.shutdown()
+      await closing
+      expect(manager.refreshMissing(view).entries[0].missing).toEqual({ state: "failed", reason: "it was stopped after this turn began" })
+    })
+
+    it("lets a waiting turn go on when shutting the server down breaks", async () => {
+      starts(false)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" }, mail: { command: "mail-server" } }))!
+      const waiting = Promise.all(["ado", "mail"].map((server) => manager.waitForStart(view, server)))
+      clientInstances[0].shutdown.mockImplementation(() => { throw new Error("shutdown failed") })
+      await expect(manager.shutdown()).rejects.toThrow("shutdown failed")
+      await waiting
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(clientInstances).toHaveLength(2)
+    })
+
+    it("says its settings changed when another turn gave it new ones", async () => {
+      starts(false, true)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      await manager.start(OWNER, { ado: { command: "other-server" } })
+      expect(manager.refreshMissing(view).entries[0].missing).toEqual({ state: "failed", reason: "its settings changed after this turn began" })
+      await manager.shutdown()
+    })
+
+    it("lets a waiting turn go on when the restart itself breaks", async () => {
+      starts(false)
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, { ado: { command: "ado-server" } }))!
+      clientInstances[0].shutdown.mockImplementationOnce(() => { throw new Error("shutdown failed") })
+      const waiting = manager.waitForStart(view, "ado")
+      await vi.advanceTimersByTimeAsync(1500)
+      await waiting
+      expect(manager.refreshMissing(view).entries[0].missing?.state).toBe("failed")
+      await manager.shutdown()
+    })
+
+    it("is in the view with why when its secret can't be read, and is tried again by the next turn", async () => {
+      starts(true)
+      mockGetRawSecret.mockRejectedValueOnce(new Error("no credential found"))
+      const servers = { ado: { command: "ado-server", env: { TOKEN: "vault:ado/token" } } }
+      const manager = new McpManager()
+      const view = (await manager.start(OWNER, servers))!
+      expect(view.entries[0]).toMatchObject({ server: "ado", tools: [], missing: { state: "failed", reason: "one of its secrets couldn't be read" } })
+      expect(manager.refreshMissing(view)).toBe(view)
+
+      const secret = Promise.withResolvers<string>()
+      mockGetRawSecret.mockReturnValueOnce(secret.promise)
+      const connected = Promise.withResolvers<void>()
+      const make = clientFactory
+      clientFactory = () => { const client = make(); client.connect.mockReturnValueOnce(connected.promise); return client }
+      const next = manager.start(OWNER, servers)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(manager.refreshMissing(view).entries[0].missing?.state).toBe("starting")
+      secret.resolve("made-up")
+      await vi.advanceTimersByTimeAsync(0)
+      expect(manager.refreshMissing(view).entries[0].missing).toEqual({ state: "starting", reason: "it is being started" })
+      connected.resolve()
+      expect((await next)!.entries[0].missing).toBeUndefined()
+      expect(manager.refreshMissing(view).entries[0].tools).toHaveLength(3)
+      await manager.shutdown()
+    })
+
+    it("forgets a server left out for its secret once it's no longer wanted", async () => {
+      starts(true)
+      mockGetRawSecret.mockRejectedValue(new Error("no credential found"))
+      const manager = new McpManager()
+      const left = { ado: { command: "ado-server", env: { TOKEN: "vault:ado/token" } } }
+      const view = (await manager.start(OWNER, left))!
+      const other = { agentName: "other", agentRoot: "/tmp/other.ouro" }
+      expect((await manager.start(other, {}))!.entries).toEqual([])
+      expect((await manager.start(OWNER, left))!.entries).toHaveLength(1)
+      expect((await manager.start(OWNER, {}))!.entries).toEqual([])
+      expect(manager.refreshMissing(view).entries[0].missing?.reason).toBe("it was stopped after this turn began")
+      await manager.shutdown()
+    })
+  })
+
   describe("shutdown", () => {
     it("shuts down all clients", async () => {
       const manager = new McpManager()

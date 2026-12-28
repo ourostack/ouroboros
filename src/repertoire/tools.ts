@@ -13,6 +13,7 @@ import type { ChannelCapabilities, ResolvedContext } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
+import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest } from "./guest-tools";
 import { getAgentRoot } from "../heart/identity";
 import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
@@ -110,7 +111,29 @@ function applyPreference(tool: OpenAI.ChatCompletionFunctionTool, pref: string):
   };
 }
 
-type SelectionContext = Pick<ToolContext, "noSend" | "habitSession" | "autonomousTurnKind" | "delegatedCommand" | "voiceCall" | "allowedEngineTools"> & ProductToolSelectionContext
+type SelectionContext = Pick<ToolContext, "autonomousAwaitName" | "noSend" | "habitSession" | "autonomousTurnKind" | "delegatedCommand" | "voiceCall" | "allowedEngineTools"> & ProductToolSelectionContext
+
+/**
+ * A product can scope its agent's turns to relationships: every turn that reaches the agent from outside the host
+ * (Telegram, A2A, any future remote sense) then gets no tools at all without a known capability profile. Only its
+ * own local channels (the inner loop and the host-local CLI/MCP) keep the unscoped tool set.
+ */
+function turnScope(capabilities?: ChannelCapabilities, context?: SelectionContext): { scoped: boolean; knownProfile: boolean } {
+  const relationship = context?.relationshipAuthorization
+  const channel = capabilities?.channel
+  const remote = channel !== undefined && !HOST_LOCAL_CHANNELS.has(channel)
+  const knownProfile = isRelationshipProfile(relationship?.profileId)
+  return {
+    scoped: (productTools(context?.agentName)?.relationshipScoped === true && (relationship !== undefined || remote)) || knownProfile,
+    knownProfile,
+  }
+}
+
+/** Whether this turn would be offered a tool whose name passes `fits`, were the server that serves it up. */
+export function turnAdmitsTool(fits: (name: string) => boolean, capabilities?: ChannelCapabilities, context?: SelectionContext): boolean {
+  const relationship = context?.relationshipAuthorization
+  return relationship ? relationship.advertisedToolNames.some(fits) : !turnScope(capabilities, context).scoped
+}
 
 export function selectToolsForChannel(
   capabilities?: ChannelCapabilities,
@@ -122,16 +145,8 @@ export function selectToolsForChannel(
   context?: SelectionContext,
 ): ToolSelection {
   const relationship = context?.relationshipAuthorization
-  const profileId = relationship?.profileId
-  // A product can scope its agent's turns to relationships: every turn that reaches the agent from outside the host
-  // (Telegram, A2A, any future remote sense) then gets no tools at all without a known capability profile. Only its
-  // own local channels (the inner loop and the host-local CLI/MCP) keep the unscoped tool set.
   const channel = capabilities?.channel
-  const remote = channel !== undefined && !HOST_LOCAL_CHANNELS.has(channel)
-  const product = productTools(context?.agentName)
-  const scoped = (product?.relationshipScoped === true && (relationship !== undefined || remote))
-    || isRelationshipProfile(profileId)
-  const knownProfile = isRelationshipProfile(profileId)
+  const { scoped, knownProfile } = turnScope(capabilities, context)
   const mcp = mcpManager ? mcpToolsAsDefinitions(mcpManager) : []
   const native = [...baseToolDefinitions, ...additionalDefinitions]
   const productDefinitions = productToolDefinitions()
@@ -165,13 +180,13 @@ export function selectToolsForChannel(
       ...integrations, ...mcp,
     ]
   }
-  const added = productToolSelection(context?.agentName, {
+  const selected = productToolSelection(context?.agentName, {
     channel, relationshipScoped: scoped, providerCapabilities,
     context: { ...context, context: _context ?? context?.context },
     core: native, mcp,
   })
-  for (const definition of added) {
-    const own = productDefinitions.find((candidate) => candidate.tool.function.name === definition.tool.function.name)
+  for (const definition of selected) {
+    const own = [...native, ...productDefinitions].find((candidate) => candidate.tool.function.name === definition.tool.function.name)
     if (!native.includes(definition) && !mcp.includes(definition) && own?.handler !== definition.handler) {
       emitNervesEvent({
         level: "error", component: "tools", event: "tool.product_selection_rejected",
@@ -181,8 +196,22 @@ export function selectToolsForChannel(
     }
   }
   // A product adds to a turn's menu but never widens one core scoped to nothing: a scoped turn without a known profile gets none.
-  // It may name a core tool the turn already has, which stays listed once.
-  if (!scoped || knownProfile) ordinary.push(...added.filter((definition) => !ordinary.includes(definition)))
+  // It may name a core tool the turn already has, which stays listed once, and its copy of one takes that tool's place.
+  if (!scoped || knownProfile) {
+    const added = new Map(selected.map((definition) => {
+      const name = definition.tool.function.name
+      const core = native.find((candidate) => candidate.tool.function.name === name)
+      // Only the words of a core tool are the product's to change: its parameters and its checks stay core's.
+      return [name, core && core !== definition
+        ? { ...core, tool: { ...core.tool, function: { ...core.tool.function, description: definition.tool.function.description } } } : definition]
+    }))
+    ordinary = ordinary.map((definition) => {
+      const replacement = added.get(definition.tool.function.name)
+      added.delete(definition.tool.function.name)
+      return replacement && !native.includes(replacement) ? replacement : definition
+    })
+    ordinary.push(...added.values())
+  }
   const inner = capabilities?.channel === "inner"
   const habit = context?.habitSession
   if (inner) {
@@ -201,8 +230,10 @@ export function selectToolsForChannel(
     && (!definition.requiredCapability || providerCapabilities?.has(definition.requiredCapability) === true))
   // settle can leave a check-back only where the turn may file await_condition itself.
   const offersCheckBack = ordinary.some((definition) => definition.tool.function.name === "await_condition")
+  const guest = isGuest(_context?.friend) || isGuest(context?.context?.friend)
+  if (guest) ordinary = ordinary.filter((definition) => guestToolAllowed(definition, relationship))
   const engine = [
-    ...(context?.noSend ? [] : [ponderTool]),
+    ...(context?.noSend || guest ? [] : [ponderTool]),
     ...(inner ? [restTool] : [observeTool, offersCheckBack ? settleCheckBackTool : settleTool]),
     ...(offersMidTurnSpeech(capabilities) ? [speakTool] : []),
   ].filter((tool) => (!scoped || knownProfile)
@@ -248,6 +279,14 @@ export function resolveToolDefinition(toolName: string, selection?: ToolSelectio
 /** Every in-turn tool definition the harness registers, before any channel or relationship narrows it. */
 export function registeredToolDefinitions(): ToolDefinition[] {
   return [...baseToolDefinitions, ...additionalDefinitions, ...productToolDefinitions(), voiceLocalAudioToolDefinition]
+}
+
+/** A guest gets core's guest tools, and of a product's or an MCP server's tools only those the product's profile for them lists. */
+function guestToolAllowed(definition: ToolDefinition, relationship: SelectionContext["relationshipAuthorization"]): boolean {
+  const name = definition.tool.function.name
+  const core = !definition.mcpServer && !definition.mcpBinding && !productToolDefinitions().some((candidate) => candidate.tool.function.name === name)
+  return guestMayUse({ name, ...(definition.integration ? { integration: definition.integration } : {}) },
+    !core && isRelationshipProfile(relationship?.profileId) && relationship!.advertisedToolNames!.includes(name))
 }
 
 /** What an unknown tool answers: the real tools its name could mean, else where the real ones are. */
@@ -498,6 +537,18 @@ export async function preflightToolCall(name: string, args: Record<string, strin
     }
     if (!def) return { kind: "ready" }
 
+    const guest = ctx?.context?.friend
+    const guestRefusal = !guest || !isGuest(guest) ? null
+      : !guestToolAllowed(def, ctx?.relationshipAuthorization) ? guestToolRefusal(name)
+        : guestCallRefusal(name, args, {
+          friend: guest, agentRoot: ctx?.agentRoot ?? safeGetAgentRoot(), channel: ctx?.currentSession?.channel,
+          autonomousAwaitName: ctx?.autonomousAwaitName, attachmentIds: ctx?.attachmentIds,
+        })
+    if (guestRefusal) {
+      emitNervesEvent({ level: "warn", event: "tool.guest_block", component: "tools", message: "a guest's turn asked for a tool that is only for family", meta: { name } })
+      return { kind: "rejected_before_handler", text: withCode(guestRefusal, "guardrail-blocked") }
+    }
+
     const risk = riskProfileForTool(def, name, args)
     const orientationPolicy = ctx?.orientationFrame?.actionPolicy
     // A family speaker's hold is advice, on every door they speak through; a turn someone else relayed still enforces it.
@@ -522,7 +573,9 @@ export async function preflightToolCall(name: string, args: Record<string, strin
     if (!guard.allowed) {
       emitNervesEvent({
         level: "warn", event: "tool.guardrail_block", component: "tools",
-        message: "guardrail blocked tool execution", meta: { name, reason: guard.reason },
+        message: "guardrail blocked tool execution",
+        // A reason can quote a word of the command, which may hold a secret: the agent sees it, the log doesn't.
+        meta: { name, reason: guard.reason.replace(/`[^`]*`/gu, "a word in it") },
       })
       return { kind: "rejected_before_handler", text: withCode(guard.reason, "guardrail-blocked") }
     }

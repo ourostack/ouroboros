@@ -33,10 +33,10 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, InboundEvent, InboundOutcome, OwedMessage,
-    QueryOptions, RecoveryDecision, ReplayTurn, SideEffectAttempt, SideEffectPayloadKind,
-    SideEffectRecord, SideEffectStatus, SideEffectWithPayloadOutcome, StoredSideEffectPayload,
-    TurnRecovery, TurnStart, TurnStatus,
+    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
+    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
+    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
@@ -54,6 +54,7 @@ use ouro_sense_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -73,7 +74,13 @@ mod decisions;
 #[path = "owed.rs"]
 mod owed;
 
-pub use owed::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation};
+pub use owed::{
+    CHECK_IMESSAGE, OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation,
+};
+
+#[path = "side.rs"]
+mod side;
+pub use side::{BRIEF, HANDED_BACK};
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -82,6 +89,9 @@ use decisions::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+// 12 s: iMessage recovery lane 2026-12-27, the sense's 10 s VERDICT_BY plus 2 s
+// for the response to reach us; margin is a guess, not a measured transport bound.
+const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
 fn receipt_timeout(files: usize) -> Duration {
@@ -179,6 +189,8 @@ struct Job {
     bound_approval: IngressApprovalContext,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
+    /// The side turn that had it, when it came in again after one.
+    side_turn: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -274,8 +286,11 @@ impl Job {
         let lines: Vec<String> = words.chain(self.file_notes()).collect();
         let text = lines.join("\n").trim().to_string();
         (!text.is_empty()).then(|| Said {
-            message_id: (self.params.transport_meta.get("message_id")).and_then(id_text),
+            message_id: (self.params.transport_meta.get("message_id"))
+                .and_then(id_text)
+                .or_else(|| Some(self.key.clone())),
             text,
+            at_ms: Some(self.params.sent_at).filter(|at| *at > 0),
         })
     }
 
@@ -286,12 +301,17 @@ impl Job {
         let lost = lost.and_then(Value::as_array).into_iter().flatten();
         let field = |e: &Value, k: &str| e[k].as_str().unwrap_or("unknown").to_string();
         (self.read().flat_map(|file| file.notes.clone()))
-            .chain(lost.map(|e| {
-                format!(
+            .chain(lost.map(|e| match e["follows"] == true {
+                true => format!(
+                    "[attachment \"{}\" is still on its way to this computer and follows by \
+                     itself; don't tell them it's missing]",
+                    field(e, "name")
+                ),
+                false => format!(
                     "[attachment \"{}\" could not be received: {}]",
                     field(e, "name"),
                     field(e, "reason")
-                )
+                ),
             }))
             .collect()
     }
@@ -302,6 +322,7 @@ impl Job {
 struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
+    unheard: side::Unheard,
 }
 
 /// The turn a conversation's worker is on, from taking up its job until it is finished.
@@ -322,6 +343,9 @@ struct Turn {
     absorbed: Vec<Job>,
     /// Prefix covered by a confirmed write, even if a barge-in later closes the mailbox.
     written_through: usize,
+    /// Prefix it had read when it last said something on the way to its answer
+    /// ([`Host::turn_spoke`]).
+    spoken_through: usize,
     notes: ouro_core::SteerNotes,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
@@ -329,12 +353,14 @@ struct Turn {
     tell: Option<Sender<Told>>,
 }
 
-/// One message a turn was given, in its sender's own words.
+/// One message a turn was given or wrote, in its sender's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
-    /// Its platform id, when its sense gives one.
+    /// Its platform id. One a turn was given goes by its key when its sense gives none.
     pub message_id: Option<String>,
     pub text: String,
+    /// When it was sent, or for one a turn wrote, delivered.
+    pub at_ms: Option<u64>,
 }
 
 /// What [`Host::said`]'s listener hears while a turn runs, in the order it happened.
@@ -344,8 +370,7 @@ pub enum Told {
     Read(Said),
     /// The turn wrote to the chat it answers.
     Wrote {
-        /// The message's platform id, when its sense gives one.
-        message_id: Option<String>,
+        said: Said,
         /// Whether an earlier attempt of the turn wrote it, so it may have been told before.
         earlier: bool,
         /// Dropped once it is told.
@@ -386,6 +411,7 @@ impl Turn {
             mailbox: None,
             absorbed: Vec::new(),
             written_through: 0,
+            spoken_through: 0,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -452,6 +478,7 @@ impl Conv {
         Self {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
+            unheard: Default::default(),
         }
     }
 
@@ -627,6 +654,8 @@ struct Inner {
     telemetry: Arc<dyn TelemetrySink>,
     notices: NoticeRouter,
     links: Mutex<HashMap<String, Arc<SenseLink>>>,
+    /// Dropping a sender ends that silence watch, even if the new link soon goes away.
+    silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
     active_keys: Mutex<HashSet<String>>,
@@ -642,6 +671,8 @@ struct Inner {
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<HashSet<String>>, Condvar),
+    /// When the shared wait runs out, start with the skipped send next time.
+    next_check: Mutex<HashMap<String, String>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
@@ -698,6 +729,9 @@ const FAILURE_STREAK: u32 = 3;
 
 /// How many of the agent's last messages to a chat a recovery turn is shown.
 const RECENT_SENDS: usize = 3;
+
+/// Picks the sends known to have arrived, for [`Host::recent_sends`].
+const LANDED: &str = "j.receipt IS NOT NULL";
 
 /// How much of the unanswered message, and of each recent send, a recovery turn is shown: an
 /// oversized message may be what failed, so the brief never carries it whole.
@@ -898,6 +932,7 @@ impl Host {
                 telemetry: parts.telemetry,
                 notices,
                 links: Mutex::new(HashMap::new()),
+                silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
@@ -909,6 +944,7 @@ impl Host {
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
+                next_check: Mutex::default(),
                 approvals: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
@@ -1115,7 +1151,11 @@ impl Host {
             let active = guard.contains(key);
             if remaining.is_zero() && !active {
                 // Never deliver a stale send after the interrupted caller was told to check.
-                if !self.inner.store.expire_attempt(key, row.attempts, now)? {
+                if !self
+                    .inner
+                    .store
+                    .expire_imessage(key, row.attempts, None, now)?
+                {
                     continue;
                 }
                 break;
@@ -1184,15 +1224,18 @@ impl Host {
         conversation_id: &str,
         message: &str,
     ) -> Result<SteerReceipt, SteerError> {
-        self.steer_active_note(transport, conversation_id, message, None)
+        self.steer_active_note(transport, conversation_id, message, None, true)
     }
 
+    /// [`Self::steer_active_turn`] for a note with an id. Unless it is `urgent`, the turn makes
+    /// the calls it has decided on first.
     pub fn steer_active_note(
         &self,
         transport: &str,
         conversation_id: &str,
         message: &str,
         note_id: Option<&str>,
+        urgent: bool,
     ) -> Result<SteerReceipt, SteerError> {
         if message.trim().is_empty() {
             return Err(SteerError::Blank);
@@ -1202,7 +1245,7 @@ impl Host {
             let mut convs = lock(&self.inner.convs);
             convs.get_mut(&ck).and_then(|conv| {
                 let mailbox = conv.turn.open_mailbox()?;
-                let added = mailbox.token.steer_note(message, note_id);
+                let added = mailbox.token.steer_note(message, note_id, urgent);
                 if added {
                     mailbox.steers.push(None);
                 }
@@ -1227,14 +1270,21 @@ impl Host {
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
         let transport = self.unprompted_transport(sense_id);
-        let key = format!("{sense_id}:{transport}:{}", relay::journal_key(key));
+        let key = relay::turn_key(sense_id, &transport, key);
         Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
+    /// The hand-off's worker still owns the send and will record either its receipt or
+    /// uncertainty. Recovery must not race it to send the same words on a new connection.
+    fn handing_off(&self, sense_id: &str, params: &OutboundParams) -> bool {
+        let key = relay::turn_key(sense_id, &params.transport, &params.idempotency_key);
+        lock(&self.inner.active_keys).contains(&key)
     }
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
     /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
-    /// the chat's own session, answers [`Relayed::NoRunningTurn`] having journaled nothing, and
-    /// the caller sends it. Refused while outbound messaging is paused.
+    /// the chat's own session or its side turn, answers [`Relayed::NoRunningTurn`] having
+    /// journaled nothing, and the caller sends it. Refused while outbound messaging is paused.
     pub fn relay(
         &self,
         sense_id: &str,
@@ -1246,7 +1296,7 @@ impl Host {
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
-        let key = format!("{sense_id}:{transport}:{}", handed.journal_key());
+        let key = relay::turn_key(sense_id, &transport, handed.key);
         let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
         if self.was_handed(sense_id, handed.key).map_err(unread)? {
@@ -1276,7 +1326,7 @@ impl Host {
         } else {
             steer::STEER_MODE
         };
-        let mut transport_meta = json!({relay::RELAY_META: handed.meta(), "mode": mode});
+        let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
         for field in [
             "tenant_id",
             "tenantId",
@@ -1314,7 +1364,7 @@ impl Host {
         let job = Job {
             sense_id: sense_id.to_string(),
             key: key.clone(),
-            steer: self.steer_guidance(&params),
+            steer: self.steer_guidance(sense_id, &params),
             waited: None,
             saved: false,
             told: false,
@@ -1324,12 +1374,14 @@ impl Host {
             params,
             bound_approval: IngressApprovalContext::NoneOpen,
             came_from: None,
+            side_turn: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
         let Some(conv) = convs
             .get_mut(&ck)
             .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
+            .filter(|_| handed.from != side::session(&ck))
         else {
             return Ok(Relayed::NoRunningTurn);
         };
@@ -1361,23 +1413,36 @@ impl Host {
     }
 
     /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
-    /// with `send_message`: what it had been handed by then is said.
+    /// with `send_message`: it has had its say on what it had been handed by then.
     pub fn turn_wrote(&self, ck: &str) {
-        let mut convs = lock(&self.inner.convs);
-        let Some(conv) = convs.get_mut(ck) else {
-            return;
-        };
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            self.had_its_say(conv);
+            conv.turn.written_through = conv.turn.absorbed.len();
+        }
+    }
+
+    /// Notes that words the turn in `ck` wrote before a tool call went out as a message. That is
+    /// its say on what it had been handed by then too, but no answer to what the person asked.
+    fn turn_spoke(&self, ck: &str) {
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            self.had_its_say(conv);
+            conv.turn.spoken_through = conv.turn.absorbed.len();
+        }
+    }
+
+    /// Takes what the open turn has read out of its mailbox, and joins to it what it was handed.
+    fn had_its_say(&self, conv: &mut Conv) {
         let Some(mailbox) = conv.turn.mailbox.as_mut() else {
             return;
         };
         let read = (mailbox.steers.len()).saturating_sub(mailbox.token.steering_len());
         for job in mailbox.steers.drain(..read).flatten() {
             if job.is_handed() {
-                let _ = self.inner.store.complete_turn(&job.key);
+                let (store, now) = (&self.inner.store, self.now());
+                let _ = store.join_turn(&conv.turn.key, &job.key, now);
             }
             conv.turn.absorbed.push(job);
         }
-        conv.turn.written_through = conv.turn.absorbed.len();
     }
 
     /// A resumed session can be answering a card from another thread. Its mailbox,
@@ -1426,20 +1491,20 @@ impl Host {
         })
     }
 
-    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers, by
-    /// platform id. What comes back closes once they are told. `None` when nobody listens.
+    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers.
+    /// What comes back closes once they are told. `None` when nobody listens.
     pub fn tell_wrote(
         &self,
         turn_key: &str,
-        messages: Vec<Option<String>>,
+        messages: Vec<Said>,
         earlier: bool,
     ) -> Option<Receiver<()>> {
         let tell = self.on_turn(turn_key, |turn| turn.tell.clone())??;
         let (done, told) = std::sync::mpsc::channel();
-        for message_id in messages {
+        for said in messages {
             let done = done.clone();
             let _ = tell.send(Told::Wrote {
-                message_id,
+                said,
                 earlier,
                 done,
             });
@@ -1461,42 +1526,127 @@ impl Host {
         turns.find(|turn| turn.key == turn_key).map(f)
     }
 
-    /// Sends a handed message that no turn in its chat said, as written and once.
+    /// Settles a handed message once its chat's turn is over. If its words went out since it was
+    /// handed over, it is said. If the turn wrote something else after reading it, the agent is
+    /// woken to judge: it may have been left out for a reason, or be there in other words.
+    /// Otherwise it goes out here, as written and once; if that may not have arrived, the agent is
+    /// woken about it too.
     fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
         let (job, store) = (ctx.job, &self.inner.store);
-        let joined = store.joined_turn(&job.key).ok().flatten();
-        if joined.is_some_and(|turn| self.answered(&turn)) {
-            // The turn that read it went on after a restart, and its answer landed.
-            return true;
-        }
         let conversation_id = &job.params.conversation_id;
-        // Someone sent these words after they were handed over, so they have been said.
-        let they_have_it = self.sent_since(
-            &format!(
-                "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
-                sql_text(&job.key)
-            ),
-            &job.params.transport,
-            conversation_id,
-            handed.in_reply_to,
-            handed.text,
-            handed.key,
-        );
-        if they_have_it.is_some() {
+        let sent = |which| {
+            let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
+            self.recent_sends(which, &job.params.transport, conversation_id, since, all)
+        };
+        let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
+        // The turn that wrote something after reading it.
+        let turn = store.joined_turn(&job.key).ok().flatten();
+        let landed = sent(LANDED);
+        // Whoever hadn't read it can't have meant to say it, so only the same message counts,
+        // answering the same one. A lost send is matched on its words all the same: that can't
+        // settle it as said, only keep the host from sending a second copy.
+        let said = match turn {
+            Some(_) => says(&landed),
+            None => (self.sent_since(
+                &format!(
+                    "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
+                    sql_text(&job.key)
+                ),
+                &job.params.transport,
+                conversation_id,
+                handed.in_reply_to,
+                handed.text,
+                handed.key,
+            ))
+            .is_some(),
+        };
+        if said {
             return true;
         }
-        let sent = (self.inner.runner).send_handed(self, &job.sense_id, conversation_id, handed);
-        let Err(error) = sent else {
-            return true;
+        let tries_again = |turn: &String| {
+            let turn = store.turn_attempt(turn).ok().flatten();
+            turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
         };
-        if matches!(store.get_side_effect(handed.key), Ok(None)) {
-            // It certainly didn't go out (a pause, a sense that left), so it can go later.
-            let _ = store.fail_turn(&job.key, &error, self.inner.config.max_turn_attempts);
+        // A send still being tried may land with the words in it, and a failed turn goes on from
+        // steps that still ask it to say them. Judge once that is over, however long it takes.
+        if says(&sent("j.status = 'attempted'")) || turn.as_ref().is_some_and(tries_again) {
+            let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
             self.book_replay(job, ctx.attempt);
             return false;
         }
-        self.alert("handed_message_unconfirmed", &job.key, &error);
-        true
+        // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
+        // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
+        let lost = sent("j.status = 'unknown'");
+        let mut unsure = says(&lost);
+        // It may have said it in other words, in a message that may not have arrived.
+        let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
+        if !unsure && !turn.as_ref().is_some_and(wrote) {
+            let runner = &self.inner.runner;
+            let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
+            let Err(error) = sent else {
+                return true;
+            };
+            if matches!(store.get_side_effect(handed.key), Ok(None)) {
+                // It certainly didn't go out, so it can go later. A pause or a sense that left ends
+                // when it ends, however often the sense comes back meanwhile, so it isn't a try.
+                let held = self.check_unprompted(&job.sense_id).is_err();
+                let _ = if held || !self.is_connected(&job.sense_id) {
+                    store.defer_waiting_turn(&job.key, ctx.attempt)
+                } else {
+                    let max = self.inner.config.max_turn_attempts;
+                    store.fail_turn(&job.key, &error, max).map(|_| ())
+                };
+                self.book_replay(job, ctx.attempt);
+                return false;
+            }
+            unsure = true;
+        }
+        if unsure && handed.in_doubt() {
+            let why = "a second message with these words in it may not have arrived";
+            self.alert("handed_message_unconfirmed", &job.key, why);
+            // Nobody is woken again, or each round could send another copy. The chat's next turn
+            // hears of it instead, when someone there writes.
+            let note = format!(
+                "[Ouro: another of your sessions had this for them, and it went out twice in \
+                 messages that may not have arrived: \"{}\". Don't send it again now. If what \
+                 they write shows that they don't have it, tell them then.]",
+                clip(handed.text, RECOVERY_SEND_CHARS)
+            );
+            lock(&self.inner.undelivered)
+                .entry(conv_key(&job.params.transport, conversation_id))
+                .or_default()
+                .push((job.key.clone(), note));
+            return true;
+        }
+        let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
+        self.tell_left_out(ctx, handed, &got, unsure)
+    }
+
+    /// Wakes the agent about a handed message ([`crate::runner::TurnRunner::left_out`]).
+    fn tell_left_out(
+        &self,
+        ctx: &Ctx<'_>,
+        handed: &Handed<'_>,
+        got: &[String],
+        unsure: bool,
+    ) -> bool {
+        let (job, runner) = (ctx.job, &self.inner.runner);
+        let (chat, trust) = (&job.params.conversation_id, Handed::trust_of(&job.params));
+        let told = runner.left_out(&job.sense_id, chat, handed, trust, got, unsure);
+        if let Err(error) = &told {
+            let max = self.inner.config.max_turn_attempts;
+            let _ = self.inner.store.fail_turn(&job.key, error, max);
+            self.book_replay(job, ctx.attempt);
+        }
+        self.emit(
+            "relay_left_out",
+            Level::Info,
+            &[
+                ("sense_id", json!(job.sense_id)),
+                ("told", json!(told.is_ok())),
+            ],
+        );
+        told.is_ok()
     }
 
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
@@ -1521,6 +1671,7 @@ impl Host {
             self.inner.idle.1.notify_all();
         }
         self.inner.replays.stop();
+        lock(&self.inner.silent).clear();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             l.close();
@@ -1614,6 +1765,40 @@ impl Host {
         spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
+    /// Old AHP follow-ups kept the chat, item and mode, but not the original key. A
+    /// steering message can read its file ahead of a turn. Ties go in journal order.
+    fn legacy_ahp_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
+        let p = &job.params;
+        let Some(item) = p.transport_meta["ahp"]["item_id"].as_str() else {
+            return Ok(false);
+        };
+        let chat = &p.conversation_id;
+        let prefix = format!("{}:{}", job.sense_id, p.transport);
+        let sql = "SELECT json_quote(original.idempotency_key) FROM inbound_journal AS late \
+             JOIN inbound_journal AS original ON original.seq < late.seq \
+             WHERE late.idempotency_key = ?1 \
+             AND json_extract(late.payload, '$.params.conversation_id') = ?2 \
+             AND json_extract(late.payload, '$.params.transport_meta.ahp.item_id') = ?3 \
+             AND original.idempotency_key IN (?4, ?5) \
+             AND EXISTS (SELECT 1 FROM json_each(original.payload, '$.params.attachments') AS file \
+                         WHERE json_extract(file.value, '$.handle') = ?6) \
+             ORDER BY (json_extract(original.payload, '$.params.transport_meta.mode') = \
+                       json_extract(late.payload, '$.params.transport_meta.mode')) DESC, \
+                      original.seq LIMIT 1";
+        let original = self.inner.store.find_payload(
+            sql,
+            &[
+                &format!("{prefix}:heard:{}", att.handle),
+                chat,
+                item,
+                &format!("{prefix}:ahp:{chat}:{item}"),
+                &format!("{prefix}:ahp:{chat}:pending:{item}"),
+                &att.handle,
+            ],
+        )?;
+        Ok(original.as_ref().and_then(Value::as_str) == Some(job.key.as_str()))
+    }
+
     /// While what opens a file is still being set up, its message goes ahead without what is in
     /// it. That follows as an inbound of its own, journaled so that a restart loses nothing.
     /// The line that says so.
@@ -1621,8 +1806,26 @@ impl Host {
         if job.is_late_file() {
             return None;
         }
-        // Once per file, however often the message it came with is run again.
-        let key = format!("heard:{}", att.handle);
+        let video = m.mime.starts_with("video/");
+        let what = if video { "video" } else { "voice note" };
+        let mut key = format!("heard:{}", att.handle);
+        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
+            // AHP reuses the same handle for identical bytes in different messages.
+            match self.legacy_ahp_follow_up(job, att) {
+                Ok(true) => {}
+                Ok(false) => key = format!("heard:{}:{}", job.params.idempotency_key, att.handle),
+                Err(e) => {
+                    self.emit(
+                        "media_follow_up_failed",
+                        Level::Warn,
+                        &[("error", json!(e.to_string()))],
+                    );
+                    return Some(format!(
+                        "[{what}: not opened, could not check the earlier follow-up]"
+                    ));
+                }
+            }
+        }
         let follows = || {
             let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
@@ -1631,8 +1834,6 @@ impl Host {
         if !self.no_ffmpeg_yet(m) && !self.no_ear_yet(m) && !follows() {
             return None;
         }
-        let video = m.mime.starts_with("video/");
-        let what = if video { "video" } else { "voice note" };
         let mut p = job.params.clone();
         p.idempotency_key = key;
         p.content_blocks = vec![ContentBlock::Text {
@@ -1681,19 +1882,20 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
-    /// Gets what opening voice notes and videos needs before the first one comes.
+    /// Gets what seeing videos needs before the first one comes. What hears them is about 590 MB, so
+    /// it waits for the first voice note or video, unless an earlier download is still to finish.
     pub fn get_ready_for_files(&self) {
         // A video takes all of it: something to hear with and something to see with.
         const ALL: &str = "video/quicktime";
         let all = StagedMedia::of_type(ALL);
-        if self.inner.config.senses.is_empty()
-            || !(self.no_ffmpeg_yet(&all) || self.no_ear_yet(&all))
-        {
+        let ear = self.inner.config.media.transcriber.as_ref();
+        let hear = ear.is_some_and(|t| t.begun()) && self.no_ear_yet(&all);
+        if self.inner.config.senses.is_empty() || !(self.no_ffmpeg_yet(&all) || hear) {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            if host.wait_to_open(ALL) {
+            if host.wait_for(ALL, hear) {
                 host.emit("files_ready", Level::Info, &[]);
             }
         });
@@ -1703,11 +1905,15 @@ impl Host {
     /// when it can't (a Mac that just started may have no network yet). False when the host closed
     /// first.
     pub(super) fn wait_to_open(&self, mime: &str) -> bool {
+        self.wait_for(mime, true)
+    }
+
+    fn wait_for(&self, mime: &str, to_hear: bool) -> bool {
         let media = &self.inner.config.media;
         let closed = || self.inner.closed.load(Ordering::SeqCst);
         let m = StagedMedia::of_type(mime);
         loop {
-            let (see, hear) = (self.no_ffmpeg_yet(&m), self.no_ear_yet(&m));
+            let (see, hear) = (self.no_ffmpeg_yet(&m), to_hear && self.no_ear_yet(&m));
             if !(see || hear) || closed() {
                 break;
             }
@@ -1893,6 +2099,15 @@ impl Host {
             );
             return;
         }
+        {
+            let links = lock(&self.inner.links);
+            if links
+                .get(&hello.sense_id)
+                .is_some_and(|l| Arc::ptr_eq(l, &link))
+            {
+                lock(&self.inner.silent).remove(&hello.sense_id);
+            }
+        }
         self.emit(
             "connected",
             Level::Info,
@@ -1944,6 +2159,21 @@ impl Host {
                 std::thread::sleep(beat.min(Duration::from_secs(1)));
                 let silent = link.silent_for();
                 if silent > limit && link.is_open() {
+                    let (stop, cancel) = std::sync::mpsc::channel();
+                    {
+                        let links = lock(&host.inner.links);
+                        let mut watches = lock(&host.inner.silent);
+                        if host.inner.closed.load(Ordering::SeqCst)
+                            || !links
+                                .get(&link.sense_id)
+                                .is_some_and(|l| Arc::ptr_eq(l, &link))
+                            || !link.is_open()
+                            || link.silent_for() <= limit
+                        {
+                            continue;
+                        }
+                        watches.insert(link.sense_id.clone(), stop);
+                    }
                     host.emit(
                         "silent",
                         Level::Warn,
@@ -1953,6 +2183,10 @@ impl Host {
                         ],
                     );
                     link.close();
+                    host.inner
+                        .runner
+                        .recover_silent(&host, &link.sense_id, cancel);
+                    return;
                 }
             }
         });
@@ -2016,14 +2250,20 @@ impl Host {
     fn handle_inbound(&self, link: &Arc<SenseLink>, params: Value) -> Result<InboundAck, RpcError> {
         let p: InboundParams = serde_json::from_value(params)
             .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))?;
+        self.take_in(&link.sense_id, p)
+    }
+
+    /// Takes in a message as `sense_id` would send it, from the sense itself or from another
+    /// machine that has it first. One with a key that came before is a duplicate.
+    pub fn take_in(&self, sense_id: &str, p: InboundParams) -> Result<InboundAck, RpcError> {
         let binding = self
             .inner
             .config
-            .binding(&link.sense_id)
+            .binding(sense_id)
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch = || self.offers(&link.sense_id, ActionName::PersonVouch);
+        let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
         let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
@@ -2032,7 +2272,7 @@ impl Host {
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
         let seq = self
-            .admit(&link.sense_id, p, bound_approval)
+            .admit(sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
             accepted: sender.friend_trust > Trust::Stranger,
@@ -2071,7 +2311,7 @@ impl Host {
         let InboundOutcome::Fresh { seq } = outcome else {
             return Ok(None);
         };
-        let steer = self.steer_guidance(&p);
+        let steer = self.steer_guidance(sense_id, &p);
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
@@ -2088,6 +2328,7 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
             came_from: None,
+            side_turn: None,
         });
         Ok(Some(seq))
     }
@@ -2113,14 +2354,19 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
+        let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
-            match convs.get_mut(&ck) {
-                Some(conv) => (None, conv.admit(job, &ck)),
-                None => {
-                    convs.insert(ck.clone(), Conv::new(&job, &ck, now));
-                    (Some(job), 0)
-                }
+            let (conv, first) = match convs.entry(ck.clone()) {
+                Entry::Occupied(conv) => (conv.into_mut(), false),
+                Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
+            };
+            if let Some((owed, told)) = owed {
+                conv.unheard.owe(owed, told, now);
+            }
+            match first {
+                true => (Some(job), 0),
+                false => (None, conv.admit(job, &ck)),
             }
         };
         self.emit_steered(&transport, joined);
@@ -2190,8 +2436,18 @@ impl Host {
                 Err(left) => std::thread::sleep(left),
             }
         };
+        // Written in one place, they are all answered where the turn's own `reply_to` says.
+        let target = reply_target(&job.params);
+        let apart = burst
+            .iter()
+            .any(|next| reply_target(&next.params) != target);
+        let sense = job.sense_id.clone();
+        let heading = |p: &InboundParams| match apart {
+            true => self.heading_with_address(&sense, p),
+            false => self.heading(p, true),
+        };
         if !burst.is_empty()
-            && let Some(text) = self.heading(&job.params, true)
+            && let Some(text) = heading(&job.params)
         {
             let heading = ContentBlock::Text { text };
             job.params.content_blocks.insert(0, heading);
@@ -2200,9 +2456,7 @@ impl Host {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
-            let apart = reply_target(into) != reply_target(&from);
-            let heading = self.heading(&from, true);
-            let heading = heading.map(|text| ContentBlock::Text { text });
+            let heading = heading(&from).map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
             let waited = next.waited.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(waited);
@@ -2298,6 +2552,14 @@ impl Host {
             let unseen = conv.close();
             let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
+            // It answered, or chose not to answer, everything else.
+            let still = |job: &Job| {
+                following
+                    .iter()
+                    .chain(&conv.queue)
+                    .any(|q| q.key == job.key)
+            };
+            conv.unheard.retain(still);
             match &following {
                 Some(job) => conv.turn = Turn::new(job, ck, now),
                 None => {
@@ -2450,15 +2712,18 @@ impl Host {
         // A hangup refusal already completed the turn alongside its journal entry,
         // even when an approval had to return false to keep its card undelivered.
         let finished = self.renewing(
+            self.typing_renewal(),
             || {
                 let _ = store.note_turn_alive(&job.key, self.now());
             },
             || {
-                self.run_job(
-                    &mut ctx,
-                    #[cfg(windows)]
-                    decided,
-                )
+                self.beside(ck, || {
+                    self.run_job(
+                        &mut ctx,
+                        #[cfg(windows)]
+                        decided,
+                    )
+                })
             },
         );
         ctx.refusal_settled
@@ -2700,8 +2965,9 @@ impl Host {
             return true;
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
+        // One a burst gave it already may go on to say its address.
         if let Some(heading) = self.heading(p, false)
-            && !text.contains(&heading)
+            && !text.contains(heading.strip_suffix(']').unwrap_or(&heading))
         {
             text = if text.is_empty() {
                 heading
@@ -2758,7 +3024,6 @@ impl Host {
         };
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
-        self.typing(ctx.link, &job.params, TypingState::Start);
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -2772,12 +3037,19 @@ impl Host {
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
-        // Keeps the typing indicator up for the whole turn: senses drop it a while after its last
-        // start, and a turn of many tool calls can run far longer than that.
         let link = ctx.link;
+        // A direct chat sees the whole turn. A group sees only the time spent writing a reply.
+        let direct = req.group.is_none();
+        let typing = Mutex::new(direct);
+        if direct {
+            self.typing(link, &job.params, TypingState::Start);
+        }
         let reply = self.renewing(
+            self.typing_renewal(),
             || {
-                if !cancel.waits() {
+                // Keep the lock through the notification so a renewal cannot follow a stop.
+                let active = lock(&typing);
+                if *active && !cancel.waits() {
                     self.typing(link, &job.params, TypingState::Start);
                 }
             },
@@ -2785,13 +3057,16 @@ impl Host {
                 self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
                     // Once a barge-in cancels the turn, nothing more of it is shown.
                     if !cancel.is_cancelled() {
-                        self.on_delta(ctx, &mut stream, d);
+                        self.on_delta(ctx, &mut stream, d, (!direct).then_some(&typing));
                     }
                 })
             },
         );
         self.close_mailbox(ck, &reply, &cancel, None);
-        self.typing(ctx.link, &job.params, TypingState::Stop);
+        self.note_writing(job, false, false);
+        if *lock(&typing) {
+            self.typing(link, &job.params, TypingState::Stop);
+        }
         let reply = if cancel.is_cancelled()
             && !matches!(reply, TurnReply::Refused { .. } | TurnReply::Deferred)
         {
@@ -2804,9 +3079,12 @@ impl Host {
         self.finish_reply(ctx, ck, reply, Some(stream))
     }
 
-    /// Does `work`, and `renew` every `typing_renew_ms` until it is done.
-    fn renewing<T>(&self, renew: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
-        let every = Duration::from_millis(self.inner.config.typing_renew_ms.max(1));
+    fn typing_renewal(&self) -> Duration {
+        Duration::from_millis(self.inner.config.typing_renew_ms.max(1))
+    }
+
+    /// Does `work`, and `renew` as often as `every` until it is done.
+    fn renewing<T>(&self, every: Duration, renew: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
         let (working, done) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -2822,16 +3100,24 @@ impl Host {
 
     /// Where `send_message` reaches the session `job`'s turn runs in, if it does.
     fn reply_to(&self, job: &Job, session_id: &str) -> Option<ReplyTo> {
-        let (sense, p) = (&job.sense_id, &job.params);
+        self.address(&job.sense_id, &job.params, session_id)
+    }
+
+    /// The same for the message `p` that came in through `sense`.
+    fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
         let message_id = [NEWEST_META, "message_id"]
             .iter()
             .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
+        // A text another machine brought isn't in this one's Messages, so what it answers is all
+        // its answer can go under.
+        let brought = p.transport_meta.get("brought_by").and(reply_target(p));
+        let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
-            sense: sense.clone(),
+            sense: sense.into(),
             conversation_id: p.conversation_id.clone(),
-            in_reply_to: message_id.clone().filter(|_| threaded),
+            in_reply_to: under.filter(|_| threaded),
             message_id,
         })
     }
@@ -2851,9 +3137,15 @@ impl Host {
         }
     }
 
-    fn on_delta(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState, delta: &str) {
+    fn on_delta(
+        &self,
+        ctx: &mut Ctx<'_>,
+        stream: &mut StreamState,
+        delta: &str,
+        group_typing: Option<&Mutex<bool>>,
+    ) {
         if delta == ouro_core::turn::STEP_END {
-            self.end_step(ctx, stream);
+            self.end_step(ctx, stream, group_typing);
             return;
         }
         // A new message starts with its words, not the break before them.
@@ -2862,37 +3154,71 @@ impl Host {
         } else {
             delta
         };
+        let starts = stream.buffer.is_empty() && !delta.is_empty();
         stream.buffer.push_str(delta);
-        // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
+        if starts {
+            self.note_writing(ctx.job, true, false);
+        }
+        // A sense that only sends the final answer can never show pre-tool words. They
+        // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
             || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
         {
             return;
         }
         let kind = if stream.id.is_none() {
+            if let Some(typing) = group_typing {
+                self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+                *lock(typing) = true;
+            }
             stream.id = Some(stream_id(ctx));
             OutboundKind::StreamStart
         } else {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+        let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
+        if sent.is_ok() {
+            self.note_writing(ctx.job, true, true);
+        }
     }
 
     /// What the agent wrote before calling tools is a finished message in a chat: it is closed
     /// now, and the next words open a new one below anything the person sent meanwhile. Where
     /// the turn itself is on show (the app draws no typing), it stays one reply.
-    fn end_step(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState) {
+    fn end_step(
+        &self,
+        ctx: &mut Ctx<'_>,
+        stream: &mut StreamState,
+        group_typing: Option<&Mutex<bool>>,
+    ) {
+        self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
             return;
         }
         let said = std::mem::take(stream);
         if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
+            let p = &ctx.job.params;
+            // A prefix like "NO" only becomes a visible message at the step boundary.
+            let buffered_group = group_typing.is_some() && said.id.is_none();
+            if buffered_group {
+                self.typing(ctx.link, p, TypingState::Start);
+            } else if let Some(typing) = group_typing {
+                let mut active = lock(typing);
+                self.typing(ctx.link, p, TypingState::Stop);
+                *active = false;
+            }
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
             // Not the turn's answer, so not one of the keys that say it was answered.
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
-            self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+            if buffered_group {
+                self.typing(ctx.link, p, TypingState::Stop);
+            }
+            self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
+            if group_typing.is_none() {
+                self.typing(ctx.link, p, TypingState::Start);
+            }
         }
     }
 
@@ -2904,6 +3230,38 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        // A tool error does not count as a successful reply. It must not make
+        // the same turn's final text a second copy of an uncertain caption.
+        let reply = if let TurnReply::Text(text) = &reply
+            && ctx.job.sense_id == "imessage"
+        {
+            // A decision continues the original turn but has its own mailbox.
+            let echoes = |key: &str| {
+                self.inner
+                    .store
+                    .echoes_imessage(key, &ctx.job.params.conversation_id, text)
+            };
+            match echoes(&ctx.job.key).and_then(|found| {
+                if found || ctx.origin.key == ctx.job.key {
+                    Ok(found)
+                } else {
+                    echoes(&ctx.origin.key)
+                }
+            }) {
+                Ok(true) => TurnReply::Silent,
+                Ok(false) => reply,
+                Err(error) => {
+                    self.alert(
+                        "outbound_repeat_check_failed",
+                        &ctx.job.key,
+                        &error.to_string(),
+                    );
+                    return false;
+                }
+            }
+        } else {
+            reply
+        };
         let sent = reply == TurnReply::Sent;
         match reply {
             TurnReply::Deferred => {
@@ -3010,7 +3368,12 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
-                self.deliver(ctx, kind, stream_id, &t, None)
+                let p = &ctx.job.params;
+                let type_in = (stream.is_some()
+                    && stream_id.is_none()
+                    && identity::is_group(&p.transport, &p.transport_meta))
+                .then_some(p);
+                self.deliver(ctx, kind, stream_id, &t, type_in)
             }
             TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
@@ -3026,6 +3389,7 @@ impl Host {
                     ctx.wrote = true;
                     return true;
                 }
+                self.rested(ck, &ctx.job.key);
                 if owed::is_owed_replay(&ctx.job.key) {
                     self.settle_judged(&ctx.job.params, &ctx.job.key);
                 }
@@ -3194,7 +3558,7 @@ impl Host {
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let recent = self.recent_sends(&p.transport, &p.conversation_id);
+        let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let heard = match (check_first, ctx.wrote) {
@@ -3318,9 +3682,16 @@ impl Host {
         });
     }
 
-    /// The last [`RECENT_SENDS`] messages the agent delivered to a conversation, newest first:
-    /// when each went out (Unix ms) and its text.
-    fn recent_sends(&self, transport: &str, conversation_id: &str) -> Vec<(u64, String)> {
+    /// The last `most` messages the agent sent to a conversation from `since_ms` on, of those
+    /// the SQL condition `which` picks, newest first: when each went out (Unix ms) and its text.
+    fn recent_sends(
+        &self,
+        which: &str,
+        transport: &str,
+        conversation_id: &str,
+        since_ms: u64,
+        most: usize,
+    ) -> Vec<(u64, String)> {
         if [transport, conversation_id]
             .iter()
             .any(|v| v.contains('\0'))
@@ -3331,7 +3702,7 @@ impl Host {
             "SELECT j.attempted_at_ms AS at, json_extract(p.payload, '$.text') AS text \
              FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
-             WHERE j.action = {action} AND j.receipt IS NOT NULL \
+             WHERE j.action = {action} AND {which} AND j.attempted_at_ms >= {since_ms} \
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') = {conversation} \
              AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> '' \
@@ -3339,12 +3710,12 @@ impl Host {
             action = sql_text(method::OUTBOUND),
             transport = sql_text(transport),
             conversation = sql_text(conversation_id),
-            limit = RECENT_SENDS,
+            limit = most,
         );
         let found = self.inner.store.query_readonly(
             &sql,
             QueryOptions {
-                max_rows: RECENT_SENDS,
+                max_rows: most,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
             },
         );
@@ -3966,8 +4337,7 @@ impl Host {
                         Level::Info,
                         &[("kind", json!("approval")), ("how", json!(how))],
                     );
-                    let note = carry_on_note(approved, Some(resolved));
-                    return self.run_model(ctx, ck, &approved.session_id, note, Vec::new());
+                    return self.carry_on(ctx, ck, approved, Some(resolved));
                 }
                 (Some(_), _) => {
                     let detail = match &resumed.reply {
@@ -4183,7 +4553,19 @@ impl Host {
         if !spent {
             return self.resume_approved(ctx, ck, &approved);
         }
-        let note = carry_on_note(&approved, disposition);
+        self.carry_on(ctx, ck, &approved, disposition)
+    }
+
+    /// Finishes the turn of a card whose answer is spent.
+    fn carry_on(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        approved: &Approved,
+        disposition: Option<ResumedDisposition>,
+    ) -> bool {
+        ctx.sender.effective = approved.trust(ctx.sender.effective);
+        let note = carry_on_note(approved, disposition);
         self.run_model(ctx, ck, &approved.session_id, note, Vec::new())
     }
 
@@ -4228,7 +4610,7 @@ impl Host {
     /// The words an inbound message steers with (see [`steer::guidance`]), framed like a turn's
     /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card,
     /// which its own turn reads.
-    fn steer_guidance(&self, p: &InboundParams) -> Option<String> {
+    fn steer_guidance(&self, sense: &str, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
         if relay::is_relay(&p.transport_meta) {
             return Some(words);
@@ -4241,7 +4623,7 @@ impl Host {
         if answers_card {
             return None;
         }
-        Some(match self.heading(p, true) {
+        Some(match self.heading_with_address(sense, p) {
             Some(heading) if words.is_empty() => heading,
             Some(heading) if !words.contains(&heading) => format!("{heading}\n{words}"),
             _ => words,
@@ -4279,30 +4661,35 @@ impl Host {
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
-            let said = if heard { conv.turn.absorbed.len() } else { 0 };
             let unseen = conv.close();
             let own = Some(conv.turn.key.clone());
             let read = conv.turn.absorbed.iter().filter(|job| job.burst != own);
             let read: Vec<_> = read.map(|job| job.key.clone()).collect();
-            // A handed message it never said goes out next, as written. Nothing answers what a
-            // turn took in if nobody approves, so each runs next, as a message sent while the
-            // card waits does. The burst it opened with is part of what it asks about.
+            // A handed message is settled next, on what the turn wrote after reading it. Nothing
+            // answers what a turn took in if nobody approves, so each runs next, as a message
+            // sent while the card waits does. The burst it opened with is part of what it asks
+            // about.
+            let said = written.max(conv.turn.spoken_through);
+            let absorbed = conv.turn.absorbed.iter().enumerate();
+            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < said));
+            let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
-            conv.give_back(|at, job| match job.is_handed() {
+            conv.give_back(|at, job| match unconfirmed {
+                _ if job.is_handed() => false,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
-                _ if unconfirmed => {
+                true => {
                     at < written
                         || (stop == Some(ApprovalStop::Superseded)
                             && (job.saved || job.burst == burst))
                 }
-                true => answers || at < said,
                 false => !asks || job.burst == burst,
             });
-            let joined = conv.turn.absorbed.iter().map(|job| job.key.clone());
-            (unseen, read, joined.collect::<Vec<_>>())
+            let handed = joined.len();
+            joined.extend(conv.turn.absorbed.iter().map(|job| job.key.clone()));
+            (unseen, read, joined, handed)
         });
-        if let Some((unseen, read, joined)) = closed {
+        if let Some((unseen, read, joined, handed)) = closed {
             // The guarded transaction owns the joins. A late callback must not
             // remove a replacement attempt's joins or answer its saved inputs.
             if stop.is_some() {
@@ -4310,8 +4697,10 @@ impl Host {
                 return;
             }
             let failed = unconfirmed || matches!(reply, TurnReply::Failed { .. });
-            // `turn_saved` joined them while the turn ran.
-            for key in read.iter().filter(|key| failed || !joined.contains(key)) {
+            // `turn_saved` joined them while the turn ran. What a failed turn wrote after reading
+            // a handed message went out all the same.
+            let keeps = if failed { &joined[..handed] } else { &joined };
+            for key in read.iter().filter(|key| !keeps.contains(key)) {
                 let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
             }
             for key in joined.into_iter().filter(|_| !failed) {
@@ -4402,6 +4791,19 @@ impl Host {
             .flatten()
             .collect();
         (!said.is_empty()).then(|| format!("[{}]", said.join(", ")))
+    }
+
+    /// [`Self::heading`] for a message that isn't answered where the turn it joins opened, or may
+    /// not be: with the `send_message` arguments that answer it, since the turn's own `reply_to`
+    /// leads to where the turn opened.
+    fn heading_with_address(&self, sense: &str, p: &InboundParams) -> Option<String> {
+        let heading = self.heading(p, true)?;
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let Some(to) = self.address(sense, p, &session_of(&ck, p)) else {
+            return Some(heading);
+        };
+        let open = heading.strip_suffix(']').unwrap_or(&heading);
+        Some(format!("{open}, reply_to: {}]", to.arguments()))
     }
 
     /// Finds a replied-to message among what this host handled in the same conversation:
@@ -4525,21 +4927,23 @@ impl Host {
         kind: OutboundKind,
         stream_id: Option<String>,
         text: &str,
-        ui: Option<ComposedUi>,
+        type_in: Option<&InboundParams>,
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
-            // The other copy was never handed what this one was.
-            let ck = conv_key(&ctx.job.params.transport, &ctx.job.params.conversation_id);
-            if let Some(conv) = lock(&self.inner.convs).get_mut(&ck) {
-                conv.give_back(|_, job| !job.is_handed());
-            }
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
+        if let Some(p) = type_in {
+            self.typing(ctx.link, p, TypingState::Start);
+        }
         // A journaled answer is resent under its key until it lands or the agent is told it
         // didn't, so the turn is over either way. Left open, its messages would be answered twice.
-        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None) || self.plain_answer(&key)
+        let delivered = self.deliver_keyed(ctx, &key, kind, stream_id, text, None, None);
+        if let Some(p) = type_in {
+            self.typing(ctx.link, p, TypingState::Stop);
+        }
+        delivered || self.plain_answer(&key)
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
@@ -4820,6 +5224,50 @@ impl Host {
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            // A recovery lookup can carry a retryable transport code and still say
+            // definitively that nothing went. Once its waits are spent, don't hide it as unknown.
+            let recovering_message = retry.filter(|_| {
+                link.sense_id == "imessage"
+                    && params.transport == "imessage"
+                    && params.kind == OutboundKind::Message
+                    && approval.is_none()
+            });
+            if let Some(attempt) = recovering_message
+                && error.imessage_refused()
+                // A refused reply stays unconfirmed, which keeps its question owed: recovery and
+                // older versions take a `cleared` reply for an answer.
+                && !key.starts_with("out:")
+                && !(retryable && waits.len() > 0)
+                && self.plain_answer(key)
+            {
+                // Older adapters promote a refusal of slot zero (`not_sent`) to
+                // `nothing_sent` even if a later part had a GUID before the crash.
+                // Even text alone can have been split into several bubbles.
+                if matches!(&error, LinkError::Rejected(e) if e.data.as_ref().is_some_and(|data| data["not_sent"] == true))
+                    && (params.attachments.len() > 1 || !params.text.trim().is_empty())
+                {
+                    return self.park_imessage(
+                        key,
+                        attempt,
+                        "The first part was refused. Other parts may have arrived.",
+                        true,
+                    );
+                }
+                if let Err(error) =
+                    self.inner
+                        .store
+                        .record_attempt_refusal(key, attempt, self.now())
+                {
+                    self.alert("outbound_refusal_not_saved", key, &error.to_string());
+                    return false;
+                }
+                self.alert(
+                    "outbound_failed",
+                    key,
+                    "iMessage refused the send; nothing was sent",
+                );
+                return true;
+            }
             if retryable && let Some(&wait_ms) = waits.next() {
                 self.emit(
                     "outbound_retry",
@@ -4859,6 +5307,15 @@ impl Host {
                         && approval.is_none()
                         && self.plain_answer(key) =>
                 {
+                    if let Some(attempt) = recovering_message {
+                        let detail = failure_detail(&self.inner.config.redactor, &e.message);
+                        return self.park_imessage(
+                            key,
+                            attempt,
+                            &detail,
+                            error.partial().is_some(),
+                        );
+                    }
                     self.give_up(link, params, e)
                 }
                 _ => {
@@ -5363,6 +5820,13 @@ impl Host {
             .unwrap_or_else(|| conversation_id.into())
     }
 
+    /// The transport and the chat a message through `sense_id` for `conversation_id` goes to now.
+    pub fn goes_to(&self, sense_id: &str, conversation_id: &str) -> (String, String) {
+        let transport = self.unprompted_transport(sense_id);
+        let chat = self.address_now(&transport, conversation_id);
+        (transport, chat)
+    }
+
     /// The transport a message the agent sends unprompted through `sense_id` goes out on: the
     /// first its binding names.
     fn unprompted_transport(&self, sense_id: &str) -> String {
@@ -5393,7 +5857,32 @@ impl Host {
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
-        match store
+        let imessage = sense_id == "imessage" && params.transport == "imessage";
+        // A reconnect must not start crash recovery while this caller can still settle the send.
+        let _claim = if imessage {
+            Some(
+                self.claim_imessage(idempotency_key)
+                    .ok_or_else(|| format!("iMessage send still in progress. {CHECK_IMESSAGE}"))?,
+            )
+        } else {
+            None
+        };
+        // Two fresh call IDs can race. Keep the check and journal entry together, never
+        // the wait for a receipt: the other caller must see the in-flight attempt.
+        let booking = imessage.then(|| lock(&self.inner.idle.0));
+        if imessage
+            && idempotency_key.starts_with("tool:send_message:")
+            && let Some(why) = self.imessage_repeat(
+                conversation_id,
+                params.in_reply_to.as_deref(),
+                &params.text,
+                &payload["attachments"],
+                Some(idempotency_key),
+            )?
+        {
+            return Err(why);
+        }
+        let outcome = store
             .begin_side_effect_with_payload(
                 &SideEffectAttempt {
                     idempotency_key,
@@ -5406,14 +5895,43 @@ impl Host {
                 None,
                 self.now(),
             )
-            .map_err(|e| format!("failed to journal outbound side effect: {e}"))?
-        {
+            .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
+        drop(booking);
+        match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
                     return Ok((receipt_message_id(&receipt, idempotency_key), true));
                 }
                 if record.status == SideEffectStatus::Cleared && sense_id == "voice" {
                     return Err(RpcError::call_ended().message);
+                }
+                if imessage {
+                    if record.status == SideEffectStatus::Cleared {
+                        return Err("iMessage refused this send; nothing was sent.".into());
+                    }
+                    if record.status == SideEffectStatus::Unknown
+                        && record.digest == digest
+                        && self.now().saturating_sub(record.attempted_at_ms) <= REPEAT_WINDOW_MS
+                    {
+                        match link.imessage_receipt(params, SEND_TIMEOUT) {
+                            Ok(v) => {
+                                store
+                                    .record_receipt(idempotency_key, &v, self.now())
+                                    .map_err(|e| e.to_string())?;
+                                return Ok((receipt_message_id(&v, idempotency_key), true));
+                            }
+                            Err(e) if e.imessage_refused() => {
+                                store
+                                    .refuse_unconfirmed(idempotency_key, self.now())
+                                    .map_err(|e| e.to_string())?;
+                                return Err(format!(
+                                    "iMessage refused this send; nothing was sent: {e}"
+                                ));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    return Err(format!("iMessage delivery unconfirmed. {CHECK_IMESSAGE}"));
                 }
                 return Err(format!(
                     "outbound `{idempotency_key}` already attempted without receipt; refusing duplicate send"
@@ -5438,9 +5956,20 @@ impl Host {
         );
         self.inner.runner.sending(sense_id);
         let patience = receipt_timeout(params.attachments.len());
-        match link.request(method::OUTBOUND, params, patience) {
+        let result = if imessage {
+            link.send_imessage(params, patience)
+        } else {
+            link.request(method::OUTBOUND, params, patience)
+        };
+        match result {
             Ok(v) => {
-                let _ = store.record_receipt(idempotency_key, &v, self.now());
+                if let Err(error) = store.record_receipt(idempotency_key, &v, self.now()) {
+                    self.alert(
+                        "outbound_receipt_not_saved",
+                        idempotency_key,
+                        &error.to_string(),
+                    );
+                }
                 let msg_id = receipt_message_id(&v, idempotency_key);
                 self.emit(
                     "outbound_delivered",
@@ -5452,6 +5981,8 @@ impl Host {
                         ("message_id", json!(msg_id)),
                     ],
                 );
+                let ck = conv_key(&params.transport, conversation_id);
+                self.on_conv(&ck, |conv| conv.already_went(params));
                 Ok((msg_id, false))
             }
             Err(e) => {
@@ -5460,6 +5991,54 @@ impl Host {
                 }
                 // The agent hears of the failure and decides what to do next, so recovery must
                 // never send this later on its own. It may have partly gone out: unknown.
+                if imessage {
+                    if e.imessage_refused() {
+                        if let Err(error) = store.record_refusal(idempotency_key, None, self.now())
+                        {
+                            self.alert(
+                                "outbound_refusal_not_saved",
+                                idempotency_key,
+                                &error.to_string(),
+                            );
+                        }
+                        return Err(format!("iMessage refused this send: {e}"));
+                    }
+                    let why = match &e {
+                        LinkError::Rejected(r) => r.message.clone(),
+                        _ => e.to_string(),
+                    };
+                    let detail = failure_detail(&self.inner.config.redactor, &why);
+                    let partial = e.partial().is_some();
+                    let warning = if partial {
+                        ""
+                    } else {
+                        " It may already have arrived."
+                    };
+                    let message = format!(
+                        "iMessage delivery unconfirmed: {}.{warning} Do not resend. Check this chat with peek_session.",
+                        detail.trim_end_matches('.')
+                    );
+                    self.emit(
+                        "outbound_uncertain",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(sense_id)),
+                            ("key", json!(idempotency_key)),
+                            ("error", json!(detail)),
+                        ],
+                    );
+                    if let Err(error) =
+                        store.unconfirmed_send(idempotency_key, &detail, partial, self.now())
+                    {
+                        self.alert(
+                            "outbound_uncertainty_not_saved",
+                            idempotency_key,
+                            &error.to_string(),
+                        );
+                        return Err(format!("{message} Could not save the outcome: {error}"));
+                    }
+                    return Err(message);
+                }
                 let _ = store.quarantine_side_effect(idempotency_key, self.now());
                 self.emit(
                     "outbound_uncertain",
@@ -5472,6 +6051,147 @@ impl Host {
                 );
                 Err(format!("sense `{sense_id}` failed to deliver: {e}"))
             }
+        }
+    }
+
+    fn imessage_repeat(
+        &self,
+        chat: &str,
+        reply_to: Option<&str>,
+        text: &str,
+        attachments: &Value,
+        sending: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let previous = self
+            .inner
+            .store
+            .imessage_repeat(
+                chat,
+                reply_to,
+                text,
+                attachments,
+                sending,
+                self.now().saturating_sub(REPEAT_WINDOW_MS),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(previous.map(|record| {
+            if let Some(receipt) = record.receipt
+                && let Some(id) = receipt["external_message_id"].as_str()
+            {
+                format!("Already accepted as iMessage {id}. Not sent again.")
+            } else if record.status == SideEffectStatus::Attempted {
+                format!("An identical iMessage is still in progress. {CHECK_IMESSAGE}")
+            } else {
+                format!("An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}")
+            }
+        }))
+    }
+
+    /// Why `text` may not be handed to the turn running in this iMessage chat: the same words,
+    /// answering the same message, may already have arrived.
+    pub fn unsettled_repeat(
+        &self,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+    ) -> Result<Option<String>, String> {
+        self.imessage_repeat(conversation_id, in_reply_to, text, &json!([]), None)
+    }
+
+    /// Recheck just this chat's uncertain sends. Never use crash recovery here:
+    /// that can finish a partially posted message after the caller was told to stop.
+    pub fn check_imessage_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
+        let Some(chat) = session.strip_prefix("imessage:") else {
+            return Ok(Vec::new());
+        };
+        let store = &self.inner.store;
+        let sends = store.checked_sends(session)?;
+        let Ok(link) = self.link_for("imessage") else {
+            return Ok(sends);
+        };
+        let started = Instant::now();
+        let at = self.now();
+        let first = lock(&self.inner.next_check)
+            .remove(session)
+            .and_then(|key| sends.iter().position(|send| send.key == key))
+            .unwrap_or_default();
+        let mut changed = false;
+        for send in sends[first..].iter().chain(&sends[..first]) {
+            // Keep the warning, not the wait, past the duplicate guard's window.
+            if send.kind != MomentKind::Unconfirmed
+                || self.now().saturating_sub(send.at_ms) > REPEAT_WINDOW_MS
+            {
+                continue;
+            }
+            let key = &send.key;
+            let Some(_claim) = self.claim_imessage(key) else {
+                continue;
+            };
+            let (Some(record), Some(stored)) = store.get_side_effect_and_payload(key)? else {
+                continue;
+            };
+            if record.status != SideEffectStatus::Unknown {
+                changed = true;
+                continue;
+            }
+            if record.action != method::OUTBOUND
+                || !Self::retry_matches(&record, &stored, &record.digest)
+                || !matches!(stored.kind, SideEffectPayloadKind::NonApproval)
+            {
+                self.alert(
+                    "outbound_digest_mismatch",
+                    key,
+                    "cannot verify the original iMessage",
+                );
+                continue;
+            }
+            let params: OutboundParams = serde_json::from_value(stored.payload)?;
+            if params.idempotency_key != *key
+                || params.transport != "imessage"
+                || params.conversation_id != chat
+            {
+                self.alert(
+                    "outbound_digest_mismatch",
+                    key,
+                    "the iMessage belongs to another chat",
+                );
+                continue;
+            }
+            // A refusal is reported only once. Never ask with just the tail of a
+            // previous lookup's budget, or that one answer can outlive our waiter.
+            let elapsed =
+                Duration::from_millis(self.now().saturating_sub(at)).max(started.elapsed());
+            let left = SEND_TIMEOUT.saturating_sub(elapsed);
+            if left < IMESSAGE_CHECK_BUDGET {
+                lock(&self.inner.next_check).insert(session.into(), key.clone());
+                break;
+            }
+            match link.imessage_receipt(&params, left) {
+                Ok(receipt) => {
+                    store.record_receipt(key, &receipt, self.now())?;
+                    changed = true;
+                }
+                // The sense gives this verdict once, then forgets the parts that failed.
+                // A reply stays unconfirmed, so its question is still owed.
+                Err(error) if error.imessage_refused() && !key.starts_with("out:") => {
+                    store.refuse_unconfirmed(key, self.now())?;
+                    changed = true;
+                }
+                Err(error) => {
+                    if let Some(partial) = error.partial() {
+                        let detail = failure_detail(&self.inner.config.redactor, partial);
+                        if !send.text.starts_with(&detail) {
+                            store.unconfirmed_send(key, &detail, true, self.now())?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            store.checked_sends(session)
+        } else {
+            Ok(sends)
         }
     }
 
@@ -5545,6 +6265,26 @@ impl Host {
         }
     }
 
+    /// The durable warning reaches both peek and the next turn. Don't also queue
+    /// a second, in-memory copy for that turn.
+    fn park_imessage(&self, key: &str, attempt: u32, detail: &str, partial: bool) -> bool {
+        match self
+            .inner
+            .store
+            .expire_imessage(key, attempt, Some((detail, partial)), self.now())
+        {
+            Ok(true) => {
+                self.alert("outbound_failed", key, detail);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                self.alert("outbound_uncertainty_not_saved", key, &error.to_string());
+                false
+            }
+        }
+    }
+
     /// A plan is not a claim. The preceding request may have used the rest of this
     /// send's window, or another pass may have claimed or settled it in the meantime.
     fn recover_imessage(&self, link: &SenseLink, key: &str, attempt: u32, digest: &str) -> bool {
@@ -5611,11 +6351,16 @@ impl Host {
             self.too_late_to_resend(&current, now)
         };
         if let Some(why) = why {
-            if !matches!(store.expire_attempt(key, attempt, now), Ok(true)) {
+            if plain && params.transport == "imessage" && params.kind == OutboundKind::Message {
+                if !self.park_imessage(key, attempt, why, false) {
+                    return false;
+                }
+            } else if matches!(store.expire_attempt(key, attempt, now), Ok(true)) {
+                self.tell_agent(&params, why);
+            } else {
                 return false;
             }
             self.alert("outbound_unknown", key, why);
-            self.tell_agent(&params, why);
             return true;
         }
         let Ok(next) = store.retry_planned_attempt(key, attempt, now) else {
@@ -5659,6 +6404,7 @@ impl Host {
             let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
+                || self.handing_off(&link.sense_id, &params)
             {
                 waiting = true;
                 continue;
@@ -5668,7 +6414,9 @@ impl Host {
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
                 continue;
             }
-            match self.may_resend(key) {
+            // Another sweep can claim the send while we ask the other copies. Only the
+            // attempt we saw is old enough to retry or retire.
+            match self.may_resend_attempt(key, Some(rec.attempts)) {
                 Say::Act => {}
                 Say::Wait => {
                     waiting = true;
@@ -5679,29 +6427,34 @@ impl Host {
                     continue;
                 }
             }
-            handled += 1;
             let why = self.too_late_to_resend(rec, now).or_else(|| {
                 (!rec.supports_idempotency).then_some("the sense cannot confirm a resend")
             });
-            if let Some(why) = why {
-                let _ = store.quarantine_side_effect(key, now);
-                self.alert("outbound_unknown", key, why);
-                self.tell_agent(&params, why);
-            } else if self
-                .verified_side_effect_retry_pair(key, &rec.digest)
-                .is_some()
-                && let Ok(attempt) = store.retry_with_same_key(key, now)
+            if why.is_none()
+                && self
+                    .verified_side_effect_retry_pair(key, &rec.digest)
+                    .is_some()
             {
+                let Ok(attempt) = store.retry_planned_attempt(key, rec.attempts, now) else {
+                    waiting = true;
+                    continue;
+                };
                 let approval = self.outbound_approval_identity(key, &params);
                 waiting |= !self.send_and_settle(link, &params, approval, Some(attempt));
+            } else if !matches!(store.expire_attempt(key, rec.attempts, now), Ok(true)) {
+                waiting = true;
+                continue;
+            } else if let Some(why) = why {
+                self.alert("outbound_unknown", key, why);
+                self.tell_agent(&params, why);
             } else {
-                let _ = store.quarantine_side_effect(key, now);
                 self.alert(
                     "outbound_digest_mismatch",
                     key,
                     "journaled outbound digest does not match stored payload; quarantined without resending",
                 );
             }
+            handled += 1;
         }
         self.inner.replays.end_sweep(requests, waiting);
         if handled > 0 {
@@ -5717,7 +6470,11 @@ impl Host {
         let now = self.now();
         let mut retries = Vec::new();
         let mut replays = Vec::new();
-        if let Ok(effects) = store.recover_side_effects(now) {
+        let effects = {
+            let live = lock(&self.inner.idle.0);
+            store.recover_side_effects_where(now, |key| !live.contains(key))
+        };
+        if let Ok(effects) = effects {
             // A phone call is never made again, and it may be ringing now.
             for eff in effects.into_iter().filter(|e| e.action != "voice_call") {
                 let (journal, stored) =
@@ -5749,6 +6506,9 @@ impl Host {
                     );
                     continue;
                 };
+                if self.handing_off(sense_id, &params) {
+                    continue;
+                }
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {
@@ -5855,14 +6615,18 @@ impl Host {
                 .saturating_sub(self.inner.config.turn_replay_window_ms);
             for t in turns.replay {
                 // It waits for the others' word ([`Self::judge`]), when there is any to be had.
-                if self.inner.copies.get().is_none()
+                // What a session handed over here has no other sender, so it is settled here.
+                let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
+                if !handed
+                    && self.inner.copies.get().is_none()
                     && store.elsewhere()(t.machine_id.as_deref())
                     && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
                 {
                     let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
                     continue;
                 }
-                if self.is_stale_unanswered(&t, stale_before) {
+                // However late, a handed line is sent or told about, never dropped unsaid.
+                if !handed && self.is_stale_unanswered(&t, stale_before) {
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;
@@ -5954,7 +6718,17 @@ impl Host {
         let (sent, now) = (params.sent_at, self.now());
         let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
             .then(|| format!("[Sent {}]", owed::ago(now, sent)));
-        let steer = joins.then(|| self.steer_guidance(&params)).flatten();
+        let side_turn = t.payload["side_turn"].as_str().map(String::from);
+        let back = side_turn
+            .as_deref()
+            .map(|side| self.handed_back(&params, side));
+        let waited = match (back, waited) {
+            (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
+            (back, waited) => back.or(waited),
+        };
+        let steer = joins
+            .then(|| self.steer_guidance(sense_id, &params))
+            .flatten();
         let steer = steer.map(|words| match &waited {
             Some(waited) => format!("{waited}\n{words}"),
             None => words,
@@ -5968,6 +6742,7 @@ impl Host {
             told: false,
             files: unread_files(&params),
             params,
+            side_turn,
             burst: None,
             at: Instant::now(),
             bound_approval,
@@ -5994,8 +6769,15 @@ impl Host {
             );
             return false;
         }
-        // A message that joined a turn was answered by that turn's answer.
+        // One a side turn took goes on under the key it comes in again with.
+        if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
+            let _ = self.inner.store.complete_turn(&job.key);
+            return false;
+        }
+        // A message that joined a turn was answered by that turn's answer. A handed one is
+        // settled on what the answer said.
         let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
+        let joined = joined.filter(|_| !job.is_handed());
         let turn = joined.unwrap_or_else(|| job.key.clone());
         if self.answered(&job.key) || self.answered(&turn) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
@@ -6704,6 +7486,13 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
     }
 }
 
+/// How every [`carry_on_note`] starts.
+pub const CARRY_ON: [&str; 3] = [
+    "[approved earlier: ",
+    "[denied earlier: ",
+    "[approval expired earlier: ",
+];
+
 /// The turn text that carries a session on after its approval was spent: what was decided,
 /// its truthful execution disposition, and that the reply to it was cut off.
 fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> String {
@@ -6717,37 +7506,37 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
     });
     match effective {
         ResumedDisposition::Executed => format!(
-            "[approved earlier: {}. It ran, as above, but you were cut off before you finished \
+            "{}{}. It ran, as above, but you were cut off before you finished \
              replying: finish now, without running it again.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Denied => format!(
-            "[denied earlier: {}. It did not run, and you were cut off before you finished \
+            "{}{}. It did not run, and you were cut off before you finished \
              replying: finish now.]",
-            a.summary
+            CARRY_ON[1], a.summary
         ),
         ResumedDisposition::Cancelled => format!(
-            "[approved earlier: {}. It was cancelled before running, so it did not execute, and \
+            "{}{}. It was cancelled before running, so it did not execute, and \
              you were cut off before you finished replying: inform the user or ask before \
              trying again, and finish now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::InterruptedUnknown => format!(
-            "[approved earlier: {}. Execution was interrupted mid-flight or could not be \
+            "{}{}. Execution was interrupted mid-flight or could not be \
              confirmed, so its real-world outcome is unknown (see any interrupted tool result \
              above). Do not assume it succeeded and do not blindly re-run it without checking \
              state or confirming with the user; finish replying now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Expired => format!(
-            "[approval expired earlier: {}. It timed out before running, and you were cut off \
+            "{}{}. It timed out before running, and you were cut off \
              before you finished replying: inform the user and finish now.]",
-            a.summary
+            CARRY_ON[2], a.summary
         ),
         ResumedDisposition::Failed => format!(
-            "[approved earlier: {}. It ran and failed (see the error tool result above). Do not \
+            "{}{}. It ran and failed (see the error tool result above). Do not \
              assume it succeeded; explain the failure and finish replying now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
     }
 }

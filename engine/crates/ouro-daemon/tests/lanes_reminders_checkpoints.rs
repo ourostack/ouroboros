@@ -58,6 +58,12 @@ fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
     write_file(&root, ".gitignore", "state/\n");
     write_file(&root, "agent.json", &cfg.to_string());
     write_file(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
+    // Only the test's own habits run.
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+    );
     root
 }
 
@@ -496,6 +502,7 @@ fn an_inner_lane_that_cannot_be_built_fails_loudly_and_never_borrows_outward() {
             .with_clock(clock.clone())
             .with_credentials(Arc::new(creds)),
     );
+    daemon.capture_test_telemetry();
     let outward = ScriptedModel::replying("Hello from outward.");
 
     let ran = BackgroundScheduler::new(
@@ -533,6 +540,7 @@ fn a_reminder_answered_only_in_prose_is_retried_then_reported_undelivered() {
     let t0 = ms("2026-12-10T17:00:00Z");
     let clock = Arc::new(ManualClock::new(t0));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.capture_test_telemetry();
     let store = daemon.arc_store().unwrap();
     store
         .create_scheduled_task(&reminder("rem-prose", t0))
@@ -631,6 +639,7 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     let t0 = ms("2026-12-10T17:00:00Z");
     let clock = Arc::new(ManualClock::new(t0));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.capture_test_telemetry();
     let sense = TeamsSense::connect(&daemon, &root);
     let store = daemon.arc_store().unwrap();
     store
@@ -696,6 +705,7 @@ fn a_reminder_whose_turn_rests_is_over_and_says_why() {
     let t0 = ms("2026-12-10T17:00:00Z");
     let clock = Arc::new(ManualClock::new(t0));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.capture_test_telemetry();
     let store = daemon.arc_store().unwrap();
     store
         .create_scheduled_task(&reminder("rem-rest", t0))
@@ -946,6 +956,7 @@ fn a_reminder_the_agent_cancels_is_skipped_without_a_retry() {
     let t0 = ms("2026-12-10T17:00:00Z");
     let clock = Arc::new(ManualClock::new(t0));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.capture_test_telemetry();
     let store = daemon.arc_store().unwrap();
     store
         .create_scheduled_task(&reminder("rem-skip", t0))
@@ -1037,6 +1048,7 @@ fn saved_history_names_images_by_checked_reference_and_requests_send_them_inline
     let photo = dir.path().join("photo.png");
     std::fs::write(&photo, PNG).unwrap();
     let daemon = Daemon::open(&root).unwrap();
+    daemon.capture_test_telemetry();
     let model = ScriptedModel::replying("A tiny test image.");
     let turn = |message: &str, key: &str, media: Vec<StagedMedia>| {
         let mut req = TurnRequest::new("cli", message);
@@ -1129,6 +1141,7 @@ fn inline_images_in_an_older_saved_history_move_out_on_its_next_save() {
         &serde_json::to_string(&older).unwrap(),
     );
     let daemon = Daemon::open(&root).unwrap();
+    daemon.capture_test_telemetry();
     let model = ScriptedModel::replying("Still here.");
     let mut req = TurnRequest::new("legacy", "Anything else?");
     req.inbound_key = Some("legacy-1".into());

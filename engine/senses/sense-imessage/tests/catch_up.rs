@@ -237,14 +237,14 @@ impl Drop for QueryServer {
 
 /// The host: journals each key once, and refuses everything while it restarts.
 #[derive(Default)]
-struct Host {
-    down: AtomicBool,
+pub(crate) struct Host {
+    pub(crate) down: AtomicBool,
     keys: Mutex<HashSet<String>>,
-    got: Mutex<Vec<InboundParams>>,
+    pub(crate) got: Mutex<Vec<InboundParams>>,
 }
 
 impl Host {
-    fn texts(&self) -> Vec<String> {
+    pub(crate) fn texts(&self) -> Vec<String> {
         let got = self.got.lock().unwrap();
         got.iter()
             .map(|p| {
@@ -279,7 +279,7 @@ impl InboundSink for Host {
 }
 
 /// Row `id`, dated `after_ms` after now (before, when negative).
-fn row(id: u64, after_ms: i64, text: &str) -> Value {
+pub(crate) fn row(id: u64, after_ms: i64, text: &str) -> Value {
     let sent_at = ouro_sense_sdk::now_ms().saturating_add_signed(after_ms);
     json!({
         "originalROWID": id, "guid": format!("guid-{id}"), "text": text, "isFromMe": false,
@@ -288,14 +288,14 @@ fn row(id: u64, after_ms: i64, text: &str) -> Value {
     })
 }
 
-struct Rig {
-    webhook: Arc<Webhook>,
+pub(crate) struct Rig {
+    pub(crate) webhook: Arc<Webhook>,
     log: Arc<MemorySink>,
     catch_up: CatchUp,
 }
 
 /// A sense process on `dir`: a second one on the same folder is that sense after a restart.
-fn sense(bb: std::net::SocketAddr, host: &Arc<Host>, dir: &Path) -> Rig {
+pub(crate) fn sense(bb: std::net::SocketAddr, host: &Arc<Host>, dir: &Path) -> Rig {
     let api = BlueBubblesApi::new(BlueBubblesConfig {
         base_url: format!("http://{bb}"),
         password: "bb-pass".into(),
@@ -323,7 +323,7 @@ fn sense(bb: std::net::SocketAddr, host: &Arc<Host>, dir: &Path) -> Rig {
 }
 
 impl Rig {
-    fn post(&self, row: &Value) -> u16 {
+    pub(crate) fn post(&self, row: &Value) -> u16 {
         let body = json!({"type": "new-message", "data": row}).to_string();
         self.webhook.handle(Some("s"), body.as_bytes()).status
     }
@@ -515,7 +515,7 @@ fn strict_stand_in_refuses_unknown_and_missing_query_shapes() {
 }
 
 impl Rig {
-    fn logged(&self, name: &str) -> usize {
+    pub(crate) fn logged(&self, name: &str) -> usize {
         self.log.events().iter().filter(|e| e.name == name).count()
     }
 }

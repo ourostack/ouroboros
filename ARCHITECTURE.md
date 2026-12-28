@@ -90,7 +90,7 @@ Canonical paths:
 - `psyche/SOUL.md`
 - `psyche/IDENTITY.md`
 - `psyche/LORE.md`
-- `psyche/TACIT.md`
+- `psyche/TACIT.md` — private notes: ouro-v2 shows a guest (anyone below family) the other four psyche files and never this one
 - `psyche/ASPIRATIONS.md`
 - `desk/_record/diary/` — durable facts and conclusions the agent chose to keep
 - `desk/_record/notes/` — canonical markdown reference notes
@@ -340,7 +340,7 @@ On Linux (including WSL2), run `ouro service install --init systemd` (system uni
 ### Process isolation
 
 - **Agent isolation:** Each managed agent runs in its own error boundary. One agent crashing doesn't affect others.
-- **MCP server isolation:** MCP servers are managed by `McpManager` with per-server crash handling and automatic restart (up to 5 retries with 1-second backoff). Servers can be added/removed at runtime via `reconcile()` without restarting the daemon.
+- **MCP server isolation:** MCP servers are managed by `McpManager` with per-server crash handling and automatic restart (up to 5 retries with 1-second backoff). Servers can be added/removed at runtime via `reconcile()` without restarting the daemon. A turn that begins without a server's tools is told so before each step and takes them up once the server is running (`src/heart/turn-tool-servers.ts`).
 - **Sense isolation:** Each sense (Teams, BlueBubbles, etc.) runs as a separate child process with its own crash recovery.
 - **Cooldown recovery:** When a managed process crashes, the process manager schedules a cooldown recovery rather than immediately restarting.
 

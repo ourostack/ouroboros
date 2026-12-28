@@ -8,7 +8,7 @@
 
 use ouro_mind::origins::unowned_limits;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -91,9 +91,17 @@ type Clash = (String, &'static str);
 /// A merge's tree, and its clashes.
 type Merged = (String, Vec<Clash>);
 
+/// A commit, and what it made one path, as `<mode> <id>`, if it changed that.
+struct Step {
+    id: String,
+    parents: Vec<String>,
+    made: Option<String>,
+}
+
 const CHANGED_HERE: &str = "changed here, deleted there";
 const CHANGED_THERE: &str = "deleted here, changed there";
 const SUMMARY: &str = "arc/SUMMARY.md";
+const CHANGED_BOTH: &str = "changed on both sides";
 
 struct Repo<'a> {
     root: &'a Path,
@@ -105,6 +113,17 @@ struct Repo<'a> {
 impl Repo<'_> {
     fn run(
         &self,
+        args: &[&str],
+        stdin: Option<&str>,
+        limit: Duration,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
+        self.run_with(&[], args, stdin, limit, stop)
+    }
+
+    fn run_with(
+        &self,
+        env: &[(&str, &str)],
         args: &[&str],
         stdin: Option<&str>,
         limit: Duration,
@@ -130,6 +149,7 @@ impl Repo<'_> {
         c.args(args);
         // What git says is read here, so it says it untranslated.
         c.env("LC_ALL", "C");
+        c.envs(env.iter().copied());
         run_until(c, stdin, limit, stop)
     }
 
@@ -537,7 +557,7 @@ impl Repo<'_> {
                 let what = match has.as_str() {
                     "12" => CHANGED_HERE,
                     "13" => CHANGED_THERE,
-                    _ => "changed on both sides",
+                    _ => CHANGED_BOTH,
                 };
                 (path.to_string(), what)
             })
@@ -552,10 +572,207 @@ impl Repo<'_> {
         Ok((tree.to_string(), clashes))
     }
 
+    /// What `path` is in a commit, as `<mode> <id>`. None when it isn't there, or is a folder.
+    fn entry(&self, commit: &str, path: &str) -> Result<Option<String>, String> {
+        let said = self.git(&["--literal-pathspecs", "ls-tree", "-z", commit, "--", path])?;
+        let mut f = said.split(['\t', ' ']);
+        Ok(match (f.next(), f.next(), f.next()) {
+            (Some(mode), Some(kind), Some(id)) if kind != "tree" => Some(format!("{mode} {id}")),
+            _ => None,
+        })
+    }
+
+    /// Every commit from `base` to `tip`, newest first, with what it made `path`. Only commits that
+    /// come after `base` count: an older branch merged since then still has what `base` replaced.
+    fn steps(&self, base: &str, tip: &str, path: &str) -> Result<Vec<Step>, String> {
+        let commits = self.long(&[
+            "rev-list",
+            "--topo-order",
+            "--parents",
+            "--ancestry-path",
+            tip,
+            &format!("^{base}"),
+        ])?;
+        let mut steps: Vec<Step> = commits
+            .lines()
+            .map(|line| {
+                let mut ids = line.split(' ').map(str::to_string);
+                Step {
+                    id: ids.next().unwrap_or_default(),
+                    parents: ids.collect(),
+                    made: None,
+                }
+            })
+            .collect();
+        let ids: String = steps.iter().map(|s| format!("{}\n", s.id)).collect();
+        let said = self.run(
+            &[
+                "--literal-pathspecs",
+                "diff-tree",
+                "--stdin",
+                "-r",
+                "-m",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                "--",
+                path,
+            ],
+            Some(&ids),
+            LONG,
+            self.stopped,
+        )?;
+        // The commit, then for each change
+        // `:<old mode> <new mode> <old id> <new id> <status>` and the path.
+        let (mut made, mut commit) = (BTreeMap::new(), "");
+        let mut fields = said.split('\0');
+        while let Some(field) = fields.next() {
+            let mut f = field.split_whitespace();
+            if !field.starts_with(':') {
+                commit = f.next().unwrap_or_default();
+                continue;
+            }
+            if let (Some(mode), Some(id)) = (f.nth(1), f.nth(1)) {
+                made.insert(commit, format!("{mode} {id}"));
+            }
+            fields.next();
+        }
+        for step in &mut steps {
+            step.made = made.remove(step.id.as_str());
+        }
+        Ok(steps)
+    }
+
+    /// Whether `ahead` was where `behind` is now, and what else it took in is new to `behind`. A
+    /// side that had any of that and went back did so on purpose.
+    fn built_on(
+        &self,
+        base: &str,
+        behind: &str,
+        ahead: &str,
+        path: &str,
+        entry: &str,
+    ) -> Result<bool, String> {
+        let left: BTreeSet<String> = self
+            .steps(base, behind, path)?
+            .into_iter()
+            .filter_map(|s| s.made)
+            .filter(|made| made != entry)
+            .collect();
+        let steps = self.steps(base, ahead, path)?;
+        let met = |s: &Step| s.made.as_deref() == Some(entry);
+        // The commits that lead to a meeting, and those that come after one.
+        let (mut before, mut after) = (BTreeSet::new(), BTreeSet::new());
+        for s in &steps {
+            if met(s) || before.contains(s.id.as_str()) {
+                before.insert(s.id.as_str());
+                before.extend(s.parents.iter().map(String::as_str));
+            }
+        }
+        for s in steps.iter().rev() {
+            if met(s) || s.parents.iter().any(|p| after.contains(p.as_str())) {
+                after.insert(s.id.as_str());
+            }
+        }
+        if after.is_empty() {
+            return Ok(false);
+        }
+        let (led, rest): (Vec<&Step>, Vec<&Step>) =
+            steps.iter().partition(|s| before.contains(s.id.as_str()));
+        // Every way to a meeting starts at the base, whose version a merge can bring in again.
+        let start = self.entry(base, path)?;
+        let led: BTreeSet<&String> = led
+            .iter()
+            .filter_map(|s| s.made.as_ref())
+            .chain(&start)
+            .collect();
+        // Another copy's branch may bring a version again that both sides had moved on from.
+        Ok(!rest.iter().any(|s| {
+            s.made.as_ref().is_some_and(|made| {
+                left.contains(made) && (after.contains(s.id.as_str()) || !led.contains(made))
+            })
+        }))
+    }
+
+    /// The commit that `commit` would be with these paths as given, reached by no branch.
+    fn with_entries(&self, commit: &str, entries: &[(&str, String)]) -> Result<String, String> {
+        if entries.is_empty() {
+            return Ok(commit.to_string());
+        }
+        let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
+        // `canonicalize` gives a `\\?\` path on Windows, where git can't write.
+        let index = std::path::absolute(scratch.path().join("index")).map_err(|e| e.to_string())?;
+        let index = index
+            .to_str()
+            .ok_or("the temporary index path is not UTF-8")?;
+        // One date for every try, so a clash that stays doesn't leave another commit each time.
+        let env = [
+            ("GIT_INDEX_FILE", index),
+            ("GIT_AUTHOR_DATE", "@0 +0000"),
+            ("GIT_COMMITTER_DATE", "@0 +0000"),
+        ];
+        let git = |args: &[&str], stdin: Option<&str>| {
+            self.run_with(&env, args, stdin, LONG, self.stopped)
+                .map(|s| s.trim().to_string())
+        };
+        let lines: String = entries
+            .iter()
+            .map(|(path, entry)| format!("{entry}\t{path}\0"))
+            .collect();
+        git(&["read-tree", commit], None)?;
+        git(&["update-index", "-z", "--index-info"], Some(&lines))?;
+        let tree = git(&["write-tree"], None)?;
+        git(
+            &["commit-tree", &tree, "-p", commit, "-m", "caught up"],
+            None,
+        )
+    }
+
+    /// The two commits with every clashing file as the side that already took in the other's left
+    /// it: git compares only the ends with their base, so the same change committed twice and then
+    /// built on is a clash to it. None unless that settles every clash, so what is reported is all
+    /// that a person will meet.
+    fn caught_up(
+        &self,
+        ours: &str,
+        theirs: &str,
+        clashes: &[Clash],
+    ) -> Result<Option<(String, String)>, String> {
+        if clashes.is_empty() || clashes.iter().any(|(_, what)| *what != CHANGED_BOTH) {
+            return Ok(None);
+        }
+        // With no base or several, which version came first can't be told.
+        let bases = self.git(&["merge-base", "--all", ours, theirs])?;
+        let mut bases = bases.lines();
+        let (Some(base), None) = (bases.next(), bases.next()) else {
+            return Ok(None);
+        };
+        let (mut to_ours, mut to_theirs) = (vec![], vec![]);
+        for (path, _) in clashes {
+            let (Some(here), Some(there)) = (self.entry(ours, path)?, self.entry(theirs, path)?)
+            else {
+                return Ok(None);
+            };
+            match (
+                self.built_on(base, ours, theirs, path, &here)?,
+                self.built_on(base, theirs, ours, path, &there)?,
+            ) {
+                (true, false) => to_ours.push((path.as_str(), there)),
+                (false, true) => to_theirs.push((path.as_str(), here)),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((
+            self.with_entries(ours, &to_ours)?,
+            self.with_entries(theirs, &to_theirs)?,
+        )))
+    }
+
     /// `merged_tree`, with only the clashes that a person has to settle. A file under `arc/` that
     /// one side deleted and the other changed needs nobody. The merge keeps it, as git does: a
     /// machine deletes only its own export of a record it no longer has, and the change is the
-    /// other machine's.
+    /// other machine's. Nor does a file whose one side is an earlier version of the other.
     fn settled_tree(&self, ours: &str, theirs: &str) -> Result<Merged, String> {
         let left = |mut merged: Merged| {
             merged.1.retain(|(path, what)| {
@@ -566,11 +783,19 @@ impl Repo<'_> {
             });
             merged
         };
-        let merged = left(self.merged_tree(ours, theirs, "-Xfind-renames")?);
+        let settle = |how: &str| {
+            let merged = left(self.merged_tree(ours, theirs, how)?);
+            // Git makes this merge too, so a clash it named no file for still shows.
+            match self.caught_up(ours, theirs, &merged.1)? {
+                Some((ours, theirs)) => self.merged_tree(&ours, &theirs, how).map(left),
+                None => Ok(merged),
+            }
+        };
+        let merged = settle("-Xfind-renames")?;
         // Records look alike, so git can take one deleted and another added for a rename.
         if !merged.1.is_empty()
             && merged.1.iter().all(|(path, _)| path.starts_with("arc/"))
-            && let Ok(apart) = self.merged_tree(ours, theirs, "-Xno-renames").map(left)
+            && let Ok(apart) = settle("-Xno-renames")
             && apart.1.is_empty()
         {
             return Ok(apart);
@@ -2150,6 +2375,182 @@ exec git "$@"
               echo both > note.md && git add -A && git -c user.name=o -c user.email=o@x commit -qm settled");
         assert!(w.sync() && w.line().0);
         assert_eq!(w.sh("git -C remote.git show main:note.md"), "both");
+    }
+
+    /// `f` is `old` on both sides, then each version in turn, a commit each. The remote also
+    /// merges a branch from before `old`, where `f` was `older`. Returns the remote's commit.
+    fn versions(w: &World, here: &[&str], there: &[&str]) -> String {
+        w.sh(
+            "cd other && echo older > f && git add -A && git commit -qm older && git branch before
+              echo old > f && git commit -qam old && git push -q
+              cd ../twin.ouro && git config user.name o && git config user.email o@x
+              git pull -q origin main
+              cd ../other && git checkout -q before && echo side > side && git add -A
+              git commit -qm side && git checkout -q main && git merge -q -m side before",
+        );
+        for (copy, all) in [("twin.ouro", here), ("other", there)] {
+            for text in all {
+                w.sh(&format!(
+                    "cd {copy} && echo {text} > f && git commit -qam {text}"
+                ));
+            }
+        }
+        w.sh("cd other && git push -q && git rev-parse HEAD")
+    }
+
+    #[test]
+    fn a_file_one_side_already_built_on_is_kept_as_that_side_has_it() {
+        for (here, there) in [
+            (&["same"][..], &["same", "newer"][..]),
+            (&["same", "newer"], &["same"]),
+            (&["same"], &["same", "newer", "newest", "newer"]),
+            (&["first", "same"], &["first", "same", "newer"]),
+        ] {
+            let w = World::new();
+            let theirs = versions(&w, here, there);
+            assert!(w.sync() && w.line().0, "{here:?} {there:?}: {:?}", w.line());
+            w.sh(&format!(
+                "git -C remote.git merge-base --is-ancestor {theirs} main"
+            ));
+            assert_eq!(w.sh("git -C remote.git show main:f"), "newer");
+            assert_eq!(w.sh("cat twin.ouro/f twin.ouro/side"), "newer\nside");
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            assert_eq!(
+                w.sh("git -C twin.ouro rev-parse HEAD"),
+                w.sh("git -C remote.git rev-parse main")
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_whose_sides_part_or_go_back_still_waits() {
+        for (here, there) in [
+            // The same change, then each its own.
+            (&["same", "mine"][..], &["same", "theirs"][..]),
+            // Each side has been what the other is now.
+            (&["one", "two"], &["two", "one"]),
+            // One side undid what the other built on.
+            (&["same", "newer", "same"], &["same", "newer", "newest"]),
+            (&["newer", "same"], &["same", "newer", "newest"]),
+            (&["same", "newer", "newest"], &["same", "newer", "same"]),
+            // Put back on purpose; the remote has it only from before.
+            (&["older"], &["theirs"]),
+        ] {
+            let w = World::new();
+            let theirs = versions(&w, here, there);
+            let ours = w.sh("git -C twin.ouro rev-parse HEAD");
+            assert!(!w.sync(), "{here:?} {there:?}");
+            assert!(
+                w.line().1.contains("`f` (changed on both sides)"),
+                "{:?}",
+                w.line()
+            );
+            assert_eq!(&w.sh("cat twin.ouro/f"), here.last().unwrap());
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), ours);
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), theirs);
+        }
+    }
+
+    #[test]
+    fn a_third_copys_branch_neither_stops_a_catch_up_nor_hides_an_undo() {
+        for (here, there, third, merged, settles) in [
+            (&["same"][..], &["same", "newer"][..], "same", "newer", true),
+            (
+                &["first", "same"],
+                &["first", "same", "newer"],
+                "first",
+                "newer",
+                true,
+            ),
+            (
+                &["same", "newer", "same"],
+                &["same", "newer", "newest"],
+                "same",
+                "newest",
+                false,
+            ),
+            // The third copy brought what this side undid, and the merge reworded it.
+            (
+                &["same", "newer", "same"],
+                &["same"],
+                "newer",
+                "reworded",
+                false,
+            ),
+        ] {
+            let w = World::new();
+            versions(&w, here, there);
+            w.sh(&format!(
+                "cd other && git checkout -qb third main~{} && echo {third} > f
+                 git commit -qam third && git checkout -q main && git merge -q -s ours -m both third
+                 echo {merged} > f && git commit -qa --amend -m settled && git push -q origin main",
+                there.len()
+            ));
+            assert_eq!(w.sync(), settles, "{here:?} {there:?}: {:?}", w.line());
+            let left = if settles {
+                merged
+            } else {
+                here.last().unwrap()
+            };
+            assert_eq!(w.sh("cat twin.ouro/f"), left);
+        }
+    }
+
+    #[test]
+    fn copies_that_only_took_in_what_the_base_had_do_not_stop_a_catch_up() {
+        let w = World::new();
+        w.sh(
+            "cd other && echo older > f && git add -A && git commit -qm older && git push -q
+              git branch third && cd ../twin.ouro && git config user.name o
+              git config user.email o@x && git pull -q origin main
+              echo ours > work && git add -A && git commit -qm work
+              cd ../other && echo old > f && git commit -qam old && git push -q
+              git checkout -q third && echo third > side && git add -A && git commit -qm side
+              git merge -q -m took main && git checkout -q main
+              echo same > f && git commit -qam same && echo newer > f && git commit -qam newer
+              cd ../twin.ouro && git pull -q --no-rebase --no-edit origin main
+              echo same > f && git commit -qam ours
+              cd ../other && git merge -q -m both third && git push -q origin main",
+        );
+        assert!(w.sync() && w.line().0, "{:?}", w.line());
+        assert_eq!(
+            w.sh("cat twin.ouro/f twin.ouro/side twin.ouro/work"),
+            "newer\nthird\nours"
+        );
+    }
+
+    #[test]
+    fn a_file_that_can_be_settled_hides_no_other_clash() {
+        // A page both changed, and a folder git names no file for.
+        for (base, here, there, said) in [
+            (
+                "echo old > page",
+                "echo mine > page",
+                "echo theirs > page",
+                "`page` (changed on both sides)",
+            ),
+            (
+                "mkdir d && for n in 1 2 3 4; do seq $n 9$n > d/$n; done",
+                "mkdir x y && mv d/1 d/2 x && mv d/3 d/4 y",
+                "echo five > d/5",
+                "folders moved",
+            ),
+        ] {
+            let w = World::new();
+            w.sh(&format!("cd other && {base}"));
+            versions(&w, &["same"], &["same", "newer"]);
+            w.sh(&format!(
+                "cd other && {there} && git add -A && git commit -qm there && git push -q
+                 cd ../twin.ouro && {here}"
+            ));
+            let remote = w.sh("git -C remote.git rev-parse main");
+            assert!(!w.sync());
+            assert!(w.line().1.contains(said), "{:?}", w.line());
+            assert_eq!(w.sh("cat twin.ouro/f"), "same");
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+        }
     }
 
     /// `one` and `two` are changed on one side and deleted on the other, both ways round.

@@ -105,6 +105,7 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSpec {
     pub profile: String,
+    /// These and `write_paths` are real paths: a launch refuses one that is, or is under, a link.
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
     pub network: NetworkScope,
@@ -117,11 +118,12 @@ pub struct SandboxSpec {
     /// Where the child's temp files go, since the machine's `/tmp` is outside every profile.
     #[serde(default)]
     pub temp_dir: Option<PathBuf>,
-    /// The command can make no symbolic link or named pipe, nor move one, so whatever opens a path
-    /// after it, this sandbox or a tool outside it, can't be led elsewhere or left waiting. A
-    /// container doesn't enforce it.
+    /// A guest's command. It can make no symbolic link or named pipe, nor move one, so whatever
+    /// opens a path after it, this sandbox or a tool outside it, can't be led elsewhere or left
+    /// waiting. On macOS it also starts only [`crate::GUEST_PROGRAMS`]. A container
+    /// doesn't enforce either.
     #[serde(default)]
-    pub plain_files: bool,
+    pub guest: bool,
 }
 
 impl SandboxSpec {
@@ -137,7 +139,7 @@ impl SandboxSpec {
             container: ContainerPolicy::Never,
             unsandboxed: false,
             temp_dir: None,
-            plain_files: false,
+            guest: false,
         }
     }
 
@@ -149,21 +151,26 @@ impl SandboxSpec {
         }
     }
 
+    /// Makes the folder or file `path` leads to now readable.
     pub fn reads(mut self, path: impl Into<PathBuf>) -> Self {
-        self.read_paths.push(path.into());
+        let path = path.into();
+        self.read_paths.push(path.canonicalize().unwrap_or(path));
         self
     }
 
+    /// Makes the folder or file `path` leads to now writable.
     pub fn writes(mut self, path: impl Into<PathBuf>) -> Self {
-        self.write_paths.push(path.into());
+        let path = path.into();
+        self.write_paths.push(path.canonicalize().unwrap_or(path));
         self
     }
 
-    /// Makes `path` writable and the child's temp folder, created at launch.
+    /// Makes `path`, a real path, writable and the child's temp folder, created at launch.
     pub fn temp_dir(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         self.temp_dir = Some(path.clone());
-        self.writes(path)
+        self.write_paths.push(path);
+        self
     }
 
     pub fn network(mut self, scope: NetworkScope) -> Self {
@@ -276,6 +283,8 @@ pub enum SandboxError {
     InvalidSpec(String),
     #[error("could not start the sandboxed command: {0}")]
     Spawn(String),
+    #[error("could not finish the command's process group: {0}")]
+    Cleanup(String),
 }
 
 impl SandboxError {
@@ -284,6 +293,7 @@ impl SandboxError {
             SandboxError::Unavailable { .. } => "sandbox_unavailable",
             SandboxError::InvalidSpec(_) => "sandbox_invalid_spec",
             SandboxError::Spawn(_) => "sandbox_spawn_failed",
+            SandboxError::Cleanup(_) => "sandbox_cleanup_failed",
         }
     }
 }

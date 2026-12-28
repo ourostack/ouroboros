@@ -15,8 +15,10 @@ use super::{
     AppView, CallContext, ChangeKind, PromptInfo, PromptOutput, ResourceContent, ResourceInfo,
     ResourceTemplateInfo, ServerBackend, ToolCallResult, ToolSpec,
 };
+use crate::util::lock;
 use serde_json::{Value, json};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Why a conversation turn did not come back with a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,8 @@ pub struct ReadReply {
 
 /// What the v1 tools need from the agent's runtime.
 pub trait V1Driver: Send + Sync {
+    /// A separate conversation and read cursor for each client of a shared HTTP listener.
+    fn http_session(&self) -> Box<dyn V1Driver>;
     /// Runs one turn of this server's conversation with the agent and returns its reply.
     fn converse(&self, message: &str) -> Result<TurnResult, LinkError>;
     /// The agent's replies in this server's conversation that no call has returned yet; each
@@ -56,14 +60,96 @@ pub trait V1Driver: Send + Sync {
     /// Whether the daemon is up, which version runs and how busy it is. Never fails: a daemon
     /// that is down is reported as down.
     fn status(&self) -> ReadReply;
-    /// The agent's latest sessions and whether background work is running.
-    fn catchup(&self) -> Result<ReadReply, String>;
+    /// Check whether this session's reply can be previewed after reading the summaries:
+    /// the turn may have finished while the read was in progress.
+    fn catchup(&self, can_preview_reply: &dyn Fn() -> bool) -> Result<ReadReply, String>;
     /// The agent's newest diary lines with task and session counts.
     fn context(&self) -> Result<ReadReply, String>;
     /// What the agent wrote down about `query`.
     fn search_facts(&self, query: &str) -> Result<ReadReply, String>;
     /// The agent's task files.
     fn tasks(&self) -> Result<ReadReply, String>;
+}
+
+/// Stdio already has a driver per process. HTTP shares a backend across connections,
+/// but neither a conversation nor a missed response belongs to the listener.
+#[derive(Default)]
+pub(super) struct Session {
+    http_driver: Option<OnceLock<Box<dyn V1Driver>>>,
+    replies: Arc<Mutex<Replies>>,
+}
+
+#[derive(Default)]
+struct Replies {
+    sending: usize,
+    // Only the latest answer can be a preview. Its delivery or recovery owns it
+    // until a successful write, even while check_response is writing it.
+    latest: Weak<String>,
+    missed: Vec<Arc<String>>,
+    announce: bool,
+}
+
+impl Session {
+    pub(super) fn http() -> Self {
+        Self {
+            http_driver: Some(OnceLock::new()),
+            ..Self::default()
+        }
+    }
+
+    fn driver<'a>(&'a self, driver: &'a dyn V1Driver) -> &'a dyn V1Driver {
+        match &self.http_driver {
+            Some(slot) => slot.get_or_init(|| driver.http_session()).as_ref(),
+            None => driver,
+        }
+    }
+
+    // The driver's cursor has already advanced. Keep only answers the transport
+    // couldn't return, and re-arm a notice if its own response is lost.
+    fn track(&self, ctx: &CallContext, sending: bool, messages: Vec<Arc<String>>) {
+        if sending && let Some(answer) = messages.last() {
+            lock(&self.replies).latest = Arc::downgrade(answer);
+        }
+        let replies = Arc::clone(&self.replies);
+        ctx.delivery.on_finish(move |written| {
+            let mut replies = lock(&replies);
+            if sending {
+                replies.sending -= 1;
+            }
+            if !written {
+                replies.missed.extend(messages);
+                replies.announce = !replies.missed.is_empty();
+            }
+        });
+    }
+
+    fn collect(&self, ctx: &CallContext, driver: &dyn V1Driver) -> Result<ToolCallResult, String> {
+        let mut replies = lock(&self.replies);
+        // A turn can be on disk before converse returns it and advances the cursor.
+        // Don't let a concurrent poll claim that answer as well.
+        let pending = if replies.sending == 0 {
+            driver.pending()?
+        } else {
+            Vec::new()
+        };
+        let mut messages = std::mem::take(&mut replies.missed);
+        replies.announce = false;
+        messages.extend(pending.into_iter().map(Arc::new));
+        if messages.is_empty() {
+            let text = if replies.sending == 0 {
+                "no pending messages"
+            } else {
+                "No reply yet. Call check_response later. Don't resend the message."
+            };
+            return Ok(ToolCallResult::text(text).with_structured(json!({"messages": []})));
+        }
+        drop(replies);
+        let text: Vec<_> = messages.iter().map(|m| m.as_str()).collect();
+        let result = ToolCallResult::text(text.join("\n\n---\n\n"))
+            .with_structured(json!({"messages": text}));
+        self.track(ctx, false, messages);
+        Ok(result)
+    }
 }
 
 /// The `[code]` errors of `send_message`, which runs a full agent turn.
@@ -148,15 +234,20 @@ impl<B: ServerBackend, D: V1Driver> V1Backend<B, D> {
         }
     }
 
-    fn send_message(&self, args: &Value) -> ToolCallResult {
+    fn send_message(
+        &self,
+        args: &Value,
+        driver: &dyn V1Driver,
+        recover: &mut Vec<Arc<String>>,
+    ) -> ToolCallResult {
         let card = |code: &str| turn_card(code, &self.agent);
         let message = text_arg(args, "message");
         if message.trim().is_empty() {
             let (means, fix) = card("missing");
             return card_error("missing-message", &means, None, &fix);
         }
-        let (code, detail) = match self.driver.converse(message) {
-            Ok(turn) => return turn_reply(turn),
+        let (code, detail) = match driver.converse(message) {
+            Ok(turn) => return turn_reply(turn, recover),
             Err(LinkError::DaemonDown(d)) => ("daemon-not-running", d),
             Err(LinkError::Unknown(d)) => ("turn-timed-out", d),
             Err(LinkError::Failed(d)) => ("turn-failed", d),
@@ -183,8 +274,9 @@ fn read_result(r: ReadReply) -> ToolCallResult {
 }
 
 /// A finished turn as v1 answered it: the agent's reply text.
-fn turn_reply(turn: TurnResult) -> ToolCallResult {
+fn turn_reply(turn: TurnResult, recover: &mut Vec<Arc<String>>) -> ToolCallResult {
     if turn.status == "refused" {
+        recover.push(Arc::new(turn.text.clone()));
         return ToolCallResult::text(turn.text.clone()).with_structured(json!({
             "status": "refused", "text": turn.text, "received": true, "retryable": false,
             "silent": false, "approval": null,
@@ -210,6 +302,9 @@ fn turn_reply(turn: TurnResult) -> ToolCallResult {
         );
     }
     let text = text.trim_start().to_string();
+    if !silent && turn.status != "in_progress" {
+        recover.push(Arc::new(text.clone()));
+    }
     ToolCallResult::text(text).with_structured(json!({
         "status": turn.status,
         "text": reply,
@@ -244,7 +339,7 @@ fn v1_tools() -> Vec<ToolSpec> {
         spec(
             "send_message",
             "Pick this for anything you want to say to the agent: a question, work to hand off, a decision you need, progress, a blocker or a finished job; say which it is in your words.",
-            "Talk to the agent; its reply comes back here. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice. When you need the agent's human, put in it: the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
+            "Talk to the agent; its reply comes back here. If the call times out, call check_response in this session. Don't resend the message. Each call runs a full turn with its tools, and this session keeps earlier turns. For a person the agent talks with, say what they need and why, not words to pass on: the agent tells them in their chat, once, in its own voice. When you need the agent's human, put in it: the ask in one line, why only the human can do it, exact steps, any deadline and a dedupe key that stays the same for the same ask.",
             json!({"message": text("The message to send to the agent")}),
             &["message"],
         )
@@ -291,7 +386,7 @@ fn v1_tools() -> Vec<ToolSpec> {
         .with_annotations(read_annotations()),
         spec(
             "check_response",
-            "Pick this to collect replies the agent left for you, after send_message says it will answer later or when it wrote unprompted; each comes back once.",
+            "Pick this to collect replies after send_message times out, when a reply is waiting or when the agent wrote unprompted; each comes back once.",
             "Check for pending messages from the agent in this session's conversation.",
             none(),
             &[],
@@ -325,42 +420,59 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
     }
 
     fn call_tool(&self, name: &str, args: Value, ctx: &CallContext) -> ToolCallResult {
-        match name {
-            "send_message" => self.send_message(&args),
-            "status" => read_result(self.driver.status()),
-            "catchup" => self.read("catchup", "sessions", self.driver.catchup()),
-            "get_context" => self.read(
-                "get_context",
-                "diary, tasks or sessions",
-                self.driver.context(),
+        let session = ctx.session;
+        let driver = session.driver(&self.driver);
+        if name == "check_response" {
+            return session.collect(ctx, driver).unwrap_or_else(|detail| card_error(
+                "pending-unreadable",
+                "The agent's conversation with this session couldn't be read; the line below says why.",
+                Some(&detail),
+                "Call check_response again in a moment; if it keeps failing, call status to check the agent's bundle.",
+            ));
+        }
+        let mut recover = Vec::new();
+        let mut result = match name {
+            "send_message" => {
+                lock(&session.replies).sending += 1;
+                self.send_message(&args, driver, &mut recover)
+            }
+            "status" => read_result(driver.status()),
+            "catchup" => self.read(
+                "catchup",
+                "sessions",
+                driver.catchup(&|| {
+                    let replies = lock(&session.replies);
+                    replies.sending == 0 && replies.latest.upgrade().is_none()
+                }),
             ),
-            "get_task" => self.read("get_task", "tasks folder", self.driver.tasks()),
+            "get_context" => self.read("get_context", "diary, tasks or sessions", driver.context()),
+            "get_task" => self.read("get_task", "tasks folder", driver.tasks()),
             "search_facts" => {
                 let query = text_arg(&args, "query");
                 if query.trim().is_empty() {
-                    return card_error(
+                    card_error(
                         "missing-query",
                         "query is empty or missing, so nothing was searched.",
                         None,
                         "Call search_facts again with query set to a word or phrase to find.",
-                    );
+                    )
+                } else {
+                    self.read("search_facts", "diary", driver.search_facts(query))
                 }
-                self.read("search_facts", "diary", self.driver.search_facts(query))
             }
-            "check_response" => match self.driver.pending() {
-                Ok(pending) if pending.is_empty() => ToolCallResult::text("no pending messages")
-                    .with_structured(json!({"messages": []})),
-                Ok(pending) => ToolCallResult::text(pending.join("\n\n---\n\n"))
-                    .with_structured(json!({"messages": pending})),
-                Err(detail) => card_error(
-                    "pending-unreadable",
-                    "The agent's conversation with this session couldn't be read; the line below says why.",
-                    Some(&detail),
-                    "Call check_response again in a moment; if it keeps failing, call status to check the agent's bundle.",
-                ),
-            },
             _ => self.inner.call_tool(name, args, ctx),
+        };
+        let announce = std::mem::take(&mut lock(&session.replies).announce);
+        if announce {
+            result.content.push(json!({
+                "type": "text",
+                "text": "A reply to an earlier message is ready. Call check_response to read it. Don't resend the message."
+            }));
         }
+        if announce || name == "send_message" {
+            session.track(ctx, name == "send_message", recover);
+        }
+        result
     }
 
     fn resources(&self) -> Vec<ResourceInfo> {
@@ -396,7 +508,7 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::server::{OuroBackend, TurnDriver};
+    use crate::server::{Delivery, OuroBackend, TurnDriver};
     use crate::util::lock;
     use ouro_core::CancelToken;
     use std::collections::HashSet;
@@ -432,6 +544,9 @@ mod tests {
     }
 
     impl V1Driver for Scripted {
+        fn http_session(&self) -> Box<dyn V1Driver> {
+            Box::new(Self::default())
+        }
         fn converse(&self, message: &str) -> Result<TurnResult, LinkError> {
             lock(&self.sent).push(message.to_string());
             lock(&self.turns).remove(0)
@@ -445,8 +560,14 @@ mod tests {
                 data: json!({"daemon": {"running": true}}),
             }
         }
-        fn catchup(&self) -> Result<ReadReply, String> {
-            self.reply()
+        fn catchup(&self, can_preview_reply: &dyn Fn() -> bool) -> Result<ReadReply, String> {
+            let mut reply = self.reply()?;
+            reply.data["last_message"] = json!(if can_preview_reply() {
+                "latest answer"
+            } else {
+                ""
+            });
+            Ok(reply)
         }
         fn context(&self) -> Result<ReadReply, String> {
             self.reply()
@@ -478,10 +599,25 @@ mod tests {
     }
 
     fn call(b: &V1Backend<OuroBackend<NoTurns>, Scripted>, name: &str, args: Value) -> Value {
+        request(b, &Session::default(), name, args, true)
+    }
+
+    fn request(
+        b: &V1Backend<OuroBackend<NoTurns>, Scripted>,
+        session: &Session,
+        name: &str,
+        args: Value,
+        written: bool,
+    ) -> Value {
+        let delivery = Delivery::default();
         let ctx = CallContext {
             cancel: CancelToken::default(),
+            session,
+            delivery: &delivery,
         };
-        b.call_tool(name, args, &ctx).to_json()
+        let result = b.call_tool(name, args, &ctx).to_json();
+        delivery.finish(written);
+        result
     }
 
     fn text(result: &Value) -> String {
@@ -683,6 +819,124 @@ mod tests {
         *lock(&b.driver.pending) = Some(Err("disk".into()));
         let t = text(&call(&b, "check_response", json!({})));
         assert!(t.starts_with("[pending-unreadable]"), "{t}");
+    }
+
+    #[test]
+    fn cancellation_while_waiting_to_write_keeps_the_answer_for_a_direct_check() {
+        use crate::server::{Connection, McpServer};
+        let server = McpServer::new(Arc::new(backend(Scripted::answering(done("ready")))));
+        let conn = Connection::new();
+        let call = |id, name| {
+            json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":name, "arguments":{"message":"Is it ready?"}}})
+        };
+        server.handle(
+            &conn,
+            json!({"jsonrpc":"2.0", "id":1, "method":"initialize"}),
+        );
+        let delivery = Delivery::default();
+        let held = server
+            .handle_tracked(&conn, call(2, "send_message"), &delivery)
+            .unwrap();
+        let preview = |id| {
+            server.handle(&conn, call(id, "catchup")).unwrap()["result"]["structuredContent"]["last_message"].clone()
+        };
+        assert_eq!(preview(6), "");
+        let poll = server.handle(&conn, call(3, "check_response")).unwrap();
+        assert!(text(&poll["result"]).contains("No reply yet"));
+        server.handle(
+            &conn,
+            json!({"jsonrpc":"2.0", "method":"notifications/cancelled",
+            "params":{"requestId":2}}),
+        );
+        let ready = conn.begin_write(&held);
+        assert!(!ready);
+        delivery.finish(ready);
+        let collection = Delivery::default();
+        let check = server
+            .handle_tracked(&conn, call(4, "check_response"), &collection)
+            .unwrap();
+        assert_eq!(
+            check["result"]["structuredContent"]["messages"],
+            json!(["ready"])
+        );
+        assert_eq!(preview(7), "");
+        collection.finish(conn.begin_write(&check));
+        assert_eq!(preview(8), "latest answer");
+        let status = server.handle(&conn, call(5, "status")).unwrap();
+        assert_eq!(status["result"]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_write_loses_neither_the_notice_nor_the_collected_answer() {
+        let b = backend(Scripted::answering(done("ready")));
+        let session = Session::default();
+        let read = |tool, written| request(&b, &session, tool, json!({}), written);
+        request(
+            &b,
+            &session,
+            "send_message",
+            json!({"message":"done?"}),
+            false,
+        );
+        let lost = read("ouro_status", false);
+        assert_eq!(lost["structuredContent"]["ready"], true);
+        assert_eq!(lost["content"].as_array().unwrap().len(), 2);
+        let error = read("search_facts", true);
+        assert_eq!(error["isError"], true);
+        assert_eq!(error["structuredContent"]["code"], "missing-query");
+        assert_eq!(error["content"][1], lost["content"][1]);
+        assert_eq!(read("status", true)["content"].as_array().unwrap().len(), 1);
+        *lock(&b.driver.pending) = Some(Ok(vec!["also ready".into()]));
+        let first = read("check_response", false);
+        assert_eq!(
+            first["structuredContent"]["messages"],
+            json!(["ready", "also ready"])
+        );
+        assert_eq!(read("check_response", true), first);
+        assert_eq!(text(&read("check_response", true)), "no pending messages");
+        assert_eq!(read("status", true)["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_server_deadline_or_silent_turn_is_not_a_waiting_answer() {
+        let b = backend(Scripted {
+            turns: Mutex::new(vec![
+                Err(LinkError::Unknown("timed out".into())),
+                done("NO_REPLY"),
+            ]),
+            ..Scripted::default()
+        });
+        let session = Session::default();
+        let timeout = request(
+            &b,
+            &session,
+            "send_message",
+            json!({"message":"hello"}),
+            true,
+        );
+        assert_eq!(timeout["structuredContent"]["code"], "turn-timed-out");
+        assert!(text(&timeout).contains("check_response"));
+        *lock(&b.driver.pending) = Some(Ok(vec!["from the daemon".into()]));
+        assert_eq!(
+            text(&request(&b, &session, "check_response", json!({}), true)),
+            "from the daemon"
+        );
+        request(
+            &b,
+            &session,
+            "send_message",
+            json!({"message":"thanks"}),
+            false,
+        );
+        assert_eq!(
+            request(&b, &session, "get_task", json!({}), true),
+            call(&b, "get_task", json!({}))
+        );
+        assert_eq!(
+            text(&request(&b, &session, "check_response", json!({}), true)),
+            "no pending messages"
+        );
     }
 
     #[test]

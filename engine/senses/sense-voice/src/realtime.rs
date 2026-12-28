@@ -3,9 +3,13 @@
 //! transcriptions). The model is the call's ears and voice; the agent's mind writes the replies.
 
 use crate::handler::{TranscriptionRecovery, VoiceHandler};
-use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient};
+use crate::numbers::differ_only_in_number_style;
+use icu_normalizer::ComposingNormalizerBorrowed;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
+use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient, now_ms};
 use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// The Realtime session for one call: G.711 mu-law both ways (what Twilio carries, so no
 /// transcoding), the caller's speech transcribed, server VAD that marks speech but never answers
@@ -37,7 +41,7 @@ pub fn session_update(voice: &str, transcription_model: &str) -> Value {
 }
 
 /// Asks the model to speak `text` verbatim as the sense's reply `response_id`, outside the
-/// conversation so the model adds nothing of its own. `response_id` comes back in the
+/// conversation. This is a request, not a guarantee. `response_id` comes back in the
 /// response's metadata, and as the `event_id` of an error if the model refuses it.
 pub fn speak_frame(response_id: &str, text: &str) -> Value {
     json!({
@@ -51,6 +55,92 @@ pub fn speak_frame(response_id: &str, text: &str) -> Value {
             "metadata": {"ouro_response_id": response_id}
         }
     })
+}
+
+/// One in-flight reply. The model's transcript describes generation, not what played on the line.
+pub(crate) struct Readback {
+    pub id: String,
+    expected: String,
+    // Realtime numbers output items and the content parts within each item separately.
+    parts: BTreeMap<(u64, u64), String>,
+}
+
+impl Readback {
+    pub fn new(id: String, expected: String) -> Self {
+        Self {
+            id,
+            expected,
+            parts: BTreeMap::new(),
+        }
+    }
+
+    pub fn transcript_done(&mut self, event: &Value) {
+        if let (Some(item), Some(part), Some(text)) = (
+            event["output_index"].as_u64(),
+            event["content_index"].as_u64(),
+            event["transcript"].as_str(),
+        ) {
+            self.parts.insert((item, part), text.into());
+        }
+    }
+
+    /// Prefer the final response snapshot, filling gaps from transcript.done. Both can carry
+    /// the same part. A missing part isn't evidence that the voice dropped words.
+    pub fn report(mut self, call_id: &str, response: &Value) -> TelemetryEvent {
+        for (i, item) in response["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if item["role"] != "assistant" {
+                continue;
+            }
+            for (j, part) in item["content"].as_array().into_iter().flatten().enumerate() {
+                if !matches!(part["type"].as_str(), Some("audio" | "output_audio")) {
+                    continue;
+                }
+                let text = self.parts.entry((i as u64, j as u64)).or_default();
+                if let Some(final_text) =
+                    part["transcript"].as_str().filter(|s| !s.trim().is_empty())
+                {
+                    final_text.clone_into(text);
+                }
+            }
+        }
+        let available = !self.parts.is_empty() && self.parts.values().all(|s| !s.trim().is_empty());
+        let reported_text = self.parts.into_values().collect::<Vec<_>>().join(" ");
+        let expected = folded_words(&self.expected);
+        let reported = folded_words(&reported_text);
+        let (result, level) = if !available {
+            ("unavailable", Level::Warn)
+        } else if expected == reported {
+            ("match", Level::Info)
+        } else if differ_only_in_number_style(&self.expected, &reported_text) {
+            // Kept apart from both, so mismatches count only words added, dropped or changed.
+            ("number_style", Level::Info)
+        } else {
+            ("mismatch", Level::Warn)
+        };
+        TelemetryEvent::new("sense_voice", "reply_transcript", level, now_ms())
+            .attr("call_id", call_id)
+            .attr("response_id", self.id)
+            .attr("result", result)
+            .attr("expected_words", expected.len())
+            .attr("reported_words", available.then_some(reported.len()))
+    }
+}
+
+/// The words of `text` in order, ignoring capitals, punctuation and how each accent is stored.
+pub(crate) fn folded_words(text: &str) -> Vec<String> {
+    // A combining accent can change a word, even when it follows the last letter.
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(text)
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '\u{0300}'..='\u{036f}'))
+        .map(|s| s.trim_matches(['\'', '’']))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('’', "'").to_lowercase())
+        .collect()
 }
 
 /// Carries one chunk of the caller's mu-law audio to the model.

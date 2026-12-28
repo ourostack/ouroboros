@@ -2,7 +2,9 @@ import { spawn as nodeSpawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import * as path from "path"
 import { getRepoRoot } from "../identity"
+import { redactString } from "../../nerves/redact"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { EXIT_REASON_MESSAGE } from "../../senses/entry-failure"
 import { killProcessTree, listProcesses, processTreeTargets, sendSignal, targetsStillInTree, type ProcessRow } from "./process-tree"
 import { parseMaxOldSpaceMb, parseMaxOldSpaceMbFromNodeOptions } from "./linux-service"
 import type { RuntimeCredentialBootstrapMessage, RuntimeCredentialConfig, RuntimeCredentialItemKind } from "../runtime-credentials"
@@ -30,6 +32,9 @@ export interface DaemonManagedAgent {
   /** Rereads the agent's vault config into the daemon's cache. A restart calls it, so the new worker gets what
    *  `ouro vault config set` or `ouro connect` wrote since the daemon last read the vault. */
   refreshRuntimeCredentials?: () => Promise<void>
+  /** Runs the worker inside this process instead of spawning `entry`, or returns null to have it spawned after all.
+   *  Inside, it uses this process's credentials and is never unloaded when idle: stopping it would free nothing. */
+  startInProcess?: () => ChildProcess | null
 }
 
 export interface DaemonAgentSnapshot {
@@ -124,6 +129,8 @@ interface AgentRuntimeState {
   config: DaemonManagedAgent
   snapshot: DaemonAgentSnapshot
   process: ChildProcess | null
+  /** The worker runs in this process, not in one of its own. */
+  inProcess: boolean
   startInFlight: boolean
   startAttemptedAtMs: number | null
   startAttemptId: number
@@ -134,6 +141,8 @@ interface AgentRuntimeState {
     resolve: () => void
     reject: (error: Error) => void
   }>
+  /** Timed-out dispatches whose worker hasn't said yet that the turn is over. */
+  lateDispatches: Map<string, (endedWell: boolean) => void>
   restartTimer: unknown | null
   crashTimestamps: number[]
   /**
@@ -182,6 +191,14 @@ export const RESPAWN_GUARD_MAX_RESTARTS = 5
 export const RESPAWN_GUARD_WINDOW_MS = 10 * 60_000
 const MAX_PENDING_IPC_MESSAGES = 20
 export const PRIVATE_RUNTIME_DISPATCH_ACK_TIMEOUT_MS = 8 * 60_000
+
+/** The worker hasn't answered in time and may still be at work. Any other dispatch error means the turn is over. */
+export class PrivateRuntimeDispatchTimeoutError extends Error {
+  /** Settles once the turn is over: true if it ended well, false if it failed, was cancelled or lost its worker. */
+  constructor(message: string, readonly over: Promise<boolean>) {
+    super(message)
+  }
+}
 
 export class DaemonProcessManager {
   private readonly agents = new Map<string, AgentRuntimeState>()
@@ -327,6 +344,7 @@ export class DaemonProcessManager {
         startAttemptId: 0,
         pendingIpcMessages: [],
         pendingDispatches: new Map(),
+        lateDispatches: new Map(),
         restartTimer: null,
         crashTimestamps: [],
         orchestratedRestartTimestamps: [],
@@ -337,6 +355,7 @@ export class DaemonProcessManager {
         displacedReason: null,
         idleTimer: null,
         idleUnloading: false,
+        inProcess: false,
         idleUnloadPromise: null,
         snapshot: {
           name: agent.name,
@@ -486,12 +505,19 @@ export class DaemonProcessManager {
           ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
           : []
         const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
-        bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
-        child = this.spawnFn("node", args, {
-          cwd: runCwd,
-          env: childEnv,
-          stdio: ["ignore", "ignore", "ignore", "ipc"],
-        })
+        const inside = state.config.startInProcess?.() ?? null
+        state.inProcess = inside !== null
+        if (inside) {
+          bootstrap = null
+          child = inside
+        } else {
+          bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
+          child = this.spawnFn("node", args, {
+            cwd: runCwd,
+            env: childEnv,
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          })
+        }
       } catch (error) {
         state.snapshot.status = "crashed"
         state.snapshot.errorReason = `agent process could not be spawned: ${error instanceof Error ? error.message : String(error)}`
@@ -518,9 +544,23 @@ export class DaemonProcessManager {
       state.snapshot.pid = child.pid ?? null
       state.snapshot.startedAt = new Date(this.currentTimeMs()).toISOString()
       child.on("message", (message: unknown) => {
-        if (state.process !== child || !message || typeof message !== "object") return
-        const result = message as { type?: unknown; dispatchId?: unknown; ok?: unknown; error?: unknown }
+        if (!message || typeof message !== "object") return
+        const result = message as { type?: unknown; dispatchId?: unknown; ok?: unknown; error?: unknown; reason?: unknown }
+        // Taken from a child that is already gone too: its last words can arrive after its exit.
+        if (result.type === EXIT_REASON_MESSAGE && typeof result.reason === "string") {
+          // Redacted here because the terminal log, which is a container's only log, prints what it is given.
+          const reason = redactString(result.reason)
+          emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_exit_reason", message: `${agent} stopped because of an error: ${reason}`, meta: { error: reason, agent, pid: child.pid } })
+          return
+        }
+        if (state.process !== child) return
         if (result.type !== "ouro.privateRuntimeDispatchResult" || typeof result.dispatchId !== "string") return
+        const over = state.lateDispatches.get(result.dispatchId)
+        if (over) {
+          state.lateDispatches.delete(result.dispatchId)
+          over(result.ok === true)
+          return
+        }
         const pending = state.pendingDispatches.get(result.dispatchId)
         if (!pending || pending.child !== child) return
         state.pendingDispatches.delete(result.dispatchId)
@@ -605,6 +645,7 @@ export class DaemonProcessManager {
         meta: {
           agent,
           pid: child.pid ?? null,
+          ...(state.inProcess ? { inProcess: true } : {}),
           cwd: runCwd,
           ...(this.workerMaxOldSpaceMb !== null ? { maxOldSpaceMb: this.workerMaxOldSpaceMb } : {}),
         },
@@ -1015,10 +1056,13 @@ export class DaemonProcessManager {
         if (!pending) return
         state.pendingDispatches.delete(dispatchId)
         this.armIdleTimer(state)
+        const over = pending.child === null
+          ? Promise.resolve(false) // it was never sent
+          : new Promise<boolean>((resolveOver) => state.lateDispatches.set(dispatchId, resolveOver))
         if (pending.child && state.process === pending.child) {
           try { pending.child.send?.({ type: "ouro.privateRuntimeDispatchCancel", dispatchId }) } catch { /* cancellation is best effort */ }
         }
-        reject(new Error(`Private-runtime dispatch timed out after ${timeoutMs}ms.`))
+        reject(new PrivateRuntimeDispatchTimeoutError(`Private-runtime dispatch timed out after ${timeoutMs}ms.`, over))
       }, timeoutMs)
       const child = state.process?.connected === false ? null : state.process
       state.pendingDispatches.set(dispatchId, { child, timer, resolve, reject })
@@ -1081,6 +1125,8 @@ export class DaemonProcessManager {
     if (state.process !== child) return
     this.clearIdleTimer(state)
     this.rejectPendingDispatchesForChild(state, child, new Error(`Managed agent '${state.config.name}' exited before acknowledged dispatch completed.`))
+    for (const over of state.lateDispatches.values()) over(false)
+    state.lateDispatches.clear()
     state.process = null
     state.startInFlight = false
     state.startAttemptedAtMs = null
@@ -1219,6 +1265,7 @@ export class DaemonProcessManager {
 
   private canIdleUnload(state: AgentRuntimeState): boolean {
     return this.workerIdleMs !== null
+      && !state.inProcess
       && !this.shutdownRequested
       && !state.stopRequested
       && state.process !== null

@@ -1,4 +1,4 @@
-import { exec } from "child_process";
+import { exec, execFile, spawn, type ChildProcess, type SpawnOptions } from "child_process";
 import { randomBytes } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -6,6 +6,7 @@ import { spawnBackgroundShell, getShellSession, listShellSessions, tailShellSess
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../heart/identity";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
+import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice } from "./tool-limits";
@@ -21,16 +22,112 @@ function shellHome(ctx?: ToolContext): string {
   }
 }
 
-/**
- * Keep the last 2000 lines or 30,000 characters of a command's output. When something is cut, the whole output
- * is saved under the home's state/tool-output folder (owner-only) and the notice names that file.
- */
+type ShellFailure = { code?: unknown; signal?: unknown; killed?: boolean; stopError?: string }
+type ShellCallback = (error: (Error & ShellFailure) | null, stdout: string, stderr: string) => void
+
+// 10 s: Claude 2026-12-27, so a stuck taskkill can't hold the chat; guess, not measured
+const TASKKILL_MS = 10_000
+
+// exec can't create a private process group. Killing just its shell leaves children running with the pipes open.
+function runTurnCommand(command: string, cwd: string, timeout: number, signal: AbortSignal, finish: ShellCallback): void {
+  if (signal.aborted) {
+    finish(Object.assign(new Error(), { code: "ABORT_ERR" }), "", "")
+    return
+  }
+  const grouped = process.platform !== "win32"
+  // A shell around the command's own leads the group. Leading it, a bare `setsid program` would have to fork to get its
+  // session, and end, which leaves nothing to trace the program by.
+  const options = { cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] } satisfies SpawnOptions
+  const child: ChildProcess = grouped
+    ? spawn("/bin/sh", ["-c", '/bin/sh -c "$1"; exit $?', "sh", command], options)
+    : spawn(command, { ...options, shell: true })
+  const ended = grouped && child.pid ? endWithUs(child.pid) : undefined
+  let failure: (Error & ShellFailure) | undefined
+  let orphaned = false
+  const shellEnded = () => child.exitCode !== null || child.signalCode !== null
+  child.once("error", (error) => {
+    failure = error
+    // Out of file descriptors, Node gives a child that has no pipes and never closes.
+    if (!child.stdout) closed(null, null)
+  })
+  child.once("exit", () => {
+    orphaned = grouped && !groupRemains(child.pid!)
+    if (orphaned) ended?.()
+  })
+  /** Ends the call without waiting for the pipes, which something that got away may hold open. */
+  const settle = () => {
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+    child.unref()
+    closed(null, null)
+  }
+  const stopFailed = (cause: unknown) => {
+    failure!.stopError = String(cause)
+    settle()
+  }
+  const stop = (code: "ABORT_ERR" | "ETIMEDOUT" | "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") => {
+    const pid = child.pid
+    // Only the first cause counts. In particular, never signal 0 (our group) or -1 (all processes).
+    if (failure || !pid || pid <= 1) return
+    child.off("close", closed)
+    failure = Object.assign(new Error(), { code, killed: true, signal: "SIGTERM" })
+    if (!grouped) {
+      // taskkill needs a live parent, not a PID that Windows may already have reused.
+      if (shellEnded()) return stopFailed("the shell has already exited")
+      const taskkill = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe")
+      execFile(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: TASKKILL_MS }, (error) => {
+        if (error && !shellEnded()) return stopFailed(error)
+        settle()
+      })
+      return
+    }
+    // With the shell and its group both gone, its number may already be another program's.
+    if (orphaned || (shellEnded() && !groupRemains(pid))) return stopFailed("the shell has already exited, but something it started still holds its output open")
+    stopProcessTree(pid).then(settle, stopFailed)
+  }
+  const cancel = () => { if (!commandsAreLeftRunning()) stop("ABORT_ERR") }
+  const timer = timeout === 0 ? undefined : setTimeout(() => stop("ETIMEDOUT"), timeout)
+  signal.addEventListener("abort", cancel, { once: true })
+  const collect = (stream: NodeJS.ReadableStream | null) => {
+    const chunks: Buffer[] = []
+    let bytes = 0
+    stream?.on("data", (chunk: Buffer) => {
+      if (failure) return
+      const remaining = MAX_BUFFER - bytes
+      chunks.push(chunk.subarray(0, remaining))
+      bytes += chunk.length
+      if (bytes > MAX_BUFFER) stop("ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+    })
+    return () => Buffer.concat(chunks).toString("utf8")
+  }
+  const stdout = collect(child.stdout)
+  const stderr = collect(child.stderr)
+  function closed(code: number | null, exitSignal: NodeJS.Signals | null) {
+    clearTimeout(timer)
+    ended?.()
+    signal.removeEventListener("abort", cancel)
+    if (code !== 0) failure ??= Object.assign(new Error(), { code, signal: exitSignal })
+    finish(failure ?? null, stdout(), stderr())
+  }
+  child.once("close", closed)
+}
+
 /** A failed command as one result: how it ended, then stdout and stderr, each only when it printed something. */
-export function shellFailureText(error: { code?: unknown; signal?: unknown; killed?: boolean }, timeout: number, stdout: string, stderr: string): string {
+export function shellFailureText(error: ShellFailure, timeout: number, stdout: string, stderr: string): string {
   // The code goes on the first line, so it survives when a long failure is cut to fit.
-  const ended = error.killed && error.signal
-    ? withCode(`the command was stopped after ${timeout} ms (${String(error.signal)}); pass a larger timeout_ms or background: true for long work`, "command-timed-out")
-    : typeof error.code === "number" ? withCode(`the command exited with code ${error.code}`, "command-failed") : withCode(`the command could not start: ${String(error.code ?? "unknown error")}`, "command-not-started")
+  let ended: string
+  if (error.stopError) {
+    const why = error.code === "ABORT_ERR" ? "the turn was cancelled" : error.code === "ETIMEDOUT" ? `the command ran past ${timeout} ms` : "the command exceeded the output buffer"
+    ended = withCode(`${why}, but could not stop the command: ${error.stopError}; check whether it is still running`, "command-failed")
+  } else if (error.code === "ABORT_ERR") {
+    ended = withCode(error.killed ? "the command was stopped because the turn was cancelled" : "the command did not start because the turn was cancelled", "command-cancelled")
+  } else if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+    ended = withCode("the command exceeded the output buffer; narrow its output before running it again", "command-failed")
+  } else if (error.killed && error.signal) {
+    ended = withCode(`the command was stopped after ${timeout} ms (${String(error.signal)}); pass a larger timeout_ms or background: true for long work`, "command-timed-out")
+  } else {
+    ended = typeof error.code === "number" ? withCode(`the command exited with code ${error.code}`, "command-failed") : withCode(`the command could not start: ${String(error.code ?? "unknown error")}`, "command-not-started")
+  }
   const parts = [ended]
   if (stdout.trim()) parts.push(`stdout:\n${stdout.trimEnd()}`)
   if (stderr.trim()) parts.push(`stderr:\n${stderr.trimEnd()}`)
@@ -38,6 +135,7 @@ export function shellFailureText(error: { code?: unknown; signal?: unknown; kill
   return parts.join("\n")
 }
 
+/** Keep the tail and save the whole output under the home's state/tool-output folder when cut. */
 function tailWithNotice(output: string, home: string): string {
   const body = output.endsWith("\n") ? output.slice(0, -1) : output
   const lines = body.split("\n")
@@ -80,7 +178,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
             },
             background: {
               type: "boolean",
-              description: "Run in background and return immediately with a process ID. Records belong to the initiating agent and live only in process memory. Use separately authorized shell_status/shell_tail calls to monitor. Revocation does not kill a started process; runtime restart loses its record.",
+              description: "Run in background and return immediately with a process ID. Cancelling the turn stops foreground commands only. Records belong to the initiating agent and live only in process memory. Use separately authorized shell_status/shell_tail calls to monitor. Revocation does not kill a started process; runtime restart loses its record.",
             },
           },
           required: ["command"],
@@ -145,7 +243,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
       const timeout = Math.min(baseTimeout, MAX_TIMEOUT)
       const home = shellHome(ctx)
       const raw = await new Promise<string>((resolve, reject) => {
-        const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, maxBuffer: MAX_BUFFER }, (error, stdout, stderr) => {
+        const finish: ShellCallback = (error, stdout, stderr) => {
           if (error) {
             // A failing command's output gets the same tail cap and saved file, and the agent sees all of it: how it ended,
             // what it printed and what it complained about. Node's own message keeps only stderr.
@@ -156,7 +254,9 @@ export const shellToolDefinitions: ToolDefinition[] = [
             reject(Object.assign(error, { stdout: out, stderr: err }))
           }
           else resolve(stdout)
-        })
+        }
+        if (ctx?.signal) return runTurnCommand(a.command, runIn ?? home, timeout, ctx.signal, finish)
+        const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, maxBuffer: MAX_BUFFER }, finish)
         child.stdin?.end()
       })
 
@@ -167,8 +267,9 @@ export const shellToolDefinitions: ToolDefinition[] = [
       return output
     },
     summaryKeys: ["command"],
-    ax: { id: "tool:shell", eager: true, group: "turn-shell", when: "Pick this to run a program or script in your home; for plain file reads and searches, read_file, grep and glob are safer.", effect: "consequential", approvalSource: "https://github.com/ourostack/ouroboros/pull/894", confirm: "Approve shell with exact arguments <the call's arguments as JSON>?", errors: [
-      { code: "command-failed", means: "The command ran and exited non-zero; its stdout and stderr follow the first line.", fix: "Read stderr, fix the command or its input, and run it again." },
+    ax: { id: "tool:shell", eager: true, group: "turn-shell", when: "Pick this to run a program or script in your home; for plain file reads and searches, read_file, grep and glob are safer.", effect: "consequential", approvalSource: "https://github.com/ourostack/ouroboros/pull/894", confirm: "Run this command? <arguments>", errors: [
+      { code: "command-failed", means: "The command failed, printed too much, or could not be stopped; its stdout and stderr follow the first line.", fix: "Read the failure and check whether the command is still running before retrying." },
+      { code: "command-cancelled", means: "The turn was cancelled before the command could start or finish.", fix: "Check for partial changes before running it again, and only retry if the person still wants it." },
       { code: "command-timed-out", means: "The command ran past its timeout and was stopped; whatever it printed follows.", fix: "Run it again with a larger timeout_ms, at most 600000, or with background: true and watch it with shell_status." },
       { code: "not-found", means: "cwd names no folder; the result gives the absolute path tried.", fix: "Pass cwd as a folder that exists, relative to your home or absolute." },
       { code: "command-not-started", means: "The shell couldn't start the command at all, so nothing ran.", fix: "Check the program's name and that it is installed, then run it again." },

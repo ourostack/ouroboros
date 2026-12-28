@@ -289,8 +289,10 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
 
     // Offline, it says what it could not get.
     let online = std::mem::replace(&mut w.model.url, "file:///nowhere/model".into());
-    assert!(!w.ready());
+    assert!(!w.ready() && !w.begun());
+    assert_eq!(w.waiting_for_model(), Some(Waiting::NotStarted));
     let err = w.set_up().unwrap_err();
+    assert!(w.begun(), "the next start tries again");
     assert!(
         err.starts_with("could not download ggml-large-v3-turbo-q5_0.bin: curl: "),
         "{err}"
@@ -298,9 +300,11 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     w.model.url = online;
 
     // A download that was cut off goes on from where it stopped.
+    std::fs::remove_file(models.join("ggml-large-v3-turbo-q5_0.why")).unwrap();
     std::fs::write(models.join(format!("{}.part", w.model.sha256)), "a mo").unwrap();
+    assert!(w.begun());
     w.set_up().unwrap();
-    assert!(w.ready());
+    assert!(w.ready() && !w.begun());
     assert_eq!(w.transcribe(&rig.audio).unwrap(), "hello");
     let kept = models.join("ggml-large-v3-turbo-q5_0.bin");
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a model");

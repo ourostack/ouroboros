@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// Where downloads go: outside every bundle, for all the agents on this computer.
-pub(crate) fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".ouro-cli/tools"))
 }
 
@@ -103,6 +103,13 @@ impl Tools {
         self.can_get(name).then(|| build.waiting(&to))
     }
 
+    /// [`Download::begun`], for the program `name`.
+    pub fn begun(&self, name: &str) -> bool {
+        (self.builds.iter().find(|(built, _)| *built == name))
+            .zip(self.dirs.last())
+            .is_some_and(|((_, build), dir)| build.begun(&dir.join(name)))
+    }
+
     /// Downloads `name` if this computer lacks it.
     pub fn get(&self, name: &str) -> Result<(), String> {
         match (self.builds.iter().find(|(built, _)| *built == name)).zip(self.dirs.last()) {
@@ -176,6 +183,11 @@ impl Download {
         }
     }
 
+    /// Whether a try for `to` was cut off or failed, so there is something to go on with.
+    pub fn begun(&self, to: &Path) -> bool {
+        !to.is_file() && (self.part(to).exists() || why_file(to).exists())
+    }
+
     fn part(&self, to: &Path) -> PathBuf {
         to.with_file_name(format!("{}.part", self.sha256))
     }
@@ -234,7 +246,11 @@ impl Download {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
         }
-        std::fs::rename(&part, to).map_err(|e| fail(e.to_string()))
+        // Another agent's daemon may have finished the same file and named it first.
+        std::fs::rename(&part, to).or_else(|e| match to.is_file() {
+            true => Ok(()),
+            false => Err(fail(e.to_string())),
+        })
     }
 
     /// Downloads an archive and puts the one folder in it at `to`, whole or not at all.

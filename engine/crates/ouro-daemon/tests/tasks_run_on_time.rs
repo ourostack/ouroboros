@@ -47,6 +47,12 @@ fn make_bundle(dir: &Path, extra_agent: Value) -> PathBuf {
     write_file(&root, ".gitignore", "state/\n");
     write_file(&root, "agent.json", &cfg.to_string());
     write_file(&root, "psyche/SOUL.md", "Keep promises.");
+    // Only the test's own tasks run.
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+    );
     write_file(
         &root,
         "friends/friend-sam.json",
@@ -68,6 +74,7 @@ fn open(root: &Path, now_ms: u64) -> (Arc<ManualClock>, Arc<Daemon>) {
             .unwrap()
             .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
     );
+    daemon.capture_test_telemetry();
     (clock, daemon)
 }
 

@@ -1894,7 +1894,10 @@ describe("daemon CLI default dependency branches", () => {
       getAgentDaemonLoggingConfigPath: () => "/tmp/AgentBundles/slugger.ouro/state/daemon/logging.json",
     }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
-    vi.doMock("fs", () => ({ readdirSync: vi.fn(() => []), readFileSync: vi.fn(), existsSync: vi.fn(() => false), unlinkSync: vi.fn() }))
+    vi.doMock("fs", () => ({
+      readdirSync: vi.fn(() => []), readFileSync: vi.fn(), existsSync: vi.fn(() => false), unlinkSync: vi.fn(),
+      readlinkSync: vi.fn(() => { throw Object.assign(new Error("no CurrentVersion link"), { code: "ENOENT" }) }),
+    }))
 
     const { createDefaultOuroCliDeps, runOuroCli } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps("/tmp/daemon.sock")
@@ -2262,6 +2265,7 @@ describe("daemon CLI default dependency branches", () => {
     const question = vi.fn(async () => "  yes  ")
     const close = vi.fn()
     const createInterface = vi.fn(() => ({
+      once: vi.fn(),
       question,
       close,
     }))
@@ -2304,6 +2308,7 @@ describe("daemon CLI default dependency branches", () => {
     let iface!: {
       question: ReturnType<typeof vi.fn>
       close: ReturnType<typeof vi.fn>
+      once: ReturnType<typeof vi.fn>
       _writeToOutput: (text: string) => void
     }
     const question = vi.fn((prompt: string, callback: (answer: string) => void) => {
@@ -2315,6 +2320,7 @@ describe("daemon CLI default dependency branches", () => {
     })
     const createInterface = vi.fn(() => {
       iface = {
+        once: vi.fn(),
         question,
         close,
         _writeToOutput: originalWriteToOutput,
@@ -2361,6 +2367,7 @@ describe("daemon CLI default dependency branches", () => {
     })
     const close = vi.fn()
     const createInterface = vi.fn(() => ({
+      once: vi.fn(),
       question,
       close,
     }))

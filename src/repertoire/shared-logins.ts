@@ -14,7 +14,7 @@
 
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
-import { NativeNoFido2Error, NativeVaultReader, type NativeCollection, type NativeFido2Credential, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
+import { NativeNoFido2Error, NativeVaultReader, NativeVaultTooLongError, bytesThatFit, type NativeCollection, type NativeFido2Credential, type NativeMember, type NativeVaultItem, type NativeVaultReaderDeps } from "./bitwarden-native"
 import { getCredentialStore, givenWebsite, websiteUrl } from "./credential-access"
 
 /** Bitwarden's US cloud, where agents' accounts live; its /identity and /api paths serve the reader. */
@@ -210,6 +210,29 @@ function titleOf(host: string): string {
   return /^\d/.test(word) ? host : word.charAt(0).toUpperCase() + word.slice(1)
 }
 
+/** 10,000 characters: Bitwarden's server as read 2026-12-27, the most it takes for an item's notes once encrypted, a secure note's included; documented in bitwarden/server's CipherRequestModel.cs */
+const NOTES_LIMIT = 10_000
+
+/** What was too long to share, and how to keep it with the agent's people anyway. */
+function tooLongToShare(error: NativeVaultTooLongError, agentName: string, item: string): string {
+  const said = `${error.message} Nothing was changed in Bitwarden.`
+  if (!error.secret) return `${said} Shorten it in ${agentName}'s vault, then share it again.`
+  const note = bytesThatFit(NOTES_LIMIT)
+  // A new item, because `vault item set` replaces everything an item held. Its prompt takes one line a field.
+  const parts = `'parts/${item.replaceAll("'", "'\\''")}'`
+  const fields = Array.from({ length: Math.ceil(error.bytes / error.fits) }, (_, index) => `--secret-field password${index === 0 ? "" : `-part-${index + 1}`}`)
+  return [
+    said,
+    "If the secret has a shorter form, store that instead and share it again.",
+    ...(error.oneLine ? [
+      `Or give it to people in ${fields.length} parts, in an item of its own; the first command asks for each part:`,
+      `ouro vault item set --agent ${agentName} --item ${parts} ${fields.join(" ")}`,
+      `ouro vault share --agent ${agentName} --item ${parts}`,
+    ] : []),
+    ...(error.bytes <= note ? [`Or a person can paste it into a secure note in Bitwarden, which holds up to ${note} bytes.`] : []),
+  ].join("\n")
+}
+
 /**
  * Copies an item of the agent's own vault to the collection it shares with its people, as a login their
  * password manager offers on its website. A copy already there with the same values is left alone; one
@@ -243,6 +266,7 @@ export async function shareSecret(agentName: string, item: string, deps?: Native
   const outcome = before.length === 0 ? "added" : same(before[0]!) ? "unchanged" : "updated"
   if (outcome !== "unchanged") {
     await reader.saveLogin({ name, ...login, fields, ...(uri && !held ? { uri } : {}) }, before[0]?.id, target)
+      .catch((error: unknown) => { throw error instanceof NativeVaultTooLongError ? new Error(tooLongToShare(error, agentName, item)) : error })
     const after = await copies()
     if (after.length !== 1 || !same(after[0]!)) throw new Error(`"${name}" was sent to "${target.organization}", but reading it back did not give the same values. Share it again.`)
   }

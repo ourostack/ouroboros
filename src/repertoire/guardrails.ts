@@ -304,42 +304,121 @@ function holdsAgentFolder(dir: string, agentRoot: string): boolean {
   return [dir, canonicalize(dir)].some((target) => roots.some((root) => root === target || root.startsWith(`${target === path.sep ? "" : target}${path.sep}`)))
 }
 
+/** A substitution, a variable or an extended glob: the shell can join a glob to more text than the word the guard sees. */
+const GLOB_MAY_GROW = /[`$]|[@?*+!]\(/
+
 /**
- * Whether the command names the agent's own friends store: as a path through it, as a glob that could land in it, or as the home
- * that holds it given to a program that changes whole folders (`find . -delete`, `xargs sed -i`). A path whose landing place
+ * Whether a glob that starts in the agent's home could match a way into `folder`: the folder, a link to it or a link to the home.
+ * `d[sonarr]`, left over from quoted code, can't, and `fri*` can. This asks what the glob matches and never whether the shell
+ * would expand it, because no reading of the text answers that safely. A `[…]` counts as any character, and a `*` or `?` that
+ * could mean more than it says (git's crosses folders) counts as matching. In a program (`isShell` false) nothing joins or expands
+ * it, a `{…}` is a value put into text, so it counts as any text, and a `.` may be a regular expression's, so it counts as any character.
+ */
+function globCouldMatch(word: string, home: string, folder: "psyche" | "friends", command: string, program: string, isShell = true): boolean {
+  const parts = word.split("/")
+  const rest = parts.slice(parts.findIndex((part) => SHELL_GLOB.test(part)))
+  if (isShell && /[*?]/.test(word) && (program === "git" || GLOB_MAY_GROW.test(command))) return true
+  if (rest.includes("..") || (isShell && (word.includes("{") || word.split("[").length !== word.split("]").length))) return true
+  const pattern = new RegExp(`^${rest[0]!.replace(/\{[^}]*\}?|\[[^\]]*\]?|[*?.+}]/g, (piece) => piece === "*" || /^[{}]/.test(piece) ? ".*" : (isShell && piece === ".") || piece === "+" ? `\\${piece}` : ".")}$`, "i")
+  return fs.readdirSync(home).some((name) => pattern.test(name) && (insideAgentFolder(path.join(home, name), home, folder) || holdsAgentFolder(path.join(home, name), home)))
+}
+
+/** A stretch of shell with nothing in it that could open a comment, a here-document or a substitution, or match a file, and only simple quoted text. */
+const PLAIN_SHELL = String.raw`(?:[\w./~:=,@%+-]|[ \t]|>|>&|&&|;|\n|\||'[\w ./~:=,@%+&?()#-]*'|"[\w ./~:=,@%+&?()#-]*")*`
+/** Where a command's name stands: at the start or after a separator, so `sort jq '…'` hands no program to jq. */
+const COMMAND_STARTS = String.raw`(?:${PLAIN_SHELL}(?:&&|[;\n|])[ \t]*)?`
+const ONLY_PLAIN_SHELL = new RegExp(`^${PLAIN_SHELL}$`)
+/** Python, Node or jq given its program as text, or that program written to a file of its own kind. */
+const CODE_HEREDOC = new RegExp(String.raw`^(${COMMAND_STARTS}(?:(?:python3?|node)(?:[ \t]+[\w./~-]+)*|cat[ \t]*>[ \t]*[\w./~-]+\.(?:py|js|cjs|mjs|ts)))[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n(?:([\s\S]*?)\n)??\3(?=\n|$)`)
+const CODE_ARGUMENT = new RegExp(String.raw`^(${COMMAND_STARTS}(?:python3?[ \t]+-c|node[ \t]+(?:-e|--eval)|jq(?:[ \t]+-\w+)*))[ \t]+(?:'([^']*)'|"([^"\\$` + "`" + String.raw`!]*)")(?=[\s;|&]|$)`)
+/** What turns text in a program into file patterns or shell commands. */
+const CODE_USES_PATTERNS = /glob|fnmatch|system|popen|spawn|exec|subprocess|child_process|eval|shell|webbrowser|ctypes|runpy/i
+/** What may stand beside a program that is read as code: none of these runs its input or its arguments, or removes a file. */
+const BESIDE_PROGRAMS = new Set(["python", "python3", "node", "cd", "cat", "echo", "ls", "head", "tail", "grep", "wc", "sort", "uniq", "cut", "jq", "curl", "date", "sleep", "true"])
+
+/** Options that make a BESIDE_PROGRAMS command run a command itself, or read its addresses and options from a file. */
+const RUNS_BY_OPTION = /\s(?:--(?:ru|co(?![lu]))|-[^-\s]\S*K|-K)/
+/** Up to three marks alone (`*`, `??`, `***`) are an operator or a mask in a program; anything longer may be a name to match. */
+const isOperatorOrMask = (word: string) => /^[*?]{1,3}$/.test(word)
+
+/** A program handed to Python, Node or jq, and the shell that ran before it. */
+interface HandedProgram { before: string; text: string }
+
+/**
+ * The command without the programs it hands to Python, Node or jq, and those programs. The shell expands nothing inside a here-document
+ * whose end marker is quoted or inside a quoted argument, so `a ?? b` and `'***'` there are code and never file patterns. It holds
+ * only when the shell can read the command one way and nothing in it can run a program's text or output as shell: what is left has to
+ * be plain, and every command in it one of BESIDE_PROGRAMS. Otherwise the whole command stays shell text, as it was.
+ */
+function withoutPrograms(command: string): { shell: string; programs: HandedProgram[] } {
+  const programs: HandedProgram[] = []
+  let shell = command
+  for (;;) {
+    const heredoc = CODE_HEREDOC.exec(shell)
+    const argument = heredoc ? null : CODE_ARGUMENT.exec(shell)
+    const found = heredoc ?? argument
+    if (!found) break
+    const program = heredoc ? heredoc[4] ?? "" : argument![2] ?? argument![3]!
+    // Python's f"…" and r'…' name what is inside the quotes, without the letter before them.
+    programs.push({ before: found[1]!, text: program.replace(/\b[bfru]{1,2}(?=['"])/gi, "") })
+    shell = `${found[1]!}${shell.slice(found[0].length)}`
+  }
+  const read = ONLY_PLAIN_SHELL.test(shell) && !RUNS_BY_OPTION.test(shell.replace(/['"]/g, ""))
+    && !programs.some(({ text }) => CODE_USES_PATTERNS.test(text))
+    && shell.split(/&&|[;\n|]/).every((part) => !part.trim() || BESIDE_PROGRAMS.has(part.trim().split(/[ \t]+/)[0]!))
+  return read ? { shell, programs } : { shell: command, programs: [] }
+}
+
+/** What in a command reaches the friends store: the word, or null when its landing place can't be read, and how it gets there. */
+interface StoreReach { word: string | null; how: string }
+
+/**
+ * How the command names the agent's own friends store, or null: as a path through it, as a glob that could land in it, or as the
+ * home that holds it given to a program that changes whole folders (`find . -delete`, `xargs sed -i`). A path whose landing place
  * can't be read counts as naming it. The bare word is also an English one ("my friends are kind"), so echo and printf's words
  * and a git message name it only as a path.
  */
-function shellNamesFriendsStore(command: string, agentRoot: string): boolean {
+function shellReachesFriendsStore(command: string, agentRoot: string): StoreReach | null {
+  const { shell, programs } = withoutPrograms(command)
+  // A program still reaches the store by naming a path into it, from the agent's home or wherever the command had moved to by then.
+  const moves = (before: string) => before.split(PSYCHE_SHELL_SEPARATORS).filter((segment) => programOf(shellWordsLoosely(segment)) === "cd").join("\n")
+  return wordsReachFriendsStore(shell, agentRoot, true)
+    ?? programs.map(({ before, text }) => wordsReachFriendsStore(`${moves(before)}\n${text}`, agentRoot, false)).find((reach) => reach !== null) ?? null
+}
+
+/** `isShell` says that the text is shell, where every glob is a file pattern; in a program an operator or a mask isn't one. */
+function wordsReachFriendsStore(command: string, agentRoot: string, isShell: boolean): StoreReach | null {
   const folder = "friends"
   const segments = command.split(PSYCHE_SHELL_SEPARATORS).map(shellWordsLoosely)
   const piped = segments.some((words) => programOf(words) === "xargs")
   // Relative words start where the command is: the agent's home, then wherever a cd moved it.
   let base = agentRoot
-  return segments.some((words) => {
+  for (const words of segments) {
     const program = programOf(words)
     const prose = program === "echo" || program === "printf"
     const wholeFolders = piped || SHELL_RECURSIVE_WRITERS.has(program)
-    const named = words.some((raw, index) => {
-      if (program === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")) return false
+    for (const [index, raw] of words.entries()) {
+      if (program === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")) continue
       const word = shellHomeExpanded(raw)
       try {
-        if (!prose && isShellGlob(word)) {
+        if (!prose && isShellGlob(word) && (isShell || !isOperatorOrMask(word))) {
           // The folder the glob starts in, before its first wildcard segment.
           const parts = word.split("/")
           const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")
           const start = path.resolve(base, word.startsWith("/") && literal === "" ? "/" : literal || ".")
-          if (holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return true
+          const inHome = canonicalize(start) === canonicalize(path.resolve(agentRoot))
+          if (inHome ? globCouldMatch(word, agentRoot, folder, command, program, isShell) : holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return { word, how: "is a pattern that could match it" }
         }
-        if (wholeFolders && index > 0 && !raw.startsWith("-") && holdsAgentFolder(path.resolve(base, word), agentRoot)) return true
-        return [...shellFolderCandidates(word, folder)].some((candidate) => (!prose || candidate.includes("/")) && insideAgentFolder(path.resolve(base, candidate), agentRoot, folder))
+        if (wholeFolders && index > 0 && !raw.startsWith("-") && holdsAgentFolder(path.resolve(base, word), agentRoot)) return { word, how: "is a folder that holds it" }
+        const inside = [...shellFolderCandidates(word, folder)].find((candidate) => (!prose || candidate.includes("/")) && insideAgentFolder(path.resolve(base, candidate), agentRoot, folder))
+        if (inside !== undefined) return { word: inside, how: "leads into it" }
       } catch {
-        return true
+        return { word: null, how: "a path in it leads somewhere I can't check" }
       }
-    })
+    }
     if (program === "cd" && words[1] !== undefined) base = path.resolve(base, shellHomeExpanded(words[1]))
-    return named
-  })
+  }
+  return null
 }
 
 /** The program a simple command runs: its first word after any leading assignments, without its folder. */
@@ -351,9 +430,11 @@ function programOf(words: readonly string[]): string {
 function shellStoreRefusal(command: string, context: GuardContext): string | null {
   const agentRoot = context.agentRoot
   if (!agentRoot) return null
-  if (!fs.existsSync(path.join(agentRoot, "friends")) || !shellNamesFriendsStore(command, agentRoot) || shellCommandOnlyReads(command)) return null
+  if (!fs.existsSync(path.join(agentRoot, "friends")) || shellCommandOnlyReads(command)) return null
+  const reach = shellReachesFriendsStore(command, agentRoot)
+  if (!reach) return null
   emitNervesEvent({ component: "repertoire", event: "repertoire.store_shell_refused", message: "refused a shell command that could write the friends store", meta: { channel: context.channel ?? null } })
-  return REASONS.protectedPath
+  return `that command wasn't run: ${reach.word === null ? "" : `\`${reach.word}\` `}${reach.how}, and my friends store (${path.join(agentRoot, "friends")}) is protected — i can read it but not modify it.`
 }
 
 /** A turn that carries a person who is not family: TACIT is read-only to it. */
@@ -493,6 +574,7 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   "friction add": "friend",
   "db compact": "friend",
   "migrate-arc": "friend",
+  "mcp updates": "friend",
   "connect-messages": "friend",
 }
 
@@ -694,9 +776,8 @@ function opaqueAnsiShellAtoms(command: string): AnsiShellAtom[] {
   return atoms
 }
 
-function shellContainsAmbiguousAnsiMailCacheSync(command: string): boolean {
+function shellContainsAmbiguousAnsiCommand(command: string, expected: readonly string[]): boolean {
   if (!command.includes("$'")) return false
-  const expected = ["ouro", "mail", "sync-cache"]
   let states = new Set(["0:0"])
 
   const crossTokenBoundary = (current: ReadonlySet<string>): { matched: boolean; states: Set<string> } => {
@@ -839,15 +920,18 @@ function shellAssignmentPosition(command: string, index: number): boolean {
   return previous < 0 || /[;&|()\n]/.test(command[previous]!)
 }
 
-function parseShellWords(value: string): string[] | undefined {
+function literalShellTokens(value: string) {
   if (hasUnescapedShellSubstitution(value) || /(^|[^\\])\$(?!['"])/.test(value)) return undefined
   try {
-    const entries = parseShell(value)
-    if (entries.some((entry) => typeof entry !== "string")) return undefined
-    return entries as string[]
+    return parseShell(value)
   } catch {
     return undefined
   }
+}
+
+function parseShellWords(value: string): string[] | undefined {
+  const entries = literalShellTokens(value)
+  return entries?.every(entry => typeof entry === "string") ? entries : undefined
 }
 
 function shellAssignmentPersists(command: string, endIndex: number): boolean {
@@ -1319,14 +1403,42 @@ function shellCommandsContainMailCacheSync(
   return false
 }
 
-function shellContainsMailCacheSync(command: string): boolean {
-  const executableCommand = executableShellView(command)
-  if (shellContainsAmbiguousAnsiMailCacheSync(executableCommand)) return true
-  return shellCommandsContainMailCacheSync(executableCommand)
+// v2's shell keeps the same rule and lists, with their reasons, in engine/crates/ouro-hands/src/vault_pipe.rs.
+const VAULT_ITEM_GET = /\bvault\s+(?:-.*\s)?item\s+(?:-.*\s)?get\b/
+const ONLY_MENTION = new Set(["grep", "egrep", "rg", "git", "gh"])
+const SHOWS = new Set("awk base bat cat column cut dd echo egrep expand fmt fold gawk grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd yq ! builtin busybox caffeinate command doas env eval exec nice nohup script setsid source stdbuf sudo time timeout uv uvx xargs".split(" "))
+const TAKES_SCRIPT = new Set("bash bun dash deno fish ksh node osascript perl php python ruby sh zsh".split(" "))
+
+function readsVaultItem(command: string): boolean {
+  return command.replace(/['"\\]/g, "").split(/[;&|\n`]|[$<>]\(/)
+    .some(part => VAULT_ITEM_GET.test(part) && !ONLY_MENTION.has(path.posix.basename(part.trim().split(/\s+/)[0]!)))
 }
 
-function mailCacheSyncShellGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
-  if (toolName !== "shell" || !shellContainsMailCacheSync(args.command ?? "")) return allow
+function privateCommandGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
+  if (toolName !== "shell") return allow
+  const command = args.command ?? ""
+  const executable = executableShellView(command)
+  // The shell captures stdout for the conversation. Its capture pipe is not a recipient for a vault value.
+  // A shell joins continued lines before it reads a word, but not after a comment, so both readings count.
+  const joined = command.replace(/\\\r?\n/g, "")
+  if (readsVaultItem(executable) || readsVaultItem(executableShellView(joined)) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
+    const words = literalShellTokens(normalizeShellNewlines(joined)) ?? []
+    if (words[0] === "ouro" && words.every(word => typeof word === "string") && (words[1] === "help" || words.includes("--help") || words.includes("-h"))) return allow
+    if (context.trustLevel !== "family" || !context.agentRoot) return deny("piping a vault item requires family trust in the owning agent's chat.")
+    const pipe = words.findIndex(word => typeof word !== "string" && "op" in word && word.op === "|")
+    const owner = words.indexOf("--agent")
+    const consumer = words.slice(pipe + 1).map(String)
+    const program = path.posix.basename(consumer[0] ?? "").replace(/[\d.]+$/, "")
+    const script = consumer[1] !== undefined && !consumer[1].startsWith("-") && (!consumer[1].startsWith("/") || path.posix.extname(consumer[1]) !== "")
+    const agent = path.basename(context.agentRoot, ".ouro")
+    if (pipe < 0 || pipe === words.length - 1 || owner < 0 || owner >= pipe || words[owner + 1] !== agent
+      || words.some((word, index) => index !== pipe && typeof word !== "string")
+      || words.slice(0, 4).join(" ") !== "ouro vault item get" || words.lastIndexOf("--agent", pipe) !== owner
+      || !program || program.includes("=") || SHOWS.has(program) || (TAKES_SCRIPT.has(program) && !script) || VAULT_ITEM_GET.test(consumer.join(" "))) {
+      return deny("pipe only your own vault item directly into the command that uses it, not one that shows it: ouro vault item get --agent <your-name> --item <path> | your-command.")
+    }
+  }
+  if (!shellContainsAmbiguousAnsiCommand(executable, ["ouro", "mail", "sync-cache"]) && !shellCommandsContainMailCacheSync(executable)) return allow
   if (context.trustLevel === undefined || context.trustLevel === "family") return allow
   return deny("hosted mail cache convergence requires family trust.")
 }
@@ -1386,8 +1498,8 @@ function checkTrustLevelGuardrails(toolName: string, args: Record<string, string
   if (toolName === "shell" && (args.command ?? "").includes("shared-login") && context.trustLevel !== "family") {
     return deny("logins people share with the agent require family trust.")
   }
-  const cacheSyncResult = mailCacheSyncShellGuardrail(toolName, args, context)
-  if (!cacheSyncResult.allowed) return cacheSyncResult
+  const privateCommand = privateCommandGuardrail(toolName, args, context)
+  if (!privateCommand.allowed) return privateCommand
 
   const mailResult = mailTrustGuardrail(toolName, context)
   if (!mailResult.allowed) return mailResult

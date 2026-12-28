@@ -32,6 +32,17 @@ pub const PROMISE_KINDS: [&str; 2] = [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER];
 /// every turn's now board until it is closed, so it needs no date.
 pub const ASKED: &str = "asked";
 
+/// Only an explicit line in a work brief identifies a step. A card, a mention in
+/// prose, and even the exact words of a step can all belong to several asks.
+pub(crate) fn step_refs(brief: &str) -> impl Iterator<Item = &str> {
+    brief.lines().filter_map(|line| {
+        let key = line.trim().strip_prefix("Promise-Step: ")?;
+        let (id, number) = key.rsplit_once('#')?;
+        (!id.is_empty() && !id.contains(char::is_whitespace) && number.parse::<usize>().is_ok())
+            .then_some(key)
+    })
+}
+
 /// When a promise is due: its own due time, else [`DEFAULT_DUE_MS`] after `changed_ms`, its own
 /// time. `None` when it has neither.
 pub fn due_ms(due: Option<u64>, changed_ms: Option<u64>) -> Option<u64> {
@@ -54,6 +65,14 @@ pub(crate) fn close_obligation(
     if let Some(note) = note {
         obj.insert("latestNote".into(), json!(note));
     }
+}
+
+/// A delivery for the whole ask is not proof of any individual step.
+pub(crate) fn unfinished_ask(body: &Value) -> bool {
+    body["status"] == ASKED
+        && body["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| s["done"].is_null()))
 }
 
 /// The steps of a promise that are not done.
@@ -198,12 +217,17 @@ pub struct Swept {
     pub folded: usize,
     /// Why those could not be moved. Nothing shows them until a later sweep moves them.
     pub fold_error: Option<String>,
+    /// Old care records moved into the agent's page, `cares.md`.
+    pub cares_moved: usize,
+    /// Why those could not all be moved. A later sweep tries again.
+    pub cares_error: Option<String>,
 }
 
 /// Closes the promises in `arc` whose [`Keeper`] has told them, with a diary line under
 /// `bundle_root` for each, and deletes the ones closed more than 30 days ago, as of `now_ms`.
-/// Intentions and commitments from older builds become promises first. A record that changed
-/// meanwhile, or a kind that cannot be read, is left for the next sweep.
+/// Intentions and commitments from older builds become promises first, and care records become
+/// lines of `cares.md`. A record that changed meanwhile, or a kind that cannot be read, is left for
+/// the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     let now = format_iso8601_utc(now_ms);
     let mut swept = Swept::default();
@@ -211,6 +235,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
         Ok(folded) => swept.folded = folded,
         Err(e) => swept.fold_error = Some(e.to_string()),
     }
+    (swept.cares_moved, swept.cares_error) = super::cares::move_to_page(arc, bundle_root, &now);
     for kind in PROMISE_KINDS {
         for record in arc.list(kind).unwrap_or_default() {
             if lifecycle_open(kind, &record.body) != Some(true) {
@@ -245,6 +270,9 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 continue;
             }
             let mut body = record.body;
+            if unfinished_ask(&body) {
+                continue;
+            }
             let Some(Keeper::Told(evidence)) = body["keptBy"]
                 .as_str()
                 .map(|by| keeper(arc, bundle_root, by))

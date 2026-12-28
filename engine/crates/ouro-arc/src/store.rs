@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How long every SQLite connection waits on lock contention before giving up.
@@ -330,6 +330,7 @@ impl<'a> Tx<'a> {
             if let Some(ended) = retired {
                 self.keep_ending(&ended)?;
             }
+            self.forget_record_source(kind, id)?;
             return Ok(());
         }
         match self.get_raw(&t, id)? {
@@ -494,7 +495,7 @@ impl std::fmt::Debug for ArcStore {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenPhase {
     Connect,
     Synchronous,
@@ -508,7 +509,61 @@ pub(crate) enum OpenPhase {
     ColumnCheck(usize),
     ColumnAdd(usize),
     VersionUpdate(usize),
+    InboundChatIndex,
+    InboundActivityIndex,
+    DaemonEvents,
     Commit(u32),
+}
+
+#[derive(Default)]
+pub(crate) struct MigrationTiming {
+    holds: u32,
+    begin: Duration,
+    longest: Duration,
+    committed: bool,
+    steps: Vec<(OpenPhase, Duration)>,
+}
+
+impl MigrationTiming {
+    pub(crate) fn record(
+        &mut self,
+        begin: Duration,
+        held: Duration,
+        committed: bool,
+        steps: Vec<(OpenPhase, Duration)>,
+    ) {
+        // Bound the report by one schema migration, not the number of busy passes.
+        self.holds += 1;
+        if held >= self.longest {
+            self.begin = begin;
+            self.longest = held;
+            self.committed = committed;
+            self.steps = steps;
+        }
+    }
+
+    fn report(&self) -> String {
+        if self.holds == 0 {
+            return "migration_write_locks=0".into();
+        }
+        let steps = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(idx, (phase, start))| {
+                let end = self.steps.get(idx + 1).map_or(self.longest, |s| s.1);
+                format!("{phase:?}={}", end.saturating_sub(*start).as_micros())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "migration_write_locks={}, begin_us={}, longest_held_us={}, committed={}, steps_us=[{steps}]",
+            self.holds,
+            self.begin.as_micros(),
+            self.longest.as_micros(),
+            self.committed,
+        )
+    }
 }
 
 struct OpenWait {
@@ -631,13 +686,28 @@ impl ArcStore {
     /// Like [`Self::open`], reporting setup context once only if a lock prevents opening.
     #[doc(hidden)]
     pub fn open_with_busy_report(path: &Path, report: impl FnMut(String)) -> Result<Self> {
-        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report)
+        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None)
+    }
+
+    /// The concurrent first-open test needs the successful writer's context too.
+    #[doc(hidden)]
+    pub fn open_with_setup_report(path: &Path) -> (Result<Self>, String) {
+        let mut timing = MigrationTiming::default();
+        let mut busy = String::new();
+        let result = Self::open_with_budget(
+            path,
+            SQLITE_BUSY_TIMEOUT,
+            |detail| busy = format!("{detail}, "),
+            Some(&mut timing),
+        );
+        (result, format!("{busy}{}", timing.report()))
     }
 
     fn open_with_budget(
         path: &Path,
         budget: Duration,
         mut report: impl FnMut(String),
+        mut timing: Option<&mut MigrationTiming>,
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
@@ -650,7 +720,9 @@ impl ArcStore {
             .retry(|_| Connection::open(path).map_err(ArcError::from))
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
-        retry_on_busy(&mut conn, &mut wait, report, schema::migrate)?;
+        retry_on_busy(&mut conn, &mut wait, report, |conn, phase| {
+            schema::migrate_with_timing(conn, phase, timing.as_deref_mut())
+        })?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self::connected(path, conn))
     }
@@ -708,6 +780,15 @@ impl ArcStore {
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection, or `None` while anyone has it, this thread's own transaction included.
+    pub(crate) fn try_lock_conn(&self) -> Option<MutexGuard<'_, Connection>> {
+        match self.conn.try_lock() {
+            Ok(conn) => Some(conn),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -1150,6 +1231,60 @@ mod tests {
     }
 
     #[test]
+    fn setup_report_keeps_the_longest_hold_and_excludes_acquisition_time() {
+        let mut timing = MigrationTiming::default();
+        timing.record(
+            Duration::from_micros(800),
+            Duration::from_micros(90),
+            false,
+            vec![
+                (OpenPhase::VersionReread, Duration::ZERO),
+                (OpenPhase::Commit(7), Duration::from_micros(10)),
+            ],
+        );
+        timing.record(
+            Duration::ZERO,
+            Duration::from_micros(20),
+            true,
+            vec![(OpenPhase::VersionReread, Duration::ZERO)],
+        );
+        assert_eq!(
+            timing.report(),
+            "migration_write_locks=2, begin_us=800, longest_held_us=90, committed=false, steps_us=[VersionReread=10, Commit(7)=80]"
+        );
+    }
+
+    #[test]
+    fn setup_report_distinguishes_the_fresh_writer_from_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-name.db");
+        let (store, writer) = ArcStore::open_with_setup_report(&path);
+        assert_eq!(
+            store.unwrap().schema_version().unwrap(),
+            schema::SCHEMA_VERSION
+        );
+        assert!(writer.contains("migration_write_locks=1"), "{writer}");
+        assert!(writer.contains("longest_held_us="), "{writer}");
+        assert!(writer.contains("committed=true"), "{writer}");
+        assert!(writer.contains("VersionReread="), "{writer}");
+        assert!(writer.contains("MigrationSql(1)="), "{writer}");
+        assert!(writer.contains("ColumnCheck(4)="), "{writer}");
+        assert!(writer.contains("VersionUpdate(1)="), "{writer}");
+        assert!(writer.contains("InboundChatIndex="), "{writer}");
+        assert!(writer.contains("InboundActivityIndex="), "{writer}");
+        assert!(writer.contains("DaemonEvents="), "{writer}");
+        assert!(
+            writer.contains(&format!("Commit({})=", schema::SCHEMA_VERSION)),
+            "{writer}"
+        );
+        assert!(!writer.contains("private-name"), "{writer}");
+
+        let (store, reader) = ArcStore::open_with_setup_report(&path);
+        store.unwrap();
+        assert_eq!(reader, "migration_write_locks=0");
+    }
+
+    #[test]
     fn blocked_migration_commit_reports_the_target_version_and_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ouro.db");
@@ -1159,16 +1294,23 @@ mod tests {
             .unwrap();
         let mut opener = Connection::open(&path).unwrap();
         let mut report = String::new();
+        let mut timing = MigrationTiming::default();
         let err = retry_on_busy(
             &mut opener,
             &mut OpenWait::new(Duration::ZERO),
             |detail| report = detail,
-            schema::migrate,
+            |conn, phase| schema::migrate_with_timing(conn, phase, Some(&mut timing)),
         )
         .unwrap_err();
         let target = format!("phase=Commit({})", schema::SCHEMA_VERSION);
         assert!(matches!(err, ArcError::Sqlite(_)));
         assert!(report.contains(&target), "{report}");
+        assert_eq!(timing.holds, 1);
+        assert!(!timing.committed);
+        assert_eq!(
+            timing.steps.last().unwrap().0,
+            OpenPhase::Commit(schema::SCHEMA_VERSION)
+        );
         assert!(opener.is_autocommit());
         assert_eq!(schema::read_version(&opener).unwrap(), 0);
     }
@@ -1188,9 +1330,15 @@ mod tests {
             let holder = Connection::open(&path).unwrap();
             holder.execute_batch(lock).unwrap();
             let mut reports = Vec::new();
-            let err =
-                ArcStore::open_with_budget(&path, Duration::ZERO, |detail| reports.push(detail))
-                    .unwrap_err();
+            let mut timing = MigrationTiming::default();
+            let err = ArcStore::open_with_budget(
+                &path,
+                Duration::ZERO,
+                |detail| reports.push(detail),
+                Some(&mut timing),
+            )
+            .unwrap_err();
+            assert_eq!(timing.holds, 0);
             assert!(err.is_busy(), "{err}");
             assert_eq!(err.to_string(), "sqlite: database is locked");
             let ArcError::Sqlite(sqlite) = err else {

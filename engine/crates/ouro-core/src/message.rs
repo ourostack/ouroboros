@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Anthropic-style cache breakpoint; adapters map it to each provider's native mechanism.
@@ -482,6 +483,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     content,
                     id: m.id.clone(),
                     read_notes: Vec::new(),
+                    pending_trim: None,
                     wait: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
@@ -602,6 +604,13 @@ pub fn may_become_silent(text: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(t))
 }
 
+/// A cut checkpointed before the model answered. Its dates belong to the original viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTrim {
+    pub times: Option<(u64, u64)>,
+    pub trust: crate::Trust,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -614,6 +623,9 @@ pub struct Message {
     /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
+    /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_trim: Option<PendingTrim>,
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::waiting::Wait>,
@@ -636,6 +648,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -648,6 +661,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -660,6 +674,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -672,6 +687,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -838,6 +854,23 @@ pub struct ToolDescriptor {
 
 /// The argument a call sets when running it twice does no harm.
 pub const REPEATABLE: &str = "repeatable";
+
+/// The argument in which a `send_message` call says how the message fits what people have said.
+/// It is written for the agent's own sake: nobody receives it, and nothing checks it.
+pub const AS_SAID: &str = "as_said";
+
+/// `input` as what the call does: a `send_message` without its [`AS_SAID`], which is worded
+/// afresh each time, so the same message is still the same call.
+pub fn deed<'a>(tool: &str, input: &'a Value) -> Cow<'a, Value> {
+    match input.as_object() {
+        Some(args) if tool == "send_message" && args.contains_key(AS_SAID) => {
+            let mut args = args.clone();
+            args.remove(AS_SAID);
+            Cow::Owned(args.into())
+        }
+        _ => Cow::Borrowed(input),
+    }
+}
 
 impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {

@@ -523,6 +523,17 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual(r.system_text(), 'be "brief"\nand kind')
         self.assertEqual(self.request([{"role": "user", "content": "hi"}]).system_text(), "")
 
+    def test_a_skill_named_by_the_user_or_loaded_later_cannot_cover_a_cold_start(self) -> None:
+        partial = "Skills\n- skill-management: Manage skills.\n- train-times: Find trains."
+        desk = "\n- add-workspace-mcp: Add a server."
+        first = self.request([{"role": "system", "content": partial},
+                              {"role": "user", "content": desk}])
+        later = self.request([{"role": "system", "content": partial + desk}])
+        result = li.ScenarioResult("J", li.TITLES["J"])
+        li._check_first_request_skills(result, [first, later])
+        self.assertFalse(result.passed)
+        self.assertIn("add-workspace-mcp", result.checks[0].detail)
+
     def test_matchers_look_at_the_final_message_only(self) -> None:
         r = self.request([{"role": "user", "content": "plan?"},
                           {"role": "tool", "content": '{"stdout": "ok-token"}'}])
@@ -676,7 +687,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
         self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
-        self.assertEqual(li.parse_scenarios(["o,l", "M"]), ["L", "M", "O"])
+        self.assertEqual(li.parse_scenarios(["o,l", "N"]), ["L", "N", "O"])
         self.assertEqual(li.parse_scenarios(["p,o", "R"]), ["O", "P", "R"])
         self.assertEqual(li.parse_scenarios(["r", "P"]), ["P", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
@@ -790,7 +801,8 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(li.one_machine(run(li.DOCTOR_FINDINGS_EXIT)))
         self.assertFalse(li.one_machine(run(0, "copies")))
         self.assertEqual(li.red_lines(run(li.DOCTOR_FINDINGS_EXIT, "copies", "a2a")),
-                         ["copies", "a2a"])
+                         ["copies: `sync` is off in agent.json, so ...",
+                          "a2a: `sync` is off in agent.json, so ..."])
 
     def test_extra_senses_are_enabled_only_when_asked(self) -> None:
         self.assertEqual(set(li.agent_json(1)["senses"]), {"cli", "imessage"})
@@ -1993,6 +2005,7 @@ class ScorecardTests(unittest.TestCase):
             first = {"ouro-v2": 0.4, "sense-imessage": 0.2, "sense-ahp": 0.1}
             with mock.patch.dict(li.SCENARIOS, {"A": fine}), mock.patch.object(li, "log"), \
                     mock.patch.object(li, "warm_up", return_value=first) as warm_up, \
+                    mock.patch.object(li, "fetch_desk", return_value=None), \
                     mock.patch("sys.stdout", new_callable=io.StringIO):
                 code = li.main(["--scenario", "A", "--bin-dir", tmp, "--summary", str(summary),
                                 "--artifacts-dir", str(worlds)])
@@ -2016,6 +2029,7 @@ class ScorecardTests(unittest.TestCase):
             first = {"ouro-v2": 0.4, "error": "sense-imessage never connected:"}
             with mock.patch.dict(li.SCENARIOS, fakes), mock.patch.object(li, "log"), \
                     mock.patch.object(li, "warm_up", return_value=first), \
+                    mock.patch.object(li, "fetch_desk", return_value=None), \
                     mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 code = li.main(["--scenario", "A", "--mode", "strict", "--bin-dir", tmp,
                                 "--output", str(out)])
@@ -2052,6 +2066,72 @@ class ScorecardTests(unittest.TestCase):
         self.assertTrue(all(isinstance(v, float) and v >= 0 for v in seconds.values()))
         self.assertTrue(logged.call_args[0][0].startswith("first starts: ouro-v2 "))
         self.assertGreater(li.FIRST_START_SECONDS, li.START_SECONDS)
+
+    def test_desk_is_downloaded_once_and_every_world_starts_with_it(self) -> None:
+        starts: List[str] = []
+
+        def comes_on_the_second_try(world: li.World, timeout: float) -> None:
+            starts.append(world.label)
+            release = world.home / li.DESK_CACHE / "abc123" / "desk"
+            # A download cut off midway is no Desk.
+            half = world.home / li.DESK_CACHE / ".fetch-1-0" / "desk"
+            half.mkdir(parents=True)
+            (half / ".ouro-desk.json").write_text("{}")
+            if len(starts) == 2:
+                release.mkdir(parents=True)
+                (release / ".ouro-desk.json").write_text("{}")
+
+        ctx = li.Context(Path("."))
+        with tempfile.TemporaryDirectory() as kept, mock.patch.object(li, "log"), \
+                mock.patch.object(li, "DESK_FETCH_SECONDS", 0.05), \
+                mock.patch.object(li.World, "start_daemon", comes_on_the_second_try):
+            self.assertIsNone(li.fetch_desk(ctx, Path(kept)))
+            self.assertEqual(starts, ["desk-1", "desk-2"])
+            for label in ("A", "B"):
+                with li.World(label, ctx) as world:
+                    cache = world.home / li.DESK_CACHE
+                    self.assertEqual([p.name for p in cache.iterdir()], ["abc123"])
+                    self.assertTrue((cache / "abc123/desk/.ouro-desk.json").is_file())
+
+    def test_a_gate_without_desk_says_so_and_runs_no_scenario(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in li.BINARIES:
+                (Path(tmp) / name).write_text("#!/bin/sh\n")
+                (Path(tmp) / name).chmod(0o755)
+            summary = Path(tmp) / "summary.md"
+            scenario = mock.Mock()
+            with mock.patch.dict(li.SCENARIOS, {"A": scenario}), \
+                    mock.patch.object(li, "warm_up", return_value={}), \
+                    mock.patch.object(li, "DESK_FETCH_SECONDS", 0.05), \
+                    mock.patch.object(li, "why_no_desk", return_value="No answer."), \
+                    mock.patch.object(li.World, "start_daemon", lambda world, timeout: None), \
+                    mock.patch.object(li, "log") as logged:
+                code = li.main(["--scenario", "A", "--bin-dir", tmp, "--summary", str(summary)])
+            self.assertEqual(code, 2)
+            scenario.assert_not_called()
+            self.assertIn("could not download Desk from GitHub", logged.call_args[0][0])
+            self.assertIn("could not download Desk from GitHub", summary.read_text())
+
+    def test_no_desk_names_the_network_or_the_build(self) -> None:
+        def git(end: Optional[Exception]) -> str:
+            with mock.patch.object(li.subprocess, "run", side_effect=[None, end]):
+                return li.why_no_desk()
+
+        self.assertIn("(no answer): that is this machine's", git(subprocess.TimeoutExpired("git", 1)))
+        refused = subprocess.CalledProcessError(128, "git", stderr="fatal: not our ref abc\n")
+        self.assertIn("(fatal: not our ref abc)", git(refused))
+        self.assertIn("look at how this build fetches Desk", git(None))
+
+    def test_a_daemon_that_will_not_start_is_left_to_the_scenarios(self) -> None:
+        def broken(world: li.World, timeout: float) -> None:
+            raise li.HarnessError("ouro-v2 exited during startup:")
+
+        ctx = li.Context(Path("."))
+        with tempfile.TemporaryDirectory() as kept, mock.patch.object(li, "log") as logged, \
+                mock.patch.object(li.World, "start_daemon", broken):
+            self.assertIsNone(li.fetch_desk(ctx, Path(kept)))
+        self.assertIn("ouro-v2 exited during startup:", logged.call_args[0][0])
+        self.assertIsNone(ctx.desk)
 
     def test_a_failed_warm_up_is_recorded_and_the_run_goes_on(self) -> None:
         def never_connects(world: li.World, timeout: float) -> None:

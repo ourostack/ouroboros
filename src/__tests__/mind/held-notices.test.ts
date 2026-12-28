@@ -45,4 +45,17 @@ describe("held routine notices", () => {
 
     expect(claimHeldNotices("agent", "friend-1").messages).toEqual([])
   })
+
+  it("keeps notices together after a failed turn, and adds no note of its own for the friend", async () => {
+    const { holdNoticeForReturn, claimHeldNotices, getHeldNoticeDir, MAX_PENDING_FAILED_TRIES } = await import("../../mind/pending")
+    holdNoticeForReturn("agent", "friend-1", "notice one")
+    holdNoticeForReturn("agent", "friend-1", "notice two")
+    for (let turn = 0; turn < MAX_PENDING_FAILED_TRIES; turn += 1) {
+      const claim = claimHeldNotices("agent", "friend-1")
+      expect(claim.messages).toHaveLength(2)
+      claim.release({ failed: true })
+    }
+    expect(claimHeldNotices("agent", "friend-1").messages).toEqual([])
+    expect(fs.readdirSync(getHeldNoticeDir("agent", "friend-1")).every((name) => name.endsWith(".json.failed"))).toBe(true)
+  })
 })

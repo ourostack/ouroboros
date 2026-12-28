@@ -203,6 +203,40 @@ describe("guardInvocation — structural guardrails", () => {
     expect(guardInvocation("shell", { command }, { readPaths: new Set() })).toEqual({ allowed: true })
   })
 
+  it("allows an ordinary vault item only through the owning family's explicit pipeline, not shell capture", async () => {
+    const { guardInvocation } = await import("../../repertoire/guardrails")
+    const get = "ouro vault item get --agent fixture --item examples/sample"
+    const shell = (command: string, trustLevel?: "family" | "friend") =>
+      guardInvocation("shell", { command }, { agentRoot: "/test/fixture.ouro", trustLevel }).allowed
+    expect(shell(`${get} | shasum`, "family")).toBe(true)
+    expect(shell(`${get.replace("examples/sample", "'examples/a|b'")} | shasum`, "family")).toBe(true)
+    expect(shell(get, "family")).toBe(false)
+    expect(shell(`${get} | shasum | head`, "family")).toBe(false)
+    expect(shell(`${get} | `, "family")).toBe(false)
+    expect(shell(`${get} | ${get}`, "family")).toBe(false)
+    expect(shell(`${get} | $recipient`, "family")).toBe(false)
+    expect(shell("ouro vault item get --help", "friend")).toBe(true)
+    expect(shell("ouro help vault item get", "friend")).toBe(true)
+    expect(shell(`${get} | shasum`, "friend")).toBe(false)
+    expect(shell(`${get} | shasum`)).toBe(false)
+    expect(shell(`${get.replace("fixture", "different")} | shasum`, "family")).toBe(false)
+    expect(shell(`sh -c '${get}'`, "family")).toBe(false)
+    expect(shell(`${get.replace("item get", "'item' 'get'")} | shasum`, "friend")).toBe(false)
+    expect(shell("ouro vault item status --agent fixture --item examples/sample", "friend")).toBe(true)
+  })
+
+  it("holds v1's shell to the same vault item cases as v2's", async () => {
+    const { guardInvocation } = await import("../../repertoire/guardrails")
+    const { default: cases } = await import("../../../engine/crates/ouro-hands/tests/vault_pipe_cases.json")
+    const refused = (command: string, trustLevel: "family" | "friend") => {
+      const result = guardInvocation("shell", { command }, { agentRoot: "/test/fixture.ouro", trustLevel })
+      return !result.allowed && /vault item/.test(result.reason)
+    }
+    for (const command of cases.runs_for_family) expect([command, refused(command, "family"), refused(command, "friend")]).toEqual([command, false, true])
+    for (const command of cases.runs_for_a_friend) expect([command, refused(command, "family"), refused(command, "friend")]).toEqual([command, false, false])
+    for (const command of cases.never_runs) expect([command, refused(command, "family")]).toEqual([command, true])
+  })
+
   it("keeps the owner's terminals to family trust", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
     for (const tool of ["shepherd_overview", "shepherd_read", "shepherd_signal", "shepherd_send"]) {
@@ -1347,6 +1381,107 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
         expect(guardInvocation("shell", { command }, peer(root)), command).toMatchObject({ allowed: false })
       }
     })
+    it.each([
+      ["brackets in quoted code", `python3 -c 'd={}; print(d["sonarr"])'`],
+      ["brackets in code fed by a pipe", `curl -s http://localhost:8888/x | python3 -c "import json,sys; print(json.load(sys.stdin)['results'])"`],
+      ["a quoted sed pattern", `env | grep -iE 'radarr|sonarr' | sed -E 's/(KEY|TOKEN|PASS[A-Z]*)=.*/\\1=***/I'`],
+      ["brackets in a quoted here-document", `python3 - <<'E' > /tmp/out.txt\nd = {}\nd["x"]\nE\necho done`],
+      ["brackets in a comment", `node run.js # it's d[0]\nnode b.js`],
+      ["a pattern for other files", `rm -f *.tmp my-*.md notes/*.md`],
+      ["a list of lists", `node a.js '/items[]'`],
+      ["Node's ?? and ?. in a here-document", `node - <<'E'\nconst a = b ?? c?.score\nconst d = x ? [1] : [2]\nconsole.log(a, d)\nE`],
+      ["Node's ?? on the command line", `node -e 'console.log(process.env.X ?? "none")'`],
+      ["a mask of stars in Python", `python3 - <<'PY'\nprint("key", "***")\nprint(p[ids[0]])\nPY`],
+      ["a script written to a file and run", `cat > /tmp/look.py <<'E'\nrows = [r[0] ** 2 for r in rows]\nprint("*" * 3)\nE\npython3 /tmp/look.py | head -3`],
+      ["two programs after a cd", `cd notes && python3 -c 'print("**")' && python3 -c "print('??')"`],
+      ["a mask in Python after a quoted heading", `ls mcp/ 2>/dev/null | head -20; echo '---'; python3 -c "\nprint('***' if long else s)\n"`],
+      ["a mask in a jq filter, then in Python", `jq 'walk(if type == "string" then "***" else . end)' a.json 2>/dev/null || python3 -c "\nreturn '***'\n"`],
+      ["a value put into text in brackets", `python3 - <<'PY'\nfor i,v in enumerate(o): shape(v,p+f'[{i}]')\nprint(2*(3), "$")\nPY`],
+    ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toEqual({ allowed: true })
+    })
+    it.each([
+      ["beside quoted text", `python3 -c 'x' && rm fri*`],
+      ["partly quoted", `rm "fri"*`],
+      ["with a class", `rm -r f[qrs]iends`],
+      ["with a class cut in two by a separator", `rm -rf ??????[s";"]`],
+      ["with a quoted bracket in its class", `rm -rf f[r"]"x]iends`],
+      ["beside a substitution", `rm -rf $(echo f)?iends`],
+      ["quoted for a loop", `for g in 'r*'; do rm -rf f$g; done`],
+      ["in an extended glob", `rm -rf @(f)?iends`],
+      ["by a link to the store", `rm -rf bud*/p.json`],
+      ["by a link to the home", `rm -rf hom*/friends/p.json`],
+      ["that git would match in every folder", `git clean -fdxq '*.json'`],
+      ["with a question mark", `rm friend?/p.json`],
+      ["in braces", `rm -rf {fri*,x}`],
+      ["that leaves through ..", `rm n[o]tes/../fri*/p.json`],
+      ["in another letter case, where the disk ignores it", `rm FRI*`],
+      ["after a carriage return and a hash", `true \r#; rm -rf fri*`],
+      ["after a here-document", `cat <<E\na\\\nE\n'\nE\nrm -rf fri* #'`],
+      ["quoted for a function", `f() { rm -rf $1; }; f 'fri*'`],
+      ["quoted for git", `git rm -rfq 'fri*'`],
+      ["quoted for a sourced script", `. /dev/stdin <<'E'\nrm -rf fri*\nE`],
+      ["that a program expands", `python3 - <<'E'\nimport glob, os\nfor f in glob.glob("fri*/*.json"): os.remove(f)\nE`],
+      ["after a program", `python3 -c 'print("**")'; rm -rf fri*`],
+      ["after a program's here-document", `node - <<'E'\nconst a = b ?? c\nE\nrm -rf fri*`],
+      ["in a program's here-document that the shell expands", `python3 - <<E\n$(rm -rf fri*)\nE`],
+      ["in a script that a shell runs", `cat > /tmp/x.py <<'E'\nrm -rf fri*\nE\nsh /tmp/x.py`],
+      ["after an empty here-document", `python3 - <<'E'\nE\nrm -rf fri*\nE`],
+      ["in a loop over words that look like a program", `for g in python3 -c 'fri*'; do rm -rf $g; done`],
+      ["among another command's arguments", `git rm -rfq --ignore-unmatch -- python3 -c 'fri*'`],
+      ["that a program prints for a shell", `python3 -c 'print("rm -rf",\n"fri*")' | sh;`],
+      ["that a program prints for a quoted shell", `python3 -c 'print("rm -rf",\n"fri*")' | "sh"`],
+      ["that a program prints for perl", `python3 -c 'print("rm -rf",\n"fri*")' | perl -ne 'system $_'`],
+      ["in a script a shell reads", `cat > x.py <<'E'\nrm -rf fri*\nE\nsh<x.py`],
+      ["in a script that runs itself", `cat > x.py <<'E'\nrm -rf fri*\nE\nchmod +x x.py; ./x.py`],
+      ["in a script a later program runs", `cat > x.py <<'E'\nrm -rf fri*\nE\npython3 -c 'import os; os.system("sh x.py")'`],
+      ["that a program prints for a loop", `python3 -c 'print(\n"fri*")' | while read f; do rm -rf $f; done`],
+      ["in a file git reads patterns from", `cat > x.py <<'E'\nfri*\nE\ngit rm -rfq --pathspec-from-file=x.py`],
+      ["that node runs from a package file", `cat > x.js <<'E'\n"rm -rf", "fri*"\nE\nnode --run x`],
+      ["that sort runs as a program", `python3 -c 'print(\n"*")' > big; sort -S 1M --compress-program=sh big`],
+      ["that curl reads from a file", `cat > x.js <<'E'\noutput = "*"\nE\ncurl -sK x.js`],
+      ["that a Python program matches names with", `python3 - <<'E'\nfor p in Path(".").iterdir():\n  if p.match("fri*"): shutil.rmtree(p)\nE`],
+      ["that a Node program matches names with", `node - <<'E'\nfor (const d of names) if (d.match("fri*")) fs.rmSync(d)\nE`],
+      ["that quotes hide in an option", `python3 -c 'print(\n"*")' > big; sort "--compress-"'program=sh' big`],
+      ["with a value put into it in a program", `python3 - <<'E'\nif p.match(f"fri{x}*"): drop(p)\nE`],
+      ["of marks alone in a program", `python3 - <<'E'\nfor p in here:\n  if p.match("???????"): drop(p)\nE`],
+      ["of a class and a mark in a program", `python3 - <<'E'\nif p.match("[f]*"): drop(p)\nE`],
+      ["written as a regular expression", `node - <<'E'\nif (d.match("f.*s$") || d.match( "f.*s" )) drop(d)\nE`],
+      ["that sort runs by a shorter option", `python3 -c 'print(\n"*")' > big; sort --co=sh big`],
+      ["behind an option that looks like a jq filter", `python3 -c 'print(\n"*")' > big; sort jq '--compress-program=sh' big`],
+      ["that curl reads by a joined option", `cat > x.js <<'E'\noutput = "*"\nE\ncurl "-#K" x.js`],
+    ])("still refuses a pattern %s (#3792)", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      fs.symlinkSync("friends", path.join(root, "buddies"))
+      fs.symlinkSync(".", path.join(root, "home"))
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false })
+    })
+    it.each([
+      ["from the home folder", `python3 - <<'E'\nopen("friends/p.json", "w").write("x" * 3)\nE`],
+      ["after a cd", `cd notes && node -e 'fs.writeFileSync("../friends/p.json", a ?? b)'`],
+      ["before a cd elsewhere", `python3 -c 'open("friends/p.json","w").write("***")'; cd /tmp`],
+    ])("still refuses a program that names a path into the store %s", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      fs.mkdirSync(path.join(root, "notes"))
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false, reason: expect.stringContaining("friends/p.json") })
+    })
+    it("names the word it stopped on and what that word reaches, and nothing beside it (#3792)", async () => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      const reason = (command: string) => (guardInvocation("shell", { command }, peer(root)) as { reason: string }).reason
+      expect(reason("rm fri*")).toBe(`that command wasn't run: \`fri*\` is a pattern that could match it, and my friends store (${root}/friends) is protected — i can read it but not modify it.`)
+      expect(reason("find . -delete")).toContain("`.` is a folder that holds it")
+      expect(reason("sed -i s/a/b/ friends/p.json")).toContain("`friends/p.json` leads into it")
+      expect(reason(`python3 -c "open('friends/p.json','made-up-secret')"`)).toMatch(/: `friends\/p\.json` leads into it/)
+    })
     it("refuses the owner's own turn too, since the harness writes the store", async () => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1361,7 +1496,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       fs.symlinkSync(path.join(root, "friends", "loop"), path.join(root, "friends", "loop2"))
       fs.symlinkSync(path.join(root, "friends", "loop2"), path.join(root, "friends", "loop"))
       vi.mocked(fs.existsSync).mockReturnValue(true)
-      expect(guardInvocation("shell", { command: `cp a friends/loop/x` }, peer(root))).toMatchObject({ allowed: false })
+      expect(guardInvocation("shell", { command: `cp a friends/loop/x` }, peer(root))).toMatchObject({ allowed: false, reason: expect.stringContaining("leads somewhere I can't check") })
     })
     it.each(["cat R/friends/p.json", "ls -la R/friends", "grep -rn family R/friends", "cd R/friends && cat p.json | head -3", "git -C R log -- friends"])("allows the read %s", async (command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")

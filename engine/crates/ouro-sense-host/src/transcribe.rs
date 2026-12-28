@@ -12,6 +12,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How the agent reads a voice note's text: a machine transcript, which can mishear.
@@ -26,10 +28,33 @@ pub trait Transcriber: Send + Sync + fmt::Debug {
         true
     }
 
+    /// Whether an earlier [`Self::set_up`], by any agent here, was cut off or failed.
+    fn begun(&self) -> bool {
+        false
+    }
+
     /// Gets what is missing, or says why it can't.
     fn set_up(&self) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// How long to wait before trying again to get what opening files needs.
+// 60 s: Claude 2026-12-23, moved here from `MediaPolicy`; guess, not measured.
+pub const SET_UP_RETRY: Duration = Duration::from_secs(60);
+
+/// Gets what `ear` lacks without making the caller wait, trying again until it is there.
+pub fn set_up_soon(ear: Arc<dyn Transcriber>) {
+    static UNDER_WAY: AtomicBool = AtomicBool::new(false);
+    if UNDER_WAY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        while !ear.ready() && ear.set_up().is_err() {
+            std::thread::sleep(SET_UP_RETRY);
+        }
+        UNDER_WAY.store(false, Ordering::SeqCst);
+    });
 }
 
 /// The line the turn carries for one voice note, whatever happened to its transcript.
@@ -64,7 +89,7 @@ fn find_model(dirs: &[PathBuf]) -> Option<PathBuf> {
 /// Hears with whisper.cpp from wherever its pieces are; [`Transcriber::set_up`] gets missing ones.
 #[derive(Debug)]
 pub struct Whisper {
-    /// Looked in for a model, in order; a download goes in the first.
+    /// Looked in for a model, in order; a download goes in the last.
     pub model_dirs: Vec<PathBuf>,
     pub model: Download,
     pub tools: Tools,
@@ -87,7 +112,12 @@ impl Whisper {
     /// How the download of the model is going, if there is none here.
     pub fn waiting_for_model(&self) -> Option<Waiting> {
         let none = find_model(&self.model_dirs).is_none();
-        none.then(|| self.model.waiting(&self.model_dirs[0].join(BEST_MODEL)))
+        none.then(|| self.model.waiting(&self.download_path()))
+    }
+
+    fn download_path(&self) -> PathBuf {
+        let dir = self.model_dirs.last().map(PathBuf::as_path);
+        dir.unwrap_or(Path::new("")).join(BEST_MODEL)
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
@@ -109,10 +139,14 @@ impl Transcriber for Whisper {
         }
     }
 
+    fn begun(&self) -> bool {
+        self.tools.begun("whisper-cli") || self.model.begun(&self.download_path())
+    }
+
     fn set_up(&self) -> Result<(), String> {
         self.tools.get("whisper-cli")?;
         if let Err(Missing::Model(_)) = self.find() {
-            self.model.fetch(&self.model_dirs[0].join(BEST_MODEL))?;
+            self.model.fetch(&self.download_path())?;
         }
         self.find().map(drop).map_err(|missing| missing.to_string())
     }

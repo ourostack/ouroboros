@@ -1,0 +1,1 @@
+An agent's context-loss check no longer waits on a lock file, so a crash or power cut can't leave one behind that stops the check for good. A small disk, such as a 1 GB one, is now called critically full at 90% used, where before it always was because it can never have 5 GB free.

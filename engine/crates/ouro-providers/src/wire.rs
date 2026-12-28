@@ -774,17 +774,15 @@ impl<D: Decoder + 'static> DecodedStream<D> {
 
     fn eof(&mut self) {
         let tail = self.parser.finish();
-        // The connection dropped partway through an event (its data cannot be a whole JSON
-        // value): an outage to retry, never a malformed event to give up on, and never a
-        // partial tool call to run. A complete last event without its blank line still counts.
-        if tail.iter().any(|ev| {
+        // A complete last event without its blank line still counts.
+        if let Some(ev) = tail.iter().find(|ev| {
             !ev.is_done() && serde_json::from_str::<serde::de::IgnoredAny>(&ev.data).is_err()
         }) {
             self.finished = true;
-            self.pending.push_back(Err(ModelError::Unavailable(
-                "stream ended mid-event: the connection dropped before the response finished"
-                    .into(),
-            )));
+            self.pending.push_back(Err(ModelError::Unavailable(format!(
+                "stream ended mid-event ({})",
+                event_shape(&ev.data)
+            ))));
             return;
         }
         self.decode(tail);
@@ -891,9 +889,27 @@ pub(crate) fn call_input(name: &str, args: String, truncated: bool) -> Result<Va
     }
 }
 
+// A prefix could be private text or tool input. Describe the framing, never the payload.
+fn event_shape(data: &str) -> String {
+    let kind = match data.trim_start().as_bytes().first() {
+        None => "empty",
+        Some(b'<') => "markup",
+        Some(b'{') => "object-like",
+        Some(b'[') => "array-like",
+        _ => "text",
+    };
+    format!("{kind}, {} bytes", data.len())
+}
+
 pub fn parse_json(data: &str) -> Result<Value, ModelError> {
-    serde_json::from_str(data)
-        .map_err(|e| ModelError::Invalid(format!("malformed stream event: {e}")))
+    serde_json::from_str(data).map_err(|e| {
+        ModelError::Unavailable(format!(
+            "malformed stream event ({}): invalid JSON at line {} column {}",
+            event_shape(data),
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 #[cfg(test)]

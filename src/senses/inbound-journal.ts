@@ -33,6 +33,8 @@ export interface PendingInbound<T> {
   sequence?: number
   /** Turns started for this inbound, across processes. */
   attempts: number
+  /** A turn got its place in the queue and began, so what it does may have happened. Absent while it only waited. */
+  started?: boolean
   /** Part of a reply may already have reached the person, so a replay must not say it again. */
   spoke: boolean
   /** What went out and when, for each send noted with `markSpoke`. */
@@ -61,6 +63,8 @@ export interface InboundJournal<T> {
   beginAttempt(id: string): number
   /** Give back the attempt of a turn that a clean shutdown stopped: it did not fail, so it should not use up the inbound. */
   refundAttempt(id: string): void
+  /** Note that a turn for this inbound began, rather than only waiting its place. */
+  markStarted(id: string): void
   /** Note that part of the reply may have reached the person, and what it was when the sense knows. */
   markSpoke(id: string, spoke?: TurnSpoke): void
   /**
@@ -190,6 +194,9 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
     },
     refundAttempt(id) {
       update(id, (entry) => ({ ...entry, attempts: Math.max(0, entry.attempts - 1) }))
+    },
+    markStarted(id) {
+      update(id, (entry) => ({ ...entry, started: true }))
     },
     markSpoke(id, spoke) {
       update(id, (entry) => ({ ...entry, spoke: true, ...(spoke ? { spokeRecords: [...(entry.spokeRecords ?? []), spoke] } : {}) }))

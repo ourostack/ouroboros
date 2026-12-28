@@ -43,7 +43,7 @@ fn ok(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
 
 /// The message of a call that has to fail, in a turn that stays inside the workspace.
 fn err(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
-    let out = call_at(Trust::Friend, tools, name, input.clone());
+    let out = call_at(Trust::Own, tools, name, input.clone());
     assert!(out.is_error, "{name} {input} succeeded: {}", out.content);
     out.content
 }
@@ -502,6 +502,10 @@ fn grep_lists_files_or_counts_matches_on_request() {
             json!({"pattern": "todo", "output_mode": "count"})
         ),
         "a.rs:2\nb.rs:1\n[total: 3 matching lines in 2 files]"
+    );
+    assert_eq!(
+        ok(&fs, "grep", json!({"pattern": "todo", "output_mode": ""})),
+        ok(&fs, "grep", json!({"pattern": "todo"}))
     );
     let bad = err(
         &fs,

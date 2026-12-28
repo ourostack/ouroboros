@@ -4,6 +4,7 @@
 //! Teams; nothing ever moves the bot. The bot's registration and every address are made up:
 //! nothing here reaches Azure, Teams or a tunnel.
 
+use crate::copy_repos::{init_bundle, init_remote};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{MemorySink, NullSink};
 use ouro_core::{Clock, ManualClock};
@@ -14,8 +15,7 @@ use ouro_daemon::senses::teams_endpoint::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const SECOND: u64 = 1_000;
@@ -30,16 +30,6 @@ fn url(machine: &str) -> String {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap()
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
 /// What the copies share besides their notes: each bot's registration and which addresses
@@ -63,7 +53,7 @@ struct Net {
 struct Fake {
     machine: String,
     net: Arc<Net>,
-    controller: Controller,
+    controller: Arc<Mutex<Controller>>,
 }
 
 impl Look for Fake {
@@ -88,7 +78,7 @@ impl Look for Fake {
     }
 
     fn controller(&self) -> Controller {
-        self.controller
+        *lock(&self.controller)
     }
 
     fn read(&self, bot: &Bot) -> Result<String, Unread> {
@@ -113,6 +103,8 @@ struct Copy {
     log: Arc<MemorySink>,
     /// Its operator's setup, which a test may change.
     setup: Arc<Mutex<Option<Setup>>>,
+    /// What else on its machine may move the bot, which a test may change.
+    controller: Arc<Mutex<Controller>>,
 }
 
 impl Copy {
@@ -147,9 +139,7 @@ impl World {
             net: Arc::default(),
         };
         lock(&world.net.points).insert(BOT_A.into(), url("mini"));
-        let remote = world.dir.path().join("remote.git");
-        std::fs::create_dir(&remote).unwrap();
-        git(&remote, &["init", "-q", "--bare"]);
+        init_remote(world.dir.path());
         world
     }
 
@@ -169,12 +159,7 @@ impl World {
         std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
         let key = format!("{}=", "A".repeat(43));
         std::fs::write(root.join("state/copies.key"), key).unwrap();
-        git(&root, &["init", "-q"]);
-        let remote = self.dir.path().join("remote.git");
-        git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
+        init_bundle(&root, self.dir.path());
         let setup = set_up.offers.map(|offers| {
             let text = json!({
                 "url": offers,
@@ -186,10 +171,11 @@ impl World {
         });
         let clock: Arc<dyn Clock> = self.clock.clone();
         let log = Arc::new(MemorySink::default());
+        let controller = Arc::new(Mutex::new(set_up.controller));
         let look = Fake {
             machine: machine.into(),
             net: Arc::clone(&self.net),
-            controller: set_up.controller,
+            controller: Arc::clone(&controller),
         };
         let setup = Arc::new(Mutex::new(setup));
         let current = Arc::clone(&setup);
@@ -226,6 +212,7 @@ impl World {
             endpoint,
             log,
             setup,
+            controller,
         }
     }
 
@@ -575,4 +562,163 @@ fn what_was_read_for_one_setup_is_never_used_for_another() {
     *lock(&studio.setup) = Some(other);
     w.pass(30 * SECOND, &[&mini, &studio]);
     assert_eq!(studio.verdict(), Verdict::Unreadable);
+}
+
+#[test]
+fn a_copy_not_set_up_still_says_what_else_on_its_machine_points_the_bot() {
+    let w = World::new();
+    let not_set_up = |controller| As {
+        offers: None,
+        controller,
+        ..As::usual("x")
+    };
+    let mini = w.copy_as("mini", not_set_up(Controller::V1));
+    let studio = w.copy_as("studio", not_set_up(Controller::Unknown));
+    let laptop = w.copy_as("laptop", not_set_up(Controller::None));
+    w.pass(2 * MINUTE, &[&mini, &studio, &laptop]);
+    for (copy, controller, code) in [
+        (&mini, Controller::V1, "v1"),
+        (&studio, Controller::Unknown, "unknown"),
+        (&laptop, Controller::None, "none"),
+    ] {
+        let word = copy.endpoint.word().unwrap();
+        assert_eq!(word.why, Some(Unready::NotSetUp), "{}", copy.machine);
+        assert_eq!(word.controller, Some(controller), "{}", copy.machine);
+        assert_eq!(word.verdict, Verdict::Off, "{}", copy.machine);
+        // Doctor reads it from the note, as a code.
+        assert_eq!(w.says(copy)["controller"], code, "{}", copy.machine);
+    }
+    // It reads nothing and asks nothing it isn't set up for.
+    assert!(lock(&w.net.probed).is_empty());
+}
+
+#[test]
+fn moving_a_machine_off_v1s_tunnel_job_proves_the_address_first_and_is_ready_only_after() {
+    // The bot points at v1's quick tunnel on the mini, and nothing is set up.
+    let w = World::new();
+    lock(&w.net.points).insert(BOT_A.into(), url("quick-tunnel"));
+    let mini = w.copy_as(
+        "mini",
+        As {
+            offers: None,
+            controller: Controller::V1,
+            ..As::usual("mini")
+        },
+    );
+    // Another copy, so the mini's note goes out each beat as it would with company.
+    let studio = w.copy_as(
+        "studio",
+        As {
+            offers: None,
+            ..As::usual("studio")
+        },
+    );
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(
+        (word.why, word.controller),
+        (Some(Unready::NotSetUp), Some(Controller::V1))
+    );
+    assert_eq!(word.proved, None);
+
+    // 1-2) A stable address and the setup file, while v1's job stays: the address is proved, but
+    // the copy isn't ready, and the guard stands whatever the proof says.
+    let stable = Setup::parse(
+        &json!({"url": url("mini"), "health": "http://127.0.0.1:3978/health",
+            "bot": {"subscription": "sub-1", "resource_group": "rg", "name": "twin-bot",
+                    "app_id": BOT_A}})
+        .to_string(),
+    )
+    .unwrap();
+    lock(&w.net.down).insert(url("mini"));
+    *lock(&mini.setup) = Some(stable);
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(word.why, Some(Unready::OtherController));
+    assert_eq!(
+        (word.proved, word.unproved),
+        (Some(false), Some(Unready::AddressUnproved))
+    );
+    lock(&w.net.down).remove(&url("mini"));
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(word.why, Some(Unready::OtherController));
+    assert_eq!((word.proved, word.unproved), (Some(true), None));
+    assert!(!word.ready());
+    assert_eq!(word.verdict, Verdict::Unclaimed);
+    assert_eq!(w.says(&mini)["proved"], true);
+
+    // 3) The cutover: the bot is pointed at the stable address while the job still runs, so the
+    // copy still isn't ready; once the job is retired, it is.
+    lock(&w.net.points).insert(BOT_A.into(), url("mini"));
+    // It reads where the bot points every 5 minutes while nothing fails.
+    w.pass(6 * MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!(
+        (word.verdict, word.why),
+        (Verdict::Here, Some(Unready::OtherController))
+    );
+    *lock(&mini.controller) = Controller::None;
+    w.pass(MINUTE, &[&mini, &studio]);
+    let word = mini.endpoint.word().unwrap();
+    assert_eq!((word.verdict.clone(), word.why), (Verdict::Here, None));
+    assert!(word.ready());
+    assert_eq!(word.controller, Some(Controller::None));
+}
+
+#[test]
+fn a_holder_that_proves_its_address_is_not_lost_while_its_tunnel_job_is_still_loaded() {
+    let w = World::new();
+    let still_on_v1 = As {
+        controller: Controller::V1,
+        ..As::usual("mini")
+    };
+    let (mini, studio) = (w.copy_as("mini", still_on_v1), w.copy("studio"));
+    // The bot was moved to mini's stable address, which studio alone can't reach.
+    lock(&w.net.cut).insert((studio.machine.into(), url("mini")));
+    w.pass(6 * MINUTE, &[&mini, &studio]);
+    assert!(!mini.endpoint.word().unwrap().ready());
+    assert!(
+        matches!(
+            studio.verdict(),
+            Verdict::Doubted {
+                doubt: Doubt::HolderProves,
+                looks: 3..,
+                ..
+            }
+        ),
+        "{:?}",
+        studio.verdict()
+    );
+}
+
+#[test]
+fn a_lone_copy_tells_each_step_of_a_move_without_waiting_for_its_next_seldom_note() {
+    let w = World::new();
+    lock(&w.net.points).insert(BOT_A.into(), url("quick-tunnel"));
+    let mini = w.copy_as(
+        "mini",
+        As {
+            controller: Controller::V1,
+            ..As::usual("mini")
+        },
+    );
+    w.pass(2 * MINUTE, &[&mini]);
+    assert_eq!(w.says(&mini)["verdict"]["kind"], "unclaimed");
+    *lock(&mini.controller) = Controller::None;
+    w.pass(MINUTE, &[&mini]);
+    assert_eq!(w.says(&mini)["controller"], "none");
+    // It still writes seldom while nothing changes.
+    let refs = || {
+        let remote = w.dir.path().join("remote.git");
+        let out = std::process::Command::new("git")
+            .args(["for-each-ref", "--format=%(objectname)"])
+            .current_dir(remote)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = refs();
+    w.pass(5 * MINUTE, &[&mini]);
+    assert_eq!(refs(), before);
 }

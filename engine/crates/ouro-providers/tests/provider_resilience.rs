@@ -463,6 +463,10 @@ fn backoff_doubles_caps_and_jitters_within_a_quarter() {
         ..RetryPolicy::default()
     };
     assert_eq!(zero.backoff_ms(3, 12_345), 0);
+    assert_eq!(
+        zero.wait_ms(&ModelError::Unavailable("down".into()), 0, 0, 0),
+        None
+    );
 }
 
 #[test]
@@ -508,11 +512,20 @@ struct Harness {
 
 fn harness(policy: RetryPolicy) -> Harness {
     let transport = Arc::new(FakeTransport::new());
+    let model = anthropic(&transport);
+    harness_for(transport, model, policy)
+}
+
+fn harness_for(
+    transport: Arc<FakeTransport>,
+    model: impl ModelExecutor + 'static,
+    policy: RetryPolicy,
+) -> Harness {
     let clock = Arc::new(ManualClock::new(0));
     let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
     let sink = Arc::new(MemorySink::default());
     let exec = RetryingExecutor::new(
-        Arc::new(anthropic(&transport)),
+        Arc::new(model),
         policy,
         clock.clone(),
         Arc::new(SeqRng::default()),
@@ -936,6 +949,161 @@ fn slow_refusals_use_none_of_the_waiting_budget_and_each_says_how_long_it_took()
 }
 
 // --- Dropped streams never release a partial tool call ------------------------------------
+
+#[test]
+fn claude_stream_interruption_retries_only_the_unfinished_step() {
+    use ouro_core::hooks::Hooks;
+    use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
+    use ouro_core::redact::SecretRedactor;
+    use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn_streaming};
+    use ouro_core::{Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Reads(Mutex<Vec<String>>);
+    impl ToolExecutor for Reads {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("read", "Read the result", json!({}))]
+        }
+        fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            self.0.lock().unwrap().push(call.id.clone());
+            ToolOutcome::ok("ready")
+        }
+    }
+
+    for end in ["[DONE]\n\n", "[DONE]", "not JSON\n\n", "not JSON"] {
+        let (wire, claude) = copilot(vec![]);
+        let x = harness_for(wire, claude, RetryPolicy::default());
+        x.transport.push(FakeResponse::sse(&sse(&[
+            msg_start(),
+            tool_start(0, "whole", "read"),
+            tool_json(0, "{}"),
+            block_stop(0),
+            msg_delta("tool_use"),
+            msg_stop(),
+        ])));
+        let mut second = vec![msg_start()];
+        second.extend(text_block(0, "The result "));
+        second.push(tool_start(1, "partial", "read"));
+        second.push(tool_json(1, r#"{"path":"unfin"#));
+        x.transport
+            .push(FakeResponse::sse(&format!("{}data: {end}", sse(&second))).chunked(3));
+        x.transport.push(FakeResponse::sse(&ok_stream("is ready.")));
+
+        let reads = Reads::default();
+        let deps = TurnDeps {
+            model: &x.exec,
+            tools: &reads,
+            hooks: &Hooks::empty(),
+            policy: &PolicyEngine::default(),
+            approvals: &MemoryApprovalStore::default(),
+            telemetry: x.sink.as_ref(),
+            redactor: &SecretRedactor::new(),
+            clock: x.clock.as_ref(),
+            rng: &SeqRng::default(),
+            cancel: &CancelToken::new(),
+        };
+        let mut seen = String::new();
+        let outcome = run_turn_streaming(
+            &deps,
+            &TurnConfig::new("test", "chat", "outward", "claude-opus-4.7"),
+            &mut Vec::new(),
+            Message::user_text("Is it ready?"),
+            &mut |delta| seen.push_str(delta),
+        )
+        .unwrap();
+        assert_eq!(seen, "The result is ready.");
+        assert!(matches!(outcome, TurnOutcome::Completed { text, steps: 2, .. } if text == seen));
+        assert_eq!(*reads.0.lock().unwrap(), ["whole"]);
+        assert_eq!(x.sleeper.waits().len(), 1);
+        let retry = body(&x.transport, x.transport.request_count() - 1).to_string();
+        assert!(retry.contains("The result ") && !retry.contains("unfin"));
+    }
+}
+
+#[test]
+fn claude_stream_done_with_a_stop_reason_finishes_once_even_at_eof() {
+    let mut reply = vec![msg_start()];
+    reply.extend(text_block(0, "All here."));
+    reply.push(msg_delta("end_turn"));
+    for end in ["[DONE]\n\ndata: ignored\n\n", "[DONE]"] {
+        let body = format!("{}data: {end}", sse(&reply));
+        let (_, model) = copilot(vec![("/v1/messages", FakeResponse::sse(&body).chunked(1))]);
+        let got = events(&model, &req("claude-opus-4.7"));
+        assert!(matches!(
+            got.as_slice(),
+            [ModelEvent::TextDelta(text), ModelEvent::Usage(usage), ModelEvent::Stop(StopReason::EndTurn)]
+                if text == "All here." && usage.input_tokens == 5 && usage.output_tokens == 9
+        ));
+    }
+}
+
+#[test]
+fn claude_stream_done_without_a_stop_reason_discards_even_a_closed_call() {
+    let closed = sse(&[
+        msg_start(),
+        tool_start(0, "unconfirmed", "read"),
+        tool_json(0, "{}"),
+        block_stop(0),
+    ]);
+    for end in [
+        "data: [DONE]".to_string(),
+        format!("data: [DONE]\n\n{}", sse(&[msg_stop()])),
+        format!("{}data: [DONE]", sse(&[msg_delta(" ")])),
+    ] {
+        let x = harness(RetryPolicy::default());
+        x.transport
+            .push(FakeResponse::sse(&format!("{closed}{end}")));
+        x.transport
+            .push(FakeResponse::sse(&ok_stream("Recovered.")));
+        let got = events(&x.exec, &req("claude-opus-4-7"));
+        assert!(tool_calls(&got).is_empty());
+        assert_eq!(text_of(&got), "Recovered.");
+        assert_eq!(body(&x.transport, 0), body(&x.transport, 1));
+    }
+}
+
+#[test]
+fn claude_stream_malformed_events_share_one_wait_budget_and_never_quote_data() {
+    let x = harness(RetryPolicy {
+        max_wait_ms: 500,
+        ..RetryPolicy::default()
+    });
+    let mut ev = vec![msg_start()];
+    ev.extend(text_block(0, "Checking."));
+    x.transport.push(FakeResponse::sse(&format!(
+        "{}data: private text\n\n",
+        sse(&ev)
+    )));
+    x.transport.push(FakeResponse::sse("data: <private>\n\n"));
+    let error = fail(&x.exec, &req("claude-opus-4-7"));
+    assert!(error.is_outage(), "{error}");
+    let said = error.to_string();
+    assert!(
+        said.contains("malformed stream event") && said.contains("9 bytes"),
+        "{said}"
+    );
+    assert!(
+        said.contains("markup") && !said.contains("private"),
+        "{said}"
+    );
+    assert!(said.contains("gave up after 2 tries"), "{said}");
+    assert_eq!(x.transport.request_count(), 2);
+    assert_eq!(x.sleeper.waits().len(), 1);
+}
+
+#[test]
+fn a_malformed_event_after_a_released_tool_never_replays_the_request() {
+    let stream =
+        include_str!("fixtures/chat_text_tool_calls.sse").replace("[DONE]", "private text");
+    let (wire, chat) = copilot(vec![("/chat/completions", FakeResponse::sse(&stream))]);
+    let x = harness_for(wire, chat, RetryPolicy::default());
+    let (got, error) = drain(&x.exec, &req("gpt-4.1"));
+    assert_eq!(tool_calls(&got).len(), 2);
+    let error = error.unwrap();
+    assert!(error.is_outage() && !error.to_string().contains("private"));
+    assert!(x.sleeper.waits().is_empty());
+}
 
 fn assert_dropped(events: &[ModelEvent], error: Option<ModelError>, why: &str) {
     assert!(

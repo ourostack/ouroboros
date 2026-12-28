@@ -13,7 +13,7 @@ use ouro_core::telemetry::MemorySink;
 use ouro_core::turn::{TurnConfig, TurnDeps, run_turn};
 use ouro_core::{
     CancelToken, ContentBlock, ManualClock, Message, ModelEvent, SeqRng, StopReason, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_mind::bundle::{BUNDLE_RELOAD_REJECTED, BundleReload, BundleWatcher};
 use ouro_mind::testing::ScriptedModel;
@@ -214,6 +214,7 @@ fn hooks_receive_one_structured_json_object_on_stdin() {
     let set = hooks(json!({"hooks": [sh("preToolUse", "cat > \"$0\"", &native)]}));
     let out = set.run_in_session(
         "s-1",
+        Trust::Friend,
         HookEvent::PreToolUse,
         "search",
         &json!({"query": "todo"}),
@@ -223,6 +224,7 @@ fn hooks_receive_one_structured_json_object_on_stdin() {
     assert_eq!(payload["event"], "preToolUse");
     assert_eq!(payload["hook_event_name"], "PreToolUse");
     assert_eq!(payload["session_id"], "s-1");
+    assert_eq!(payload["trust"], "friend");
     assert_eq!(payload["subject"], "search");
     assert_eq!(payload["tool_name"], "search");
     assert_eq!(payload["input"], json!({"query": "todo"}));

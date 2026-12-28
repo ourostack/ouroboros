@@ -24,6 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::heart::copies::turn_of;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
@@ -41,11 +42,13 @@ use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
+use ouro_core::turn::{
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
+};
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
-use ouro_mind::{ContextBudget, LaneName};
+use ouro_mind::{ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::model_context_window;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
@@ -59,12 +62,24 @@ use std::time::Duration;
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
+static TICKED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long ago the scheduler last went round, for `/v1/health`; `None` when none runs here.
+pub fn ticked_ms_ago(now_ms: u64) -> Option<u64> {
+    let at = TICKED_MS.load(Ordering::Relaxed);
+    (at > 0).then(|| now_ms.saturating_sub(at))
+}
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
 pub const MAX_REMINDER_ATTEMPTS: u32 = 3;
 /// How long an undelivered reminder waits before its second and third runs.
 const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
+
+/// How a run ended when no model on its lane could answer ([`ouro_core::ModelError::fails_over`]).
+const NO_MODEL: &str = "no_model";
 
 /// Configuration for [`BackgroundScheduler`].
 #[derive(Debug, Clone)]
@@ -108,7 +123,11 @@ pub(crate) fn still_scheduled(arc: &ArcStore, key: &str) -> ouro_arc::Result<Opt
     let id = |kind: &str| Some(key.strip_prefix(kind)?.rsplit_once(':')?.0);
     if let Some(id) = id("scheduled:") {
         let task = arc.get_scheduled_task(id)?;
-        return Ok(Some(task.is_some_and(|t| t.body.enabled)));
+        // A paused watch still owns the interrupted occurrence. Leave it for resume rather
+        // than replaying its partly finished turn independently of the scheduler.
+        return Ok(Some(task.is_some_and(|t| {
+            t.body.enabled || t.body.status == ouro_arc::TASK_PAUSED
+        })));
     }
     let Some(id) = id("habit:") else {
         return Ok(None);
@@ -200,7 +219,7 @@ pub(crate) struct RetiredHabit {
 /// The file in `habits/` a habit record was synced from. The sync stores it as `file`, with
 /// `source` set to `habits/<file>`, under the file's name without `.md` as the habit's id. A
 /// habit saved any other way names no such file.
-fn synced_habit_file(rec: &Record) -> Option<&str> {
+pub(crate) fn synced_habit_file(rec: &Record) -> Option<&str> {
     let file = rec.body.get("file").and_then(Value::as_str)?;
     let source = rec.body.get("source").and_then(Value::as_str)?;
     let synced = file.strip_suffix(".md") == Some(rec.id.as_str())
@@ -291,6 +310,13 @@ pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     }
 }
 
+/// Whether `task` will still run, in a guest's turn, which can't open the agent's private folders.
+/// The agent's own tasks saved at `friend` before `own` existed do.
+pub(crate) fn will_run_as_guest(task: &ScheduledTask) -> bool {
+    matches!(task.status.as_str(), "active" | "running" | "watching")
+        && resolve_task_trust(task).is_guest()
+}
+
 /// The trust a habit's turn runs with. A bundle habit is the owner's own standing instruction, so
 /// it runs as Family unless it sets `trust` (in the frontmatter of `habits/<id>.md`, or at the top
 /// level of the record) to `friend`, `acquaintance` or `stranger`. No guest begins a habit, so
@@ -328,6 +354,103 @@ pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
         trust = trust.min(level);
     }
     Ok(trust)
+}
+
+/// A habit that can't run as written, for a setting that can't be read.
+pub const HABIT_CANNOT_RUN: &str = "habit_cannot_run";
+
+/// What `doctor` says of the habits: each that can't run, with the line to change, and what the
+/// heartbeat does, unless it is one of those.
+pub(crate) fn check_habits(
+    arc: &ArcStore,
+    root: &std::path::Path,
+    now_ms: u64,
+) -> ouro_arc::Result<(Vec<Diagnostic>, Option<String>)> {
+    let (mut faults, mut heartbeat, mut others) = (Vec::new(), None, String::new());
+    for rec in arc.list(KIND_HABITS)? {
+        let status = extract_habit_status(&rec.body);
+        let active = status.eq_ignore_ascii_case("active");
+        let due = arc.habit_due(&rec, now_ms);
+        // What the record sets under any of `keys`.
+        let set = |keys: &[&str]| {
+            let places = [&rec.body, &rec.body["frontmatter"]];
+            let mut values = (places.iter()).flat_map(|at| keys.iter().map(|k| at[*k].as_str()));
+            values.find_map(|v| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from))
+        };
+        const RHYTHM: &[&str] = &["cadence", "schedule", "interval"];
+        const QUIET: &[&str] = &["after_activity", "afterActivity"];
+        // The setting's names, and what it should have been.
+        let fault: Option<(&[&str], &str, &str)> = if status.eq_ignore_ascii_case("paused") {
+            None
+        } else if !active {
+            Some((&["status"], "a status", "`active` or `paused`"))
+        } else if due.invalid_cadence {
+            Some((
+                RHYTHM,
+                "a rhythm",
+                "an interval like `30m` or a cron like `0 4 * * *`",
+            ))
+        } else if due.after_activity_ms.is_none() && set(QUIET).is_some() {
+            Some((QUIET, "a duration", "one like `10m` or `1h`"))
+        } else if resolve_habit_trust(&rec.body).is_err() {
+            Some((
+                &["trust"],
+                "a trust level",
+                "family, friend, acquaintance or stranger, or delete it for family",
+            ))
+        } else {
+            None
+        };
+        if let Some((keys, kind, instead)) = fault {
+            let value = set(keys).unwrap_or_default();
+            let file = format!("habits/{}.md", rec.id);
+            let (written, place) = match std::fs::read_to_string(root.join(&file)) {
+                Ok(text) => {
+                    let line = text.lines().enumerate().find(|(_, line)| {
+                        line.split_once(':').is_some_and(|(k, v)| {
+                            keys.contains(&k.trim()) && v.trim().trim_matches(['"', '\'']) == value
+                        })
+                    });
+                    // Changed since the daemon last read it, which it does before it runs a habit.
+                    let Some((n, line)) = line else { continue };
+                    (line.trim().to_string(), format!("line {} of {file}", n + 1))
+                }
+                Err(_) => (
+                    format!("{}: {value}", keys[0]),
+                    format!("`{}` in its record", keys[0]),
+                ),
+            };
+            faults.push(Diagnostic::new(
+                Severity::Error,
+                HABIT_CANNOT_RUN,
+                format!(
+                    "the habit `{}` isn't running as written: `{written}` isn't {kind}",
+                    rec.id
+                ),
+                RepairActor::AgentRunnable,
+                format!("change {place} to {instead}"),
+            ));
+        } else if rec.id == "heartbeat" {
+            heartbeat = Some((status.to_string(), due.rhythm().filter(|_| active)));
+        } else if let Some(rhythm) = due.rhythm().filter(|_| active) {
+            others.push_str(&format!(" and `{}` ({rhythm})", rec.id));
+        }
+    }
+    let heartbeat = heartbeat.map(|(status, rhythm)| match rhythm {
+        Some(rhythm) => format!("the heartbeat's rhythm is {rhythm}"),
+        None => {
+            let (is, start) = if status.eq_ignore_ascii_case("active") {
+                ("has no rhythm", "cadence: 30m")
+            } else {
+                ("is paused", "status: active")
+            };
+            format!(
+                "the heartbeat {is}, so nothing else wakes the agent by itself except tasks it \
+                 saved{others}; `{start}` in habits/heartbeat.md starts it"
+            )
+        }
+    });
+    Ok((faults, heartbeat))
 }
 
 pub(crate) fn build_habit_prompt(
@@ -370,6 +493,15 @@ fn task_target_session(task: &ScheduledTask) -> Option<String> {
     }
 }
 
+/// How long a task that runs once waits when nothing on its lane could answer. An outage lasts as
+/// long as it lasts, so these runs aren't counted as tries: the first waits as long as any failed
+/// run, and the rest as long as the last one.
+fn wait_for_a_model(arc: &ArcStore, task_id: &str) -> u64 {
+    let runs = arc.list_habit_receipts(Some(task_id)).unwrap_or_default();
+    let again = runs.iter().any(|r| r.outcome == NO_MODEL);
+    REMINDER_RETRY_BACKOFF_MS[usize::from(again)]
+}
+
 /// Which run of a reminder this is: one more than the runs its receipts record. A store that
 /// can't be read counts as the last attempt, so retries stay bounded.
 fn reminder_attempt(
@@ -382,6 +514,7 @@ fn reminder_attempt(
         .map_err(|e| e.to_string())?
         .iter()
         .filter(|r| r.kind == "scheduled_task" && r.ran_at_ms >= since_ms)
+        .filter(|r| r.outcome != NO_MODEL)
         .count();
     Ok(u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1))
 }
@@ -677,7 +810,22 @@ impl BackgroundScheduler {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
         let last = self.swept_at_ms.load(Ordering::SeqCst);
-        if last != 0 && now_ms.saturating_sub(last) < EVERY_MS {
+        let hourly = last == 0 || now_ms.saturating_sub(last) >= EVERY_MS;
+        // Look up the release hourly. A server that was busy or still cold can switch on
+        // a later idle tick, without another network lookup or blocking a turn.
+        if self.daemon.mcp_tools().update_due(hourly)
+            && (hourly || self.daemon.active_turns(None).is_empty())
+        {
+            let daemon = Arc::clone(&self.daemon);
+            std::thread::spawn(move || {
+                let root = daemon.bundle().root();
+                let turn = turn_of(daemon.copies(), root, "mcp-updates");
+                daemon
+                    .mcp_tools()
+                    .check_updates(hourly, turn, || daemon.active_turns(None).is_empty());
+            });
+        }
+        if !hourly {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
@@ -698,6 +846,12 @@ impl BackgroundScheduler {
                     .attr("error", error),
             );
         }
+        if let Some(error) = promises.cares_error.take() {
+            self.emit(
+                TelemetryEvent::new("scheduler", "old_cares_not_moved", Level::Warn, now_ms)
+                    .attr("error", error),
+            );
+        }
         if promises != crate::heart::obligations::Swept::default() {
             self.daemon.mark_snapshots_dirty();
         }
@@ -711,7 +865,8 @@ impl BackgroundScheduler {
                     .attr("bytes_freed", swept.bytes_freed)
                     .attr("promises_kept", promises.kept.len() as u64)
                     .attr("promises_pruned", promises.pruned as u64)
-                    .attr("promises_folded", promises.folded as u64),
+                    .attr("promises_folded", promises.folded as u64)
+                    .attr("cares_moved", promises.cares_moved as u64),
             );
         }
     }
@@ -971,7 +1126,12 @@ impl BackgroundScheduler {
                 || claimed.task.created_by_session.as_ref() == Some(chat)
         });
         let recent = shown.map(|chat| {
-            let mut recent = recent_exchange(&self.daemon, &chat, now_ms);
+            let mut recent = recent_exchange(
+                &self.daemon,
+                &chat,
+                resolve_task_trust(&claimed.task),
+                now_ms,
+            );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
             let host = self.daemon.sense_host();
             let copies = self.daemon.copies();
@@ -1014,6 +1174,7 @@ impl BackgroundScheduler {
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
 
+        let mut no_model = false;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -1042,6 +1203,10 @@ impl BackgroundScheduler {
             Err(e) => {
                 let err_msg = self.daemon.redactor().redact(&e.to_string());
                 report.errors.push(err_msg.clone());
+                no_model = matches!(
+                    &e, DaemonError::Turn(TurnError::Model(why)) if why.fails_over()
+                ) && target.is_none()
+                    && claimed.task.one_shot;
                 // A turn that failed keeps the steps it finished, a delivery among them.
                 let delivered = if target.is_some() {
                     self.daemon.saved_turn_deliveries(&run_session, &key)
@@ -1161,6 +1326,10 @@ impl BackgroundScheduler {
             summary = truncate_summary(&format!("Not sent: {}", why.unwrap_or("no reason given")));
         }
 
+        let out_wait_ms = no_model.then(|| wait_for_a_model(arc, &claimed.task.id));
+        if no_model {
+            outcome_str = NO_MODEL.into();
+        }
         let receipt = HabitReceipt::new(
             format!(
                 "rcpt-{}-{finished_ms}-{}",
@@ -1245,11 +1414,15 @@ impl BackgroundScheduler {
                 diagnostic = Some(text.clone());
             }
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
-                // A task that runs once and tells no one gets the retries a reminder gets.
+                // A task that runs once and tells no one gets the retries a reminder gets, and
+                // waits out a model that can't answer: its line reaches no one else.
                 let again = (task_outcome == "failed" && claimed.task.one_shot)
                     .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
                     .flatten()
-                    .map(|wait_ms| finished_ms.saturating_add(*wait_ms));
+                    .copied();
+                let again = out_wait_ms
+                    .or(again)
+                    .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
@@ -1595,8 +1768,12 @@ impl BackgroundScheduler {
                             })
                             .map(|_| ())
                     };
+                    let ticked =
+                        || TICKED_MS.store(this.daemon.clock().now_ms(), Ordering::Relaxed);
+                    ticked();
                     while wait(interval, &kicked) {
                         this.tick_tasks(Some(&start));
+                        ticked();
                     }
                 });
             })
@@ -1814,7 +1991,7 @@ impl HabitRunner for LiveHabitRunner {
         crate::push_line(&mut evidence, &limits.unwrap_or_default());
         for text in crate::proprioception::inner::shared_now(
             &view,
-            (lane == LaneName::Inner).then_some(model.as_ref()),
+            (lane == LaneName::Inner && !trust.is_guest()).then_some(model.as_ref()),
             now_ms,
         ) {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
@@ -1825,14 +2002,16 @@ impl HabitRunner for LiveHabitRunner {
             instructions,
             tools.descriptors(),
             &history,
-            budget,
-        );
+            budget.clone(),
+        )
+        .for_trust(trust);
         cfg.system = ouro_mind::assemble(&prompt_input).system;
         if cfg.system.is_empty() {
             cfg.system
                 .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
                     bundle,
                     instructions,
+                    trust,
                 )));
         }
 
@@ -1843,6 +2022,23 @@ impl HabitRunner for LiveHabitRunner {
             bundle.root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
+        );
+        // A habit's history is read at the trust it runs with now.
+        let model = crate::TrimmingExecutor::new(
+            &model,
+            budget,
+            &session,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+            crate::TurnGuard {
+                start: own,
+                evidence_first: true,
+            },
+            (
+                trust,
+                None,
+                crate::outbound_record::TakenSends::of(&history),
+            ),
         );
         let deps = TurnDeps {
             model: &model,
@@ -1928,6 +2124,7 @@ impl HabitRunner for LiveHabitRunner {
                 bundle.root(),
                 &self.store,
                 &session,
+                trust,
                 history.get(own..).unwrap_or_default(),
                 self.clock.now_ms(),
             );

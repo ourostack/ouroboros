@@ -34,6 +34,7 @@
 
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
+use crate::friends_living::FRIENDS_PACKAGE;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -44,12 +45,16 @@ use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
     McpError, StdioTransport, Tool, ToolResult, Transport,
 };
+use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
+
+mod updates;
+pub use updates::set_updates;
 
 /// What a server needs done each time it is about to start, or why that failed.
 pub type BeforeStart = Arc<dyn Fn(&McpServerEntry) -> Result<(), String> + Send + Sync>;
@@ -115,7 +120,7 @@ pub fn exposed_name(server: &str, tool: &str) -> String {
     format!("{}_{suffix}", &full[..MAX_TOOL_NAME - 9])
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpEntryTransport {
     Stdio {
         command: String,
@@ -129,7 +134,7 @@ pub enum McpEntryTransport {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerEntry {
     pub name: String,
     pub transport: McpEntryTransport,
@@ -331,6 +336,7 @@ struct ServerView {
 
 struct ServerSlot {
     entry: McpServerEntry,
+    package: Option<updates::Package>,
     state: ServerState,
     /// Tools from the server's last good connection. They stay listed while it is down: calling
     /// one is what restarts it, and the model's tool list doesn't change under it.
@@ -359,6 +365,7 @@ struct ServerSlot {
 impl ServerSlot {
     fn new(entry: McpServerEntry) -> Self {
         Self {
+            package: None,
             entry,
             state: ServerState::Pending,
             tools: Vec::new(),
@@ -598,6 +605,9 @@ pub struct McpClientTools {
     /// One per server, held while checking and restarting it, so calls that find it down at
     /// the same moment restart it once.
     restart_locks: Vec<Mutex<()>>,
+    update_lock: Mutex<()>,
+    /// Where [`updates`] asks about releases at a start, in place of public npm.
+    registry: OnceLock<String>,
     inner: Mutex<InnerState>,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
@@ -653,16 +663,15 @@ fn parse_string_map(value: Option<&Value>, field: &str) -> Result<Vec<(String, S
 /// Reads the optional `"mcpServers"` object from `<bundle>/agent.json`.
 /// Invalid entries produce non-blocking diagnostics rather than aborting load.
 pub fn load_bundle_mcp_entries(bundle_root: &Path) -> (Vec<McpServerEntry>, Vec<String>) {
+    let Ok((_, root)) = updates::read_config(bundle_root) else {
+        return (Vec::new(), Vec::new());
+    };
+    parse_entries(&root)
+}
+
+fn parse_entries(root: &Value) -> (Vec<McpServerEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
-    let path = bundle_root.join("agent.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (entries, diagnostics);
-    };
-    let Ok(root) = serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
-    else {
-        return (entries, diagnostics);
-    };
     let Some(raw_servers) = root.get("mcpServers") else {
         return (entries, diagnostics);
     };
@@ -2145,10 +2154,12 @@ impl McpClientTools {
         credentials: Arc<CredentialManager>,
         redactor: Arc<SecretRedactor>,
     ) -> Self {
+        let bundle_root = bundle_root.into();
         let restart_locks = entries.iter().map(|_| Mutex::new(())).collect();
-        let slots = entries.into_iter().map(ServerSlot::new).collect();
+        let mut slots: Vec<_> = entries.into_iter().map(ServerSlot::new).collect();
+        updates::identify(&bundle_root, &mut slots);
         Self {
-            bundle_root: bundle_root.into(),
+            bundle_root,
             credentials,
             redactor,
             timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -2156,6 +2167,8 @@ impl McpClientTools {
             restart_policy: RestartPolicy::default(),
             startup_log: Arc::new(NullSink),
             restart_locks,
+            update_lock: Mutex::new(()),
+            registry: OnceLock::new(),
             inner: Mutex::new(InnerState {
                 attempted: false,
                 closed: false,
@@ -2263,6 +2276,7 @@ impl McpClientTools {
         std::thread::scope(|scope| {
             for (idx, entry, startup, first) in starts {
                 scope.spawn(move || {
+                    let entry = self.pick_release(idx, entry, &startup);
                     let outcome = if first {
                         self.start_at_boot(&entry, &startup)
                     } else {
@@ -2270,6 +2284,7 @@ impl McpClientTools {
                     };
                     drop(startup);
                     self.publish_start(idx, outcome);
+                    self.remember_release(idx);
                 });
             }
         });
@@ -2558,6 +2573,7 @@ impl McpClientTools {
         };
 
         // Vault notes were reported when the server first started, so a restart drops them.
+        let entry = self.pick_release(idx, entry, &startup);
         let outcome = self.connect_before(&entry, &startup);
         let revival = Revival::of(&entry);
         let mut inner = self.lock_inner();
@@ -2728,6 +2744,10 @@ impl McpClientTools {
     /// It checks each stdio server's process as it reads, so a server whose process exited
     /// reads `"connected": false`, with the exit as its `error`.
     pub fn status_snapshot(&self) -> Value {
+        let config = self
+            .has_packages()
+            .then(|| updates::read_config(&self.bundle_root).ok())
+            .flatten();
         let guard = self.lock_inner();
         let views = self.views(&guard);
         let count = |status: Status| views.iter().filter(|v| v.status == status).count();
@@ -2758,6 +2778,10 @@ impl McpClientTools {
                 }
                 if let Some(pid) = view.pid {
                     server["pid"] = json!(pid);
+                }
+                if let Some(package) = &slot.package {
+                    server["package"] =
+                        package.status(slot, view.status, config.as_ref().map(|(_, root)| root));
                 }
                 if let Some(stderr) = &view.stderr {
                     server["stderr"] = json!(self.redactor.redact(stderr));
@@ -2851,6 +2875,34 @@ impl Drop for McpClientTools {
     }
 }
 
+/// The exact friends version `entry` launches: only what `npx -y <package>@<version>` names.
+fn version(entry: &McpServerEntry) -> Option<Version> {
+    let McpEntryTransport::Stdio { command, args, .. } = &entry.transport else {
+        return None;
+    };
+    let [yes, spec, ..] = args.as_slice() else {
+        return None;
+    };
+    if command != "npx" || !matches!(yes.as_str(), "-y" | "--yes") {
+        return None;
+    }
+    Version::parse(spec.strip_prefix(FRIENDS_PACKAGE)?.strip_prefix('@')?).ok()
+}
+
+/// The friends version `client` is connected to: what it says itself, or `launch` when it says the
+/// `0.1.0` that every alpha so far does. A server of another name, such as a proxy or a fork, says
+/// its own version and not that of the friends behind it.
+fn running(client: &Client, launch: &Version) -> Option<Version> {
+    let info = client.server_info();
+    if info["name"] != "friends-mcp-server" {
+        return None;
+    }
+    if info["version"] == "0.1.0" {
+        return Some(launch.clone());
+    }
+    Version::parse(info["version"].as_str()?).ok()
+}
+
 impl McpClientTools {
     /// Whether the bundle configures a server by this name.
     pub fn has_server(&self, server: &str) -> bool {
@@ -2858,6 +2910,18 @@ impl McpClientTools {
             .slots
             .iter()
             .any(|slot| slot.entry.name == server)
+    }
+
+    /// The version of [`FRIENDS_PACKAGE`] that `server` runs, starting it if it hasn't started.
+    /// `None` while it isn't connected, or when nothing says for certain: see [`running`].
+    pub fn friends_version(&self, server: &str) -> Option<Version> {
+        self.ensure_connected();
+        let guard = self.lock_inner();
+        let slot = guard.slots.iter().find(|slot| slot.entry.name == server)?;
+        let ServerState::Connected { client, .. } = &slot.state else {
+            return None;
+        };
+        running(client, &version(&slot.entry)?)
     }
 
     /// Every tool the servers offer, starting those that haven't started.

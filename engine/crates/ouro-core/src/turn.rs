@@ -15,7 +15,7 @@ use crate::exec::{
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
-    cut_off_call, sort_tool_descriptors, tail,
+    cut_off_call, deed, sort_tool_descriptors, tail,
 };
 pub use crate::policy::ApprovalDisposition;
 use crate::policy::{
@@ -50,7 +50,7 @@ pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
-const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
+const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
@@ -130,7 +130,7 @@ impl Cause {
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
     fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
-        let call = format!("{}\0{tool}\0{}", self.key, input);
+        let call = format!("{}\0{tool}\0{}", self.key, deed(tool, input));
         let digest = Sha256::digest(call.as_bytes());
         let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
@@ -708,6 +708,22 @@ fn event(deps: &TurnDeps, cfg: &TurnConfig, name: &str, level: Level) -> Telemet
         .attr("lane", cfg.lane.as_str())
 }
 
+// Pair overlapping turns without putting a session identifier in the diagnostic store.
+fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> i64 {
+    let mut bytes = [0; 8];
+    crate::OsRng.fill(&mut bytes);
+    let id = i64::from_ne_bytes(bytes);
+    deps.telemetry
+        .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
+    id
+}
+
+fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: i64, failed: bool) {
+    let level = if failed { Level::Warn } else { Level::Info };
+    deps.telemetry
+        .emit(event(deps, cfg, "turn_end", level).attr("turn_id", id));
+}
+
 /// Emits a `hook_run` event for each hook in `out`, tagged with the turn's session and lane.
 fn record_hooks(deps: &TurnDeps, cfg: &TurnConfig, out: &HookOutcome) {
     for run in &out.runs {
@@ -732,7 +748,7 @@ fn run_hooks(
     }
     let out = deps
         .hooks
-        .run_in_session(&cfg.session_id, event, subject, input);
+        .run_in_session(&cfg.session_id, cfg.trust, event, subject, input);
     record_hooks(deps, cfg, &out);
     out
 }
@@ -861,8 +877,7 @@ pub fn run_turn_observed(
     user: Message,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    deps.telemetry
-        .emit(event(deps, cfg, "turn_start", Level::Info));
+    let trace = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
     history.push(user);
     let mut usage = Usage::default();
@@ -877,10 +892,9 @@ pub fn run_turn_observed(
         ownership_fence: None,
         suspended_successor_generation: None,
     };
-    let outcome = drive(deps, cfg, history, &mut usage, &mut dctx)?;
-    deps.telemetry
-        .emit(event(deps, cfg, "turn_end", Level::Info));
-    Ok(outcome)
+    let outcome = drive(deps, cfg, history, &mut usage, &mut dctx);
+    end_turn_trace(deps, cfg, trace, outcome.is_err());
+    outcome
 }
 
 /// Resumes a turn suspended on a digest-bound approval. Verification and session/history
@@ -939,7 +953,8 @@ pub fn resume_turn_durable(
     observer: TurnObserver<'_>,
     commit_history: Option<OnHistoryCommit<'_>>,
 ) -> ResumeReport {
-    resume_turn_durable_with_liveness(
+    let trace = begin_turn_trace(deps, cfg);
+    let report = resume_turn_durable_with_liveness(
         deps,
         cfg,
         history,
@@ -947,7 +962,9 @@ pub fn resume_turn_durable(
         observer,
         commit_history,
         &is_os_pid_alive,
-    )
+    );
+    end_turn_trace(deps, cfg, trace, report.result.is_err());
+    report
 }
 
 /// Same as [`resume_turn_durable`], with an injectable OS PID liveness predicate for
@@ -5906,6 +5923,7 @@ fn drive(
         let mut req_messages = history.clone();
         for message in &mut req_messages {
             message.read_notes.clear();
+            message.pending_trim = None;
             message.wait = None;
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
@@ -6642,7 +6660,7 @@ struct CallStep {
 /// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
 /// to `max_parallel_reads` at a time; every other call runs alone. `forced` carries the
 /// approval decision for the call at `start` when resuming: that call runs (or is refused)
-/// exactly as decided, without hooks or policy. While steering guidance is queued, a
+/// exactly as decided, without hooks or policy. While a person's words or an urgent note wait, a
 /// consequential call runs only when it says it is safe to run twice; otherwise it and the
 /// calls after it are skipped so the model can re-plan.
 fn process_calls(
@@ -6701,9 +6719,8 @@ fn process_calls(
         }
         let failed =
             |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { is_error: true, .. });
-        let unread = waited
-            || results.iter().any(failed)
-            || !results.is_empty() && deps.cancel.has_steering();
+        let unread =
+            waited || results.iter().any(failed) || !results.is_empty() && deps.cancel.has_unread();
         if is_rest(&calls[i]) && forced.is_none() && unread {
             skipped(calls, i, &mut results, NOT_RESTED);
             break;
@@ -6872,6 +6889,8 @@ fn process_calls(
             results.clone(),
         );
         cp.asker_trust = cfg.trust;
+        // Answered by someone with at least the trust of the turn that asked.
+        cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
         cp.assistant_message_id = assistant_message_id

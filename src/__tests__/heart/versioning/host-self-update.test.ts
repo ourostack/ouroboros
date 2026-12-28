@@ -10,6 +10,9 @@ import {
   gentleUpdaterCommand,
   hostSelfUpdatePath,
   memAvailableBytes,
+  ownMemoryStat,
+  updaterPassArgs,
+  usableMemoryBytes,
   readHostSelfUpdateConfig,
   renderHostSelfUpdateConfig,
   writeHostSelfUpdateConfig,
@@ -63,7 +66,7 @@ describe("host self-update config", () => {
       "  install: lean (no optional dependencies), at the lowest CPU and I/O priority",
       "  waits while MemAvailable is below 250 MB",
       "  keeps 0 MB free beyond the new version and its 64 MiB headroom",
-      "  keeps 5 versions, current and previous first; when an install would not fit, first removes all but current and previous",
+      "  keeps 5 versions; when space is tight, removes spare versions first, then the previous one if needed; keeps the current version for rollback",
     ].join("\n"))
     expect(renderHostSelfUpdateConfig({ ...ON, keepVersions: 2 })).toContain("keeps 2 versions")
     expect(renderHostSelfUpdateConfig({ ...ON, lean: false })).toContain("install: full,")
@@ -72,6 +75,33 @@ describe("host self-update config", () => {
   it("reads MemAvailable from /proc/meminfo", () => {
     expect(memAvailableBytes("MemTotal:        1010688 kB\nMemFree:          302000 kB\nMemAvailable:     512000 kB\n")).toBe(512000 * 1024)
     expect(memAvailableBytes("MemTotal: 1 kB\n")).toBeNull()
+  })
+
+  it("counts file cache the kernel can drop as available under a cgroup limit, never more than the host has", () => {
+    const MB = 1024 * 1024
+    const files: Record<string, string> = {
+      "/proc/self/cgroup": "0::/app/ouro\n",
+      "/sys/fs/cgroup/app/ouro/memory.stat": `anon 1\nfile ${700 * MB}\ninactive_file ${600 * MB}\nactive_file ${100 * MB}\n`,
+    }
+    const read = (file: string) => { if (!(file in files)) throw new Error("ENOENT"); return files[file]! }
+    // A release was just unpacked in a 1 GiB container: 20 MB is free on paper.
+    expect(usableMemoryBytes(4000 * MB, 20 * MB, ownMemoryStat(read))).toBe(620 * MB)
+    expect(usableMemoryBytes(300 * MB, 20 * MB, ownMemoryStat(read))).toBe(300 * MB)
+    expect(usableMemoryBytes(4000 * MB, 20 * MB, null)).toBe(20 * MB)
+    files["/proc/self/cgroup"] = "5:memory:/docker/x\n"
+    expect(ownMemoryStat(read)).toBeNull()
+    expect(ownMemoryStat(() => { throw new Error("ENOENT") })).toBeNull()
+  })
+
+  it("starts a pass without the launcher waiting beside it, unless the recorded choice needs putting right", () => {
+    const selected = { entry: "/v/2/entry.js", version: "2", recorded: "2", launcher: "/bin/launcher.js" }
+    const direct = ["/v/2/entry.js", "self-update", "--unattended"]
+    const launched = ["/bin/launcher.js", "self-update", "--unattended"]
+    expect(updaterPassArgs(selected, () => true)).toEqual(direct)
+    expect(updaterPassArgs({ ...selected, recorded: null }, () => true)).toEqual(direct)
+    expect(updaterPassArgs({ ...selected, recorded: "1" }, () => true)).toEqual(launched)
+    expect(updaterPassArgs({ ...selected, version: null, recorded: null }, () => true)).toEqual(launched)
+    expect(updaterPassArgs(selected, () => false)).toEqual(launched)
   })
 
   it("runs the updater under ionice and nice when the host has them", () => {

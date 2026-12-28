@@ -1635,7 +1635,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
 
   const blockedToolNames = ["shell", "read_file", "write_file", "edit_file", "glob", "grep"]
 
-  it("returns all tools for acquaintance on remote channel (guardrails at exec time)", async () => {
+  it("leaves this machine's tools out of an acquaintance's menu", async () => {
     vi.resetModules()
     const { getToolsForChannel } = await import("../../repertoire/tools")
     const friend = makeFriend("acquaintance")
@@ -1643,11 +1643,11 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     const result = getToolsForChannel(bbCaps, undefined, context)
     const names = result.map((t: any) => t.function.name)
     for (const tool of blockedToolNames) {
-      expect(names).toContain(tool)
+      expect(names).not.toContain(tool)
     }
   })
 
-  it("returns all tools for stranger on remote channel (guardrails at exec time)", async () => {
+  it("leaves this machine's tools out of a stranger's menu", async () => {
     vi.resetModules()
     const { getToolsForChannel } = await import("../../repertoire/tools")
     const friend = makeFriend("stranger")
@@ -1655,7 +1655,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     const result = getToolsForChannel(bbCaps, undefined, context)
     const names = result.map((t: any) => t.function.name)
     for (const tool of blockedToolNames) {
-      expect(names).toContain(tool)
+      expect(names).not.toContain(tool)
     }
   })
 
@@ -1673,7 +1673,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     }
   })
 
-  it("allows local tools for friend in group chat on remote channel", async () => {
+  it("leaves this machine's tools out of a friend's menu in a group chat", async () => {
     vi.resetModules()
     const { getToolsForChannel } = await import("../../repertoire/tools")
     const friend = makeFriend("friend", [
@@ -1683,7 +1683,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     const result = getToolsForChannel(teamsCaps, undefined, context)
     const names = result.map((t: any) => t.function.name)
     for (const tool of blockedToolNames) {
-      expect(names).toContain(tool)
+      expect(names).not.toContain(tool)
     }
   })
 
@@ -1699,7 +1699,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     }
   })
 
-  it("allows local tools for friend in 1:1 on remote channel", async () => {
+  it("leaves this machine's tools out of a friend's menu in a chat of their own", async () => {
     vi.resetModules()
     const { getToolsForChannel } = await import("../../repertoire/tools")
     const friend = makeFriend("friend")
@@ -1707,11 +1707,11 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     const result = getToolsForChannel(bbCaps, undefined, context)
     const names = result.map((t: any) => t.function.name)
     for (const tool of blockedToolNames) {
-      expect(names).toContain(tool)
+      expect(names).not.toContain(tool)
     }
   })
 
-  it("never blocks local tools on CLI regardless of trust level", async () => {
+  it("offers this machine's tools to family only on the CLI too, whatever the channel", async () => {
     vi.resetModules()
     const { getToolsForChannel } = await import("../../repertoire/tools")
     for (const trustLevel of ["stranger", "acquaintance", "friend", "family"]) {
@@ -1720,12 +1720,12 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
       const result = getToolsForChannel(cliCaps, undefined, context)
       const names = result.map((t: any) => t.function.name)
       for (const tool of blockedToolNames) {
-        expect(names).toContain(tool)
+        expect(names.includes(tool)).toBe(trustLevel === "family")
       }
     }
   })
 
-  it("execTool allows read_file for acquaintance on remote channel (no channel blocking)", async () => {
+  it("refuses read_file to an acquaintance", async () => {
     vi.resetModules()
     vi.mocked(fs.readFileSync).mockReturnValue(Buffer.from("file content"))
     const { execTool } = await import("../../repertoire/tools")
@@ -1737,7 +1737,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
       },
     }
     const result = await execTool("read_file", { path: "/tmp/test.txt" }, ctx)
-    expect(result).toBe("file content")
+    expect(result).toContain("read_file is only for my family")
   })
 
   it("execTool allows read_file for family in group chat on remote channel", async () => {
@@ -1758,7 +1758,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
     expect(result).toBe("file content")
   })
 
-  it("execTool allows read_file for stranger on remote channel (no channel blocking)", async () => {
+  it("refuses read_file to a stranger", async () => {
     vi.resetModules()
     vi.mocked(fs.readFileSync).mockReturnValue(Buffer.from("file content"))
     const { execTool } = await import("../../repertoire/tools")
@@ -1770,7 +1770,7 @@ describe("tool access trust-level alignment (D1b Rule 1)", () => {
       },
     }
     const result = await execTool("read_file", { path: "/tmp/test.txt" }, ctx)
-    expect(result).toBe("file content")
+    expect(result).toContain("read_file is only for my family")
   })
 })
 

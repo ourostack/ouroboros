@@ -1,8 +1,11 @@
 use crate::common::{bundle, store_in};
-use ouro_arc::{ArcError, ArcStore, KIND_OBLIGATIONS_INNER, Lane, TYPED_KINDS, bundle_db_path};
+use ouro_arc::{
+    ArcError, ArcStore, KIND_OBLIGATIONS_INNER, KIND_SCHEDULED_TASKS, Lane, Place, QueryOptions,
+    Source, TYPED_KINDS, TableLookupFilter, bundle_db_path,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Item {
@@ -11,6 +14,193 @@ struct Item {
 
 fn item(t: &str) -> Item {
     Item { title: t.into() }
+}
+
+/// `body` read back as a record from before sources, whatever it hints at.
+fn unknown_place(store: &ArcStore, kind: &str, id: &str, body: &Value) {
+    store.put_record(kind, id, body).unwrap();
+    let source = store.record_source(kind, id).unwrap();
+    assert_eq!(source, Source::default(), "{body}");
+    assert_eq!(source.place, Place::Unknown);
+    assert_eq!(&store.get_record(kind, id).unwrap().unwrap().body, body);
+}
+
+#[test]
+fn a_record_from_before_has_an_unknown_place_whatever_its_body_hints_at() {
+    let b = bundle();
+    let store = store_in(b.path());
+    for (id, body) in [
+        (
+            "v1",
+            json!({"origin": {"channel": "teams", "key": "room", "friendId": "pat"}}),
+        ),
+        (
+            "tool",
+            json!({"sourceProvenance": {"source": "track_promise", "ref": "teams:two"}}),
+        ),
+        ("none", json!({"owedTo": {"friendId": "pat"}})),
+    ] {
+        unknown_place(&store, "obligations", id, &body);
+    }
+    let mut task = store.wake_task("old".into(), "job".into(), "pack".into(), "friend", 7);
+    task.created_by_session = Some("teams:room".into());
+    task.target_sense = Some("teams".into());
+    task.target_conversation_id = Some("not-the-author".into());
+    unknown_place(&store, KIND_SCHEDULED_TASKS, "old", &json!(task));
+    for run in ["scheduled:old", "scheduled:gone"] {
+        let source = store.source_for_session(run, Some(9)).unwrap();
+        assert_eq!(source, Source::default(), "{run}");
+    }
+}
+
+#[test]
+fn what_a_session_saves_belongs_to_it_and_a_run_to_its_tasks_place() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store.set_machine("mini").unwrap();
+    let place = |session: &str| {
+        let source = store.source_for_session(session, Some(9)).unwrap();
+        assert_eq!(source.machine.as_deref(), Some("mini"));
+        source.place
+    };
+    // What is said in a terminal is said to somebody, on one machine.
+    for chat in ["teams:room#thread", "mcp:tool", "cli", "film-look"] {
+        assert_eq!(place(chat), Place::Chat(chat.into()));
+    }
+    assert_eq!(place("habit:asked-for-somewhere"), Place::Unknown);
+    assert_eq!(place(""), Place::Unknown);
+    let from = store.source_for_session("teams:room", Some(9)).unwrap();
+    let mut session = "teams:room".to_string();
+    for id in ["first", "second"] {
+        let mut task = store.wake_task(id.into(), "job".into(), "pack".into(), "friend", 7);
+        task.created_by_session = Some(session);
+        let source = task.created_by_session.as_deref().unwrap();
+        let source = store.source_for_session(source, Some(9)).unwrap();
+        store.create_scheduled_task_from(&task, &source).unwrap();
+        session = format!("scheduled:{id}");
+        assert_eq!(store.source_for_session(&session, Some(10)).unwrap(), from);
+    }
+}
+
+#[test]
+fn an_older_copy_can_learn_the_first_place_but_cannot_replace_it() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
+    store.create_scheduled_task(&task).unwrap();
+    let original = Source::session("teams:first", Some(1));
+    let later = Source::session("teams:later", Some(2));
+    for source in [&original, &later] {
+        store.learn_task_source(&task, &json!(source)).unwrap();
+    }
+    let kept = || store.source_for_session("scheduled:one", None).unwrap();
+    assert_eq!(kept(), original);
+    let known = store.get_scheduled_task("one").unwrap().unwrap();
+    assert_eq!(known.generation, 1);
+    // An older build writes back only what it knows, and that isn't where the source is.
+    store
+        .cas_update(KIND_SCHEDULED_TASKS, "one", 1, &json!(task))
+        .unwrap();
+    assert_eq!(kept(), original);
+    store.delete_record(KIND_SCHEDULED_TASKS, "one", 2).unwrap();
+    assert_eq!(kept(), Source::default());
+    store.create_scheduled_task_from(&task, &later).unwrap();
+    assert_eq!(kept(), later);
+    // One an older build deleted leaves its source, which the next task of that id doesn't get.
+    Connection::open(bundle_db_path(b.path()))
+        .unwrap()
+        .execute("DELETE FROM scheduled_tasks WHERE id = 'one'", [])
+        .unwrap();
+    store.create_scheduled_task_from(&task, &original).unwrap();
+    assert_eq!(kept(), original);
+}
+
+#[test]
+fn another_task_under_a_reused_id_does_not_get_the_old_ones_place() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
+    store.create_scheduled_task(&task).unwrap();
+    let mut other = task.clone();
+    other.created_at_ms = Some(2);
+    let source = json!(Source::session("teams:other", Some(2)));
+    store.learn_task_source(&other, &source).unwrap();
+    other.created_at_ms = task.created_at_ms;
+    other.created_by_session = Some("teams:other".into());
+    store.learn_task_source(&other, &source).unwrap();
+    let kept = store.record_source(KIND_SCHEDULED_TASKS, "one").unwrap();
+    assert_eq!(kept, Source::default());
+}
+
+#[test]
+fn no_query_or_count_shows_where_a_record_came_from() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store
+        .put_record("subagents", "s1", &json!({"id": "s1"}))
+        .unwrap();
+    let asked = |sql: &str| store.query_readonly(sql, QueryOptions::default());
+    let looked = || {
+        store
+            .query_table_readonly(
+                "records",
+                &TableLookupFilter::default(),
+                QueryOptions::default(),
+            )
+            .unwrap()
+    };
+    let queries = [
+        "SELECT * FROM arc_records",
+        "SELECT * FROM records",
+        "SELECT kind, count(*) FROM main.arc_records GROUP BY kind",
+        "WITH r AS (SELECT * FROM Main.Arc_Records) SELECT rowid, id FROM arc_records",
+        "SELECT id, state FROM arc_records WHERE body->>'id' = 's1'",
+        "PRAGMA table_info(arc_records)",
+    ];
+    let before = queries.map(|sql| format!("{:?}", asked(sql)));
+    let (rows, counts) = (looked(), store.db_stats().unwrap().tables);
+    let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
+    let source = Source::session("teams:secret-room", Some(1));
+    store.create_scheduled_task_from(&task, &source).unwrap();
+    for (sql, before) in queries.iter().zip(before) {
+        assert_eq!(format!("{:?}", asked(sql)), before, "{sql}");
+    }
+    assert_eq!(looked().rows, rows.rows);
+    let after = store.db_stats().unwrap().tables;
+    assert_eq!(after["arc_records"], counts["arc_records"]);
+    for name in ["rowid", "oid"] {
+        let row = asked(&format!("SELECT {name}, id FROM arc_records")).unwrap();
+        assert_eq!(row.rows, [json!({name: 1, "id": "s1"})]);
+    }
+    // Nor does the help for a mistaken query.
+    let help = asked("SELECT nonsense FROM arc_records").unwrap_err();
+    assert!(!help.to_string().contains("said_by"), "{help}");
+}
+
+#[test]
+fn what_a_later_build_wrote_is_unknown_here_and_handed_on_whole() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let written = [
+        json!({"place": {"hologram": "x"}, "at_ms": 5, "only": true}),
+        json!("unreadable"),
+    ];
+    for (n, source) in written.iter().enumerate() {
+        let id = format!("task-{n}");
+        let task = store.wake_task(id.clone(), "task".into(), "pack".into(), "friend", 1);
+        store.create_scheduled_task(&task).unwrap();
+        store.learn_task_source(&task, source).unwrap();
+        let read = store.record_source(KIND_SCHEDULED_TASKS, &id).unwrap();
+        let at_ms = source["at_ms"].as_u64();
+        assert_eq!(
+            read,
+            Source {
+                at_ms,
+                ..Source::default()
+            }
+        );
+        assert_eq!(&store.task_sources(&[task]).unwrap()[&id], source);
+    }
 }
 
 #[test]
@@ -344,6 +534,7 @@ fn day_from_ms_is_utc_calendar() {
 #[test]
 fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
     use std::sync::{Arc, Barrier};
+    use std::time::Instant;
 
     const THREADS: usize = 8;
     const ROUNDS: usize = 8;
@@ -357,33 +548,77 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
             let db = db.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let mut context = String::new();
                 barrier.wait();
-                let store = ArcStore::open_with_busy_report(&db, |report| {
-                    context = format!(" ({report})");
-                })
-                .unwrap_or_else(|e| {
-                    panic!("round {round} thread {idx} failed to open fresh db: {e}{context}")
+                let (store, context) = ArcStore::open_with_setup_report(&db);
+                let store = store.unwrap_or_else(|e| {
+                    panic!("round {round} thread {idx} failed to open fresh db: {e} ({context})")
                 });
-                assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
-                store
-                    .put_record("cares", &format!("care-{idx}"), &json!({"idx": idx}))
-                    .unwrap_or_else(|e| {
-                        panic!("round {round} thread {idx} failed to write after open: {e}")
-                    });
+                let version = store.schema_version().unwrap_or_else(|e| {
+                    panic!(
+                        "round {round} thread {idx} failed to read schema version: {e} ({context})"
+                    )
+                });
+                assert_eq!(
+                    version,
+                    ouro_arc::SCHEMA_VERSION,
+                    "round {round} thread {idx} schema version mismatch ({context})"
+                );
+                let id = format!("care-{idx}");
+                let body = json!({"idx": idx});
+                // This call includes SQLite's own busy wait, not just time holding the lock.
+                let started = Instant::now();
+                let write = store.put_record("cares", &id, &body);
+                let context = format!(
+                    "first_write_us={}, {context}",
+                    started.elapsed().as_micros()
+                );
+                write.unwrap_or_else(|e| {
+                    panic!("round {round} thread {idx} failed to write after open: {e} ({context})")
+                });
+                format!("round {round} thread {idx} opened fresh db: {context}")
             }));
         }
+        // A waiter can fail before the writer commits. Join everyone before
+        // failing the round so the writer's timings make it into the CI log.
+        let mut reports = Vec::new();
+        let mut failure = None;
         for handle in handles {
-            handle.join().unwrap();
+            match handle.join() {
+                Ok(report) => reports.push(report),
+                Err(err) => failure = Some(err),
+            }
         }
-        let verify = ArcStore::open(&db).unwrap();
-        assert_eq!(verify.list("cares").unwrap().len(), THREADS);
-        let raw = Connection::open(&db).unwrap();
-        let mode: String = raw
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        if let Some(failure) = failure {
+            eprintln!("{}", reports.join("\n"));
+            std::panic::resume_unwind(failure);
+        }
+        verify_open_round(&db, THREADS, &reports);
     }
+}
+
+fn verify_open_round(db: &std::path::Path, threads: usize, reports: &[String]) {
+    let verify = || -> ouro_arc::Result<()> {
+        let store = ArcStore::open(db)?;
+        let count = store.list("cares")?.len();
+        assert_eq!(count, threads, "{}", reports.join("\n"));
+        let raw = Connection::open(db)?;
+        let mode: String = raw.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "wal", "{}", reports.join("\n"));
+        Ok(())
+    };
+    if let Err(err) = verify() {
+        panic!("failed to verify fresh db: {err}\n{}", reports.join("\n"));
+    }
+}
+
+#[test]
+#[should_panic(expected = "migration_write_locks=1")]
+fn a_missing_record_keeps_the_opener_timing_in_the_failure() {
+    let b = bundle();
+    let db = bundle_db_path(b.path());
+    let (store, report) = ArcStore::open_with_setup_report(&db);
+    drop(store.unwrap());
+    verify_open_round(&db, 1, &[report]);
 }
 
 #[test]

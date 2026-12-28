@@ -26,15 +26,20 @@ const LAUNCHER_SCRIPT = `#!/usr/bin/env node
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const cp = require("child_process");
 const home = path.join(os.homedir(), ".ouro-cli");
 const current = path.join(home, "CurrentVersion");
 const intentPath = path.join(home, "version-intent.json");
 const entryRel = "node_modules/@ouro.bot/cli/dist/heart/daemon/ouro-entry.js";
+const [command, arg, verb] = process.argv.slice(2);
+const inspect = ["status", "doctor", "version"].includes(command) || (command === "--agent" && verb === "status")
+  || (command === "self-update" && arg === "status") || (command === "update" && arg);
+let entry = path.join(current, entryRel);
 let intent = null;
 try {
-  intent = JSON.parse(fs.readFileSync(intentPath, "utf8"));
-  if (intent.schemaVersion !== 1 || !["pinned", "latest"].includes(intent.mode) || !intent.targetVersion) throw new Error("invalid fields");
+  if (!inspect || !fs.existsSync(entry)) {
+    intent = JSON.parse(fs.readFileSync(intentPath, "utf8"));
+    if (intent.schemaVersion !== 1 || !["pinned", "latest"].includes(intent.mode) || !intent.targetVersion) throw new Error("invalid fields");
+  }
 } catch (error) {
   if (error && error.code !== "ENOENT") {
     process.stderr.write("invalid Ouro version intent: " + error.message + "\\n");
@@ -50,22 +55,22 @@ if (intent) {
   }
   let active = null;
   try { active = path.basename(fs.readlinkSync(current)); } catch {}
-  if (active !== intent.targetVersion) {
+  if (inspect) {
+    entry = targetEntry;
+  } else if (active !== intent.targetVersion) {
     const next = current + ".next-" + process.pid;
     try { fs.unlinkSync(next); } catch {}
     fs.symlinkSync(target, next);
     fs.renameSync(next, current);
   }
 }
-const entry = path.join(current, entryRel);
 if (!fs.existsSync(entry)) {
   process.stderr.write("ouro not installed. Run: npx ouro.bot@latest\\n");
   process.exit(1);
 }
-const result = cp.spawnSync(process.execPath, [entry, ...process.argv.slice(2)], { stdio: "inherit" });
-if (result.error) throw result.error;
-if (result.signal) process.kill(process.pid, result.signal);
-process.exit(result.status == null ? 1 : result.status);
+// Become the program: a second Node process waiting beside it would hold 40 MB for as long as the command runs.
+process.argv[1] = entry;
+require(entry);
 `;
 
 function resolveBundledVersion() {

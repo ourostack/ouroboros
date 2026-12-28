@@ -102,6 +102,11 @@ pub trait SenseHandler: Send + Sync + 'static {
         Err(RpcError::new(code::UNSUPPORTED, "cannot recover a send"))
     }
 
+    /// Look up an existing send, without sending anything (including an unstarted tail).
+    fn outbound_receipt(&self, _params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "cannot check a send"))
+    }
+
     fn typing(&self, _params: TypingParams) {}
 
     fn reaction(&self, _params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
@@ -155,11 +160,14 @@ pub trait SenseHandler: Send + Sync + 'static {
     fn shutdown(&self, _reason: &str) {}
 }
 
+type Waiting = HashMap<u64, Sender<Result<Value, RpcError>>>;
+
 struct Conn {
     writer: Mutex<FrameWriter>,
-    pending: Mutex<HashMap<u64, Sender<Result<Value, RpcError>>>>,
+    /// The requests waiting for an answer. `None` once the connection has ended, when no answer
+    /// can come: a request then fails at once instead of waiting out its timeout.
+    pending: Mutex<Option<Waiting>>,
     next_id: AtomicU64,
-    dead: AtomicBool,
     closer: Arc<dyn Fn() + Send + Sync>,
     /// When the host last sent a frame, once it has answered a heartbeat. `None` until then: a
     /// daemon built before it answered them is never taken for a frozen one.
@@ -171,8 +179,19 @@ impl Conn {
         lock(&self.writer).send(frame).is_ok()
     }
 
-    fn fail_pending(&self) {
-        for (_, tx) in lock(&self.pending).drain() {
+    /// Adds a request to those waiting, unless the connection has ended.
+    fn wait_for(&self, id: u64, tx: Sender<Result<Value, RpcError>>) -> bool {
+        let mut pending = lock(&self.pending);
+        pending.as_mut().map(|p| p.insert(id, tx)).is_some()
+    }
+
+    fn take_waiting(&self, id: u64) -> Option<Sender<Result<Value, RpcError>>> {
+        lock(&self.pending).as_mut()?.remove(&id)
+    }
+
+    /// Fails every request still waiting, and any made from now on.
+    fn end_pending(&self) {
+        for (_, tx) in lock(&self.pending).take().into_iter().flatten() {
             let _ = tx.send(Err(RpcError::new(code::INTERNAL_ERROR, "disconnected")));
         }
     }
@@ -409,9 +428,11 @@ fn request(
 ) -> Result<Value, ClientError> {
     let id = conn.next_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = mpsc::channel();
-    lock(&conn.pending).insert(id, tx);
+    if !conn.wait_for(id, tx) {
+        return Err(ClientError::Disconnected);
+    }
     if !conn.send(&Frame::request(id, method, params)) {
-        lock(&conn.pending).remove(&id);
+        conn.take_waiting(id);
         return Err(ClientError::Disconnected);
     }
     match rx.recv_timeout(timeout) {
@@ -422,7 +443,7 @@ fn request(
         Ok(Err(e)) if e.code == code::BACKPRESSURE => Err(ClientError::Backpressure),
         Ok(Err(e)) => Err(ClientError::Rejected(e)),
         Err(_) => {
-            lock(&conn.pending).remove(&id);
+            conn.take_waiting(id);
             Err(ClientError::Timeout)
         }
     }
@@ -501,9 +522,8 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     let mut frames = FrameReader::new(reader, 4 * 1024 * 1024);
     let conn = Arc::new(Conn {
         writer: Mutex::new(FrameWriter::new(writer)),
-        pending: Mutex::new(HashMap::new()),
+        pending: Mutex::new(Some(HashMap::new())),
         next_id: AtomicU64::new(1),
-        dead: AtomicBool::new(false),
         closer,
         heard: Mutex::new(None),
     });
@@ -589,8 +609,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     let gate = Arc::new(Mutex::new(ActionGate::default()));
     read_loop(shared, &conn, &mut frames, &guard, &gate);
 
-    conn.dead.store(true, Ordering::SeqCst);
-    conn.fail_pending();
+    conn.end_pending();
     {
         let (flag, cv) = &*beat_stop;
         *lock(flag) = true;
@@ -693,7 +712,7 @@ fn read_loop(
         }
         match frame {
             Frame::Response { id, outcome } => {
-                if let Some(tx) = lock(&conn.pending).remove(&id) {
+                if let Some(tx) = conn.take_waiting(id) {
                     let _ = tx.send(outcome);
                 }
             }
@@ -757,6 +776,7 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
             to_value(shared.handler.outbound(p))
         }
         method::RECOVER_OUTBOUND => to_value(shared.handler.recover_outbound(parse(params)?)),
+        method::OUTBOUND_RECEIPT => to_value(shared.handler.outbound_receipt(parse(params)?)),
         method::REACTION => {
             let p: ReactionParams = parse(params)?;
             if !shared.config.capabilities.reactions {
@@ -849,6 +869,69 @@ fn run_action(shared: &Arc<Shared>, conn: &Arc<Conn>, request: ActionRequest) {
 
 fn send_result(conn: &Conn, result: &ActionResult) {
     conn.send(&Frame::notification(method::ACTION_RESULT, result));
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    /// A connection whose writes always succeed, as they can for a while after its other end has
+    /// gone, and what was written to it.
+    fn connection() -> (Arc<Conn>, mpsc::Receiver<()>) {
+        struct Takes(Sender<()>);
+        impl std::io::Write for Takes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.send(());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, written) = mpsc::channel();
+        let conn = Conn {
+            writer: Mutex::new(FrameWriter::new(Box::new(Takes(tx)))),
+            pending: Mutex::new(Some(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            closer: Arc::new(|| {}),
+            heard: Mutex::new(None),
+        };
+        (Arc::new(conn), written)
+    }
+
+    /// The outcome of a request on `conn`, which would wait a minute for its answer.
+    fn asked(conn: &Arc<Conn>) -> mpsc::Receiver<Result<Value, ClientError>> {
+        let (tx, outcome) = mpsc::channel();
+        let conn = Arc::clone(conn);
+        std::thread::spawn(move || {
+            let minute = Duration::from_secs(60);
+            let _ = tx.send(request(&conn, method::INBOUND, &json!({}), minute));
+        });
+        outcome
+    }
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_request_made_after_the_connection_ended_fails_at_once() {
+        let (conn, written) = connection();
+        conn.end_pending();
+        let outcome = asked(&conn).recv_timeout(SOON);
+        assert_eq!(outcome, Ok(Err(ClientError::Disconnected)));
+        assert!(written.try_recv().is_err(), "nothing was sent");
+    }
+
+    #[test]
+    fn a_request_waiting_when_the_connection_ends_fails_at_once() {
+        let (conn, written) = connection();
+        let outcome = asked(&conn);
+        written.recv_timeout(SOON).unwrap();
+        conn.end_pending();
+        assert_eq!(
+            outcome.recv_timeout(SOON),
+            Ok(Err(ClientError::Disconnected))
+        );
+    }
 }
 
 #[cfg(test)]

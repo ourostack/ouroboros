@@ -2864,11 +2864,10 @@ describe("runAgent", () => {
   })
 
   it("fires onModelStreamStart on first reasoning_content token", async () => {
-    // With kick detection disabled, a reasoning-only response is accepted
-    // as-is (single API call, no retry).
     mockCreate.mockReturnValue(
       makeStream([
         { choices: [{ delta: { reasoning_content: "hmm" } }] },
+        { choices: [{ delta: { content: "hello" } }] },
       ])
     )
 
@@ -2884,7 +2883,6 @@ describe("runAgent", () => {
     }
 
     await runAgent([{ role: "system", content: "test" }], callbacks)
-    // streamStart fires once (no retry -- kick detection disabled)
     expect(calls).toEqual(["streamStart"])
   })
 
@@ -4395,6 +4393,16 @@ describe("runAgent", () => {
       { role: "user", content: "hello" },
     ]
     await runAgent(messages, noopCallbacks, "voice", undefined, { skipKeptNotes: true })
+
+    expect(mockInjectKeptNotes).not.toHaveBeenCalled()
+    expect(mockCreate).toHaveBeenCalled()
+  })
+
+  it("never searches my kept notes for someone below family", async () => {
+    mockCreate.mockReturnValue(makeStream([makeChunk("hi")]))
+    const friend = { id: "maya", name: "Maya", trustLevel: "friend", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {} }
+
+    await runAgent([{ role: "system", content: "old" }, { role: "user", content: "when is Sam's surprise party?" }], noopCallbacks, "teams", undefined, { toolContext: { context: { friend, channel: { channel: "teams" } } } as any })
 
     expect(mockInjectKeptNotes).not.toHaveBeenCalled()
     expect(mockCreate).toHaveBeenCalled()

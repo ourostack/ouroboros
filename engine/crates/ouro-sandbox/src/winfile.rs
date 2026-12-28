@@ -6,13 +6,15 @@
 //! socket a dead daemon of its own bundle left, and to remove only the socket file it made.
 //! Every file here is opened as a reparse point (never followed), sharing everything.
 
+use crate::winjob::Boot;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
@@ -23,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// `IO_REPARSE_TAG_AF_UNIX` (winnt.h).
@@ -196,4 +198,52 @@ pub fn windows_process(pid: u32) -> WindowsProcess {
         (true, _) => WindowsProcess::Gone,
         (false, _) => WindowsProcess::Unknown,
     }
+}
+
+/// A PID can be reused. Compare the kernel's exact creation stamp, never the wall clock.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WindowsProcessIdentity {
+    created: Option<u64>,
+    boot: Option<Boot>,
+}
+
+impl WindowsProcessIdentity {
+    pub fn current(host: &str) -> Self {
+        Self {
+            created: creation_stamp(std::process::id()),
+            boot: Boot::current(host),
+        }
+    }
+
+    pub fn replaced(&self, pid: u32, host: &str) -> bool {
+        if let Some((then, now)) = self.created.zip(creation_stamp(pid)) {
+            return then != now;
+        }
+        // Another account's process may be inaccessible. Require proof of a new boot.
+        self.boot
+            .as_ref()
+            .is_some_and(|before| Boot::current(host).is_some_and(|now| before.replaced_by(&now)))
+    }
+}
+
+fn creation_stamp(pid: u32) -> Option<u64> {
+    // SAFETY: OpenProcess takes plain values and returns either null or a handle this function
+    // owns and closes below.
+    #[allow(unsafe_code)]
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut times = [FILETIME::default(); 4];
+    let [started, exited, kernel, user] = &mut times;
+    // SAFETY: `handle` is the open process handle from above, and all four are writable FILETIMEs.
+    #[allow(unsafe_code)]
+    let ok = unsafe { GetProcessTimes(handle, started, exited, kernel, user) };
+    // SAFETY: `handle` is open and owned here, and is not used again.
+    #[allow(unsafe_code)]
+    unsafe {
+        CloseHandle(handle);
+    }
+    let started = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+    (ok != 0 && started != 0).then_some(started)
 }

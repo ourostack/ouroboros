@@ -437,7 +437,7 @@ fn real_host_makes_and_moves_only_plain_files_when_told_to() {
     ];
     // Strict first: the loose pass moves the old link.
     for plain in [true, false] {
-        spec.plain_files = plain;
+        spec.guest = plain;
         let Some(sb) = real(&spec) else { return };
         let ok = |command: &str| {
             let out = run(&sb, &spec, &work, &["sh", "-c", command]);
@@ -452,6 +452,151 @@ fn real_host_makes_and_moves_only_plain_files_when_told_to() {
             assert_eq!(done, !plain, "{command}: {out:?}");
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn real_host_starts_only_everyday_programs_for_a_guest() {
+    let work = tempfile::tempdir().unwrap();
+    let mut spec = SandboxSpec::locked_down("mac").writes(work.path());
+    spec.guest = true;
+    let sb = real(&spec).unwrap();
+    let everyday = "printf 'b\\na\\n' | sort | head -1; date +%Y | grep -c 2; echo hi | sed s/hi/ho/; echo 6 | awk '{print $1*7}'; /usr/bin/perl -e 'print 7'; cp /bin/echo mine; ./mine 7";
+    let out = run(&sb, &spec, work.path(), &["sh", "-c", everyday]);
+    assert_eq!(out.stdout, "a\n1\nho\n42\n", "{out:?}");
+}
+
+/// macOS shows a process's command line to any program that asks, so a guest's command may start
+/// and load nothing that could. Each command also runs outside a guest's profile, to show that
+/// it does something: what works there depends on the Mac's own protections.
+#[cfg(target_os = "macos")]
+#[test]
+fn real_host_keeps_a_guests_command_from_reading_another_programs_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    std::fs::write(
+        work.join("args.pl"),
+        r#"my $mib = pack("i3", 1, 49, $ARGV[0]); my $len = pack("Q", 65536); my $buf = "\0" x 65536;
+syscall(202, $mib, 3, $buf, $len, 0, 0); print "READ\n" if $buf =~ /marmalade/;"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("lib.c"),
+        "#include <unistd.h>\n__attribute__((constructor)) static void in(void) { write(1, \"LOADED\\n\", 7); }\n",
+    )
+    .unwrap();
+    let built = std::process::Command::new("cc")
+        .args([
+            "-dynamiclib",
+            "-arch",
+            "arm64",
+            "-arch",
+            "arm64e",
+            "-o",
+            "lib.dylib",
+            "lib.c",
+        ])
+        .current_dir(&work)
+        .status();
+    assert!(built.unwrap().success());
+    std::fs::copy("/bin/echo", work.join("mine")).unwrap();
+    std::fs::copy(work.join("lib.dylib"), work.join("lib.so")).unwrap();
+    // Another turn's command, with a made-up word on its command line. It ends with this test.
+    let mut other = std::process::Command::new("/bin/sh")
+        .args(["-c", "read end", "marmalade"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let commands = [
+        (format!("/usr/bin/perl args.pl {}", other.id()), "READ"),
+        ("enable -f ./lib.dylib made_up; true".to_string(), "LOADED"),
+        (
+            format!(
+                "enable -f /System/Volumes/Data{}/lib.dylib made_up; true",
+                work.display()
+            ),
+            "LOADED",
+        ),
+        (
+            "DYLD_INSERT_LIBRARIES=./lib.dylib /bin/ls".to_string(),
+            "LOADED",
+        ),
+        (
+            "zsh -c 'module_path=(.); zmodload lib; true'".to_string(),
+            "LOADED",
+        ),
+        ("./mine STARTED".to_string(), "STARTED"),
+        (
+            "find args.pl -exec /usr/bin/perl -e 'print \"STARTED\"' ';'".to_string(),
+            "STARTED",
+        ),
+        (
+            "awk 'BEGIN { system(\"/usr/bin/perl -e \\\"print 7*6\\\"\") }'".to_string(),
+            "42",
+        ),
+    ];
+    let works = commands.each_ref().map(|(command, sign)| {
+        let out = std::process::Command::new("/bin/bash")
+            .args(["-c", command])
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir(&work)
+            .output();
+        String::from_utf8_lossy(&out.unwrap().stdout).contains(sign)
+    });
+    assert!(works[0], "another program's command line can be read here");
+    let mut spec = SandboxSpec::locked_down("mac").writes(&work);
+    let mut wrong = Vec::new();
+    for guest in [false, true] {
+        spec.guest = guest;
+        let sb = real(&spec).unwrap();
+        for ((command, sign), works) in commands.iter().zip(works) {
+            let out = run(&sb, &spec, &work, &["/bin/bash", "-c", command]);
+            if out.stdout.contains(sign) != (works && !guest) {
+                wrong.push((guest, command, out));
+            }
+        }
+        let everyday = "printf 'b\\na\\n' | sort | head -1; date +%Y | grep -c 2; echo hi | sed s/hi/ho/; echo 6 | awk '{print $1*7}'; echo hi | md5 | wc -l | tr -d ' '";
+        let out = run(&sb, &spec, &work, &["sh", "-c", everyday]);
+        assert_eq!(out.stdout, "a\n1\nho\n42\n1\n", "{out:?}");
+    }
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_host_reads_only_the_devices_it_names() {
+    use std::io::{Read, Write};
+    // SAFETY: opens a new terminal pair, owned by the file below.
+    #[allow(unsafe_code)]
+    let mut near = unsafe {
+        use std::os::fd::FromRawFd;
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0 && libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0);
+        std::fs::File::from_raw_fd(fd)
+    };
+    // SAFETY: `ptsname` returns a C string that lasts until its next call.
+    #[allow(unsafe_code)]
+    let device = unsafe {
+        use std::os::fd::AsRawFd;
+        std::ffi::CStr::from_ptr(libc::ptsname(near.as_raw_fd()))
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let work = tempfile::tempdir().unwrap();
+    let mut far = std::fs::File::open(&device).unwrap();
+    near.write_all(b"marmalade\n").unwrap();
+    let spec = SandboxSpec::locked_down("devices").writes(work.path());
+    let read = format!("dd if={device} bs=64 count=1; head -c 4 /dev/zero | wc -c");
+    let Some(sb) = real(&spec) else { return };
+    let out = run(&sb, &spec, work.path(), &["sh", "-c", &read]);
+    assert_eq!(out.stdout.trim(), "4", "{out:?}");
+    // It was there to be read.
+    let mut typed = [0; 9];
+    far.read_exact(&mut typed).unwrap();
+    assert_eq!(&typed, b"marmalade");
 }
 
 #[test]
@@ -579,9 +724,10 @@ fn real_host_timeout_kills_the_process_tree() {
         let cmd = CommandSpec::new("sh", &["-c", script], work.path());
         sb.run(&spec, &cmd, &turn, None).unwrap()
     };
-    assert!(run("sleep 30 & sleep 30").timed_out);
+    let out = run("sleep 30 & sleep 30");
+    assert!(out.timed_out, "{out:?}");
     // Its start is all it had to show; output is progress.
-    assert_eq!(turn.beats(), 1);
+    assert_eq!(turn.beats(), 1, "{out:?}");
     assert_eq!(turn.progress().call, 0);
     run("echo built");
     assert!(turn.beats() >= 3);
@@ -631,7 +777,7 @@ fn macos_seatbelt_enforces_filesystem_and_network() {
 #[test]
 fn macos_shells_write_heredocs_and_their_own_streams_from_a_read_only_folder() {
     let temp = tempfile::tempdir().unwrap();
-    let spec = net_deny().temp_dir(temp.path());
+    let spec = net_deny().temp_dir(temp.path().canonicalize().unwrap());
     let sb = real(&spec).expect("macOS enforces the profile");
     let sh = |shell: &str, script: &str| run(&sb, &spec, Path::new("/usr"), &[shell, "-c", script]);
     for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {

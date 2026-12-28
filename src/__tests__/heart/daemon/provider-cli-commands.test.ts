@@ -3,7 +3,9 @@ import * as os from "os"
 import * as path from "path"
 import { loadProduct, PRODUCT_SEAM_VERSION } from "../../../heart/product/active"
 import { execFileSync } from "child_process"
+import { Readable } from "stream"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { registerGlobalLogSink } from "../../../nerves"
 import { emitNervesEvent } from "../../../nerves/runtime"
 
 vi.mock("os", async (importOriginal) => {
@@ -132,6 +134,8 @@ import {
   runOuroCli,
   type OuroCliDeps,
 } from "../../../heart/daemon/daemon-cli"
+import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
+import { redactCliArgs } from "../../../heart/daemon/cli-arg-redaction"
 import * as agentConfigCheck from "../../../heart/daemon/agent-config-check"
 import * as sessionActivity from "../../../heart/session-activity"
 import { pingProvider } from "../../../heart/provider-ping"
@@ -148,7 +152,7 @@ import {
 } from "../../helpers/agent-provider-selection"
 import * as runtimeCredentials from "../../../heart/runtime-credentials"
 import { resetRuntimeCredentialConfigCache } from "../../../heart/runtime-credentials"
-import { clearProviderReadinessCache, readProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
+import { clearProviderReadinessCache, readProviderLaneReadiness, recordProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
 import type { MailroomRegistry } from "../../../mailroom/core"
 
 const NOW = "2026-04-12T20:10:00.000Z"
@@ -5710,6 +5714,174 @@ describe("provider CLI command execution", () => {
     expect(noPublicResult).not.toContain("no-public-secret")
   })
 
+  describe("vault item set --secret-stdin", () => {
+    const destination = ["vault", "item", "set", "--item", "ops/service"]
+    const interactive = [...destination, "--secret-field", "key"]
+    const args = [...interactive, "--secret-stdin"]
+    const io: { stdin: Readable & { isTTY?: boolean } } = process
+
+    afterEach(() => vi.restoreAllMocks())
+
+    it("accepts a pipe through the CLI gate and stores only the named secret without prompting or printing it", async () => {
+      const argv = [...args, "--agent", "Slugger", "--public-field", "region=test", "--note", "rotation"]
+      expect(gateCommandArgs(argv)).toEqual({ kind: "pass", args: argv })
+      const promptSecret = vi.fn()
+      const output: string[] = []
+      const capture = (text: string) => output.push(text)
+      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { promptSecret, writeStdout: capture, writeRaw: capture })
+      const stdin = vi.spyOn(io, "stdin", "get")
+      const unregister = registerGlobalLogSink((event) => capture(JSON.stringify(event)))
+      try {
+        for (const ending of ["", "\n", "\r\n"]) {
+          const value = `  synthetic-${ending.length}-\u2603\nsecond line  `
+          const bytes = Buffer.from(value + ending)
+          const split = bytes.indexOf("\u2603") + 1
+          stdin.mockReturnValue(Readable.from([bytes.subarray(0, split), bytes.subarray(split)]))
+          const result = await runOuroCli(argv, deps)
+          expect(result).toContain("item: vault:Slugger:ops/service")
+          expect(result).toContain("secret fields: key")
+          expect(output.join("")).not.toContain("synthetic-")
+          const stored = mockVaultDeps.storedItems.get("Slugger:ops/service")
+          expect(stored?.notes).toBe("rotation")
+          expect(JSON.parse(stored?.password ?? "{}")).toMatchObject({ publicFields: { region: "test" }, secretFields: { key: value } })
+        }
+      } finally {
+        unregister()
+      }
+      expect(promptSecret).not.toHaveBeenCalled()
+    })
+
+    it("refuses ambiguous destinations, reserved items and missing opt-in before reading the pipe", async () => {
+      const stdin = vi.spyOn(io, "stdin", "get").mockReturnValue(Readable.from(["1\n"]))
+      const promptInput = vi.fn()
+      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { promptInput, listDiscoveredAgents: () => ["One", "Two"] })
+      await expect(runOuroCli(args, deps)).rejects.toMatchObject({ code: "which-agent" })
+      await expect(runOuroCli([...args, "--agent", "SerpentGuide"], deps)).rejects.toThrow("no persistent credential vault")
+      await expect(runOuroCli(
+        ["vault", "item", "set", "--item", "runtime/config", "--secret-field", "key", "--secret-stdin", "--agent", "One"], deps,
+      )).rejects.toThrow("reserved")
+      await expect(runOuroCli([...interactive, "--agent", "One"], deps)).rejects.toMatchObject({ code: "needs-terminal" })
+      expect(promptInput).not.toHaveBeenCalled()
+      expect(stdin).not.toHaveBeenCalled()
+      expect(mockVaultDeps.storedItems.size).toBe(0)
+
+      promptInput.mockResolvedValue("2")
+      await expect(runOuroCli(interactive, { ...deps, promptSecret: async () => "typed" })).resolves.toContain("vault:Two:ops/service")
+      expect(promptInput).toHaveBeenCalledOnce()
+    })
+
+    it("rejects malformed flags and never echoes a mistaken argument in gate errors or logs", () => {
+      for (const argv of [
+        [...args, "--secret-field", "other"], [...args, "--secret-field", "key"],
+        [...args, "--template", "porkbun-api"], [...args, "--secret-stdin"],
+        [...args, "--public-field", "key=public"], [...args, "--item", "other"],
+        [...destination, "--secret-stdin"], [...args, "--prefix", "ops"],
+        [...destination, "--secret-field", "--secret-stdin"],
+        [...destination, "--secret-stdin", "--secret-field", "--note"],
+        ["vault", "item", "status", "--item", "ops/service", "--secret-stdin"],
+        ["vault", "item", "list", "--secret-stdin"],
+      ]) {
+        expect(() => parseOuroCommand(argv)).toThrow("--secret-stdin")
+      }
+      const inline = [...interactive, "--secret-stdin=misplaced"]
+      expect(gateCommandArgs(["vault", "item", "list", "--secret-stdin"])).toMatchObject({ kind: "refuse" })
+      expect(gateCommandArgs(inline)).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
+      expect(redactCliArgs(inline).join(" ")).not.toContain("misplaced")
+      expect(redactCliArgs([...args, "misplaced"]).join(" ")).not.toContain("misplaced")
+      expect(() => parseOuroCommand([...args, "misplaced"])).toThrow("Usage:")
+      expect(redactCliArgs(interactive)).toEqual(interactive)
+    })
+
+    it("never repeats a value typed on the command line, wherever it lands", () => {
+      const values = ["misplaced", "-----BEGIN misplaced KEY-----", "--misplaced", "a=misplaced"]
+      const flags = ["--secret-stdin", "--secret-stdn", "--secert-stdin", "--secrets", "--stdin", "-secret-stdin", "--secret-stdin-", "\u2014secret-stdin"]
+      const lines = flags.flatMap((flag) => values.flatMap((value) => [
+        ...[[flag, value], [`${flag}=${value}`], [`${flag}:${value}`], [`${flag}${value}`], [flag, "--note", "hi", value]].flatMap((tail) => [
+          [...interactive, ...tail],
+          [...tail, ...interactive],
+          ["vault", ...tail, "item", "set"],
+          ["valt", ...interactive.slice(1), ...tail],
+          ["vault", "itme", ...interactive.slice(2), ...tail],
+          ["valt", ...destination.slice(1), ...tail],
+        ]),
+        [...destination, "--secret-field", `key=${value}`, flag],
+      ]))
+      for (const line of lines) {
+        const answers = [redactCliArgs(line).join(" ")]
+        const gate = gateCommandArgs(line)
+        // The entry point parses only what the gate passes.
+        if (gate.kind === "refuse") answers.push(gate.message)
+        else try {
+          const parsed = parseOuroCommand(line)
+          // A note is stored as typed; nothing else may carry the value further.
+          answers.push(JSON.stringify({ ...parsed, note: undefined }))
+        } catch (error) {
+          answers.push(String(error))
+        }
+        expect(answers.join("\n"), line.join(" ")).not.toContain("misplaced")
+      }
+      for (const typed of ["--secret-stdin:misplaced", "--secret-stdinmisplaced", "--secret-stdn=misplaced"]) {
+        expect(redactCliArgs(["clone", typed]).join(" ")).not.toContain("misplaced")
+        expect(gateCommandArgs(["clone", typed])).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
+      }
+      for (const command of [["vault", "status"], ["vault", "item", "list"], ["vault", "item", "status"]]) {
+        expect(gateCommandArgs([...command, "--no-such-flag"])).toMatchObject({ kind: "refuse", message: expect.stringContaining("--no-such-flag") })
+        for (const typed of [["--secert-stdin=misplaced"], ["--secret-stdn", "--misplaced"], ["--stdin:misplaced"]]) {
+          expect(gateCommandArgs([...command, ...typed])).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
+        }
+      }
+      expect(gateCommandArgs(["vault", "--no-such-flag"])).toMatchObject({ kind: "refuse", message: expect.stringContaining("--no-such-flag") })
+      for (const line of [
+        ["vault", "config", "sett", "--key", "k", "--value", "-----BEGIN misplaced KEY-----"],
+        ["vault", "itme", "set", "--item", "x", "--valu:misplaced"],
+        ["vault", "--agent", "One", "item", "sett", "--valu:misplaced"],
+        ["vault", "ops", "porkbn", "set", "--misplaced"],
+      ]) {
+        expect(gateCommandArgs(line)).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
+      }
+      expect(gateCommandArgs(["clone", "--brnch=main"])).toMatchObject({ kind: "refuse", message: expect.stringContaining("--brnch=\u2026") })
+    })
+
+    it("rejects a terminal, blank, invalid, oversized or broken input without prompting or writing", async () => {
+      const promptSecret = vi.fn()
+      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { promptSecret, listDiscoveredAgents: () => ["Slugger"] })
+      const stdin = vi.spyOn(io, "stdin", "get")
+      stdin.mockReturnValue(Object.assign(Readable.from([]), { isTTY: true }))
+      await expect(runOuroCli(args, deps)).rejects.toThrow("terminal")
+      for (const invalid of [Buffer.alloc(0), Buffer.from(" \t\r\n"), Buffer.from([0xff]), Buffer.from("abc\0def")]) {
+        stdin.mockReturnValue(Readable.from([invalid]))
+        await expect(runOuroCli(args, deps)).rejects.toThrow("--secret-stdin")
+      }
+      const boundary = Buffer.alloc(64 * 1024, 65)
+      stdin.mockReturnValue(Readable.from([boundary, Buffer.from("\n")]))
+      await expect(runOuroCli(args, deps)).rejects.toThrow("exceeds 64 KiB")
+      stdin.mockReturnValue(new Readable({ read() { this.destroy(new Error("synthetic-read-detail")) } }))
+      await expect(runOuroCli(args, deps)).rejects.toThrow(/^Could not read --secret-stdin\. Check the pipe and retry\.$/)
+      expect(promptSecret).not.toHaveBeenCalled()
+      expect(mockVaultDeps.storedItems.size).toBe(0)
+      stdin.mockReturnValue(Readable.from([boundary]))
+      await expect(runOuroCli(args, deps)).resolves.toContain("stored ordinary vault item for Slugger")
+    })
+
+    it("does not expose backend diagnostics containing the piped payload or report success", async () => {
+      const output: string[] = []
+      const deps = makeCliDeps(os.homedir(), os.tmpdir(), { writeStdout: (text) => output.push(text) })
+      vi.spyOn(io, "stdin", "get").mockReturnValue(Readable.from(["synthetic-pipe-value"]))
+      vi.spyOn(mockVaultDeps.rawSecrets, "set")
+        .mockImplementationOnce((_name, payload) => { throw new Error(payload) })
+        .mockImplementationOnce(() => { throw new Error("vault unavailable") })
+      const unregister = registerGlobalLogSink((event) => output.push(JSON.stringify(event)))
+      try {
+        await expect(runOuroCli([...args, "--agent", "Slugger"], deps)).rejects.toThrow(/^Could not confirm the vault write\. Run ouro vault status --agent Slugger before retrying\.$/)
+      } finally {
+        unregister()
+      }
+      expect(output.join("")).not.toMatch(/synthetic-pipe-value|stored ordinary vault item/)
+      await expect(runOuroCli([...interactive, "--agent", "Slugger"], { ...deps, promptSecret: async () => "typed" }))
+        .rejects.toThrow("vault unavailable")
+    })
+  })
+
   it("vault item set supports templates without making provider-specific credential species", async () => {
     emitTestEvent("provider cli vault item template")
     const bundlesRoot = makeTempDir("provider-cli-vault-item-template-bundles")
@@ -10136,6 +10308,29 @@ describe("provider CLI command execution", () => {
     expect(result).toContain("outward: anthropic / claude-opus-4-6 (agent.json)")
     expect(result).toContain("inner: anthropic / claude-opus-4-6 (agent.json)")
     expect(result).toContain("readiness: unknown")
+  })
+
+  it("ouro status --agent says why a main provider failed and which backup answers", async () => {
+    emitTestEvent("provider cli status backup")
+    const bundlesRoot = makeTempDir("provider-cli-status-backup-bundles")
+    const homeDir = makeTempDir("provider-cli-status-backup-home")
+    writeAgentConfig(bundlesRoot, "Slugger")
+    writeProviderCredentialPool(homeDir, credentialPool())
+    recordProviderLaneReadiness({
+      agentName: "Slugger",
+      lane: "outward",
+      provider: "anthropic",
+      model: "claude-opus-4-6",
+      credentialRevision: "cred_anthropic_1",
+      status: "failed",
+      checkedAt: NOW,
+      error: "400 Your credit balance is too low",
+      backup: { provider: "minimax", model: "MiniMax-M3" },
+    })
+
+    const result = await runOuroCli(["status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))
+
+    expect(result).toContain("readiness: failed: 400 Your credit balance is too low; answering on the backup minimax / MiniMax-M3")
   })
 
   it("ouro status --agent renders credential warnings without exposing secret values", async () => {

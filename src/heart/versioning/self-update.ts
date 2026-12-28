@@ -1,7 +1,7 @@
 import { emitNervesEvent } from "../../nerves/runtime"
 import { cliVersionAtLeast, compareCliVersions } from "./ouro-version-manager"
 import { isTarballNotServedYet, ReleaseInstallError, type ReleaseLookup, type ReleaseSourceName } from "./release-sources"
-import type { SelfUpdateOutcome, SelfUpdateState } from "./update-state"
+import { retryUpdate, updateOverdue, type SelfUpdateOutcome, type SelfUpdateState } from "./update-state"
 import type { VersionIntent } from "./version-intent"
 
 export { isTarballNotServedYet }
@@ -43,9 +43,12 @@ export interface SelfUpdateDeps {
   now: () => number
   getCurrentVersion: () => string | null
   readIntent: () => VersionIntent | null
-  writeIntent: (intent: VersionIntent) => void
+  writeIntent: (intent: VersionIntent | null) => void
   readState: () => SelfUpdateState | null
   writeState: (state: SelfUpdateState) => void
+  /** Return the agent whose private queue received the notice. */
+  notifyDeferred?: (message: string, since: string) => string
+  wakeDeferred?: (agent: string, since: string, attempt: number) => Promise<void>
   lookupLatest: () => Promise<ReleaseLookup>
   /** An earlier pass can install a version and then wait to switch to it. */
   isInstalled?: (version: string) => boolean
@@ -54,8 +57,11 @@ export interface SelfUpdateDeps {
   validate: (version: string) => { ok: boolean; message?: string }
   smokeTest: (version: string) => Promise<{ ok: boolean; detail?: string }>
   activate: (version: string) => void
+  pruneAfterUpdate?: (preserve: string[]) => void
+  /** A busy daemon may still be using the previous release when it can't report its version. */
+  uncertainDaemonFallback?: (daemonVersion: string | null) => string | null
   /** Removes versions beyond the ones to keep while `version` is installed and waits for its switch. */
-  pruneWaiting?: (version: string) => void
+  pruneWaiting?: (version: string, preserve: string[]) => void
   isDaemonRunning: () => Promise<boolean>
   /** The version a running daemon reports, or null when none answers. */
   runningDaemonVersion: () => Promise<string | null>
@@ -79,17 +85,16 @@ export interface SelfUpdateDeps {
    * install can leave no room for anything else.
    */
   diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
-  /**
-   * Frees disk by removing installed versions other than the current and previous ones. Called when an install would
-   * not fit, before giving up: otherwise old versions on a small disk would stop every later update for good.
-   */
-  reclaimDisk?: () => void
+  /** Keep the current release for rollback. Give up the previous one only if removing spares didn't suffice. */
+  reclaimDisk?: (preserve: string[], releasePrevious: boolean) => void
   /**
    * Memory this machine has available and the floor below which an install
    * must not start, or null when unknown or not limited. An install peaks at
    * a few hundred MB; on a 1 GB device starting one too low starves the rest.
    */
   memory?: () => { availableBytes: number; floorBytes: number } | null
+  /** Only the Linux adapter runs the checked entry directly, without an overlapping launcher. */
+  directRestart?: boolean
   /** Waits between memory checks before a restart; defaults to a timer. */
   sleep?: (ms: number) => Promise<void>
 }
@@ -100,6 +105,9 @@ export interface SelfUpdateDeps {
  * floor while it runs.
  */
 export const RESTART_MEMORY_HEADROOM_BYTES = 128 * 1024 * 1024
+// #3856, 2026-12-27: ten 1 GiB Linux trials used up to 64 MiB after smoke, plus 16 MiB
+// for variation. An estimate for the direct child only, not the launcher or a cold agent turn.
+const DIRECT_RESTART_HEADROOM_BYTES = 80 * 1024 * 1024
 const RESTART_MEMORY_WAIT_MS = 180_000
 const RESTART_MEMORY_POLL_MS = 10_000
 
@@ -124,25 +132,97 @@ function installNotServedYet(error: unknown, text: string, version: string): boo
 
 const FAILURE_OUTCOMES: SelfUpdateOutcome[] = ["unreachable", "install-failed", "rejected", "rolled-back"]
 
-export async function runSelfUpdate(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
+async function trackWait(deps: SelfUpdateDeps, previous: SelfUpdateState | null, state: SelfUpdateState, summary: string, now: number): Promise<void> {
+  const waiting = state.outcome === "deferred" || state.outcome === "install-failed"
+  if (!waiting && !(state.outcome === "unreachable" && previous?.deferredSince)) return
+
+  // A different download or a transient lookup failure isn't progress. Older records only
+  // establish the last time the wait was observed, never how long it had already lasted.
+  const since = previous?.currentVersion === state.currentVersion
+    ? previous.deferredSince ?? (previous.outcome === "deferred" ? previous.lastRunAt : undefined) : undefined
+  state.deferredSince = since && Date.parse(since) <= now ? since : state.lastRunAt
+  if (since === state.deferredSince && previous?.notifiedAgent) {
+    state.notifiedAgent = previous.notifiedAgent
+    state.noticeWoken = previous.noticeWoken
+    state.wakeFailures = previous.wakeFailures
+  }
+  if (!waiting || state.notifiedAgent || !updateOverdue(state, now) || !deps.notifyDeferred) return
+
+  try {
+    const running = await deps.runningDaemonVersion()
+    // Don't forward npm output or URLs from an installer into an agent's private turn.
+    const reason = state.outcome === "deferred"
+      ? (state.waitingInstalled ? state.detail : "release not served yet")
+      : (summary.startsWith("not enough free") ? summary : "installation failed; see `ouro status`")
+    state.notifiedAgent = deps.notifyDeferred(
+      `Ouro update needs attention: running ${running ?? "unknown"}, waiting for ${state.latestVersion} since ${state.deferredSince}. ${reason}. Check \`ouro status\` for a newer release before retrying: \`${retryUpdate(state)}\``,
+      state.deferredSince,
+    )
+  } catch (error) {
+    state.noticeError = errorText(error)
+  }
+}
+
+/** Record the choice even when only the intent is stale, without replacing the previous link with itself. */
+function selectRelease(deps: SelfUpdateDeps, target: string, current: string | null, before: VersionIntent | null): void {
+  deps.writeIntent({ schemaVersion: 1, mode: "latest", targetVersion: target })
+  if (target === current) return
+  try {
+    deps.activate(target)
+  } catch (error) {
+    // Never leave the launcher committed to a switch we reported as failed.
+    deps.writeIntent(before)
+    throw error
+  }
+}
+
+export async function runSelfUpdate(deps: SelfUpdateDeps, installedVersion?: string): Promise<SelfUpdateResult> {
   const release = deps.acquireLock()
   if (!release) {
     return { outcome: "busy", summary: "another ouro self-update is already running" }
   }
+  let result: SelfUpdateResult
   try {
-    return await runLocked(deps)
+    result = await runLocked(deps, installedVersion)
   } finally {
     release()
   }
+  // The daemon can wait for the whole turn, including the retry the note asks for.
+  const state = result.state
+  if (!state?.notifiedAgent || !state.deferredSince || state.noticeWoken || !deps.wakeDeferred) return result
+  const attempt = state.wakeFailures ?? 0
+  try {
+    await deps.wakeDeferred(state.notifiedAgent, state.deferredSince, attempt)
+    state.noticeWoken = true
+  } catch (error) {
+    state.wakeFailures = attempt + 1
+    state.noticeError = errorText(error)
+    emitNervesEvent({
+      level: "warn", component: "daemon", event: "daemon.self_update_wake_failed",
+      message: "the update note was queued but the wake failed",
+      meta: { agent: state.notifiedAgent, error: state.noticeError },
+    })
+  }
+  // A newer pass owns its own result. Its next wake check can see the worker's execution receipt.
+  const unlock = deps.acquireLock()
+  if (unlock) {
+    try {
+      const saved = deps.readState()
+      if (saved?.lastRunAt === state.lastRunAt && saved.deferredSince === state.deferredSince) deps.writeState(state)
+    } finally {
+      unlock()
+    }
+  }
+  return result
 }
 
-async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
+async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promise<SelfUpdateResult> {
   const now = deps.now()
   const previous = deps.readState()
   const failedVersions = [...(previous?.failedVersions ?? [])]
   const currentVersion = deps.getCurrentVersion()
 
-  const finish = (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): SelfUpdateResult => {
+  const finish = async (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): Promise<SelfUpdateResult> => {
     const { summary, ...rest } = fields
     const state: SelfUpdateState = {
       schemaVersion: 1,
@@ -154,13 +234,15 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
       ...rest,
       detail: rest.detail ?? summary,
     }
+    await trackWait(deps, previous, state, summary, now)
     deps.writeState(state)
+    if (outcome === "updated") deps.pruneAfterUpdate?.(preserve)
     emitNervesEvent({
-      level: FAILURE_OUTCOMES.includes(outcome) ? "warn" : "info",
+      level: FAILURE_OUTCOMES.includes(outcome) || state.noticeError ? "warn" : "info",
       component: "daemon",
       event: "daemon.self_update_result",
       message: summary,
-      meta: { outcome, currentVersion: state.currentVersion, latestVersion: state.latestVersion ?? null },
+      meta: { outcome, currentVersion: state.currentVersion, latestVersion: state.latestVersion ?? null, noticeError: state.noticeError },
     })
     return { outcome, summary, state }
   }
@@ -211,6 +293,9 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
         source,
       })
     }
+    // Give memory time to come back, then restart whatever it says: no later pass starts a stopped daemon, and on
+    // Linux the daemon that just failed is what starts the passes.
+    await memoryShortfall()
     const restored = await deps.restartDaemon(fallback)
     return finish("rolled-back", {
       summary: `${target} did not come up healthy (${why}); rolled back to ${fallback}${restored.ok ? "" : ` but the daemon did not answer on it either (${restored.detail ?? "no detail"})`}`,
@@ -219,9 +304,38 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
     })
   }
 
-  // 1. Pins.
+  const mb = (bytes: number) => Math.round(bytes / (1024 * 1024))
+  const headroom = deps.directRestart ? DIRECT_RESTART_HEADROOM_BYTES : RESTART_MEMORY_HEADROOM_BYTES
+  let polls = 0
+  const memoryShortfall = async () => {
+    const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+    let memory = deps.memory?.()
+    while (memory && memory.availableBytes < memory.floorBytes + headroom) {
+      if (polls >= RESTART_MEMORY_WAIT_MS / RESTART_MEMORY_POLL_MS) {
+        return `${mb(memory.availableBytes)} MB available; need ${mb(memory.floorBytes)} MB free plus ${mb(headroom)} MB for the switch`
+      }
+      polls++
+      await sleep(RESTART_MEMORY_POLL_MS)
+      memory = deps.memory?.()
+    }
+    return null
+  }
+  const waitForRoom = async (target: string, source?: ReleaseSourceName): Promise<SelfUpdateResult | null> => {
+    const low = await memoryShortfall()
+    if (!low) return null
+    if (target !== currentVersion) deps.pruneWaiting?.(target, preserve)
+    // A person's pin holds the hourly passes, so only they can try this again.
+    const held = deps.readIntent()
+    const pinned = held?.mode === "pinned" && held.reason !== "auto-rollback"
+    return finish("deferred", {
+      summary: `${target} is installed but waits for memory: ${low}. ${pinned ? "This machine is pinned, so run it again when there is room" : "Trying again next pass"}`,
+      detail: low, latestVersion: target, waitingInstalled: true, source,
+    })
+  }
+
+  // 1. Pins. A named update is an explicit choice, but never an implicit rollback.
   const intent = deps.readIntent()
-  if (intent?.mode === "pinned" && intent.reason !== "auto-rollback") {
+  if (!installedVersion && intent?.mode === "pinned" && intent.reason !== "auto-rollback") {
     let pinnedAt = intent.pinnedAt
     if (!pinnedAt || Number.isNaN(Date.parse(pinnedAt))) {
       // A pin written before pins carried a timestamp: start its clock now and
@@ -248,21 +362,39 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   }
 
   // 2. Lookup.
-  const lookup = await deps.lookupLatest()
+  const lookup: ReleaseLookup = installedVersion ? { latestVersion: installedVersion, answers: [] } : await deps.lookupLatest()
   const sourceSummary = lookup.answers.map((answer) => `${answer.source}: ${answer.version ?? answer.error}`).join("; ")
   const latest = lookup.latestVersion
   if (!latest) {
     return finish("unreachable", { summary: `no release source answered (${sourceSummary})` })
   }
   const lookupSource = lookup.answers.find((answer) => answer.version === latest)?.source
-  if (currentVersion && compareCliVersions(latest, currentVersion) <= 0) {
+  const daemonVersion = deps.isDevMode() ? null : await deps.runningDaemonVersion()
+  const preserve = [daemonVersion, intent?.targetVersion, deps.uncertainDaemonFallback?.(daemonVersion)]
+    .filter((version): version is string => Boolean(version))
+  let fallback = currentVersion
+  if (installedVersion) {
+    if (!deps.isInstalled?.(installedVersion)) {
+      return { outcome: "rejected", summary: `${installedVersion} is not a usable installed release; run \`ouro version\` to see what is here` }
+    }
+    if ([currentVersion, daemonVersion].some((v) => v && v !== "unknown" && compareCliVersions(v, installedVersion) > 0)) {
+      return { outcome: "rejected", summary: `to go back to ${installedVersion}, run \`ouro rollback ${installedVersion}\`` }
+    }
+    if (installedVersion === currentVersion) {
+      fallback = daemonVersion && daemonVersion !== installedVersion && !failedVersions.includes(daemonVersion) && deps.isInstalled(daemonVersion) ? daemonVersion : null
+    }
+  } else if (currentVersion && compareCliVersions(latest, currentVersion) <= 0) {
     // A pass killed between activation and restart leaves the old daemon
     // running; finish the job instead of reporting "current" forever.
-    const daemonVersion = deps.isDevMode() ? null : await deps.runningDaemonVersion()
     // A daemon ahead of CurrentVersion was updated by someone else and stays, unless it runs a release that failed here.
     const daemonNeedsRestart = daemonVersion !== null && daemonVersion !== currentVersion
       && (!cliVersionAtLeast(daemonVersion, currentVersion) || failedVersions.includes(daemonVersion))
     if (daemonVersion && daemonNeedsRestart) {
+      const wait = await waitForRoom(currentVersion, lookupSource)
+      if (wait) return wait
+      if (deps.isDevMode() || !await deps.isDaemonRunning()) {
+        return finish("current", { summary: `selected ${currentVersion}; the daemon is no longer running here, so it was left alone`, latestVersion: latest })
+      }
       const restart = await restartOrRollBack(currentVersion, failedVersions.includes(daemonVersion) ? null : daemonVersion)
       if (!("healthyOn" in restart)) return restart
       return finish("updated", {
@@ -308,13 +440,17 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   }
 
   // 3. Install (when there is room), validate, smoke test.
-  const mb = (bytes: number) => Math.round(bytes / (1024 * 1024))
   /** Why another version doesn't fit now, or null. npm needs room for the dependencies too, so this is asked again before it runs. */
   const shortage = (withNpm: boolean): string | null => {
     let space = deps.diskSpace?.(withNpm) ?? null
     if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-      deps.reclaimDisk()
+      deps.reclaimDisk(preserve, false)
       space = deps.diskSpace!(withNpm)
+      // Shared files don't free their blocks until the last link goes. Measure before giving up the older copy.
+      if (space && space.freeBytes < space.neededBytes && currentVersion) {
+        deps.reclaimDisk(preserve, true)
+        space = deps.diskSpace!(withNpm)
+      }
     }
     if (space && space.freeBytes < space.neededBytes) {
       return `not enough free disk to install ${latest}: ${mb(space.freeBytes)} MiB free, about ${mb(space.neededBytes)} MiB needed; staying on ${currentVersion}`
@@ -324,7 +460,7 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
       ? `not enough free memory to install ${latest}: MemAvailable ${mb(memory.availableBytes)} MB, below the ${mb(memory.floorBytes)} MB floor; staying on ${currentVersion}`
       : null
   }
-  const kept = deps.isInstalled?.(latest) === true
+  const kept = Boolean(installedVersion) || deps.isInstalled?.(latest) === true
   const short = kept ? null : shortage(false)
   if (short) return finish("install-failed", { summary: short, latestVersion: latest })
   let installSource = lookupSource
@@ -347,6 +483,11 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
     }
     return finish("install-failed", { summary: said, latestVersion: latest })
   }
+  const daemonWasRunning = !deps.isDevMode() && await deps.isDaemonRunning()
+  if ((daemonWasRunning || deps.directRestart) && deps.memory) {
+    const wait = await waitForRoom(latest, installSource)
+    if (wait) return wait
+  }
   const validation = deps.validate(latest)
   const smoke = validation.ok ? await deps.smokeTest(latest) : { ok: false, detail: validation.message }
   if (!smoke.ok) {
@@ -359,34 +500,24 @@ async function runLocked(deps: SelfUpdateDeps): Promise<SelfUpdateResult> {
   }
 
   // 4. Activate, then restart a running daemon on the new version.
-  const daemonWasRunning = !deps.isDevMode() && await deps.isDaemonRunning()
   if (daemonWasRunning && deps.memory) {
-    deps.pruneWaiting?.(latest)
-    const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
-    let memory = deps.memory()
-    for (let polls = 0; memory && memory.availableBytes < memory.floorBytes + RESTART_MEMORY_HEADROOM_BYTES && polls < RESTART_MEMORY_WAIT_MS / RESTART_MEMORY_POLL_MS; polls += 1) {
-      await sleep(RESTART_MEMORY_POLL_MS)
-      memory = deps.memory()
-    }
-    if (memory && memory.availableBytes < memory.floorBytes + RESTART_MEMORY_HEADROOM_BYTES) {
-      return finish("deferred", {
-        summary: `${latest} is installed, but MemAvailable stayed at ${mb(memory.availableBytes)} MB, under the ${mb(memory.floorBytes)} MB floor plus ${mb(RESTART_MEMORY_HEADROOM_BYTES)} MB for the restart; staying on ${currentVersion} and trying again next pass`,
-        latestVersion: latest,
-        source: installSource,
-      })
-    }
+    const wait = await waitForRoom(latest, installSource)
+    if (wait) return wait
   }
-  deps.writeIntent({ schemaVersion: 1, mode: "latest", targetVersion: latest })
-  deps.activate(latest)
+  const restartNeeded = daemonWasRunning && !deps.isDevMode() && await deps.isDaemonRunning()
+  selectRelease(deps, latest, currentVersion, intent)
   let healthyOn = latest
-  if (daemonWasRunning) {
-    const restart = await restartOrRollBack(latest, currentVersion, installSource)
+  if (restartNeeded) {
+    const restart = await restartOrRollBack(latest, fallback, installSource)
     if (!("healthyOn" in restart)) return restart
     healthyOn = restart.healthyOn
   }
+  const switched = installedVersion
+    ? `selected installed ${latest} for this and future starts`
+    : `updated ${currentVersion ?? "unknown"} -> ${latest} via ${installSource}`
   const healthy = healthyOn === latest ? "; daemon restarted and healthy" : `; daemon restarted and healthy on ${healthyOn}`
   return finish("updated", {
-    summary: `updated ${currentVersion ?? "unknown"} -> ${latest} via ${installSource}${daemonWasRunning ? healthy : "; daemon was not running and was left stopped"}`,
+    summary: switched + (restartNeeded ? healthy : "; daemon was not running and was left stopped"),
     latestVersion: latest,
     source: installSource,
   })

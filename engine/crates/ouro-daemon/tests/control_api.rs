@@ -117,6 +117,13 @@ fn send_masked_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
     stream.flush().unwrap();
 }
 
+/// A turn of the agent's own work.
+fn own(session: &str, message: &str) -> TurnRequest {
+    let mut turn = TurnRequest::new(session, message);
+    turn.trust = Trust::Own;
+    turn
+}
+
 #[test]
 fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +143,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
     let write_turn = daemon
         .run_turn_arc(
-            &TurnRequest::new(
+            &own(
                 "tools-s1",
                 r#"/tool write_file {"path":"notes/hello.txt","content":"ouroboros v2 works"}"#,
             ),
@@ -152,7 +159,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
 
     let read_turn = daemon
         .run_turn_arc(
-            &TurnRequest::new("tools-s2", r#"/tool read_file {"path":"notes/hello.txt"}"#),
+            &own("tools-s2", r#"/tool read_file {"path":"notes/hello.txt"}"#),
             Arc::clone(&model),
         )
         .unwrap();
@@ -161,7 +168,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     // Escape attempt is refused by FsTools containment.
     let escape = daemon
         .run_turn_arc(
-            &TurnRequest::new("tools-s3", r#"/tool read_file {"path":"../../etc/passwd"}"#),
+            &own("tools-s3", r#"/tool read_file {"path":"../../etc/passwd"}"#),
             Arc::clone(&model),
         )
         .unwrap();
@@ -174,7 +181,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     // Real desk_search searches diary + arc records!
     daemon
         .run_turn_arc(
-            &TurnRequest::new(
+            &own(
                 "tools-s4",
                 r#"/tool desk_record_write {"text":"meeting with Ada about Rust v2"}"#,
             ),
@@ -272,7 +279,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     // Subagent spawn inside run_turn rejects escalating sandbox_profile fail-closed.
     let bad_profile = daemon
         .run_turn_arc(
-            &TurnRequest::new(
+            &own(
                 "tools-s5",
                 r#"/tool subagent_spawn {"task":"hi","sandbox_profile":"unrestricted"}"#,
             ),
@@ -1142,6 +1149,17 @@ fn sense_socket_connector(path: &Path) -> impl ouro_sense_sdk::transport::Connec
 #[cfg(unix)]
 fn leave_stale_socket(path: &Path) {
     drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    // A process another test is just starting holds a copy of the listener until it runs its own
+    // program, and the socket answers until then.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(path).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped listener at {} still answers",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(windows)]
@@ -1724,6 +1742,7 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
                 token: "t".into(),
                 agent: agent.into(),
                 started_at_ms: 1,
+                windows_process: None,
                 sense_socket: Some(path.into()),
                 sense_socket_id: Some(id.into()),
             },
@@ -1758,7 +1777,7 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
     record_as("someone-else", dead, &path, &stale.id_text());
     kept("another agent's record");
     record(std::process::id(), &path, &stale.id_text());
-    kept("a live process");
+    kept("a live process with an old timestamp and no recorded process identity");
     record(7, &path, &stale.id_text());
     kept("a pid no process can have");
     record(

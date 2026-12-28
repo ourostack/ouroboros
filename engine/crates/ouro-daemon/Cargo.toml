@@ -9,6 +9,8 @@ autotests = false
 [features]
 # The CLI's tests exercise this crate's macOS save path on Linux with a stand-in only.
 stand-in = ["ouro-vault/stand-in"]
+# Only test probes inspect the attributes of recent events.
+test-telemetry = []
 
 [dependencies]
 ouro-core.workspace = true
@@ -23,6 +25,7 @@ ouro-mcp.workspace = true
 ouro-sense-host.workspace = true
 ouro-sense-sdk.workspace = true
 ouro-vault.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -40,6 +43,7 @@ zeroize.workspace = true
 uds_windows.workspace = true
 
 [dev-dependencies]
+ouro-daemon = { path = ".", features = ["test-telemetry"] }
 ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
 # The copies' tests build each Teams and A2A message, and seal each A2A reply, with the senses'

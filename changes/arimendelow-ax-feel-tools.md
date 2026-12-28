@@ -1,0 +1,1 @@
+Every day, real agents now do everyday jobs with ouro-v2's own tools, as a made-up agent. When the same thing trips them in two or more tries in a run, an issue opens here with what they sent and what came back.

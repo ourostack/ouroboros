@@ -1,16 +1,14 @@
 //! Personal continuity while awake: exact friend resolution, promise tracking and episodic
 //! recall, end to end through the memory tools, the friend context and daemon turns.
 
-use ouro_arc::{ArcStore, KIND_CARES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
+use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
     ToolCall, ToolContext, ToolExecutor, Trust,
 };
 use ouro_daemon::friend_context::build_friend_context;
-use ouro_daemon::{
-    Daemon, DaemonTurnRunner, MAX_FRIEND_CONTEXT_CHARS, MemoryTools, SyntheticModel, TurnRequest,
-};
+use ouro_daemon::{Daemon, DaemonTurnRunner, MemoryTools, SyntheticModel, TurnRequest};
 use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::identity::BoundSender;
@@ -141,14 +139,148 @@ impl Harness {
     }
 
     fn context(&self, friend_id: &str) -> String {
-        build_friend_context(
-            &self.root,
-            Some(&self.store),
-            friend_id,
-            MAX_FRIEND_CONTEXT_CHARS,
-        )
-        .unwrap_or_default()
+        build_friend_context(&self.root, friend_id).unwrap_or_default()
     }
+}
+
+#[test]
+fn an_unconfirmed_account_is_nobody_i_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    friend(
+        &h.root,
+        "unverified",
+        json!({
+            "id":"unverified", "name":"Pat", "trustLevel":"friend", "admissionState":"unverified"
+        }),
+    );
+    // The same words again in one chat still came from there; in another, from either.
+    for (key, chat) in [("1", "red"), ("2", "red"), ("3", "blue")] {
+        h.store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    idempotency_key: key,
+                    transport: "teams",
+                    payload: &json!({"friend_id":"unverified","params":{
+                        "transport":"teams","conversation_id":chat,
+                        "content_blocks":[{"kind":"text","text":"pack the atlas"}]
+                    }}),
+                },
+                NOW,
+            )
+            .unwrap();
+        let opened = h.ok(
+            "track_promise",
+            json!({"action":"open","friend":"Pat","words":"pack the atlas"}),
+        );
+        let source = h
+            .store
+            .record_source(KIND_OBLIGATIONS, opened["id"].as_str().unwrap())
+            .unwrap();
+        assert!(source.said_by.is_none());
+        assert_eq!(
+            source.place,
+            if chat == "red" {
+                ouro_arc::Place::Chat("teams:red".into())
+            } else {
+                ouro_arc::Place::Unknown
+            }
+        );
+    }
+}
+
+#[test]
+fn a_promise_in_my_own_words_belongs_to_the_chat_i_made_it_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let opened = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "send the plan"}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+    let chat = ouro_arc::Place::Chat("imessage:chat-jordan".into());
+    assert_eq!(source.place, chat);
+    assert_eq!(source.at_ms, Some(h.clock.now_ms()));
+    assert_eq!(source.said_by, None, "whom it is owed to didn't say it");
+}
+
+#[test]
+fn a_speaker_is_named_only_when_let_in_and_the_account_is_theirs_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let person = |id: &str, name: &str, state: &str| {
+        let account = json!([{"provider": "imessage", "externalId": "+15550123"}]);
+        let body = json!({"id": id, "name": name, "trustLevel": "friend",
+            "admissionState": state, "externalIds": account});
+        friend(&h.root, id, body);
+    };
+    let message = json!({"params": {
+        "transport": "imessage", "conversation_id": "home", "sender_external_id": "+15550123",
+        "content_blocks": [{"kind": "text", "text": "pack the atlas"}]
+    }});
+    let event = ouro_arc::InboundEvent {
+        idempotency_key: "one",
+        transport: "imessage",
+        payload: &message,
+    };
+    h.store.record_inbound(&event, NOW).unwrap();
+    let said_by = || {
+        let ask = json!({"action": "open", "friend": "Robin", "words": "pack the atlas"});
+        let opened = h.ok("track_promise", ask);
+        let id = opened["id"].as_str().unwrap();
+        let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("imessage:home".into()));
+        source.said_by
+    };
+    person("robin", "Robin", "unverified");
+    assert_eq!(said_by(), None);
+    person("robin", "Robin", "active");
+    assert_eq!(said_by().as_deref(), Some("robin"));
+    // Two people on one phone: it may have been either.
+    person("kim", "Kim", "active");
+    assert_eq!(said_by(), None);
+}
+
+#[test]
+fn a_quoted_promise_keeps_the_speaking_chat_across_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    h.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                idempotency_key: "teams:one",
+                transport: "teams",
+                payload: &json!({"friend_id":"friend-jordan","params":{
+                    "transport":"teams","conversation_id":"source:room","thread_id":"one",
+                    "transport_meta":{"tenant_id":"example-org"},
+                    "content_blocks":[{"kind":"text","text":"pack the atlas"}]
+                }}),
+            },
+            NOW - 1,
+        )
+        .unwrap();
+    let opened = h.ok(
+        "track_promise",
+        json!({"action":"open","friend":"Jordan","words":"pack the atlas"}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+    assert_eq!(
+        source.place,
+        ouro_arc::Place::Chat("teams:source:room#one".into())
+    );
+    assert_eq!(source.tenant.as_deref(), Some("example-org"));
+    assert_eq!(source.at_ms, Some(NOW - 1));
+    assert!(!opened.to_string().contains("source:room"));
+    assert_eq!(
+        h.ok("recall_memory", json!({"query":"example-org"}))["hit_count"],
+        0
+    );
+    ouro_arc::export_snapshots(&h.store, &h.root).unwrap();
+    let other = ArcStore::open(&dir.path().join("other.db")).unwrap();
+    ouro_arc::rebuild_from_snapshots(&h.root, &other).unwrap();
+    assert_eq!(other.record_source(KIND_OBLIGATIONS, id).unwrap(), source);
 }
 
 fn hit_cites(result: &Value) -> Vec<String> {
@@ -396,8 +528,8 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         "{again}"
     );
 
-    // Records closed outside the tools: a closure time without a status change, a resolved
-    // care, a dismissed intention.
+    // Records closed outside the tools: a closure time without a status change, a dismissed
+    // intention.
     let put = |kind: &str, id: &str, body: Value| h.store.put_record(kind, id, &body).unwrap();
     put(
         KIND_OBLIGATIONS,
@@ -410,30 +542,10 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         }),
     );
     put(
-        KIND_CARES,
-        "care-done",
-        json!({"label": "Jordan's knee recovery", "status": "resolved", "relatedFriendIds": ["friend-jordan"]}),
-    );
-    put(
         KIND_OBLIGATIONS_INNER,
         "int-dismissed",
         json!({"content": "Ask Jordan about the old project", "status": "dismissed", "relatedFriendId": "friend-jordan"}),
     );
-
-    let ctx = h.context("friend-jordan");
-    assert!(!ctx.contains("open_items"), "{ctx}");
-    for closed in [
-        "flight confirmation",
-        "Friday dinner",
-        "Old v1 promise",
-        "knee recovery",
-        "old project",
-    ] {
-        assert!(
-            !ctx.contains(closed),
-            "closed `{closed}` resurfaced:\n{ctx}"
-        );
-    }
 
     let open = h.ok(
         "recall_memory",
@@ -467,17 +579,17 @@ fn shared_first_names_never_leak_another_friends_context() {
     let h = Harness::new(dir.path());
     let put = |kind: &str, id: &str, body: Value| h.store.put_record(kind, id, &body).unwrap();
     put(
-        KIND_CARES,
+        KIND_OBLIGATIONS,
         "ambiguous",
         json!({"person": "Sam", "label": "Return the borrowed ladder", "status": "pending"}),
     );
     put(
-        KIND_CARES,
+        KIND_OBLIGATIONS,
         "park-deck",
         json!({"friendId": "sam-park", "label": "Send the pitch deck", "status": "pending"}),
     );
     put(
-        KIND_CARES,
+        KIND_OBLIGATIONS,
         "lee-recovery",
         json!({"person": "Sam Lee", "label": "Surgery recovery check-ins", "status": "active"}),
     );
@@ -492,28 +604,9 @@ fn shared_first_names_never_leak_another_friends_context() {
         "- Prefers email over calls\n",
     );
 
-    let lee = h.context("sam-lee");
-    assert!(lee.contains("Surgery recovery check-ins"), "{lee}");
-    let park = h.context("sam-park");
-    assert!(park.contains("Send the pitch deck"), "{park}");
-    assert!(!park.contains("Prefers email over calls"), "{park}");
-    for (ctx, foreign) in [
-        (&lee, "borrowed ladder"),
-        (&lee, "jazz"),
-        (&lee, "pitch deck"),
-        (&lee, "email over calls"),
-        (&park, "borrowed ladder"),
-        (&park, "jazz"),
-        (&park, "Surgery recovery"),
-    ] {
-        assert!(!ctx.contains(foreign), "`{foreign}` leaked into:\n{ctx}");
-    }
-
     // A bare first name or a display name is never an identity.
-    assert!(build_friend_context(&h.root, Some(&h.store), "Sam", 2_000).is_none());
-    assert!(
-        build_friend_context(&h.root, Some(&h.store), "imessage:+15550000000", 2_000).is_none()
-    );
+    assert!(build_friend_context(&h.root, "Sam").is_none());
+    assert!(build_friend_context(&h.root, "imessage:+15550000000").is_none());
 
     // Tools refuse the ambiguous name and say which ids to pass.
     for (tool, input) in [
@@ -541,7 +634,7 @@ fn shared_first_names_never_leak_another_friends_context() {
     let recalled = h.ok("recall_memory", json!({"friend": "Sam Park"}));
     let cites = hit_cites(&recalled);
     assert!(
-        cites.contains(&"[care:park-deck status=pending]".to_string()),
+        cites.contains(&"[obligation:park-deck status=pending]".to_string()),
         "{cites:?}"
     );
     assert!(
@@ -608,14 +701,9 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
 
     // Episodes are recalled on request, never injected into the friend's context.
-    let ctx = build_friend_context(
-        &h.root,
-        Some(&h.store),
-        "friend-jordan",
-        MAX_FRIEND_CONTEXT_CHARS,
-    );
+    let ctx = h.context("friend-jordan");
     for cite in [&kayak, &thanksgiving, &cutover, &lee_kayak] {
-        assert!(!ctx.as_deref().unwrap_or_default().contains(cite.as_str()));
+        assert!(!ctx.contains(cite.as_str()));
     }
 
     // recall_memory: by words, by friend and date window, newest first.
@@ -636,7 +724,7 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
     let this_month = h.ok(
         "recall_memory",
-        json!({"friend": "Jordan", "kinds": ["episodes"], "since": "2026-11-20"}),
+        json!({"friend": "Jordan", "kinds": ["episodes", ""], "since": "2026-11-20"}),
     );
     assert_eq!(this_month["order"], "newest first");
     assert_eq!(

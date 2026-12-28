@@ -191,6 +191,39 @@ fn a_habit_the_agent_runs_by_hand_has_the_skills_of_now() {
     );
 }
 
+/// Writes a habit once its turn is under way, as an agent that runs one it just made does, and
+/// keeps what each request asked.
+struct WritesHabit(std::path::PathBuf, &'static str, Mutex<String>);
+
+impl ModelExecutor for WritesHabit {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let head = "---\ntitle: Tidy\ncadence: 1d\nstatus: active\n---\n";
+        write(&self.0, "habits/tidy.md", &format!("{head}{}\n", self.1));
+        let asked = format!("{:?}", r.messages);
+        self.2.lock().unwrap().push_str(&asked);
+        SyntheticModel.complete(r, c)
+    }
+}
+
+#[test]
+fn a_habit_written_in_a_turn_can_be_run_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    // A new habit, then the same one with its text changed.
+    for text in ["Tidy the notes.", "Tidy the photos."] {
+        let mut req = TurnRequest::new("s", r#"/tool run_habit_now {"id":"tidy"}"#);
+        req.trust = Trust::Family;
+        let none = CancelToken::new();
+        let model = Arc::new(WritesHabit(root.clone(), text, Mutex::default()));
+        let turn = d.run_turn_unjournaled_arc(&req, model.clone(), none);
+        let said = turn.unwrap().text;
+        assert!(said.contains("completed"), "{said}");
+        let asked = model.2.lock().unwrap();
+        assert!(asked.contains(text), "{asked}");
+    }
+}
+
 #[test]
 fn a_habit_added_or_paused_while_the_daemon_runs_reaches_the_scheduler() {
     let dir = tempfile::tempdir().unwrap();
@@ -418,6 +451,7 @@ fn a_lane_model_edit_applies_from_the_next_turn_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
+    d.capture_test_telemetry();
     let model = Capturing::default();
     d.run_turn(&TurnRequest::new("s", "hello"), &model).unwrap();
 

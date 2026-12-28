@@ -1,8 +1,9 @@
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, QueryOptions, TableLookupFilter};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_daemon::nerves::surface_usage::{
     LedgerSink, Surface, UsageLedger, ledger_since, usage_from_counters, usage_report,
 };
+use serde_json::json;
 use std::sync::Arc;
 
 const DAY: u64 = 86_400_000;
@@ -80,7 +81,7 @@ fn names_outside_the_counter_alphabet_are_kept_readable() {
 }
 
 #[test]
-fn sink_records_tool_calls_and_surface_uses_and_passes_every_event_on() {
+fn sink_records_tool_calls_and_surface_uses_and_keeps_recent_events() {
     let (_dir, store) = store();
     let sink = LedgerSink::default();
     // Events before the store is attached still reach memory, and are not lost silently.
@@ -111,9 +112,161 @@ fn sink_records_tool_calls_and_surface_uses_and_passes_every_event_on() {
 }
 
 #[test]
-fn a_daemon_records_the_tool_calls_its_turns_report() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("synthetic.ouro");
+fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
+    let (dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.emit(
+        TelemetryEvent::new("daemon", "bundle_unreadable", Level::Warn, T0)
+            .attr("error", "private diagnostic")
+            .attr("turn_id", 777),
+    );
+    for i in 1..=1_000 {
+        sink.emit(TelemetryEvent::new("engine", "step", Level::Debug, T0 + i));
+    }
+    let recent = sink.events();
+    assert_eq!(recent.len(), 256);
+    assert_eq!(recent[0].ts_ms, T0 + 745);
+    assert_eq!(recent[255].ts_ms, T0 + 1_000);
+    sink.attach(UsageLedger::new(store));
+    for name in ["turn_start", "turn_end"] {
+        sink.emit(
+            TelemetryEvent::new("engine", name, Level::Info, T0 + 1_001)
+                .attr("turn_id", 42)
+                .attr("session_id", "private session")
+                .attr("text", "private text"),
+        );
+    }
+    sink.emit(TelemetryEvent::new("other", "turn_start", Level::Info, T0));
+    sink.emit(
+        TelemetryEvent::new("private\ncomponent", &"a".repeat(1_000), Level::Error, T0)
+            .attr("args", json!({"nested": "private argument"})),
+    );
+    let recent = sink.events();
+    assert!(
+        recent
+            .iter()
+            .all(|e| e.attrs.keys().all(|k| k == "turn_id"))
+    );
+    assert!(!format!("{recent:?}").contains("private"));
+    drop(sink);
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    let found = reopened
+        .query_table_readonly(
+            "daemon_events",
+            &TableLookupFilter::default(),
+            QueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        found.rows,
+        [
+            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null}),
+            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42}),
+            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42}),
+            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null}),
+        ]
+    );
+}
+
+#[test]
+fn disk_ring_wraps_by_insertion_order_across_restarts_and_an_existing_schema() {
+    let (dir, store) = store();
+    // Simulate the previous version, which already has all the other unversioned additions.
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute_batch("DROP TABLE daemon_events").unwrap();
+    drop((db, store));
+    for batch in 0..2 {
+        let sink = LedgerSink::default();
+        sink.attach(UsageLedger::new(Arc::new(
+            ArcStore::open_bundle(dir.path()).unwrap(),
+        )));
+        for i in 0..600 {
+            sink.emit(TelemetryEvent::new(
+                "engine",
+                "loop_broken",
+                Level::Warn,
+                T0 - batch * 600 - i,
+            ));
+        }
+    }
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    let found = reopened
+        .query_readonly(
+            "SELECT count(*) AS n, min(seq) AS first, max(seq) AS last, min(ts_ms) AS newest \
+             FROM daemon_events WHERE level = 'warn' AND kind = 'loop_broken'",
+            QueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        found.rows,
+        [json!({"n":512, "first":689, "last":1200, "newest":T0-1199})]
+    );
+}
+
+#[test]
+fn a_failed_diagnostic_write_does_not_disable_recording_or_usage_counts() {
+    let (_dir, store) = store();
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_one BEFORE INSERT ON daemon_events WHEN NEW.ts_ms = 1
+             BEGIN SELECT RAISE(FAIL, 'synthetic write failure'); END;",
+        )
+        .unwrap();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    sink.emit(
+        TelemetryEvent::new("engine", "tool_call", Level::Warn, 1)
+            .attr("tool", "read_file")
+            .attr("is_error", true),
+    );
+    sink.emit(TelemetryEvent::new("engine", "loop_broken", Level::Warn, 2));
+    assert_eq!(sink.names(), ["tool_call", "loop_broken"]);
+    assert_eq!(usage_report(&store, 2, 1, &[]).unwrap()[0].errors, 1);
+    let saved = store
+        .query_readonly("SELECT kind FROM daemon_events", QueryOptions::default())
+        .unwrap();
+    assert_eq!(saved.rows, [json!({"kind":"loop_broken"})]);
+}
+
+#[test]
+fn a_warning_from_inside_a_transaction_waits_for_the_next_event_and_never_hangs() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    store
+        .transaction(|_| {
+            sink.emit(TelemetryEvent::new(
+                "daemon",
+                "turn_waits_for_process",
+                Level::Warn,
+                1,
+            ));
+            Ok(())
+        })
+        .unwrap();
+    // Nor does another process that is writing hold it up, or lose what waits.
+    let other = rusqlite::Connection::open(store.path()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let asked = std::time::Instant::now();
+    sink.emit(TelemetryEvent::new("engine", "turn_start", Level::Info, 2));
+    assert!(asked.elapsed() < std::time::Duration::from_secs(4));
+    other.execute_batch("COMMIT").unwrap();
+    sink.emit(TelemetryEvent::new("engine", "turn_end", Level::Info, 3));
+    let saved = store
+        .query_readonly(
+            "SELECT kind FROM daemon_events ORDER BY seq",
+            QueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        saved.rows,
+        ["turn_waits_for_process", "turn_start", "turn_end"].map(|kind| json!({"kind": kind}))
+    );
+}
+
+fn synthetic_bundle(dir: &std::path::Path) -> std::path::PathBuf {
+    let root = dir.join("synthetic.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(
         root.join("agent.json"),
@@ -121,6 +274,52 @@ fn a_daemon_records_the_tool_calls_its_turns_report() {
     )
     .unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
+    root
+}
+
+#[test]
+fn a_restarted_daemon_can_find_a_warning_and_pair_a_real_turn_with_arc_query() {
+    use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap().with_machine("synthetic");
+    daemon.redactor().add_vault_value("fixture_value");
+    daemon.telemetry_sink().emit(
+        TelemetryEvent::new("fixture_value", "startup_warning", Level::Warn, T0)
+            .attr("error", "private diagnostic"),
+    );
+    daemon
+        .run_turn(&TurnRequest::new("first", "hello"), &SyntheticModel)
+        .unwrap();
+    assert!(!format!("{:?}", daemon.telemetry()).contains("fixture_value"));
+    drop(daemon);
+
+    let reopened = Daemon::open(&root).unwrap().with_machine("synthetic");
+    let sql = "SELECT w.kind, s.kind AS started, e.kind AS ended FROM daemon_events w \
+               JOIN daemon_events s ON w.seq < s.seq \
+               JOIN daemon_events e ON s.turn_id = e.turn_id AND s.seq < e.seq \
+               WHERE w.component = 'unknown' AND w.level = 'warn' AND w.kind = 'startup_warning' \
+               AND s.kind = 'turn_start' AND e.kind = 'turn_end'";
+    let mut request =
+        TurnRequest::new("second", &format!("/tool arc_query {}", json!({"sql":sql})));
+    request.trust = ouro_core::Trust::Own;
+    let result = reopened.run_turn(&request, &SyntheticModel).unwrap();
+    let text = result
+        .text
+        .strip_prefix("synthetic: tool result: ")
+        .unwrap();
+    let found: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        found["rows"],
+        json!([{"kind":"startup_warning","started":"turn_start","ended":"turn_end"}])
+    );
+}
+
+#[test]
+fn a_daemon_records_the_tool_calls_its_turns_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
     let daemon = ouro_daemon::Daemon::open(&root).unwrap();
     let store = daemon.arc_store().unwrap();
     daemon.telemetry_sink().emit(

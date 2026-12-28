@@ -46,7 +46,8 @@ pub use landlock::{
     write_rights,
 };
 pub use paths::{
-    ResolvedPaths, canonical, protected_folders, resolve as resolve_paths, system_read_paths,
+    ResolvedPaths, canonical, open_plain, protected_folders, resolve as resolve_paths,
+    system_read_paths,
 };
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
@@ -57,7 +58,7 @@ pub use procinfo::{
     ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
     parse_linux_stat, parse_ps,
 };
-pub use seatbelt::profile as seatbelt_profile;
+pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
@@ -65,7 +66,8 @@ pub use spec::*;
 pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
 #[cfg(windows)]
 pub use winfile::{
-    WindowsFile, WindowsProcess, remove_windows_socket, windows_file, windows_process,
+    WindowsFile, WindowsProcess, WindowsProcessIdentity, remove_windows_socket, windows_file,
+    windows_process,
 };
 
 #[cfg(target_os = "linux")]
@@ -170,6 +172,10 @@ impl Sandbox {
         cmd.env
             .push(("PWD".into(), cmd.cwd.to_string_lossy().into()));
         if let Some(dir) = &spec.temp_dir {
+            // Making it must not follow a link either.
+            if let Some(there) = dir.ancestors().find(|p| p.symlink_metadata().is_ok()) {
+                paths::still_real(there)?;
+            }
             std::fs::create_dir_all(dir).map_err(|e| {
                 SandboxError::InvalidSpec(format!("temp folder {}: {e}", dir.display()))
             })?;

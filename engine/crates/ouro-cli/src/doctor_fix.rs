@@ -6,13 +6,16 @@
 //! - on Unix, take group and other access off those folders, the `state/sense-tokens` folder and
 //!   each token in it (0700 folders, 0600 tokens), without reading a token;
 //! - put a minimal frontmatter block (`title`, `status: paused`) in front of a habit file that has
-//!   none, so the loader reads it as a habit that does not run until someone turns it on.
+//!   none, so the loader reads it as a habit that does not run until someone turns it on;
+//! - when a Copilot sign-in ends within [`ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS`] and the
+//!   agent's vault holds one that lasts longer, take that one, once GitHub answers it. The vault
+//!   itself is never written.
 //!
 //! Everything else doctor finds stays as it is and is listed in `skipped_manual`, with who repairs
 //! it and why `--fix` did not: findings that are a person's to repair, and files this module
 //! cannot edit without guessing (links, notes that are not habits, text that is not UTF-8,
 //! read-only files, a `---` block the loader cannot read), and anything else a red line of plain
-//! doctor says, such as a sense that doesn't answer. Credentials, token contents and
+//! doctor says, such as a sense that doesn't answer. Other credentials, sense tokens' contents and
 //! `state/ouro.db` are never read or written. The same scan adds its findings to plain
 //! `ouro-v2 doctor`, so the report names each problem `--fix` repairs.
 
@@ -352,6 +355,14 @@ impl Scan {
                 rel,
                 "it is notes, not a habit (the scheduler never runs it), so it needs no frontmatter",
                 "Leave it as it is, or move it out of habits/ to clear this warning.".to_string(),
+            );
+        }
+        // Pausing it would leave the agent with no heartbeat at all.
+        if name == "heartbeat.md" {
+            return self.skip_habit(
+                rel,
+                "the built-in heartbeat runs in its place",
+                "To make it the agent's own, start habits/heartbeat.md with frontmatter that has title, cadence and status.".to_string(),
             );
         }
         let Ok(text) = std::str::from_utf8(&original) else {
@@ -782,7 +793,7 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
     repairs(
         &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
         |id| client.ask_sense(id, "repair"),
-        |id| crate::launchd_check::restart_sense(root, id),
+        |id| ouro_daemon::heart::launchd::restart_sense(root, id),
         |id| wait_connected(&client, id),
     )
 }
@@ -859,6 +870,14 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         return plan(daemon, agent, &scan);
     }
     let senses = repair_senses(daemon);
+    let mut sign_ins = daemon.renew_sign_ins(true);
+    for renewed in sign_ins.iter_mut().filter(|s| s["ok"] == true) {
+        let told = crate::ToldDaemon::tell(&root, text_of(&renewed["credential"]));
+        if told.state == "needs-restart" {
+            renewed["did"] = json!(format!("{}.{}", text_of(&renewed["did"]), told.said));
+        }
+    }
+    let renewed = sign_ins.iter().filter(|s| s["ok"] == true).count();
 
     let mut applied: Vec<&Repair> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
@@ -868,7 +887,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
             Err(e) => failed.push(failure(repair, &e.to_string())),
         }
     }
-    let writes = applied.len();
+    let writes = applied.len() + renewed;
 
     // Check each repair against the disk and the loader, not against what was meant to happen.
     let after = Scan::of(&root);
@@ -915,6 +934,12 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         .iter()
         .map(|r| r.describe(true))
         .chain(mended.map(|s| format!("sense {}: {}", text_of(&s["sense"]), text_of(&s["did"]))))
+        .chain(
+            sign_ins
+                .iter()
+                .filter(|s| s["ok"] == true)
+                .map(sign_in_receipt),
+        )
         .collect();
     data["fix"] = json!({
         "dry_run": false,
@@ -925,6 +950,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         "failed": failed,
         "skipped_manual": skipped,
         "senses": senses,
+        "sign_ins": sign_ins,
     });
 
     let mut text = Vec::new();
@@ -959,21 +985,20 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         text.push(out.summary.clone());
         out
     } else {
-        let summary = if applied.is_empty() {
+        let made = applied.len() + renewed;
+        let summary = if made == 0 {
             format!("nothing to fix{}", left_note(&skipped))
         } else {
-            format!(
-                "made {}{}",
-                repairs_count(applied.len()),
-                left_note(&skipped)
-            )
+            format!("made {}{}", repairs_count(made), left_note(&skipped))
         };
         let mut out = OutcomeBuilder::done("doctor", &summary);
         out.findings = !ok;
         out.postcondition = Postcondition {
             checked: true,
             holds: Some(true),
-            how: if applied.is_empty() {
+            how: if applied.is_empty() && renewed > 0 {
+                "GitHub answered each renewed sign-in before it was kept".into()
+            } else if applied.is_empty() {
                 "scanned state/media, state/senses, state/sense-tokens and habits/: nothing needed a repair".into()
             } else {
                 "re-scanned each repaired path after writing it and reloaded the bundle: none still needs its repair, and the loader reads each repaired habit as paused".into()
@@ -990,6 +1015,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
             s["did"].as_str().unwrap_or_default()
         )
     }));
+    text.extend(sign_ins.iter().map(|s| format!("  {}", sign_in_receipt(s))));
     text.extend(skipped_lines(&skipped));
     out.next = if skipped.is_empty() {
         vec![next_step(
@@ -1006,6 +1032,12 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     outcome_for(agent, out, text)
 }
 
+/// One of [`Daemon::renew_sign_ins`]'s receipts, as a line.
+fn sign_in_receipt(renewed: &Value) -> String {
+    let name = text_of(&renewed["credential"]);
+    format!("sign-in {name}: {}", text_of(&renewed["did"]))
+}
+
 fn failure(repair: &Repair, error: &str) -> Value {
     let mut entry = repair.to_json();
     entry["error"] = json!(error);
@@ -1018,6 +1050,7 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
     let skipped = skipped_manual(scan, &data, &lines);
     let ok = data["ok"] == json!(true);
     let planned: Vec<Value> = scan.repairs.iter().map(Repair::to_json).collect();
+    let sign_ins = daemon.renew_sign_ins(false);
     data["fix"] = json!({
         "dry_run": true,
         "writes": 0,
@@ -1025,8 +1058,9 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
         "planned": planned,
         "failed": [],
         "skipped_manual": skipped,
+        "sign_ins": sign_ins,
     });
-    let n = scan.repairs.len();
+    let n = scan.repairs.len() + sign_ins.iter().filter(|s| s["ok"] == true).count();
     let left = left_note(&skipped);
     let (summary, head) = if n == 0 {
         (
@@ -1059,7 +1093,10 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
     } else {
         vec![NextStep {
             command: format!("{TOOL_NAME} doctor --fix --json"),
-            why: format!("make the {} listed in data.fix.planned", repairs_count(n)),
+            why: format!(
+                "make the {} listed in data.fix.planned and data.fix.sign_ins",
+                repairs_count(n)
+            ),
         }]
     };
     out.data = Some(data);
@@ -1069,6 +1106,7 @@ fn plan(daemon: &Daemon, agent: String, scan: &Scan) -> ExecResult {
             .iter()
             .map(|r| format!("  {}", r.describe(false))),
     );
+    text.extend(sign_ins.iter().map(|s| format!("  {}", sign_in_receipt(s))));
     text.extend(skipped_lines(&skipped));
     outcome_for(agent, out, text)
 }

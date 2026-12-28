@@ -22,41 +22,7 @@ use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvError, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
-
-/// Parks each caller until the test lets it go, in arrival order, so a test can act while a
-/// turn is provably in the middle of running.
-#[derive(Default)]
-struct Gate {
-    /// Arrivals so far, and how many of them the test has let go.
-    state: Mutex<(usize, usize)>,
-    cv: Condvar,
-}
-
-impl Gate {
-    fn pass(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.0 += 1;
-        let me = state.0;
-        self.cv.notify_all();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
-        assert!(!wait.timed_out(), "arrival {me} was never let go");
-    }
-
-    fn wait_reached(&self, n: usize) {
-        let state = self.state.lock().unwrap();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.0 < n).unwrap();
-        assert!(
-            !wait.timed_out(),
-            "fewer than {n} arrivals reached the gate"
-        );
-    }
-
-    fn release(&self) {
-        self.state.lock().unwrap().1 += 1;
-        self.cv.notify_all();
-    }
-}
+use std::sync::{Arc, Mutex};
 
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision, &CancelToken) -> TurnReply + Send + Sync;
@@ -256,7 +222,8 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert!(rig.host.wait_idle(T));
     // The model saw the guidance, framed like the person's own message, in its next step;
     // the booking it had planned never ran.
-    let heard = "[message m8, replying to a message: \"the 7pm slot\" (message m7)]\n\
+    let heard = "[message m8, replying to a message: \"the 7pm slot\" (message m7), \
+                 reply_to: {\"conversation_id\":\"c1\",\"in_reply_to\":\"m8\",\"sense\":\"chat\"}]\n\
                  just compare prices, don't book";
     assert_eq!(model.call_count(), 2);
     assert_eq!(rec.texts(), vec![format!("re-planned with: {heard}")]);
@@ -269,6 +236,58 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert_eq!(status(&rig, "chat:chat-dm:k2"), Some(TurnStatus::Completed));
     assert!(rig.host.active_turns_snapshot().is_empty());
     client.shutdown();
+}
+
+/// The turn's own `reply_to` leads to where it opened, so a message that joins it from somewhere
+/// else in the chat brings its own.
+#[test]
+fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
+    for (opened, joins) in [
+        (None, Some("t1")),
+        (Some("t1"), None),
+        (Some("t1"), Some("t2")),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (g, h) = (gate.clone(), heard.clone());
+        let rig = rig_with(
+            Scripted::new(move |req, _| {
+                g.pass();
+                let to = req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone());
+                h.lock().unwrap().push((to, req.cancel.take_steering()));
+                TurnReply::Silent
+            }),
+            |_| {},
+        );
+        let (client, _rec) = connected(&rig, text_caps());
+        let written = |key: &str, id: &str, thread: Option<&str>| {
+            let mut p = steering(dm(key, "about this"));
+            p.transport_meta["message_id"] = json!(id);
+            if let Some(thread) = thread {
+                p.transport_meta["reply_to"] = json!({"message_id": thread});
+            }
+            client.send_inbound(&p).unwrap();
+        };
+        written("k1", "m1", opened);
+        gate.wait_reached(1);
+        written("k2", "m2", joins);
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        let heard = heard.lock().unwrap();
+        let [(to, read)] = &heard[..] else {
+            panic!("one turn expected: {heard:?}");
+        };
+        assert_eq!(to.as_deref(), opened.map(|_| "m1"));
+        let mut address = json!({"sense": "chat", "conversation_id": "c1"});
+        if joins.is_some() {
+            address["in_reply_to"] = json!("m2");
+        }
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert!(read[0].starts_with("[message m2"), "{read:?}");
+        let said = format!(", reply_to: {address}]\nabout this");
+        assert!(read[0].ends_with(&said), "{read:?}");
+        client.shutdown();
+    }
 }
 
 #[test]
@@ -353,7 +372,13 @@ fn a_delayed_push_for_an_already_read_note_keeps_unseen_follow_ups_aligned() {
         .send_inbound(&steering(dm("k2", "still owed")))
         .unwrap();
     rig.host
-        .steer_active_note("chat-dm", "c1", "read from disk", Some("note:helper:1"))
+        .steer_active_note(
+            "chat-dm",
+            "c1",
+            "read from disk",
+            Some("note:helper:1"),
+            true,
+        )
         .unwrap();
     gate.release();
     assert!(rig.host.wait_idle(T));
@@ -1227,7 +1252,11 @@ fn files_join_the_running_turn_with_their_content_and_the_text_after_them() {
 
 /// Hears "call me back", once the test puts it online. Until then setting it up fails.
 #[derive(Debug, Default)]
-struct NewEar(AtomicBool);
+struct NewEar {
+    online: AtomicBool,
+    begun: bool,
+    tries: std::sync::atomic::AtomicUsize,
+}
 
 impl ouro_sense_host::transcribe::Transcriber for NewEar {
     fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
@@ -1236,18 +1265,50 @@ impl ouro_sense_host::transcribe::Transcriber for NewEar {
     }
 
     fn ready(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.online.load(Ordering::SeqCst)
+    }
+
+    fn begun(&self) -> bool {
+        self.begun
     }
 
     fn set_up(&self) -> Result<(), String> {
+        self.tries.fetch_add(1, Ordering::SeqCst);
         self.ready().then_some(()).ok_or("no network".into())
+    }
+}
+
+#[test]
+fn a_start_gets_what_hears_only_to_finish_an_earlier_download() {
+    for begun in [false, true] {
+        let ear = Arc::new(NewEar {
+            begun,
+            ..NewEar::default()
+        });
+        let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text("ok".into())), |c| {
+            c.media.transcriber = Some(ear.clone())
+        });
+        rig.host.get_ready_for_files();
+        if begun {
+            wait_for("the first try to fail", || {
+                !host_events(&rig, "files_not_ready").is_empty()
+            });
+        }
+        let (client, _rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("hello", "hello")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(ear.tries.load(Ordering::SeqCst) > 0, begun);
+        client.shutdown();
     }
 }
 
 #[test]
 fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follows() {
     let (ear, texts) = (
-        Arc::new(NewEar::default()),
+        Arc::new(NewEar {
+            begun: true,
+            ..NewEar::default()
+        }),
         Arc::new(Mutex::new(Vec::<String>::new())),
     );
     let (t, hears) = (texts.clone(), ear.clone());
@@ -1282,7 +1343,7 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     );
 
     // However many tries it takes, the transcript comes once.
-    ear.0.store(true, Ordering::SeqCst);
+    ear.online.store(true, Ordering::SeqCst);
     wait_for("the transcript's turn", || texts.lock().unwrap().len() == 3);
     assert!(rig.host.wait_idle(T));
     let late = texts.lock().unwrap()[2].clone();
@@ -1479,7 +1540,10 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
 /// The turn's `send_message` address names a thread only when all it opens with was written there.
 #[test]
 fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
-    let runner = Scripted::new(|req, _| {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a = asked.clone();
+    let runner = Scripted::new(move |req, _| {
+        a.lock().unwrap().push(req.text.clone());
         let to = req.reply_to.as_ref().unwrap();
         TurnReply::Text(to.in_reply_to.clone().unwrap_or("main chat".into()))
     });
@@ -1505,6 +1569,28 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts(), turns.map(|(_, to)| to));
+    // Each message is headed once, and where two were written apart, each says its own address.
+    for ((burst, _), asked) in turns.iter().zip(asked.lock().unwrap().iter()) {
+        let apart = burst.iter().any(|(_, thread)| *thread != burst[0].1);
+        for (id, thread) in burst.iter().filter(|(_, thread)| thread.is_some()) {
+            let heading = format!("[message {id}, replying to message {}", thread.unwrap());
+            assert_eq!(asked.matches(&heading).count(), 1, "{asked}");
+            let to = asked.contains(&format!("\"in_reply_to\":\"{id}\""));
+            assert_eq!(to, apart, "{asked}");
+        }
+    }
+
+    // One another machine brought isn't here to answer, so the answer goes under what it answers.
+    for (key, thread) in [("m9", Some("a1")), ("m10", None)] {
+        let mut message = dm(key, "hm");
+        message.transport_meta = json!({"message_guid": key, "brought_by": "studio"});
+        if let Some(root) = thread {
+            message.transport_meta["reply_to"] = json!({"message_id": root});
+        }
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
     client.shutdown();
 }
 
@@ -1677,8 +1763,12 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     gate.wait_reached(2);
     rig.host.turn_saved(turn);
     rig.host.turn_saved(turn);
-    let wrote = vec![Some("a1".to_string()), None];
-    let told = rig.host.tell_wrote(turn, wrote, false).unwrap();
+    let wrote = [Some("a1".to_string()), None].map(|message_id| Said {
+        message_id,
+        text: "wrote".into(),
+        at_ms: Some(7),
+    });
+    let told = rig.host.tell_wrote(turn, wrote.to_vec(), false).unwrap();
     assert!(
         rig.host
             .tell_wrote("chat:chat-dm:other", vec![], false)
@@ -1689,7 +1779,7 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     let heard: Vec<_> = (reads.iter())
         .map(|told| match told {
             Told::Read(read) => said(&read),
-            Told::Wrote { message_id, .. } => (message_id.unwrap_or_default(), "wrote".into()),
+            Told::Wrote { said, .. } => (said.message_id.unwrap_or_default(), said.text),
         })
         .collect();
     assert_eq!(

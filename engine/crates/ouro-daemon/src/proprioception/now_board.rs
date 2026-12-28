@@ -15,16 +15,17 @@ use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
+use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
     record_time_ms,
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Step, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -153,6 +154,7 @@ impl View<'_> {
             ..said
         };
         if self.whole {
+            board.problems = self.problems();
             let cards;
             let open = match desk {
                 Some(desk) => &desk.open,
@@ -163,16 +165,53 @@ impl View<'_> {
             };
             board.cards_unknown = open.partial;
             board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
-            let work = running.and_then(|rows| self.work(since, open, &active, &rows, now_ms));
-            match work {
-                Ok((work, unnamed)) => {
-                    board.work = work;
-                    board.unnamed = unnamed;
-                }
-                Err(_) => board.work_unknown = true,
-            }
+            let work =
+                running.and_then(|rows| self.work(&mut board, since, open, &active, &rows, now_ms));
+            board.work_unknown = work.is_err();
         }
         board
+    }
+
+    fn problems(&self) -> Problems {
+        let mut backlog = Backlog::scan(self.bundle_root);
+        let mut problems = Problems {
+            partial: backlog.partial,
+            ..Problems::default()
+        };
+        let machine = self.arc.machine();
+        // Keep the backlog's oldest-first order within a severity.
+        backlog
+            .open
+            .sort_by_key(|e| std::cmp::Reverse(e["severity"].as_str().and_then(severity_rank)));
+        for entry in backlog.open {
+            let Some(id) = offer_id(&entry) else {
+                problems.local_only += 1;
+                continue;
+            };
+            if machine.is_none() || entry["offer"]["machine"].as_str() != machine.as_deref() {
+                problems.elsewhere += 1;
+                continue;
+            }
+            let list = match accepted_by(&entry) {
+                Some(owner) if owner == self.session => &mut problems.mine,
+                Some(_) => continue,
+                None => &mut problems.unclaimed,
+            };
+            let title = entry["offer"]["title"]
+                .as_str()
+                .unwrap_or("Reported problem");
+            let severity = entry["severity"]
+                .as_str()
+                .filter(|s| severity_rank(s).is_some());
+            list.push(Named {
+                id: id.into(),
+                name: Some(format!(
+                    "{title} ({})",
+                    severity.unwrap_or("unknown severity")
+                )),
+            });
+        }
+        problems
     }
 
     /// The notes waiting in people's chats, where only Family reads. An agent's chat has none here:
@@ -219,9 +258,17 @@ impl View<'_> {
             .filter_map(|r| {
                 let friend = r.body["origin"]["friendId"].as_str()?;
                 let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                let left = steps.iter().filter(|s| s["done"].is_null());
-                let left: Vec<String> = left
-                    .filter_map(|s| s["step"].as_str().map(str::to_string))
+                let left: Vec<_> = steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s["done"].is_null())
+                    .filter_map(|(i, s)| {
+                        Some(Step {
+                            number: i + 1,
+                            text: s["step"].as_str()?.to_string(),
+                            by: Vec::new(),
+                        })
+                    })
                     .collect();
                 (self.whole || self.friend_id == Some(friend)).then(|| {
                     let at = r.body["createdAt"].as_str();
@@ -232,7 +279,15 @@ impl View<'_> {
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
                         done: steps.len() - left.len(),
                         left,
+                        paused: false,
                         kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
+                            Some(_)
+                                if self.whole
+                                    && !steps.is_empty()
+                                    && r.body["keptBy"].is_null() =>
+                            {
+                                Err("no card or task for the whole ask".into())
+                            }
                             Some(why) => Err(why),
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
@@ -282,26 +337,19 @@ impl View<'_> {
     /// watches that name no card, on any machine: each may cover any of them.
     fn work(
         &self,
+        board: &mut NowBoard,
         mut since: BTreeMap<String, u64>,
         open: &OpenCards,
         active: &[ActiveTurn],
         running: &[RunningInbound],
         now_ms: u64,
-    ) -> ouro_arc::Result<(Vec<Work>, Vec<String>)> {
+    ) -> ouro_arc::Result<()> {
         // A paused card can still keep a person's ask. Leave the ask visible, not an idle warning.
         since.retain(|id, _| !id.contains('/') || open.updated.contains_key(id));
-        if since.is_empty() && open.updated.is_empty() {
-            return Ok(Default::default());
-        }
         let mut targets: BTreeMap<_, _> =
             since.into_iter().map(|(id, at)| (id, Some(at))).collect();
         for id in open.updated.keys() {
             targets.entry(id.clone()).or_default();
-        }
-        // A malformed row must not silently disappear and make a card look idle.
-        let mut watches = HashMap::new();
-        for r in self.arc.list(KIND_JOB_MONITORS)? {
-            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
         }
         let mut tasks: Vec<_> = self
             .arc
@@ -310,12 +358,69 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
-        tasks.retain(|t| {
-            let over = |m: &JobMonitor| m.done || monitors::kept_by(self.arc, t, m).is_some();
-            t.enabled
-                && matches!(t.status.as_str(), "active" | "running" | TASK_WATCHING)
-                && !watches.get(&t.id).is_some_and(over)
+        let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
+        let mut there = self.copies.map(Copies::watching).unwrap_or_default();
+        there.retain(|(on, w)| {
+            if w.paused {
+                board
+                    .paused_watches
+                    .push((w.id.clone(), place(on, &w.what)));
+            }
+            !w.paused && !w.held && w.expires_at_ms.is_none_or(|at| now_ms < at)
         });
+        let nothing_asked = board.asked.iter().all(|a| a.left.is_empty());
+        if targets.is_empty() && nothing_asked && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
+            return Ok(());
+        }
+        // A malformed row must not silently disappear and make a card look idle.
+        let mut watches = HashMap::new();
+        for r in self.arc.list(KIND_JOB_MONITORS)? {
+            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
+        }
+        let tasks_by_id: HashMap<_, _> = tasks.iter().map(|t| (&t.id, t)).collect();
+        let mut steps = HashMap::new();
+        for ask in &mut board.asked {
+            if let Ok(id) = &ask.kept_by {
+                ask.paused = open.paused.contains(id);
+                if let Some(t) = tasks_by_id.get(id) {
+                    ask.paused = (!t.enabled || paused) && t.status == "active";
+                    if ask.paused || t.status == "completed" {
+                        targets.remove(id);
+                    }
+                    if t.status == "completed" && !ask.left.is_empty() {
+                        ask.kept_by = Err(format!(
+                            "scheduled task {id} delivered; check the steps left"
+                        ));
+                    }
+                }
+            }
+            let on = ask.kept_by.as_ref().ok();
+            for step in &mut ask.left {
+                steps.insert(format!("{}#{}", ask.id, step.number), (step, on));
+            }
+        }
+        // A step implies its card, never the reverse. Only match original, open
+        // positions, not a title, a creator's session or another step's wording.
+        let mut mark = |key: &str, by: String| {
+            let (step, on) = steps.get_mut(key)?;
+            if !step.by.contains(&by) {
+                step.by.push(by);
+            }
+            *on
+        };
+        tasks.retain(|t| {
+            let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
+            let watch = watches.get(&t.id);
+            if t.status == TASK_PAUSED && watch.is_some_and(ours) {
+                board.paused_watches.push((t.id.clone(), t.prompt.clone()));
+            }
+            let over =
+                |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
+            monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
+        });
+        if targets.is_empty() && nothing_asked {
+            return Ok(());
+        }
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
@@ -326,22 +431,49 @@ impl View<'_> {
                 (t, words)
             })
             .collect();
-        let sessions = self.sessions(&targets, active, running, &live)?;
-        let there = self.copies.map(Copies::watching).unwrap_or_default();
-        let mut unnamed = Vec::new();
+        let mut sessions = self.sessions(&targets, active, running, &live)?;
+        {
+            let own = self.steering.own();
+            for s in sessions.iter_mut().filter(|s| s.running) {
+                let Some(turn) = own.get(&s.id) else { continue };
+                for key in &turn.promise_steps {
+                    if let Some(id) = mark(key, format!("session {}", s.id)) {
+                        s.on.push(id);
+                    }
+                }
+            }
+        }
+        for (on, watch) in &mut there {
+            for key in &watch.steps {
+                if let Some(id) = mark(key, format!("watch {} on {on}", watch.id)) {
+                    watch.cards.push(id.clone());
+                }
+            }
+        }
+        let mut assigned = HashSet::new();
         for (task, words) in &live {
-            if watches.get(&task.id).is_some_and(|m| m.max_wakes > 1)
+            let watch = watches.get(&task.id);
+            let kind = if watch.is_some() { "watch" } else { "task" };
+            let mut named_card = false;
+            for key in monitors::assigned_steps(task) {
+                if let Some(id) = mark(key, format!("{kind} {}", task.id)) {
+                    assigned.insert((&task.id, id));
+                    named_card |= open.updated.contains_key(id);
+                }
+            }
+            if !named_card
+                && watch.is_some_and(|m| m.max_wakes > 1)
                 && !open.updated.keys().any(|id| names(words, id))
             {
-                unnamed.push(task.prompt.clone());
+                board.unnamed.push(task.prompt.clone());
             }
         }
         for (on, watch) in &there {
             if watch.standing && watch.cards.is_empty() {
-                unnamed.push(place(on, &watch.what));
+                board.unnamed.push(place(on, &watch.what));
             }
         }
-        let work = targets
+        board.work = targets
             .iter()
             .filter_map(|(id, asked)| {
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
@@ -356,7 +488,10 @@ impl View<'_> {
                     ..Work::default()
                 };
                 for (task, words) in &live {
-                    if !names(words, id) && !on.iter().any(|s| names(words, &s.id)) {
+                    if !assigned.contains(&(&task.id, id))
+                        && !names(words, id)
+                        && !on.iter().any(|s| names(words, &s.id))
+                    {
                         continue;
                     }
                     // A watch's title is only its job's id.
@@ -388,7 +523,7 @@ impl View<'_> {
                 (asked.is_some() || work.idle()).then_some(work)
             })
             .collect();
-        Ok((work, unnamed))
+        Ok(())
     }
 
     /// Only asks need ended sessions. For other cards, read a lane's history only if it's
@@ -642,7 +777,7 @@ fn shows(m: &Moment, session: &str) -> bool {
 
 /// The session a tool's send or a steer came from: `tool:<tool>:<session>:<call id>:<digest>` or
 /// `note:<session>:<random>`, where the session itself may hold colons.
-fn sender_of(key: &str) -> Option<&str> {
+pub(crate) fn sender_of(key: &str) -> Option<&str> {
     match key.split_once(':')? {
         ("tool", rest) => rest.split_once(':')?.1.rsplitn(3, ':').nth(2),
         ("note", rest) => rest.rsplit_once(':').map(|(session, _)| session),
@@ -1081,7 +1216,156 @@ impl<'a> Labels<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hands::tools::DaemonTools;
+    use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
     use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn reporting_a_problem_says_who_accepted_and_the_board_agrees() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("agent.json"), "{}").unwrap();
+        let arc = Arc::new(ArcStore::open_bundle(root.path()).unwrap());
+        arc.set_machine("here").unwrap();
+        let steering = Arc::new(Steering::new(Default::default(), Default::default()));
+        let clock = Arc::new(ManualClock::new(1_000));
+        let tools = DaemonTools::new(root.path().into(), clock.clone())
+            .with_store(arc.clone())
+            .with_steering(Some(steering.clone()));
+        let board = |session: &str, whole| {
+            View {
+                arc: &arc,
+                bundle_root: root.path(),
+                steering: &steering,
+                session,
+                friend_id: None,
+                whole,
+                copies: None,
+                hours: 3,
+            }
+            .board(1_000, None)
+            .render()
+            .unwrap_or_default()
+        };
+        let execute = |session: &str, trust, subagent_depth, input| {
+            let outcome = tools.execute(
+                &ToolCall {
+                    id: "test".into(),
+                    name: "report_friction".into(),
+                    input,
+                },
+                &ToolContext {
+                    bundle_id: "test".into(),
+                    session_id: session.into(),
+                    trust,
+                    approved: false,
+                    subagent_depth,
+                    action_key: None,
+                },
+            );
+            if outcome.is_error {
+                json!({"error": outcome.content})
+            } else {
+                serde_json::from_str(&outcome.content).unwrap()
+            }
+        };
+        let call = |session, trust, input| execute(session, trust, 0, input);
+        let report = json!({"component":"tool:review", "severity":"high",
+            "board_title":"Stalled reviews", "symptom":"Review queue stopped", "evidence":"private attachment",
+            "suggested_fix":"private suggestion", "owner":"made up"});
+        board("cli:reporter", true);
+        let first = call("cli:reporter", Trust::Family, report.clone());
+        let pending = board("cli:worker", true);
+        println!("Reporter: {first}\nWorker board: {pending}");
+        assert_eq!(first["recorded"], true);
+        assert_eq!(first["ownership"], "unclaimed");
+        assert!(first["receipt"].as_str().unwrap().contains("Nobody"));
+        let offer = first["offer"].as_str().unwrap();
+        assert!(pending.contains(offer) && pending.contains("Nobody"));
+        assert!(pending.contains("Stalled reviews (high)"));
+        assert!(!pending.contains("private") && !pending.contains("Review queue"));
+        assert!(board("cli:mixed", false).is_empty());
+        let take = json!({"accept":offer});
+        let denied = call("cli:mixed", Trust::Family, take.clone());
+        println!("Mixed audience: {denied}");
+        assert!(denied["error"].is_string());
+        assert!(execute("cli:worker", Trust::Family, 1, take.clone())["error"].is_string());
+        assert!(call("cli:worker", Trust::Friend, take.clone())["error"].is_string());
+        assert!(call("cli:mixed", Trust::Family, json!({"check":offer}))["error"].is_string());
+        assert!(
+            call(
+                "cli:worker",
+                Trust::Family,
+                json!({"accept":offer, "owner":"fake"})
+            )["error"]
+                .is_string()
+        );
+        let inspected = call("cli:worker", Trust::Family, json!({"check":offer}));
+        // Some models fill in every field, with a blank in the ones they don't use.
+        let filled = json!({"check":offer, "accept":"", "component":"", "evidence":null});
+        assert_eq!(call("cli:worker", Trust::Family, filled), inspected);
+        println!("Check: {inspected}");
+        assert_eq!(inspected["path"], first["path"]);
+        assert_eq!(
+            inspected["read_file"]["path"],
+            json!(root.path().join(first["path"].as_str().unwrap()))
+        );
+        let file =
+            std::fs::read_to_string(inspected["read_file"]["path"].as_str().unwrap()).unwrap();
+        assert!(file.contains("Review queue stopped") && file.contains("private attachment"));
+        assert_eq!(inspected["ownership"], "unclaimed");
+        let accepted = call("cli:worker", Trust::Family, inspected["to_accept"].clone());
+        let current = call("cli:reporter", Trust::Family, json!({"check":offer}));
+        assert_eq!(current["owner"], "cli:worker");
+        assert!(current["to_accept"].is_null());
+        assert_eq!(current["occurrences"], 1);
+        let again = call("cli:reporter", Trust::Family, report.clone());
+        println!("Worker: {accepted}\nRepeat: {again}");
+        assert_eq!(accepted["owner"], "cli:worker");
+        assert_eq!(again["owner"], "cli:worker");
+        assert!(again["receipt"].as_str().unwrap().contains("cli:worker"));
+        assert_eq!(again["ownership"], "accepted");
+        assert_eq!(again["offer"], offer);
+        assert_eq!(again["occurrences"], 2);
+        assert_eq!(again["deduplicated"], true);
+        assert!(!board("cli:reporter", true).contains(offer));
+        let other = call("cli:reporter", Trust::Family, take.clone());
+        assert_eq!(other["owner"], "cli:worker");
+        assert_eq!(other["occurrences"], 2);
+        let restricted = call("cli:mixed", Trust::Family, report);
+        assert_eq!(restricted["ownership"], "accepted");
+        assert!(!restricted.to_string().contains("cli:worker"));
+        assert!(restricted["offer"].is_null());
+        let printer = json!({"component":"env:printer", "severity":"low",
+            "symptom":"Printer feeds blank pages", "fingerprint":"printer-9"});
+        let local = call("cli:mixed", Trust::Friend, printer.clone());
+        println!("Without a route: {local}");
+        assert_eq!(local["recorded"], true);
+        assert_eq!(local["ownership"], "unclaimed");
+        assert!(local["offer"].is_null());
+        assert!(local["receipt"].as_str().unwrap().contains("locally"));
+        assert!(board("cli:worker", true).contains("without a worker offer: 1"));
+        let second = call("cli:reporter", Trust::Family, printer);
+        let text = board("cli:worker", true);
+        println!("Unrelated report: {second}\nWorker board: {text}");
+        assert!(text.contains(second["offer"].as_str().unwrap()));
+        assert!(!text.contains("printer-9") && !text.contains("Printer"));
+        assert!(text.contains("Accepted by this board's session, still open: Stalled reviews"));
+        arc.set_machine("there").unwrap();
+        let other_board = board("cli:reader", true);
+        assert!(other_board.contains("another machine") && !other_board.contains(offer));
+        let refused = call(
+            "cli:reader",
+            Trust::Family,
+            json!({"accept":second["offer"]}),
+        );
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("another machine")
+        );
+    }
 
     #[test]
     fn a_large_board_reuses_the_turns_card_read_and_skips_unrelated_history() {

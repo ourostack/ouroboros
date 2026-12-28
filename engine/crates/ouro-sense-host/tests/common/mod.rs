@@ -1,5 +1,5 @@
 use ouro_arc::ArcStore;
-use ouro_core::exec::{CancelToken, SystemClock, Trust};
+use ouro_core::exec::{CancelToken, Clock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -8,7 +8,7 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{ApprovalDecision, FrictionNote, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a test waits for the host before failing. It returns as soon as the condition
@@ -20,6 +20,8 @@ pub const T: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Recorder {
+    /// Runs once, while the next message is being delivered.
+    pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
     pub refusal: Mutex<Option<RpcError>>,
     pub typing: Mutex<Vec<TypingState>>,
@@ -36,6 +38,10 @@ pub struct Recorder {
 
 impl SenseHandler for Recorder {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         self.outbound.lock().unwrap().push(p);
         if let Some(error) = self.refusal.lock().unwrap().clone() {
             return Err(error);
@@ -95,6 +101,40 @@ pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("timed out waiting for {what}");
+}
+
+/// Parks each caller until the test lets it go, in arrival order, so a test can act while a
+/// turn is provably in the middle of running.
+#[derive(Default)]
+pub struct Gate {
+    /// Arrivals so far, and how many of them the test has let go.
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+impl Gate {
+    pub fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        let me = state.0;
+        self.cv.notify_all();
+        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
+        assert!(!wait.timed_out(), "arrival {me} was never let go");
+    }
+
+    pub fn wait_reached(&self, n: usize) {
+        let state = self.state.lock().unwrap();
+        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.0 < n).unwrap();
+        assert!(
+            !wait.timed_out(),
+            "fewer than {n} arrivals reached the gate"
+        );
+    }
+
+    pub fn release(&self) {
+        self.state.lock().unwrap().1 += 1;
+        self.cv.notify_all();
+    }
 }
 
 pub fn friend(id: &str, trust: Trust, transport: &str, ext: &str) -> FriendRecord {
@@ -186,14 +226,30 @@ pub fn rig_with_friends(
 ) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
-    rig_in(dir, runner, tweak, friends)
+    rig_in(dir, runner, tweak, friends, Arc::new(SystemClock))
+}
+
+/// [`rig_with`], on the test's own `clock`.
+pub fn rig_on(
+    clock: Arc<dyn Clock>,
+    runner: Arc<dyn TurnRunner>,
+    tweak: impl FnOnce(&mut HostConfig),
+) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    rig_in(dir, runner, tweak, friends(), clock)
 }
 
 /// A new host on `rig`'s bundle, as after a restart: the store is opened again from disk.
 pub fn reopen(rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
+    reopen_on(Arc::new(SystemClock), rig, runner)
+}
+
+/// [`reopen`], on the test's own `clock`.
+pub fn reopen_on(clock: Arc<dyn Clock>, rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
     let Rig { dir, host, .. } = rig;
     drop(host);
-    rig_in(dir, runner, |_| {}, friends())
+    rig_in(dir, runner, |_| {}, friends(), clock)
 }
 
 fn rig_in(
@@ -201,6 +257,7 @@ fn rig_in(
     runner: Arc<dyn TurnRunner>,
     tweak: impl FnOnce(&mut HostConfig),
     friends: Vec<FriendRecord>,
+    clock: Arc<dyn Clock>,
 ) -> Rig {
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let mut cfg = config(dir.path());
@@ -212,7 +269,7 @@ fn rig_in(
         store: store.clone(),
         friends: Arc::new(friends),
         runner,
-        clock: Arc::new(SystemClock),
+        clock,
         telemetry: sink.clone(),
     });
     Rig {
@@ -269,11 +326,16 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 
+/// A handed message the agent was woken about, what the person got instead, and whether it may
+/// have arrived.
+pub type LeftOut = (String, Vec<String>, bool);
+
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
+    pub left_out: Mutex<Vec<LeftOut>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -286,6 +348,7 @@ impl FnRunner {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
             friction: Mutex::default(),
+            left_out: Mutex::default(),
             wrote: false.into(),
         })
     }
@@ -305,6 +368,19 @@ impl TurnRunner for FnRunner {
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
+    }
+    fn left_out(
+        &self,
+        _: &str,
+        _: &str,
+        handed: &ouro_sense_host::relay::Handed<'_>,
+        _: Trust,
+        got: &[String],
+        unsure: bool,
+    ) -> Result<(), String> {
+        let told = (handed.text.to_string(), got.to_vec(), unsure);
+        self.left_out.lock().unwrap().push(told);
+        Ok(())
     }
     fn report_friction(&self, note: &FrictionNote) {
         self.friction.lock().unwrap().push(note.clone());

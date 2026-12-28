@@ -26,6 +26,7 @@ mod machine;
 mod now;
 mod owed;
 mod promises;
+mod places;
 mod query;
 mod runtime;
 mod schedule;
@@ -52,7 +53,7 @@ pub use fts::{
     DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
     MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
     build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms, record_file_ms,
-    record_time_ms,
+    record_time_ms, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitSyncReceipt, is_operational_habit_file, is_valid_habit_definition,
@@ -63,7 +64,7 @@ pub use import::{
 };
 pub use jobs::{
     JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, MonitorEnd, MonitorWake, NewJob,
-    TASK_WATCHING, WakeOn, events_log_path,
+    TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
     ApprovalStop, AttemptOutcome, InboundEvent, InboundOutcome, RecentTurn, ReconcileResult,
@@ -76,6 +77,7 @@ pub use owed::{
     HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     answered_sql, answers,
 };
+pub use places::{Place, Source};
 pub use promises::{CarriedPromise, promise_changed_ms};
 pub use query::{
     CompactReceipt, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, DbStats, MAX_QUERY_BYTES_CAP,

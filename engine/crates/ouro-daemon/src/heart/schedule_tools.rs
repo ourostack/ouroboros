@@ -1,32 +1,30 @@
 //! Agent tools for scheduling durable one-shot reminders and recurring autonomous tasks,
-//! inspecting synced habits, cancelling scheduled tasks, and manually
+//! inspecting synced habits, pausing and resuming watches, cancelling scheduled tasks, and manually
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
-use crate::heart::scheduler::resolve_habit_trust;
+use crate::heart::obligations::is_card;
+use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
-    extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
-    sync_bundle_habits_dir,
+    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
+    ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
+    parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
 };
+use ouro_hands::alarms;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
-/// How much of a prompt, command or title a list of tasks shows. Slugger chose about 120 on
-/// 2026-12-24 (ourostack/ouroboros#3509): enough to tell two tasks with similar titles apart, a
-/// guess to be changed if it isn't. `id` shows the whole.
-const BRIEF_CHARS: usize = 120;
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,6 +86,16 @@ pub struct ScheduleTools {
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
     copies: CopiesSlot,
+    jobs: Option<Arc<ouro_hands::JobManager>>,
+    is_card: IsCard,
+}
+
+/// Says whether a `track/slug` is a card on one of the agent's desks.
+pub type IsCard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Looks cards up on the desks of the agent in `root`.
+pub fn cards_of(store: Arc<ArcStore>, root: std::path::PathBuf) -> IsCard {
+    Arc::new(move |id| is_card(&store, &root, id))
 }
 
 /// `fields` without those that say nothing.
@@ -107,6 +115,16 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// A timing field, unless it is empty: some models fill every field, with `""` or 0 in the ones
+/// they don't use, and neither is a time.
+fn given<'a>(input: &'a Value, key: &str) -> Option<&'a Value> {
+    input.get(key).filter(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        v => v.as_u64() != Some(0),
+    })
+}
+
 impl ScheduleTools {
     pub fn new(store: Arc<ArcStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -117,7 +135,14 @@ impl ScheduleTools {
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
             copies: CopiesSlot::default(),
+            jobs: None,
+            is_card: Arc::new(|_| false),
         }
+    }
+
+    pub(crate) fn with_jobs(mut self, jobs: Arc<ouro_hands::JobManager>) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     /// Reaches the watches the agent's other machines keep.
@@ -126,8 +151,9 @@ impl ScheduleTools {
         self
     }
 
-    /// The bundle whose `habits/*.md` files `tune_habit` edits.
+    /// The bundle whose `habits/*.md` files `tune_habit` edits, and whose desks hold the cards.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
+        self.is_card = cards_of(Arc::clone(&self.store), root.clone());
         self.bundle_root = Some(root);
         self
     }
@@ -158,15 +184,16 @@ impl ScheduleTools {
         self.redactor.redact(&scrubbed.to_string())
     }
 
-    /// The start of `text` on one line, ending in `…` when cut. Secrets are hidden first, since
-    /// half of one isn't recognized.
-    fn brief(&self, text: &str) -> String {
-        let clean = self.redactor.redact(text);
-        let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-        match line.char_indices().nth(BRIEF_CHARS) {
-            Some((cut, _)) => format!("{}…", &line[..cut]),
-            None => line,
+    /// Reads which cards and GitHub items an alarm is for.
+    fn names(&self) -> alarms::Names<'_> {
+        alarms::Names {
+            redactor: &self.redactor,
+            is_card: &*self.is_card,
         }
+    }
+
+    fn brief(&self, text: &str) -> String {
+        alarms::brief(&self.redactor, text)
     }
 
     /// `task` as a list shows it: what it is, when it runs next and how it last went.
@@ -194,6 +221,7 @@ impl ScheduleTools {
             "machine": machine,
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
+                "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
                 "command": (m.wake_on != WakeOn::Event).then(|| self.brief(&m.command)),
                 "pattern": m.pattern.as_deref().map(|p| self.brief(p)),
                 "wakes_left": m.max_wakes.saturating_sub(m.wakes),
@@ -212,7 +240,7 @@ impl ScheduleTools {
     ) -> Result<String, String> {
         if ["run_at", "in_minutes", "every_minutes", "cron"]
             .iter()
-            .any(|key| input.get(*key).is_some_and(|v| !v.is_null()))
+            .any(|key| given(input, key).is_some())
         {
             return Err("`on_event` wakes you when an event matches; leave out the timing".into());
         }
@@ -221,7 +249,8 @@ impl ScheduleTools {
             .as_deref()
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
-        let payload = watch.register_event(&self.store, ctx, self.clock.now_ms(), offset)?;
+        let now_ms = self.clock.now_ms();
+        let payload = watch.register_event(&self.store, ctx, &self.names(), now_ms, offset)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -230,8 +259,8 @@ impl ScheduleTools {
 
     /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
-        !ctx.trust.is_guest()
-            || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx))
+        alarms::visible_chat(&self.store, ctx)
+            .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
     }
 
     /// The machines the agent runs on, by id and name.
@@ -251,21 +280,17 @@ impl ScheduleTools {
         }
 
         let run_at = text(input, "run_at");
-        let in_minutes_val = input
-            .get("in_minutes")
-            .or_else(|| input.get("delay_minutes"));
-        let every_minutes_val = input.get("every_minutes");
+        let in_minutes_val = given(input, "in_minutes").or_else(|| given(input, "delay_minutes"));
+        let every_minutes_val = given(input, "every_minutes");
         let cron_str = text(input, "cron");
 
-        let has_in_minutes = in_minutes_val.is_some_and(|v| !v.is_null());
-        let has_every_minutes = every_minutes_val.is_some_and(|v| !v.is_null());
         let selectors = usize::from(run_at.is_some())
-            + usize::from(has_in_minutes)
-            + usize::from(has_every_minutes)
+            + usize::from(in_minutes_val.is_some())
+            + usize::from(every_minutes_val.is_some())
             + usize::from(cron_str.is_some());
         if selectors != 1 {
             return Err(
-                "pass exactly one of `run_at`, `in_minutes`, `every_minutes`, or `cron`".into(),
+                "pass exactly one of `run_at`, `in_minutes`, `every_minutes`, or `cron`; minutes start at 1".into(),
             );
         }
 
@@ -310,7 +335,7 @@ impl ScheduleTools {
                 ));
             }
             (format_iso8601_utc(run_at_ms), run_at_ms, true)
-        } else if let Some(v) = in_minutes_val.filter(|v| !v.is_null()) {
+        } else if let Some(v) = in_minutes_val {
             let mins = v
                 .as_u64()
                 .filter(|m| *m >= 1 && *m <= MAX_MINUTES_SCHEDULE)
@@ -321,7 +346,7 @@ impl ScheduleTools {
                 .checked_add(mins * MS_PER_MINUTE)
                 .ok_or_else(|| "scheduled timestamp overflow".to_string())?;
             (format_iso8601_utc(run_at_ms), run_at_ms, true)
-        } else if let Some(v) = every_minutes_val.filter(|v| !v.is_null()) {
+        } else if let Some(v) = every_minutes_val {
             let mins = v
                 .as_u64()
                 .filter(|m| *m >= 1 && *m <= MAX_MINUTES_SCHEDULE)
@@ -368,8 +393,12 @@ impl ScheduleTools {
             machine_id: self.store.machine(),
         };
 
+        let source = self
+            .store
+            .tool_source(ctx, now_ms)
+            .map_err(|e| e.to_string())?;
         self.store
-            .create_scheduled_task(&task)
+            .create_scheduled_task_from(&task, &source)
             .map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();
@@ -384,6 +413,15 @@ impl ScheduleTools {
             payload["next_run_local"] =
                 json!(crate::local_time::local_label(tz, next_run_ms, whose));
         }
+        alarms::add_related(
+            &self.store,
+            ctx,
+            &self.names(),
+            now_ms,
+            &task,
+            None,
+            &mut payload,
+        );
         Ok(self.scrub(&payload))
     }
 
@@ -414,7 +452,7 @@ impl ScheduleTools {
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
-        for task in all_tasks {
+        for mut task in all_tasks {
             if asked.is_some_and(|id| id != task.id) {
                 continue;
             }
@@ -424,29 +462,48 @@ impl ScheduleTools {
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
             let theirs = kept_by.map(|by| {
-                self.copies.get().map_or((by.clone(), None), |copies| {
-                    let watch = copies.watch(&by, &task.id, task.created_at_ms);
-                    (watch.on, watch.runs)
-                })
+                self.copies
+                    .get()
+                    .map_or((by.clone(), None, false), |copies| {
+                        let watch = copies.watch(&by, &task.id, task.created_at_ms);
+                        (watch.on, watch.runs, watch.paused)
+                    })
             });
             // Between two wakes a watch's task has ended and the watch goes on.
             let last = |m: &JobMonitor| m.done || m.wake.as_ref().is_some_and(|w| w.last);
             let over = task.status == "cancelled"
-                || !matches!(task.status.as_str(), "active" | "running" | "watching")
-                    && monitor.as_ref().is_some_and(last);
+                || !matches!(
+                    task.status.as_str(),
+                    "active" | "running" | TASK_WATCHING | TASK_PAUSED
+                ) && monitor.as_ref().is_some_and(last);
             let status = match &theirs {
                 // One cancelled here may still run there: an older build didn't pass it on.
-                Some((_, Some(true))) => "watching",
+                Some((_, Some(true), true)) => TASK_PAUSED,
+                Some((_, Some(true), false)) => TASK_WATCHING,
                 Some(_) if over => task.status.as_str(),
-                Some((_, None)) => "unknown",
-                Some((_, Some(false))) => "ended",
+                Some((_, None, _)) => "unknown",
+                Some((_, Some(false), _)) => "ended",
+                None if !over
+                    && monitor.is_some()
+                    && !task.enabled
+                    && task.status != TASK_PAUSED =>
+                {
+                    TASK_WATCHING
+                }
                 None => task.status.as_str(),
             };
+            if matches!(status, TASK_PAUSED | TASK_WATCHING) {
+                task.enabled = status == TASK_WATCHING;
+                task.next_run_ms = None;
+            }
             let machine = theirs.as_ref().map_or_else(
                 || task.machine_id.as_deref().map(machine),
-                |(on, _)| Some(machine(on)),
+                |(on, ..)| Some(machine(on)),
             );
-            let is_active = matches!(status, "active" | "running" | "watching" | "unknown");
+            let is_active = matches!(
+                status,
+                "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
+            );
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
@@ -462,9 +519,16 @@ impl ScheduleTools {
                 }
                 continue;
             }
+            let runs_as = (is_active && !ctx.trust.is_guest() && will_run_as_guest(&task)).then_some(
+                "a guest's turn, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
+            );
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
-                scheduled_tasks.push(self.brief_task(&task, status, machine, watch));
+                let mut brief = self.brief_task(&task, status, machine, watch);
+                if let Some(how) = runs_as {
+                    brief["runs_as"] = json!(how);
+                }
+                scheduled_tasks.push(brief);
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
@@ -483,11 +547,12 @@ impl ScheduleTools {
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
                 "created_by_session": task.created_by_session,
+                "runs_as": runs_as,
                 "machine": machine,
                 "last_receipt": last_receipt,
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
-                    if let Some((_, runs)) = theirs {
+                    if let Some((_, runs, _)) = theirs {
                         monitor["done"] = json!(runs.map(|runs| !runs));
                     }
                     monitor
@@ -500,7 +565,7 @@ impl ScheduleTools {
             json!({
                 "id": id,
                 "title": title,
-                "status": if runs { "watching" } else { "unknown" },
+                "status": if !runs { "unknown" } else if watch.paused { TASK_PAUSED } else { TASK_WATCHING },
                 "machine": watch.on,
             })
         };
@@ -623,6 +688,107 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
+    fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        ctx.needs_friend("tune_watch")?;
+        let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
+        let pause = match text(input, "status") {
+            Some(TASK_PAUSED) => true,
+            Some(TASK_WATCHING) => false,
+            _ => return Err("set `status` to `paused` or `watching` to resume".into()),
+        };
+        let _scanning = monitors::scanning();
+        let elsewhere = |on: &str| format!("Watch `{id}` belongs to {on}. Run tune_watch there.");
+        let Some(rec) = self
+            .store
+            .get_scheduled_task(id)
+            .map_err(|e| e.to_string())?
+            .filter(|t| self.is_shown(&t.body, ctx))
+        else {
+            if !ctx.trust.is_guest()
+                && let Some(copies) = self.copies.get()
+                && let Some((_, _, watch)) =
+                    copies.watches_elsewhere().iter().find(|(w, ..)| w == id)
+            {
+                return Err(elsewhere(&watch.on));
+            }
+            return Err(format!(
+                "No watch `{id}` here. Check list_scheduled_tasks for its id and machine."
+            ));
+        };
+        let mut task = rec.body;
+        let saved = self
+            .store
+            .get_record(KIND_JOB_MONITORS, id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!("`{id}` isn't a watch. Choose a watch from list_scheduled_tasks.")
+            })?;
+        let mut watch: JobMonitor =
+            serde_json::from_value(saved.body).map_err(|e| e.to_string())?;
+        if let Some(on) = monitors::kept_by(&self.store, &task, &watch) {
+            return Err(elsewhere(&on));
+        }
+        if resolve_task_trust(&task) > ctx.trust {
+            return Err(format!(
+                "watch `{id}` runs with {} trust, more than this {}-trust turn has, so it can't be \
+                 changed from here; a turn with that trust can change it",
+                crate::format_trust(resolve_task_trust(&task)),
+                crate::format_trust(ctx.trust)
+            ));
+        }
+        let paused = task.status == TASK_PAUSED;
+        let last = watch.wake.as_ref().is_some_and(|w| w.last);
+        let over = format!("Watch `{id}` has ended. Set a new watch instead.");
+        if watch.done
+            || task.status == "cancelled"
+            || (!paused
+                && !matches!(task.status.as_str(), TASK_WATCHING | "active" | "running")
+                && (last || watch.wake.is_none()))
+        {
+            return Err(over);
+        }
+        let jobs = self
+            .jobs
+            .as_deref()
+            .ok_or("Run tune_watch in the daemon that keeps this watch.")?;
+        if pause != paused {
+            if pause {
+                monitors::pause(jobs, &mut task, &mut watch)?;
+            } else {
+                monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
+            }
+            monitors::save(
+                &self.store,
+                id,
+                saved.generation,
+                &watch,
+                Some((rec.generation, &task)),
+            )
+            .map_err(|e| {
+                format!("Watch `{id}` wasn't changed: {e}. Check list_scheduled_tasks and retry.")
+            })?;
+            if let Some(hook) = &self.on_arc_write {
+                hook();
+            }
+        }
+        let note = if pause {
+            monitors::stop_paused_job(jobs, &watch)
+                .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
+            "No wakes until you set status `watching`. The expiry stays the same."
+        } else if paused && self.clock.now_ms() >= watch.expires_at_ms {
+            "The watch expired while paused. The scheduler will settle it without restarting its command."
+        } else if watch.resume_job {
+            "The scheduler will read any remaining output and start the command afresh if needed. The script needs its own checkpoint to continue its work."
+        } else {
+            "The scheduler will continue from the saved position."
+        };
+        Ok(self.scrub(&json!({
+            "id": id, "status": if pause { TASK_PAUSED } else { TASK_WATCHING },
+            "changed": pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
+            "note": note,
+        })))
+    }
+
     fn cancel_scheduled_task(
         &self,
         call: &ToolCall,
@@ -685,6 +851,9 @@ impl ScheduleTools {
                 });
             }
         }
+        // Never wait on another machine under the scan lock. Once cancelled locally a
+        // concurrent scan must not be able to start the command again.
+        let _scanning = monitors::scanning();
         let task = self
             .store
             .cancel_scheduled_task(id)
@@ -751,30 +920,19 @@ impl ScheduleTools {
             .as_ref()
             .ok_or_else(|| "this runtime has no bundle to edit habits in".to_string())?;
         let path = root.join("habits").join(format!("{id}.md"));
-        let text = std::fs::read_to_string(&path)
-            .ok()
-            .or_else(|| self.write_out_builtin_habit(id, &path))
-            .ok_or_else(|| {
-                let known: Vec<String> = self
-                    .store
-                    .list(KIND_HABITS)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                format!(
-                    "no habit `{id}` (habits/{id}.md); your habits: {}",
-                    known.join(", ")
-                )
-            })?;
         let mut changes: Vec<(&str, String)> = Vec::new();
         for key in ["cadence", "after_activity", "status", "machine"] {
             let Some(v) = input.get(key) else { continue };
             let v = v
                 .as_str()
                 .ok_or_else(|| format!("`{key}` must be a string"))?
-                .trim()
-                .to_string();
+                .trim();
+            // Some models fill every field, so a blank one changes nothing.
+            let v = match (key, v) {
+                (_, "") => continue,
+                ("cadence" | "after_activity" | "machine", "none") => String::new(),
+                (_, v) => v.to_string(),
+            };
             match key {
                 "cadence" if !v.is_empty() => {
                     ScheduleExpr::parse(&v).map_err(|e| {
@@ -805,9 +963,27 @@ impl ScheduleTools {
         }
         if changes.is_empty() {
             return Err(
-                "pass at least one of `cadence`, `after_activity`, `status` or `machine`".into(),
+                "pass at least one of `cadence`, `after_activity`, `status` or `machine`; `none` drops \
+                 any but `status`"
+                    .into(),
             );
         }
+        let text = std::fs::read_to_string(&path)
+            .ok()
+            .or_else(|| self.write_out_builtin_habit(id, &path))
+            .ok_or_else(|| {
+                let known: Vec<String> = self
+                    .store
+                    .list(KIND_HABITS)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                format!(
+                    "no habit `{id}` (habits/{id}.md); your habits: {}",
+                    known.join(", ")
+                )
+            })?;
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
         std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
@@ -853,6 +1029,15 @@ impl ScheduleTools {
                 "refusing recursive trigger of habit `{id}` from session `{}`",
                 ctx.session_id
             ));
+        }
+        // Habit files are read before a turn, so what this turn wrote in one isn't known yet.
+        if let Some(root) = &self.bundle_root {
+            let read = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            if read.inserted + read.updated > 0
+                && let Some(hook) = &self.on_arc_write
+            {
+                hook();
+            }
         }
         // A habit runs with the trust it declares (Family by default) and its summary comes back
         // to this turn, so a turn may only trigger one that runs with no more trust than it has.
@@ -908,7 +1093,7 @@ impl ToolExecutor for ScheduleTools {
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
-                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering; you are woken for that anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
+                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering), `a2a Ouroboros link-broken aris-mac-mini` (it runs, but this machine can't reach it; you are woken for both anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "With on_event: when to stop watching (default 1440)."},
                         "debounce_seconds": {"type": "integer", "minimum": 0, "description": "With on_event: gather events this close together into one wake."}
@@ -918,7 +1103,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -929,8 +1114,21 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
+                "tune_watch",
+                "Pause or resume one watch on its own machine. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                json!({
+                    "type": "object",
+                    "required": ["id", "status"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Watch id, not the job id."},
+                        "status": {"type": "string", "enum": ["paused", "watching"], "description": "`paused` holds the watch; `watching` resumes it."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -942,16 +1140,16 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
                     "properties": {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
-                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
-                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. \"\" drops it."},
+                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
+                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
                         "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
-                        "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
+                        "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
             )
@@ -984,6 +1182,7 @@ impl ToolExecutor for ScheduleTools {
         let result = match call.name.as_str() {
             "schedule_task" => self.schedule_task(&call.input, ctx),
             "list_scheduled_tasks" => self.list_scheduled_tasks(call, ctx, cancel),
+            "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),

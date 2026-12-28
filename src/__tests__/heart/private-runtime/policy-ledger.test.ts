@@ -293,6 +293,22 @@ describe("private-runtime policy and ledger", () => {
       .resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
   })
 
+  it("denies an updater wake without its wait and command references", async () => {
+    const privateRuntime = await loadPrivateRuntime()
+    const deps = { ...policyDeps(), evaluatePolicy: undefined }
+    const command = { kind: "cli-command", id: "ouro self-update" }
+    const wait = { kind: "update-wait", id: "2026-12-24T00:00:00.000Z" }
+    for (const input of [
+      { origin: "daemon.private.wake", originRefs: [command] },
+      { origin: "daemon.private.wake", originRefs: [wait] },
+      { origin: "daemon.private.wake", originRefs: [command, { ...wait, id: " " }] },
+      { origin: "habit.poke", originRefs: [command, wait] },
+    ]) {
+      const request = privateTurnRequest({ ...input, triggerSource: "self-update" })
+      await expect(privateRuntime.requestPrivateTurnDecision(request, deps)).resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
+    }
+  })
+
   it("allows a filed letter's wake only with the letter and the daemon's filing refs (2026-11-26)", async () => {
     const privateRuntime = await loadPrivateRuntime()
     const deps = policyDeps()
@@ -357,6 +373,18 @@ describe("private-runtime policy and ledger", () => {
       .resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
     await expect(privateRuntime.requestPrivateTurnDecision(request([{ kind: "sense", id: "app-sessions" }], "app-sessions:slugger:3"), { ...deps, evaluatePolicy: undefined }))
       .resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
+  })
+
+  it("allows a waiting message's next try only as a named retry", async () => {
+    const privateRuntime = await loadPrivateRuntime()
+    const deps = { ...policyDeps(), evaluatePolicy: undefined }
+    const request = (originRefs: Array<{ kind: string; id: string }>, key: string) => privateTurnRequest({
+      origin: "daemon.private.wake", reason: "a message is waiting", triggerSource: "message-retry", idempotencyKey: key, originRefs,
+    })
+    await expect(privateRuntime.requestPrivateTurnDecision(request([{ kind: "message-retry", id: "one" }], "message-retry:slugger:1"), deps))
+      .resolves.toMatchObject({ result: "allow", executable: true })
+    await expect(privateRuntime.requestPrivateTurnDecision(request([], "message-retry:slugger:2"), deps))
+      .resolves.toMatchObject({ result: "deny" })
   })
 
   it("allows a delegated-work wake only with the work's id and status refs", async () => {

@@ -130,6 +130,38 @@ describe("ouro self-update: execution", () => {
 })
 
 describe("ouro status: update line", () => {
+  it("reports version drift in text and JSON from the live answer, without repairing it", async () => {
+    const deps = makeDeps({
+      sendCommand: vi.fn(async () => ({ ok: true, data: { overview: { version: "running" }, workers: [], senses: [] } })),
+      getCurrentCliVersion: () => "linked",
+      readVersionIntent: () => ({ schemaVersion: 1, mode: "latest", targetVersion: "recorded" }),
+      activateCliVersion: vi.fn(), writeVersionIntent: vi.fn(),
+    })
+    expect(await runOuroCli(["status"], deps)).toContain("running running; CurrentVersion linked; recorded in version-intent.json: recorded")
+    expect(JSON.parse(await runOuroCli(["status", "--json"], deps)).versionDrift)
+      .toEqual({ running: "running", currentVersion: "linked", recorded: "recorded" })
+    deps.readVersionIntent = () => { throw new Error("invalid version intent") }
+    expect(await runOuroCli(["status"], deps)).toContain("invalid version intent")
+    deps.getCurrentCliVersion = () => "running"
+    deps.readVersionIntent = () => ({ schemaVersion: 1, mode: "latest", targetVersion: "running" })
+    expect(await runOuroCli(["status"], deps)).not.toContain("Version mismatch")
+    expect(deps.activateCliVersion).not.toHaveBeenCalled()
+    expect(deps.writeVersionIntent).not.toHaveBeenCalled()
+  })
+
+  it("still explains a missing link or record when the daemon doesn't answer", async () => {
+    const deps = makeDeps({
+      sendCommand: vi.fn(async () => { throw Object.assign(new Error("not running"), { code: "ENOENT" }) }),
+      healthFilePath: "/nonexistent/daemon-health.json",
+      getCurrentCliVersion: () => "0.1.0-alpha.7",
+      readVersionIntent: () => null,
+    })
+    expect(await runOuroCli(["status"], deps)).toContain("running unknown; CurrentVersion 0.1.0-alpha.7; recorded in version-intent.json: missing")
+    deps.getCurrentCliVersion = () => null
+    deps.readVersionIntent = () => { throw "unreadable record" }
+    expect(await runOuroCli(["status"], deps)).toContain("CurrentVersion missing; recorded in version-intent.json: unreadable record")
+  })
+
   it("appends the update line when the daemon is down", async () => {
     const deps = makeDeps({
       sendCommand: vi.fn(async () => { throw Object.assign(new Error("connect ENOENT /tmp/ouro-test.sock"), { code: "ENOENT" }) }),
@@ -191,10 +223,23 @@ describe("ouro update", () => {
     fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ version: 2, enabled: true, ...lanes, providerFallback: { outward: [], inner: [] } }))
   }
 
-  it("takes only --check", () => {
+  it("takes --check or one installed version", () => {
     expect(parseOuroCommand(["update"])).toEqual({ kind: "update" })
     expect(parseOuroCommand(["update", "--check"])).toEqual({ kind: "update", check: true })
     expect(() => parseOuroCommand(["update", "now"])).toThrow("Usage: ouro update [--check]")
+    expect(() => parseOuroCommand(["update", "--check", "1.2.3"])).toThrow("Usage:")
+    expect(() => parseOuroCommand(["update", "../1.2.3"])).toThrow("Usage:")
+  })
+
+  it("an installed switch touches only ouro and fails if the pass couldn't switch", async () => {
+    const version = "0.1.0-alpha.920"
+    const { deps, exitCodes } = machine()
+    expect(await runOuroCli(["update", version], deps)).toContain("updated")
+    expect(deps.runSelfUpdate).toHaveBeenCalledWith(version)
+    vi.mocked(deps.runSelfUpdate!).mockResolvedValueOnce({ outcome: "busy", summary: "another update is running" })
+    expect(await runOuroCli(["update", version], deps)).toContain("not switched")
+    expect(exitCodes).toEqual([1])
+    expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
   it("leaves both programs current, and says so for each", async () => {

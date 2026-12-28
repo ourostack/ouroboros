@@ -6,6 +6,7 @@
  */
 
 import { finalHandoffBlockers, HANDOFF_HEALTH_REFUSED_EXIT_CODE } from "./handoff-blockers"
+import { isUtf8 } from "buffer"
 import { execFileSync, execSync, spawn } from "child_process"
 import { checkBlueBubblesHostTarget, currentOsAccount } from "../bluebubbles-host-account"
 import { randomBytes, randomUUID } from "crypto"
@@ -72,6 +73,7 @@ import {
 import { resolveEffectiveProviderBinding, type EffectiveProviderCredentialStatus } from "../provider-binding-resolver"
 import {
   buildAgentProviderVisibility,
+  readinessLabel,
 } from "../provider-visibility"
 import { refreshContextLossSentinel, type ContextLossSentinelGitStatus } from "../context-loss-sentinel"
 import type { ProviderLane } from "../provider-lanes"
@@ -644,18 +646,20 @@ async function checkAgentProviderHealth(
   bundlesRoot: string,
   deps: OuroCliDeps,
   onProgress?: (message: string) => void,
-  options: Pick<LiveConfigCheckDeps, "providerPingOptions" | "recordReadiness"> = {},
+  options: Pick<LiveConfigCheckDeps, "providerPingOptions" | "recordReadiness" | "tryBackups"> = {},
 ): ReturnType<typeof checkAgentConfigWithProviderHealth> {
   const liveDeps: LiveConfigCheckDeps = {}
   if (deps.homeDir) liveDeps.homeDir = deps.homeDir
   if (onProgress) liveDeps.onProgress = onProgress
   if (options.providerPingOptions) liveDeps.providerPingOptions = options.providerPingOptions
   if (options.recordReadiness !== undefined) liveDeps.recordReadiness = options.recordReadiness
+  if (options.tryBackups) liveDeps.tryBackups = true
   if (
     liveDeps.homeDir ||
     liveDeps.onProgress ||
     liveDeps.providerPingOptions ||
-    liveDeps.recordReadiness !== undefined
+    liveDeps.recordReadiness !== undefined ||
+    liveDeps.tryBackups
   ) {
     return checkAgentConfigWithProviderHealth(agentName, bundlesRoot, liveDeps)
   }
@@ -790,8 +794,10 @@ function resolveSelectedCliAgent(answer: string, agentNames: string[]): string |
   return agentNames[parsedIndex - 1]
 }
 
+const addAgentHint = "Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent."
+
 function noAgentsFoundMessage(): string {
-  return "no agents found. Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent."
+  return `no agents found. ${addAgentHint}`
 }
 
 function multipleAgentsFoundMessage(agentNames: string[]): string {
@@ -940,8 +946,10 @@ async function resolveCommandAgent(
   }
 
   const resolvedAgent = await resolveMissingAgentName(
-    // Standard input carries the protocol for these two, so a question would eat the host's first message.
-    command.kind === "mcp-serve" || command.kind === "acp-serve" ? { ...deps, promptInput: undefined } : deps,
+    // Standard input carries the protocol for the two servers and the secret for --secret-stdin, so a question would eat it.
+    command.kind === "mcp-serve" || command.kind === "acp-serve" || (command.kind === "vault.item.set" && command.secretStdin)
+      ? { ...deps, promptInput: undefined }
+      : deps,
     failureMode,
     command.kind === "daemon.logs.prune"
       ? listPrunableAgentBundles({ bundlesRoot: deps.bundlesRoot ?? getAgentBundlesRoot() })
@@ -1236,7 +1244,7 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
 }
 
 const noSuchAgent = (named: string, here: string[]): Error =>
-  Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${here.join(", ")}.`), { code: "no-agent" })
+  Object.assign(new Error(`There is no agent named ${named} here. ${here.length ? `Agents here: ${here.join(", ")}.` : addAgentHint}`), { code: "no-agent" })
 
 type McpCommand = Extract<OuroCliCommand, { kind: "mcp.list" | "mcp.call" | "desk" }>
 
@@ -1673,7 +1681,11 @@ async function checkProviderHealthBeforeChat(
   deps: OuroCliDeps,
 ): Promise<{ ok: true } | { ok: false; output: string }> {
   const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
-  const result = await checkAgentProviderHealth(agentName, bundlesRoot, deps)
+  const result = await checkAgentProviderHealth(agentName, bundlesRoot, deps, undefined, { tryBackups: true })
+  if (result.backup) {
+    deps.writeStdout(`${result.error}\n      answering on the backup: ${result.backup.provider} / ${result.backup.model}`)
+    return { ok: true }
+  }
   if (!result.ok) {
     const output = `${result.error}\n${result.fix ? `      fix:   ${result.fix}` : ""}`
     deps.writeStdout(output)
@@ -4114,6 +4126,29 @@ function assertFreeformVaultItemWritable(itemName: string): void {
   if (reservedMessage) throw new Error(reservedMessage)
 }
 
+function ordinaryItemPath(item: string): boolean {
+  return !freeformVaultItemReservedMessage(item)
+    && !/^(?:runtime|user-profile|ops\/bitwarden)(?:\/|$)/.test(item)
+    && !item.split("/").some(part => !part || part === "." || part === "..")
+}
+
+function vaultItemPipeline({ agent, item, secretField }: { agent: string; item: string; secretField?: string }): string {
+  const field = secretField ? ` --secret-field ${shellArg(secretField)}` : ""
+  return `ouro vault item get --agent ${shellArg(agent)} --item ${shellArg(item)}${field} | your-command`
+}
+
+async function ownsVaultItem(agent: string, deps: OuroCliDeps): Promise<boolean> {
+  if (agent === "SerpentGuide" || (deps.whoamiInfo && runtimeContextAgentName(deps) !== agent)) return false
+  const root = agentBundleRoot(agent, deps)
+  const friends = path.join(root, "friends")
+  // A read must not create a bundle, link a caller or raise their trust.
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || !fs.lstatSync(friends, { throwIfNoEntry: false })?.isDirectory()) return false
+  const owner = machineOwnerUsername()
+  const records = await new FileFriendStore(friends).listAll()
+  const matches = records.filter(record => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
+  return matches.length === 1 && matches[0]!.trustLevel === "family" && matches[0]!.kind !== "agent" && matches[0]!.admissionState !== "revoked"
+}
+
 function porkbunAccountForCompatibility(command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" | "vault.item.status" }>): string | undefined {
   if (command.compatibilityAlias !== PORKBUN_OPS_COMPATIBILITY_ALIAS) return undefined
   return normalizePorkbunOpsAccount(porkbunOpsAccountFromItemName(command.item))
@@ -4333,6 +4368,32 @@ async function saveVaultProviderCredential(agent: string, file: string, deps: Ou
   return message
 }
 
+// 64 KiB: Copilot 2026-12-22, bound memory on a runaway pipe while allowing multiline keys; conservative guess.
+const MAX_VAULT_ITEM_STDIN_BYTES = 64 * 1024
+
+async function readVaultItemStdin(): Promise<string> {
+  const input = process.stdin
+  if (input.isTTY) throw new Error("--secret-stdin cannot read from a terminal. Pipe the secret or omit the flag for a hidden prompt.")
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for await (const chunk of input) {
+      const bytes = Buffer.from(chunk)
+      size += bytes.length
+      if (size > MAX_VAULT_ITEM_STDIN_BYTES) break
+      chunks.push(bytes)
+    }
+  } catch {
+    throw new Error("Could not read --secret-stdin. Check the pipe and retry.")
+  }
+  if (size > MAX_VAULT_ITEM_STDIN_BYTES) throw new Error("--secret-stdin exceeds 64 KiB. Pipe only the secret.")
+  const bytes = Buffer.concat(chunks)
+  if (!isUtf8(bytes) || bytes.includes(0)) throw new Error("--secret-stdin requires UTF-8 text without NUL bytes.")
+  const value = bytes.toString("utf8").replace(/\r?\n$/, "")
+  if (!value.trim()) throw new Error("--secret-stdin cannot be blank. Pipe a non-empty secret.")
+  return value
+}
+
 async function executeVaultItemSet(
   command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" }>,
   deps: OuroCliDeps,
@@ -4342,15 +4403,19 @@ async function executeVaultItemSet(
   }
   if (!command.compatibilityAlias) assertFreeformVaultItemWritable(command.item)
   const account = porkbunAccountForCompatibility(command)
-  const promptSecret = requirePromptSecret(deps, command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS ? "Porkbun ops credential entry" : "Vault item secret entry")
   const secretFieldNames = uniqueVaultItemSecretFields(command)
   const publicFields = parseVaultItemPublicFields(command.publicFields)
   if (account && !publicFields.account) publicFields.account = account
-  const secretFields: Record<string, string> = {}
-  for (const field of secretFieldNames) {
-    const normalized = normalizeVaultItemFieldName(field)
-    const value = await promptSecret(vaultItemTemplatePromptLabel(command, normalized, account))
-    secretFields[normalized] = requireVaultItemSecret(value, vaultItemSecretValidationLabel(command, normalized))
+  const secretFields: Record<string, string> = Object.create(null)
+  if (command.secretStdin) {
+    secretFields[secretFieldNames[0]] = await readVaultItemStdin()
+  } else {
+    const promptSecret = requirePromptSecret(deps, command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS ? "Porkbun ops credential entry" : "Vault item secret entry")
+    for (const field of secretFieldNames) {
+      const normalized = normalizeVaultItemFieldName(field)
+      const value = await promptSecret(vaultItemTemplatePromptLabel(command, normalized, account))
+      secretFields[normalized] = requireVaultItemSecret(value, vaultItemSecretValidationLabel(command, normalized))
+    }
   }
   const payload: VaultItemSecretPayload = {
     schemaVersion: 1,
@@ -4365,7 +4430,7 @@ async function executeVaultItemSet(
       command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS ? "storing ordinary vault item" : "storing vault item",
       async () => {
         const store = getCredentialStore(command.agent)
-        await store.store(command.item, {
+        const data = {
           ...(account ? { username: account } : {}),
           password: JSON.stringify(payload),
           ...(command.note !== undefined
@@ -4373,7 +4438,14 @@ async function executeVaultItemSet(
             : command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS
               ? { notes: "Ordinary vault item written by a deprecated Porkbun compatibility alias. Notes are for human/agent orientation only; workflow bindings live outside this item." }
               : {}),
-        })
+        }
+        try {
+          await store.store(command.item, data)
+        } catch (error) {
+          if (!command.secretStdin) throw error
+          // Backend diagnostics can include the submitted payload.
+          throw new Error(`Could not confirm the vault write. Run ouro vault status --agent ${command.agent} before retrying.`)
+        }
         return command.item
       },
       () => "secret stored",
@@ -4394,6 +4466,50 @@ async function executeVaultItemSet(
   ].join("\n")
   deps.writeStdout(message)
   return message
+}
+
+async function executeVaultItemGet(
+  command: Extract<VaultCliCommand, { kind: "vault.item.get" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  const { agent, item, secretField } = command
+  if (deps.isTTY || !deps.writePipe) {
+    throw Object.assign(new Error(`A vault value goes only to a pipe, never to a terminal or file. Run: ${vaultItemPipeline(command)}`), { code: "private-protocol-required" })
+  }
+  if (!ordinaryItemPath(item) || !(await ownsVaultItem(agent, deps).catch(() => false))) {
+    throw Object.assign(new Error("Only the linked local owner can pipe an ordinary item from this agent's vault. Check the agent and path with ouro vault item list."), { code: "vault-item-denied" })
+  }
+
+  // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
+  let record: unknown
+  try {
+    const store = getCredentialStore(agent)
+    const meta = await store.get(item)
+    if (meta?.domain === item) record = JSON.parse(await store.getRawSecret(item, "password"))
+  } catch {
+    throw Object.assign(new Error(`Couldn't read the ordinary item. Check access with ouro vault status --agent ${shellArg(agent)}.`), { code: "vault-read-failed" })
+  }
+  if (record === undefined) {
+    throw Object.assign(new Error(`Item not found. Check the path with ouro vault item list --agent ${shellArg(agent)}.`), { code: "vault-item-missing" })
+  }
+  if (!isPlainRecord(record) || record.schemaVersion !== 1 || !isPlainRecord(record.secretFields)) {
+    throw Object.assign(new Error("Not an ordinary item saved by ouro vault item set. Check its path with ouro vault item list."), { code: "vault-read-failed" })
+  }
+  const fields = Object.entries(record.secretFields)
+  const selected = secretField ? fields.find(([name]) => name === secretField) : fields.length === 1 ? fields[0] : undefined
+  if (!selected) {
+    throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
+  }
+  const value = selected[1]
+  if (typeof value !== "string" || !value.trim()) {
+    throw Object.assign(new Error("Invalid secret field. Check the item saved with ouro vault item set."), { code: "vault-read-failed" })
+  }
+  try {
+    await deps.writePipe(value)
+  } catch {
+    throw Object.assign(new Error("Couldn't write the value to the pipe. Check the receiving command before retrying."), { code: "vault-pipe-failed" })
+  }
+  return ""
 }
 
 async function executeVaultItemStatus(
@@ -4417,6 +4533,9 @@ async function executeVaultItemStatus(
   if (meta?.username) lines.push(account ? `account: ${meta.username}` : `username: ${meta.username}`)
   if (meta?.notes) lines.push("notes: present")
   lines.push("secret values were not printed")
+  if (meta && !command.compatibilityAlias && ordinaryItemPath(command.item)) {
+    lines.push(`To pipe one value: ${vaultItemPipeline(command)}`, "For multiple fields, add --secret-field <name> before the pipe.")
+  }
   const message = lines.join("\n")
   deps.writeStdout(message)
   return message
@@ -6819,6 +6938,9 @@ async function executeConnect(
   command: Extract<ResolvedOuroCliCommand, { kind: "connect" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (command.target === "voice" && !fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
+    throw noSuchAgent(command.agent, await listCliAgents(deps))
+  }
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
   const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
@@ -7213,7 +7335,7 @@ async function executeProviderStatus(
     /* v8 ignore stop */
     const binding = resolved.binding
     lines.push(`  ${lane}: ${binding.provider} / ${binding.model} (${binding.source})`)
-    lines.push(`    readiness: ${binding.readiness.status}`)
+    lines.push(`    readiness: ${readinessLabel(binding.readiness)}`)
     lines.push(`    ${renderProviderCredentialLine(command.agent, binding.credential)}`)
     for (const warning of binding.warnings) {
       lines.push(`    warning: ${warning.message}`)
@@ -7849,6 +7971,20 @@ async function executeHostSelfUpdate(
   return message
 }
 
+function withVersionDrift(message: string, json: boolean, deps: OuroCliDeps, running: string | null): string {
+  if (!deps.getCurrentCliVersion || !deps.readVersionIntent) return message
+  const currentVersion = deps.getCurrentCliVersion()
+  let recorded: string | null
+  try {
+    recorded = deps.readVersionIntent()?.targetVersion ?? null
+  } catch (error) {
+    recorded = error instanceof Error ? error.message : String(error)
+  }
+  if (recorded === currentVersion && (!running || running === currentVersion)) return message
+  if (json) return JSON.stringify({ ...JSON.parse(message), versionDrift: { running, currentVersion, recorded } }, null, 2)
+  return `${message}\nVersion mismatch: running ${running ?? "unknown"}; CurrentVersion ${currentVersion ?? "missing"}; recorded in version-intent.json: ${recorded ?? "missing"}.`
+}
+
 function withUpdateStatusLine(message: string, deps: Pick<OuroCliDeps, "readUpdateStatusLine">): string {
   let line: string | null = null
   try {
@@ -7859,7 +7995,7 @@ function withUpdateStatusLine(message: string, deps: Pick<OuroCliDeps, "readUpda
   return line ? `${message}\n\n${line}` : message
 }
 
-async function performSystemSetup(deps: OuroCliDeps): Promise<void> {
+async function performSystemSetup(deps: OuroCliDeps, skipGlobalWrapper = false): Promise<void> {
   // Install ouro command to PATH (non-blocking)
   if (deps.installOuroCommand) {
     try {
@@ -7905,7 +8041,7 @@ async function performSystemSetup(deps: OuroCliDeps): Promise<void> {
     }
   }
 
-  if (deps.syncGlobalOuroBotWrapper) {
+  if (!skipGlobalWrapper && deps.syncGlobalOuroBotWrapper) {
     try {
       await Promise.resolve(deps.syncGlobalOuroBotWrapper())
     } catch (error) {
@@ -8422,8 +8558,6 @@ function resolveClonePath(
 }
 /* v8 ignore stop */
 
-const HOOK_SENTINEL_LOCK_TIMEOUT_MS = 500
-
 function hookSentinelGitStatus(): ContextLossSentinelGitStatus {
   return {
     ok: false,
@@ -8438,7 +8572,6 @@ async function refreshHookSentinel(command: HookCliCommand, deps: OuroCliDeps): 
   try {
     await refreshContextLossSentinel(command.agent, bundleRoot, {
       trigger: "session_start",
-      lockTimeoutMs: HOOK_SENTINEL_LOCK_TIMEOUT_MS,
       gitStatus: hookSentinelGitStatus,
     })
   } catch (error) {
@@ -8450,7 +8583,6 @@ async function refreshHookSentinel(command: HookCliCommand, deps: OuroCliDeps): 
       meta: {
         agent: command.agent,
         eventType: command.event,
-        lockTimeoutMs: HOOK_SENTINEL_LOCK_TIMEOUT_MS,
         error: error instanceof Error ? error.message : String(error),
       },
     })
@@ -9014,7 +9146,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     }
 
     progress.startPhase("system setup")
-    await performSystemSetup(deps)
+    // Global wrapper sync runs npm. It must not overlap an updater-controlled restart.
+    await performSystemSetup(deps, releaseUpdateLock === null || versionIntent?.reason === "auto-rollback")
     progress.completePhase("system setup")
 
     // Track whether we've already printed the "ouro updated to" message
@@ -10264,6 +10397,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return executeVaultItemStatus(command, deps)
   }
 
+  if (command.kind === "vault.item.get") {
+    return executeVaultItemGet(command, deps)
+  }
+
   if (command.kind === "vault.item.list") {
     return executeVaultItemList(command, deps)
   }
@@ -11244,7 +11381,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const message = statusJson
         ? daemonTimeoutStatusJsonOutput(deps.socketPath, error)
         : `daemon status timed out: ${detail}`
-      const withV2 = status(message)
+      const withV2 = status(withVersionDrift(message, statusJson, deps, null))
       deps.writeStdout(withV2)
       return withV2
     }
@@ -11252,7 +11389,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const message = statusJson
         ? daemonUnavailableStatusJsonOutput(deps.socketPath, deps.healthFilePath)
         : withUpdateStatusLine(daemonUnavailableStatusOutput(deps.socketPath, deps.healthFilePath), deps)
-      const withV2 = status(message)
+      const withV2 = status(withVersionDrift(message, statusJson, deps, null))
       deps.writeStdout(withV2)
       return withV2
     }
@@ -11265,7 +11402,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
   const fallbackMessage = response.summary ?? response.message ?? (response.ok ? "ok" : `error: ${response.error ?? "unknown error"}`)
   const message = status
-    ? status(statusJson ? formatDaemonStatusJsonOutput(response) : withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps))
+    ? status(withVersionDrift(
+      statusJson ? formatDaemonStatusJsonOutput(response) : withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps),
+      statusJson, deps, parseStatusPayload(response.data)?.overview.version ?? null,
+    ))
     : command.kind === "habit.probe" && command.json
       ? habitProbeJsonResponse(response)
     : fallbackMessage

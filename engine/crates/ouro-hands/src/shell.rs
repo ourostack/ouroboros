@@ -3,6 +3,7 @@
 //! Everyone else's run in `ouro-sandbox`; when the host cannot enforce the profile the tool returns
 //! the typed refusal and runs nothing.
 
+use crate::alarms::Names;
 use crate::fs::{Access, Place, contain, reach};
 use crate::jobs::{JobError, JobManager, mode};
 use ouro_arc::JobRecord;
@@ -12,7 +13,7 @@ use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{Sandbox, SandboxSpec};
+use ouro_sandbox::{GUEST_PROGRAMS, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,12 +43,23 @@ fn size(bytes: usize) -> String {
 
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
-fn if_blocked() -> Value {
-    json!({
+fn if_blocked(guest: bool) -> Value {
+    let mut told = json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, less the agent's private folders such as `desk`, `friends` and `state`), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
-        "fix": "list a guest's workspace with glob; write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
-    })
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
+        "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
+    });
+    if guest && cfg!(target_os = "macos") {
+        // Not every macOS ships all of them.
+        let here = |name: &&&str| {
+            ["/bin", "/usr/bin", "/sbin"]
+                .iter()
+                .any(|dir| Path::new(dir).join(name).exists())
+        };
+        told["programs"] = json!(GUEST_PROGRAMS.iter().filter(here).collect::<Vec<_>>());
+        told["scripts"] = json!("run one as `sh script.sh`, not `./script.sh`");
+    }
+    told
 }
 
 pub struct ShellTools {
@@ -59,6 +71,7 @@ pub struct ShellTools {
     overflow_dir: Option<PathBuf>,
     cancel: CancelToken,
     clock: Arc<dyn Clock>,
+    is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl ShellTools {
@@ -79,6 +92,7 @@ impl ShellTools {
             overflow_dir: None,
             cancel: CancelToken::new(),
             clock: Arc::new(SystemClock),
+            is_card: Arc::new(|_| false),
         }
     }
 
@@ -101,6 +115,12 @@ impl ShellTools {
         self
     }
 
+    /// Says which `track/slug`s are cards on the agent's desks, to find other alarms for one.
+    pub fn with_cards(mut self, is_card: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+        self.is_card = is_card;
+        self
+    }
+
     pub fn jobs(&self) -> &Arc<JobManager> {
         &self.jobs
     }
@@ -117,15 +137,14 @@ impl ShellTools {
             let temp = self.place.temp(ctx);
             let mut spec = self.spec.clone().temp_dir(&temp);
             if ctx.trust.is_guest() {
-                spec.plain_files = true;
+                spec.guest = true;
                 // A guest's jobs carry their chat's name, which is its temp folder's.
                 let chat = temp.file_name().unwrap_or_default();
                 spec.profile = chat.to_string_lossy().into();
             }
-            let reads = self.place.readable(ctx).into_iter();
-            let spec = reads.fold(spec, SandboxSpec::reads);
-            let writes = self.place.writable(ctx.trust).into_iter();
-            writes.fold(spec, SandboxSpec::writes)
+            spec.read_paths.extend(self.place.readable(ctx));
+            spec.write_paths.extend(self.place.writable(ctx.trust));
+            spec
         }
     }
 
@@ -143,10 +162,17 @@ impl ShellTools {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
-        let cwd = match a.get("cwd").and_then(Value::as_str) {
+        if let Some(why) = crate::vault_pipe::refusal(command, ctx.trust, self.place.bundle_path())
+        {
+            return Err(why);
+        }
+        let named = a.get("cwd").and_then(Value::as_str);
+        let cwd = match named.filter(|c| !c.trim().is_empty()) {
             Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, ctx, Access::Read)?)
                 .map_err(|e| format!("`cwd` {c}: {e}"))?,
-            None => self.place.root.canonicalize().map_err(|e| e.to_string())?,
+            None => {
+                ouro_sandbox::canonical(&self.place.root(ctx.trust)?).map_err(|e| e.to_string())?
+            }
         };
         let mut spec = self.effective_spec(ctx);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {
@@ -160,7 +186,18 @@ impl ShellTools {
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
-            return match monitor.register(self.jobs.store(), ctx, now_ms, &id, command, &cwd) {
+            return match monitor.register(
+                self.jobs.store(),
+                ctx,
+                &Names {
+                    redactor: &self.redactor,
+                    is_card: &*self.is_card,
+                },
+                now_ms,
+                &id,
+                command,
+                &cwd,
+            ) {
                 Ok(mut body) => {
                     body["sandbox"] = json!(self.sandbox_of(&id)?);
                     Ok(ToolOutcome::ok(body.to_string()))
@@ -218,7 +255,7 @@ impl ShellTools {
             "sandbox": mode(&out.backend),
         });
         if !spec.unsandboxed && out.exit_code != Some(0) {
-            body["if_blocked"] = if_blocked();
+            body["if_blocked"] = if_blocked(spec.guest);
         }
         if out.timed_out {
             body["note"] = json!(format!(
@@ -288,11 +325,11 @@ impl ShellTools {
         Ok(mode(&job.sandbox_profile))
     }
 
-    fn show_job(&self, job: &JobRecord, tail_bytes: usize) -> ToolOutcome {
+    fn show_job(&self, job: &JobRecord, guest: bool, tail_bytes: usize) -> ToolOutcome {
         let mut body = self.jobs.describe(job, tail_bytes);
         if job.exit_code.is_some_and(|code| code != 0) && !job.sandbox_profile.starts_with("none:")
         {
-            body["if_blocked"] = if_blocked();
+            body["if_blocked"] = if_blocked(guest);
         }
         ToolOutcome::ok(self.redactor.redact(&body.to_string()))
     }
@@ -350,7 +387,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. In a Family turn (the owner and family) it runs unsandboxed. In others a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides private folders from guests; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
+            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
@@ -366,9 +403,9 @@ impl ToolExecutor for ShellTools {
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
                         "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
                         "repeatable": {"type": "boolean", "description": "Set true when running it twice does no harm: it only reads, or a key or name makes a repeat a no-op. If a message arrives before it starts, it still runs and you read the message after. Leave it out for anything a \"wait, don't\" should stop."},
-                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or a line of its output matches `match` (`line`): inside this turn if it is still running, otherwise (or for a target chat) with a new turn. Waiting costs no turn. To wait for one thing, block until it happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123 --interval 120`, `tail -f app.log | grep --line-buffered ERROR`. To keep watch, run a script that does the mechanical work itself, remembers in a file what it last saw, and prints a line only when something changed and needs your decision; one that prints its status on every pass costs a turn every pass. To follow a flight, run `ouro-v2 flight XY123 2027-03-04`: it gives the call that watches it. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires or crashes."},
+                        "wake_on": {"type": "string", "enum": ["exit", "line"], "description": "Run it in the background and wake you when it exits (`exit`) or a line of its output matches `match` (`line`): inside this turn if it is still running, otherwise (or for a target chat) with a new turn. Waiting costs no turn. To wait for one thing, block until it happens: `until ping -c1 -t2 host; do sleep 60; done`, `gh run watch 123 --interval 120`, `tail -f app.log | grep --line-buffered ERROR`. To keep watch, run a script that does the mechanical work itself, remembers in a file what it last saw, and prints a line only when something changed and needs your decision; one that prints its status on every pass costs a turn every pass. To follow a flight, run `ouro-v2 flight XY123 2027-03-04`: it gives the call that watches it. It stops the job after the first wake unless `max_wakes` says more, and wakes you once more if the job expires, crashes or, with `line`, exits without a match, even with code 0."},
                         "match": {"type": "string", "description": "With `wake_on: line`, the regex a line of output must match."},
-                        "prompt": {"type": "string", "description": "What to do when it wakes you. The wake also carries the exit code, the matched lines and the end of the output. This text stays as you write it now, so name a card (`track/slug`) instead of copying its state or asks."},
+                        "prompt": {"type": "string", "description": "What to do when it wakes you, including when a `line` job ends without a match. The wake also carries the exit code, the matched lines and the end of the output. This text stays as you write it now, so name a card (`track/slug`) instead of copying its state or asks."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "How many times it may wake you (default 1). After the last wake the job is stopped."},
                         "debounce_seconds": {"type": "integer", "minimum": 0, "description": "With `line`: wait this long after a match to gather the burst into one wake (default 0)."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "Stop the job and tell you it expired after this long (default 1440, one day)."},
@@ -411,11 +448,11 @@ impl ToolExecutor for ShellTools {
             }
             "job_status" => {
                 let job = self.job(&call.input, ctx);
-                job.map(|job| self.show_job(&job, 8000))
+                job.map(|job| self.show_job(&job, ctx.trust.is_guest(), 8000))
             }
             "job_kill" => ctx.needs_friend("job_kill").and_then(|()| {
                 let job = self.jobs.kill(&self.job(&call.input, ctx)?.job_id);
-                Ok(self.show_job(&job.map_err(|e| e.to_string())?, 2000))
+                Ok(self.show_job(&job.map_err(|e| e.to_string())?, ctx.trust.is_guest(), 2000))
             }),
             other => Err(format!("unknown tool `{other}`")),
         };

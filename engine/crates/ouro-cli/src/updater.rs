@@ -420,47 +420,11 @@ fn parse_release_object(obj: &Value) -> Option<ReleaseMeta> {
     })
 }
 
-/// Selects the requested `v2-*` tag or highest SemVer `v2-*` release from GitHub Releases JSON.
-pub fn select_release(payload: &Value, requested_tag: Option<&str>) -> Result<ReleaseMeta, String> {
-    if let Some(tag) = requested_tag {
-        if let Some(meta) = parse_release_object(payload)
-            && meta.tag_name == tag
-        {
-            return Ok(meta);
-        }
-        if let Some(arr) = payload.as_array()
-            && let Some(meta) = arr
-                .iter()
-                .filter_map(parse_release_object)
-                .find(|r| r.tag_name == tag)
-        {
-            return Ok(meta);
-        }
-        return Err(format!("release `{tag}` was not found"));
-    }
-
-    let arr = payload
-        .as_array()
-        .ok_or_else(|| "GitHub Releases API response was not a JSON array".to_string())?;
-    let candidates: Vec<ReleaseMeta> = arr.iter().filter_map(parse_release_object).collect();
-    if candidates.is_empty() {
-        return Err("no published `v2-*` GitHub Releases found".into());
-    }
-    let mut best: Option<(Option<ParsedVersion>, ReleaseMeta)> = None;
-    for rel in candidates {
-        let ver = parse_version(&rel.tag_name);
-        let take = match (&best, &ver) {
-            (None, _) => true,
-            (Some((Some(bv), _)), Some(cv)) => cv > bv,
-            (Some((None, _)), Some(_)) => true,
-            _ => false,
-        };
-        if take {
-            best = Some((ver, rel));
-        }
-    }
-    best.map(|(_, rel)| rel)
-        .ok_or_else(|| "no published `v2-*` GitHub Releases found".into())
+/// Reads the published release of `tag` from GitHub's answer about it.
+fn published_release(payload: &Value, tag: &str) -> Result<ReleaseMeta, String> {
+    parse_release_object(payload)
+        .filter(|release| release.tag_name == tag)
+        .ok_or_else(|| format!("release `{tag}` was not found"))
 }
 
 pub fn select_assets(
@@ -530,6 +494,9 @@ pub fn is_github_api_host(url: &str) -> bool {
             || origin.eq_ignore_ascii_case("https://api.github.com:443")
     })
 }
+
+/// How `get_json`'s error ends when GitHub answered that the thing asked for isn't there.
+const NOT_THERE: &str = "(HTTP 404)";
 
 /// Injectable network transport so updater logic is 100% unit-testable with zero network calls.
 pub trait ReleaseTransport {
@@ -619,10 +586,7 @@ impl HttpsReleaseTransport {
         }
         let path = url.strip_prefix(extract_url_origin(url)?)?;
         let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}"))?;
-        if !matches!(
-            suffix,
-            "/releases?per_page=50" | "/git/matching-refs/tags/v2-"
-        ) {
+        if suffix != "/git/matching-refs/tags/v2-" {
             validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
         let mut gh = Command::new("gh");
@@ -653,10 +617,12 @@ impl HttpsReleaseTransport {
             let started = Instant::now();
             while started.elapsed() < limit {
                 match child.try_wait() {
-                    Ok(Some(status)) if !status.success() => return None,
-                    Ok(Some(_)) if reader.is_finished() => {
+                    Ok(Some(status)) if reader.is_finished() => {
                         let body = reader.join().ok()?.ok()?;
-                        return serde_json::from_slice(&body).ok();
+                        let body: Value = serde_json::from_slice(&body).ok()?;
+                        // `gh` fails on a 404 too, and prints GitHub's answer.
+                        let answered = status.success() || body["status"] == "404";
+                        return answered.then_some(body);
                     }
                     Ok(_) => std::thread::sleep(Duration::from_millis(10)),
                     Err(_) => break,
@@ -671,8 +637,11 @@ impl HttpsReleaseTransport {
 
 impl ReleaseTransport for HttpsReleaseTransport {
     fn get_json(&self, url: &str) -> Result<Value, String> {
-        if let Some(release) = self.gh_release(url) {
-            return Ok(release);
+        let missing = |url: &str| format!("GitHub has nothing at `{url}` {NOT_THERE}");
+        match self.gh_release(url) {
+            Some(answer) if answer["status"] == "404" => return Err(missing(url)),
+            Some(answer) => return Ok(answer),
+            None => {}
         }
         let mut current = url.to_string();
         for hop in 0..=MAX_API_REDIRECTS {
@@ -689,6 +658,7 @@ impl ReleaseTransport for HttpsReleaseTransport {
             }
             let resp = match req.call() {
                 Ok(r) => r,
+                Err(ureq::Error::Status(404, _)) => return Err(missing(&current)),
                 Err(ureq::Error::Status(403, _)) => {
                     if self.github_token.is_none() {
                         return Err(format!(
@@ -1048,6 +1018,20 @@ impl Drop for EmptyDirGuard {
     }
 }
 
+/// Leaves the installed file at `target` also at `backup`, ready for the new one to replace it.
+///
+/// macOS looks up a running program's permissions through the path of its file. Moving that file
+/// takes the path with it, so jobs still running from the old build would lose theirs (#4140). On
+/// macOS the backup is therefore a copy, and the old file stays put until the new one replaces it.
+fn set_aside(target: &Path, backup: &Path) -> std::io::Result<()> {
+    if cfg!(target_os = "macos") && std::fs::symlink_metadata(target)?.is_file() {
+        return std::fs::copy(target, backup).map(drop).inspect_err(|_| {
+            let _ = std::fs::remove_file(backup);
+        });
+    }
+    std::fs::rename(target, backup)
+}
+
 struct SwappedBinary {
     target: PathBuf,
     backup: PathBuf,
@@ -1078,7 +1062,7 @@ fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
     issues
 }
 
-/// Swaps the staged binaries in, all or none. With `keep`, the build they replace moves to
+/// Swaps the staged binaries in, all or none. With `keep`, the build they replace goes to
 /// [`previous::folder`] for `ouro-v2 rollback`, unless it is the same build.
 ///
 /// Uses transaction-specific backups so a rollback never destroys a previous installation's backups.
@@ -1127,10 +1111,10 @@ pub fn install_binaries_atomically(
         }
 
         let had_existing = std::fs::symlink_metadata(&target).is_ok();
-        if had_existing && let Err(e) = std::fs::rename(&target, &backup) {
+        if had_existing && let Err(e) = set_aside(&target, &backup) {
             let rb = rollback_swapped(&swapped);
             return Err(format!(
-                "cannot move existing `{}` to backup `{}`: {e}{}",
+                "cannot set aside existing `{}` as backup `{}`: {e}{}",
                 target.display(),
                 backup.display(),
                 if rb.is_empty() {
@@ -1417,31 +1401,35 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
-/// The newest published `v2-*` release. GitHub lists releases newest first, so the first page
-/// holds the newest v2 release whenever it holds any; when v1's more frequent releases fill
-/// that page, the newest `v2-*` tag is found by name and its release read, stepping down past
-/// a tag whose release isn't published yet.
-fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
-    let api = format!("https://api.github.com/repos/{repo}");
-    let listed = transport.get_json(&format!("{api}/releases?per_page=50"))?;
-    if let Ok(release) = select_release(&listed, None) {
-        return Ok(release);
-    }
-    let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
+/// The tags among git `refs` that name a v2 version, newest version first. GitHub's release list
+/// can't say which release is newest: it follows the date of each release's commit, so a release
+/// published today can come after a hundred older ones.
+pub(crate) fn newest_first<'a>(refs: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let mut tags: Vec<(ParsedVersion, &str)> = refs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
+        .filter_map(|r| r.strip_prefix("refs/tags/"))
         .filter(|tag| validate_tag(tag).is_ok())
         .filter_map(|tag| Some((parse_version(tag)?, tag)))
         .collect();
     tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-    for (_, tag) in tags {
-        if let Ok(json) = transport.get_json(&format!("{api}/releases/tags/{tag}"))
-            && let Ok(release) = select_release(&json, Some(tag))
-        {
-            return Ok(release);
+    tags.into_iter().map(|(_, tag)| tag).collect()
+}
+
+/// The newest published `v2-*` release: that of the newest tag, or of the next one down while a
+/// tag's release isn't published yet. A release that couldn't be read is an error, so an older
+/// one is never taken for the newest.
+fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
+    let api = format!("https://api.github.com/repos/{repo}");
+    let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
+    let refs = refs.as_array().into_iter().flatten();
+    for tag in newest_first(refs.filter_map(|r| r["ref"].as_str())) {
+        match transport.get_json(&format!("{api}/releases/tags/{tag}")) {
+            Ok(json) => {
+                if let Ok(release) = published_release(&json, tag) {
+                    return Ok(release);
+                }
+            }
+            Err(e) if e.ends_with(NOT_THERE) => {}
+            Err(e) => return Err(e),
         }
     }
     Err("no published `v2-*` GitHub Releases found".into())
@@ -1489,12 +1477,12 @@ pub fn run_update(
     let current_version = current.as_deref().unwrap_or("unverified");
 
     let release = match &opts.requested_version {
-        Some(tag) => select_release(
+        Some(tag) => published_release(
             &transport.get_json(&format!(
                 "https://api.github.com/repos/{}/releases/tags/{tag}",
                 opts.repo
             ))?,
-            Some(tag),
+            tag,
         )?,
         None => latest_release(transport, &opts.repo)?,
     };
@@ -1670,7 +1658,7 @@ mod tests {
             self.json_map
                 .get(url)
                 .cloned()
-                .ok_or_else(|| format!("unexpected JSON URL in test: {url}"))
+                .ok_or_else(|| format!("nothing at {url} {NOT_THERE}"))
         }
 
         fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -1761,6 +1749,32 @@ mod tests {
     }
 
     #[test]
+    fn whatever_a_build_is_made_from_releases_itself() {
+        let workflow = include_str!("../../../../.github/workflows/rust-v2-release.yml");
+        let (push, _) = workflow.split_once("workflow_dispatch:").unwrap();
+        for input in source::INPUTS {
+            let path = match input.strip_prefix("../") {
+                Some(at_root) => at_root.to_owned(),
+                None => format!("engine/{input}"),
+            };
+            let path = path.split("/config").next().unwrap();
+            assert!(
+                push.contains(&format!("- \"{path}\""))
+                    || push.contains(&format!("- \"{path}/**\"")),
+                "a merge that changes only {path} would never be released"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mac_on_the_last_alpha_moves_to_2_0_0_and_on_from_there() {
+        assert!(is_newer("v2-alpha.120", "v2-2.0.0"));
+        assert!(is_newer("v2-2.0.0", "v2-2.0.1"));
+        assert!(is_newer("v2-2.0.9", "v2-2.0.10"));
+        assert!(!is_newer("v2-2.0.0", "v2-alpha.121"));
+    }
+
+    #[test]
     fn semver_and_alpha_prerelease_comparison_orders_correctly() {
         // Full SemVer 2.0.0 tags
         assert!(is_newer("v2-0.1.0-alpha.1", "v2-0.1.0-alpha.2"));
@@ -1810,85 +1824,106 @@ mod tests {
         assert_eq!(parse_version("v2-alpha."), None);
         assert!(is_newer("v2-dryrun", "v2-alpha.7"));
 
-        // `select_release` chooses highest short prerelease numerically and full SemVer above it.
-        let alpha_releases = json!([
-            {"tag_name": "v2-alpha.6", "draft": false, "prerelease": true, "assets": []},
-            {"tag_name": "v2-alpha.10", "draft": false, "prerelease": true, "assets": []},
-            {"tag_name": "v2-alpha.7", "draft": false, "prerelease": true, "assets": []},
-            {"tag_name": "v2-dryrun", "draft": false, "prerelease": true, "assets": []}
-        ]);
+        // Short prereleases go by number, and a full version is above them all.
+        let refs = [
+            "refs/tags/v2-alpha.6",
+            "refs/tags/v2-alpha.10",
+            "refs/tags/v2-dryrun",
+            "refs/tags/v2-0.1.0",
+            "refs/tags/v2-rc.1",
+            "refs/tags/v2-alpha.7",
+        ];
         assert_eq!(
-            select_release(&alpha_releases, None).unwrap().tag_name,
-            "v2-alpha.10"
-        );
-
-        let mixed_releases = json!([
-            {"tag_name": "v2-alpha.10", "draft": false, "prerelease": true, "assets": []},
-            {"tag_name": "v2-beta.1", "draft": false, "prerelease": true, "assets": []},
-            {"tag_name": "v2-rc.1", "draft": false, "prerelease": true, "assets": []},
-            {"tag_name": "v2-0.1.0", "draft": false, "prerelease": false, "assets": []}
-        ]);
-        assert_eq!(
-            select_release(&mixed_releases, None).unwrap().tag_name,
-            "v2-0.1.0"
+            newest_first(refs.into_iter()),
+            [
+                "v2-0.1.0",
+                "v2-rc.1",
+                "v2-alpha.10",
+                "v2-alpha.7",
+                "v2-alpha.6"
+            ]
         );
     }
 
-    /// v1 publishes far more often than v2, so the newest releases page can hold no v2 release;
-    /// update still finds the newest published one, by its tag.
+    /// What GitHub answers about these releases: every tag's name, and each release under its tag.
+    fn published(releases: &[Value]) -> BTreeMap<String, Value> {
+        let api = format!("https://api.github.com/repos/{DEFAULT_REPO}");
+        let tag = |r: &Value| r["tag_name"].as_str().unwrap().to_string();
+        let refs: Vec<Value> = releases
+            .iter()
+            .map(|r| json!({"ref": format!("refs/tags/{}", tag(r))}))
+            .collect();
+        let mut map: BTreeMap<String, Value> = releases
+            .iter()
+            .map(|r| (format!("{api}/releases/tags/{}", tag(r)), r.clone()))
+            .collect();
+        map.insert(format!("{api}/git/matching-refs/tags/v2-"), json!(refs));
+        map
+    }
+
+    /// GitHub lists releases by their commit's date, so the first page can hold an older v2
+    /// release and miss the newest one. That is how installs stayed on 2.0.20 with 2.0.23 out.
     #[test]
-    fn run_update_finds_v2_when_v1_releases_fill_the_first_page() {
+    fn run_update_finds_the_newest_v2_release_that_the_first_page_misses() {
+        struct Offline<'a>(&'a MockTransport, &'a str);
+        impl ReleaseTransport for Offline<'_> {
+            fn get_json(&self, url: &str) -> Result<Value, String> {
+                match url.ends_with(self.1) {
+                    true => Err("connection reset".into()),
+                    false => self.0.get_json(url),
+                }
+            }
+            fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+                self.0.get_bytes(url, max_bytes)
+            }
+        }
+
         let target = current_target().unwrap();
         let api = format!("https://api.github.com/repos/{DEFAULT_REPO}");
-        let tag = "v2-alpha.7";
-        let asset_name = target.archive_name(tag);
-        let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
-        let mut json_map = BTreeMap::new();
+        let mut bytes_map = BTreeMap::new();
+        let mut release = |tag: &str| {
+            let asset = target.archive_name(tag);
+            let sums = format!("https://example.invalid/{tag}/{CHECKSUMS_ASSET_NAME}");
+            let text = format!("{}  {asset}\n", "0".repeat(64));
+            bytes_map.insert(sums.clone(), text.into_bytes());
+            json!({"tag_name": tag, "assets": [
+                {"name": asset, "browser_download_url": "https://example.invalid/a"},
+                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums}
+            ]})
+        };
+        let (older, newer) = (release("v2-2.0.20"), release("v2-2.0.23"));
+        let mut json_map = published(&[newer, older.clone()]);
         json_map.insert(
             format!("{api}/releases?per_page=50"),
-            json!([{"tag_name": "v0.1.0-alpha.2437", "assets": []}]),
+            json!([{"tag_name": "v0.1.0-alpha.2437", "assets": []}, older]),
         );
-        // alpha.8 is tagged but its release isn't published yet: no release for it.
-        json_map.insert(
-            format!("{api}/git/matching-refs/tags/v2-"),
-            json!([
-                {"ref": "refs/tags/v2-alpha.6"},
-                {"ref": "refs/tags/v2-alpha.8"},
-                {"ref": "refs/tags/v2-alpha.7"}
-            ]),
-        );
-        json_map.insert(
-            format!("{api}/releases/tags/{tag}"),
-            json!({"tag_name": tag, "prerelease": true, "assets": [
-                {"name": asset_name, "browser_download_url": "https://example.invalid/a"},
-                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
-            ]}),
-        );
-        let mut bytes_map = BTreeMap::new();
-        bytes_map.insert(
-            sums_url,
-            format!("{}  {asset_name}\n", "0".repeat(64)).into_bytes(),
-        );
+        // 2.0.24 is tagged and its release isn't published yet.
+        json_map
+            .get_mut(&format!("{api}/git/matching-refs/tags/v2-"))
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(json!({"ref": "refs/tags/v2-2.0.24"}));
         let transport = MockTransport {
             json_map,
             bytes_map,
         };
-        let UpdateResult::Check(rep) = run_update(
-            &UpdateOptions {
-                current_version: "v2-alpha.6".into(),
-                repo: DEFAULT_REPO.into(),
-                requested_version: None,
-                check_only: true,
-                install_dir: None,
-                target,
-            },
-            &transport,
-        )
-        .unwrap() else {
+        let check = UpdateOptions {
+            current_version: "v2-2.0.20".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: true,
+            install_dir: None,
+            target,
+        };
+        let UpdateResult::Check(rep) = run_update(&check, &transport).unwrap() else {
             panic!("expected Check result");
         };
-        assert_eq!(rep.latest_version, tag);
+        assert_eq!(rep.latest_version, "v2-2.0.23");
         assert!(rep.update_available);
+
+        // A release that can't be read now isn't one that isn't there.
+        let err = run_update(&check, &Offline(&transport, "tags/v2-2.0.23")).unwrap_err();
+        assert_eq!(err, "connection reset");
     }
 
     #[test]
@@ -1908,17 +1943,11 @@ mod tests {
         let good_sha = sha256_hex(&archive_bytes);
         let sums = format!("{good_sha}  {asset_name}\n");
 
-        let api_url = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=50");
         let asset_url = format!("https://example.invalid/releases/{tag}/{asset_name}");
         let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
-        let releases = json!([
-            {
-                "tag_name": "v2-alpha.6",
-                "draft": false,
-                "prerelease": true,
-                "assets": []
-            },
-            {
+        let releases = [
+            json!({"tag_name": "v2-alpha.6", "prerelease": true, "assets": []}),
+            json!({
                 "tag_name": tag,
                 "draft": false,
                 "prerelease": true,
@@ -1926,15 +1955,10 @@ mod tests {
                     {"name": asset_name, "browser_download_url": asset_url},
                     {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
                 ]
-            }
-        ]);
+            }),
+        ];
 
-        let mut json_map = BTreeMap::new();
-        json_map.insert(
-            format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/tags/{tag}"),
-            releases[1].clone(),
-        );
-        json_map.insert(api_url, releases);
+        let json_map = published(&releases);
         let mut bytes_map = BTreeMap::new();
         bytes_map.insert(sums_url, sums.as_bytes().to_vec());
         bytes_map.insert(asset_url, archive_bytes);
@@ -2073,23 +2097,11 @@ mod tests {
         let good_sha = sha256_hex(&archive_bytes);
         let sums = format!("{good_sha}  {asset_name}\n");
 
-        let api_url = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=50");
         let asset_url = format!("https://example.invalid/releases/{tag}/{asset_name}");
         let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
-        let releases = json!([
-            {
-                "tag_name": "v0.9.9",
-                "draft": false,
-                "prerelease": false,
-                "assets": []
-            },
-            {
-                "tag_name": "v2-0.1.0-alpha.1",
-                "draft": false,
-                "prerelease": true,
-                "assets": []
-            },
-            {
+        let releases = [
+            json!({"tag_name": "v2-0.1.0-alpha.1", "prerelease": true, "assets": []}),
+            json!({
                 "tag_name": tag,
                 "draft": false,
                 "prerelease": true,
@@ -2097,11 +2109,10 @@ mod tests {
                     {"name": asset_name, "browser_download_url": asset_url},
                     {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
                 ]
-            }
-        ]);
+            }),
+        ];
 
-        let mut json_map = BTreeMap::new();
-        json_map.insert(api_url.clone(), releases);
+        let json_map = published(&releases);
         let mut bytes_map = BTreeMap::new();
         bytes_map.insert(sums_url.clone(), sums.as_bytes().to_vec());
         bytes_map.insert(asset_url.clone(), archive_bytes.clone());
@@ -2280,6 +2291,47 @@ mod tests {
         assert!(previous::kept(dir.path()).is_none());
     }
 
+    /// macOS finds a running job's permissions through this path (#4140).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_job_keeps_the_installed_path_through_updates() {
+        struct Job(std::process::Child);
+        impl Drop for Job {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().canonicalize().unwrap().join("ouro-v2");
+        std::fs::copy("/bin/sleep", &installed).unwrap();
+        let old = std::fs::read(&installed).unwrap();
+        let job = Job(std::process::Command::new(&installed)
+            .arg("600")
+            .spawn()
+            .unwrap());
+        let program = || {
+            let out = std::process::Command::new("/usr/sbin/lsof")
+                .args(["-a", "-p", &job.0.id().to_string(), "-d", "txt", "-Fn"])
+                .output()
+                .unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let first = out.lines().find_map(|line| line.strip_prefix('n'));
+            PathBuf::from(first.unwrap_or_else(|| panic!("no program file: {out}")))
+        };
+        assert_eq!(program(), installed);
+
+        for (new, replaced) in [("first", old.as_slice()), ("second", &b"first"[..])] {
+            let staged = dir.path().join("staged");
+            std::fs::write(&staged, new).unwrap();
+            install_binaries_atomically(dir.path(), &[("ouro-v2".into(), staged)], true).unwrap();
+            assert_eq!(program(), installed, "after the {new} update");
+            assert_eq!(std::fs::read(&installed).unwrap(), new.as_bytes());
+            let kept = previous::folder(dir.path()).join("ouro-v2");
+            assert_eq!(std::fs::read(kept).unwrap(), replaced);
+        }
+    }
+
     #[test]
     fn rejects_non_https_urls_and_archive_path_traversal_members() {
         assert!(validate_https_url("http://example.invalid/a.tar.gz").is_err());
@@ -2374,7 +2426,7 @@ if [ "$OURO_TEST_GH" = signed-out ]; then
 fi
 case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
-  'api --hostname github.com /repos/ourostack/ouroboros/releases?per_page=50') echo '[{"tag_name":"v2-alpha.29"}]' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.30') echo '{"message":"Not Found","status":"404"}'; exit 1 ;;
   'api --hostname github.com /repos/ourostack/ouroboros/git/matching-refs/tags/v2-') echo '[{"ref":"refs/tags/v2-alpha.29"}]' ;;
   *) echo '{"tag_name":"v2-unexpected"}' ;;
 esac
@@ -2447,23 +2499,21 @@ esac
             assert_eq!(json["tag_name"], "v2-native");
             return;
         }
-        let custom = format!("{origin}/repos/example/fork/releases?per_page=50");
+        let custom = format!("{origin}/repos/example/fork/releases/tags/v2-alpha.29");
         assert!(
             transport
                 .get_json(&custom)
                 .unwrap_err()
                 .contains("HTTP 403")
         );
-        for (suffix, requested) in [
-            ("/tags/v2-alpha.29", Some("v2-alpha.29")),
-            ("?per_page=50", None),
-        ] {
-            let json = transport.get_json(&format!("{releases}{suffix}")).unwrap();
-            assert_eq!(
-                select_release(&json, requested).unwrap().tag_name,
-                "v2-alpha.29"
-            );
-        }
+        let json = transport
+            .get_json(&format!("{releases}/tags/v2-alpha.29"))
+            .unwrap();
+        assert_eq!(json["tag_name"], "v2-alpha.29");
+        // `gh`'s word that a release isn't there stands: asked again with no sign-in, GitHub
+        // answers with its rate limit.
+        let unpublished = transport.get_json(&format!("{releases}/tags/v2-alpha.30"));
+        assert!(unpublished.unwrap_err().ends_with(NOT_THERE));
         let refs = transport
             .get_json(&format!(
                 "{origin}/repos/{DEFAULT_REPO}/git/matching-refs/tags/v2-"

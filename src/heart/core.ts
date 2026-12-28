@@ -7,9 +7,10 @@ import { learnContextWindow } from "./model-limits";
 import { sourceGroundingFinding, type TurnToolRecord } from "./source-grounding";
 import { briefStyleRequested, briefStyleViolation, savedCommunicationPreference } from "./reply-style";
 import { FIND_TOOLS_NAME, buildToolCatalog, formatFindToolsReply, formatLoadedDoors, namesLoadedInHistory, partitionCatalog, recordFindTools, searchCatalog } from "../repertoire/tool-catalog";
+import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
-import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition } from "../repertoire/tools";
+import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
@@ -18,18 +19,39 @@ import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type Too
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ValidatedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
-import { materializeApprovalTerminal } from "./session-events";
+import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "./session-events";
 import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
 import type { AssistantMessageWithReasoning, ResponseItem } from "./streaming";
-import { sendableToolCall, SettleFinalizationCallbackError } from "./streaming";
+import { sendableToolCall, sendableToolFunction, SettleFinalizationCallbackError } from "./streaming";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { TurnResult } from "./streaming";
 import type { UsageData } from "../mind/context";
 
 export type ToolCallBoundaryCall = { id: string; name: string; arguments: string }
 export type ToolCallBoundaryReceipt = { name: string; reason: "profile_excluded" | "invalid_arguments" | "dependency_rejected" | "dispatched"; globallyResolvable: boolean; invoked: boolean; sideEffect: boolean }
+
+// 64 characters: Copilot 2026-12-27, keep a refusal quote to one tool name; derived from OpenAI's documented name limit.
+const REFUSAL_QUOTE_LIMIT = 64
+
+function refusedCallReplayNote(call: ToolCallBoundaryCall, callableNames: ReadonlySet<string>): string {
+  const replay = sendableToolFunction(call)
+  let note = ""
+  // Neither field is trusted. Only repeat a name we offered (possibly qualified with functions.) or bare JSON punctuation.
+  if (call.name !== replay.name) {
+    const known = callableNames.has(call.name) || callableNames.has(call.name.replace(/^functions\./, ""))
+    note += known && call.name.length <= REFUSAL_QUOTE_LIMIT
+      ? `\nOriginal tool name: ${JSON.stringify(call.name)} (replayed as ${JSON.stringify(replay.name)}).`
+      : "\nThe replay uses a substitute tool name."
+  }
+  if (call.arguments !== replay.arguments) {
+    note += call.arguments.length <= REFUSAL_QUOTE_LIMIT && /^[{}[\],:]*$/.test(call.arguments)
+      ? `\nOriginal arguments: ${JSON.stringify(call.arguments)} (replayed as ${JSON.stringify(replay.arguments)}).`
+      : "\nThe replay uses substitute arguments."
+  }
+  return note
+}
 
 export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundaryCall[], activeTools: OpenAI.ChatCompletionFunctionTool[]) {
   const callIdCounts = new Map<string, number>()
@@ -53,6 +75,7 @@ import {
 import { buildSystem, flattenSystemPrompt } from "../mind/prompt";
 import type { SystemPrompt } from "../mind/prompt";
 import type { McpTurnView } from "../repertoire/mcp-manager";
+import { TurnToolServers } from "./turn-tool-servers";
 import type { Channel } from "../mind/prompt";
 import { createKeptNotesJudge, injectKeptNotes } from "./kept-notes";
 import { extractProviderErrorDetails, summarizeProviderError } from "./providers/error-classification";
@@ -91,10 +114,12 @@ import {
   fallsBackOn,
   firstReadyChainIndex,
   nextReadyChainIndex,
+  noteProviderChainFailed,
   noteProviderServed,
   providerFallbackChain,
   type ProviderChainEntry,
 } from "./provider-fallback";
+import { printedCallCorrection } from "./printed-tool-calls";
 import { resolveHabitReturnRoute } from "./habits/habit-session";
 import {
   ProviderAttemptAbortError,
@@ -500,6 +525,8 @@ export interface RunAgentOptions {
   isFollowUpWaiting?: () => boolean;
   setMustResolveBeforeHandoff?: (value: boolean) => void;
   tools?: OpenAI.ChatCompletionFunctionTool[];
+  /** `tools` is everything the turn's relationship allows, so tools it allows from a server that starts late join it too. */
+  lateServersJoinTools?: boolean;
   /** Hard provider and execution boundary for turns that may not use any tool, including terminal helpers. */
   hardDisableTools?: boolean;
   execTool?: (name: string, args: Record<string, string>, ctx?: ToolContext) => Promise<string>;
@@ -1039,6 +1066,12 @@ function messageContentText(content: unknown): string {
 
 type HistoricalFailedEffect = { name: string; fingerprint: string }
 
+const LAPSED_APPROVAL_RESULTS = new Set([
+  APPROVAL_TERMINAL_TEXT.expired,
+  APPROVAL_TERMINAL_TEXT.drifted,
+  APPROVAL_TERMINAL_TEXT.abandoned_before_attempt,
+])
+
 function toolResultIndicatesFailure(content: string): boolean {
   const normalized = content.trim().toLowerCase()
   return normalized.startsWith("error:")
@@ -1049,6 +1082,13 @@ function toolResultIndicatesFailure(content: string): boolean {
     || normalized.startsWith("commerce authority required:")
     || normalized.startsWith("blocked:")
     || normalized.startsWith("rejected:")
+}
+
+const NEVER_RAN = "not run:"
+
+/** A held call's answer in history. Nothing was tried, so it neither settles an earlier failed change nor leaves a new one owed. */
+function neverRan(text: string): string {
+  return `${NEVER_RAN} ${text.replace(/^rejected: /, "")}`
 }
 
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
@@ -1103,10 +1143,14 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     if (message?.role !== "tool") continue
     const content = messageContentText(message.content)
     const effect = effectsByCallId.get(message.tool_call_id)
-    if (!effect) continue
+    if (!effect || content.startsWith(NEVER_RAN)) continue
+    // Older turns saved the guard's coded reason or the standing permission's JSON, sometimes with a budget note.
+    if (/ \(code: guardrail-blocked\)(?:$|\n\n\[step budget\])/.test(content)
+      || content.startsWith('{"ok":false,"error":{"code":"routine_action_denied",')) continue
     if (toolResultIndicatesFailure(content)) {
       if (index < current.index) failedEffects.set(effect.fingerprint, effect)
-    } else {
+    } else if (!LAPSED_APPROVAL_RESULTS.has(content)) {
+      // A lapse leaves the earlier failure alone. A denial or a possible execution must end forced retries.
       failedEffects.delete(effect.fingerprint)
     }
   }
@@ -1209,10 +1253,12 @@ function privateReturnMissingPonderError(input: {
   latestUserRequest: string
   answer: string | undefined
   sawPonder: boolean
+  guestTurn: boolean
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
   if (!claimsPrivateReturnQueued(input.answer)) return null
+  if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
 
@@ -1797,9 +1843,10 @@ async function runCountedTurn(
   let providerRuntime: ProviderRuntime = options?.providerRuntimeOverride ?? await getProviderRuntime(facing, owner);
   turnTally.route(providerRuntime.id, providerRuntime.model);
   const fallbackChain = options?.providerRuntimeOverride ? [] : resolveTurnFallbackChain(facing, owner);
+  const fallbackRoot = () => owner?.agentRoot ?? getAgentRoot();
   let chainIndex = 0;
   const switchToChainEntry = async (from: number, firstCandidate: number | null, reason: { classification: ProviderErrorClassification; error: Error } | null): Promise<boolean> => {
-    for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackChain, candidate)) {
+    for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackRoot(), fallbackChain, candidate)) {
       try {
         providerRuntime = await getChainEntryRuntime(fallbackChain[candidate], owner);
         turnTally.route(providerRuntime.id, providerRuntime.model);
@@ -1821,7 +1868,7 @@ async function runCountedTurn(
         });
         return true;
       } catch (error) {
-        coolDownProviderEntry(fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
+        coolDownProviderEntry(fallbackRoot(), fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
         emitNervesEvent({
           level: "warn",
           component: "engine",
@@ -1834,7 +1881,7 @@ async function runCountedTurn(
     return false;
   };
   if (fallbackChain.length > 0) {
-    const startIndex = firstReadyChainIndex(fallbackChain);
+    const startIndex = firstReadyChainIndex(fallbackRoot(), fallbackChain);
     if (startIndex > 0) await switchToChainEntry(0, startIndex, null);
   }
   const rebuildCurrentRuntime = (): Promise<ProviderRuntime> => chainIndex === 0
@@ -1842,13 +1889,13 @@ async function runCountedTurn(
     : getChainEntryRuntime(fallbackChain[chainIndex], owner);
   const fallBackAfterTerminalError = async (error: Error, classification: ProviderErrorClassification): Promise<boolean> => {
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
-    coolDownProviderEntry(fallbackChain[chainIndex], classification, error);
+    coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
     const from = chainIndex;
-    if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackChain, from), { classification, error })) return false;
+    if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackRoot(), fallbackChain, from), { classification, error })) return false;
     providerRuntime.resetTurnState(messages);
     return true;
   };
-  let servedByProvider = false;
+  let servedAt: number | undefined;
   const provider = providerRuntime.id;
   const toolChoiceRequired = options?.hardDisableTools ? false : options?.toolChoiceRequired ?? true;
   const traceId = options?.traceId;
@@ -1985,7 +2032,9 @@ async function runCountedTurn(
     }
   }
 
-  if (channel && options?.skipKeptNotes !== true) {
+  // My diary is never searched for someone below family.
+  const guestTurn = isGuest(currentContext?.friend)
+  if (channel && !guestTurn && options?.skipKeptNotes !== true) {
     await injectKeptNotes(messages, {
       channel,
       friend: currentContext?.friend,
@@ -2250,11 +2299,15 @@ async function runCountedTurn(
     !selected.engine.some((engine) => engine.function.name === tool.function.name)
     && (channel !== "inner" || !["send_message", "surface"].includes(tool.function.name)
       || selected.ordinary.some((definition) => definition.tool.function.name === tool.function.name)))
+  const channelCapabilities = channel ? getChannelCapabilities(channel) : undefined
+  // A caller that hands the turn its own tool list has already chosen the menu, so a late server adds to it only when it says so.
+  const toolServers = new TurnToolServers(options?.mcpManager, (fits) =>
+    !options?.hardDisableTools && (options?.tools === undefined || options.lateServersJoinTools === true) && turnAdmitsTool(fits, channelCapabilities, options?.toolContext))
   const selectCurrentTools = (): ToolSelection => {
     if (options?.hardDisableTools) return Object.freeze({ ordinary: Object.freeze([]), engine: Object.freeze([]) })
     const selected = selectToolsForChannel(
-      channel ? getChannelCapabilities(channel) : undefined, toolPreferences, currentContext,
-      providerRuntime.capabilities, options?.mcpManager, providerRuntime.model,
+      channelCapabilities, toolPreferences, currentContext,
+      providerRuntime.capabilities, toolServers.view, providerRuntime.model,
       { ...options?.toolContext, ...(options?.habitSession ? { habitSession: options.habitSession } : {}) },
     )
     const ordinary = options?.tools !== undefined && !options.toolContext?.relationshipAuthorization
@@ -2270,30 +2323,36 @@ async function runCountedTurn(
       engine: selected.engine,
     })
   }
-  let toolSelection = selectCurrentTools()
   const relationship = options?.toolContext?.relationshipAuthorization
-  if (!options?.hardDisableTools && options?.tools !== undefined) {
-    if (relationship) {
-      toolSelection = reduceToolSelection(toolSelection, options.tools)
+  const relationshipToolNames = relationship?.advertisedToolNames
+  const offerTools = (begun: boolean) => {
+    let selection = selectCurrentTools()
+    if (!options?.hardDisableTools && options?.tools !== undefined && relationship) {
+      const callers = new Set(options.tools.map((tool) => tool.function.name))
+      // The caller's list was checked word for word when the turn began. A product may have reworded a tool since, which must not end the turn.
+      selection = reduceToolSelection(selection, !begun ? options.tools
+        : selection.ordinary.filter((definition) => toolServers.joinedLate(definition.mcpServer) || callers.has(definition.tool.function.name)).map((definition) => definition.tool))
+    }
+    const unbound = !options?.hardDisableTools && !relationship && options?.tools
+      ? filterTrustedTools(options.tools, selection)
+      : selection.ordinary.map((definition) => definition.tool)
+    return {
+      selection,
+      base: bindCurrentIngressEvidenceLocator(
+        relationshipToolNames ? unbound.filter((tool) => relationshipToolNames.includes(tool.function.name)) : unbound,
+        options?.toolContext?.currentIngressEvidence,
+      ),
+      definitions: new Map(selection.ordinary.map((definition) => [definition.tool.function.name, definition])),
     }
   }
-  const unboundBaseTools = !options?.hardDisableTools && !relationship && options?.tools
-    ? filterTrustedTools(options.tools, toolSelection)
-    : toolSelection.ordinary.map((definition) => definition.tool)
-  const relationshipToolNames = options?.toolContext?.relationshipAuthorization?.advertisedToolNames
-  const relationshipScopedTools = relationshipToolNames
-    ? unboundBaseTools.filter((tool) => relationshipToolNames.includes(tool.function.name))
-    : unboundBaseTools
-  const baseTools = bindCurrentIngressEvidenceLocator(
-    relationshipScopedTools,
-    options?.toolContext?.currentIngressEvidence,
-  )
+  let { selection: toolSelection, base: baseTools, definitions: ordinaryDefinitionsByName } = offerTools(false)
   // Augment tool context with reasoning effort controls from provider
   const baseToolContext: ToolContext = options?.toolContext
     ?? { signin: async () => undefined, ...(turnOrientationFrame ? { orientationFrame: turnOrientationFrame } : {}) }
   const habitSession = options?.habitSession ?? baseToolContext?.habitSession
-  const augmentedToolContext: ToolContext = {
+  const augmentedToolContext: ToolContext & { toolSelection: ToolSelection } = {
         ...baseToolContext,
+        signal,
         supportedReasoningEfforts: providerRuntime.supportedReasoningEfforts,
         setReasoningEffort: (level: string) => { currentReasoningEffort = level; },
         activeWorkFrame: options?.activeWorkFrame,
@@ -2303,7 +2362,7 @@ async function runCountedTurn(
         selectCurrentTools,
         notesShown: new Set(),
       };
-  const trustedToolContext = options?.toolContext || turnOrientationFrame || habitSession ? augmentedToolContext : undefined
+  const trustedToolContext = options?.toolContext || turnOrientationFrame || habitSession || signal ? augmentedToolContext : undefined
   // For one call: executeTool calls beforeHandler only once its guards pass, just before the handler runs.
   const withDispatchNotice = (context: ToolContext, name: string): ToolContext => ({
     ...context,
@@ -2316,8 +2375,15 @@ async function runCountedTurn(
   providerRuntime.resetTurnState(messages);
 
   const loadedDeferredTools: string[] = []
-  const ordinaryDefinitionsByName = new Map(toolSelection.ordinary.map((definition) => [definition.tool.function.name, definition]))
+  // A server that came up after the turn began brings its tools into it.
+  const takeUpLateTools = (): void => {
+    ({ selection: toolSelection, base: baseTools, definitions: ordinaryDefinitionsByName } = offerTools(true))
+    augmentedToolContext.toolSelection = toolSelection
+  }
+  let toolServerNoteSent = false
     while (!done) {
+    if (toolServers.refresh()) takeUpLateTools()
+    if (await toolServers.waitFor(requiredToolCallNames, signal)) takeUpLateTools()
     // Channel-based tool filtering:
     // - Private runtime: exclude send_message (delivery via surface), observe (no one to observe)
     // - All outward channels (1:1, group, reaction): observe available
@@ -2356,7 +2422,7 @@ async function runCountedTurn(
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
-    if (unadvertisedRequiredTool) {
+    if (unadvertisedRequiredTool && !signal?.aborted) {
       emitNervesEvent({ level: "error", component: "engine", event: "engine.required_tool_unadvertised", message: "required tool is not advertised for the active channel", meta: { toolName: unadvertisedRequiredTool, channel: String(channel) } })
       throw new Error(`required tool is not advertised for this channel: ${unadvertisedRequiredTool}`)
     }
@@ -2423,7 +2489,10 @@ async function runCountedTurn(
         : message)
       const currentTurnStart = (): number => currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
       if (replayedReasoningDropped) attemptMessages = dropReplayedReasoning(attemptMessages, currentTurnStart())
-      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped) providerRuntime.resetTurnState(attemptMessages)
+      // Sent with each request while it holds and never kept, so the history has no stale word about a server.
+      const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
+      if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
+      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
       const callProviderTurn = async (): Promise<TurnResult> => {
         callbacks.onModelStart();
@@ -2531,7 +2600,7 @@ async function runCountedTurn(
         run: callProviderTurnWithOverflowRecovery,
         classifyError: (error) => providerRuntime.classifyError(error),
         // Spent credit will not come back in seconds: move straight to the next provider when one is ready.
-        shouldRetry: (classification) => classification !== "usage-limit" || nextReadyChainIndex(fallbackChain, chainIndex) === null,
+        shouldRetry: (classification) => classification !== "usage-limit" || fallbackChain.length === 0 || nextReadyChainIndex(fallbackRoot(), fallbackChain, chainIndex) === null,
         onRetry: async (record, maxAttempts) => {
           const delayMs = record.delayMs as number
           const seconds = delayMs / 1000
@@ -2575,7 +2644,9 @@ async function runCountedTurn(
       }
 
       const result = attempt.value;
-      servedByProvider = true;
+      servedAt = Date.now();
+      toolServerNoteSent = toolServerNote !== null
+      toolServers.told()
       nextAttemptControls = [];
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
@@ -2644,6 +2715,17 @@ async function runCountedTurn(
       if (thinkingItems.length > 0) {
         (msg as unknown as Record<string, unknown>)._thinking_blocks = thinkingItems;
       }
+      const printedCall = printedCallCorrection(result, providerRuntime.id, activeTools.length > 0)
+      if (printedCall) {
+        streamCallbackBuffer?.discard();
+        callbacks.onClearText?.();
+        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) throw new Error("the model kept writing its tool calls out as text instead of making them")
+        noToolCallRetries++;
+        // A provider refuses an assistant message with nothing in it.
+        if (!msg.content && !msg.tool_calls) msg.content = "(nothing was sent)";
+        queueRequiredCorrection(msg, printedCall, "after a tool call written as text");
+        continue;
+      }
       if (result.settleFinalization && !result.settleFinalization.ok) {
         // An unparseable settle is the agent's own output: nothing reached anyone, so the agent reads why and settles again.
         // Retractable callbacks have already cleared; core-owned callback buffers are discarded with the attempt.
@@ -2696,6 +2778,7 @@ async function runCountedTurn(
             latestUserRequest: latestUserMessageText(messages),
             answer: stripThinkBlocksForViolationCheck(result.content),
             sawPonder,
+            guestTurn,
           })
         : null;
 
@@ -2879,25 +2962,49 @@ async function runCountedTurn(
           : []
         // Not advertised means not yet loaded, so each is new to the loaded list.
         for (const tool of calledHeldBack) loadedDeferredTools.push(tool.function.name)
-        const callableTools = [...activeTools, ...calledHeldBack]
+        // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
+        const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
+        const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
+        const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
+        const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
+        if (lateNames.length > 0) {
+          if (await toolServers.waitFor(lateNames, signal)) {
+            takeUpLateTools()
+            calledLate.push(...baseTools.filter((tool) => lateNames.includes(tool.function.name)))
+            for (const tool of calledLate) loadedDeferredTools.push(tool.function.name)
+          }
+          if (signal?.aborted) {
+            streamCallbackBuffer?.discard()
+            continue
+          }
+        }
+        const callableTools = [...activeTools, ...calledHeldBack, ...calledLate]
         const callableToolNames = new Set(callableTools.map((tool) => tool.function.name))
         const validatedCalls = validateToolCallBatchAtProductionBoundary(result.toolCalls, callableTools)
         const invalidCall = validatedCalls.find((entry) => "error" in entry)
         if (invalidCall) {
           streamCallbackBuffer?.discard()
           const unadvertisedCall = validatedCalls.find((entry) => !callableToolNames.has(entry.call.name))
+          const waitsForServer = validatedCalls.some((entry) => missingServerFor(entry.call.name))
           const rejections: string[] = []
           for (const entry of validatedCalls) {
             const detail = "error" in entry ? entry.error : "another call in this batch had invalid arguments"
-            const rejection = unadvertisedCall
-              ? withCode(`rejected: ${entry.call.name} was not advertised for this channel; no handler was executed.`, "unknown-tool")
-              : withCode(`invalid tool arguments: ${detail}`, "invalid-arguments")
+            const advertised = callableToolNames.has(entry.call.name)
+            const note = refusedCallReplayNote(entry.call, callableToolNames)
+            const missingServer = missingServerFor(entry.call.name)
+            const rejection = missingServer
+              ? withCode(`${toolServers.refusal(missingServer)}${note}`, "server-not-up")
+              : waitsForServer && advertised
+              ? `not run: another call beside it needs a tool server that isn't up. Call this one again on its own.${note}`
+              : unadvertisedCall
+              ? withCode(`rejected: ${advertised ? "another tool in this batch" : "this tool"} was not advertised for this channel; no handler was executed.${note}`, "unknown-tool")
+              : withCode(`invalid tool arguments: ${detail}${note}`, "invalid-arguments")
             rejections.push(rejection)
             // A rejected call never reaches onToolEnd; count it as a failed call (a name the turn never offered is "unknown").
             turnTally.rejected(entry.call.name)
             options?.toolBoundaryObserver?.({
               name: entry.call.name,
-              reason: callableToolNames.has(entry.call.name) ? "invalid_arguments" : "profile_excluded",
+              reason: advertised ? "invalid_arguments" : "profile_excluded",
               globallyResolvable: typeof resolveToolDefinition(entry.call.name)?.handler === "function",
               invoked: false,
               sideEffect: false,
@@ -2937,12 +3044,12 @@ async function runCountedTurn(
           if (entry.call.name === FIND_TOOLS_NAME) continue
           if (!relationship && !toolSelection.engine.some((tool) => tool.function.name === entry.call.name)) continue
           const prepared = await preflightToolCall(entry.call.name, validatedCallArguments.get(entry.call)!, augmentedToolContext)
-          if (prepared.kind !== "ready") preflightRejections.set(entry.call.id, prepared.text)
+          if (prepared.kind !== "ready") preflightRejections.set(entry.call.id, neverRan(prepared.text))
         }
         if (preflightRejections.size > 0) {
           streamCallbackBuffer?.discard()
           keepRefusedToolBatch(msg, result.toolCalls.map((call) => preflightRejections.get(call.id)
-            ?? "rejected: another call in this batch failed current authorization; no handler was executed."))
+            ?? neverRan("another call in this batch failed current authorization; no handler was executed.")))
           continue
         }
         const habitBlockReason = await habitToolBatchBlockReason(
@@ -2987,6 +3094,7 @@ async function runCountedTurn(
           callbacks.onToolStart(soleTerminalCall.name, terminalArgs)
           let terminalResult: string
           let terminalSucceeded = false
+          let terminalRefused = false
           try {
             if (options?.execTool && !relationship) {
               await callbacks.onToolDispatch?.(soleTerminalCall.name)
@@ -2998,6 +3106,7 @@ async function runCountedTurn(
                 ? `error: ${execution.error instanceof Error ? execution.error.message : String(execution.error)}`
                 : execution.text
               terminalSucceeded = execution.kind === "handler_succeeded"
+              terminalRefused = execution.kind === "rejected_before_handler"
             }
           } catch (error) {
             terminalResult = error instanceof Error ? `error: ${error.message}` : `error: ${String(error)}`
@@ -3009,8 +3118,9 @@ async function runCountedTurn(
           )
           pushGenerated(msg)
           const shieldedTerminalResult = shieldDelegatedBanner(terminalResult)
-          pushGenerated({ role: "tool", tool_call_id: soleTerminalCall.id, content: shieldedTerminalResult })
-          providerRuntime.appendToolOutput(soleTerminalCall.id, shieldedTerminalResult)
+          const receipt = terminalRefused ? neverRan(shieldedTerminalResult) : shieldedTerminalResult
+          pushGenerated({ role: "tool", tool_call_id: soleTerminalCall.id, content: receipt })
+          providerRuntime.appendToolOutput(soleTerminalCall.id, receipt)
           callbacks.onTextChunk(terminalResult)
           completion = { answer: terminalResult, intent: terminalSucceeded ? "complete" : "blocked" }
           outcome = terminalSucceeded ? "settled" : "blocked"
@@ -3095,6 +3205,7 @@ async function runCountedTurn(
               latestUserRequest: latestUserMessageText(messages),
               answer: deliveredAnswer,
               sawPonder,
+              guestTurn,
             })
             ?? getSettleRetryError(
               mustResolveBeforeHandoffActive,
@@ -3105,7 +3216,8 @@ async function runCountedTurn(
               sawPonder,
               sawQuerySession,
               options?.currentObligation ?? null,
-              options?.activeWorkFrame?.inner?.job,
+              // A guest's turn can't take up what I still hold, so it isn't kept from answering for it.
+              guestTurn ? undefined : options?.activeWorkFrame?.inner?.job,
               sawExternalStateQuery,
             )
           const validDirectReply = mustResolveBeforeHandoffActive && intent === "direct_reply" && sawSteeringFollowUp;
@@ -3182,9 +3294,11 @@ async function runCountedTurn(
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: resumeWork });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, resumeWork);
             } else {
-              const delivered = checkBackFiled ? `(delivered; check-back ${checkBackFiled.name} filed for ${checkBackFiled.at})` : "(delivered)";
-              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: delivered });
-              providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
+              // A2A only writes its HTTP reply after this turn returns. Settling isn't a delivery receipt.
+              const status = channel === "a2a" ? "reply prepared; delivery unconfirmed" : "delivered"
+              const ack = checkBackFiled ? `(${status}; check-back ${checkBackFiled.name} filed for ${checkBackFiled.at})` : `(${status})`;
+              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: ack });
+              providerRuntime.appendToolOutput(result.toolCalls[0].id, ack);
               outcome = intent === "blocked" ? "blocked" : "settled";
               done = true;
             }
@@ -3742,7 +3856,8 @@ async function runCountedTurn(
           callbacks.onToolStart(tc.name, args);
           let toolResult: string;
           let success: boolean;
-          let invoked = false;
+          // Only an explicit pre-handler refusal proves nothing ran. An exception leaves dispatch unknown.
+          let invoked: boolean | undefined;
           const toolImages: ToolResultImage[] = [];
           const withToolImageSink = (context: ToolContext | undefined): ToolContext | undefined => context
             ? { ...context, attachToolImages: (images: ToolResultImage[]) => { toolImages.push(...images) } }
@@ -3785,7 +3900,7 @@ async function runCountedTurn(
           }
           if (success && !hasRecordedToolCall(toolLoopState, tc.name, args)) lastProgressIteration = providerIterations;
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
-          const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
+          const modelResult = withBudgetNote(invoked === false ? neverRan(fittedResult) : fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);
           if (!success) augmentedToolContext?.habitSession?.recordError?.(toolResult);
@@ -3816,7 +3931,7 @@ async function runCountedTurn(
             name: tc.name,
             reason: "dispatched",
             globallyResolvable: typeof dispatchedDefinition?.handler === "function",
-            invoked,
+            invoked: invoked === true,
             sideEffect: success && changesState,
           })
           recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success);
@@ -3856,20 +3971,23 @@ async function runCountedTurn(
     providerRuntime.resetTurnState(messages)
   }
   options?.captureGeneratedMessages?.(structuredClone(generatedMessages));
-  if (servedByProvider && !terminalError) {
+  if (servedAt !== undefined && !terminalError) {
     const chain = fallbackChain.length > 0 ? fallbackChain : [{ provider: providerRuntime.id, model: providerRuntime.model }];
     try {
-      noteProviderServed({
+      await noteProviderServed({
         agentName: owner?.agentName ?? getAgentName(),
-        agentRoot: owner?.agentRoot ?? getAgentRoot(),
+        agentRoot: fallbackRoot(),
         lane: providerLaneForFacing(facing),
         chain,
         index: fallbackChain.length > 0 ? chainIndex : 0,
+        now: servedAt,
       });
     /* v8 ignore next 3 -- defensive: attribution must never fail a turn that already answered @preserve */
     } catch {
       // The answer stands; attribution is best effort.
     }
+  } else if (terminalErrorClassification && fallbackChain.length > 0 && fallsBackOn(terminalErrorClassification)) {
+    await noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: fallbackRoot(), chain: fallbackChain });
   }
   emitNervesEvent({
     event: "engine.turn_end",

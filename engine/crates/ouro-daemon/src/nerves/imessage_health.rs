@@ -549,6 +549,8 @@ pub struct ArrivedTexts {
     pub longest_wait_ms: Option<u64>,
     /// When the latest late one came in.
     pub last_late_ms: Option<u64>,
+    /// Those another of the agent's Macs handed over because they hadn't come. Not in `total`.
+    pub handed_over: u64,
     /// How the late ones did on another of the agent's Macs.
     pub elsewhere: Option<ShownElsewhere>,
 }
@@ -563,8 +565,25 @@ pub struct ShownElsewhere {
 }
 
 impl ArrivedTexts {
-    /// Says how many came in late and by how much; `None` when none did.
+    /// Says how many came in late and by how much, and how many another Mac handed over; `None`
+    /// when none did either.
     pub fn late_text(&self, now_ms: u64, thresholds: &SelfHealingThresholds) -> Option<String> {
+        let handed = (self.handed_over > 0).then(|| {
+            format!(
+                "Another Mac handed over {} in the last {} that hadn't come here",
+                match self.handed_over {
+                    1 => "1 iMessage".into(),
+                    n => format!("{n} iMessages"),
+                },
+                age_text(thresholds.recent_failure_window_ms)
+            )
+        });
+        let late = self.came_late(now_ms, thresholds);
+        let said: Vec<_> = late.into_iter().chain(handed).collect();
+        (!said.is_empty()).then(|| said.join(". "))
+    }
+
+    fn came_late(&self, now_ms: u64, thresholds: &SelfHealingThresholds) -> Option<String> {
         let (longest, last) = (self.longest_wait_ms?, self.last_late_ms?);
         let elsewhere = self.elsewhere.as_ref().map(|e| {
             format!(
@@ -688,6 +707,7 @@ fn read_counters(
                 late: count(row, "late"),
                 longest_wait_ms: millis(row, "longest_wait_ms"),
                 last_late_ms: millis(row, "last_late_ms"),
+                handed_over: count(row, "handed_over"),
                 elsewhere: None,
             };
         }
@@ -863,17 +883,25 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
     )
 }
 
-/// How late iMessages received since `since_ms` came in. An edit carries its first text's sent
-/// time, so it is left out.
+/// The rows of `inbound_journal` that are an iMessage somebody wrote. An edit carries its first
+/// text's sent time, and a tapback is no text, so neither is one.
+const A_TEXT: &str = "transport = 'imessage' \
+    AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1 \
+    AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL";
+
+/// How late iMessages received since `since_ms` came in, and how many of them another machine
+/// handed over, which say nothing of how late the text itself is.
 fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
     format!(
-        "SELECT COUNT(*) AS total, COUNT(late_ms) AS late, MAX(late_ms) AS longest_wait_ms, \
+        "SELECT COUNT(*) - COUNT(brought_by) AS total, COUNT(brought_by) AS handed_over, \
+           COUNT(late_ms) AS late, MAX(late_ms) AS longest_wait_ms, \
            MAX(CASE WHEN late_ms IS NOT NULL THEN received_at_ms END) AS last_late_ms \
-         FROM (SELECT received_at_ms, CASE WHEN received_at_ms - sent_at > {late_after_ms} \
+         FROM (SELECT received_at_ms, brought_by, \
+             CASE WHEN received_at_ms - sent_at > {late_after_ms} AND brought_by IS NULL \
              THEN received_at_ms - sent_at END AS late_ms \
-           FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at \
-             FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
-               AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
+           FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
+               json_extract(payload, '$.params.transport_meta.brought_by') AS brought_by \
+             FROM inbound_journal WHERE received_at_ms >= {since_ms} AND {A_TEXT}) \
            WHERE sent_at > 0)"
     )
 }
@@ -886,8 +914,7 @@ fn shown_elsewhere_sql(since_ms: u64, late_after_ms: u64) -> String {
              AS wait_there_ms, json_extract(s.body, '$.on') AS machine \
          FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
              json_extract(payload, '$.params.transport_meta.message_id') AS message_id \
-           FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
-             AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
+           FROM inbound_journal WHERE received_at_ms >= {since_ms} AND {A_TEXT}) \
          JOIN arc_records s ON s.kind = '{KIND_SHOWN_ELSEWHERE}' AND s.id = message_id \
          WHERE sent_at > 0 AND received_at_ms - sent_at > {late_after_ms} \
          ORDER BY wait_here_ms DESC LIMIT 1"
@@ -1029,8 +1056,18 @@ pub fn runtime_diagnostics(
         ));
     }
     if let Some(latest) = counters.failed_turns.latest.first() {
+        let cause = latest
+            .error
+            .strip_prefix("turn failed: ")
+            .unwrap_or(&latest.error);
         let fix = if latest.error.starts_with(STOOD_STILL) {
             "find out why that step hung (the session's history ends with it) and fix that; the agent was told where the turn had got to, so it can finish what still matters. The daemon needs nothing".into()
+        } else if cause.starts_with("provider unavailable: malformed stream event")
+            || cause.starts_with("provider unavailable: stream ended")
+            || cause.starts_with("provider unavailable: stream read failed")
+            || cause.starts_with("invalid request or response: malformed stream event")
+        {
+            "The provider's reply was interrupted. No local change is needed. Check what is still owed and resume unfinished work when the provider recovers. Don't repeat actions that already ran.".into()
         } else {
             format!(
                 "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one). The daemon needs no restart: it reads the change at its next turn. A chat's message stays owed, and the next turn in that chat answers it with its own; don't ask the person to send it again"
@@ -1333,6 +1370,7 @@ impl SelfHealingScorecard {
                 "of": runtime.texts.total,
                 "longest_wait_ms": runtime.texts.longest_wait_ms,
                 "last_age_ms": age(runtime.texts.last_late_ms),
+                "handed_over": runtime.texts.handed_over,
                 "late_after_ms": self.thresholds.late_text_after_ms,
                 "window_ms": self.thresholds.recent_failure_window_ms,
                 "shown_elsewhere": runtime.texts.elsewhere.as_ref().map(|e| json!({
@@ -1876,6 +1914,44 @@ mod tests {
     const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
     const TURN_ERROR: &str = "HTTP 400: The requested model is not supported.";
 
+    #[test]
+    fn doctor_points_to_the_provider_for_interrupted_streams_including_old_failures() {
+        for error in [
+            "turn failed: invalid request or response: malformed stream event: expected value at line 1 column 2",
+            "turn failed: provider unavailable: malformed stream event (text, 15 bytes); gave up after 2 tries over 1 s",
+            "provider unavailable: stream ended before message_stop",
+            "provider unavailable: stream ended mid-event",
+            "turn failed: provider unavailable: stream read failed: connection reset",
+        ] {
+            let counters = RuntimeCounters {
+                failed_turns: FailedTurns {
+                    count: 1,
+                    latest: vec![TurnFailure {
+                        inbound_key: "test".into(),
+                        status: "abandoned".into(),
+                        attempts: 1,
+                        started_ms: Some(NOW),
+                        error: error.into(),
+                    }],
+                },
+                ..RuntimeCounters::default()
+            };
+            let diagnostics = runtime_diagnostics(
+                &counters,
+                Path::new("test.ouro"),
+                NOW,
+                &SelfHealingThresholds::default(),
+                &SecretRedactor::new(),
+            );
+            let repair = &diagnostics[0].repair;
+            assert!(
+                repair.contains("provider") && repair.contains("owed"),
+                "{repair}"
+            );
+            assert!(!repair.contains("fix what") && !repair.contains("ouro use"));
+        }
+    }
+
     fn sense_turn(arc: &ouro_arc::ArcStore, key: &str, received_ms: u64) {
         let payload = json!({"sense_id": "imessage", "key": key, "params": {"text": PLANTED}});
         arc.record_inbound(
@@ -2102,7 +2178,7 @@ mod tests {
         assert_eq!(
             doctor["self_healing"]["late_imessages"],
             json!({"count": 2, "of": 4, "longest_wait_ms": 11 * MIN, "last_age_ms": 20 * MIN,
-                "late_after_ms": MIN, "window_ms": 24 * 60 * MIN, "shown_elsewhere": null})
+                "handed_over": 0, "late_after_ms": MIN, "window_ms": 24 * 60 * MIN, "shown_elsewhere": null})
         );
         let found = doctor["diagnostics"].as_array().unwrap().iter();
         let found: Vec<&Value> = found
@@ -2116,11 +2192,29 @@ mod tests {
         assert_eq!(scorecard.late_texts().as_deref(), Some(says));
         assert!(scorecard.healthy());
 
+        // A tapback, as the iMessage sense records it, changes none of it, here or below.
+        let reaction = json!({"name": "love", "target": {"message_id": "prompt"}});
+        let params = json!({"sent_at": NOW - 24 * MIN, "transport_meta":
+            {"message_id": "a tapback", "reaction": reaction}});
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: "bb:reaction:a tapback",
+            payload: &json!({"params": params}),
+        };
+        arc.record_inbound(&event, NOW - MIN).unwrap();
+        assert_eq!(
+            self_healing_scorecard(&daemon, None)
+                .late_texts()
+                .as_deref(),
+            Some(says)
+        );
+
         // Another Mac timed some of them too: the prompt one there is no news.
         for (id, sent, waited) in [
             ("prompt", 5 * MIN + 2_000, 1_000),
             ("late", 191 * MIN, 2_000),
             ("later", 23 * MIN, 3 * MIN),
+            ("a tapback", 24 * MIN, 1_000),
         ] {
             let sent_ms = NOW - sent;
             let body = json!({"sent_ms": sent_ms, "shown_ms": sent_ms + waited, "on": "studio"});
@@ -2136,6 +2230,47 @@ mod tests {
         assert_eq!(
             scorecard.to_json()["late_imessages"]["shown_elsewhere"],
             json!({"count": 2, "wait_here_ms": 11 * MIN, "wait_there_ms": 2_000})
+        );
+    }
+
+    #[test]
+    fn imessages_another_mac_handed_over_are_counted_apart_from_the_late_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
+        let daemon = Daemon::open(dir.path())
+            .unwrap()
+            .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
+        let arc = daemon.arc_store().unwrap();
+        let text = |key: &str, waited: u64, meta: Value| {
+            let params = json!({"sent_at": NOW - waited, "transport_meta": meta});
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &json!({"params": params}),
+            };
+            arc.record_inbound(&event, NOW).unwrap();
+        };
+        text("came", 1_000, json!({}));
+        text("one", 2 * MIN, json!({"brought_by": "studio"}));
+        let card = self_healing_scorecard(&daemon, None);
+        let texts = &card.runtime.texts;
+        assert_eq!((texts.total, texts.late, texts.handed_over), (1, 0, 1));
+        let says = "Another Mac handed over 1 iMessage in the last 24 h that hadn't come here";
+        assert_eq!(card.late_texts().as_deref(), Some(says));
+
+        text("two", 20_000, json!({"brought_by": "studio"}));
+        text("late", 3 * MIN, json!({}));
+        let reaction = json!({"name": "love", "target": {"message_id": "came"}});
+        let brought = json!({"brought_by": "studio", "reaction": reaction});
+        text("a tapback", 9 * MIN, brought);
+        let says = self_healing_scorecard(&daemon, None).late_texts().unwrap();
+        assert!(
+            says.starts_with("1 of 2 iMessages in the last 24 h"),
+            "{says}"
+        );
+        assert!(
+            says.contains(". Another Mac handed over 2 iMessages"),
+            "{says}"
         );
     }
 
@@ -2617,7 +2752,7 @@ mod tests {
         assert_eq!(sh["senses"]["imessage"], json!({"ok": true, "code": null}));
         assert_eq!(
             doctor["senses"][0]["says"],
-            "connected; nothing in or out yet"
+            "connected; nothing in or out yet; too little history to tell how often messages arrive"
         );
         assert_eq!(
             sh["breaches"],

@@ -1,18 +1,44 @@
 //! Living relationships through the bundle's `friends` MCP server (@ouro.bot/friends), when the
-//! bundle configures one. Each sense turn is observed: the person's message before the turn, each
-//! one the turn reads while it runs, and what the agent delivered after it. Before the agent speaks, friends' `perceive` adds the social
-//! picture of the room to the turn's context: who's here and their local time, whose turn it is,
-//! how the agent's last messages landed, the room's norms and the agent's impressions of each
-//! person. friends writes no friend record, so none of this touches trust. Without a `friends`
-//! server, nothing here runs.
+//! bundle configures one. Each sense turn is observed: the person's message before the turn, then
+//! each one the turn reads, and each one it delivered there once that step is saved, with when it
+//! was sent, and how it answered, in the order the agent read and wrote them.
+//!
+//! A turn that goes on after a restart or an approval tells again what it had read, and only then
+//! what it had written: the order isn't worked out from what is saved. friends knows a message it
+//! has by its id, so that changes nothing, unless it never heard one the turn wrote. From
+//! [`takes_late`] on it then takes a message sent before that one for answered, even if the turn
+//! read it later, and always the last one read, which that one is told as a reply to.
+//!
+//! friends before [`takes_late`] counts as owed only what was sent after the agent's last word. So
+//! it is told of a message read after the agent wrote or rested there, though sent before, without
+//! its time ([`LastWords`]).
+//!
+//! Before the agent speaks, friends' `perceive` adds the social picture of the room to the turn's
+//! context: who's here and their local time, whose turn it is, how the agent's last messages
+//! landed, the room's norms and the agent's impressions of each person. friends writes no friend
+//! record, so none of this touches trust. Without a `friends` server, nothing here runs.
 
-use crate::{Delivered, RestDecision, TurnRequest};
+use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 
 /// The `mcpServers` name the daemon looks for.
 pub const FRIENDS_SERVER: &str = "friends";
+/// The npm package it runs.
+pub const FRIENDS_PACKAGE: &str = "@ouro.bot/friends";
+
+/// Whether friends of this version works out what is owed, and what to reflect on, from the order
+/// it was told, not from when each message was sent (ourostack/friends#1066). One of an unknown
+/// version may not.
+pub fn takes_late(version: Option<&semver::Version>) -> bool {
+    let first = semver::Version::parse("0.1.0-alpha.62");
+    version
+        .zip(first.ok())
+        .is_some_and(|(v, first)| *v >= first)
+}
 
 /// The two habits a bundle that runs friends has unless it defines its own `habits/<id>.md`: a
 /// quick pass once people have gone quiet after talking with the agent, and a daily deep pass
@@ -74,21 +100,88 @@ fn room_args(req: &TurnRequest, room: String, events: Vec<Value>) -> Value {
 pub fn opening(req: &TurnRequest) -> Said {
     let reply = req.reply_to.as_ref();
     Said {
-        message_id: reply.and_then(|r| r.message_id.clone()),
+        message_id: reply
+            .and_then(|r| r.message_id.clone())
+            .or_else(|| req.inbound_key.clone()),
         text: req.message.clone(),
+        at_ms: None,
     }
 }
 
+/// `observe`'s `at`: ISO, to the millisecond.
+fn at(ms: u64) -> Value {
+    let second = format_utc_iso8601(ms);
+    json!(format!(
+        "{}.{:03}Z",
+        second.trim_end_matches('Z'),
+        ms % 1000
+    ))
+}
+
+/// When something was sent, unless a sense gave no time or one still to come: friends then goes by
+/// when it hears of it.
+fn sent_at(ms: Option<u64>, now_ms: u64) -> Option<Value> {
+    ms.filter(|sent| (1..=now_ms).contains(sent)).map(at)
+}
+
+/// When the agent last wrote or rested in each room, as friends was told, in `observe`'s form.
+#[derive(Debug, Default)]
+pub struct LastWords(Mutex<HashMap<String, String>>);
+
+impl LastWords {
+    /// The agent's last word in `room`. For a room friends was told nothing of since this process
+    /// started, `earlier` says when it was, and is asked once.
+    pub fn in_room(&self, room: &str, earlier: impl FnOnce() -> Option<u64>) -> String {
+        let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = || said_at(&earlier().map(at).unwrap_or_default()).to_string();
+        rooms
+            .entry(room.to_string())
+            .or_insert_with(earlier)
+            .clone()
+    }
+
+    /// Keeps the agent's words and rests in `args`, which friends was told by `now_ms`.
+    pub fn note(&self, args: &Value, now_ms: u64) {
+        let now = at(now_ms);
+        let events = args["events"].as_array().into_iter().flatten();
+        let own = events.filter(|e| e["from"] == "agent" && e["type"] != "reaction");
+        let last = own.map(|e| said_at(e.get("at").unwrap_or(&now))).max();
+        if let (Some(room), Some(last)) = (args["room"].as_str(), last) {
+            let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = rooms.entry(room.to_string()).or_default();
+            if last > known.as_str() {
+                *known = last.to_string();
+            }
+        }
+    }
+}
+
+fn said_at(at: &Value) -> &str {
+    at.as_str().unwrap_or_default()
+}
+
 /// `observe` arguments for messages the turn's person sent, each under its own id: those the turn
-/// starts with, or those it read while it ran.
-pub fn inbound_observation(req: &TurnRequest, said: &[Said]) -> Option<Value> {
+/// starts with, or those it read while it ran, in the order it read them. Each has the time it was
+/// sent. When one was sent before the agent's `last_word` in the room, they go without: friends
+/// before [`takes_late`] would take it for answered. Without a `last_word`, every one has its time.
+pub fn inbound_observation(
+    req: &TurnRequest,
+    said: &[Said],
+    last_word: Option<&str>,
+    now_ms: u64,
+) -> Option<Value> {
     let room = room_of(req)?;
     let from = speaker(req)?;
+    let mut times = said.iter().filter_map(|said| sent_at(said.at_ms, now_ms));
+    let in_order = last_word.is_none_or(|last| times.all(|sent| said_at(&sent) >= last));
     let events: Vec<Value> = (said.iter())
         .map(|said| {
             let mut event = json!({ "type": "message", "from": from, "text": said.text });
             if let Some(id) = said.message_id.as_deref() {
                 event["messageId"] = json!(id);
+            }
+            if let Some(sent) = sent_at(said.at_ms, now_ms).filter(|_| in_order) {
+                event["at"] = sent;
             }
             if req.group.is_none() {
                 event["to"] = json!(["agent"]);
@@ -118,9 +211,15 @@ pub fn to_room<'a>(
 }
 
 /// One message the agent wrote, answering `reply_to`.
-fn wrote(message_id: Option<&str>, reply_to: Option<&str>) -> Value {
+fn wrote(said: &Said, reply_to: Option<&str>, now_ms: u64) -> Value {
     let mut event = json!({ "type": "message", "from": "agent" });
-    if let Some(id) = message_id {
+    if !said.text.is_empty() {
+        event["text"] = json!(said.text);
+    }
+    if let Some(delivered) = sent_at(said.at_ms, now_ms) {
+        event["at"] = delivered;
+    }
+    if let Some(id) = &said.message_id {
         event["messageId"] = json!(id);
     }
     if let Some(id) = reply_to {
@@ -133,22 +232,42 @@ fn wrote(message_id: Option<&str>, reply_to: Option<&str>) -> Value {
 /// last message it had read.
 pub fn wrote_observation(
     req: &TurnRequest,
-    message_id: Option<&str>,
+    said: &Said,
     reply_to: Option<&str>,
+    now_ms: u64,
 ) -> Option<Value> {
-    Some(room_args(
-        req,
-        room_of(req)?,
-        vec![wrote(message_id, reply_to)],
-    ))
+    let event = wrote(said, reply_to, now_ms);
+    Some(room_args(req, room_of(req)?, vec![event]))
+}
+
+/// The messages in `delivered` that went to the turn's room and friends wasn't `told` of.
+fn untold(req: &TurnRequest, delivered: &[Delivered], told: &ToldSoFar, now_ms: u64) -> Vec<Value> {
+    let answering = req.reply_to.as_ref().and_then(|r| r.message_id.as_deref());
+    (to_room(req, delivered).skip(told.wrote))
+        .map(|d| wrote(&d.said(), answering, now_ms))
+        .collect()
+}
+
+/// `observe` arguments for what a turn that was stopped, failed or waits for an approval had
+/// `delivered` in its room, less what friends was `told` while it ran. It has not answered yet, so
+/// nothing else about it is observed.
+pub fn sent_observation(
+    req: &TurnRequest,
+    delivered: &[Delivered],
+    told: &ToldSoFar,
+    now_ms: u64,
+) -> Option<Value> {
+    let events = untold(req, delivered, told, now_ms);
+    let room = room_of(req).filter(|_| !events.is_empty())?;
+    Some(room_args(req, room, events))
 }
 
 /// `observe` arguments for how the agent answered in this turn's room, less what friends was `told`
 /// while the turn ran: each `send_message` it delivered there, or else its reply (the turn's own
 /// text, which the sense sends). A finished turn that said nothing there is `rest`, the agent
 /// choosing to stay quiet, with the reason it gave the `rest` tool; a tapback it confirmed sending
-/// is also a `reaction` on the message it went on. A turn that was stopped,
-/// failed or is waiting for approval has not answered yet, so it is not observed.
+/// is also a `reaction` on the message it went on. A turn that didn't
+/// finish has no answer (see [`sent_observation`]).
 pub fn outbound_observation(
     req: &TurnRequest,
     status: &str,
@@ -156,6 +275,7 @@ pub fn outbound_observation(
     delivered: &[Delivered],
     rest: Option<&RestDecision>,
     told: &ToldSoFar,
+    now_ms: u64,
 ) -> Option<Value> {
     if status != "completed" {
         return None;
@@ -168,10 +288,7 @@ pub fn outbound_observation(
         }
         event
     };
-    let mut events: Vec<Value> = to_room(req, delivered)
-        .skip(told.wrote)
-        .map(|d| wrote(d.message_id.as_deref(), reply.message_id.as_deref()))
-        .collect();
+    let mut events = untold(req, delivered, told, now_ms);
     if events.is_empty() && told.wrote > 0 {
         // It answered already. What it read after that it either chose to leave, or still owes.
         let left = rest.is_some_and(|r| !r.via_hook && r.react.is_none());
@@ -234,9 +351,124 @@ mod tests {
         req
     }
 
+    const NOW: u64 = 1_798_113_600_500;
+
+    #[test]
+    fn a_message_has_the_time_it_was_sent_unless_that_is_still_to_come() {
+        for (at_ms, at) in [
+            (Some(NOW - 60_000), json!("2026-12-24T11:59:00.500Z")),
+            (Some(NOW + 1), Value::Null),
+            (Some(0), Value::Null),
+            (None, Value::Null),
+        ] {
+            let wrote = Delivered {
+                at_ms,
+                ..sent("chat1", Some("a1"))
+            };
+            let args = wrote_observation(&turn(true), &wrote.said(), None, NOW).unwrap();
+            assert_eq!(args["events"][0]["at"], at);
+            let said = Said {
+                at_ms,
+                ..opening(&turn(true))
+            };
+            let args = inbound_observation(&turn(true), &[said], None, NOW).unwrap();
+            assert_eq!(args["events"][0]["at"], at);
+        }
+    }
+
+    #[test]
+    fn only_a_friends_known_to_take_late_messages_gets_their_times() {
+        for (version, takes) in [
+            (Some("0.1.0-alpha.61"), false),
+            (Some("0.1.0-alpha.9"), false),
+            (Some("0.1.0-alpha.62"), true),
+            (Some("0.1.0-alpha.100"), true),
+            (Some("0.1.0"), true),
+            (None, false),
+        ] {
+            let version = version.map(|v| semver::Version::parse(v).unwrap());
+            assert_eq!(takes_late(version.as_ref()), takes, "{version:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_whose_sense_gives_no_id_goes_by_its_key() {
+        let mut req = turn(true);
+        req.inbound_key = Some("imessage:key-1".into());
+        assert_eq!(opening(&req).message_id.as_deref(), Some("m1"));
+        req.reply_to.as_mut().unwrap().message_id = None;
+        assert_eq!(opening(&req).message_id.as_deref(), Some("imessage:key-1"));
+    }
+
+    #[test]
+    fn a_blank_message_id_in_a_receipt_is_none() {
+        let input = json!({ "sense": "teams", "conversation_id": "club", "text": "on it" });
+        for (id, known) in [("", false), (" ", false), ("a1", true)] {
+            let receipt = json!({ "delivered": true, "message_id": id });
+            let sent = Delivered::from_receipt(&input, &receipt).unwrap();
+            assert_eq!(sent.message_id.is_some(), known, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn messages_sent_before_the_agents_last_word_go_without_their_times() {
+        let told = LastWords::default();
+        let room = "imessage:chat1";
+        let ago = |ms: u64| Some(NOW - ms);
+        let times = |last_word: &str, sent: [Option<u64>; 2]| {
+            let said = sent.map(|at_ms| Said {
+                at_ms,
+                ..opening(&turn(true))
+            });
+            let args = inbound_observation(&turn(true), &said, Some(last_word), NOW).unwrap();
+            [0, 1].map(|nth| args["events"][nth].get("at").is_some())
+        };
+        // Before this process: as the journal has it, asked once.
+        assert_eq!(told.in_room(room, || None), "");
+        let last = told.in_room(room, || ago(0));
+        assert_eq!(times(&last, [ago(3), ago(1)]), [true, true]);
+
+        let wrote = Said {
+            at_ms: ago(2),
+            ..opening(&turn(true))
+        };
+        let wrote = wrote_observation(&turn(true), &wrote, None, NOW).unwrap();
+        told.note(&wrote, NOW);
+        let last = told.in_room(room, || None);
+        assert_eq!(times(&last, [ago(2), ago(1)]), [true, true]);
+        assert_eq!(times(&last, [ago(3), ago(1)]), [false, false]);
+
+        // A rest is a last word too, and has no time of its own; a reaction is none.
+        let quiet = json!({ "room": room, "events": [{ "type": "reaction", "from": "agent" }] });
+        told.note(&quiet, NOW);
+        assert_eq!(told.in_room(room, || None), last);
+        let rested = json!({ "room": room, "events": [{ "type": "rest", "from": "agent" }] });
+        told.note(&rested, NOW);
+        let last = told.in_room(room, || None);
+        assert_eq!(times(&last, [ago(1), ago(0)]), [false, false]);
+        assert_eq!(told.in_room("imessage:other", || None), "");
+    }
+
+    #[test]
+    fn a_turn_that_did_not_finish_has_only_what_it_delivered_and_friends_was_not_told() {
+        let sends = [sent("chat1", Some("a1")), sent("chat1", Some("a2"))];
+        let count = |delivered: &[Delivered], wrote| {
+            let told = ToldSoFar {
+                wrote,
+                read_since: true,
+            };
+            sent_observation(&turn(true), delivered, &told, NOW)
+                .map(|args| args["events"].as_array().unwrap().len())
+        };
+        assert_eq!(count(&sends, 0), Some(2));
+        assert_eq!(count(&sends, 1), Some(1));
+        assert_eq!(count(&sends, 2), None);
+        assert_eq!(count(&[sent("other", None)], 0), None);
+    }
+
     #[test]
     fn a_group_message_is_observed_in_its_room() {
-        let args = inbound_observation(&turn(true), &[opening(&turn(true))]).unwrap();
+        let args = inbound_observation(&turn(true), &[opening(&turn(true))], None, NOW).unwrap();
         assert_eq!(
             args,
             json!({
@@ -252,7 +484,7 @@ mod tests {
     fn a_direct_message_is_to_the_agent_and_falls_back_to_the_sender_name() {
         let mut req = turn(false);
         req.friend_id = Some("  ".into());
-        let args = inbound_observation(&req, &[opening(&req)]).unwrap();
+        let args = inbound_observation(&req, &[opening(&req)], None, NOW).unwrap();
         assert_eq!(args["roomKind"], "direct");
         assert_eq!(args["events"][0]["from"], "Theo");
         assert_eq!(args["events"][0]["to"], json!(["agent"]));
@@ -263,11 +495,11 @@ mod tests {
     fn turns_without_a_room_or_speaker_are_not_observed() {
         let mut req = turn(true);
         req.reply_to = None;
-        assert!(inbound_observation(&req, &[opening(&req)]).is_none());
+        assert!(inbound_observation(&req, &[opening(&req)], None, NOW).is_none());
         let mut req = turn(true);
         req.friend_id = None;
         req.sender_name = None;
-        assert!(inbound_observation(&req, &[opening(&req)]).is_none());
+        assert!(inbound_observation(&req, &[opening(&req)], None, NOW).is_none());
     }
 
     fn sent(conversation: &str, id: Option<&str>) -> Delivered {
@@ -275,6 +507,8 @@ mod tests {
             sense: "imessage".into(),
             conversation_id: conversation.into(),
             message_id: id.map(str::to_string),
+            text: "on it".into(),
+            at_ms: Some(1_798_113_600_123),
         }
     }
 
@@ -287,6 +521,7 @@ mod tests {
             &[],
             None,
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -305,11 +540,13 @@ mod tests {
             &delivered,
             None,
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
             args["events"],
-            json!([{ "type": "message", "from": "agent", "messageId": "a1", "replyTo": "m1" }])
+            json!([{ "type": "message", "from": "agent", "messageId": "a1", "replyTo": "m1",
+                "text": "on it", "at": "2026-12-24T12:00:00.123Z" }])
         );
     }
 
@@ -323,6 +560,7 @@ mod tests {
                 &[sent("other", None)],
                 None,
                 &ToldSoFar::default(),
+                NOW,
             )
             .unwrap();
             assert_eq!(
@@ -351,6 +589,7 @@ mod tests {
             &[],
             Some(&quiet),
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -366,6 +605,7 @@ mod tests {
             &[],
             Some(&tapback),
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -383,13 +623,14 @@ mod tests {
         let sends = [sent("chat1", Some("a1")), sent("chat1", Some("a2"))];
         let events = |wrote, read_since, rest| {
             let told = ToldSoFar { wrote, read_since };
-            outbound_observation(&turn(true), "completed", "", &sends, rest, &told)
+            outbound_observation(&turn(true), "completed", "", &sends, rest, &told, NOW)
                 .map(|args| args["events"].clone())
         };
         assert_eq!(
             events(1, true, None),
             Some(
-                json!([{ "type": "message", "from": "agent", "messageId": "a2", "replyTo": "m1" }])
+                json!([{ "type": "message", "from": "agent", "messageId": "a2", "replyTo": "m1",
+                    "text": "on it", "at": "2026-12-24T12:00:00.123Z" }])
             )
         );
         assert_eq!(events(2, false, Some(&quiet)), None);
@@ -416,7 +657,8 @@ mod tests {
                     "on it",
                     &[],
                     None,
-                    &ToldSoFar::default()
+                    &ToldSoFar::default(),
+                    NOW
                 )
                 .is_none(),
                 "{status}"
@@ -425,8 +667,16 @@ mod tests {
         let mut req = turn(true);
         req.reply_to = None;
         assert!(
-            outbound_observation(&req, "completed", "on it", &[], None, &ToldSoFar::default())
-                .is_none()
+            outbound_observation(
+                &req,
+                "completed",
+                "on it",
+                &[],
+                None,
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
         );
     }
 

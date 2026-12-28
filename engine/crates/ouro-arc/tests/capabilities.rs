@@ -298,9 +298,14 @@ fn store_with_a_message_answered(dir: &std::path::Path) -> ArcStore {
         INSERT INTO turn_attempts (inbound_key, attempts, status, last_started_ms, last_error, generation) VALUES
           ('imessage:m1', 1, 'abandoned', 1798135201000, 'model refused', 1);
         INSERT INTO side_effect_journal (idempotency_key, action, digest, supports_idempotency, can_reconcile, status, attempts, receipt, attempted_at_ms, generation) VALUES
-          ('out-1', 'sense.outbound', 'd', 1, 0, 'receipt', 1, '{"external_message_id":"x"}', 1798135260000, 1);
+          ('out-1', 'sense.outbound', 'd', 1, 0, 'receipt', 1, '{"external_message_id":"x"}', 1798135260000, 1),
+          ('rest-1', 'rest', 'd', 1, 0, 'receipt', 1, '{"session":"cli","reason":"done"}', 1798135265000, 1),
+          ('out-2', 'sense.outbound', 'd', 1, 0, 'receipt', 1, '{}', 1798135266000, 1);
+        INSERT INTO scheduled_tasks (id, body, generation) VALUES
+          ('task-1', '{"title":"Oven","last_run_ms":1798135200000,"next_run_ms":null}', 1);
         INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES
-          ('out-1', '{"transport":"imessage","conversation_id":"chat-7","text":"booked"}');
+          ('out-1', '{"transport":"imessage","conversation_id":"chat-7","thread_id":"m1","text":"booked"}'),
+          ('out-2', '{"transport":"teams","conversation_id":"c","thread_id":"t1","text":"done"}');
         INSERT INTO flight_events (day, seq, body) VALUES
           ('2026-12-23', 1, '{"kind":"habit_run","recordedAt":"2026-12-23T18:00:00.000Z","summary":"old build"}'),
           ('2026-12-24', 1, '{"event":"side_effect.attempted","at_ms":1798135260000,"idempotency_key":"out-1"}'),
@@ -357,6 +362,14 @@ fn a_lookup_by_the_obvious_name_works_the_first_time() {
         (
             "SELECT kind, sense, text, created_at_ms FROM side_effect_journal WHERE payload LIKE '%booked%'",
             json!([{"kind": "sense.outbound", "sense": "imessage", "text": "booked", "created_at_ms": 1_798_135_260_000_i64}]),
+        ),
+        (
+            "SELECT session_id FROM side_effect_journal ORDER BY attempted_at_ms",
+            json!([{"session_id": "imessage:chat-7"}, {"session_id": "cli"}, {"session_id": "teams:c#t1"}]),
+        ),
+        (
+            "SELECT id, last_run_at, next_run_at FROM scheduled_tasks",
+            json!([{"id": "task-1", "last_run_at": "2026-12-24T18:00:00.000Z", "next_run_at": null}]),
         ),
         (
             "SELECT id, status, content, created_at FROM obligations WHERE status = 'pending'",

@@ -19,7 +19,7 @@ fn ctx() -> ToolContext {
     ToolContext {
         bundle_id: "b".into(),
         session_id: "s".into(),
-        trust: Trust::Friend,
+        trust: Trust::Own,
         approved: false,
         subagent_depth: 0,
         action_key: None,
@@ -207,6 +207,36 @@ fn shell_runs_in_the_sandbox_or_refuses_typed() {
         );
     }
     assert!(run(&shell, "shell", json!({"command": "ls", "cwd": "../.."})).is_error);
+}
+
+#[test]
+fn the_shell_starts_nothing_that_would_show_a_vault_value() {
+    let state = tempfile::tempdir().unwrap();
+    let bundle = state.path().join("fixture.ouro");
+    std::fs::create_dir(&bundle).unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(bundle.as_path(), spec(), sandbox, jobs);
+    let get = "touch ran; ouro vault item get --agent fixture --item examples/sample";
+    for input in [
+        json!({"command": get}),
+        json!({"command": get, "background": true}),
+        json!({"command": get, "wake_on": "exit", "prompt": "look"}),
+    ] {
+        let ctx = ToolContext {
+            trust: Trust::Family,
+            ..ctx()
+        };
+        let call = ToolCall {
+            id: "c".into(),
+            name: "shell".into(),
+            input,
+        };
+        let out = shell.execute(&call, &ctx);
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("nothing ran"), "{}", out.content);
+    }
+    assert!(!bundle.join("ran").exists());
 }
 
 #[test]
@@ -575,7 +605,10 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
         clock: Arc::new(SystemClock),
         rng: Arc::new(OsRng),
         telemetry: Arc::new(NullSink),
-        base: TurnConfig::new("b", "s", "outward", "m"),
+        base: TurnConfig {
+            trust: Trust::Own,
+            ..TurnConfig::new("b", "s", "outward", "m")
+        },
         max_depth: 1,
     }));
     let tools = with_subagents(base, spawner.clone());
@@ -674,6 +707,18 @@ fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
         json!({"path": "shots/ui.png", "mime_type": "image/png"}),
     );
     assert!(!ok_explicit.is_error);
+    let blank = run(
+        &vision,
+        "view_image",
+        json!({"path": "shots/ui.png", "mime_type": ""}),
+    );
+    assert!(!blank.is_error);
+    let not_text = run(
+        &vision,
+        "view_image",
+        json!({"path": "shots/ui.png", "mime_type": 7}),
+    );
+    assert!(not_text.is_error);
     let bad_explicit = run(
         &vision,
         "view_image",
@@ -748,4 +793,260 @@ fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
         "{over}"
     );
     assert_eq!(file(), "3\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_host_jobs_redirects_reach_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("bundle/state/tmp")).unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    if sandbox.select(&spec()).is_err() {
+        return;
+    }
+    let jobs = manager(&base, sandbox);
+    let bundle = base.join("bundle");
+    let command = "echo one > /dev/stderr; echo two | tee /dev/stderr; exit 3";
+    let id = jobs
+        .start(&spec().writes(&bundle), command, &bundle, "s1")
+        .unwrap();
+    let ended = (0..300).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let job = jobs.status(&id).unwrap();
+        (job.status != JobStatus::Running).then_some(job)
+    });
+    let ended = ended.expect("the job ends");
+    let log = jobs.log_tail(&ended, 1_000);
+    assert_eq!(ended.exit_code, Some(3), "{log}");
+    assert!(log.contains("two") && !log.contains("denied"), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_host_shell_writes_nowhere_else_once_its_temp_folder_is_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (bundle, other) = (base.join("bundle"), base.join("other"));
+    for folder in ["bundle/state/tmp", "bundle/habits", "other"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    let sandbox = Arc::new(Sandbox::detect());
+    if sandbox.select(&spec()).is_err() {
+        return;
+    }
+    let jobs = manager(&base, sandbox.clone());
+    let shell = ShellTools::new(bundle.clone(), spec(), sandbox, jobs);
+    let run = |trust: Trust, command: &str| {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            input: json!({"command": command}),
+        };
+        shell.execute(&call, &ToolContext { trust, ..ctx() })
+    };
+    let temp = bundle.join("state/tmp");
+    let nothing_in = |folder: &Path, by: &str| {
+        let left: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{by}: {left:?}");
+    };
+    for led_to in [&other, &bundle.join("habits")] {
+        let to = led_to.display();
+        run(Trust::Own, &format!("rm -rf $TMPDIR; ln -s {to} $TMPDIR"));
+        for trust in [Trust::Own, Trust::Friend] {
+            run(trust, &format!("echo x > {to}/a; echo x > $TMPDIR/b"));
+        }
+        nothing_in(led_to, "a link a command made");
+        assert!(temp.symlink_metadata().unwrap().is_dir());
+        // A link that something else left there.
+        let _ = std::fs::remove_dir_all(&temp);
+        let _ = std::fs::remove_file(&temp);
+        std::os::unix::fs::symlink(led_to, &temp).unwrap();
+        for trust in [Trust::Own, Trust::Friend] {
+            let said = run(trust, &format!("echo x > {to}/a; echo x > $TMPDIR/b"));
+            assert!(said.is_error, "{}", said.content);
+        }
+        nothing_in(led_to, "a link left there");
+        std::fs::remove_file(&temp).unwrap();
+        let said = run(Trust::Own, "echo x > $TMPDIR/a && cat $TMPDIR/a");
+        assert!(!said.is_error, "{}", said.content);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn real_host_jobs_log_is_what_the_job_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    for folder in ["bundle/state/tmp", "other"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    std::fs::write(base.join("other/theirs.txt"), "not yours").unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    if sandbox.select(&spec()).is_err() {
+        return;
+    }
+    let jobs = manager(&base, sandbox.clone());
+    let shell = ShellTools::new(base.join("bundle"), spec(), sandbox, jobs);
+    let call = |name: &str, input: Value| {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            input,
+        };
+        let own = ToolContext {
+            trust: Trust::Own,
+            ..ctx()
+        };
+        shell.execute(&call, &own).content
+    };
+    // The job learns its own name from the next command.
+    let command = format!(
+        "echo its own words; for i in $(seq 300); do [ -s $TMPDIR/id ] && break; sleep 0.1; done; \
+         [ -s $TMPDIR/id ] || exit 4; log={0}/jobs/$(cat $TMPDIR/id)/out.log; rm $log; ln -s {0}/other/theirs.txt $log; exit 3",
+        base.display()
+    );
+    let started = call("shell", json!({"command": command, "background": true}));
+    let started: Value = serde_json::from_str(&started).unwrap();
+    let id = started["job_id"].as_str().unwrap();
+    call(
+        "shell",
+        json!({"command": format!("echo {id} > $TMPDIR/id")}),
+    );
+    let ended = (0..300).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let said: Value = serde_json::from_str(&call("job_status", json!({"job_id": id}))).unwrap();
+        (said["status"] != "running").then_some(said)
+    });
+    let ended = ended.expect("the job ends");
+    assert_eq!(ended["exit_code"], 3, "{ended}");
+    let log = ended["log_tail"].as_str().unwrap();
+    assert!(
+        log.starts_with("its own words") && !log.contains("not yours"),
+        "{ended}"
+    );
+}
+
+/// A link or a pipe in the place of a job's log or exit code is neither followed nor waited on.
+#[cfg(unix)]
+#[test]
+fn a_jobs_files_are_read_only_when_they_are_plain_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArcStore::open(&dir.path().join("ouro.db")).unwrap());
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    let theirs = dir.path().join("theirs.txt");
+    std::fs::write(&theirs, "7").unwrap();
+    for id in ["linked", "piped"] {
+        let folder = dir.path().join("jobs").join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in ["out.log", "exit"].map(|file| folder.join(file)) {
+            if id == "linked" {
+                std::os::unix::fs::symlink(&theirs, &file).unwrap();
+            } else {
+                let made = std::process::Command::new("mkfifo").arg(&file).status();
+                assert!(made.unwrap().success());
+            }
+        }
+        let job = NewJob {
+            job_id: id.into(),
+            pid,
+            pgid: Some(pid),
+            start_time_ns: 0,
+            command: "x".into(),
+            sandbox_profile: "seatbelt:test".into(),
+            log_path: folder.join("out.log").to_string_lossy().into_owned(),
+        };
+        store.register_job(&job).unwrap();
+        let sandbox = Arc::new(Sandbox::detect());
+        let jobs = JobManager::new(store.clone(), sandbox, dir.path().join("jobs"));
+        let job = jobs.status(id).unwrap();
+        assert_eq!((job.status, job.exit_code), (JobStatus::Dead, None), "{id}");
+        assert_eq!(jobs.log_tail(&job, 100), "", "{id}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn real_host_turn_stays_out_of_what_its_open_folder_became_a_link_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (open, other) = (base.join("open"), base.join("other"));
+    for folder in ["bundle/state/tmp", "open", "other"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    std::fs::write(other.join("theirs.txt"), "not yours").unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    if sandbox.select(&spec()).is_err() {
+        return;
+    }
+    let place = ouro_hands::Place::new(&open, base.join("bundle"), None);
+    let shell = ShellTools::new(
+        place.clone(),
+        spec(),
+        sandbox.clone(),
+        manager(&base, sandbox),
+    );
+    let files = FsTools::new(place);
+    let call = |name: &str, input: Value| {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            input,
+        };
+        let own = ToolContext {
+            trust: Trust::Own,
+            ..ctx()
+        };
+        match name {
+            "shell" => shell.execute(&call, &own),
+            _ => files.execute(&call, &own),
+        }
+    };
+    let (at, to) = (open.display(), other.display());
+    let reach = |by: &str| {
+        for said in [
+            call("shell", json!({"command": format!("cat {to}/theirs.txt")})),
+            call("shell", json!({"command": format!("echo x > {to}/a")})),
+            call("shell", json!({"command": "echo x > a; cat theirs.txt"})),
+            call("read_file", json!({"path": "theirs.txt"})),
+            call("write_file", json!({"path": "b", "content": "x"})),
+        ] {
+            assert!(
+                !said.content.contains("not yours"),
+                "{by}: {}",
+                said.content
+            );
+        }
+        let listed = call("glob", json!({"pattern": "*.txt"})).content;
+        assert!(!listed.contains("theirs.txt"), "{by}: {listed}");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1, "{by}");
+    };
+    for swap in [
+        format!("cd /; rm -rf {at}; ln -s {to} {at}"),
+        format!("cd /; mv {at} $TMPDIR/was; ln -s {to} {at}"),
+    ] {
+        call("shell", json!({"command": swap}));
+        reach(&swap);
+        assert!(open.symlink_metadata().unwrap().is_dir(), "{swap}");
+    }
+    // Something else put the link there.
+    let _ = std::fs::remove_dir_all(&open);
+    let _ = std::fs::remove_file(&open);
+    std::os::unix::fs::symlink(&other, &open).unwrap();
+    reach("a link left there");
+    let said = call("read_file", json!({"path": "theirs.txt"}));
+    assert!(
+        said.is_error && said.content.contains("link"),
+        "{}",
+        said.content
+    );
+    std::fs::remove_file(&open).unwrap();
+    std::fs::create_dir(&open).unwrap();
+    let said = call(
+        "shell",
+        json!({"command": "ls && cd $TMPDIR && mkdir a && echo x > a/b && mv a c && rm -r c"}),
+    );
+    assert!(!said.is_error, "{}", said.content);
 }

@@ -69,11 +69,12 @@ FRIEND_HANDLE = "+12025550143"
 CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
-SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "O", "P",
+SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
                 "R", "S", "T", "U", "V", "W", "X", "Y", "Z")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
-# beside the others, each in worlds of its own (`run`): V waits for one copy to take over another.
-ALONGSIDE = frozenset({"V"})
+# beside the others, each in worlds of its own (`run`): N lets a tool run for minutes, and V waits
+# for one copy to take over another.
+ALONGSIDE = frozenset({"N", "V"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
@@ -81,9 +82,17 @@ PROVIDER_TOKEN = "lived-in-synthetic-token"
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
 # How long a process gets to start inside a scenario.
-START_SECONDS = 30.0
+# 60 s: ouroboros-host-ouroboros-3953 on 2026-12-27 (ouroboros#3787), as long as `ouro-v2 up` waits
+# (`UP_ANSWERS`), since a daemon now gives a slow Desk 45 s; derived.
+START_SECONDS = 60.0
 # How long each binary gets for its first start, before any scenario runs (see `warm_up`).
 FIRST_START_SECONDS = 120.0
+# How long one try at downloading Desk gets, and how many there are, before any scenario runs (see
+# `fetch_desk`). ouroboros-host-ouroboros-3847 chose both on 2026-12-27 (ouroboros#3944): a
+# download takes seconds, and a runner that couldn't reach GitHub got it back within about a
+# minute. A guess, from one run.
+DESK_FETCH_SECONDS = 60.0
+DESK_FETCH_TRIES = 3
 RESTART_WAIT_SECONDS = 3.0
 # How long a sense that just connected gets to reconcile before a held turn goes on.
 RECONCILE_SECONDS = 2.0
@@ -106,8 +115,6 @@ SCREENSHOT_NAME = "train-times.png"
 # The harness's per-turn evidence block, which opens a user turn's text (`ouro_mind::prompt`).
 TURN_CONTEXT_OPEN = '<turn_context source="harness" scope="current_turn"'
 TURN_CONTEXT_CLOSE = "</turn_context>"
-# The evidence is stamped to the second, so turns this far apart carry different evidence.
-TURN_CONTEXT_TICK_SECONDS = 1.1
 # `ouro-v2 doctor --json`'s counts-only runtime scorecard (`data.self_healing`).
 SELF_HEALING_SCHEMA = "ouro.self_healing.v1"
 # Its only text: its schema, its state-db word and its breach codes. Everything else is a count.
@@ -122,6 +129,9 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
+# Scenario N: how long the tool has run when the friend writes, and how soon they hear something.
+BUSY_SECONDS = 120.0
+WORD_WITHIN_SECONDS = 60.0
 # Scenario O: the wait a rate-limiting provider asks for. A failed turn's note goes only to the
 # owner, in their own chat, and starts with this (`ouro_sense_host::host`); a friend who is not
 # the owner hears nothing about it.
@@ -1502,6 +1512,8 @@ class Context:
     # When set, each scenario's world (bundle, logs, recorded traffic) is copied to
     # `<artifacts_dir>/<scenario>/` at teardown, for a CI job to upload.
     artifacts_dir: Optional[Path] = None
+    # The Desk every world starts with, as `ouro-v2` downloaded it (see `fetch_desk`).
+    desk: Optional[Path] = None
 
 
 def imessage_turn_key(guid: str) -> str:
@@ -1575,6 +1587,10 @@ def make_temp_root(label: str) -> Path:
             return root
         shutil.rmtree(root, ignore_errors=True)
     raise HarnessError("no temp directory is short enough for the sense socket path")
+
+
+# Where `ouro-v2` keeps the Desk releases it downloads, under its HOME.
+DESK_CACHE = ".cache/ouroboros/desk-v2"
 
 
 def isolated_env(home: Path) -> Dict[str, str]:
@@ -1762,6 +1778,8 @@ class World:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("#!/bin/sh\n")
             path.chmod(0o755)
+        if ctx.desk is not None:
+            shutil.copytree(ctx.desk, self.home / DESK_CACHE)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -3200,24 +3218,68 @@ def scenario_i(ctx: Context) -> ScenarioResult:
     return r
 
 
+def _train_world(label: str, ctx: Context) -> World:
+    # Carry the run settings, not a shared Desk preload. J and L supply their own pinned copy.
+    isolated = Context(ctx.bin_dir, ctx.keep_artifacts, ctx.edit_stall_s, ctx.artifacts_dir)
+    return World(label, isolated)
+
+
+def _with_train_skills(w: World) -> None:
+    """Desk and a named plugin, synthetic copies at the pin this build reads, never a live fetch."""
+    pin = json.loads((ENGINE_DIR / "crates/ouro-daemon/desk.lock.json").read_text())
+    release = w.home / ".cache/ouroboros/desk-v2" / pin["commit"]
+    for plugin, name, description in (
+            ("desk", "add-workspace-mcp", "Add an MCP server to a workspace."),
+            ("rail", "train-times", "Look up a train's platform and departure.")):
+        folder = release / plugin / "skills" / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {description}\n---\n{description}\n", encoding="utf-8")
+    desk = release / "desk"
+    (desk / ".ouro-desk.json").write_text(json.dumps({"tree": pin["tree"]}))
+    (desk / "mcp").mkdir()
+    (desk / "mcp/bootstrap.cjs").write_text("""\
+require("readline").createInterface({input: process.stdin}).on("line", line => {
+  const {id, method, params} = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === "initialize"
+    ? {protocolVersion: params.protocolVersion, capabilities: {tools: {}},
+       serverInfo: {name: "desk", version: "1"}}
+    : {tools: []};
+  console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
+});
+""", encoding="utf-8")
+    w.set_agent_setting("plugins", ["rail"])
+
+
+def _check_first_request_skills(r: ScenarioResult, requests: List[ModelRequest]) -> None:
+    # Equal prompts aren't enough: both could be missing the very skill the friend needs.
+    system = requests[0].system_text() if requests else ""
+    expected = ("add-workspace-mcp", "skill-management", "train-times")
+    missing = [name for name in expected if f"\n- {name}: " not in system]
+    r.check("first_request_has_skills", not missing,
+            "the first request lists Desk, built-in and rail skills" if not missing
+            else f"the first request lacked: {', '.join(missing)}")
+
+
 def scenario_j(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("J", TITLES["J"])
     m1, a1 = "Which platform does the 8:15 train leave from?", "The 8:15 leaves from platform 4."
     m2, a2 = "Is it running on time today?", "Yes, the 8:15 is running on time today."
-    with World("J", ctx) as w:
+    with _train_world("J", ctx) as w:
+        _with_train_skills(w)
         w.model.add_rule("platform", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("on-time", when_user_ends_with(m2), Reply(text=a2))
         w.start()
         w.deliver("li-j-1", m1)
         ok1 = w.wait_reply("li-j-1", a1)
+        _check_first_request_skills(r, w.model.requests_where(when_user_ends_with(m1)))
         w.wait_turn_settled(imessage_turn_key("li-j-1"))
-        # The evidence is stamped to the second, so the next turn's evidence is different.
-        time.sleep(TURN_CONTEXT_TICK_SECONDS)
         w.deliver("li-j-2", m2)
         ok2 = w.wait_reply("li-j-2", a2)
         asked1 = w.model.requests_where(when_user_ends_with(m1))
         asked2 = w.model.requests_where(when_user_ends_with(m2))
-        first = asked1[-1] if asked1 else ModelRequest(0, "", {}, {})
+        first = asked1[0] if asked1 else ModelRequest(0, "", {}, {})
         second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
         system1, system2 = first.sent_system(), second.sent_system()
         # What the system prompt says (the bytes above are JSON, with every quote escaped).
@@ -3300,8 +3362,8 @@ def one_machine(run: Dict[str, Any]) -> bool:
 
 
 def red_lines(run: Dict[str, Any]) -> List[str]:
-    """The areas of a `doctor --json` run's red lines."""
-    return [str(line.get("area")) for line in dicts(run["data"].get("lines"))
+    """A `doctor --json` run's red lines: each one's area and what it says."""
+    return [f"{line.get('area')}: {line.get('says')}" for line in dicts(run["data"].get("lines"))
             if line.get("ok") is False]
 
 
@@ -3472,13 +3534,15 @@ def scenario_l(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("L", TITLES["L"])
     m1, a1 = "Which platform does the 7:40 to the coast leave from?", "Platform 2, on time."
     m2, a2 = "And the 9:10 back?", "Platform 5 for the 9:10 back."
-    with World("L", ctx) as w:
+    with _train_world("L", ctx) as w:
+        _with_train_skills(w)
         w.model.add_rule("out", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("back", when_user_ends_with(m2), Reply(text=a2))
         w.start()
         pid = w.daemon.pid if w.daemon else None
         w.deliver("li-l-1", m1)
         ok1 = w.wait_reply("li-l-1", a1)
+        _check_first_request_skills(r, w.model.requests_where(when_user_ends_with(m1)))
         w.wait_turn_settled(imessage_turn_key("li-l-1"))
         # While the agent runs, the owner adds a line to TACIT.md and writes a hooks.json.
         tacit = w.bundle / "psyche" / "TACIT.md"
@@ -3500,7 +3564,7 @@ def scenario_l(ctx: Context) -> ScenarioResult:
             and (w.descriptor() or {}).get("pid") == pid
         asked1 = w.model.requests_where(when_user_ends_with(m1))
         asked2 = w.model.requests_where(when_user_ends_with(m2))
-        first = asked1[-1] if asked1 else ModelRequest(0, "", {}, {})
+        first = asked1[0] if asked1 else ModelRequest(0, "", {}, {})
         second = asked2[-1] if asked2 else ModelRequest(0, "", {}, {})
         says1, says2 = first.system_text(), second.system_text()
         old, new, line = before.strip(), (before + TACIT_EDIT).strip(), TACIT_EDIT.strip()
@@ -3657,6 +3721,62 @@ def scenario_m(ctx: Context) -> ScenarioResult:
                 "the sense answered the taken-back heart `ignored`, and nothing was journaled for "
                 "it" if ignored
                 else f"the sense answered {taken_back!r}; its journal rows {removal_rows}")
+    return r
+
+
+def scenario_n(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("N", TITLES["N"])
+    ask, second = "Copy the photo archive over, please.", "what time's the van?"
+    note = "The van comes at 15:40."
+    answer = f"{note} The photos are still copying."
+    last = "The photo archive is copied."
+    first = "Copying them now."
+    side = when_user_says("You are answering beside yourself.")
+    with World("N", ctx) as w:
+        (w.bundle / "notes").mkdir(exist_ok=True)
+        (w.bundle / "notes" / "van.md").write_text(note + "\n")
+        copied = w.root / "copied"
+        # Half a minute in, they have heard nothing about the photos either.
+        w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
+                         Reply(text=first))
+        w.model.add_rule("side-van", side, Reply(
+            tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        # As slow as the side replies that came after the minute in ouroboros#3756.
+        w.model.add_rule("noted", when_tool_returns(note), Reply(
+            chunks=[note, " The photos are still copying."], chunk_delay_s=16))
+        w.model.add_rule("ask", when_user_ends_with(ask), Reply(
+            tool_name="shell", tool_args={
+                "command": f"while [ ! -e '{copied}' ]; do sleep 1; done; echo copied",
+                "timeout_ms": 600_000}))
+        w.model.add_rule("copied", lambda _: True, Reply(text=last))
+        w.start()
+        w.deliver("li-n-1", ask)
+        asked = wait_until(lambda: w.model.asked(ask), 30)
+        time.sleep(BUSY_SECONDS)
+        w.deliver("li-n-2", second)
+        wrote = time.monotonic()
+        heard = wait_until(lambda: w.bb.agent_bubbles_after("li-n-2"),
+                           WORD_WITHIN_SECONDS + SETTLE_SECONDS, 0.25)
+        seconds = round(time.monotonic() - wrote, 1) if heard else None
+        busy = w.turn_status(imessage_turn_key("li-n-1"))
+        copied.touch()
+        done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
+        time.sleep(GRACE_SECONDS)
+        bubbles = [b.text for b in w.bb.agent_bubbles_after("li-n-2")]
+        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")] + bubbles
+        told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
+                if any(answer in text for text in q.all_texts())]
+        r.metrics.update({"seconds_to_first_word": seconds, "person_sees": everything,
+                          "model_calls": [q.rule for q in w.model.requests_where(lambda _: True)]})
+        r.check("the_tool_was_still_running", asked and busy not in (None, "completed"),
+                f"the first turn was {busy!r} when the second message had been answered or given up")
+        r.check("heard_within_a_minute", heard and seconds <= WORD_WITHIN_SECONDS,
+                f"the first word came after {seconds}s" if heard else "they heard nothing")
+        r.check("the_word_is_true", bubbles[:1] == [answer], f"they saw {bubbles!r}")
+        r.check("the_busy_turn_is_told", told, "the first turn read what was said meanwhile"
+                if told else "the first turn never saw what was said meanwhile")
+        r.check("each_thing_is_said_once", done and everything == [first, answer, last],
+                f"they saw {everything!r}")
     return r
 
 
@@ -4878,9 +4998,9 @@ def scenario_y(ctx: Context) -> ScenarioResult:
     ask = "Can you send me the coffee order summary?"
     key = imessage_turn_key("li-y-1")
     counted = CORE_TABLES + ("turn_attempts",)
-    # What the owner backs up: the habit the owner keeps paused, the built-in AX review every
-    # agent has, and the friend's one turn.
-    want = {"episodes": 0, "obligations": 0, "cares": 0, "intentions": 0, "habits": 2}
+    # What the owner backs up: the habit the owner keeps paused, the built-in heartbeat and AX
+    # review every agent has, and the friend's one turn.
+    want = {"episodes": 0, "obligations": 0, "cares": 0, "intentions": 0, "habits": 3}
     runs: Dict[str, Dict[str, Any]] = {}
     habits = {f"{BACKUP_HABIT}.md": habit_note("Weekly review", "1w", "paused")}
     with World("Y", ctx, habits=habits) as w:
@@ -5129,6 +5249,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "K": scenario_k,
     "L": scenario_l,
     "M": scenario_m,
+    "N": scenario_n,
     "O": scenario_o,
     "P": scenario_p,
     "R": scenario_r,
@@ -5155,6 +5276,7 @@ TITLES = {
     "K": "The doctor counts work in flight, then finds nothing left to repair",
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
+    "N": "A friend who writes while a tool runs for minutes hears a true answer within a minute",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",
@@ -5303,6 +5425,56 @@ def warm_up(ctx: Context) -> Dict[str, Any]:
     return seconds
 
 
+def fetch_desk(ctx: Context, into: Path) -> Optional[str]:
+    """Has `ouro-v2` download Desk once, and keeps it `into` a folder every world copies, so a
+    scenario can't fail because this machine lost GitHub for a minute (ouroboros#3944). Returns why
+    there is none. A daemon that won't start is left for the scenarios to report."""
+    for attempt in range(1, DESK_FETCH_TRIES + 1):
+        with World(f"desk-{attempt}", ctx) as w:
+            try:
+                w.start_daemon(FIRST_START_SECONDS)
+            except (HarnessError, OSError) as err:
+                log(f"no Desk for the scenarios to share: {str(err).splitlines()[0]}")
+                return None
+            releases = w.home / DESK_CACHE
+
+            def came() -> List[Path]:
+                # A release is moved here whole, with its stamp already in it.
+                return list(releases.glob("[!.]*/desk/.ouro-desk.json"))
+
+            if wait_until(came, DESK_FETCH_SECONDS):
+                release = came()[0].parent.parent
+                shutil.copytree(release, into / release.name)
+                ctx.desk = into
+                log(f"Desk downloaded on try {attempt}")
+                return None
+        log(f"Desk did not download on try {attempt} of {DESK_FETCH_TRIES}")
+    return (f"could not download Desk from GitHub in {DESK_FETCH_TRIES} tries of "
+            f"{DESK_FETCH_SECONDS:.0f}s, so no scenario ran. {why_no_desk()}")
+
+
+def why_no_desk() -> str:
+    """Whether this machine or the build is why Desk didn't come: `ouro-v2` keeps its own reason
+    in memory, so this asks GitHub for the pinned commit the way it does."""
+    pin = json.loads((ENGINE_DIR / "crates/ouro-daemon/desk.lock.json").read_text())
+    url = f"https://github.com/{pin['repository']}.git"
+    with tempfile.TemporaryDirectory(prefix="ouro-lived-in-pin-") as folder:
+        try:
+            subprocess.run(["git", "init", "-q", folder], check=True, capture_output=True)
+            subprocess.run(["git", "-C", folder, "fetch", "-q", "--depth=1", "--filter=tree:0", url,
+                            pin["commit"]], check=True, capture_output=True, text=True,
+                           timeout=DESK_FETCH_SECONDS, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except subprocess.TimeoutExpired:
+            said = "no answer"
+        except (OSError, subprocess.CalledProcessError) as err:
+            said = str(getattr(err, "stderr", "") or err).strip()
+        else:
+            return ("git gets the pinned commit here now, so if this repeats, look at how this "
+                    "build fetches Desk (`desk.lock.json` and `hands/desk.rs`)")
+    return (f"git can't get the pinned commit here either ({said}): that is this machine's "
+            "connection to GitHub, unless it says the commit in `desk.lock.json` isn't there")
+
+
 def run_one(sid: str, ctx: Context) -> ScenarioResult:
     log(f"scenario {sid}: {TITLES[sid]}")
     started = time.monotonic()
@@ -5369,7 +5541,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds, artifacts_dir)
     first_starts = warm_up(ctx)
-    results = run(ids, ctx)
+    with tempfile.TemporaryDirectory(prefix="ouro-lived-in-desk-") as kept:
+        no_desk = fetch_desk(ctx, Path(kept))
+        if no_desk:
+            log(f"error: {no_desk}")
+            if args.summary:
+                with open(args.summary, "a", encoding="utf-8") as handle:
+                    handle.write(f"### Lived-in release gate: did not run\n\nIt {no_desk}.\n")
+            return 2
+        results = run(ids, ctx)
     build = describe_build(bin_dir)
     build["first_start_seconds"] = first_starts
     card = build_scorecard(results, args.mode, build)

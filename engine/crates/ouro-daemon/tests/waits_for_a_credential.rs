@@ -5,8 +5,8 @@
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{CancelToken, ModelExecutor, Trust};
-use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
+use ouro_core::{CancelToken, Clock, ManualClock, ModelExecutor, SystemClock, Trust};
+use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, DaemonError, DaemonTurnRunner, KeychainBackend,
     MemoryKeychain, TurnRequest, VaultSecretBackend,
@@ -81,6 +81,8 @@ fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
                 "finish_reason": "stop"}]});
             let (status, body) = if credential.contains("revoked") {
                 ("401 Unauthorized", "the token is revoked".to_string())
+            } else if credential.contains("out-of-quota") {
+                ("402 Payment Required", "no quota left".to_string())
             } else {
                 ("200 OK", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
             };
@@ -209,6 +211,9 @@ fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
         let wait = waiting(daemon, 3);
         assert_eq!(wait["provider"], "github-copilot");
         assert_eq!(wait["why"], "the vault is locked");
+        let status = daemon.status().unwrap();
+        assert_eq!(status["can_answer"], false, "{status}");
+        assert_eq!(status["cannot_answer"]["reason"], "credential_store");
         unstarted(store);
         assert!(asked.lock().unwrap().is_empty());
 
@@ -468,6 +473,10 @@ struct Revoked {
 
 impl Revoked {
     fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    fn with_clock(clock: Arc<dyn Clock>) -> Self {
         let (url, asked) = provider();
         let mut it = Self {
             w: world(),
@@ -476,22 +485,32 @@ impl Revoked {
             asked,
         };
         it.store(REVOKED);
-        it.start();
+        it.start(clock);
         it
     }
 
     fn store(&self, token: &str) {
+        self.store_as("github-copilot", token);
+    }
+
+    fn store_as(&self, name: &str, token: &str) {
         let secret = json!({"token": token, "base_url": self.url}).to_string();
-        let (service, item) = ("ouroboros-v2.throwaway", "providers/github-copilot");
-        self.keychain.set(service, item, &secret).unwrap();
+        let item = format!("providers/{name}");
+        self.keychain
+            .set("ouroboros-v2.throwaway", &item, &secret)
+            .unwrap();
     }
 
     /// The daemon of a new start on the same bundle.
-    fn start(&mut self) {
+    fn start(&mut self, clock: Arc<dyn Clock>) {
         let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
             .with_keychain(Arc::clone(&self.keychain) as Arc<dyn KeychainBackend>);
+        self.start_with(clock, creds);
+    }
+
+    fn start_with(&mut self, clock: Arc<dyn Clock>, creds: CredentialManager) {
         let daemon = Daemon::open(self.w.daemon.bundle().root()).unwrap();
-        self.w.daemon = Arc::new(daemon.with_credentials(Arc::new(creds)));
+        self.w.daemon = Arc::new(daemon.with_clock(clock).with_credentials(Arc::new(creds)));
         let lookup = CredentialLookup::default();
         self.w.model = self
             .w
@@ -507,7 +526,7 @@ impl Revoked {
             .unwrap()
             .execute(gone, [])
             .unwrap();
-        self.start();
+        self.start(Arc::new(SystemClock));
     }
 
     /// How many requests with the credential that works asked `what`, and didn't just quote it.
@@ -530,10 +549,193 @@ fn message(key: &str) -> Value {
     json!({"message": "are you there?", "inbound_key": key, "transport": "mcp"})
 }
 
+fn repaired_while_waiting(name: &str, missing: Option<&str>) {
+    repaired_beside("revoked-spare", name, missing);
+}
+
+fn repaired_beside(spare: &str, name: &str, missing: Option<&str>) {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let r = Revoked::with_clock(clock.clone());
+    if missing == Some("github-copilot") {
+        r.keychain
+            .set("ouroboros-v2.throwaway", "providers/github-copilot", "")
+            .unwrap();
+    }
+    if missing != Some(SECOND_COPILOT) {
+        r.store_as(SECOND_COPILOT, spare);
+    }
+    let server = serve(&r.w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| client.post_message("desk", &message(MESSAGE)));
+        assert_eq!(waiting(&r.w.daemon, 3)["refused"], true);
+        assert_eq!(r.turn(MESSAGE), Some((TurnStatus::Running, 1, None)));
+        if missing != Some(SECOND_COPILOT) {
+            assert!(r.asked.lock().unwrap().iter().any(|q| q.contains(spare)));
+        }
+        if missing == Some("github-copilot") {
+            let replacement = json!({"token": WORKS, "base_url": r.url}).to_string();
+            r.w.daemon.credentials().store(name, &replacement).unwrap();
+        } else {
+            r.store_as(name, WORKS);
+        }
+        if missing == Some(name) {
+            // Another reader may see a newly added sign-in before the waiting model does.
+            assert!(r.w.daemon.credentials().status(name, false).configured);
+        }
+        clock.advance(60_000);
+        let deadline = Instant::now() + PATIENCE;
+        while !reply.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !reply.is_finished() {
+            client.cancel_turn("desk").unwrap();
+            panic!("the same turn never took the repaired {name}");
+        }
+        assert_eq!(reply.join().unwrap().unwrap()["text"], "Here now.");
+    });
+    assert_eq!(r.turn(MESSAGE), Some((TurnStatus::Completed, 1, None)));
+    assert_eq!(r.answered("are you there?"), 1);
+    until("all turns use the repair", || {
+        (r.w.daemon.status().unwrap()["credential_waits"] == json!([])).then_some(())
+    });
+    let reloaded =
+        r.w.daemon
+            .telemetry()
+            .into_iter()
+            .filter(|event| event.name == "credential_reloaded")
+            .count();
+    assert_eq!(reloaded, 1, "the three turns share one replacement");
+}
+
+#[test]
+fn a_waiting_turn_notices_a_replaced_sign_in_without_being_told() {
+    repaired_while_waiting("github-copilot", Some(SECOND_COPILOT));
+}
+
+#[test]
+fn a_waiting_turn_notices_a_replaced_second_sign_in_without_being_told() {
+    repaired_while_waiting(SECOND_COPILOT, None);
+}
+
+#[test]
+fn a_waiting_turn_notices_a_replaced_second_sign_in_that_was_only_out_of_quota() {
+    repaired_beside("out-of-quota-spare", SECOND_COPILOT, None);
+}
+
+#[test]
+fn a_waiting_turn_notices_a_new_second_sign_in_even_if_already_cached() {
+    repaired_while_waiting(SECOND_COPILOT, Some(SECOND_COPILOT));
+}
+
+#[test]
+fn a_turn_with_only_the_spare_notices_a_new_primary_even_if_already_cached() {
+    repaired_while_waiting("github-copilot", Some("github-copilot"));
+}
+
+#[test]
+fn an_unchanged_sign_in_keeps_its_refusal_and_the_wait_can_still_be_cancelled() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let r = Revoked::with_clock(clock.clone());
+    let server = serve(&r.w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| client.post_message("desk", &message(MESSAGE)));
+        waiting(&r.w.daemon, 3);
+        clock.advance(60_000);
+        until("another refusal of the same credential", || {
+            let status = r.w.daemon.status().unwrap();
+            let refusal = &status["sign_ins"][0]["refused"];
+            (refusal["last_ms_ago"] == 0 && refusal["for_ms"] == 60_000).then_some(())
+        });
+        assert_eq!(waiting(&r.w.daemon, 3)["waiting_ms"], 60_000);
+        assert_eq!(r.turn(MESSAGE), Some((TurnStatus::Running, 1, None)));
+        assert!(
+            !r.w.daemon
+                .telemetry()
+                .iter()
+                .any(|event| event.name == "credential_reloaded")
+        );
+        client.cancel_turn("desk").unwrap();
+        assert!(reply.join().unwrap().is_err());
+    });
+    waiting(&r.w.daemon, 2);
+}
+
+#[test]
+fn cancellation_does_not_wait_for_a_slow_retry_read() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let mut r = Revoked::new();
+    let (started, reading) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let resume = Mutex::new(resume);
+    let first = AtomicBool::new(true);
+    let creds = CredentialManager::new("throwaway", Arc::new(SecretRedactor::new()))
+        .with_keychain(r.keychain.clone())
+        .with_provider_vault(Arc::new(move |name| {
+            assert_eq!(name, SECOND_COPILOT);
+            if !first.swap(false, Ordering::SeqCst) {
+                started.send(()).unwrap();
+                resume.lock().unwrap().recv_timeout(PATIENCE).unwrap();
+            }
+            Ok(None)
+        }));
+    r.start_with(clock.clone(), creds);
+    let daemon = &r.w.daemon;
+    daemon.interrupted_turns().unwrap();
+    let cancel = CancelToken::new();
+    let turn = TurnRequest::new("desk", "are you there?");
+    let (sent, reply) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            sent.send(daemon.run_turn_unjournaled(&turn, r.w.model.as_ref(), cancel.clone()))
+                .unwrap();
+        });
+        waiting(daemon, 1);
+        clock.advance(60_000);
+        reading.recv_timeout(PATIENCE).unwrap();
+        cancel.cancel();
+        let result = reply.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        assert!(
+            result
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+    });
+    assert_eq!(daemon.status().unwrap()["credential_waits"], json!([]));
+}
+
+#[test]
+fn quota_alone_does_not_start_a_sign_in_wait_or_try_the_spare() {
+    let r = Revoked::new();
+    r.store("out-of-quota");
+    r.store_as(SECOND_COPILOT, WORKS);
+    let server = serve(&r.w);
+    let error = server
+        .client()
+        .post_message("desk", &message(MESSAGE))
+        .unwrap_err();
+    assert!(error.contains("402"), "{error}");
+    assert_eq!(r.w.daemon.status().unwrap()["credential_waits"], json!([]));
+    assert!(
+        r.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|q| q.contains("out-of-quota"))
+    );
+}
+
 /// The message is sent again meanwhile, as on 2026-12-25: both calls get the one answer.
 #[test]
 fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() {
     let r = Revoked::new();
+    let status = r.w.daemon.status().unwrap();
+    assert_eq!(status["can_answer"], Value::Null, "nothing was asked yet");
+    assert_eq!(status["cannot_answer"], Value::Null);
     let server = serve(&r.w);
     let client = server.client();
     let again = "mcp-v1:desk:2";
@@ -542,6 +744,16 @@ fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() 
         // The habit, the reminder and the message.
         let wait = waiting(&r.w.daemon, 3);
         assert_eq!(wait["refused"], true);
+        let status = r.w.daemon.status().unwrap();
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["can_answer"], false, "{status}");
+        let cannot = &status["cannot_answer"];
+        assert_eq!(cannot["reason"], "sign_in");
+        assert_eq!(cannot["provider"], "github-copilot");
+        assert!(
+            cannot["why"].as_str().unwrap().contains("HTTP 401"),
+            "{cannot}"
+        );
         assert!(wait["why"].as_str().unwrap().contains("HTTP 401"), "{wait}");
         let second = s.spawn(|| client.post_message("desk", &message(again)));
         until("the second is there", || r.turn(again));
@@ -567,6 +779,56 @@ fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() 
     });
     let status = r.w.daemon.status().unwrap();
     assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+    assert_eq!(status["can_answer"], true, "{status}");
+    assert_eq!(status["cannot_answer"], Value::Null);
+}
+
+/// The agent of [`Revoked`] with this `agent.json`, after one message was answered or refused:
+/// what status then says of the next. It also holds a `copilot` credential that works.
+fn after_a_message(agent: &Value) -> Value {
+    let mut r = Revoked::new();
+    let root = r.w.daemon.bundle().root().to_path_buf();
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::remove_file(root.join("habits/pulse.md")).unwrap();
+    let works = json!({"token": WORKS, "base_url": r.url}).to_string();
+    let (service, item) = ("ouroboros-v2.throwaway", "providers/copilot");
+    r.keychain.set(service, item, &works).unwrap();
+    r.next_start();
+    let server = serve(&r.w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        s.spawn(|| drop(client.post_message("desk", &message(MESSAGE))));
+        let status = until("status knows", || {
+            let status = r.w.daemon.status().unwrap();
+            (!status["can_answer"].is_null()).then_some(status)
+        });
+        client.cancel_turn("desk").unwrap();
+        status
+    })
+}
+
+/// The inner lane has no fallback, and the refusal its reminder gets says nothing about a reply.
+#[test]
+fn a_refused_sign_in_with_a_working_fallback_can_still_answer() {
+    let lane = json!({"provider": "github-copilot", "model": "gemini-4-neon"});
+    let mut agent = json!({"name": "throwaway", "outward": lane, "inner": lane});
+    assert_eq!(after_a_message(&agent)["can_answer"], false);
+
+    let fallback = json!([{"provider": "copilot", "model": "gemini-4-neon"}]);
+    agent["providerFallback"] = json!({"enabled": true, "outward": fallback});
+    let status = after_a_message(&agent);
+    assert_eq!(status["can_answer"], true, "{status}");
+    assert_eq!(status["cannot_answer"], Value::Null);
+}
+
+#[test]
+fn a_lane_with_no_stored_sign_in_cannot_answer() {
+    let lane = json!({"provider": "minimax", "model": "MiniMax-M2"});
+    let agent = json!({"name": "throwaway", "outward": lane, "inner": lane});
+    let status = after_a_message(&agent);
+    assert_eq!(status["can_answer"], false, "{status}");
+    assert_eq!(status["cannot_answer"]["reason"], "sign_in");
+    assert_eq!(status["cannot_answer"]["provider"], "minimax");
 }
 
 #[test]

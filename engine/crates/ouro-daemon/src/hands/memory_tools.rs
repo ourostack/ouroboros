@@ -10,7 +10,8 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title, unkept,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
+    unfinished_ask, unkept,
 };
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -19,7 +20,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -126,11 +127,11 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
             .iter()
             .map(|item| {
                 item.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .ok_or_else(|| "`kinds` entries must be non-empty strings".to_string())
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| "`kinds` entries must be strings".to_string())
             })
+            // Some models fill every field, so a blank entry names no kind.
+            .filter(|kind| kind.as_ref().map_or(true, |kind| !kind.is_empty()))
             .collect(),
         Some(_) => Err("`kinds` must be an array of strings".into()),
     }
@@ -390,9 +391,9 @@ impl MemoryTools {
             "who the promise is to: a friend id, a handle, or a name only one friend has",
         )?)?;
         let words = optional_str(input, "words")?;
-        if let Some(words) = words {
-            self.check_words(&friend.id, words)?;
-        }
+        let quoted = words
+            .map(|words| self.check_words(&friend.id, words))
+            .transpose()?;
         let promise = match words {
             Some(words) => optional_str(input, "promise")?.unwrap_or(words),
             None => required_str(input, "promise", "what I promised, in a sentence")?,
@@ -448,8 +449,15 @@ impl MemoryTools {
             "dueAt": due,
             "keptBy": kept_by,
         });
+        let source = match quoted {
+            Some(source) => source,
+            None => self
+                .store
+                .tool_source(ctx, now_ms)
+                .map_err(|e| e.to_string())?,
+        };
         self.store
-            .put_record(KIND_OBLIGATIONS, &id, &body)
+            .transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, &id, &body, &source))
             .map_err(|e| e.to_string())?;
         self.after_write();
 
@@ -468,7 +476,7 @@ impl MemoryTools {
 
     /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
     /// is not theirs.
-    fn check_words(&self, id: &str, words: &str) -> Result<(), String> {
+    fn check_words(&self, id: &str, words: &str) -> Result<ouro_arc::Source, String> {
         let plain = |s: &str| {
             let letters = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' });
             let words = letters.collect::<String>().to_lowercase();
@@ -486,6 +494,22 @@ impl MemoryTools {
             ));
         }
         let quoted = plain(words);
+        // Known only when they were let in and the account is nobody else's: people share phones.
+        let confirmed = |payload: &Value| {
+            let p = &payload["params"];
+            let meta = &p["transport_meta"];
+            let tenant = meta["tenant_id"].as_str().or(meta["tenantId"].as_str());
+            let transport = p["transport"].as_str().unwrap_or_default();
+            let sender = p["sender_external_id"].as_str().unwrap_or_default();
+            let has = |f: &FriendRecord| {
+                (f.external_ids.iter()).any(|e| e.matches(transport, sender, tenant))
+            };
+            let shared = friends.iter().any(|f| f.id != id && has(f));
+            person
+                .filter(|p| p.admission_state.as_deref() == Some("active") && !shared && has(p))
+                .map(|p| p.id.as_str())
+        };
+        let mut source = None;
         let wrote = self.store.find_message(
             id,
             None,
@@ -495,17 +519,35 @@ impl MemoryTools {
                     ids.iter().any(|e| e.matches(transport, sender, tenant))
                 })
             },
-            |_, payload| {
+            |at, payload| {
                 let blocks = payload["params"]["content_blocks"].as_array();
                 let text: Vec<&str> = match blocks {
                     Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
                     None => payload["message"].as_str().into_iter().collect(),
                 };
-                plain(&text.join(" ")).contains(&quoted).then_some(())
+                if !plain(&text.join(" ")).contains(&quoted) {
+                    return None;
+                }
+                let here = ouro_arc::Source::inbound(payload, at, confirmed(payload));
+                // The same words somewhere else don't invalidate the quote. They do make its
+                // origin uncertain.
+                match &source {
+                    Some(newest) if !here.agrees_with(newest) => Some(ouro_arc::Source::default()),
+                    Some(_) => None,
+                    None => {
+                        source = Some(here);
+                        None
+                    }
+                }
             },
         );
-        match wrote.map_err(|e| e.to_string())? {
-            Some(()) if !quoted.trim().is_empty() => Ok(()),
+        match wrote.map_err(|e| e.to_string())?.or(source) {
+            Some(mut source) if !quoted.trim().is_empty() => {
+                if source.place != ouro_arc::Place::Unknown {
+                    source.machine = self.store.machine();
+                }
+                Ok(source)
+            }
             _ => Err(format!(
                 "no message from {name} says `{words}`; quote one of theirs exactly, or leave \
                  `words` out and track my own `promise`"
@@ -524,21 +566,11 @@ impl MemoryTools {
                 "`{id}` is not an open promise in a person's `words`, so it has no steps"
             ));
         }
-        let wanted = required_str(input, "step", "which step, as the now board words it")?;
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
-        let fits = |s: &&mut Value| left(s) && s["step"].as_str() == Some(wanted);
-        let Some(step) = steps.iter_mut().find(fits) else {
-            let open: Vec<&str> = steps
-                .iter()
-                .filter(|s| left(s))
-                .filter_map(|s| s["step"].as_str())
-                .collect();
-            return Err(format!(
-                "no step left is called `{wanted}`; left: {}",
-                open.join("; ")
-            ));
-        };
+        let number = step_number(input, &id, steps)?;
+        let step = &mut steps[number - 1];
+        let wanted = step["step"].clone();
         step["done"] = json!(bounded_text(done));
         let open = steps.iter().filter(|s| left(s)).count();
         let now = format_iso8601_utc(self.clock.now_ms());
@@ -558,7 +590,7 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
         Ok(self.redacted_json(&json!({
-            "done": wanted, "left": open, "status": body["status"], "id": id, "told": told,
+            "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
         })))
     }
 
@@ -587,7 +619,9 @@ impl MemoryTools {
                 "promise `{id}` is closed, and `link` is for open ones; `close` corrects its outcome"
             ));
         }
-        if let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
+        if !unfinished_ask(&record.body)
+            && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by)
+        {
             return self.close_promise(&json!({
                 "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
             }));
@@ -854,6 +888,62 @@ impl MemoryTools {
     }
 }
 
+/// Resolve a completion against the original list. Retrying a label after one of two
+/// identical steps was ticked must not silently finish the other one.
+fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String> {
+    let label = optional_str(input, "step")?;
+    if steps.is_empty() {
+        return Err(format!("`{id}` has no steps; use `close` with the outcome"));
+    }
+    if !input["step_number"].is_null() {
+        let n = input["step_number"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        let Some(n) = n.filter(|n| (1..=steps.len()).contains(n)) else {
+            return Err(format!(
+                "`step_number` must be an original step number for `{id}` (1 to {})",
+                steps.len()
+            ));
+        };
+        let step = &steps[n - 1];
+        if !step["done"].is_null() {
+            return Err(format!(
+                "`{id}` step #{n} is already done; see the now board for what is left"
+            ));
+        }
+        if !step["step"].is_string() || label.is_some_and(|s| step["step"] != s) {
+            return Err(format!(
+                "`step` doesn't match `{id}` step #{n}; check the now board and retry with `step_number`"
+            ));
+        }
+        return Ok(n);
+    }
+    let wanted = label.ok_or("give `step_number` from the now board or a unique `step`")?;
+    let mut matches = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s["step"] == wanted);
+    if let Some((i, step)) = matches.next() {
+        if matches.next().is_some() {
+            return Err(format!(
+                "`{wanted}` names more than one step of `{id}`; retry track_promise with `step_number` from the now board instead"
+            ));
+        }
+        if step["done"].is_null() {
+            return Ok(i + 1);
+        }
+    }
+    let open: Vec<_> = steps
+        .iter()
+        .filter(|s| s["done"].is_null())
+        .filter_map(|s| s["step"].as_str())
+        .collect();
+    Err(format!(
+        "no step left is called `{wanted}`; left: {}",
+        open.join("; ")
+    ))
+}
+
 /// The `steps` in `input`, none of them done.
 fn steps(input: &Value) -> Result<Vec<Value>, String> {
     let given = match &input["steps"] {
@@ -861,11 +951,10 @@ fn steps(input: &Value) -> Result<Vec<Value>, String> {
         Value::Array(steps) => steps,
         _ => return Err("`steps` is a list of strings".into()),
     };
-    let step = |s: &Value| {
-        let s = s.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        Some(json!({"step": bounded_text(s), "done": null}))
-    };
-    let steps = given.iter().map(step).collect::<Option<_>>();
+    let step = |s: &Value| Some(json!({"step": bounded_text(s.as_str()?.trim()), "done": null}));
+    // Some models fill every field, so a blank entry is no step.
+    let named = |s: &&Value| s.as_str().is_none_or(|s| !s.trim().is_empty());
+    let steps = given.iter().filter(named).map(step).collect::<Option<_>>();
     steps.ok_or_else(|| "each of `steps` is a few words".into())
 }
 
@@ -915,7 +1004,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. One nothing is keeping is on every turn's now board. `close` needs the true `outcome`; unless `kept`, a `note` says why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
@@ -924,8 +1013,9 @@ impl ToolExecutor for MemoryTools {
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
-                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in a few words."},
-                        "step": {"type": "string", "description": "For `step`: the step that is done, as the now board words it."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
+                        "step_number": {"type": "integer", "minimum": 1, "description": "For `step`: its original number, starting at 1, not its place among the steps left. Give the promise `id` and a `note` saying what was done."},
+                        "step": {"type": "string", "description": "For `step`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
                         "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of the one-time scheduled task that tells them."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},

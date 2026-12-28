@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest"
 
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
+import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
+import { sendDaemonCommand } from "../../../heart/daemon/socket-client"
+import { requestPrivateTurnDecision } from "../../../heart/private-runtime"
+import { drainPending, getPrivateRuntimePendingDir, hasPendingMessages } from "../../../mind/pending"
 import { createHash } from "crypto"
 import * as fs from "fs"
 import * as os from "os"
@@ -8,6 +12,11 @@ import * as path from "path"
 import { commandFailure, GITHUB_DOWNLOAD_BASE, GITHUB_RELEASES_API, installRelease, lookupLatestRelease, type ReleaseLookup, type ReleaseSourceDeps } from "../../../heart/versioning/release-sources"
 import { formatUpdateStatusLine, type SelfUpdateState } from "../../../heart/versioning/update-state"
 import type { VersionIntent } from "../../../heart/versioning/version-intent"
+
+vi.mock("../../../heart/daemon/socket-client", async importOriginal => ({
+  ...await importOriginal<typeof import("../../../heart/daemon/socket-client")>(),
+  sendDaemonCommand: vi.fn(),
+}))
 
 const NOW = Date.parse("2026-10-11T12:00:00.000Z")
 
@@ -40,7 +49,7 @@ function machine(options: {
     now: () => NOW,
     getCurrentVersion: () => current,
     readIntent: () => intent,
-    writeIntent: vi.fn((next: VersionIntent) => { intent = next }),
+    writeIntent: vi.fn((next: VersionIntent | null) => { intent = next }),
     readState: () => state,
     writeState: vi.fn((next: SelfUpdateState) => { state = next }),
     lookupLatest: vi.fn(async () => lookup(options.latest === undefined ? "0.1.0-alpha.896" : options.latest)),
@@ -48,7 +57,7 @@ function machine(options: {
     validate: vi.fn(() => ({ ok: true })),
     smokeTest: vi.fn(async () => ({ ok: true })),
     activate: vi.fn((version: string) => { current = version }),
-    isDaemonRunning: vi.fn(async () => options.daemonRunning ?? false),
+    isDaemonRunning: vi.fn(async () => options.daemonRunning ?? Boolean(options.daemonVersion)),
     runningDaemonVersion: vi.fn(async () => options.daemonVersion ?? null),
     restartDaemon: vi.fn(async () => ({ ok: true })),
     isDevMode: () => options.devMode ?? false,
@@ -58,6 +67,378 @@ function machine(options: {
 }
 
 describe("runSelfUpdate", () => {
+  it("wakes the local agent once at a day, even when each check brings a different installed release", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-updater-"))
+    try {
+      const root = path.join(homeDir, "AgentBundles", "caretaker.ouro")
+      const pending = getPrivateRuntimePendingDir("caretaker", root)
+      fs.mkdirSync(root, { recursive: true })
+      fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+      const socketPath = path.join(homeDir, "test.sock")
+      const local = createDefaultSelfUpdateDeps({ homeDir, socketPath })
+      const wake = vi.mocked(sendDaemonCommand).mockReset().mockResolvedValue({ ok: true, data: { decision: { executable: true } } })
+      const m = machine({ daemonRunning: true, daemonVersion: "0.1.0-alpha.804" })
+      const MB = 1024 * 1024
+      const day = 24 * 60 * 60 * 1000
+      let now = NOW
+      let latest = "0.1.0-alpha.896"
+      let free = 300
+      const deps: SelfUpdateDeps = {
+        ...local, ...m.deps, readState: local.readState, writeState: local.writeState,
+        now: () => now, lookupLatest: async () => lookup(latest), isInstalled: () => true,
+        memory: () => ({ availableBytes: free * MB, floorBytes: 250 * MB }), sleep: async () => {},
+      }
+      await runSelfUpdate(deps)
+      now += day - 1
+      latest = "0.1.0-alpha.917"
+      const before = await runSelfUpdate(deps)
+      expect(formatUpdateStatusLine(before.state!, { now, macUpdates: null })).not.toContain("needs attention")
+      expect(drainPending(pending)).toEqual([])
+      expect(wake).not.toHaveBeenCalled()
+      now++
+      latest = "0.1.0-alpha.918"
+      const overdue = await runSelfUpdate(deps)
+      expect(wake).toHaveBeenCalledWith(socketPath, expect.objectContaining({ kind: "private.wake", agent: "caretaker" }))
+      expect(overdue.state).toMatchObject({ deferredSince: new Date(NOW).toISOString(), notifiedAgent: "caretaker", consecutiveFailures: 0 })
+      expect(formatUpdateStatusLine(overdue.state!, { now, macUpdates: null })).toMatch(/needs attention: 0.1.0-alpha.918 waits.*ouro update 0.1.0-alpha.918/)
+      expect(drainPending(pending)).toMatchObject([{ content: expect.stringMatching(/running 0.1.0-alpha.804, waiting for 0.1.0-alpha.918.*300 MB.*ouro update 0.1.0-alpha.918/) }])
+      now += day
+      latest = "0.1.0-alpha.930"
+      await runSelfUpdate(deps)
+      expect(drainPending(pending)).toEqual([])
+      expect(wake).toHaveBeenCalledOnce()
+      free = 420
+      expect((await runSelfUpdate(deps)).outcome).toBe("updated")
+      expect(deps.readState()?.deferredSince).toBeUndefined()
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("retries only the wake after a refusal, policy denial or failed dispatch, even across a lookup outage", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-wake-"))
+    try {
+      const root = path.join(homeDir, "AgentBundles", "caretaker.ouro")
+      const pending = getPrivateRuntimePendingDir("caretaker", root)
+      fs.mkdirSync(root, { recursive: true })
+      fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+      const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "test.sock") })
+      const m = machine()
+      let now = NOW
+      const deps: SelfUpdateDeps = {
+        ...local, ...m.deps, readState: local.readState, writeState: local.writeState,
+        now: () => now, diskSpace: () => ({ freeBytes: 0, neededBytes: 1 }),
+      }
+      let dispatches = 0
+      const wake = vi.mocked(sendDaemonCommand).mockReset()
+        .mockResolvedValueOnce({ ok: false, error: "agent unavailable" })
+        .mockResolvedValueOnce({ ok: true, message: "denied", data: { decision: { executable: false } } })
+        .mockImplementation(async (_socket, command) => {
+          if (command.kind !== "private.wake") throw new Error("expected a private wake")
+          const decision = await requestPrivateTurnDecision({
+            ...command, origin: "daemon.private.wake", providerLane: "inner", reason: command.reason!,
+            triggerSource: command.triggerSource!, originRefs: command.originRefs!, budgetClass: command.budgetClass!,
+          }, {
+            ledgerPath: path.join(homeDir, "decisions.jsonl"),
+            resolveProviderLane: () => ({ lane: "inner", provider: "fake", model: "test", source: "agent.json" }),
+          })
+          if (decision.executable && ++dispatches === 1) throw new Error("dispatch failed")
+          return { ok: true, data: { decision } }
+        })
+      await runSelfUpdate(deps)
+      now += 86_400_000
+      await runSelfUpdate(deps)
+      expect(local.readState()?.noticeError).toContain("agent unavailable")
+      expect(formatUpdateStatusLine(local.readState(), { now, macUpdates: null })).toContain("note queued for caretaker, wake failed: agent unavailable; retrying the wake next pass")
+      expect(hasPendingMessages(pending)).toBe(true)
+      now++
+      await runSelfUpdate(deps)
+      expect(local.readState()?.noticeError).toContain("denied")
+      expect(drainPending(pending)).toMatchObject([{ from: "ouro-self-update", packetId: `self-update:${new Date(NOW).toISOString()}` }])
+      now++
+      await runSelfUpdate(deps)
+      expect(local.readState()?.noticeError).toContain("dispatch failed")
+      vi.mocked(deps.lookupLatest).mockResolvedValueOnce(lookup(null))
+      now++
+      await runSelfUpdate(deps)
+      expect(local.readState()?.noticeError).toBeUndefined()
+      expect(dispatches).toBe(2)
+      now++
+      await runSelfUpdate(deps)
+      expect(wake).toHaveBeenCalledTimes(4)
+      expect(drainPending(pending)).toEqual([])
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("retries a failed notice without losing the clock during a lookup outage or an install shortage", async () => {
+    const m = machine()
+    m.deps.memory = () => ({ availableBytes: 0, floorBytes: 250 * 1024 * 1024 })
+    m.deps.notifyDeferred = vi.fn(() => "caretaker").mockImplementationOnce(() => { throw new Error("no local agent") })
+    await runSelfUpdate(m.deps)
+    m.deps.now = () => NOW + 86_400_000
+    vi.mocked(m.deps.lookupLatest).mockResolvedValueOnce(lookup(null))
+    await runSelfUpdate(m.deps)
+    expect(m.deps.notifyDeferred).not.toHaveBeenCalled()
+    await runSelfUpdate(m.deps)
+    expect(formatUpdateStatusLine(m.state, { now: m.deps.now(), macUpdates: null })).toContain("agent notice failed: no local agent")
+    await runSelfUpdate(m.deps)
+    expect(m.state?.notifiedAgent).toBe("caretaker")
+    expect(m.deps.notifyDeferred).toHaveBeenLastCalledWith(expect.stringContaining("below the 250 MB floor"), new Date(NOW).toISOString())
+  })
+
+  it("lets the woken agent run the suggested retry and keeps the newer pass's result", async () => {
+    const m = machine()
+    let busy = false
+    m.deps.acquireLock = () => {
+      if (busy) return null
+      busy = true
+      return () => { busy = false }
+    }
+    m.deps.memory = () => ({ availableBytes: 1, floorBytes: 2 })
+    m.deps.notifyDeferred = () => "caretaker"
+    await runSelfUpdate(m.deps)
+    m.deps.now = () => NOW + 86_400_000
+    let retry
+    m.deps.wakeDeferred = async () => {
+      m.deps.now = () => NOW + 86_401_000
+      m.deps.memory = () => null
+      retry = await runSelfUpdate(m.deps)
+    }
+    await runSelfUpdate(m.deps)
+    expect(retry).toMatchObject({ outcome: "updated" })
+    expect(m.state?.outcome).toBe("updated")
+    expect(busy).toBe(false)
+  })
+
+  it.each(["lease refused", "turn running", "late claim"])("checks whether the worker took the note after claiming execution: %s", async phase => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-wake-timeout-"))
+    const root = path.join(homeDir, "AgentBundles", "caretaker.ouro")
+    fs.mkdirSync(root, { recursive: true })
+    fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+    const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "test.sock") })
+    const m = machine()
+    let now = NOW
+    let busy = false
+    const deps: SelfUpdateDeps = {
+      ...m.deps, readState: local.readState, writeState: local.writeState, notifyDeferred: local.notifyDeferred, wakeDeferred: local.wakeDeferred,
+      acquireLock: () => busy ? null : m.release,
+      now: () => now, diskSpace: () => ({ freeBytes: 0, neededBytes: 1 }),
+    }
+    const wake = vi.mocked(sendDaemonCommand).mockReset().mockImplementation(async (_socket, command) => {
+      if (command.kind !== "private.wake") throw new Error("expected a private wake")
+      const decision = await requestPrivateTurnDecision({
+        ...command, origin: "daemon.private.wake", providerLane: "inner", reason: command.reason!,
+        triggerSource: command.triggerSource!, originRefs: command.originRefs!, budgetClass: command.budgetClass!,
+      }, {
+        bundlesRoot: path.join(homeDir, "AgentBundles"),
+        resolveProviderLane: () => ({ lane: "inner", provider: "fake", model: "test", source: "agent.json" }),
+      })
+      const executions = path.join(root, "state", "private-runtime", "executions")
+      fs.mkdirSync(executions, { recursive: true })
+      fs.writeFileSync(path.join(executions, `${decision.receiptId}.json`), JSON.stringify({ receiptId: decision.receiptId, idempotencyKey: decision.idempotencyKey, requestFingerprint: decision.requestFingerprint }))
+      if (phase === "lease refused" && now === NOW + 86_400_000) return { ok: false, error: "lease refused" }
+      if (phase === "late claim") throw new Error("dispatch timed out")
+      expect(drainPending(getPrivateRuntimePendingDir("caretaker", root))).toHaveLength(1)
+      if (phase === "lease refused") return { ok: true, data: { decision } }
+      busy = true
+      throw new Error("dispatch timed out")
+    })
+    await runSelfUpdate(deps)
+    now += 86_400_000
+    const first = await runSelfUpdate(deps)
+    if (phase === "lease refused") expect(first.state?.noticeError).toContain("lease refused")
+    else if (phase === "late claim") {
+      expect(first.state?.noticeError).toContain("dispatch timed out")
+      expect(drainPending(getPrivateRuntimePendingDir("caretaker", root))).toHaveLength(1)
+    } else expect(first.state?.noticeWoken).toBe(true)
+    expect(local.readState()?.noticeWoken).toBeUndefined()
+    busy = false
+    now += 3_600_000
+    await runSelfUpdate(deps)
+    expect(wake).toHaveBeenCalledTimes(phase === "lease refused" ? 2 : 1)
+    expect(local.readState()?.noticeWoken).toBe(true)
+    expect(local.readState()?.noticeError).toBeUndefined()
+  })
+
+  it("carries the last known wait from older records without sending raw installer output to an agent", async () => {
+    const state: SelfUpdateState = {
+      schemaVersion: 1, lastRunAt: new Date(NOW - 86_400_000).toISOString(), currentVersion: "0.1.0-alpha.805",
+      outcome: "deferred", failedVersions: [], consecutiveFailures: 0,
+    }
+    const m = machine({ state })
+    m.deps.notifyDeferred = vi.fn(() => "caretaker")
+    vi.mocked(m.deps.install).mockRejectedValue(new Error("npm: mirror.example.test"))
+    await runSelfUpdate(m.deps)
+    expect(m.deps.notifyDeferred).toHaveBeenCalledWith(expect.stringContaining("installation failed; see `ouro status`"), state.lastRunAt)
+    expect(m.deps.notifyDeferred).not.toHaveBeenCalledWith(expect.stringContaining("mirror.example.test"), expect.anything())
+    const unserved = machine({ state })
+    unserved.deps.notifyDeferred = vi.fn(() => "caretaker")
+    vi.mocked(unserved.deps.install).mockRejectedValue(new Error("npm error code ETARGET"))
+    await runSelfUpdate(unserved.deps)
+    expect(unserved.deps.notifyDeferred).toHaveBeenCalledWith(expect.stringMatching(/release not served yet.*ouro self-update/), state.lastRunAt)
+    const recovered = machine({ state: { ...state, outcome: "current" } })
+    vi.mocked(recovered.deps.install).mockRejectedValue(new Error("install failed"))
+    await runSelfUpdate(recovered.deps)
+    expect(recovered.state?.deferredSince).toBe(new Date(NOW).toISOString())
+  })
+
+  it("uses the smaller budget only for a direct restart, checks again after smoke, and never spends the floor", async () => {
+    const MB = 1024 * 1024
+    const m = machine({ daemonRunning: true })
+    let free = 329
+    m.deps.memory = () => ({ availableBytes: free * MB, floorBytes: 250 * MB })
+    m.deps.directRestart = true
+    m.deps.isInstalled = () => true
+    m.deps.sleep = async () => {}
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+    expect(m.deps.smokeTest).not.toHaveBeenCalled()
+    free = 333
+    vi.mocked(m.deps.smokeTest).mockImplementationOnce(async () => { free = 249; return { ok: true } })
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+    expect(m.deps.activate).not.toHaveBeenCalled()
+    expect(m.deps.restartDaemon).not.toHaveBeenCalled()
+    free = 333
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("updated")
+    expect(m.deps.restartDaemon).toHaveBeenCalledWith("0.1.0-alpha.896")
+  })
+
+  it("never bypasses the restart guard to finish an interrupted activation", async () => {
+    const m = machine({ latest: "0.1.0-alpha.805", daemonRunning: true, daemonVersion: "0.1.0-alpha.804" })
+    m.deps.memory = () => ({ availableBytes: 1, floorBytes: 250 * 1024 * 1024 })
+    m.deps.sleep = async () => {}
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+    expect(m.deps.restartDaemon).not.toHaveBeenCalled()
+  })
+
+  it("selects an exact installed update under the same lock and checks, with no lookup, download or downgrade", async () => {
+    const m = machine({ daemonRunning: true, daemonVersion: "0.1.0-alpha.806" })
+    const target = "0.1.0-alpha.900"
+    m.deps.isInstalled = version => version !== "0.1.0-alpha.999"
+    expect((await runSelfUpdate(m.deps, "0.1.0-alpha.999")).summary).toContain("ouro version")
+    expect((await runSelfUpdate(m.deps, "0.1.0-alpha.805")).summary).toContain("ouro rollback")
+    expect(m.deps.writeIntent).not.toHaveBeenCalled()
+    vi.mocked(m.deps.runningDaemonVersion).mockResolvedValueOnce("unknown")
+    m.deps.pruneAfterUpdate = vi.fn()
+    expect((await runSelfUpdate(m.deps, target)).outcome).toBe("updated")
+    expect(m.deps.lookupLatest).not.toHaveBeenCalled()
+    expect(m.deps.install).not.toHaveBeenCalled()
+    expect(m.deps.smokeTest).toHaveBeenCalledWith(target)
+    expect(m.deps.restartDaemon).toHaveBeenCalledWith(target)
+    expect(m.intent).toMatchObject({ mode: "latest", targetVersion: target })
+    expect(m.current).toBe(target)
+    expect(m.deps.pruneAfterUpdate).toHaveBeenCalledOnce()
+    await runSelfUpdate(m.deps, target)
+    expect(m.deps.activate).toHaveBeenCalledOnce()
+    expect((await runSelfUpdate(machine({ locked: true }).deps, target)).outcome).toBe("busy")
+  })
+
+  it("restores a working daemon, not the failing target, when the link was already ahead", async () => {
+    const m = machine({ daemonRunning: true, daemonVersion: "0.1.0-alpha.804" })
+    m.deps.isInstalled = () => true
+    m.deps.memory = () => ({ availableBytes: 450 * 1024 * 1024, floorBytes: 250 * 1024 * 1024 })
+    m.deps.pruneWaiting = vi.fn()
+    vi.mocked(m.deps.restartDaemon).mockResolvedValueOnce({ ok: false })
+    const result = await runSelfUpdate(m.deps, "0.1.0-alpha.805")
+    expect(result.outcome).toBe("rolled-back")
+    expect(m.current).toBe("0.1.0-alpha.804")
+    expect(m.intent?.targetVersion).toBe(m.current)
+    expect(m.deps.pruneWaiting).not.toHaveBeenCalled()
+    const stopped = machine()
+    stopped.deps.isInstalled = () => true
+    expect((await runSelfUpdate(stopped.deps, "0.1.0-alpha.805")).outcome).toBe("updated")
+    expect(stopped.deps.restartDaemon).not.toHaveBeenCalled()
+  })
+
+  it("leaves no failed switch for the launcher to replay after an activation error", async () => {
+    const intent: VersionIntent = { schemaVersion: 1, mode: "pinned", targetVersion: "0.1.0-alpha.805" }
+    const m = machine({ intent, devMode: true })
+    m.deps.isInstalled = () => true
+    vi.mocked(m.deps.activate).mockImplementation(() => { throw new Error("no room") })
+    await expect(runSelfUpdate(m.deps, "0.1.0-alpha.896")).rejects.toThrow("no room")
+    expect(m.intent).toEqual(intent)
+    const unpinned = machine()
+    unpinned.deps.activate = m.deps.activate
+    await expect(runSelfUpdate(unpinned.deps)).rejects.toThrow("no room")
+    expect(unpinned.intent).toBeNull()
+    const first = machine({ current: null })
+    first.deps.activate = m.deps.activate
+    await expect(runSelfUpdate(first.deps)).rejects.toThrow("no room")
+    expect(first.intent).toBeNull()
+    expect(first.deps.restartDaemon).not.toHaveBeenCalled()
+  })
+
+  it("does not undo a stop during smoke or while waiting to finish an interrupted activation", async () => {
+    const m = machine({ daemonRunning: true })
+    vi.mocked(m.deps.smokeTest).mockImplementation(async () => {
+      vi.mocked(m.deps.isDaemonRunning).mockResolvedValue(false)
+      return { ok: true }
+    })
+    expect((await runSelfUpdate(m.deps)).summary).toContain("left stopped")
+    expect(m.deps.restartDaemon).not.toHaveBeenCalled()
+    const interrupted = machine({ latest: "0.1.0-alpha.805", daemonVersion: "0.1.0-alpha.804", daemonRunning: false })
+    expect((await runSelfUpdate(interrupted.deps)).summary).toContain("left alone")
+    expect(interrupted.deps.restartDaemon).not.toHaveBeenCalled()
+  })
+
+  it("doesn't spend the floor on a stopped daemon's smoke check", async () => {
+    const MB = 1024 * 1024
+    const m = machine({ daemonRunning: false })
+    let free = 95
+    m.deps.directRestart = true
+    m.deps.memory = () => ({ availableBytes: free * MB, floorBytes: 250 * MB })
+    m.deps.isInstalled = () => true
+    m.deps.sleep = async () => {}
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+    expect(m.deps.smokeTest).not.toHaveBeenCalled()
+  })
+
+  it("waits for room, then puts the old version back after a failed update even when memory stays low", async () => {
+    const MB = 1024 * 1024
+    const m = machine({ daemonRunning: true })
+    let free = 400
+    m.deps.memory = () => ({ availableBytes: free * MB, floorBytes: 250 * MB })
+    m.deps.sleep = vi.fn(async () => {})
+    vi.mocked(m.deps.restartDaemon).mockImplementationOnce(async () => { free = 190; return { ok: false } })
+    const failed = await runSelfUpdate(m.deps)
+    // No later pass starts a stopped daemon, so giving up here would leave the device without its agent.
+    expect(m.deps.sleep).toHaveBeenCalled()
+    expect(m.deps.restartDaemon).toHaveBeenLastCalledWith("0.1.0-alpha.805")
+    expect(failed.outcome).toBe("rolled-back")
+  })
+
+  it("says to run a named update again when a person's pin holds the hourly passes", async () => {
+    const m = machine({ daemonRunning: true, intent: { schemaVersion: 1, mode: "pinned", targetVersion: "0.1.0-alpha.805", pinnedAt: new Date(NOW).toISOString() } })
+    m.deps.isInstalled = () => true
+    m.deps.memory = () => ({ availableBytes: 0, floorBytes: 250 * 1024 * 1024 })
+    m.deps.sleep = async () => {}
+    expect((await runSelfUpdate(m.deps, "0.1.0-alpha.896")).summary).toContain("pinned, so run it again")
+    expect(m.intent?.mode).toBe("pinned")
+  })
+
+  it("keeps both the daemon's and the launcher's releases during a long wait with two-version retention", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-retain-"))
+    try {
+      const cli = path.join(homeDir, ".ouro-cli")
+      const versions = path.join(cli, "versions")
+      const [live, recorded, linked, oldWait, waiting] = ["801", "802", "803", "804", "805"].map(n => `0.1.0-alpha.${n}`)
+      for (const v of [live, recorded, linked, oldWait, waiting]) fs.mkdirSync(path.join(versions, v), { recursive: true })
+      fs.symlinkSync(path.join(versions, linked), path.join(cli, "CurrentVersion"))
+      fs.writeFileSync(path.join(cli, "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 0, minMemAvailableMb: 250 }))
+      const m = machine({ current: linked, latest: waiting, daemonVersion: live, intent: { schemaVersion: 1, mode: "latest", targetVersion: recorded } })
+      m.deps.memory = () => ({ availableBytes: 0, floorBytes: 250 * 1024 * 1024 })
+      m.deps.isInstalled = () => true
+      m.deps.sleep = async () => {}
+      m.deps.pruneWaiting = createDefaultSelfUpdateDeps({ homeDir }).pruneWaiting
+      const result = await runSelfUpdate(m.deps)
+      expect(result.outcome).toBe("deferred")
+      expect(fs.readdirSync(versions).sort()).toEqual([live, recorded, linked, waiting])
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
   it("updates a machine with a stopped daemon and leaves the daemon stopped", async () => {
     const m = machine({ intent: { schemaVersion: 1, mode: "latest", targetVersion: "0.1.0-alpha.805" } })
 
@@ -377,7 +758,7 @@ describe("runSelfUpdate", () => {
     expect((await runSelfUpdate(unknown.deps)).outcome).toBe("updated")
   })
 
-  it("when an install would not fit, removes all but current and previous, then checks again", async () => {
+  it("rechecks disk after each round of pruning and stops when the install fits", async () => {
     const tight = machine()
     let free = 150
     tight.deps.diskSpace = () => ({ freeBytes: free * 1024 * 1024, neededBytes: 287 * 1024 * 1024 })
@@ -390,20 +771,65 @@ describe("runSelfUpdate", () => {
     stillTight.deps.reclaimDisk = vi.fn()
     const result = await runSelfUpdate(stillTight.deps)
     expect(result.outcome).toBe("install-failed")
-    expect(stillTight.deps.reclaimDisk).toHaveBeenCalledTimes(1)
+    expect(stillTight.deps.reclaimDisk).toHaveBeenCalledTimes(2)
     expect(stillTight.deps.install).not.toHaveBeenCalled()
+
+    const noCurrent = machine({ current: null })
+    noCurrent.deps.diskSpace = stillTight.deps.diskSpace
+    noCurrent.deps.reclaimDisk = vi.fn()
+    expect((await runSelfUpdate(noCurrent.deps)).outcome).toBe("install-failed")
+    expect(noCurrent.deps.reclaimDisk).toHaveBeenCalledOnce()
 
     const unmeasurable = machine()
     let measured = false
     unmeasurable.deps.diskSpace = () => measured ? null : { freeBytes: 150 * 1024 * 1024, neededBytes: 287 * 1024 * 1024 }
     unmeasurable.deps.reclaimDisk = vi.fn(() => { measured = true })
     expect((await runSelfUpdate(unmeasurable.deps)).outcome).toBe("updated")
+    expect(unmeasurable.deps.reclaimDisk).toHaveBeenCalledOnce()
 
     const roomy = machine()
     roomy.deps.diskSpace = () => ({ freeBytes: 600 * 1024 * 1024, neededBytes: 287 * 1024 * 1024 })
     roomy.deps.reclaimDisk = vi.fn()
     await runSelfUpdate(roomy.deps)
     expect(roomy.deps.reclaimDisk).not.toHaveBeenCalled()
+  })
+
+  it.each(["daemon", "intent", "missing current", "unknown daemon", "silent daemon"])("protects the previous release under disk pressure: %s", async reason => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-protected-"))
+    try {
+      const cli = path.join(homeDir, ".ouro-cli")
+      const previous = "0.1.0-alpha.804"
+      const current = "0.1.0-alpha.805"
+      const versions = path.join(cli, "versions")
+      fs.mkdirSync(path.join(versions, previous), { recursive: true })
+      if (reason !== "missing current") fs.mkdirSync(path.join(versions, current))
+      fs.symlinkSync(path.join(versions, current), path.join(cli, "CurrentVersion"))
+      fs.symlinkSync(path.join(versions, previous), path.join(cli, "previous"))
+      const socketPath = path.join(homeDir, "test.sock")
+      if (reason === "silent daemon") fs.writeFileSync(socketPath, "")
+      const local = createDefaultSelfUpdateDeps({ homeDir, socketPath })
+      const m = machine({
+        current, daemonVersion: reason === "daemon" ? previous : reason === "unknown daemon" ? "unknown" : null,
+        intent: reason === "intent" ? { schemaVersion: 1, mode: "latest", targetVersion: previous } : null,
+      })
+      m.deps.diskSpace = withNpm => ({ freeBytes: 170, neededBytes: withNpm ? 220 : 160 })
+      m.deps.install = async (_version, _found, beforeNpm) => { beforeNpm(); return "npmjs" }
+      const deps = { ...local, ...m.deps }
+      expect((await runSelfUpdate(deps)).outcome).toBe("install-failed")
+      expect(fs.existsSync(path.join(versions, previous))).toBe(true)
+      if (reason === "silent daemon" || reason === "unknown daemon") {
+        fs.mkdirSync(path.join(versions, "0.1.0-alpha.896"))
+        fs.writeFileSync(path.join(cli, "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 64, minMemAvailableMb: 250 }))
+        deps.isInstalled = () => true
+        deps.directRestart = true
+        deps.memory = () => ({ availableBytes: 0, floorBytes: 1 })
+        deps.sleep = async () => {}
+        expect((await runSelfUpdate(deps)).outcome).toBe("deferred")
+        expect(fs.existsSync(path.join(versions, previous))).toBe(true)
+      }
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
   })
 
   it("stops before installing while MemAvailable is below the floor, and installs at or above it", async () => {
@@ -446,7 +872,7 @@ describe("runSelfUpdate", () => {
     m.deps.sleep = async () => undefined
     m.deps.pruneWaiting = vi.fn()
     expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
-    expect(m.deps.pruneWaiting).toHaveBeenCalledWith("0.1.0-alpha.896")
+    expect(m.deps.pruneWaiting).toHaveBeenCalledWith("0.1.0-alpha.896", [])
   })
 
   it("restarts a running daemon only once MemAvailable clears the floor plus the restart's headroom", async () => {
@@ -467,7 +893,7 @@ describe("runSelfUpdate", () => {
     stays.deps.sleep = vi.fn(async () => undefined)
     const deferred = await runSelfUpdate(stays.deps)
     expect(deferred.outcome).toBe("deferred")
-    expect(deferred.summary).toBe("0.1.0-alpha.896 is installed, but MemAvailable stayed at 300 MB, under the 250 MB floor plus 128 MB for the restart; staying on 0.1.0-alpha.805 and trying again next pass")
+    expect(deferred.summary).toBe("0.1.0-alpha.896 is installed but waits for memory: 300 MB available; need 250 MB free plus 128 MB for the switch. Trying again next pass")
     expect(stays.deps.sleep).toHaveBeenCalledTimes(18)
     expect(stays.deps.activate).not.toHaveBeenCalled()
     expect(stays.deps.restartDaemon).not.toHaveBeenCalled()

@@ -420,6 +420,15 @@ impl SubagentTools {
         };
         let allowed = match a.get("allowed_tools") {
             None | Some(Value::Null) => self.read_tools(),
+            // Some models fill every field, so a list of blanks names no tools.
+            Some(Value::Array(names))
+                if !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|n| n.as_str().is_some_and(|n| n.trim().is_empty())) =>
+            {
+                self.read_tools()
+            }
             Some(Value::Array(names)) => {
                 let Some(names) = names
                     .iter()
@@ -447,6 +456,7 @@ impl SubagentTools {
             sandbox_profile: a
                 .get("sandbox_profile")
                 .and_then(Value::as_str)
+                .filter(|profile| !profile.trim().is_empty())
                 .unwrap_or("inherit")
                 .to_string(),
         };
@@ -483,8 +493,8 @@ impl SubagentTools {
             let state = self.spawner.wait_timeout(handle, left.min(WAIT_SLICE));
             let interrupted = if cancel.is_cancelled() {
                 Some("your turn was cancelled")
-            } else if cancel.has_steering() {
-                Some("new guidance from the user arrived")
+            } else if cancel.has_unread() {
+                Some("new guidance arrived")
             } else {
                 None
             };
@@ -542,7 +552,7 @@ impl ToolExecutor for SubagentTools {
         ));
         all.push(ToolDescriptor::new(
             "subagent_wait",
-            "Wait for a child agent to finish and return its result: status, summary, and the ids of the tool calls that back it. Blocks for up to timeout_ms (default 300000, at most 600000), and returns early if your turn is cancelled or new guidance from the user arrives. If the child is still running when the wait ends, it says so and you can wait again.",
+            "Wait for a child agent to finish and return its result: status, summary, and the ids of the tool calls that back it. Blocks for up to timeout_ms (default 300000, at most 600000), and returns early if your turn is cancelled or new guidance arrives. If the child is still running when the wait ends, it says so and you can wait again.",
             json!({
                 "type": "object",
                 "required": ["id"],

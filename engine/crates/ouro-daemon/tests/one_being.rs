@@ -344,7 +344,7 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     for (session, input) in [
-        ("react", json!({"react":"   "})),
+        ("react", json!({"react":7})),
         ("other", json!({"reason":"ok", "conversation_id":"another"})),
     ] {
         let req = TurnRequest::new(session, &format!("/tool rest {input}"));
@@ -359,6 +359,11 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
                 .is_none()
         );
     }
+    // Some models fill every field: blank ones ask for no tapback.
+    let blank = json!({"reason":"ok", "react":" ", "react_to":""});
+    let filled = TurnRequest::new("filled", &format!("/tool rest {blank}"));
+    let report = d.run_turn(&filled, &SyntheticModel).unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text), "{}", report.text);
     // A reason is welcome, not required.
     let bare = d
         .run_turn(&TurnRequest::new("bare", "/tool rest {}"), &SyntheticModel)
@@ -896,7 +901,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     let words = "book the boat, then tell Sam";
     let open = |friend: &str, words: &str| {
         track(json!({"action": "open", "friend": friend, "words": words,
-                     "steps": ["book the boat", "tell Sam"]}))
+                     "steps": ["book the boat", " ", "tell Sam"]}))
     };
     // Only their own words count: not a paraphrase, part of a word, someone else's message,
     // nothing at all, or an agent's.
@@ -913,7 +918,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     for (input, why) in [
         (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
         (json!({"words": words, "steps": "a"}), "a list of strings"),
-        (json!({"words": words, "steps": [" "]}), "a few words"),
+        (json!({"words": words, "steps": [7]}), "a few words"),
     ] {
         let mut input = input;
         input["action"] = json!("open");
@@ -1206,12 +1211,16 @@ fn idle_cards_are_oldest_first_with_one_count_for_the_rest() {
     );
     for slug in ["held", "page-5"] {
         let ask = json!({"status": "asked", "words": "draw it", "keptBy": format!("site/{slug}"),
+            "steps": [{"step": "draw"}],
             "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
         arc.put_record(ouro_arc::KIND_OBLIGATIONS, slug, &ask)
             .unwrap();
     }
     let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-    assert!(seen.contains("on site/held [held]"), "{seen}");
+    assert!(
+        seen.contains("paused; left: #1 draw; on site/held [held]"),
+        "{seen}"
+    );
     assert_eq!(seen.matches("site/held").count(), 1, "{seen}");
     assert_eq!(seen.matches("site/page-5").count(), 2, "{seen}");
     assert!(
@@ -1345,7 +1354,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     assert!(
-        seen.contains("0 done, left: finish; on site/film [film]"),
+        seen.contains("0 done, nobody linked: #1 finish; on site/film [film]"),
         "{seen}"
     );
     let line = format!(
@@ -1430,20 +1439,321 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     let (model, started, release) = drafting();
     std::thread::scope(|s| {
         let turn = s.spawn(|| {
-            d.run_turn(
-                &TurnRequest::new("props", "Card site/launch: make the props."),
-                &model,
-            )
+            let mut req = TurnRequest::new(
+                "props",
+                "Card site/launch: make the props.\nPromise-Step: launch#1",
+            );
+            req.trust = Trust::Family;
+            d.run_turn(&req, &model)
         });
-        started.recv().unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        // A request journaled behind the same session lock hasn't started.
+        let payload =
+            json!({"session":"props", "trust":"family", "message":"Promise-Step: film#1"});
+        let queued = InboundEvent {
+            transport: "cli",
+            idempotency_key: "queued",
+            payload: &payload,
+        };
+        arc.record_inbound(&queued, clock.now_ms()).unwrap();
+        arc.begin_turn("queued", 3, clock.now_ms()).unwrap();
         let seen = board(Trust::Family);
+        arc.complete_turn("queued").unwrap();
         release.send(()).unwrap();
         turn.join().unwrap().unwrap();
+        let own = turn_context(&model.seen.lock().unwrap()[0]);
+        println!("WORKER\n{own}\nOBSERVER\n{seen}");
+        assert!(
+            own.contains("session props: #1 finish; on site/launch [launch]"),
+            "{own}"
+        );
         assert!(
             seen.contains("- on site/launch (props is running"),
             "{seen}"
         );
+        assert!(
+            seen.contains("session props: #1 finish; on site/launch [launch]"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("nobody linked: #1 finish; on site/film [film]"),
+            "{seen}"
+        );
     });
+    assert!(board(Trust::Family).contains("nobody linked: #1 finish; on site/launch [launch]"));
+}
+
+/// A person should not have to ask which part of their request fell through.
+#[test]
+fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "desk/show/open-day/task.md",
+        "---\nstatus: processing\n---\n",
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    for (id, words, steps) in [
+        (
+            "prints",
+            "Check the front and back proofs",
+            ["check proof", "check proof"],
+        ),
+        (
+            "doors",
+            "Check the poster proof and book the hall",
+            ["check proof", "book the hall"],
+        ),
+    ] {
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|s| json!({"step": s, "done": null}))
+            .collect();
+        let ask = json!({"status": "asked", "words": words, "keptBy": "show/open-day",
+            "steps": steps, "createdAt": "2026-12-20T10:00:00Z",
+            "origin": {"friendId": "friend-owner"}});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, id, &ask)
+            .unwrap();
+    }
+    let watch = json!({"id": "back", "title": "Monitor print", "schedule": "once",
+        "prompt": "Check the back proof on show/open-day.\nPromise-Step: prints#2",
+        "enabled": true, "one_shot": true, "status": ouro_arc::TASK_WATCHING});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "back", &watch)
+        .unwrap();
+    let monitor = json!({"job_id": "print", "command": "wait", "cwd": "/", "wake_on": "exit",
+        "expires_at_ms": T1430 + MIN, "max_wakes": 1});
+    arc.put_record(ouro_arc::KIND_JOB_MONITORS, "back", &monitor)
+        .unwrap();
+    let task = json!({"id": "lights", "title": "Check the lights", "schedule": "once",
+        "prompt": "Read show/open-day. Don't do Promise-Step: doors#1\nPromise-Step: doors#20",
+        "enabled": true, "one_shot": true, "status": "running"});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "lights", &task)
+        .unwrap();
+    let board =
+        |session| turn_context(&asked(&d, session, Trust::Family, "What still needs doing?")[0]);
+    let restricted = || {
+        let mut req = TurnRequest::new("imessage:chat-owner", "hi");
+        req.friend_id = Some("friend-owner".into());
+        req.transport = Some("imessage".into());
+        req.trust = Trust::Friend;
+        let model = Recording(Mutex::default());
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let first = board("cli:reader");
+    let direct = restricted();
+    clock.advance(MIN);
+    let expired = board("cli:later");
+    println!("FIRST\n{first}\nDIRECT\n{direct}\nEXPIRED\n{expired}");
+    let finish = |fields: serde_json::Value| {
+        let mut input = json!({"action": "step", "id": "prints", "note": "Back approved"});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        call(&d, "finisher", "track_promise", input)
+    };
+    let ambiguous = finish(json!({"step":"check proof"}));
+    let left = arc
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "prints")
+        .unwrap()
+        .unwrap();
+    println!("LABEL ONLY\n{ambiguous}\n{}", left.body["steps"]);
+    assert!(
+        first.contains("nobody linked: #1 check proof; watch back: #2 check proof"),
+        "{first}"
+    );
+    assert!(
+        first.contains("nobody linked: #1 check proof; #2 book the hall"),
+        "{first}"
+    );
+    assert!(
+        first.contains("track_promise") && first.contains("step_number"),
+        "{first}"
+    );
+    assert!(first.contains("Check the lights is running"), "{first}");
+    assert!(
+        direct.contains("left: check proof; check proof"),
+        "{direct}"
+    );
+    assert!(
+        !direct.contains("Promise-Step")
+            && !direct.contains("watch back")
+            && !direct.contains("nobody linked"),
+        "{direct}"
+    );
+    assert!(
+        expired
+            .contains("nobody linked: #1 check proof; #2 check proof; on show/open-day [prints]"),
+        "{expired}"
+    );
+    assert!(!expired.contains("watch back"), "{expired}");
+    assert!(
+        ambiguous.as_str().unwrap().contains("step_number"),
+        "{ambiguous}"
+    );
+    assert!(
+        left.body["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["done"].is_null())
+    );
+    for invalid in [
+        json!({"step_number": 0}),
+        json!({"step_number": 3}),
+        json!({"step_number": 2, "step": "book the hall"}),
+    ] {
+        assert!(finish(invalid).is_string());
+    }
+    let proof = first
+        .lines()
+        .find(|line| line.contains("watch back:"))
+        .unwrap();
+    let (text, id) = proof.rsplit_once(" [").unwrap();
+    let number: usize = text
+        .rsplit_once('#')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let tick = finish(json!({"id":id.trim_end_matches(']'), "step_number":number}));
+    let after = board("cli:after");
+    println!("FINISHED\n{tick}\nAFTER\n{after}");
+    assert_eq!(tick["step_number"], 2);
+    assert_eq!(tick["left"], 1);
+    assert!(
+        after.contains("1 done, nobody linked: #1 check proof; on show/open-day [prints]"),
+        "{after}"
+    );
+    assert!(finish(json!({"step_number":2})).is_string());
+    assert!(finish(json!({"step":"check proof"})).is_string());
+    assert_eq!(finish(json!({"step_number":1}))["status"], "kept");
+}
+
+#[test]
+fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let words = "Send the menu and order lunch";
+    inbound(&d, "lunch", OWNER_CHAT, OWNER, None, words);
+    let track = |input| call(&d, "planner", "track_promise", input);
+    let opened = track(
+        json!({"action":"open", "friend":"Pat", "words":words, "steps":["send menu","order lunch"]}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let board = || {
+        clock.advance(1);
+        turn_context(&asked(&d, "cli:reader", Trust::Family, "hi")[0])
+    };
+    let task = json!({"id":"menu", "title":"Send menu", "prompt":format!("Send menu.\nPromise-Step: {id}#1"),
+        "schedule":"once", "one_shot":true, "enabled":true, "status":"active", "next_run_ms":T1430+MIN,
+        "target_sense":"imessage", "target_conversation_id":OWNER_CHAT});
+    let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+    arc.put_record(kind, "menu", &task).unwrap();
+    assert!(board().contains(
+        "nobody linked: #2 order lunch; task menu: #1 send menu; no card or task for the whole ask"
+    ));
+    let link = || track(json!({"action":"link","id":id,"kept_by":"menu"}));
+    assert_eq!(link()["linked"], id);
+    let update = |enabled, status: &str| {
+        let mut row = arc.get_record(kind, "menu").unwrap().unwrap();
+        row.body["enabled"] = json!(enabled);
+        row.body["status"] = json!(status);
+        arc.cas_update(kind, "menu", row.generation, &row.body)
+            .unwrap();
+    };
+    update(false, "active");
+    assert!(board().contains("paused; left: #1 send menu; #2 order lunch"));
+    update(false, "completed");
+    ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
+    assert_eq!(link()["linked"], id);
+    let delivered = board();
+    assert!(
+        delivered
+            .contains("nobody linked: #1 send menu; #2 order lunch; scheduled task menu delivered"),
+        "{delivered}"
+    );
+    let mut direct = TurnRequest::new("imessage:chat-owner", "hi");
+    direct.friend_id = Some("friend-owner".into());
+    direct.transport = Some("imessage".into());
+    direct.trust = Trust::Friend;
+    let model = Recording(Mutex::default());
+    d.run_turn(&direct, &model).unwrap();
+    let personal = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(
+        personal.contains("left: send menu; order lunch; on menu")
+            && !personal.contains("delivered"),
+        "{personal}"
+    );
+    let first = track(json!({"action":"step", "id":id, "step_number":1, "note":"Menu sent"}));
+    assert_eq!(first["left"], 1);
+    assert!(board().contains("1 done, nobody linked: #2 order lunch"));
+    arc.put_record(ouro_arc::KIND_JOB_MONITORS, "broken", &json!({}))
+        .unwrap();
+    let unknown = board();
+    assert!(
+        unknown.contains("coverage unknown: #2 order lunch") && !unknown.contains("nobody linked"),
+        "{unknown}"
+    );
+}
+
+#[test]
+fn a_busy_board_keeps_every_gap_on_its_asks_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "desk/show/open-day/task.md",
+        "---\nstatus: processing\n---\n",
+    );
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let arc = d.arc_store().unwrap();
+    let mut prompt = String::from("Read show/open-day.");
+    for n in 1..=24 {
+        let ask = json!({"status": "asked", "words": format!("Prepare room {n}"), "keptBy": "show/open-day",
+            "steps": [{"step":"paint"}, {"step":"clean"}, {"step":"inspect"}],
+            "createdAt": "2026-12-20T10:00:00Z", "origin": {"friendId": "friend-owner"}});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, &format!("room-{n}"), &ask)
+            .unwrap();
+        prompt.push_str(&format!(
+            "\nPromise-Step: room-{n}#1\nPromise-Step: room-{n}#3"
+        ));
+    }
+    let task = json!({"id":"crew", "title":"Painting and inspection", "prompt":prompt,
+        "schedule":"once", "enabled":true, "one_shot":true, "status":"active", "next_run_ms":T1430+MIN});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &task)
+        .unwrap();
+    let seen = turn_context(&asked(&d, "cli:reader", Trust::Family, "hi")[0]);
+    println!("BUSY\n{seen}");
+    assert_eq!(
+        seen.matches("nobody linked: #2 clean").count(),
+        24,
+        "{seen}"
+    );
+    assert_eq!(
+        seen.matches("task crew: #1 paint; #3 inspect").count(),
+        24,
+        "{seen}"
+    );
+    // One line per ask, one for their card and a shared hint, not a line per step.
+    let now = seen.split_once("now (your other sessions").unwrap().1;
+    assert_eq!(
+        now.lines().filter(|l| l.starts_with("- ")).count(),
+        26,
+        "{seen}"
+    );
 }
 
 /// The group's model: says when the turn has started, then drafts (calls a tool) only once
@@ -1540,9 +1850,9 @@ fn the_owner_holds_a_groups_reply_from_their_own_chat() {
     assert!(results.contains("steered"), "{results}");
     let next_step = serde_json::to_string(&drafting.seen.lock().unwrap()[1].messages).unwrap();
     assert!(
-        next_step.contains(&format!(
-            "[from your own session imessage:{OWNER_CHAT} at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
-        )),
+        next_step.contains(
+            "[from your own session elsewhere at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
+        ) && !next_step.contains(OWNER_CHAT),
         "{next_step}"
     );
 }
@@ -1679,6 +1989,82 @@ fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serd
         })
         .unwrap();
     serde_json::from_str(&content).unwrap_or(serde_json::Value::String(content))
+}
+
+#[test]
+fn an_interrupted_imessage_warns_both_peek_and_the_next_turn_without_a_reconnect() {
+    use ouro_daemon::build_sense_host;
+    use ouro_mind::LaneName;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let key = "tool:send_message:trip:call:map";
+    let text = "Meet at the west gate.";
+    let before = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&before, "ask", GROUP, SAM, Some("Book club"), "Where?");
+    clock.advance(MIN);
+    let payload = json!({
+        "nonce": "", "seq": 0, "idempotency_key": key, "kind": "message",
+        "transport": "imessage", "conversation_id": GROUP, "text": text, "attachments": []
+    });
+    let digest = Sha256::digest(ouro_sense_sdk::canonical_json(&payload));
+    before
+        .arc_store()
+        .unwrap()
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: &format!("{digest:x}"),
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload,
+            None,
+            clock.now_ms(),
+        )
+        .unwrap();
+    drop(before);
+
+    // The interrupted call resumes before the sense has come back.
+    clock.advance(11 * MIN);
+    let d = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let host = build_sense_host(
+        d.clone(),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    assert!(
+        host.wait_for_imessage_recovery(key, &CancelToken::new())
+            .unwrap()
+    );
+    d.attach_sense_host(host.clone());
+    let chat = format!("imessage:{GROUP}");
+    let peek = call(&d, "cli", "peek_session", json!({"session": chat}));
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(&chat, "Which gate?");
+    req.transport = Some("imessage".into());
+    req.trust = Trust::Family;
+    d.run_turn(&req, &model).unwrap();
+    let shown = turn_context(&model.0.lock().unwrap()[0]);
+    eprintln!("peek_session: {peek}\nnext turn: {shown}");
+    assert_eq!(peek["newest_first"][0]["kind"], "unconfirmed", "{peek}");
+    let warning = peek["newest_first"][0]["text"].as_str().unwrap();
+    assert!(warning.contains(text) && shown.contains(warning), "{shown}");
+    assert!(shown.contains("Do not resend") && !shown.contains(key));
+    assert!(
+        host.store()
+            .get_side_effect(key)
+            .unwrap()
+            .unwrap()
+            .receipt
+            .is_none()
+    );
+    host.shutdown();
 }
 
 #[test]
@@ -2304,7 +2690,7 @@ fn a_new_peer_address_keeps_prior_history_but_not_a_refused_turn() {
     write(&root, "friends/friend-peer.json", &peer.to_string());
     for visible in [
         d.read_conversation(&session).unwrap().to_string(),
-        ouro_daemon::recent_exchange::recent_exchange(&d, &session, T1430),
+        ouro_daemon::recent_exchange::recent_exchange(&d, &session, Trust::Own, T1430),
     ] {
         assert!(visible.contains("earlier answer"), "{visible}");
         assert!(!visible.contains("PRIVATE_"), "{visible}");
@@ -2358,7 +2744,8 @@ fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
             .iter()
             .any(|m| m["id"] == note["id"] && m["kind"] == "steer_delivered")
     );
-    let recent = ouro_daemon::recent_exchange::recent_exchange(&d, session, d.clock().now_ms());
+    let recent =
+        ouro_daemon::recent_exchange::recent_exchange(&d, session, Trust::Own, d.clock().now_ms());
     for visible in [peek.to_string(), recent] {
         assert!(visible.contains("keep this"), "{visible}");
         assert!(
@@ -2518,7 +2905,7 @@ fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
             .unwrap();
         let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
         assert_eq!(sent.matches("I already sent the joint text").count(), 1);
-        assert!(sent.contains("[from your own session imessage:chat-owner at "));
+        assert!(sent.contains("[from your own session elsewhere at "));
     }
 }
 
@@ -2593,7 +2980,7 @@ fn persisted_and_live_notes_have_one_delivery_in_either_order() {
         let token = CancelToken::new();
         let producer = token.clone();
         if live_first {
-            assert!(producer.steer_note(&text, Some(&id)));
+            assert!(producer.steer_note(&text, Some(&id), true));
         }
         let note_id = id.clone();
         let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
@@ -2601,7 +2988,7 @@ fn persisted_and_live_notes_have_one_delivery_in_either_order() {
                 // In the disk-first order the producer resumes only after the
                 // first request, leaving a second step to catch a duplicate.
                 if !live_first {
-                    assert!(!producer.steer_note(&text, Some(&note_id)));
+                    assert!(!producer.steer_note(&text, Some(&note_id), true));
                 }
                 Ok(vec![
                     ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
@@ -3287,7 +3674,10 @@ fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
     };
 
     // The agent's own judgement, from a Friend-trust chat with Sam.
-    let out = tool(json!({"time_zone": "Asia/Tokyo"}), Trust::Friend);
+    let out = tool(
+        json!({"time_zone": "Asia/Tokyo", "source": ""}),
+        Trust::Friend,
+    );
     assert!(
         out.contains(r#"Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"#),
         "{out}"
@@ -3462,6 +3852,59 @@ fn a_turn_starts_with_what_a_person_already_ruled_about_it() {
     // A desk is for Family; someone else's chat doesn't hold what it says.
     let sam = context(asked(&d, "chat-sam", Trust::Friend, BRIEF));
     assert!(!sam.contains("your open card"), "{sam}");
+}
+
+/// On 2026-12-24 a turn was shown a message to send later, to another machine, as what its card
+/// said now. What it would have started was still waiting for something else to finish.
+#[test]
+fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_quoted() {
+    let brief = "should the lighthouse telescope calibration start now?";
+    let note = |next: &str, log: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        desk(&root);
+        let card = format!(
+            "---\ntitle: 'The observatory opens'\nstatus: processing\n---\n\n**Next step:** {next}\n"
+        );
+        write(&root, "desk/home/observatory/task.md", &card);
+        write(&root, "desk/home/observatory/log.md", log);
+        let d = Daemon::open(&root).unwrap();
+        let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, brief)[0]);
+        let at = seen.find("your open card home/observatory");
+        at.map(|at| seen[at..].to_string()).unwrap_or_default()
+    };
+    let entry = "## 2026-12-24 09:10, to send to the other machine once the survey is over\n\n\
+                 Say it on its own chat, word for word.\n\n";
+    let template = "```\nThe survey is over, so start the lighthouse telescope calibration here \
+                    now.\n```\n";
+    let measured = "The lighthouse telescope calibration took forty minutes last time.\n";
+    let later = "\n## 2026-12-25 08:00\n\nThe dome was painted white.\n";
+    let log = format!("# Log\n\n{entry}{template}\n{measured}{later}");
+
+    let seen = note("Wait for the paint to dry.", &log);
+    assert!(!seen.contains("The survey is over, so"), "{seen}");
+    let shown = "- 2026-12-24 09:10, to send to the other machine once the survey is over: Say it \
+                 on its own chat, word for word.\n  - The lighthouse telescope calibration took";
+    assert!(seen.contains(shown), "{seen}");
+
+    // With nothing but the template on the subject, the card isn't about it.
+    let seen = note("Wait.", &format!("# Log\n\n{entry}{template}{later}"));
+    assert_eq!(seen, "");
+
+    // The next step is what holds now, though a log line has more of the words.
+    let next = "Once the survey is over,\nstart the telescope calibration on the other machine.";
+    let closer = "Should the lighthouse telescope calibration start now?\n";
+    let seen = note(next, &format!("{log}\n{closer}"));
+    assert!(seen.contains(&next.replace('\n', " ")), "{seen}");
+    assert!(!seen.contains("lighthouse"), "{seen}");
+
+    // Each line stays under its own entry.
+    let said = "\n## 2026-12-20\n\nPlans.\n\nPat: \"open the dome on Friday please\".\n";
+    let newer = "\n## 2026-12-26\n\nNotes.\n\nPat: \"keep the lens cap on\".\n\n";
+    let seen = note("Wait.", &format!("# Log\n{said}{newer}{measured}"));
+    let shown = "- 2026-12-26: Notes.\n  - Pat: \"keep the lens cap on\".\n  - The lighthouse \
+                 telescope calibration took forty minutes last time.\n- 2026-12-20: Plans.\n  - Pat";
+    assert!(seen.contains(shown), "{seen}");
 }
 
 /// Drafts [`BRIEF`] with a tool on its first step, whatever it was asked.
@@ -3957,6 +4400,73 @@ fn a_lesson_written_down_twice_asks_what_code_still_allows_it() {
     assert!(!seen.contains(asks), "{seen}");
 }
 
+/// Each edit is a turn of its own chat, on a fresh copy of the agent's notes.
+#[test]
+fn updating_a_lesson_in_place_is_not_writing_it_again() {
+    let lesson = "- Water the tomatoes in the greenhouse before breakfast, because the pump loses \
+                  pressure once the neighbours start their sprinklers along the shared pipe.";
+    let elsewhere = "- Label every spare key with the door it opens and the day it was cut.";
+    let copy = "- Label every spare key with the door it opens.";
+    let others: String = (0..12)
+        .map(|n| format!("- one{n} two{n} three{n} four{n} five{n} six{n}\n"))
+        .collect();
+    let again = |path: &str, old: &str, new: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        write(
+            &root,
+            "psyche/TACIT.md",
+            &format!("# Tacit\n\n{lesson}\n{copy}\n{others}"),
+        );
+        write(
+            &root,
+            "desk/LESSONS.md",
+            &format!("# Lessons\n\n{elsewhere}\n"),
+        );
+        let d = Daemon::open(&root).unwrap();
+        let path = match path.strip_prefix('/') {
+            Some(inside) => root.join(inside).to_string_lossy().into_owned(),
+            None => path.to_string(),
+        };
+        let edit = json!({"path": path, "old": old, "new": new});
+        let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool edit_file {edit}"));
+        let mut req = TurnRequest::new(OWNER_CHAT, "go on");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &model).unwrap();
+        let file = std::fs::read_to_string(root.join(&path)).unwrap();
+        assert!(file.contains(new), "the edit didn't land: {file}");
+        let seen = model.0.into_inner().unwrap();
+        let news = seen[1].messages.last().unwrap().text();
+        news.contains("What code still allows it?").then_some(news)
+    };
+    let tacit = "psyche/TACIT.md";
+
+    // Part of the line, by either way of naming the file.
+    let part = "because the pump loses pressure once the neighbours start their sprinklers";
+    let now = "because the pump loses pressure when both baths upstairs are filling";
+    for path in [tacit, "/psyche/TACIT.md"] {
+        assert_eq!(again(path, part, now), None);
+    }
+    // The whole line, though another file has the same lesson too.
+    let moved = "- Label each spare key with the door it opens and who holds it.";
+    assert_eq!(again("desk/LESSONS.md", elsewhere, moved), None);
+    let reworded = "- Water the tomatoes in the greenhouse before breakfast, while the pump has \
+                    pressure and nobody's sprinklers are on.";
+    assert_eq!(again(tacit, lesson, reworded), None);
+
+    // The same lesson as a new line beside the old one, or in another file, was written again.
+    let repeat = "- Water the greenhouse tomatoes before breakfast, while the pump has pressure.";
+    let news = again(tacit, lesson, &format!("{lesson}\n{repeat}")).unwrap();
+    assert!(news.contains("in your TACIT.md, and it didn't stick: \"Water the tomatoes"));
+    let news = again(
+        "desk/LESSONS.md",
+        elsewhere,
+        &format!("{elsewhere}\n{repeat}"),
+    )
+    .unwrap();
+    assert!(news.contains("in your TACIT.md"), "{news}");
+}
+
 const DEFERRED: &str =
     "\"the release app isn't coming any time soon\": don't ask Pat before the 4th";
 
@@ -4041,9 +4551,16 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
     clock.advance(30 * MIN);
     let seen = context(OWNER_CHAT, Trust::Family);
     assert!(!seen.contains(DEFERRED), "past its date: {seen}");
-    std::fs::remove_file(root.join("friends/_impressions/b.json")).unwrap();
-    let seen = context(OWNER_CHAT, Trust::Family);
-    assert!(!seen.contains("limits people set"), "lifted: {seen}");
+    // Lifted on one copy while another touched it: git keeps both lines, in either order, until
+    // friends next reads the file. An older file can still have it too.
+    let sam = limit("friend-sam", "friend-owner", "don't message Sam", None);
+    let gone = json!({"id": "i-1", "forgotten": "2026-12-20T14:50:00.000Z"});
+    for lines in [[&sam, &gone], [&gone, &sam]] {
+        let merged = format!("[\n{},\n{},\n{{\"id\":\"end\"}}]\n", lines[0], lines[1]);
+        write(&root, "friends/_impressions/b.jsonl", &merged);
+        let seen = context(OWNER_CHAT, Trust::Family);
+        assert!(!seen.contains("limits people set"), "lifted: {seen}");
+    }
 }
 
 #[test]

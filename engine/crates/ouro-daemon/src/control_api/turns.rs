@@ -66,13 +66,7 @@ impl ApiTurns {
     pub(super) fn cancel(&self, session: &str, holder: Option<&str>, now_ms: u64) -> (bool, usize) {
         let mut runs = self.running();
         runs.retain(|r| r.session == session);
-        let held = runs
-            .iter()
-            .position(|r| lock(&r.state).steps > 0)
-            .or_else(|| {
-                runs.iter()
-                    .position(|r| holder == Some(r.transport.as_str()))
-            });
+        let held = holds(&runs, holder);
         for (i, run) in runs.iter().enumerate() {
             // Whoever cancelled knows about the running turn; one waiting may be someone else's.
             let dropped = if held == Some(i) { None } else { run.dropped() };
@@ -92,6 +86,12 @@ impl ApiTurns {
         Some(lock(&run.state).steps)
     }
 
+    #[cfg(test)]
+    pub(super) fn listed(&self, session: &str) -> usize {
+        let running = self.running();
+        running.iter().filter(|r| r.session == session).count()
+    }
+
     /// What the agent will be told about the turns stopped so far.
     #[cfg(test)]
     pub(super) fn notes(&self) -> Vec<String> {
@@ -107,26 +107,63 @@ impl ApiTurns {
         lock(&run.state).tokens.last().cloned()
     }
 
-    /// The turns whose client is gone, oldest first, as `GET /v1/status` shows them.
-    pub(super) fn detached(&self, now_ms: u64) -> Vec<Value> {
-        self.running()
-            .iter()
+    /// The turns whose client is gone, oldest first, as `GET /v1/status` shows them. `active` is
+    /// every turn that has its session now. The `state` of one that doesn't is `queued` behind the
+    /// turn that does, or `waiting` when there is none, as while its credential can't be read.
+    pub(super) fn detached(
+        &self,
+        active: &[ouro_sense_host::steer::ActiveTurn],
+        now_ms: u64,
+    ) -> Vec<Value> {
+        let runs = self.running();
+        runs.iter()
             .filter(|run| run.detached())
             .map(|run| {
                 run.observe(now_ms);
+                let holder = active.iter().find(|turn| turn.session_id == run.session);
+                let mut beside = runs.clone();
+                beside.retain(|other| other.session == run.session);
+                let held = holds(&beside, holder.map(|turn| turn.transport.as_str()));
+                let runs = held.is_some_and(|i| beside[i].id == run.id);
                 let state = lock(&run.state);
-                json!({
+                let listed_ms = now_ms.saturating_sub(run.started_ms);
+                let mut said = json!({
                     "session": run.session,
                     "transport": run.transport,
-                    "running_ms": now_ms.saturating_sub(run.started_ms),
-                    "since_progress_ms": now_ms.saturating_sub(state.idle.progress_ms),
                     "model_steps": state.steps,
                     "last_tool": state.tool,
                     "stopping_ms": state.stopped.as_ref().map(|s| now_ms.saturating_sub(s.at_ms)),
-                })
+                });
+                if runs {
+                    said["state"] = json!("running");
+                    said["running_ms"] = json!(listed_ms);
+                } else if held.is_some() || holder.is_some() {
+                    said["state"] = json!("queued");
+                    said["waiting_ms"] = json!(listed_ms);
+                    said["waits_for_session"] = json!(run.session);
+                } else {
+                    said["state"] = json!("waiting");
+                    said["waiting_ms"] = json!(listed_ms);
+                }
+                if state.steps > 0 {
+                    let idle_ms = now_ms.saturating_sub(state.idle.progress_ms);
+                    said["since_progress_ms"] = json!(idle_ms);
+                }
+                said
             })
             .collect()
     }
+}
+
+/// Which of the turns listed in one session has it: the one that has made a model step, or the
+/// first on `holder`, the transport of the turn the daemon runs there. `None` when none of them does.
+fn holds(runs: &[Arc<Running>], holder: Option<&str>) -> Option<usize> {
+    runs.iter()
+        .position(|run| lock(&run.state).steps > 0)
+        .or_else(|| {
+            runs.iter()
+                .position(|run| holder == Some(run.transport.as_str()))
+        })
 }
 
 /// Stops each detached turn that has stood still for the bundle's limit, and tells the agent.

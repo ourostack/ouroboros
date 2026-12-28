@@ -1,0 +1,1 @@
+On a Mac, a sense that hangs now comes back by itself. When one stops answering and doesn't reconnect within 30 seconds, the daemon restarts it, waiting longer before each further try, and tells the agent if three tries didn't bring it back. `ouro-v2 restart --sense <name>` restarts just one sense, and leaves the daemon and the other senses running.

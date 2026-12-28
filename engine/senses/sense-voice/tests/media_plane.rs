@@ -5,6 +5,7 @@
 use crate::support::{recv_response, voiced_frames, wait_until};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ouro_sense_sdk::polled::PolledStream;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, Decision, Frame, Limits, MemorySink, NullSink,
@@ -67,6 +68,8 @@ struct FakeCloud {
     hold_next_reply: AtomicBool,
     /// Refuse the next `response.create` with an error naming its event id.
     refuse_next_reply: AtomicBool,
+    /// Leave the next `response.create` unanswered; the test sends the answer itself.
+    ignore_next_reply: AtomicBool,
     replies: AtomicUsize,
     /// Answer every new Realtime session with 503, as an outage would.
     refuse_sessions: AtomicBool,
@@ -200,20 +203,25 @@ impl FakeCloud {
                 }
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.set_read_timeout(Some(POLL)).unwrap();
-                let ws = WebSocket::from_partially_read(stream, leftover, Role::Server, None);
+                let ws = WebSocket::from_partially_read(
+                    PolledStream::new(stream),
+                    leftover,
+                    Role::Server,
+                    None,
+                );
                 self.realtime_session(ws);
             }
             Err(_) => {}
         }
     }
 
-    fn realtime_session(&self, mut ws: WebSocket<TcpStream>) {
+    fn realtime_session(&self, mut ws: WebSocket<PolledStream>) {
         let (tx, rx) = mpsc::channel();
         *self.push.lock().unwrap() = Some(tx);
         self.sessions.fetch_add(1, Ordering::SeqCst);
         loop {
             if self.drop_now.swap(false, Ordering::SeqCst) {
-                let _ = ws.get_ref().shutdown(std::net::Shutdown::Both);
+                let _ = ws.get_ref().get_ref().shutdown(std::net::Shutdown::Both);
                 return;
             }
             while let Ok(event) = rx.try_recv() {
@@ -243,6 +251,9 @@ impl FakeCloud {
     /// The model's answer to a `response.create`: created, one audio delta, and done.
     fn answer(&self, frame: &Value) -> Vec<Value> {
         if frame["type"] != "response.create" {
+            return vec![];
+        }
+        if self.ignore_next_reply.swap(false, Ordering::SeqCst) {
             return vec![];
         }
         if self.refuse_next_reply.swap(false, Ordering::SeqCst) {
@@ -317,17 +328,17 @@ fn reply_audio(n: usize) -> String {
 
 /// Twilio's side of a Media Streams call.
 struct TwilioPeer {
-    ws: WebSocket<TcpStream>,
+    ws: WebSocket<PolledStream>,
     heard: Vec<Value>,
 }
 
 impl TwilioPeer {
     fn connect(listen: SocketAddr) -> Self {
-        let stream = TcpStream::connect(listen).unwrap();
+        let stream = PolledStream::new(TcpStream::connect(listen).unwrap());
         let (ws, resp) =
             tungstenite::client::client(format!("ws://{listen}/media-stream"), stream).unwrap();
         assert_eq!(resp.status(), 101);
-        ws.get_ref().set_read_timeout(Some(POLL)).unwrap();
+        ws.get_ref().get_ref().set_read_timeout(Some(POLL)).unwrap();
         Self { ws, heard: vec![] }
     }
 
@@ -732,8 +743,8 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     }));
     assert_eq!(inbound_text(&host), "What time do you open?");
 
-    // The host's reply is spoken by the model, verbatim, and the caller hears its audio,
-    // followed by a mark named for the reply.
+    // The host requests its exact line, and the caller gets the model's audio followed by a
+    // mark named for the reply.
     assert!(host.push(
         method::OUTBOUND,
         &outbound(&host, "CA1", "speak-1", "We open at nine."),
@@ -824,6 +835,51 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     }));
     assert_eq!(inbound_text(&host), "Can I book a table?");
 
+    // They talk over the next reply too, and it stops just the same: its own `clear`, its own
+    // `response.cancel`, its own barge-in, and nothing of it afterwards.
+    cloud.hold_next_reply.store(true, Ordering::SeqCst);
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA1", "speak-2b", "For how many?"),
+        Some(5)
+    ));
+    assert!(recv_response(&host, 5, WAIT).is_ok());
+    assert!(
+        caller.hear_until(|h| of_event(h, "media")
+            .iter()
+            .any(|f| f["media"]["payload"] == reply_audio(3))),
+        "the second reply must be playing before they talk over it"
+    );
+    let heard_before = caller.heard.len();
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "item-2"}));
+    assert!(
+        caller.hear_until(|h| !of_event(&h[heard_before..], "clear").is_empty()),
+        "the second reply was not stopped: {:?}",
+        telemetry.names()
+    );
+    assert!(wait_until(WAIT, || cloud
+        .frames_of("response.cancel")
+        .len()
+        == 2));
+    assert_eq!(cloud.frames_of("response.cancel")[1]["response_id"], "rt-3");
+    let Some(Frame::Notification { params, .. }) = host.recv_method(method::BARGE_IN, WAIT) else {
+        panic!("the host must hear the second barge-in");
+    };
+    assert_eq!(params["call_id"], "CA1");
+    let after_clear = caller.heard.len();
+    cloud.push(
+        json!({"type": "response.output_audio.delta", "response_id": "rt-3",
+        "delta": reply_audio(98)}),
+    );
+    cloud.push(json!({"type": "response.done", "response": {"id": "rt-3", "status": "cancelled"}}));
+    cloud.push(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item-2", "transcript": "For two."
+    }));
+    assert_eq!(inbound_text(&host), "For two.");
+    caller.hear_within(Duration::from_millis(200), |_| false);
+    assert_eq!(caller.heard[after_clear..], [] as [Value; 0]);
+
     // A reply the model refuses gets a mark at once, so it never holds the floor.
     cloud.refuse_next_reply.store(true, Ordering::SeqCst);
     assert!(host.push(
@@ -876,7 +932,7 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
     assert!(caller.hear_until(|h| heard_mark(&h[heard_before..], "resp:speak-4")));
     assert_eq!(
         of_event(&caller.heard[heard_before..], "media")[0]["media"]["payload"],
-        reply_audio(3)
+        reply_audio(4)
     );
 
     // DTMF plays as keypad tones on the caller's line.
@@ -988,6 +1044,288 @@ fn a_call_is_heard_answered_interrupted_and_ended_through_twilio_and_realtime() 
         "{twiml}"
     );
 
+    sense.stop();
+}
+
+#[test]
+fn the_voice_reports_an_extra_word_without_replaying_or_logging_the_line() {
+    let (cloud, addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let mut cfg = bridge_config(addr);
+    cfg.on_azure(&format!("http://{addr}"));
+    cfg.realtime_model = "rt".into();
+    let bridge = Arc::new(TwilioRealtimeBridge::new(cfg, Arc::clone(&telemetry) as _));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-READ");
+    assert_eq!(inbound_text(&host), "[call connected]");
+
+    let say = |caller: &mut TwilioPeer, n: usize, key: &str, line: &str| {
+        cloud.hold_next_reply.store(true, Ordering::SeqCst);
+        let reply = outbound(&host, "CA-READ", key, line);
+        assert!(host.push(method::OUTBOUND, &reply, Some(n as u64)));
+        let receipt = recv_response(&host, n as u64, WAIT).unwrap();
+        assert_eq!(receipt["external_message_id"], format!("resp:{key}"));
+        // The first media frame must not wait for either the transcript or response.done.
+        assert!(caller.hear_until(|h| of_event(h, "media").len() == n));
+        assert_eq!(
+            caller.heard.last().unwrap()["media"]["payload"],
+            reply_audio(n)
+        );
+        let requests = cloud.frames_of("response.create");
+        assert_eq!(requests.len(), n);
+        let request = &requests[n - 1]["response"];
+        assert_eq!(
+            request["metadata"]["ouro_response_id"],
+            receipt["external_message_id"]
+        );
+        assert_eq!(request["conversation"], "none");
+        assert_eq!(request["input"], json!([]));
+        let instructions = request["instructions"].as_str().unwrap();
+        assert!(!instructions.contains("Understood"));
+        assert_eq!(instructions.split_once("\n\n").unwrap().1, line);
+    };
+    let reports = || {
+        telemetry
+            .events()
+            .into_iter()
+            .filter(|e| e.name == "reply_transcript")
+            .collect::<Vec<_>>()
+    };
+
+    let line = "Before I go, the blue clock runs slow.";
+    say(&mut caller, 1, "extra", line);
+    cloud.push(
+        json!({"type": "response.output_audio_transcript.done", "response_id": "rt-1",
+        "output_index": 0, "content_index": 0, "transcript": format!("Understood. {line}")}),
+    );
+    cloud.push(json!({"type": "response.done", "response": {
+        "id": "rt-1", "status": "completed", "output": [{"type": "message", "role": "assistant",
+            "content": [{"type": "output_audio", "transcript": format!("Understood. {line}")}]}]
+    }}));
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:extra")));
+    caller.acknowledge_mark(&host);
+    assert!(wait_until(WAIT, || !reports().is_empty()));
+    let events = reports();
+    assert_eq!(events.len(), 1, "the voice reported an extra word");
+    assert_eq!(events[0].level, ouro_sense_sdk::telemetry::Level::Warn);
+    assert_eq!(
+        json!(events[0].attrs),
+        json!({
+            "call_id": "CA-READ", "response_id": "resp:extra", "result": "mismatch",
+            "expected_words": 8, "reported_words": 9
+        })
+    );
+
+    // A final transcript can arrive before the caller interrupts. Even a late "completed"
+    // must not count the partial line, mark it as played, or attach it to the next reply.
+    say(&mut caller, 2, "stopped", "One moment please.");
+    cloud.push(
+        json!({"type": "response.output_audio_transcript.done", "response_id": "rt-2",
+        "output_index": 0, "content_index": 0, "transcript": "One"}),
+    );
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "interrupt"}));
+    assert!(caller.hear_until(|h| !of_event(h, "clear").is_empty()));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    assert!(wait_until(WAIT, || !cloud
+        .frames_of("response.cancel")
+        .is_empty()));
+    assert_eq!(cloud.frames_of("response.cancel")[0]["response_id"], "rt-2");
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "interrupt", "transcript": "Go on."}),
+    );
+    assert_eq!(inbound_text(&host), "Go on.");
+    say(&mut caller, 3, "next", "Here's the time.");
+    cloud.push(json!({"type": "response.done", "response": {"id": "rt-2", "status": "completed"}}));
+    cloud.push(
+        json!({"type": "response.audio_transcript.done", "response_id": "rt-3",
+        "output_index": 0, "content_index": 0, "transcript": "  HERE’S the time!"}),
+    );
+    cloud.push(json!({"type": "response.done", "response": {"id": "rt-3", "status": "completed"}}));
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:next")));
+    caller.acknowledge_mark(&host);
+    assert!(!heard_mark(&caller.heard, "resp:stopped"));
+    assert!(wait_until(WAIT, || reports().len() >= 2));
+    let events = reports();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].attrs["response_id"], "resp:next");
+    assert_eq!(events[1].attrs["result"], "match");
+    assert_eq!(events[1].attrs["reported_words"], 3);
+    assert_eq!(cloud.frames_of("response.create").len(), 3);
+    assert_eq!(of_event(&caller.heard, "media").len(), 3);
+    let logged = serde_json::to_string(&telemetry.events())
+        .unwrap()
+        .to_lowercase();
+    for private in ["understood", "clock", "moment", "here’s", "here's"] {
+        assert!(!logged.contains(private), "speech leaked into telemetry");
+    }
+    sense.stop();
+}
+
+#[test]
+fn readback_distinguishes_changed_words_from_missing_audio_transcripts() {
+    let (cloud, addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(addr),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-PARTS");
+    assert_eq!(inbound_text(&host), "[call connected]");
+
+    for (n, status, line, first, second) in [
+        (1, "completed", "Go east.", "Go", json!("west")),
+        (2, "completed", "Go east.", "Go", Value::Null),
+        (3, "incomplete", "Go east.", "Go", json!("north")),
+        (4, "completed", "Go east.", "Go", json!("east.")),
+        (5, "completed", "Te pago.", "Te", json!("pago\u{301}.")),
+        (6, "completed", "Zoë naps.", "Zoe\u{308}", json!("naps.")),
+        (7, "completed", "Zoë naps.", "Zoe", json!("naps.")),
+        (8, "completed", "Until nine.", "Until", json!("9.")),
+        (9, "completed", "Until nine.", "Until", json!("5.")),
+    ] {
+        cloud.hold_next_reply.store(true, Ordering::SeqCst);
+        let reply = outbound(&host, "CA-PARTS", &n.to_string(), line);
+        assert!(host.push(method::OUTBOUND, &reply, Some(n)));
+        recv_response(&host, n, WAIT).unwrap();
+        assert!(caller.hear_until(|h| of_event(h, "media").len() == n as usize));
+        let id = format!("rt-{n}");
+        // An unrelated response cannot borrow the id of a reply already in flight.
+        cloud.push(json!({"type":"response.created", "response":{"id":"other",
+            "metadata":{"ouro_response_id":format!("resp:{n}")}}}));
+        cloud.push(
+            json!({"type":"response.output_audio.delta", "response_id":"other",
+            "delta":reply_audio(99)}),
+        );
+        cloud.push(
+            json!({"type":"response.output_audio_transcript.done", "response_id":id,
+            "output_index":0, "content_index":0, "transcript":first}),
+        );
+        cloud.push(
+            json!({"type":"response.output_audio_transcript.done", "response_id":"other",
+            "output_index":0, "content_index":1, "transcript":"east"}),
+        );
+        cloud
+            .push(json!({"type":"response.done", "response":{"id":"other", "status":"completed"}}));
+        let done = json!({"type":"response.done", "response":{
+            "id":id, "status":status, "output":[{"role":"assistant", "content":[
+                {"type":"audio"}, {"type":"audio", "transcript":second},
+                {"type":"text", "text":"not audio"}
+            ]}]
+        }});
+        cloud.push(done.clone());
+        cloud.push(done);
+        let prefix = if status == "completed" { "" } else { "cut:" };
+        assert!(caller.hear_until(|h| heard_mark(h, &format!("{prefix}resp:{n}"))));
+        assert_eq!(of_event(&caller.heard, "media").len(), n as usize);
+        caller.acknowledge_mark(&host);
+    }
+    // Fence the last completion on the model socket, independently of Twilio's mark.
+    cloud.push(
+        json!({"type":"conversation.item.input_audio_transcription.completed",
+        "item_id":"fence", "transcript":"Thanks."}),
+    );
+    assert_eq!(inbound_text(&host), "Thanks.");
+    let mut events = telemetry.events();
+    let logged = serde_json::to_string(&events).unwrap().to_lowercase();
+    for private in ["east", "west", "north", "pago", "naps", "until", "nine"] {
+        assert!(!logged.contains(private), "speech leaked into telemetry");
+    }
+    events.retain(|e| e.name == "reply_transcript");
+    assert_eq!(events.len(), 8);
+    assert_eq!(events[0].attrs["response_id"], "resp:1");
+    assert_eq!(events[0].attrs["result"], "mismatch");
+    assert_eq!(events[0].attrs["expected_words"], 2);
+    assert_eq!(events[0].attrs["reported_words"], 2);
+    assert_eq!(events[1].attrs["response_id"], "resp:2");
+    assert_eq!(events[1].attrs["result"], "unavailable");
+    assert_eq!(events[1].attrs["reported_words"], Value::Null);
+    assert_eq!(events[2].attrs["response_id"], "resp:4");
+    assert_eq!(events[2].attrs["result"], "match");
+    assert_eq!(events[2].attrs["expected_words"], 2);
+    assert_eq!(events[2].attrs["reported_words"], 2);
+    assert_eq!(events[3].attrs["response_id"], "resp:5");
+    assert_eq!(events[3].attrs["result"], "mismatch");
+    assert_eq!(events[3].attrs["reported_words"], 2);
+    // An accent stored another way is the same word; a missing one is not. A number written
+    // another way is neither a match nor a changed word.
+    for (event, (id, result)) in events[4..].iter().zip([
+        ("resp:6", "match"),
+        ("resp:7", "mismatch"),
+        ("resp:8", "number_style"),
+        ("resp:9", "mismatch"),
+    ]) {
+        assert_eq!(event.attrs["response_id"], id);
+        assert_eq!(event.attrs["result"], result, "{id}");
+        assert_eq!(event.attrs["expected_words"], 2);
+        assert_eq!(event.attrs["reported_words"], 2);
+    }
+    sense.stop();
+}
+
+#[test]
+fn a_caller_who_speaks_before_a_reply_makes_a_sound_never_hears_it() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(
+        bridge_config(cloud_addr),
+        Arc::clone(&telemetry) as _,
+    ));
+    let (host, sense, _audio) = start_sense(bridge, telemetry);
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA1");
+    assert_eq!(inbound_text(&host), "[call connected]");
+
+    // The model has been asked for the reply. They speak before it answers, then after.
+    for (n, speaks_first) in [(1u64, true), (2, false)] {
+        let ours = format!("resp:speak-{n}");
+        cloud.ignore_next_reply.store(true, Ordering::SeqCst);
+        assert!(host.push(
+            method::OUTBOUND,
+            &outbound(&host, "CA1", &format!("speak-{n}"), "We open at nine."),
+            Some(n)
+        ));
+        assert!(recv_response(&host, n, WAIT).is_ok());
+        assert!(wait_until(WAIT, || cloud
+            .frames_of("response.create")
+            .iter()
+            .any(|f| f["event_id"] == ours)));
+        let id = format!("rt-{n}");
+        let started = json!({"type": "response.created", "response": {
+            "id": id, "metadata": {"ouro_response_id": ours}}});
+        let item = format!("item-{n}");
+        let speaks = json!({"type": "input_audio_buffer.speech_started", "item_id": item});
+        let events = if speaks_first {
+            [speaks, started]
+        } else {
+            [started, speaks]
+        };
+        for event in events {
+            cloud.push(event);
+        }
+        cloud.push(
+            json!({"type": "response.output_audio.delta", "response_id": id,
+            "delta": reply_audio(1)}),
+        );
+        cloud.push(json!({"type": "response.done",
+            "response": {"id": id, "status": "cancelled"}}));
+
+        assert!(caller.hear_until(|h| of_event(h, "clear").len() == n as usize));
+        assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+        assert!(wait_until(WAIT, || cloud
+            .frames_of("response.cancel")
+            .iter()
+            .any(|f| f["response_id"] == id)));
+        // The transcript follows the audio on the model's socket, so all of it is handled.
+        cloud.push(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item, "transcript": "Wait."
+        }));
+        assert_eq!(inbound_text(&host), "Wait.");
+        caller.hear_within(Duration::from_millis(200), |_| false);
+        assert!(of_event(&caller.heard, "media").is_empty());
+        assert!(of_event(&caller.heard, "mark").is_empty());
+    }
     sense.stop();
 }
 

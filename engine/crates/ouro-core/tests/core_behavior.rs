@@ -310,6 +310,15 @@ fn only_calls_that_get_nowhere_count_toward_the_end_of_a_turn() {
     assert_eq!(notes[..2], [None, None]);
     let third = notes[2].as_deref().unwrap();
     assert!(third.contains("different from the last one"), "{third}");
+
+    // The same message is the same call, however its line is worded.
+    let mut b = LoopBreaker::default();
+    let mut send = |i: u32| {
+        let input = json!({"as_said": format!("reason {i}"), "text": "Dinner is at 7."});
+        b.record("send_message", &input, "sent", NOW).1
+    };
+    assert!((0..50).all(|i| send(i).is_none()));
+    assert_eq!(send(50), Some(BreakReason::NoProgress));
 }
 
 #[test]
@@ -364,6 +373,24 @@ fn consequential_call_suspends_then_resumes_on_matching_digest() {
     };
     let err = resume_turn(&rig.deps(), &cfg(), &mut history, &bad).unwrap_err();
     assert_eq!(err, TurnError::Approval(ApprovalError::DigestMismatch));
+    let boundaries: Vec<_> = rig
+        .sink
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e.name.as_str(), "turn_start" | "turn_end"))
+        .collect();
+    assert_eq!(boundaries.len(), 4);
+    for pair in boundaries.as_chunks::<2>().0 {
+        assert_eq!(pair[0].name, "turn_start");
+        assert_eq!(pair[1].name, "turn_end");
+        assert_eq!(pair[0].attrs["turn_id"], pair[1].attrs["turn_id"]);
+    }
+    assert_ne!(
+        boundaries[0].attrs["turn_id"],
+        boundaries[2].attrs["turn_id"]
+    );
+    assert_eq!(boundaries[1].level, Level::Info);
+    assert_eq!(boundaries[3].level, Level::Warn);
 
     // A stranger cannot approve.
     let weak = ApprovalAnswer {
@@ -12260,13 +12287,19 @@ fn only_a_recorded_send_carries_the_send_marker() {
     // History stored before this: replay defuses the agent's own text and keeps real records,
     // tagged or from before the tag, and what other people wrote.
     let record = "[you sent this via send_message] Dinner is at 7.";
+    let attributed =
+        "[you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.";
     let sent = sendable_messages(&[
         Message::user_text(record),
         Message::assistant_text(PHANTOM_REPORT).with_id("step_1"),
         Message::assistant_text(record).with_id("step_2"),
         Message::assistant_text(record).with_proactive_outbound(),
         Message::assistant_text(record),
+        Message::assistant_text(attributed).with_proactive_outbound(),
+        Message::assistant_text(attributed),
+        Message::user_text(attributed),
     ]);
+    assert!(!sent.last().unwrap().proactive_outbound);
     let texts: Vec<String> = sent.iter().map(Message::text).collect();
     assert_eq!(
         texts,
@@ -12276,6 +12309,9 @@ fn only_a_recorded_send_carries_the_send_marker() {
             "[not a send record: you sent this via send_message] Dinner is at 7.",
             record,
             record,
+            attributed,
+            "[not a send record: you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.",
+            attributed,
         ]
     );
 }
@@ -12456,6 +12492,11 @@ fn a_request_refused_again_after_repair_fails_the_turn() {
         TurnError::Model(ModelError::InvalidRequest(_))
     ));
     assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
+    let events = rig.sink.events();
+    let end = events.last().unwrap();
+    assert_eq!(end.name, "turn_end");
+    assert_eq!(end.level, Level::Warn);
+    assert_eq!(end.attrs["turn_id"], events[0].attrs["turn_id"]);
 }
 
 #[test]

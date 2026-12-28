@@ -3,7 +3,7 @@ import * as path from "node:path"
 import { createHash } from "node:crypto"
 import type { FriendRecord, FriendStore, RelationshipPolicyProvenance, TrustLevel } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime"
-import { relationshipProfileId } from "../heart/product/active"
+import { hasRelationshipRole, relationshipProfileId } from "../heart/product/active"
 
 /** The friend id of the agent talking to itself: every private-runtime turn (awaits and its own reflection) runs with this friend. */
 export const SELF_FRIEND_ID = "self"
@@ -114,9 +114,15 @@ export function loadRelationshipCapabilityRegistry(agentRoot: string): Relations
   return { version: 2, profiles }
 }
 
-/** A family agent peer onboarded without a profile of its own gets the agent-peer profile, the same as every other family peer. */
+/**
+ * The profile a friend's turns run with. A family agent peer onboarded without one gets the agent-peer profile, the same as
+ * every other family peer. The owner's and the agent peer's profiles hold private things, so anyone below family whose record
+ * names one of them gets the household's instead.
+ */
 export function capabilityProfileIdOf(friend: FriendRecord): string | undefined {
-  return friend.capabilityProfileId ?? (friend.kind === "agent" && friend.trustLevel === "family" ? relationshipProfileId("agentPeer") : undefined)
+  const own = friend.capabilityProfileId
+  if (friend.trustLevel !== "family" && (hasRelationshipRole(own, "owner") || hasRelationshipRole(own, "agentPeer"))) return relationshipProfileId("household")
+  return own ?? (friend.kind === "agent" && friend.trustLevel === "family" ? relationshipProfileId("agentPeer") : undefined)
 }
 
 export function relationshipSubjectFromFriend(friend: FriendRecord): RelationshipAuthorizationSubject {

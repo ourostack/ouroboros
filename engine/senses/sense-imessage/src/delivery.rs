@@ -1,7 +1,7 @@
 //! The host owns the logical send. This book owns the individual BlueBubbles posts.
 //! Never hold a SQLite transaction across HTTP: the reservation must survive a kill.
 
-use crate::api::BlueBubblesApi;
+use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::error::Error;
 use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ pub(super) fn uncertain(why: &str) -> RpcError {
     )
 }
 
-fn storage(error: impl std::fmt::Display) -> RpcError {
+pub(super) fn storage(error: impl std::fmt::Display) -> RpcError {
     uncertain(&format!("could not record or read send progress ({error})"))
 }
 
@@ -67,12 +68,13 @@ impl Part {
 
     fn matching_guid(
         &self,
-        api: &BlueBubblesApi,
-        p: &OutboundParams,
+        delivery: &Delivery<'_>,
         since: u64,
         until: u64,
         deadline: Instant,
     ) -> Result<String, RpcError> {
+        let (api, p) = (delivery.api, delivery.p);
+        let reply = delivery.reply_to.as_ref().map(ReplyTarget::guid);
         let unknown = || uncertain(&format!("could not identify {} in the chat", self.label()));
         let left = || {
             deadline
@@ -100,18 +102,23 @@ impl Part {
                 || ["dateRetracted", "dateEdited"]
                     .iter()
                     .any(|&field| !row[field].is_null() && !row[field].is_u64())
-                || !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
+            {
+                return Err(unknown());
+            }
+            if !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
                 || !row["chats"].is_null()
                     && !row["chats"].as_array().is_some_and(|chats| {
                         !chats.is_empty() && chats.iter().all(|c| c["guid"] == p.conversation_id)
                     })
             {
-                return Err(unknown());
+                return Err(uncertain(
+                    "the chat address could not be verified; check the current conversation_id",
+                ));
             }
             if !row["associatedMessageGuid"].is_null()
                 || !row["dateRetracted"].is_null()
                 || !row["dateEdited"].is_null()
-                || row["threadOriginatorGuid"] != serde_json::json!(p.in_reply_to)
+                || row["threadOriginatorGuid"] != serde_json::json!(reply)
             {
                 continue;
             }
@@ -192,26 +199,27 @@ struct SavedReceipt {
 }
 
 impl Book {
-    pub fn open(dir: Option<&Path>) -> Result<Self, RpcError> {
+    pub fn open(dir: Option<&Path>) -> Result<Self, Box<dyn Error>> {
         let (db, owner) = if let Some(dir) = dir {
-            std::fs::create_dir_all(dir).map_err(storage)?;
+            std::fs::create_dir_all(dir)?;
             let owner = File::options()
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(dir.join("deliveries.lock"))
-                .map_err(storage)?;
-            owner.try_lock().map_err(storage)?;
-            (
-                Connection::open(dir.join("deliveries.db")).map_err(storage)?,
-                Some(owner),
-            )
+                .open(dir.join("deliveries.lock"))?;
+            owner.try_lock()?;
+            (Connection::open(dir.join("deliveries.db"))?, Some(owner))
         } else {
-            (Connection::open_in_memory().map_err(storage)?, None)
+            (Connection::open_in_memory()?, None)
         };
-        db.busy_timeout(Duration::ZERO).map_err(storage)?;
+        db.busy_timeout(Duration::ZERO)?;
+        // Each commit is still flushed before the post it guards. A write-ahead log usually does
+        // that with one flush where a rollback journal takes several, and one transaction makes
+        // a new log's tables together. On a slow disk they held a first text for seconds (#3691).
         db.execute_batch(
             "PRAGMA synchronous = FULL;
+             PRAGMA journal_mode = WAL;
+             BEGIN;
              CREATE TABLE IF NOT EXISTS sends (
                key TEXT PRIMARY KEY, request TEXT NOT NULL, plan TEXT NOT NULL, receipt TEXT
              );
@@ -222,9 +230,21 @@ impl Book {
                       OR (since IS NOT NULL AND until_ms IS NOT NULL AND until_ms >= since))
              );
              CREATE INDEX IF NOT EXISTS claimed ON parts(guid);
-             CREATE INDEX IF NOT EXISTS pending ON parts(content) WHERE since IS NOT NULL AND guid IS NULL;"
-        ).map_err(storage)?;
+             CREATE INDEX IF NOT EXISTS pending ON parts(content) WHERE since IS NOT NULL AND guid IS NULL;
+             COMMIT;"
+        )?;
         Ok(Self { db, _owner: owner })
+    }
+
+    #[cfg(test)]
+    pub fn durability(&self) -> (String, i64) {
+        let journal = self
+            .db
+            .pragma_query_value(None, "journal_mode", |r| r.get(0));
+        let synchronous = self
+            .db
+            .pragma_query_value(None, "synchronous", |r| r.get(0));
+        (journal.unwrap(), synchronous.unwrap())
     }
 
     pub fn lookup<'a>(
@@ -275,6 +295,7 @@ impl Book {
             key,
             request,
             plan,
+            reply_to: None,
             receipt: None,
         };
         if let Some(saved) = receipt {
@@ -294,6 +315,7 @@ pub(super) struct Delivery<'a> {
     key: String,
     request: String,
     plan: Option<String>,
+    pub reply_to: Option<ReplyTarget>,
     pub receipt: Option<DeliveryReceipt>,
 }
 
@@ -352,13 +374,35 @@ impl Delivery<'_> {
         fingerprint((&self.request, plan, facts, receipt))
     }
 
-    pub fn prepare(&self, parts: &[Part]) -> Result<(), RpcError> {
-        let plan = fingerprint(parts)?;
+    pub fn prepare(&mut self, parts: &[Part]) -> Result<(), RpcError> {
+        // Keep the caller's original request for receipt replay, but bind every part,
+        // including recovery after a restart, to the same full message ID.
+        let asked = self.p.in_reply_to.as_deref();
+        if self.reply_to.is_none() {
+            self.reply_to = self
+                .api
+                .reply_target(&self.p.conversation_id, asked)
+                .map_err(|e| {
+                    if self.plan.is_some() {
+                        uncertain("could not verify the original reply target")
+                    } else {
+                        e
+                    }
+                })?;
+        }
+        let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
+        let plan = if reply == asked {
+            fingerprint(parts)?
+        } else {
+            fingerprint((parts, reply))?
+        };
         if let Some(saved) = &self.plan {
             return if saved == &plan {
                 Ok(())
             } else {
-                Err(uncertain("the files or rendered parts changed"))
+                Err(uncertain(
+                    "the reply target, files or rendered parts changed",
+                ))
             };
         }
         let tx = self.db.unchecked_transaction().map_err(storage)?;
@@ -373,7 +417,7 @@ impl Delivery<'_> {
                 Part::Text { bubble, .. } => &bubble.text,
                 Part::File { digest, .. } => digest,
             };
-            let identity = fingerprint((&self.p.conversation_id, &self.p.in_reply_to, content))?;
+            let identity = fingerprint((&self.p.conversation_id, reply, content))?;
             tx.execute(
                 "INSERT INTO parts(key,slot,content) VALUES(?1,?2,?3)",
                 params![self.key, slot, identity],
@@ -388,7 +432,7 @@ impl Delivery<'_> {
         slot: usize,
         part: &Part,
         deadline: Instant,
-        post: impl FnOnce(&str) -> Result<String, RpcError>,
+        post: Option<impl FnOnce(&str) -> Result<String, RpcError>>,
     ) -> Result<String, RpcError> {
         let (since, until, guid, identity) = self
             .db
@@ -413,7 +457,7 @@ impl Delivery<'_> {
         }
         let guid = if let Some(since) = since {
             let until = until.ok_or_else(|| uncertain("the send window is missing"))?;
-            let guid = part.matching_guid(self.api, self.p, since, until, deadline)?;
+            let guid = part.matching_guid(self, since, until, deadline)?;
             let ambiguous: bool = self
                 .db
                 .query_row(
@@ -429,6 +473,9 @@ impl Delivery<'_> {
             }
             guid
         } else {
+            let Some(post) = post else {
+                return Err(uncertain(&format!("no pending post for {}", part.label())));
+            };
             // A later identical message on another device is not evidence for this request.
             let since = now_ms();
             let until = since.saturating_add(self.api.timeout().as_millis() as u64);
@@ -460,6 +507,27 @@ impl Delivery<'_> {
             )
             .map_err(storage)?;
         Ok(guid)
+    }
+
+    /// The parts that went out, and whether any other may have. An earlier try can have sent a
+    /// later part, so the part being sent now says nothing about the rest.
+    pub fn progress(&self) -> Result<(Vec<usize>, bool), RpcError> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT slot, guid IS NOT NULL FROM parts WHERE key=?1 AND since IS NOT NULL ORDER BY slot",
+            )
+            .map_err(storage)?;
+        let mut rows = stmt.query([&self.key]).map_err(storage)?;
+        let (mut went, mut unsure) = (Vec::new(), false);
+        while let Some(row) = rows.next().map_err(storage)? {
+            if row.get(1).map_err(storage)? {
+                went.push(row.get(0).map_err(storage)?);
+            } else {
+                unsure = true;
+            }
+        }
+        Ok((went, unsure))
     }
 
     pub fn failed(&self, slot: usize) -> Result<(), RpcError> {

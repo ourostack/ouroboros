@@ -156,7 +156,7 @@ impl Steering {
     }
 
     /// Queues `guidance` for the turn running in canonical `session`: it sees it before its
-    /// next model step or consequential tool call. Guidance that comes after the turn's last
+    /// next model step, and before its next consequential tool call when `urgent`. Guidance that comes after the turn's last
     /// step is reported as `steer_undelivered`, not run.
     pub fn steer(
         &self,
@@ -164,6 +164,7 @@ impl Steering {
         session: &str,
         guidance: &str,
         note_id: Option<&str>,
+        urgent: bool,
         now_ms: u64,
     ) -> Result<SteerReceipt, SteerError> {
         if guidance.trim().is_empty() {
@@ -176,7 +177,7 @@ impl Steering {
             .get(session)
             .filter(|turn| !turn.token.is_cancelled())
             .map(|turn| {
-                let added = turn.token.steer_note(guidance, note_id);
+                let added = turn.token.steer_note(guidance, note_id, urgent);
                 (turn.transport.clone(), added)
             });
         if let Some((transport, added)) = steered {
@@ -203,6 +204,7 @@ impl Steering {
                     &turn.conversation_id,
                     guidance,
                     note_id,
+                    urgent,
                 );
             }
         }

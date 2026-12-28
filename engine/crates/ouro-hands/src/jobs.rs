@@ -3,13 +3,14 @@
 //! its process leads its own group, so a restarted daemon re-attaches to live jobs, finalizes
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
-use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
+use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
-    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, booted_at,
-    inspect_process, kill_tree,
+    CommandSpec, ContainerHandle, ContainerRuntime, ProcInfo, Sandbox, SandboxError, SandboxSpec,
+    booted_at, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,8 +29,8 @@ pub enum JobError {
     Io(String),
 }
 
-impl From<ouro_arc::ArcError> for JobError {
-    fn from(e: ouro_arc::ArcError) -> Self {
+impl From<ArcError> for JobError {
+    fn from(e: ArcError) -> Self {
         JobError::Registry(e.to_string())
     }
 }
@@ -60,7 +61,7 @@ fn exit_file(dir: &Path, id: &str) -> PathBuf {
 
 fn read_exit(dir: &Path, id: &str) -> Option<i32> {
     // The command may write this file too, so no more of it is read than an exit code takes.
-    let file = std::fs::File::open(exit_file(dir, id)).ok()?;
+    let file = open_plain(&exit_file(dir, id)).ok()?;
     let code = std::io::read_to_string(file.take(16)).ok()?;
     code.trim().parse().ok()
 }
@@ -79,15 +80,6 @@ fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
     })
 }
 
-fn process_alive(job: &JobRecord) -> bool {
-    match inspect_process(job.pid) {
-        Some(info) => {
-            !info.zombie && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns)
-        }
-        None => false,
-    }
-}
-
 impl JobManager {
     /// `dir` holds one folder per job (log and exit-code files); keep it under agent state.
     pub fn new(store: Arc<ArcStore>, sandbox: Arc<Sandbox>, dir: impl Into<PathBuf>) -> Self {
@@ -104,31 +96,55 @@ impl JobManager {
     }
 
     /// Another machine's job runs until that machine says otherwise: its pid means nothing here.
-    fn alive(&self) -> impl Fn(&JobRecord) -> bool + use<> {
+    fn alive(&self, inspect: impl Fn(u32) -> Option<ProcInfo>) -> impl Fn(&JobRecord) -> bool {
         let elsewhere = self.store.elsewhere();
-        move |job| elsewhere(job.machine_id.as_deref()) || process_alive(job)
+        move |job| {
+            elsewhere(job.machine_id.as_deref())
+                || inspect(job.pid).is_some_and(|info| {
+                    !info.zombie
+                        && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns)
+                })
+        }
     }
 
     /// Re-attaches after a restart. Live jobs stay `running`; finished ones take their recorded
     /// exit code; the rest become `dead`. Returns the ids marked dead.
     pub fn reconcile(&self) -> Result<Vec<String>, JobError> {
-        let alive = self.alive();
-        for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if !alive(&job) {
-                self.finalize(&job);
-            }
-        }
-        Ok(self.store.mark_orphans_dead(&alive)?)
+        self.reconcile_with(inspect_process)
     }
 
-    fn finalize(&self, job: &JobRecord) {
-        if let Some(code) = read_exit(&self.dir, &job.job_id) {
-            let _ = self.store.set_job_status(
-                &job.job_id,
-                job.generation,
-                JobStatus::Exited,
-                Some(code),
-            );
+    fn reconcile_with(
+        &self,
+        inspect: impl Fn(u32) -> Option<ProcInfo>,
+    ) -> Result<Vec<String>, JobError> {
+        let alive = self.alive(inspect);
+        let mut missing = HashMap::new();
+        for job in self.store.list_jobs(Some(JobStatus::Running))? {
+            if !alive(&job) && !self.finalize(&job)? {
+                missing.insert(job.job_id, job.generation);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One write transaction, with no process checks under the lock. Jobs added or
+        // changed since the scan weren't the ones we saw vanish.
+        Ok(self
+            .store
+            .mark_orphans_dead(&|job| missing.get(&job.job_id) != Some(&job.generation))?)
+    }
+
+    /// A recorded exit or a concurrent update rules out marking this generation dead.
+    fn finalize(&self, job: &JobRecord) -> Result<bool, JobError> {
+        let Some(code) = read_exit(&self.dir, &job.job_id) else {
+            return Ok(false);
+        };
+        match self
+            .store
+            .set_job_status(&job.job_id, job.generation, JobStatus::Exited, Some(code))
+        {
+            Ok(_) | Err(ArcError::Conflict { .. }) => Ok(true),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -166,8 +182,9 @@ impl JobManager {
         Ok(cmd)
     }
 
-    /// Starts `command` in the background under `spec` and returns its job id. The job
-    /// directory is added to the writable scope so the exit code can be recorded.
+    /// Starts `command` in the background under `spec` and returns its job id. Of the job's
+    /// folder it may write only the exit file: the daemon opens the log for it, and reads it back.
+    /// Linux opens the log again for `> /dev/stderr`, and there a command can write it, not replace it.
     pub fn start(
         &self,
         spec: &SandboxSpec,
@@ -181,7 +198,13 @@ impl JobManager {
         let exit = exit_file(&self.dir, &id);
         let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
         std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
-        let spec = spec.clone().writes(&job_dir);
+        let mut spec = spec.clone();
+        for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {
+            std::fs::File::create(file).map_err(|e| JobError::Io(e.to_string()))?;
+            if writes {
+                spec = spec.writes(file);
+            }
+        }
         cmd.container_name = Some(format!("ouro-{id}"));
         let mut detached = self.sandbox.spawn_detached(&spec, &cmd, &log)?;
         let token = inspect_process(detached.pid).map_or(0, |i| token(i.start_token));
@@ -221,9 +244,9 @@ impl JobManager {
             .store
             .get_job(id)?
             .ok_or_else(|| JobError::Unknown(id.into()))?;
-        let alive = self.alive();
+        let alive = self.alive(inspect_process);
         if job.status == JobStatus::Running && !alive(&job) {
-            self.finalize(&job);
+            let _ = self.finalize(&job);
             self.store
                 .mark_orphans_dead(&|j| j.job_id != id || alive(j))?;
             job = self
@@ -240,6 +263,7 @@ impl JobManager {
     pub fn ended_by_restart(&self, job: &JobRecord) -> bool {
         job.status == JobStatus::Exited
             && job.exit_code.is_some_and(|code| code > 128)
+            && read_exit(&self.dir, &job.job_id).is_some()
             && std::fs::metadata(exit_file(&self.dir, &job.job_id))
                 .and_then(|file| file.modified())
                 .is_ok_and(|ended| booted_at().is_some_and(|boot| ended < boot))
@@ -274,7 +298,7 @@ impl JobManager {
         if max_bytes == 0 {
             return String::new();
         }
-        let Ok(mut file) = std::fs::File::open(&job.log_path) else {
+        let Ok(mut file) = open_plain(job.log_path.as_ref()) else {
             return String::new();
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -297,5 +321,71 @@ impl JobManager {
             "sandbox": mode(&job.sandbox_profile),
             "log_tail": self.log_tail(job, tail_bytes),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn restart_checks_each_local_job_once_and_keeps_concurrent_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let register = |pid| {
+            store
+                .register_job(&NewJob {
+                    job_id: format!("job-{pid:02}"),
+                    pid,
+                    pgid: None,
+                    start_time_ns: 42,
+                    command: "test".into(),
+                    sandbox_profile: "test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+        };
+        store.set_machine("away").unwrap();
+        register(0);
+        store.set_machine("here").unwrap();
+        for pid in 1..=50 {
+            register(pid);
+        }
+        std::fs::create_dir(dir.path().join("job-03")).unwrap();
+        std::fs::write(exit_file(dir.path(), "job-03"), "7").unwrap();
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let checked = RefCell::new(Vec::new());
+        let dead = jobs
+            .reconcile_with(|pid| {
+                checked.borrow_mut().push(pid);
+                if pid == 3 {
+                    store
+                        .set_job_status("job-03", 1, JobStatus::Exited, Some(9))
+                        .unwrap();
+                    return None;
+                }
+                if pid == 4 {
+                    register(51);
+                    store
+                        .set_job_status("job-04", 1, JobStatus::Running, None)
+                        .unwrap();
+                    return None;
+                }
+                Some(ProcInfo {
+                    start_token: if pid == 1 { 43 } else { 42 },
+                    zombie: pid == 2,
+                })
+            })
+            .unwrap();
+        assert_eq!(checked.into_inner(), (1..=50).collect::<Vec<_>>());
+        assert_eq!(dead, ["job-01", "job-02"]);
+        let exited = store.get_job("job-03").unwrap().unwrap();
+        assert_eq!(
+            (exited.status, exited.exit_code),
+            (JobStatus::Exited, Some(9))
+        );
+        assert_eq!(store.running_job_count().unwrap(), 49);
     }
 }

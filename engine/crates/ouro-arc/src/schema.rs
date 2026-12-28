@@ -2,8 +2,9 @@
 //! migration is idempotent (`IF NOT EXISTS`) and runs in one transaction.
 
 use crate::error::{ArcError, Result};
-use crate::store::OpenPhase;
+use crate::store::{MigrationTiming, OpenPhase};
 use rusqlite::Connection;
+use std::time::Instant;
 
 /// Tables sharing the `(id, body, generation, source_path, source_sha256)` shape.
 pub(crate) const UNIFORM_TABLES: &[&str] = &[
@@ -246,13 +247,26 @@ const INBOUND_ACTIVITY: &str = "\
 CREATE INDEX IF NOT EXISTS inbound_activity ON inbound_journal (received_at_ms)
 WHERE json_type(payload, '$.sense_id') IS NOT NULL;";
 
+// 512 rows: Copilot 2026-12-27, room for hundreds of recent turn boundaries and warnings; guess.
+// INSERT OR REPLACE reuses the oldest slot in one statement, even across writers and restarts.
+const DAEMON_EVENTS: &str = "
+CREATE TABLE IF NOT EXISTS daemon_events (
+    seq INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    level TEXT NOT NULL,
+    component TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    turn_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS daemon_event_slot ON daemon_events (seq % 512);";
+
 /// Whether the database has what came without a new schema version.
 fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
-         AND 2 = (SELECT count(*) FROM sqlite_master \
-                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity'))",
+         AND 3 = (SELECT count(*) FROM sqlite_master \
+                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'daemon_event_slot'))",
         [],
         |r| r.get(0),
     )?;
@@ -281,20 +295,20 @@ pub(crate) fn read_version(conn: &Connection) -> Result<u32> {
 
 fn ensure_column(
     tx: &rusqlite::Transaction<'_>,
-    phase: &mut OpenPhase,
+    step: &mut impl FnMut(OpenPhase),
     version: usize,
     table: &str,
     column: &str,
     sql_type: &str,
 ) -> Result<()> {
-    *phase = OpenPhase::ColumnCheck(version);
+    step(OpenPhase::ColumnCheck(version));
     let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
     if !columns.iter().any(|c| c == column) {
-        *phase = OpenPhase::ColumnAdd(version);
+        step(OpenPhase::ColumnAdd(version));
         tx.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {column} {sql_type};"
         ))?;
@@ -314,21 +328,50 @@ pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
 }
 
 pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
+    migrate_with_timing(conn, phase, None)
+}
+
+pub(crate) fn migrate_with_timing(
+    conn: &mut Connection,
+    phase: &mut OpenPhase,
+    timing: Option<&mut MigrationTiming>,
+) -> Result<()> {
     *phase = OpenPhase::VersionRead;
     if supported_version(conn)? == SCHEMA_VERSION && has_unversioned(conn)? {
         return Ok(());
     }
     let all = migrations();
     *phase = OpenPhase::BeginImmediate;
+    let begin = timing.as_ref().map(|_| Instant::now());
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    *phase = OpenPhase::VersionReread;
+    if let (Some(timing), Some(begin)) = (timing, begin) {
+        let acquired = Instant::now();
+        let mut steps = Vec::new();
+        let result = migrate_locked(tx, &all, |next| {
+            *phase = next;
+            steps.push((next, acquired.elapsed()));
+        });
+        // The transaction has committed or dropped, before freeing the SQL strings.
+        timing.record(acquired - begin, acquired.elapsed(), result.is_ok(), steps);
+        result
+    } else {
+        migrate_locked(tx, &all, |next| *phase = next)
+    }
+}
+
+fn migrate_locked(
+    tx: rusqlite::Transaction<'_>,
+    all: &[String],
+    mut step: impl FnMut(OpenPhase),
+) -> Result<()> {
+    step(OpenPhase::VersionReread);
     let live = supported_version(&tx)?;
     for (idx, sql) in all.iter().enumerate().skip(live as usize) {
         let version = idx + 1;
-        *phase = OpenPhase::MigrationSql(version);
+        step(OpenPhase::MigrationSql(version));
         tx.execute_batch(sql)?;
         let mut column =
-            |table, name, sql_type| ensure_column(&tx, phase, version, table, name, sql_type);
+            |table, name, sql_type| ensure_column(&tx, &mut step, version, table, name, sql_type);
         if version == 4 {
             column("side_effect_payloads", "approval_checkpoint_id", "TEXT")?;
             column("side_effect_payloads", "approval_digest", "TEXT")?;
@@ -343,23 +386,27 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
                 "authoritative",
                 "INTEGER NOT NULL DEFAULT 1 CHECK (authoritative IN (0,1))",
             )?;
-            *phase = OpenPhase::MigrationSql(version);
+            step(OpenPhase::MigrationSql(version));
             tx.execute(
                 "UPDATE runtime_blobs SET authoritative = 0 \
                  WHERE substr(key, 1, 16) = 'session_history:'",
                 [],
             )?;
         }
-        *phase = OpenPhase::VersionUpdate(version);
+        step(OpenPhase::VersionUpdate(version));
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
     }
     for table in MADE_ON_A_MACHINE {
         let version = SCHEMA_VERSION as usize;
-        ensure_column(&tx, phase, version, table, "machine_id", "TEXT")?;
+        ensure_column(&tx, &mut step, version, table, "machine_id", "TEXT")?;
     }
+    step(OpenPhase::InboundChatIndex);
     tx.execute_batch(INBOUND_CHAT)?;
+    step(OpenPhase::InboundActivityIndex);
     tx.execute_batch(INBOUND_ACTIVITY)?;
-    *phase = OpenPhase::Commit(SCHEMA_VERSION);
+    step(OpenPhase::DaemonEvents);
+    tx.execute_batch(DAEMON_EVENTS)?;
+    step(OpenPhase::Commit(SCHEMA_VERSION));
     tx.commit()?;
     Ok(())
 }

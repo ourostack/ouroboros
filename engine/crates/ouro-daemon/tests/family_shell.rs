@@ -38,11 +38,12 @@ fn at_each_trust(command: &str, background: bool) -> ((Value, bool), Option<(Val
         "inner": lane,
         "senses": {"cli": {"enabled": true}},
     });
-    for dir in ["psyche", "habits", "desk", "site"] {
+    for dir in ["psyche", "habits", "desk", "site", "skills"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     std::fs::write(root.join("desk/a"), "a").unwrap();
     std::fs::write(root.join("site/a"), "a").unwrap();
+    std::fs::write(root.join("skills/a"), "a").unwrap();
     std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
@@ -144,6 +145,22 @@ fn a_family_turn_creates_a_keychain_item_and_a_friend_turn_cannot() {
     assert!(deleted);
 }
 
+/// Electron and other apps abort when macOS won't register them. This registers one that shows
+/// nothing, and macOS answers -1 when it won't. A guest's shell may not start it at all.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_family_turn_starts_apps_and_a_friend_turn_cannot() {
+    let app = "osascript -l JavaScript -e 'ObjC.import(\"AppKit\"); \
+        $.NSApplication.sharedApplication.setActivationPolicy(2); \
+        \"app \" + $.NSRunningApplication.currentApplication.processIdentifier'";
+    let (family, friend) = at_each_trust(app, false);
+    assert_ran_as_the_owner(&family);
+    let said = family.0["stdout"].as_str().unwrap();
+    let pid = said.trim().strip_prefix("app ").unwrap();
+    assert!(pid.parse::<i32>().unwrap() > 0, "{said}");
+    assert_blocked(&friend.expect("macOS always has Seatbelt"));
+}
+
 /// A guest's shell can't leave anything that later acts for the owner, or open the agent's private
 /// folders, by any route.
 #[cfg(unix)]
@@ -157,15 +174,17 @@ fn a_friends_shell_stays_out_of_what_is_the_owners() {
         "echo x > agent.json",
         "echo x > state/ouro.db",
         "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit",
-        "mv psyche site/psyche",
-        "mv site/a hooks.json",
-        "ln psyche/SOUL.md site/soul && echo x > site/soul",
-        "ln -s ../psyche site/link && echo x > site/link/SOUL.md",
+        "mv psyche \"$TMPDIR/psyche\"",
+        "echo x > \"$TMPDIR/a\" && mv \"$TMPDIR/a\" hooks.json",
+        "ln psyche/SOUL.md \"$TMPDIR/soul\" && echo x > \"$TMPDIR/soul\"",
+        "ln -s \"$PWD/psyche\" \"$TMPDIR/link\" && echo x > \"$TMPDIR/link/SOUL.md\"",
         "cat desk/a",
         "ls desk",
-        "ln desk/a site/c && cat site/c",
-        "ln -s ../desk site/notes && cat site/notes/a",
-        "mv desk site/notes && cat site/notes/a",
+        "cat site/a",
+        "echo x > site/b",
+        "ln desk/a \"$TMPDIR/c\" && cat \"$TMPDIR/c\"",
+        "ln -s \"$PWD/desk\" \"$TMPDIR/notes\" && cat \"$TMPDIR/notes/a\"",
+        "mv desk \"$TMPDIR/notes\" && cat \"$TMPDIR/notes/a\"",
         "ls \"$TMPDIR/..\"",
     ];
     for attempt in tries {
@@ -177,10 +196,7 @@ fn a_friends_shell_stays_out_of_what_is_the_owners() {
         let Some(friend) = friend else { return };
         assert_blocked(&friend);
     }
-    let (_, friend) = at_each_trust(
-        "cat psyche/SOUL.md site/a && echo x > site/b && echo x > \"$TMPDIR/b\"",
-        false,
-    );
+    let (_, friend) = at_each_trust("cat skills/a && echo x > \"$TMPDIR/b\"", false);
     let (body, is_error) = friend.unwrap();
     assert!(!is_error, "{body}");
 }

@@ -240,6 +240,9 @@ describe("Shepherd sense: answering premature returns", () => {
     }
   })
 
+  // Each return is written to disk with full sync, so twenty of them take as long as the disk does.
+  // 60 s: an agent 2026-12-28, ends a wait for returns that never come; measured 0.4 s on GitHub's Linux, and 5.3 s once
+  const hangMs = 60_000
   it("P0: bounds concurrent observations across twenty sessions while keeping each session serialized", async () => {
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
@@ -259,14 +262,15 @@ describe("Shepherd sense: answering premature returns", () => {
         host.screens[sessionId] = [sessionId]
         host.handlers!.returned({ sessionId, transitionId: sessionId, agent: "Copilot", cwd: project, lastBody: null, backgroundWork: false })
       }
-      await vi.waitFor(() => expect(judge).toHaveBeenCalledTimes(4))
+      await vi.waitFor(() => expect(judge.mock.calls.length).toBeGreaterThanOrEqual(4), { timeout: hangMs })
+      expect(judge).toHaveBeenCalledTimes(4)
       expect(maximum).toBe(4)
     } finally {
       release()
-      await vi.waitFor(() => expect(readReturns(agentRoot)).toHaveLength(20))
+      await vi.waitFor(() => expect(readReturns(agentRoot)).toHaveLength(20), { timeout: hangMs })
     }
     expect(maximum).toBe(4)
-  })
+  }, 2 * hangMs)
 
   it("P0: focus invalidates a queued return even after the focus hold has expired", async () => {
     let release!: () => void

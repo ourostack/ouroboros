@@ -29,6 +29,7 @@ use ouro_sense_host::runner::{
     ApprovalDecision, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
 use ouro_sense_host::steer;
+use ouro_sense_host::transcribe::Transcriber;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{InboundParams, NullSink};
 use sense_ahp::{AhpSense, AhpSenseConfig, SENSE_ID, TRANSPORT};
@@ -36,6 +37,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
@@ -170,12 +172,20 @@ struct Rig {
 
 impl Rig {
     fn start(runner: Arc<dyn TurnRunner>) -> Rig {
-        let bundle = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), runner, |_| {})
+    }
+
+    fn start_in(
+        bundle: tempfile::TempDir,
+        runner: Arc<dyn TurnRunner>,
+        configure: impl FnOnce(&mut MediaPolicy),
+    ) -> Rig {
         let state = bundle.path().join("state");
         std::fs::create_dir_all(state.join("media")).unwrap();
         // The daemon's policy: its own staging root, plus the folders senses stage under.
         let mut policy = MediaPolicy::new(&state.join("media"));
         policy.extra_staging_roots.push(state.join("senses"));
+        configure(&mut policy);
         let mut config = HostConfig::new("testagent", policy.clone());
         config.senses = vec![SenseBinding::new(
             SENSE_ID,
@@ -612,6 +622,261 @@ fn a_picture_with_no_words_is_staged_checked_by_the_host_and_seen_by_the_model()
     );
     assert_eq!(rig.status("t1"), Some(TurnStatus::Completed));
     drop(requests);
+    rig.shutdown();
+}
+
+#[derive(Debug, Default)]
+struct Ear(AtomicBool);
+
+impl Transcriber for Ear {
+    fn ready(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set_up(&self) -> Result<(), String> {
+        self.ready().then_some(()).ok_or("offline".into())
+    }
+
+    fn transcribe(&self, _: &Path) -> Result<String, String> {
+        self.set_up()?;
+        Ok("call me back".into())
+    }
+}
+
+fn voice_note() -> Value {
+    inline_file("note.m4a", "audio/mp4", b"\0\0\0\x1cftypM4A \0\0\0\0")
+}
+
+fn voice_rig(bundle: tempfile::TempDir, ear: &Arc<Ear>) -> Rig {
+    let runner = Arc::new(core_runner(echo_model(), Arc::new(NoTools)));
+    Rig::start_in(bundle, runner, |media| {
+        media.transcriber = Some(ear.clone());
+        media.set_up_retry = Duration::from_millis(10);
+    })
+}
+
+fn send_file(rig: &Rig, app: &mut Ws, seq: u64, id: &str, file: Value) -> String {
+    let r = app.dispatch(seq, prompt(id, "", &[file]));
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(app.action("chat/turnComplete")["action"]["turnId"], id);
+    assert!(rig.host.wait_idle(T));
+    let turns = app.turns();
+    turns.last().unwrap()["responseParts"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn follow_ups(rig: &Rig) -> Vec<Value> {
+    rig.store
+        .query_readonly(
+            "SELECT json_extract(payload, '$.params.transport_meta.ahp.item_id') AS item \
+             FROM inbound_journal WHERE json_extract(payload, '$.params.transport_meta.late_transcript') \
+             ORDER BY seq",
+            QueryOptions::default(),
+        )
+        .unwrap()
+        .rows
+}
+
+#[test]
+fn repeated_voice_note_is_heard_in_the_second_message_when_ready() {
+    let ear = Arc::new(Ear::default());
+    let rig = voice_rig(tempfile::tempdir().unwrap(), &ear);
+    let mut app = Ws::client(rig.addr());
+    let first = send_file(&rig, &mut app, 1, "t1", voice_note());
+    assert!(first.contains("will follow by itself"), "{first}");
+    ear.0.store(true, Ordering::SeqCst);
+    app.action("chat/turnComplete");
+    assert!(rig.host.wait_idle(T));
+    let second = send_file(&rig, &mut app, 2, "t2", voice_note());
+    assert!(second.contains("call me back"), "{second}");
+    assert!(!second.contains("will follow"), "{second}");
+    assert_eq!(follow_ups(&rig), [json!({"item": "t1"})]);
+    assert_eq!(app.turns().len(), 3);
+    rig.shutdown();
+}
+
+#[test]
+fn repeated_video_is_heard_again_when_the_preview_tool_arrives() {
+    static PREVIEW_READY: AtomicBool = AtomicBool::new(false);
+    let runner = Arc::new(core_runner(echo_model(), Arc::new(NoTools)));
+    let rig = Rig::start_in(tempfile::tempdir().unwrap(), runner, |media| {
+        media.transcriber = Some(Arc::new(Ear(AtomicBool::new(true))));
+        media.set_up_retry = Duration::from_millis(10);
+        media.get_ffmpeg = Some(|| Err("offline".into()));
+        media.ffmpeg = || {
+            if !PREVIEW_READY.load(Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+            // Signal readiness without launching real tools or decoding a recording.
+            Ok(ouro_sense_host::preview::Ffmpeg {
+                ffmpeg: PathBuf::new(),
+                ffprobe: PathBuf::new(),
+                timeout: T,
+            })
+        };
+    });
+    let mut app = Ws::client(rig.addr());
+    let video = inline_file("note.mov", "video/quicktime", b"\0\0\0\x14ftypqt  \0\0\0\0");
+    let first = send_file(&rig, &mut app, 1, "v1", video.clone());
+    PREVIEW_READY.store(true, Ordering::SeqCst);
+    assert!(
+        first.contains("call me back") && first.contains("will follow"),
+        "{first}"
+    );
+    app.action("chat/turnComplete");
+    assert!(rig.host.wait_idle(T));
+    let second = send_file(&rig, &mut app, 2, "v2", video);
+    assert!(
+        second.contains("call me back") && !second.contains("will follow"),
+        "{second}"
+    );
+    assert_eq!(follow_ups(&rig), [json!({"item": "v1"})]);
+    rig.shutdown();
+}
+
+#[test]
+fn repeated_voice_note_waiting_twice_follows_each_message_once_even_on_redelivery() {
+    let ear = Arc::new(Ear::default());
+    let rig = voice_rig(tempfile::tempdir().unwrap(), &ear);
+    let mut app = Ws::client(rig.addr());
+    for (seq, id) in [(1, "t1"), (2, "t2")] {
+        let reply = send_file(&rig, &mut app, seq, id, voice_note());
+        assert!(reply.contains("will follow by itself"), "{reply}");
+    }
+    let first = rig.journaled("t1").unwrap();
+    assert_eq!(first.attachments, rig.journaled("t2").unwrap().attachments);
+    let client = rig.sense.as_ref().unwrap().client();
+    assert!(client.send_inbound(&first).unwrap().duplicate);
+    let pending = follow_ups(&rig);
+    ear.0.store(true, Ordering::SeqCst);
+    for _ in &pending {
+        app.action("chat/turnComplete");
+    }
+    assert_eq!(pending, [json!({"item": "t1"}), json!({"item": "t2"})]);
+    assert!(client.send_inbound(&first).unwrap().duplicate);
+    assert!(rig.host.wait_idle(T));
+    let turns = app.turns();
+    assert_eq!(turns.len(), 4, "{turns:?}");
+    for turn in &turns[2..] {
+        let reply = turn["responseParts"][0]["content"].as_str().unwrap();
+        assert!(reply.contains("call me back"), "{reply}");
+    }
+    rig.shutdown();
+}
+
+#[test]
+fn repeated_voice_note_replay_keeps_one_follow_up_per_turn_and_pending_message() {
+    for legacy in [false, true] {
+        for origin in [Origin::Turn, Origin::Queued, Origin::Steering] {
+            restart_with_follow_up(legacy, origin);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Origin {
+    Turn,
+    Queued,
+    Steering,
+}
+
+fn restart_with_follow_up(legacy: bool, origin: Origin) {
+    // Both messages arrived before the first follow-up was journaled.
+    let bundle = tempfile::tempdir().unwrap();
+    let stager = sense_ahp::Stager::new(Some(bundle.path().join("state/media")));
+    let msg = serde_json::from_value(message("", &[voice_note()])).unwrap();
+    let mut source = sense_ahp::PromptSource {
+        chat: PRIMARY_CHAT,
+        client_id: CLIENT,
+        client_seq: Some(1),
+        item_id: "t1",
+        pending: !matches!(origin, Origin::Turn),
+        steer: matches!(origin, Origin::Steering),
+        sent_at: 1,
+    };
+    let staged = stager.stage(&msg);
+    let original = sense_ahp::inbound_for(&source, &msg, &staged);
+    // Delivery metadata can change; the turn and pending message have different journal keys.
+    source.client_seq = None;
+    let mut late = sense_ahp::inbound_for(&source, &msg, &staged);
+    source.pending = !source.pending;
+    source.steer = false;
+    let other = sense_ahp::inbound_for(&source, &msg, &staged);
+    let handle = &original.attachments[0].handle;
+    late.idempotency_key = if legacy {
+        format!("heard:{handle}")
+    } else {
+        format!("heard:{}:{handle}", original.idempotency_key)
+    };
+    let steering = matches!(origin, Origin::Steering);
+    let mut expected = vec![format!("{SENSE_ID}:{TRANSPORT}:{}", late.idempotency_key)];
+    if !steering {
+        expected.push(format!(
+            "{SENSE_ID}:{TRANSPORT}:heard:{}:{handle}",
+            other.idempotency_key
+        ));
+    }
+    late.transport_meta["late_transcript"] = json!(true);
+    late.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
+        text: "[what is in the voice note they sent earlier]".into(),
+    }];
+    let store = ArcStore::open_bundle(bundle.path()).unwrap();
+    // Steering can read its file ahead of the earlier turn. That turn finished before
+    // the crash, leaving just the steering message and its transcript to replay.
+    let mut messages = [original, other, late];
+    if steering {
+        messages.swap(0, 1);
+    }
+    for p in messages {
+        let key = format!("{SENSE_ID}:{TRANSPORT}:{}", p.idempotency_key);
+        let event = ouro_arc::InboundEvent {
+            transport: TRANSPORT,
+            idempotency_key: &key,
+            payload: &json!({"sense_id": SENSE_ID, "key": key, "params": p, "bound_approval": null}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+    }
+    if steering {
+        store.complete_turn(&Rig::key("t1")).unwrap();
+    }
+    drop(store);
+
+    let ear = Arc::new(Ear::default());
+    let rig = voice_rig(bundle, &ear);
+    rig.wait_for("the original messages to finish", || {
+        rig.status("t1") == Some(TurnStatus::Completed)
+            && rig.status("pending:t1") == Some(TurnStatus::Completed)
+    });
+    let mut app = Ws::client(rig.addr());
+    let pending = follow_ups(&rig);
+    ear.0.store(true, Ordering::SeqCst);
+    for _ in &pending {
+        app.action("chat/turnComplete");
+    }
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        pending.len(),
+        expected.len(),
+        "legacy={legacy}, origin={origin:?}"
+    );
+    for key in expected {
+        let turn = rig.store.turn_attempt(&key).unwrap().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed, "{key}");
+        assert_eq!(turn.attempts, 1, "{key}");
+    }
+    let turns = app.turns();
+    assert_eq!(turns.len(), 2 * pending.len(), "{turns:?}");
+    for turn in &turns[pending.len()..] {
+        let reply = turn["responseParts"][0]["content"].as_str().unwrap();
+        assert!(reply.contains("call me back"), "{reply}");
+    }
+    let next = send_file(&rig, &mut app, 2, "t2", voice_note());
+    assert!(
+        next.contains("call me back") && !next.contains("will follow"),
+        "{next}"
+    );
     rig.shutdown();
 }
 

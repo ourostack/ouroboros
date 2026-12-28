@@ -601,7 +601,10 @@ impl Connect<'_> {
     /// What this can't do: Azure sends the bot's messages where a person points it.
     fn left_in_azure(&self, app: &str, port: u16, endpoint: Option<&str>) -> String {
         let listed = (self.run)("launchctl", &["list"]).ok();
-        let moved = teams_endpoint::controller_in(listed.as_deref()) == Controller::Other;
+        let moved = matches!(
+            teams_endpoint::controller_in(listed.as_deref()),
+            Controller::V1 | Controller::Other
+        );
         let there = match endpoint {
             Some(endpoint) => endpoint.to_string(),
             None => format!("https://<the address of your tunnel to port {port}>/api/messages"),
@@ -1289,11 +1292,15 @@ impl Connect<'_> {
         )
     }
 
-    fn failed(&self, (problem, fix): Stop) -> ExecResult {
+    fn refusal(&self, (problem, fix): Stop) -> OutcomeBuilder {
         let mut out = failure("senses", "sense_connect_failed", problem, fix);
         out.postcondition.how =
             "asked launchd, the daemon and what the channel answers with".into();
-        reply(out, String::new())
+        out
+    }
+
+    fn failed(&self, stop: Stop) -> ExecResult {
+        reply(self.refusal(stop), String::new())
     }
 
     fn outcome(&self, state: OutcomeState, data: Value, text: String) -> ExecResult {
@@ -2546,10 +2553,20 @@ mod tests {
         mac.untouched();
     }
 
-    /// An address on this Mac that nothing listens on.
+    /// An address on this Mac that nothing listens on, and that no other test here is given. It is
+    /// below the ports a system picks for `:0`, where a server in another test could take it.
     fn free() -> String {
-        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        at.local_addr().unwrap().to_string()
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        const FIRST: u16 = 20_000;
+        const COUNT: u16 = 10_000;
+        // Test runs side by side start apart.
+        let start = (std::process::id() % u32::from(COUNT)) as u16;
+        (0..COUNT)
+            .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed) % COUNT) % COUNT)
+            .map(|port| format!("127.0.0.1:{port}"))
+            .find(|at| !answers(at.parse().unwrap()) && std::net::TcpListener::bind(at).is_ok())
+            .unwrap()
     }
 
     #[test]

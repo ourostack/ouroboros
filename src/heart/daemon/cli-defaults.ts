@@ -9,6 +9,7 @@ import { execFileSync, spawn, execSync } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { Duplex } from "node:stream"
 import { getAgentBundlesRoot, getAgentRoot, getRepoRoot, PROVIDER_CREDENTIALS, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { installOuroCommand as defaultInstallOuroCommand } from "../versioning/ouro-path-installer"
@@ -160,6 +161,20 @@ export async function defaultStartDaemonForFrontend(
 
 function defaultWriteStdout(text: string): void {
   process.stdout.write(text.endsWith("\n") ? text : `${text}\n`)
+}
+
+export function stdoutPipeWriter(stdout: NodeJS.WritableStream & { isTTY?: boolean }): OuroCliDeps["writePipe"] {
+  // Node makes stdout a two-way stream for a pipe and a write-only one for a file.
+  if (stdout.isTTY || !(stdout instanceof Duplex)) return undefined
+  return text => new Promise((resolve, reject) => {
+    stdout.once("error", reject)
+    stdout.write(text, error => {
+      // A failed write also emits 'error' after this callback.
+      if (error) return reject(error)
+      stdout.off("error", reject)
+      resolve()
+    })
+  })
 }
 
 /* v8 ignore start -- thin terminal adapter around process stdout @preserve */
@@ -554,6 +569,17 @@ function defaultHandOffDaemonRuntimeReplacement(): RuntimeReplacementHandoff | n
   })
 }
 
+// Callback readline and older Node promise interfaces close on Ctrl+C without settling the question.
+function interruptible(rl: import("readline").Interface | import("readline/promises").Interface, answer: Promise<string>): Promise<string> {
+  const interrupted = new Promise<never>((_, reject) => {
+    rl.once("SIGINT", () => {
+      process.stdout.write("\n")
+      reject(Object.assign(new Error("Aborted with Ctrl+C"), { code: "ABORT_ERR" }))
+    })
+  })
+  return Promise.race([answer, interrupted])
+}
+
 async function defaultPromptInput(question: string): Promise<string> {
   // The unattended updater runs `ouro up` with no one to answer; take the
   // default answer instead of waiting on a stdin that never ends. Piped
@@ -565,7 +591,7 @@ async function defaultPromptInput(question: string): Promise<string> {
     output: process.stdout,
   })
   try {
-    const response = await rl.question(question)
+    const response = await interruptible(rl, rl.question(question))
     return response.trim()
   } finally {
     rl.close()
@@ -596,14 +622,14 @@ async function defaultPromptSecret(question: string): Promise<string> {
     }
   }
   try {
-    const response = await new Promise<string>((resolve) => {
+    const answer = new Promise<string>((resolve) => {
       rl.question(question, (answer) => {
         process.stdout.write("\n")
         resolve(answer)
       })
       muted = true
     })
-    return response.trim()
+    return (await interruptible(rl, answer)).trim()
   } finally {
     if (originalWriteToOutput) {
       mutableRl._writeToOutput = originalWriteToOutput
@@ -929,6 +955,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       process.exitCode = Math.max(current, code)
     },
     writeRaw: defaultWriteRaw,
+    writePipe: stdoutPipeWriter(process.stdout),
     isTTY: process.stdout.isTTY === true,
     checkSocketAlive: checkDaemonSocketAlive,
     cleanupStaleSocket: defaultCleanupStaleSocket,
@@ -1032,10 +1059,10 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       read: () => readHostSelfUpdateConfig(getOuroCliHome()),
       write: (config) => writeHostSelfUpdateConfig(getOuroCliHome(), config),
     },
-    runSelfUpdate: async () => {
+    runSelfUpdate: async (installedVersion) => {
       const { runSelfUpdate } = await import("../versioning/self-update")
       const { createDefaultSelfUpdateDeps } = await import("../versioning/self-update-defaults")
-      return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }))
+      return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }), installedVersion)
     },
     ensureUpdaterAgent: () => ensureDefaultUpdaterAgent(),
     readMacUpdates: () => defaultMacUpdates(),

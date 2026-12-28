@@ -5,35 +5,75 @@
 //! ```json
 //! {"infra": [
 //!   {"name": "vault", "url": "https://vault.example/alive", "fix": "..."},
-//!   {"name": "mail-mx", "github_run": "owner/repo/probe.yml", "fix": "..."},
+//!   {"name": "mail-mx", "github_run": "owner/repo/probe.yml", "max_hours": 3, "fix": "..."},
 //!   {"name": "vault-backup", "dir": "~/backups", "newest": "vault-pg-*.dump", "max_hours": 26}
 //! ]}
 //! ```
 //!
 //! `url` must answer 200 (three tries, 5 s apart); `github_run` is the newest completed run of
-//! that workflow on `main`, read with `gh`, and must have succeeded; `dir` holds a file matching
-//! `newest` (one `*`) that is non-empty and under `max_hours` old (default 26). `fix` is what the
-//! red line tells the reader to do; `actor` defaults to `agent-runnable`.
+//! that workflow on `main`, read with `gh`, which must have succeeded; `dir` holds a non-empty file
+//! matching `newest` (one `*`). That run or file must be under `max_hours` old (default 26). `fix` is
+//! what the red line tells the reader to do; `actor` defaults to `agent-runnable`. When GitHub can't
+//! be asked about a run, the line says that instead, since it knows nothing of the service. A run
+//! already told as failed or too old stays red then.
 
+use crate::doctor_build::{Github, NoAnswer};
 use crate::doctor_report::Line;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-/// One `infra` entry's line.
-pub(crate) fn check(entry: &Value, home: Option<&Path>) -> Line {
+/// Between what a red line said and why it couldn't be checked again.
+const SINCE: &str = "; since then ";
+
+/// One `infra` entry's line. `told` is [`crate::doctor_tell::infra_told`].
+pub(crate) fn check(
+    entry: &Value,
+    home: Option<&Path>,
+    github: Github,
+    told: &BTreeMap<String, String>,
+) -> Line {
     let name = entry["name"].as_str().unwrap_or("infra");
+    let max_hours = entry["max_hours"].as_f64().unwrap_or(26.0);
+    let mut problem_before = None;
     let verdict = if let Some(url) = entry["url"].as_str() {
         url_answers(url, 3, Duration::from_secs(5))
     } else if let Some(run) = entry["github_run"].as_str() {
-        newest_run(run)
+        let workflow = run.rsplit('/').next().unwrap_or(run);
+        let start = format!("{name}: the newest {workflow} run (");
+        // The latest of them, since each begins with its run's date.
+        let before = told
+            .iter()
+            .filter(|(_, says)| says.starts_with(&start))
+            .max_by_key(|(_, says)| *says);
+        // GitHub can still list the run before the one that was told.
+        let told_at = before.and_then(|(_, says)| says.strip_prefix(&start)?.split(')').next());
+        let newest = newest_run(run, github).and_then(|r| match told_at {
+            Some(at) if r.at.as_str() < at => {
+                Err(NoAnswer::NotNow(format!("it lists none since {}", r.at)))
+            }
+            _ => Ok(r),
+        });
+        match newest {
+            Ok(run) => run.verdict(max_hours, SystemTime::now()),
+            Err(no) => {
+                let line = unasked(name, run, &no);
+                let Some((problem, says)) = before.filter(|_| line.ok) else {
+                    return line;
+                };
+                let bare = |s: &str| s.replacen(&format!("{name}: "), "", 1);
+                problem_before = Some(bare(problem));
+                let says = bare(says.split(SINCE).next().unwrap_or(says));
+                Err(format!("{says}{SINCE}{}", line.says))
+            }
+        }
     } else if let Some(dir) = entry["dir"].as_str() {
         let dir = ouro_mind::expand_tilde(dir, home).unwrap_or_else(|| dir.into());
         newest_file(
             &dir,
             entry["newest"].as_str().unwrap_or("*"),
-            entry["max_hours"].as_f64().unwrap_or(26.0),
+            max_hours,
             SystemTime::now(),
         )
     } else {
@@ -57,6 +97,8 @@ pub(crate) fn check(entry: &Value, home: Option<&Path>) -> Line {
                     .into(),
             ),
             actor: Some(entry["actor"].as_str().unwrap_or("agent-runnable").into()),
+            unread: problem_before.is_some(),
+            problem: problem_before,
             ..Line::default()
         },
     }
@@ -82,39 +124,81 @@ fn url_answers(url: &str, tries: u32, gap: Duration) -> Result<String, String> {
     Err(format!("{url} answered {last}, {tries} tries"))
 }
 
-/// The newest completed run of `owner/repo/workflow.yml` on `main`, which must have succeeded.
-fn newest_run(spec: &str) -> Result<String, String> {
-    let (repo, workflow) = spec
-        .rsplit_once('/')
-        .ok_or_else(|| format!("`{spec}` isn't owner/repo/workflow.yml"))?;
-    let mut gh = Command::new("gh");
-    gh.env("PATH", ouro_core::exec::tool_path())
-        .args(["run", "list", "--repo", repo, "--workflow", workflow])
-        .args(["--branch", "main", "--status", "completed", "--limit", "1"])
-        .args(["--json", "conclusion,createdAt,url"]);
-    ouro_core::exec::find_program(&mut gh);
-    let out = gh
-        .output()
-        .map_err(|e| format!("couldn't run `gh` to read {spec}: {e}"))?;
-    let runs: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        format!(
-            "`gh run list` for {spec} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-    })?;
-    run_verdict(workflow, &runs[0])
+/// What an entry's line says when its workflow run couldn't be read, which blames no service. Only
+/// what won't clear by itself is red, with its own fix.
+fn unasked(name: &str, spec: &str, no: &NoAnswer) -> Line {
+    let later = matches!(no, NoAnswer::NotNow(_));
+    let next = if later {
+        "; doctor asks again on its next run"
+    } else {
+        ""
+    };
+    Line {
+        area: name.into(),
+        ok: later,
+        unread: true,
+        says: format!("couldn't check: GitHub gave no run of {spec} ({}){next}", no.why()),
+        fix: (!later).then(|| {
+            format!("check that {spec} runs on `main` and that `gh api` on this machine can read it, or correct `github_run` in ~/.ouro-cli/fleet.json")
+        }),
+        actor: (!later).then(|| "agent-runnable".into()),
+        ..Line::default()
+    }
 }
 
-fn run_verdict(workflow: &str, run: &Value) -> Result<String, String> {
-    let (Some(conclusion), Some(at)) = (run["conclusion"].as_str(), run["createdAt"].as_str())
-    else {
-        return Err(format!("{workflow} has no completed run on main"));
-    };
-    let says = format!("the newest {workflow} run ({at}) {conclusion}");
-    if conclusion == "success" {
-        Ok(says.replace(" success", " succeeded"))
-    } else {
-        Err(format!("{says}: {}", run["url"].as_str().unwrap_or("")))
+/// A completed workflow run.
+#[derive(Debug)]
+struct Run {
+    workflow: String,
+    conclusion: String,
+    at: String,
+    ended_ms: u64,
+    url: String,
+}
+
+/// The newest completed run of `owner/repo/workflow.yml` on `main`.
+fn newest_run(spec: &str, github: Github) -> Result<Run, NoAnswer> {
+    let missing = |why: &str| NoAnswer::Missing(why.into());
+    let (repo, workflow) = spec
+        .rsplit_once('/')
+        .ok_or_else(|| missing("it isn't owner/repo/workflow.yml"))?;
+    let said = github(
+        &format!(
+            "repos/{repo}/actions/workflows/{workflow}/runs?branch=main&status=completed&per_page=1"
+        ),
+        ".workflow_runs[0] // {}",
+    )?;
+    let run: Value = serde_json::from_str(&said)
+        .map_err(|_| NoAnswer::NotNow("its answer wasn't a workflow run".into()))?;
+    let text = |key: &str| run[key].as_str().unwrap_or_default().to_string();
+    let ms = |key: &str| ouro_arc::parse_iso8601_utc_ms(&text(key)).ok();
+    Ok(Run {
+        workflow: workflow.into(),
+        conclusion: text("conclusion"),
+        at: text("created_at"),
+        // A run that is run again keeps when it was created.
+        ended_ms: ms("updated_at").ok_or_else(|| missing("no completed run on main"))?,
+        url: text("html_url"),
+    })
+}
+
+impl Run {
+    /// It succeeded, and lately.
+    fn verdict(&self, max_hours: f64, now: SystemTime) -> Result<String, String> {
+        // These words are the red line's identity to `--tell`, so changing them tells it again.
+        let says = format!("the newest {} run ({})", self.workflow, self.at);
+        if self.conclusion != "success" {
+            return Err(format!("{says} {}: {}", self.conclusion, self.url));
+        }
+        let age_ms = crate::doctor_tell::ms(now).saturating_sub(self.ended_ms);
+        let hours = Duration::from_millis(age_ms).as_secs_f64() / 3600.0;
+        if hours < max_hours {
+            Ok(format!("{says} succeeded"))
+        } else {
+            Err(format!(
+                "{says} succeeded, but ended {hours:.1} h ago; one should have run in the last {max_hours} h"
+            ))
+        }
     }
 }
 
@@ -182,21 +266,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_run_must_have_succeeded_and_an_entry_with_nothing_to_check_is_red() {
-        let ok = json!({"conclusion": "success", "createdAt": "2026-12-20T14:00:00Z"});
-        assert_eq!(
-            run_verdict("mx-probe.yml", &ok),
-            Ok("the newest mx-probe.yml run (2026-12-20T14:00:00Z) succeeded".into())
-        );
-        let bad = json!({"conclusion": "failure", "createdAt": "t", "url": "https://run"});
-        assert_eq!(
-            run_verdict("mx-probe.yml", &bad),
-            Err("the newest mx-probe.yml run (t) failure: https://run".into())
-        );
-        assert!(run_verdict("x.yml", &Value::Null).is_err());
+    /// The `mail-mx` line when GitHub answers `said`.
+    fn mail(said: Result<Value, &str>) -> Line {
+        mail_after(said, &BTreeMap::new())
+    }
 
-        let l = check(&json!({"name": "odd", "fix": "say what to check"}), None);
+    fn mail_after(said: Result<Value, &str>, told: &BTreeMap<String, String>) -> Line {
+        let entry = json!({"name": "mail-mx", "github_run": "o/r/mx-probe.yml", "max_hours": 3,
+            "fix": "mail is probably down"});
+        check(
+            &entry,
+            None,
+            &|path, _| {
+                assert_eq!(
+                    path,
+                    "repos/o/r/actions/workflows/mx-probe.yml/runs?branch=main&status=completed&per_page=1"
+                );
+                said.clone().map(|v| v.to_string()).map_err(NoAnswer::read)
+            },
+            told,
+        )
+    }
+
+    fn run(conclusion: &str, hours_ago: u64) -> Value {
+        let at = crate::doctor_tell::now_ms() - hours_ago * 3_600_000;
+        let at = ouro_arc::format_iso8601_utc(at);
+        json!({"conclusion": conclusion, "created_at": at, "updated_at": at, "html_url": "https://run"})
+    }
+
+    #[test]
+    fn mail_is_blamed_only_for_a_probe_that_failed_or_is_too_old() {
+        let passed = mail(Ok(run("success", 1)));
+        assert!(passed.ok && !passed.unread, "{passed:?}");
+        assert!(passed.says.ends_with("succeeded"), "{passed:?}");
+        for (said, ends) in [
+            (run("failure", 1), "failure: https://run"),
+            // One that failed says so however old it is.
+            (run("failure", 9), "failure: https://run"),
+            (
+                run("success", 9),
+                "h ago; one should have run in the last 3 h",
+            ),
+        ] {
+            let red = mail(Ok(said));
+            assert!(!red.ok && red.says.ends_with(ends), "{red:?}");
+            assert_eq!(red.fix.as_deref(), Some("mail is probably down"));
+            assert_eq!(red.actor.as_deref(), Some("agent-runnable"));
+        }
+    }
+
+    #[test]
+    fn github_that_cannot_be_asked_says_so_and_needs_nobody() {
+        for refused in [
+            "gh: API rate limit exceeded for user ID 1. If you reach out to support (HTTP 403)",
+            "gh: HTTP 503",
+            "error connecting to api.github.com",
+        ] {
+            let line = mail(Err(refused));
+            assert!(line.ok && line.unread, "{line:?}");
+            assert!(line.fix.is_none() && line.actor.is_none(), "{line:?}");
+            assert!(
+                line.says
+                    .starts_with("couldn't check: GitHub gave no run of o/r/mx-probe.yml (")
+            );
+            assert!(
+                line.says.ends_with("; doctor asks again on its next run"),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_probe_stays_the_same_red_while_github_cannot_be_asked() {
+        let failure = mail(Ok(run("failure", 1)));
+        let key =
+            |l: &Line| ouro_daemon::senses::peers::problem(&l.area, l.problem.as_deref(), &l.says);
+        let told = |l: &Line| BTreeMap::from([(key(l), format!("mail-mx: {}", l.says))]);
+        let mut red = failure.clone();
+        // Told again later, it doesn't pile up.
+        for _ in 0..2 {
+            red = mail_after(Err("gh: HTTP 503"), &told(&red));
+            assert!(!red.ok, "{red:?}");
+            assert_eq!(key(&red), key(&failure));
+            assert_eq!(red.fix, failure.fix);
+            assert_eq!(
+                red.says,
+                format!(
+                    "{}; since then couldn't check: GitHub gave no run of o/r/mx-probe.yml (HTTP 503); doctor asks again on its next run",
+                    failure.says
+                )
+            );
+        }
+        // GitHub may still list the pass before the failure. One after it clears it, and so does
+        // the failed run when it is run again and passes, however long ago the agent was told.
+        let older = mail_after(Ok(run("success", 2)), &told(&failure));
+        assert!(!older.ok && key(&older) == key(&failure), "{older:?}");
+        let failed_at = failure.says.split(['(', ')']).nth(1).unwrap();
+        let mut again = run("success", 0);
+        again["created_at"] = json!(failed_at);
+        for passed in [again, run("success", 0)] {
+            assert!(mail_after(Ok(passed), &told(&failure)).ok);
+        }
+        // Of two that were told, the later one counts.
+        let mut both = told(&failure);
+        both.extend(told(&mail(Ok(run("cancelled", 3)))));
+        let older = mail_after(Ok(run("success", 2)), &both);
+        assert!(!older.ok && key(&older) == key(&failure), "{older:?}");
+        // What an older version told when it couldn't ask was never a failed probe.
+        let false_alarm = "mail-mx: `gh run list` for o/r/mx-probe.yml failed: HTTP 403";
+        let told = BTreeMap::from([(false_alarm.into(), false_alarm.into())]);
+        assert!(mail_after(Err("gh: HTTP 503"), &told).ok);
+    }
+
+    #[test]
+    fn a_probe_that_cannot_be_read_until_someone_acts_is_red_without_blaming_mail() {
+        for said in [
+            Err("gh: Not Found (HTTP 404)"),
+            Err("gh: Bad credentials (HTTP 401)"),
+            Ok(json!({})),
+        ] {
+            let line = mail(said);
+            assert!(!line.ok && line.unread, "{line:?}");
+            assert!(
+                line.fix
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("check that o/r/mx-probe.yml runs")
+            );
+        }
+        let odd = json!({"name": "odd", "fix": "say what to check"});
+        let l = check(&odd, None, &|_, _| unreachable!(), &BTreeMap::new());
         assert!(!l.ok);
         assert_eq!(l.fix.as_deref(), Some("say what to check"));
         assert_eq!(l.actor.as_deref(), Some("agent-runnable"));

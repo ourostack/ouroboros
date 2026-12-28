@@ -121,6 +121,8 @@ export interface ToolResultImage {
 }
 
 export interface ToolContext extends ProductToolContext {
+  /** The current turn's lifetime, not the lifetime of an explicitly backgrounded job. */
+  readonly signal?: AbortSignal;
   /** Set by the engine for one tool call: hands images from the result to the model. */
   attachToolImages?: (images: ToolResultImage[]) => void;
   /** Set by the engine for one tool call: called once every guard has passed, just before the handler runs. */
@@ -314,6 +316,11 @@ export interface ToolErrorCard {
 export interface ToolDoorCard {
   id: `tool:${string}`;
   group: string;
+  /**
+   * One line of 6 to 200 characters saying when to pick this over its neighbours, with at least three words that aren't
+   * in its name or description, and none of "always", "never", "do not", "use this whenever" or "you must".
+   * `npm run check:cards` checks it.
+   */
   when: string;
   effect: "read" | "write" | "consequential" | "person-only";
   errors: readonly ToolErrorCard[];

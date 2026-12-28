@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   startUpdateChecker: vi.fn(),
   stopUpdateChecker: vi.fn(),
   emitNervesEvent: vi.fn(),
+  refreshInstalledLauncher: vi.fn(),
   containerPolicy: null as null | { scheduler: "supercronic"; updates: "disabled" },
 }))
 
@@ -26,6 +27,11 @@ vi.mock("../../../heart/versioning/update-hooks", () => ({
   registerUpdateHook: vi.fn(),
   getRegisteredHooks: vi.fn(() => []),
   clearRegisteredHooks: vi.fn(),
+}))
+
+vi.mock("../../../heart/versioning/ouro-path-installer", async (original) => ({
+  ...await original<object>(),
+  refreshInstalledLauncher: (...a: any[]) => mocks.refreshInstalledLauncher(...a),
 }))
 
 // Mock bundle-meta hook (daemon imports this)
@@ -69,6 +75,19 @@ describe("daemon boot: applyPendingUpdates wiring", () => {
     mocks.stopUpdateChecker.mockClear()
     mocks.emitNervesEvent.mockClear()
     mocks.containerPolicy = null
+  })
+
+  it.each([
+    ["puts its version's launcher in place", null, 1],
+    ["leaves the launcher alone where updates are off", { scheduler: "supercronic" as const, updates: "disabled" as const }, 0],
+  ])("%s", async (_name, policy, times) => {
+    mocks.refreshInstalledLauncher.mockClear()
+    mocks.containerPolicy = policy
+    const { daemon } = makeDaemon(tmpSocketPath("daemon-boot-launcher"))
+    await daemon.start()
+    await daemon.stop()
+    expect(mocks.refreshInstalledLauncher).toHaveBeenCalledTimes(times)
+    if (times) expect(mocks.refreshInstalledLauncher).toHaveBeenCalledWith({ homeDir: os.homedir(), runningFrom: expect.stringMatching(/heart[\\/]daemon$/) })
   })
 
   function makeDaemon(socketPath: string, bundlesRoot?: string, extra: Record<string, unknown> = { selfUpdateLauncher: null }) {

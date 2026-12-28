@@ -35,6 +35,70 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn ten_bundles_hear_with_one_model_and_a_private_model_stays_private() {
+    use crate::turn_watchdog::{DEADLINE, stop_and_reap, wait_for_exit};
+    use ouro_daemon::sense_bridge::voice_note_transcriber;
+    use ouro_sense_host::transcribe::Transcriber;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    // Only the child sees this home. No test reads or writes the developer's models.
+    const CHILD: &str = "voice-notes-in-a-fresh-home";
+    const MODEL: &str = "tools/whisper-cpp/models/ggml-large-v3-turbo-q5_0.bin";
+    if std::env::args_os().next().unwrap() != CHILD {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg0(CHILD)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("HOME", home.path())
+            .spawn()
+            .unwrap();
+        match wait_for_exit(&mut child, DEADLINE, None) {
+            Ok(Some(status)) => assert!(status.success()),
+            result => panic!("voice notes: {result:?}; {}", stop_and_reap(&mut child)),
+        }
+        assert_eq!(
+            std::fs::read(home.path().join(".ouro-cli").join(MODEL)).unwrap(),
+            b"shared"
+        );
+        return;
+    }
+    let home = std::env::home_dir().unwrap();
+    write(&home, "source", "shared");
+    write(&home, "audio", "fixture");
+    for (name, body) in [("ffmpeg", "exit 0"), ("whisper-cli", r#"cat "$2""#)] {
+        write(&home, name, &format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(home.join(name), PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let hear = |state: &Path, source: &str| {
+        let mut ear = voice_note_transcriber(state);
+        ear.tools.dirs = vec![home.clone()];
+        ear.model.url = format!("file://{}", home.join(source).display());
+        ear.model.sha256 = format!("{:x}", Sha256::digest(b"shared"));
+        ear.set_up().unwrap();
+        ear.transcribe(&home.join("audio")).unwrap()
+    };
+    let old = home.join("old.ouro/state");
+    write(&old, MODEL, "private");
+    assert_eq!(hear(&old, "offline"), "private");
+    assert!(!home.join(".ouro-cli").join(MODEL).exists());
+    for i in 1..=10 {
+        let state = home.join(format!("{i}.ouro/state"));
+        std::fs::create_dir_all(&state).unwrap();
+        assert_eq!(
+            hear(&state, if i == 1 { "source" } else { "offline" }),
+            "shared"
+        );
+        assert!(!state.join(MODEL).exists());
+    }
+    assert_eq!(hear(&old, "offline"), "private");
+    assert_eq!(std::fs::read(old.join(MODEL)).unwrap(), b"private");
+    write(&home.join(".agentstate"), MODEL, "legacy");
+    assert_eq!(hear(&home.join("another.ouro/state"), "offline"), "legacy");
+}
+
 #[test]
 fn cached_or_keychain_only_credentials_are_not_counted_as_vault_copies() {
     let vault = Arc::new(MemoryVaultBackend::new());
@@ -1704,11 +1768,10 @@ fn view_image_round_trips_real_pixels_through_daemon_turn_and_provider_serializa
         step: AtomicUsize::new(0),
         seen: Mutex::new(Vec::new()),
     });
+    let mut turn = TurnRequest::new("vision-rt", "inspect shots/screen.png");
+    turn.trust = Trust::Own;
     let report = daemon
-        .run_turn_arc(
-            &TurnRequest::new("vision-rt", "inspect shots/screen.png"),
-            Arc::clone(&model) as Arc<dyn ModelExecutor>,
-        )
+        .run_turn_arc(&turn, Arc::clone(&model) as Arc<dyn ModelExecutor>)
         .unwrap();
     assert_eq!(report.status, "completed");
     assert_eq!(report.text, "Verified the screenshot.");
@@ -2100,6 +2163,7 @@ fn doctor_and_the_startup_log_name_agent_json_keys_the_engine_does_not_read() {
         &agent(json!({"context": {"maxTokens": 8000, "softCompactionRatio": 0.72}})),
     );
     let d = Daemon::open(&root).unwrap();
+    d.capture_test_telemetry();
     let doctor = d.doctor();
     let unread: Vec<&Value> = doctor["diagnostics"]
         .as_array()
