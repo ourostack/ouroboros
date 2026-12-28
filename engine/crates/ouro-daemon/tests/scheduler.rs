@@ -1388,6 +1388,79 @@ fn a_refused_or_lower_trust_heartbeat_does_not_authorize_a_fix() {
 }
 
 #[test]
+fn a_cancelled_habit_cannot_be_triggered_even_from_a_family_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "stopped", json!({}));
+    let file = "---\ncadence: daily\nstatus: cancelled\n---\nCheck in.\n";
+    write_file(&root, "habits/checkin.md", file);
+    let now = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(now)));
+    let model = Arc::new(RecordingModel::new());
+    for (session, trust, tool, reason) in [
+        (
+            "own",
+            Trust::Own,
+            r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
+            "needs Family trust",
+        ),
+        (
+            "owner",
+            Trust::Family,
+            r#"/tool run_habit_now {"id":"checkin"}"#,
+            "cancelled",
+        ),
+    ] {
+        let mut req = TurnRequest::new(session, tool);
+        req.trust = trust;
+        daemon.run_turn_arc(&req, model.clone()).unwrap();
+        let (raw, err) = last_tool_result_for_session(&root, session);
+        assert!(err && raw.contains(reason), "{raw}");
+    }
+    assert!(model.habit_trusts().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("habits/checkin.md")).unwrap(),
+        file
+    );
+}
+
+#[test]
+fn a_habit_cancelled_in_its_file_cannot_be_triggered_later_in_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "just-stopped", json!({}));
+    let habit = |status: &str| format!("---\ncadence: daily\nstatus: {status}\n---\nCheck in.\n");
+    write_file(&root, "habits/checkin.md", &habit("actve"));
+    let daemon = Daemon::open(&root).unwrap();
+    let (edited, cancelled) = (root.clone(), habit("cancelled"));
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |_, call| {
+            if call > 0 {
+                return Ok(vec![
+                    ModelEvent::TextDelta("Done.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+            write_file(&edited, "habits/checkin.md", &cancelled);
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::ToolUse {
+                    id: "run-1".into(),
+                    name: "run_habit_now".into(),
+                    input: json!({"id": "checkin"}),
+                }),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let mut req = TurnRequest::new("owner", "Stop the check-in.");
+    req.trust = Trust::Family;
+    daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let (raw, err) = last_tool_result_for_session(&root, "owner");
+    assert!(err && raw.contains("cancelled"), "{raw}");
+    assert!(model.requests().iter().all(|r| r.lane != "inner"));
+}
+
+#[test]
 fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));
@@ -1743,6 +1816,13 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
+    // Ending it, as doctor suggests for a status it can't read, holds through a new rhythm.
+    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
+        let mut input = change;
+        input["id"] = json!("heartbeat");
+        let (raw, err) = tune(input, Trust::Family);
+        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
+    }
     // The owner's messages here come over the CLI, so only one in a chat is activity.
     for next_run in [
         "after the next conversation settles",
