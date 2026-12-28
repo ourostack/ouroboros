@@ -2592,7 +2592,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
         daemon.log_provider_events();
         let now = daemon.clock().now_ms();
-        let upkeep = history_upkeep(&root, now);
+        if let Some((done, problem)) = history_upkeep(&root, now) {
+            record_history_upkeep(&daemon, now, &done, problem);
+        }
         let model = if explicit_model {
             match model_for(p, &daemon, lane, stdin) {
                 Ok(m) => m,
@@ -2608,9 +2610,6 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             )
         };
         let daemon = Arc::new(daemon);
-        if let Some((done, problem)) = &upkeep {
-            record_history_upkeep(&daemon, now, done, *problem);
-        }
         daemon.log_unread_agent_json_keys();
         let checking = Arc::clone(&daemon);
         std::thread::spawn(move || checking.log_lane_problems());
