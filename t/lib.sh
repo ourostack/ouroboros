@@ -4,8 +4,8 @@ NEWV=v2-2.0.33; NEWN=0.1.0-alpha.3340; BASEPATH="${BASEPATH:-$PATH}"
 use() { # each copy has its own home, npm folder and programs
   W="$(dirname "$R")/w/$1"; mkdir -p "$W/home"; [ "${SAMEHOME:-}" ] || export HOME="$W/home"
   export NPM_CONFIG_PREFIX="$W/npm" PATH="$W/npm/bin:$HOME/.local/bin:$BASEPATH"
-  npmhost open; [ -e "$W/ok" ] || (cd "$W" && bash "$R/t/setup.sh" "$2" "0.1.0-alpha.${3#0.1.0-alpha.}" && touch ok) 2>&1 | grep -v '^sense-'
-  npmhost shut; echo "##### $1: $(ouro-v2 --version) / ouro $(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version")"
+  [ -e "$W/ok" ] || (cd "$W" && bash "$R/t/setup.sh" "$2" "0.1.0-alpha.${3#0.1.0-alpha.}" && touch ok) 2>&1 | grep -v '^sense-'
+  pin; echo "##### $1: $(ouro-v2 --version) / ouro $(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version")"
 }
 model() { curl -s "http://127.0.0.1:$PORT/models" >/dev/null || { mkdir -p "$R/../w"; perl -MPOSIX -e 'setsid; exec @ARGV' python3 "$R/t/model.py" $PORT "$R/../w/model.jsonl" >"$R/../w/model.out" 2>&1 & sleep 2; }; }
 bundle() { # bundle <agent> [extra python on d]
@@ -40,11 +40,10 @@ pidof_() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"]
 alive() { kill -0 "$(pidof_ $1)" 2>/dev/null && echo "daemon $(pidof_ $1) RUNNING" || echo "daemon $(pidof_ $1) GONE"; }
 jobs_() { if [ "$(uname)" = Darwin ]; then launchctl list | grep -i ouro; ls "$HOME/Library/LaunchAgents" 2>/dev/null; else systemctl --user list-units --all --no-legend 2>/dev/null | grep -i ouro; ls "$HOME/.config/systemd/user" 2>/dev/null; fi; true; }
 
-npmhost() { # ouro updates itself from npm at `ouro up`; a stand-in npm says this copy is the newest
-  sudo perl -ni -e 'print unless /registry.npmjs/' /etc/hosts; [ $1 = shut ] || return 0
-  mkdir -p "$R/../w"; node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version" > "$R/../w/current"
-  if pgrep -f t/net.py >/dev/null; then echo "127.0.0.1 registry.npmjs.org" | sudo tee -a /etc/hosts >/dev/null; else (cd "$R" && bash t/net.sh registry.npmjs.org ${HOSTS:-}); fi
-  export NODE_EXTRA_CA_CERTS="$(cd "$R/../w/ca" && pwd)/ca.pem" CA="$(cd "$R/../w/ca" && pwd)"; }
-hosts() { npmhost open; (cd "$R" && bash t/net.sh registry.npmjs.org "$@"); }
+pin() { # `ouro up` updates ouro from npm; hold it with ouro's own pin (what `ouro rollback` writes)
+  V=$(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version"); C="$HOME/.ouro-cli"; mkdir -p "$C/versions/$V" "$C/bin"
+  [ -e "$C/versions/$V/node_modules" ] || ln -s "$W/npm/lib/node_modules" "$C/versions/$V/node_modules"
+  ln -sfn "$C/versions/$V" "$C/CurrentVersion"; echo "{\"schemaVersion\":1,\"mode\":\"pinned\",\"targetVersion\":\"$V\",\"pinnedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" > "$C/version-intent.json"; }
+hosts() { (cd "$R" && bash t/net.sh "$@"); CA="$(cd "$R/../w/ca" && pwd)"; export CA NODE_EXTRA_CA_CERTS="$CA/ca.pem"; }
 which_() { echo "STILL $(ouro-v2 --version) / $(ouro --version 2>&1 | tail -1)"; }
 said() { grep -v 'update check\|npm registry\|if it stays\|^local_time\|^sense: cli\|^trust:\|^</turn_context'; }
