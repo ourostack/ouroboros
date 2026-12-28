@@ -31,10 +31,26 @@ fn told_before(home: &Path) -> PathBuf {
 
 /// Each red line told in the file at `path`, by its [`key`], until it clears.
 fn kept(path: &Path) -> BTreeMap<String, Value> {
-    std::fs::read_to_string(path)
+    let kept: BTreeMap<String, Value> = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    kept.into_iter()
+        .map(|(k, v)| (named_backup(&k, &v).unwrap_or(k), v))
+        .collect()
+}
+
+/// The [`key`] now of a vault backup an older version told of. It reads what was said, since the
+/// older key left out any word with a digit in it.
+fn named_backup(key: &str, kept: &Value) -> Option<String> {
+    let (agent, _) = key.split_once(" custody: ")?;
+    let said = kept["says"].as_str().or(kept.as_str())?;
+    let says = said.strip_prefix(&format!("{agent} custody: "))?;
+    let problem = crate::doctor_custody::backup_problem_said(says)?;
+    Some(format!(
+        "{agent} {}",
+        peers::problem("custody", Some(&problem), "")
+    ))
 }
 
 /// The red [`INFRA`] lines the agent in `root` was told of and that haven't cleared: which problem
@@ -1291,6 +1307,63 @@ mod tests {
             assert_eq!(runs.run(None, &found, &found)["sent"], false);
             let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(now, kept);
+        }
+    }
+
+    #[test]
+    fn a_vault_backup_an_older_version_told_of_is_neither_repeated_nor_cleared() {
+        // As v2-2.0.4 worded each, and the problem it is now.
+        for (says, problem) in [
+            (
+                "whether the agent's vault holds the `m2` credential is unknown: the vault is locked",
+                "`m2` vault backup",
+            ),
+            (
+                "v2 couldn't read the agent's vault, so whether it holds the `m2` credential is unknown",
+                "`m2` vault backup",
+            ),
+            (
+                "the `m2` credential has no copy in the vault v2 reads",
+                "`m2` vault backup missing",
+            ),
+            (
+                "the `m2` credential has no copy in the agent's vault: `providers/m2` is missing",
+                "`m2` vault backup missing",
+            ),
+            (
+                "the agent's vault holds a copy of the `m2` credential (`providers/m2`), but v2 doesn't read that provider's from there",
+                "`m2` vault backup untested",
+            ),
+            (
+                "the `m2` credential can't be backed up to a vault: agent.json names no vault for this agent",
+                "`m2` vault backup without a vault",
+            ),
+        ] {
+            let found = |ok: bool, problem: &str| {
+                let mut custody = line("custody", ok, says);
+                custody.problem = Some(problem.into());
+                vec![(
+                    member("slugger"),
+                    vec![line("lanes", true, "answered"), custody],
+                )]
+            };
+            let runs = runs();
+            runs.probe.set(true);
+            let path = said(runs.home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let old = format!("slugger {}", peers::problem("custody", None, says));
+            let was = json!({"says": format!("slugger custody: {says}"), "at_ms": now_ms() - 3_600_000, "probe": true});
+            std::fs::write(&path, json!({old: was.clone()}).to_string()).unwrap();
+
+            let red = found(false, problem);
+            let did = runs.run(None, &red, &red);
+            assert_eq!(did["sent"], false, "{says}: {did}");
+            let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(now, json!({format!("slugger custody: {problem}"): was}));
+
+            let green = found(true, "something else");
+            let did = runs.run(None, &green, &green);
+            assert_eq!(did["cleared"], 1, "{says}: {did}");
         }
     }
 

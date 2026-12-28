@@ -90,6 +90,22 @@ pub(crate) fn backup_problem(d: &Value) -> Option<String> {
     Some(format!("`{provider}` vault backup{which}"))
 }
 
+/// The [`backup_problem`] an older version told of only in words, before 2026-12-28, so an agent
+/// isn't told the same thing twice, nor that it cleared, when doctor is updated.
+pub(crate) fn backup_problem_said(says: &str) -> Option<String> {
+    let provider = says.split('`').nth(1)?;
+    let (before, after) = says.split_once(&format!("`{provider}`"))?;
+    let which = match before {
+        "whether the agent's vault holds the "
+        | "v2 couldn't read the agent's vault, so whether it holds the " => "",
+        "the agent's vault holds a copy of the " => " untested",
+        "the " if after.starts_with(" credential has no copy in ") => " missing",
+        "the " if after.starts_with(" credential can't be backed up ") => " without a vault",
+        _ => return None,
+    };
+    Some(format!("`{provider}` vault backup{which}"))
+}
+
 /// Whether a backup with the problem `now` may still have the one it was `told` of. An unread
 /// vault settles only that there is one. An untested backup may still be refused, but it isn't missing.
 pub(crate) fn may_still_be(now: &str, told: &str) -> bool {
