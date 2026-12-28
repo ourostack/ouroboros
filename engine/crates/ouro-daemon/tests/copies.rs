@@ -4963,13 +4963,10 @@ mod phone {
         assert!(said.contains("no-answer"), "{said}");
 
         began("cut off");
-        // It stays unknown however long ago it was.
         first
             .store
             .quarantine_side_effect("cut off", w.clock.now_ms())
             .unwrap();
-        let later = w.clock.now_ms() + 1;
-        assert_eq!(first.store.give_up_unknown(later, later).unwrap(), 0);
         let said = until_sent(&w, &up, ask("cut off")).unwrap_err();
         assert!(
             !said.never_sent && said.why.contains("may have rung"),

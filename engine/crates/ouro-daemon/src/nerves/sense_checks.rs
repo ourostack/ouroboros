@@ -424,6 +424,8 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         return SenseActivity::default();
     }
     let cutoff = now_ms.saturating_sub(SEND_UNCONFIRMED_AFTER_MS);
+    // A send stays unconfirmed for good, and is news for a day.
+    let day_ago = now_ms.saturating_sub(DAY_MS);
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
     // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
     // the session that called it: one the latest message's own chat sent to itself answers it.
@@ -473,7 +475,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
              AND json_extract(p.payload, '$.conversation_id') = conv \
              AND instr(j.idempotency_key, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
          ), missed AS ( \
-           SELECT status, attempted_at_ms AS at FROM side_effect_journal \
+           SELECT status, attempted_at_ms AS at, resolved_at_ms AS settled FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
@@ -493,7 +495,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
                   ELSE status END FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
                   AS latest_turn, \
                 (SELECT COUNT(*) FROM missed WHERE at > {call_over} \
-                  AND (status = 'unknown' OR (status = 'attempted' AND at <= {cutoff}))) \
+                  AND ((status = 'unknown' AND settled >= {day_ago}) OR (status = 'attempted' AND at <= {cutoff}))) \
                   AS unconfirmed_sends, \
                 (SELECT COUNT(*) FROM missed WHERE '{id}' = 'voice' \
                   AND (status = 'cleared' OR at <= {call_over})) AS call_ended_replies"
@@ -1105,6 +1107,10 @@ mod tests {
         arc.refuse_turn(key, "safety", None, &[], &Default::default(), at)
             .unwrap();
         let l = live(json!([connected("imessage")]), false);
+        let old = NOW - 2 * DAY;
+        reply(&arc, "out:imessage:imessage:0:1", old, false);
+        arc.quarantine_side_effect("out:imessage:imessage:0:1", old)
+            .unwrap();
         assert!(run(&b, &db, Some(&l))[0].ok());
         reply(&arc, "out:imessage:imessage:1:1", at, false);
         assert_eq!(

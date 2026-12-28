@@ -223,7 +223,6 @@ fn read_body(
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
-    arc.give_up_unknown(day_ago, now)?;
     let (abandoned, unknown) = arc.failing_counts(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;

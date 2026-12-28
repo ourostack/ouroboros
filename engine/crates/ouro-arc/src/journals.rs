@@ -1855,32 +1855,25 @@ impl ArcStore {
         })
     }
 
-    /// Gives up on every send whose delivery has been `unknown` since before `before_ms`: no
-    /// receipt came and nothing reconciles it, so it is cleared and flown as
-    /// `side_effect.given_up`. Returns how many. It may still have arrived, so the timeline goes on
-    /// calling a checked one unconfirmed. A phone call stays unknown, since a cleared one
-    /// may be dialed again.
-    pub fn give_up_unknown(&self, before_ms: u64, now_ms: u64) -> Result<usize> {
-        let before = to_i64(before_ms, "before_ms")?;
+    /// Older builds cleared a send once it had been `unknown` for a day. A cleared send is one
+    /// that reached nobody and may be made again, so each one they left, known by the event they
+    /// logged as they cleared it, is `unknown` again. It counts from the attempt, so it isn't
+    /// reported as new. Returns how many.
+    pub fn restore_given_up(&self) -> Result<usize> {
         self.transaction(|tx| {
-            let keys: Vec<String> = tx
-                .conn()
-                .prepare(
-                    "SELECT idempotency_key FROM side_effect_journal \
-                     WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call'",
-                )?
-                .query_map(params![before], |r| r.get(0))?
-                .collect::<std::result::Result<_, _>>()?;
-            for key in &keys {
-                set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
-                flight(
-                    tx,
-                    now_ms,
-                    "side_effect.given_up",
-                    &require_side_effect(tx, key)?,
-                )?;
-            }
-            Ok(keys.len())
+            Ok(tx.conn().execute(
+                "UPDATE side_effect_journal AS j SET status = 'unknown', \
+                 resolved_at_ms = attempted_at_ms, generation = generation + 1 \
+                 WHERE status = 'cleared' \
+                 AND NOT EXISTS (SELECT 1 FROM control_flags f \
+                     WHERE f.name = 'refused:' || j.idempotency_key AND f.value = 1) \
+                 AND EXISTS (SELECT 1 FROM flight_events e \
+                     WHERE e.day = strftime('%Y-%m-%d', j.resolved_at_ms / 1000, 'unixepoch') \
+                     AND json_extract(e.body, '$.event') = 'side_effect.given_up' \
+                     AND json_extract(e.body, '$.idempotency_key') = j.idempotency_key \
+                     AND json_extract(e.body, '$.at_ms') = j.resolved_at_ms)",
+                [],
+            )?)
         })
     }
 

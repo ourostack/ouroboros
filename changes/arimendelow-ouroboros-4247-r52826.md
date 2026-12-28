@@ -1,0 +1,3 @@
+- A reply the agent couldn't confirm keeps its warning. After a day the agent used to lose it, and could answer the same message twice.
+- A message that was never confirmed is no longer sent again under the same key after a day, so nobody gets it twice.
+- Sends an earlier version had already given up on get their "unconfirmed" state back the first time the agent starts.
