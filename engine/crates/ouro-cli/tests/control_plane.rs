@@ -49,7 +49,7 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
         [
             "agent plane: ready",
             "  outward: anthropic/claude-opus-5, effort high, 400k window (oldest messages drop past 400k)",
-            "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past 184k)",
+            "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past 183.6k)",
             "  work: 0 approval(s) waiting; 0 job(s) running",
             "  senses: cli configured, teams disabled",
         ]
