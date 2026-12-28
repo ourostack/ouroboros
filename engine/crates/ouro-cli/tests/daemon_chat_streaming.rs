@@ -718,13 +718,16 @@ fn a_turn_waiting_for_its_session_is_stopped_before_it_reaches_the_model() {
         assert_eq!(last.data["error"]["code"], "cancelled", "{events:?}");
     }
     // The daemon wakes the agent about the message it dropped, so a turn of the scheduler's own
-    // may be running, and asking the model, by now: only this session's turns must be over.
+    // may be running, and asking the model, by now: nothing else may be.
     let active = served.daemon.active_turns(None);
-    assert!(active.iter().all(|t| t.session_id != "busy"), "{active:?}");
+    let woken = |t: &str| t.starts_with("scheduled:");
+    assert!(active.iter().all(|t| woken(&t.session_id)), "{active:?}");
     let asked = model.asked.lock().unwrap();
-    assert!(asked[0].contains("the first job"), "{asked:?}");
-    assert!(
-        !asked.iter().any(|a| a.contains("the second job")),
+    let times = |job: &str| asked.iter().filter(|a| a.contains(job)).count();
+    assert_eq!(times("the first job"), 1, "{asked:?}");
+    assert_eq!(
+        times("the second job"),
+        0,
         "the second turn never reached the model: {asked:?}"
     );
 }
