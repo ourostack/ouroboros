@@ -472,18 +472,11 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             "{other} was installed over {tag} while the job checked it, so the job left it there"
         ));
     }
-    // Only the agents it restarted run the new build, and any whose own restart ended on it; the
-    // rest still run the old one.
-    let came_back = late.into_iter().filter(|a| {
-        let new = build.as_ref();
-        new.is_some_and(|(_, commit)| host.runs(a, commit))
-    });
+    // Only the agents it restarted run the new build; the rest still run the old one.
     let restarted: Vec<(Agent, BTreeSet<String>)> = running
         .iter()
         .take(halt.restarted)
-        .map(|(a, _)| a.clone())
-        .chain(came_back)
-        .map(|a| (a, BTreeSet::new()))
+        .map(|(a, _)| (a.clone(), BTreeSet::new()))
         .collect();
     let back = host
         .put_back()
@@ -495,6 +488,24 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             restart_onto(host, &restarted, &from_commit)
                 .map(drop)
                 .map_err(|h| h.why)
+        })
+        .and_then(|()| {
+            // One whose own restart ended meanwhile may have started on the new build. One that
+            // still doesn't start is as it was before.
+            for agent in &late {
+                if host.runs(agent, &from_commit) {
+                    continue;
+                }
+                let down = || matches!(host.live(agent), Live::Down);
+                let was_down = down();
+                let one = [(agent.clone(), BTreeSet::new())];
+                if let Err(halt) = restart_onto(host, &one, &from_commit)
+                    && !(was_down && down())
+                {
+                    return Err(halt.why);
+                }
+            }
+            Ok(())
         });
     let why = halt.why;
     if halt.busy && back.is_ok() {
@@ -510,7 +521,12 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             Err(e) => format!("{why}; putting {from} back: {e}"),
         },
         rolled_back: back.is_ok(),
-        agents: running.iter().map(|(a, _)| a.name.clone()).collect(),
+        agents: running
+            .iter()
+            .map(|(a, _)| a)
+            .chain(&late)
+            .map(|a| a.name.clone())
+            .collect(),
     };
     state.candidate = None;
     state.failed = Some(failed.clone());
@@ -990,6 +1006,8 @@ mod tests {
         dead: bool,
         /// When a second agent's daemon is back, with one there.
         twin_at: Cell<Option<u64>>,
+        /// The build that daemon runs.
+        twin_on: Cell<&'static str>,
         state: RefCell<State>,
         hold: RefCell<Option<Hold>>,
         hold_during_checks: RefCell<Option<Hold>>,
@@ -1014,6 +1032,7 @@ mod tests {
                 goes: Cell::new(false),
                 dead: false,
                 twin_at: Cell::new(None),
+                twin_on: Cell::new(OLD),
                 state: RefCell::default(),
                 hold: RefCell::default(),
                 hold_during_checks: RefCell::default(),
@@ -1090,6 +1109,7 @@ mod tests {
             self.step(&format!("install {release}"));
             *self.installed.borrow_mut() = release;
             self.twin_at.set(self.twin_at.get().map(|_| 0));
+            self.twin_on.set(release);
             self.stopped
                 .set(matches!(self.down, Some("before" | "by hand")));
             Ok(Some(release.into()))
@@ -1099,7 +1119,7 @@ mod tests {
             *self.installed.borrow_mut() = OLD;
             Ok(())
         }
-        fn restart(&self, _: &Agent) -> Result<(), String> {
+        fn restart(&self, agent: &Agent) -> Result<(), String> {
             assert_eq!(self.turns.borrow()[0], 0, "restarted during a running turn");
             let tag = *self.installed.borrow();
             self.step(&format!("restart onto {tag}"));
@@ -1112,6 +1132,9 @@ mod tests {
             }
             self.stopped.set(false);
             self.back_at.set(0);
+            if agent.name == "twin" {
+                self.twin_on.set(tag);
+            }
             Ok(())
         }
         fn stopped(&self, _: &Agent) -> bool {
@@ -1124,8 +1147,14 @@ mod tests {
             }
             under_way
         }
-        fn runs(&self, _: &Agent, commit: &str) -> bool {
-            commit == format!("commit-of-{}", self.installed.borrow())
+        fn runs(&self, agent: &Agent, commit: &str) -> bool {
+            let twin = agent.name == "twin";
+            let on = if twin {
+                self.twin_on.get()
+            } else {
+                *self.installed.borrow()
+            };
+            commit == format!("commit-of-{on}")
         }
         fn lines(&self, _: &Agent) -> Option<Vec<(String, bool)>> {
             if let Some(hold) = self.hold_during_checks.take() {
@@ -1337,6 +1366,8 @@ mod tests {
             "restart onto v2-alpha.47",
         ];
         assert_eq!(*world.steps.borrow(), steps);
+        assert_eq!(world.twin_on.get(), OLD);
+        assert_eq!(world.state().failed.unwrap().agents, ["slugger", "twin"]);
     }
 
     #[test]
