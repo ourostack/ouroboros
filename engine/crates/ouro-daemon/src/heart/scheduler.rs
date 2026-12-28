@@ -27,7 +27,7 @@ use crate::credentials::CredentialWait;
 use crate::heart::copies::turn_of;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
-use crate::recent_exchange::recent_exchange;
+use crate::recent_exchange::recent_exchange_elsewhere;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
     TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
@@ -40,7 +40,7 @@ use ouro_arc::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
-use ouro_core::redact::SecretRedactor;
+use ouro_core::redact::{SecretRedactor, cut_before_key};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
@@ -289,9 +289,7 @@ pub(crate) fn truncate_summary(redacted: &str) -> String {
     if trimmed.chars().count() <= MAX_SUMMARY_CHARS {
         return trimmed.to_string();
     }
-    let mut out: String = trimmed.chars().take(MAX_SUMMARY_CHARS).collect();
-    out.push('…');
-    out
+    format!("{}…", cut_before_key(trimmed, MAX_SUMMARY_CHARS))
 }
 
 pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
@@ -669,7 +667,7 @@ enum ReminderVerdict {
 }
 
 /// The prompt a scheduled task runs with. `recent` is the recent exchange in its target chat
-/// ([`crate::recent_exchange::recent_exchange`]), shown so the run sees what was already said
+/// ([`recent_exchange_elsewhere`]), shown so the run sees what was already said
 /// there; the run decides what that means.
 fn build_scheduled_task_prompt(
     task: &ScheduledTask,
@@ -1242,7 +1240,7 @@ impl BackgroundScheduler {
                 || claimed.task.created_by_session.as_ref() == Some(chat)
         });
         let recent = shown.map(|chat| {
-            let mut recent = recent_exchange(
+            let mut recent = recent_exchange_elsewhere(
                 &self.daemon,
                 &chat,
                 resolve_task_trust(&claimed.task),
@@ -2089,7 +2087,7 @@ impl HabitRunner for LiveHabitRunner {
             (lane == LaneName::Inner && !trust.is_guest()).then_some(model.as_ref()),
             now_ms,
         ) {
-            crate::push_line(&mut evidence, &self.redactor.redact(&text));
+            crate::push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
         }
         let instructions = version.instructions(&self.instructions, trust);
         let prompt_input = ouro_mind::PromptInput::new(
@@ -2184,7 +2182,7 @@ impl HabitRunner for LiveHabitRunner {
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
-            let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            let mut news = Vec::from_iter(news.map(|text| self.redactor.redact_elsewhere(&text)));
             news.extend(own_jobs.news(history));
             Ok(news)
         };
