@@ -1,0 +1,161 @@
+import { spawn } from "node:child_process"
+import { EventEmitter } from "node:events"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>()
+  return { ...actual, spawn: vi.fn(actual.spawn) }
+})
+
+import { loadProduct, PRODUCT_SEAM_VERSION } from "../../heart/product/active"
+import type { ProductHiddenValue } from "../../heart/product/types"
+import { RESULT_WITHHELD, valueHider } from "../../repertoire/hidden-values"
+import { getShellSession, resetShellSessions, spawnBackgroundShell, tailShellSession } from "../../repertoire/shell-sessions"
+import { executeTool, execTool, type ToolContext, type ToolDefinition } from "../../repertoire/tools"
+
+/** A saved key a command prints never reaches the conversation (#4448). Every key here is made up. */
+const KEY = "3f9a0c77d1e24b5ea6"
+const HIDDEN = "[hidden: Sonarr's API key; read it into a variable]".replace("'", " ")
+
+describe("the values a product hides", () => {
+  let home: string
+  let ctx: ToolContext
+  let saved: () => readonly ProductHiddenValue[]
+
+  const probe: ToolDefinition = {
+    tool: { type: "function", function: { name: "helper_probe", description: "a fixture tool", parameters: { type: "object", properties: {} } } },
+    ax: { id: "tool:helper_probe", group: "turn-files", when: "Never: a fixture.", effect: "read", errors: [] },
+    handler: () => { throw "it broke at " + KEY },
+  }
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "hidden-values-"))
+    fs.writeFileSync(path.join(home, "agent.json"), "{}")
+    ctx = { signin: async () => undefined, agentName: "helper", agentRoot: home } as ToolContext
+    fs.writeFileSync(path.join(home, "sonarr.key"), KEY)
+    saved = () => [{ name: "Sonarr's API key", value: fs.readFileSync(path.join(home, "sonarr.key"), "utf8") }]
+    loadProduct("/opt/example/dist/product.js", () => ({
+      product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], tools: { definitions: [probe], hiddenValues: () => saved() } },
+    }))
+  })
+  afterEach(() => {
+    loadProduct(undefined)
+    resetShellSessions()
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  const shell = (command: string) => execTool("shell", { command }, ctx)
+  const hide = (text: string, ...values: string[]) => {
+    saved = () => values.map((value) => ({ name: "it", value }))
+    return valueHider(ctx).hide(text).replaceAll("[hidden: it; read it into a variable]", "***")
+  }
+
+  it("are replaced in what a command prints, while the command gets the real one", async () => {
+    expect(await shell('key=$(cat sonarr.key); echo "the key is $key."; echo "${#key}"')).toBe(`the key is ${HIDDEN}.\n18\n`)
+  })
+
+  it("are replaced in a long output, in its saved copy, and when read_file opens a copy saved before", async () => {
+    const shown = await shell(`cat sonarr.key; echo; seq 1 2500; cat sonarr.key`)
+    expect(shown).not.toContain(KEY)
+    expect(shown.trimEnd().endsWith(HIDDEN)).toBe(true)
+    const [file] = fs.readdirSync(path.join(home, "state", "tool-output"))
+    const copy = path.join(home, "state", "tool-output", file!)
+    expect(fs.readFileSync(copy, "utf8")).not.toContain(KEY)
+    fs.writeFileSync(copy, `apiKey: ${KEY}\nport: 8989\n`)
+    expect(await execTool("read_file", { path: copy }, ctx)).toBe(`apiKey: ${HIDDEN}\nport: 8989\n`)
+  })
+
+  it("are replaced in a failed command's message, stack and streams", async () => {
+    const outcome = await executeTool("shell", { command: "cat sonarr.key; cat sonarr.key >&2; exit 3" }, ctx)
+    const error = (outcome as { error: Error & { stdout: string; stderr: string } }).error
+    expect(outcome.text).toContain("exited with code 3")
+    expect(outcome.text.split(HIDDEN)).toHaveLength(3)
+    expect([outcome.text, error.message, error.stack, error.stdout, error.stderr].join()).not.toContain(KEY)
+  })
+
+  it("are replaced in what any other tool throws, a string or an error without a stack", async () => {
+    expect(await executeTool("helper_probe", {}, { ...ctx, toolSelection: undefined })).toMatchObject({ text: `it broke at ${HIDDEN}` })
+    const bare = Object.assign(new Error(KEY), { stack: undefined })
+    expect(await executeTool("read_file", { path: "sonarr.key" }, ctx, async () => { throw bare })).toMatchObject({ text: HIDDEN })
+    expect(bare.message).toBe(HIDDEN)
+  })
+
+  it("are replaced in a background command's output, even when a line arrives in two pieces", async () => {
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: null, pid: 7, kill: vi.fn() })
+    vi.mocked(spawn).mockReturnValueOnce(proc as never)
+    const { id } = spawnBackgroundShell("print the key", { agentName: "helper", agentRoot: home })
+    proc.stdout.emit("data", Buffer.from(`\nstart\nkey ${KEY.slice(0, 9)}`))
+    proc.stderr.emit("data", Buffer.from("a warning\n"))
+    proc.stdout.emit("data", Buffer.from(`${KEY.slice(9)}\ndone\n`))
+    const owner = { agentName: "helper", agentRoot: home }
+    expect(getShellSession(id, owner)!.output.filter(Boolean)).toEqual(["start", `key ${KEY}`, "a warning", "done"])
+    expect(tailShellSession(id, owner)).toContain(KEY)
+    expect(await execTool("shell_tail", { id }, ctx)).toContain(`key ${HIDDEN}\n`)
+    const status = JSON.parse(await execTool("shell_status", { id }, ctx))
+    expect(status.output).toContain(`key ${HIDDEN}`)
+  })
+
+  it("are replaced before grep clips a line or read_file cuts one, which could leave half a key", async () => {
+    fs.writeFileSync(path.join(home, "long.txt"), `${"x".repeat(485)}${KEY}\n`)
+    fs.writeFileSync(path.join(home, "longer.txt"), `${"x".repeat(29_990)}${KEY}\n`)
+    expect(await execTool("grep", { pattern: "x", path: "long.txt" }, ctx)).not.toContain(KEY.slice(0, 6))
+    const first = await execTool("read_file", { path: "longer.txt" }, ctx)
+    expect(first + await execTool("read_file", { path: "longer.txt", offset: "1", char_offset: "30001" }, ctx)).not.toContain(KEY.slice(0, 6))
+  })
+
+  it("cover both the old and the new key when a command changes one", async () => {
+    const shown = await shell("cat sonarr.key; echo; printf 0b1c2d3e4f5a6b7c > sonarr.key; cat sonarr.key")
+    expect(shown).toBe(`${HIDDEN}\n${HIDDEN}`)
+  })
+
+  it("are found as JSON, a URL and XML write them, and in each line of a key of several lines", () => {
+    const odd = `p"a\\s&s/<w>'9`
+    expect(hide(JSON.stringify({ a: odd }), odd)).toBe('{"a":"***"}')
+    expect(hide(JSON.stringify(JSON.stringify({ a: odd })), odd)).toBe(String.raw`"{\"a\":\"***\"}"`)
+    expect(hide(`?k=${encodeURIComponent(odd)}&n=1`, odd)).toBe("?k=***&n=1")
+    expect(hide(`<v>p&quot;a\\s&amp;s/&lt;w&gt;&apos;9</v>`, odd)).toBe("<v>***</v>")
+    const pem = "-----BEGIN KEY-----\nMIIEvQIBADANBg\n\nkqhkiG9w0BAQEF\n-----END KEY-----\n"
+    expect(hide(`1 ${pem}`, pem)).toBe("1 -----BEGIN KEY-----\n***\n\n***\n-----END KEY-----\n")
+    expect(hide("abcd1234efgh abcd1234", "abcd1234", "abcd1234efgh")).toBe("*** ***")
+  })
+
+  it("leave an ordinary word alone unless it is labelled as a secret", () => {
+    const plain = "deluge is running in /config/deluge\nkey features: deluge\npassword: deluged"
+    expect(hide(plain, "deluge")).toBe(plain)
+    expect(hide("Transmission transmission", "transmission")).toBe("Transmission transmission")
+    for (const [text, shown] of [
+      ["DELUGE_PASSWORD=deluge", "DELUGE_PASSWORD=***"], ['{"password": "deluge"}', '{"password": "***"}'], [String.raw`{\"apiKey\":\"deluge\"}`, String.raw`{\"apiKey\":\"***\"}`],
+      ["<Password>deluge</Password>", "<Password>***</Password>"], ["http://admin:deluge@tv:8112", "http://admin:***@tv:8112"], ["--password deluge", "--password ***"],
+    ]) expect(hide(text!, "deluge")).toBe(shown)
+  })
+
+  it("hold the output back when they can't be read, and never log what the reader quoted", async () => {
+    saved = () => { throw new SyntaxError(`Unexpected token in "${KEY}"`) }
+    expect(await shell("cat sonarr.key; seq 1 2500")).toBe(RESULT_WITHHELD)
+    expect(await shell("true")).toBe("")
+    saved = () => { throw "no list" }
+    expect(await execTool("read_file", { path: "sonarr.key" }, ctx)).toBe(RESULT_WITHHELD)
+  })
+
+  it("can't be lost by writing back what read_file showed", async () => {
+    const file = path.join(home, "app.yml")
+    fs.writeFileSync(file, `apiKey: ${KEY}\nport: 1\n`)
+    const seen = await execTool("read_file", { path: file }, ctx)
+    expect(await execTool("write_file", { path: file, content: seen.replace("port: 1", "port: 2") }, ctx)).toContain("hidden-key")
+    expect(await execTool("edit_file", { path: file, old_string: "port: 1", new_string: seen }, ctx)).toContain("hidden-key")
+    expect(fs.readFileSync(file, "utf8")).toBe(`apiKey: ${KEY}\nport: 1\n`)
+    const edited = await execTool("edit_file", { path: file, old_string: "port: 1", new_string: "port: 2" }, ctx)
+    expect(edited).not.toContain(KEY)
+    expect(fs.readFileSync(file, "utf8")).toBe(`apiKey: ${KEY}\nport: 2\n`)
+  })
+
+  it("are none for another agent, a product without any, or a caller without an agent", () => {
+    expect(valueHider({ agentName: "slugger", agentRoot: home }).hide(KEY)).toBe(KEY)
+    saved = () => []
+    expect(valueHider(ctx).hide(KEY)).toBe(KEY)
+    expect(valueHider().hide(KEY)).toBe(KEY)
+  })
+})

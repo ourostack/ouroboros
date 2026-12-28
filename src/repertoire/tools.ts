@@ -13,6 +13,7 @@ import type { ChannelCapabilities, ResolvedContext } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
+import { valueHider } from "./hidden-values";
 import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest } from "./guest-tools";
 import { getAgentRoot } from "../heart/identity";
 import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
@@ -626,6 +627,7 @@ export async function executeTool(
 
   // An MCP tool runs its own owner, argument and connection checks inside its handler; it says when the call goes out.
   if (!def.mcpBinding) await toolContext?.beforeHandler?.()
+  const hider = valueHider(toolContext)
   try {
     const result = await (executor ? executor(name, args, toolContext) : def.handler(args, toolContext));
     emitNervesEvent({
@@ -634,16 +636,24 @@ export async function executeTool(
       message: "tool execution finished",
       meta: { name, success: true },
     });
-    return { kind: "handler_succeeded", text: result };
+    return { kind: "handler_succeeded", text: hider.reread().hide(result) };
   } catch (error) {
+    hider.reread()
+    // The engine shows the error's own message, so what it quotes is hidden there too.
+    if (error instanceof Error) {
+      for (const part of ["message", "stack"] as const) {
+        const shown = hider.hide(error[part] ?? "")
+        if (shown !== (error[part] ?? "")) error[part] = shown
+      }
+    }
+    const text = hider.hide(error instanceof Error ? error.message : String(error))
     emitNervesEvent({
       level: "error",
       event: "tool.error",
       component: "tools",
-      message: error instanceof Error ? error.message : String(error),
+      message: text,
       meta: { name },
     });
-    const text = error instanceof Error ? error.message : String(error)
     return {
       kind: error instanceof McpCallRejectedError ? "rejected_before_handler"
         : error instanceof McpToolExecutionError ? error.kind

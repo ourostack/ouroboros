@@ -8,6 +8,7 @@ import type { ToolDefinition } from "./tools-base";
 import { withCode, type ToolContext } from "./tools-base";
 import { fileToolPath, psycheEditNote, psycheFileClass } from "./guardrails";
 import { emitNervesEvent } from "../nerves/runtime";
+import { valueHider } from "./hidden-values";
 import { SKIP_DIRS, TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice, looksBinary } from "./tool-limits";
 
 /** The profile of a file tool that only reads, so a card can say `read`; it is the dispatcher's own default. */
@@ -16,6 +17,11 @@ const READS_ONLY = { mutates: "none", risk: "low" } as const
 const LIST_CAP = 500
 const GREP_MAX_MATCHES = 100
 const GREP_MAX_LINE_CHARS = 500
+
+/** Writing back what read_file showed would put the words that stand for a key where the key itself was. */
+function hiddenKeyRefusal(replacement: string): string {
+  return withCode(`error: this text holds "${replacement}", which only stands for a saved key; writing it would replace the real one. nothing was written.`, "hidden-key")
+}
 
 /** The psyche edit note for a write that landed on one of the agent's identity files, or "" for any other file. */
 function psycheNoteFor(resolvedPath: string, ctx: ToolContext | undefined): string {
@@ -120,7 +126,9 @@ export const fileToolDefinitions: ToolDefinition[] = [
         throw error
       }
       if (looksBinary(raw)) return `[binary file, ${raw.length} bytes; not shown]`
-      const full = raw.toString("utf-8")
+      const original = raw.toString("utf-8")
+      // Hidden before the text is cut to fit, since a cut could split a key.
+      const full = valueHider(ctx).hide(original)
       // A final newline ends the last line; it is not another, empty line.
       const endsWithNewline = full.endsWith("\n")
       const lines = (endsWithNewline ? full.slice(0, -1) : full).split("\n")
@@ -139,7 +147,8 @@ export const fileToolDefinitions: ToolDefinition[] = [
       // Record in file state cache for staleness detection
       try {
         const mtime = fs.statSync(resolvedPath).mtimeMs
-        if (whole) fileStateCache.record(resolvedPath, text, mtime)
+        // The cache compares with the file itself, so it gets the file's own text.
+        if (whole) fileStateCache.record(resolvedPath, original, mtime)
         else fileStateCache.record(resolvedPath, text, mtime, start + 1, kept.length)
       } catch {
         // stat failed -- skip cache recording
@@ -176,6 +185,8 @@ export const fileToolDefinitions: ToolDefinition[] = [
     },
     handler: (a, ctx) => {
       const resolvedPath = resolveLocalToolPath(a.path, ctx, a.cwd)
+      const replacement = valueHider(ctx).replacementIn(a.content)
+      if (replacement) return hiddenKeyRefusal(replacement)
       fs.mkdirSync(path.dirname(resolvedPath), { recursive: true })
       fs.writeFileSync(resolvedPath, a.content, "utf-8")
       trackModifiedFile(resolvedPath)
@@ -190,6 +201,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
       { code: "guardrail-blocked", means: "The path is protected (such as agent.json, state/policy, .git, friends/ or a psyche file), or this person may only have you write inside your home.", fix: "Pass an absolute path under your home that isn't protected; a psyche file changes only when your owner asks in your own chat." },
       { code: "orientation-hold", means: "This turn is on a correction hold, so writes wait until you know what the person meant.", fix: "Call orientation_get, settle the correction, then write the file if it is still right." },
       { code: "invalid-arguments", means: "path or content is missing or isn't text.", fix: "Call write_file again with path and the whole new content as text." },
+      { code: "hidden-key", means: "The content holds the words read_file shows in place of a saved key, so writing it would lose the key.", fix: "Use edit_file on the lines around the key, or a shell command that reads the key into a variable." },
     ] },
   },
   {
@@ -213,6 +225,8 @@ export const fileToolDefinitions: ToolDefinition[] = [
     },
     handler: (a, ctx) => {
       const resolvedPath = resolveLocalToolPath(a.path, ctx, a.cwd)
+      const replacement = valueHider(ctx).replacementIn(a.new_string)
+      if (replacement) return hiddenKeyRefusal(replacement)
       if (!fs.existsSync(resolvedPath)) return notFound("edit_file", a.path, resolvedPath, "file")
 
       // Check staleness before editing
@@ -295,6 +309,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
       { code: "ambiguous-match", means: "old_string appears more than once, so the edit can't tell which place you mean.", fix: "Add surrounding lines to old_string until it matches one place only." },
       { code: "guardrail-blocked", means: "The path is protected (such as agent.json, state/policy, .git or a psyche file), or this person may only have you edit inside your home.", fix: "Pass an absolute path under your home that isn't protected; a psyche file changes only when your owner asks in your own chat." },
       { code: "orientation-hold", means: "This turn is on a correction hold, so edits wait until you know what the person meant.", fix: "Call orientation_get, settle the correction, then make the edit if it is still right." },
+      { code: "hidden-key", means: "new_string holds the words read_file shows in place of a saved key, so the edit would lose the key.", fix: "Edit only the lines around the key, or change it with a shell command that reads it into a variable." },
     ] },
   },
   {
@@ -392,6 +407,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
       const clipLine = (line: string) => line.length > GREP_MAX_LINE_CHARS ? `${line.slice(0, GREP_MAX_LINE_CHARS - 3)}...` : line
 
       const home = homeOf(ctx)
+      const hider = valueHider(ctx)
       const skipsState = searchesWholeHome(targetPath, home)
       const stateDir = path.join(home, RUNTIME_DATA_DIR)
       // Paths inside the home are shown relative to it.
@@ -426,6 +442,8 @@ export const fileToolDefinitions: ToolDefinition[] = [
         if (matchIndices.size === 0) return []
         if (filesOnly) return [shown(filePath)]
 
+        // Hidden before each line is clipped, since the clip could split a key.
+        const shownLines = hider.hide(lines.join("\n")).split("\n")
         const outputIndices = new Set<number>()
         for (const idx of matchIndices) {
           const start = Math.max(0, idx - contextLines)
@@ -436,7 +454,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
         }
 
         return [...outputIndices].sort((x, y) => x - y).map((idx) =>
-          `${matchIndices.has(idx) ? "" : "-"}${shown(filePath)}:${idx + 1}: ${clipLine(lines[idx])}`)
+          `${matchIndices.has(idx) ? "" : "-"}${shown(filePath)}:${idx + 1}: ${clipLine(shownLines[idx])}`)
       }
 
       function collectFiles(dirPath: string): string[] {

@@ -17,7 +17,8 @@ export type ShellSessionOwner = Readonly<{ agentName: string; agentRoot: string 
 interface LiveSession {
   owner: ShellSessionOwner
   process: ChildProcess
-  info: ShellSession
+  info: Omit<ShellSession, "output">
+  lines: { text: string }[]
 }
 
 const sessions = new Map<string, LiveSession>()
@@ -41,25 +42,26 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
       exitCode: null,
       pid: proc.pid,
       startedAt: Date.now(),
-      output: [],
     },
+    lines: [],
   }
 
-  const appendOutput = (data: Buffer) => {
-    const lines = data.toString().split("\n")
-    for (const line of lines) {
-      if (line.length > 0 || session.info.output.length > 0) {
-        session.info.output.push(line)
-      }
-    }
-    // Keep only the last MAX_OUTPUT_LINES
-    if (session.info.output.length > MAX_OUTPUT_LINES) {
-      session.info.output = session.info.output.slice(-MAX_OUTPUT_LINES)
+  const appender = () => {
+    // The line this stream hasn't ended yet. A line can arrive in two pieces, and a saved key split over two lines isn't recognised.
+    let open: { text: string } | undefined
+    return (data: Buffer) => {
+      data.toString().split("\n").forEach((text, i) => {
+        if (i === 0 && open) open.text += text
+        else if (text.length > 0 || session.lines.length > 0) session.lines.push(open = { text })
+        else open = undefined
+      })
+      // Keep only the last MAX_OUTPUT_LINES
+      if (session.lines.length > MAX_OUTPUT_LINES) session.lines = session.lines.slice(-MAX_OUTPUT_LINES)
     }
   }
 
-  proc.stdout?.on("data", appendOutput)
-  proc.stderr?.on("data", appendOutput)
+  proc.stdout?.on("data", appender())
+  proc.stderr?.on("data", appender())
 
   proc.on("close", (code) => {
     session.info.status = "exited"
@@ -81,7 +83,7 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
     meta: { id, command, pid: proc.pid },
   })
 
-  return { ...session.info }
+  return { ...session.info, output: [] }
 }
 
 export function getShellSession(id: string, owner: ShellSessionOwner): ShellSession | undefined {
@@ -93,7 +95,7 @@ export function getShellSession(id: string, owner: ShellSessionOwner): ShellSess
     message: "checked shell session status",
     meta: { id, status: session.info.status, exitCode: session.info.exitCode },
   })
-  return { ...session.info }
+  return { ...session.info, output: session.lines.map((line) => line.text) }
 }
 
 export function listShellSessions(owner: ShellSessionOwner): ShellSession[] {
@@ -112,7 +114,7 @@ export function listShellSessions(owner: ShellSessionOwner): ShellSession[] {
 export function tailShellSession(id: string, owner: ShellSessionOwner, lines = 50): string | undefined {
   const session = sessions.get(id)
   if (!session || session.owner.agentName !== owner.agentName || session.owner.agentRoot !== owner.agentRoot) return undefined
-  const tail = session.info.output.slice(-lines)
+  const tail = session.lines.slice(-lines).map((line) => line.text)
   emitNervesEvent({
     component: "repertoire",
     event: "repertoire.shell.tail",

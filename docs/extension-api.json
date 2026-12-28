@@ -209,6 +209,7 @@
       "OuroProduct",
       "ProductAcceptanceMarker",
       "ProductHabitRunInput",
+      "ProductHiddenValue",
       "ProductHostApprovals",
       "ProductOwnerSession",
       "ProductRelationships",
