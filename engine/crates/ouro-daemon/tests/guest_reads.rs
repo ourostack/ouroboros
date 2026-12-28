@@ -781,3 +781,64 @@ fn a_hook_is_told_whose_turn_it_is() {
         assert!(told.iter().all(|t| t["trust"] == trust.as_str()), "{seen}");
     }
 }
+
+#[test]
+fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_private() {
+    let w = world();
+    let status = |trust| {
+        let (said, failed) = w.call(SAM, trust, "sense_status", json!({}));
+        assert!(!failed, "{said}");
+        let status: Value = serde_json::from_str(&said).unwrap();
+        (said, status)
+    };
+    let (_, before) = status(Trust::Friend);
+    assert_eq!(before["where_it_goes"]["sync"]["on"], false);
+    assert_eq!(
+        before["where_it_goes"]["model_providers"]["names"],
+        json!(["synthetic"])
+    );
+
+    // Everything below changes while the daemon runs.
+    let mut agent: Value =
+        serde_json::from_slice(&std::fs::read(w.root.join("agent.json")).unwrap()).unwrap();
+    agent["sync"] = json!({"enabled": true});
+    agent["inner"] = json!({"provider": "synthetic", "model": "synthetic-2"});
+    agent["providerFallback"] = json!({"inner": [{"provider": "anthropic", "model": "spare"}]});
+    write(&w.root, "agent.json", &agent.to_string());
+    let remote = "[remote \"origin\"]\n\turl = git@github.com:quillfeather/diary.git\n";
+    write(&w.root, ".git/config", remote);
+    let record = json!({
+        "at_ms": 1_799_999_000_000_u64, "pushed": {"at_ms": 1_799_998_000_000_u64},
+        "problem": "can't reach git@github.com:quillfeather/diary.git",
+    });
+    write(&w.root, "state/bundle-sync.json", &record.to_string());
+    write(&w.root, "state/backups/ouro-20270114T000000Z.db", "");
+
+    for trust in GUESTS {
+        let (said, now) = status(trust);
+        let goes = &now["where_it_goes"];
+        assert_eq!(
+            goes["model_providers"]["names"],
+            json!(["anthropic", "synthetic"])
+        );
+        assert_eq!(now["lanes"]["inner"]["model"], "synthetic-2");
+        assert_eq!(goes["sync"]["to"], "GitHub");
+        assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40.000Z");
+        assert_eq!(goes["sync"]["problem"], "the last try failed");
+        assert_eq!(goes["backups"]["of_chats_on_this_machine"]["count"], 1);
+        let root = w.root.to_str().unwrap();
+        for private in ["quillfeather", "diary.git", root, SAM] {
+            assert!(!said.contains(private), "{private}: {said}");
+        }
+        // What it says a turn may do is what the turn may do.
+        let can = &now["who_can_reach_you"]["can_do"][trust.as_str()];
+        let (_, refused) = w.call(SAM, trust, "desk_search", json!({"query": "x"}));
+        assert_eq!(can["read_private_notes_and_other_chats"], json!(!refused));
+        let note = json!({"kind": "notes", "name": "n", "text": "t"});
+        let (_, refused) = w.call(SAM, trust, "desk_record_write", note);
+        assert_eq!(can["use_tools_that_change_or_send_things"], json!(!refused));
+    }
+    let (said, own) = status(Trust::Own);
+    assert!(said.contains("quillfeather"), "{said}");
+    assert_eq!(own["session"]["session_id"], SAM);
+}

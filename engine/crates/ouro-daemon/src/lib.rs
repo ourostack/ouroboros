@@ -164,6 +164,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Another agent agreeing is not a check. \
     Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, yours or theirs, look at it as it is now, from the side of everyone who uses it: notes and memory hold what people said, not how it works today. \
     Keep a note of where to look, not of how it works. \
+    That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
@@ -744,9 +745,14 @@ impl LiveSkills {
     }
 
     /// Adds what is known now of the plugins to a tool's answer that tells of them.
-    fn with_plugins(&self, tool: &str, mut out: ouro_core::ToolOutcome) -> ouro_core::ToolOutcome {
+    fn with_plugins(
+        &self,
+        tool: &str,
+        ctx: &ToolContext,
+        mut out: ouro_core::ToolOutcome,
+    ) -> ouro_core::ToolOutcome {
         let (key, value) = match tool {
-            "sense_status" => ("extensions", self.extensions.report()),
+            "sense_status" => ("extensions", self.extensions.report(ctx.trust.is_guest())),
             "list_skills" => match self.extensions.plugin_problems() {
                 none if none.is_empty() => return out,
                 problems => ("plugin_problems", json!(problems)),
@@ -761,7 +767,7 @@ impl LiveSkills {
     }
 
     fn answer(&self, call: &ouro_core::ToolCall, ctx: &ToolContext) -> ouro_core::ToolOutcome {
-        let out = self.with_plugins(&call.name, self.skills.execute(call, ctx));
+        let out = self.with_plugins(&call.name, ctx, self.skills.execute(call, ctx));
         if call.name == "load_skill" {
             let asked = call.input.get("name").and_then(Value::as_str).unwrap_or("");
             let skill = if self.extensions.skills.get(asked).is_some() {
@@ -790,7 +796,7 @@ impl ToolExecutor for LiveSkills {
         if Self::serves(call) {
             return self.answer(call, ctx);
         }
-        self.with_plugins(&call.name, self.tools.execute(call, ctx))
+        self.with_plugins(&call.name, ctx, self.tools.execute(call, ctx))
     }
 
     fn execute_cancellable(
@@ -803,7 +809,7 @@ impl ToolExecutor for LiveSkills {
             return self.answer(call, ctx);
         }
         let out = self.tools.execute_cancellable(call, ctx, cancel);
-        self.with_plugins(&call.name, out)
+        self.with_plugins(&call.name, ctx, out)
     }
 }
 
@@ -2634,14 +2640,6 @@ impl Daemon {
     }
 
     fn runtime_introspection(&self) -> RuntimeIntrospection {
-        let lane = |l: LaneName| {
-            let lane = self.bundle().agent.lane(l);
-            json!({
-                "provider": lane.provider,
-                "model": lane.model,
-                "complete": lane.is_complete(),
-            })
-        };
         let configured_senses = self
             .bundle()
             .agent
@@ -2651,10 +2649,7 @@ impl Daemon {
             .collect();
         RuntimeIntrospection {
             agent_name: self.bundle().agent.name.clone(),
-            lanes: json!({
-                "outward": lane(LaneName::Outward),
-                "inner": lane(LaneName::Inner),
-            }),
+            lanes: Some(hands::self_facts::LanesNow(Arc::clone(&self.live_lanes))),
             configured_senses,
             habit_runner: self.habit_runner_slot.clone(),
         }
@@ -9514,6 +9509,7 @@ mod shared_orientation_tests {
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
             "look at it as it is now, from the side of everyone who uses it",
+            "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
             "first change what should have noticed it, picked it up or got it right without you",
             "That change putting the real case right is the proof",

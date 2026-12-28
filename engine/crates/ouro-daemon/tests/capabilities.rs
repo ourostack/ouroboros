@@ -732,13 +732,14 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     assert_eq!(status_json["extensions"]["skills_count"], 3);
     assert_eq!(status_json["mcp_servers"]["configured"], 1);
     assert_eq!(status_json["mcp_servers"]["failed"], 1);
-    assert!(
-        !status_json["mcp_servers"]["diagnostics"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(status_json["database"]["tables"]["habits"], 3);
+    clock.advance(10);
+    d.run_turn(&own("/tool sense_status {}"), &SyntheticModel)
+        .unwrap();
+    let (own_raw, _) = last_tool_result_from_sessions(&root);
+    let own_json: Value = serde_json::from_str(&own_raw).unwrap();
+    let diagnostics = own_json["mcp_servers"]["diagnostics"].as_array();
+    assert!(!diagnostics.unwrap().is_empty());
 
     // 5. report_friction records deduplicated entries in desk/_friction/ and redacts secrets!
     d.redactor()
