@@ -1555,7 +1555,7 @@ impl ArcStore {
                 ));
             }
             let attempt = rec.attempts + 1;
-            note_began(tx, &rec)?;
+
             tx.conn().execute(
                 "UPDATE side_effect_journal SET attempts = ?1, attempted_at_ms = ?2, \
                  generation = generation + 1 WHERE idempotency_key = ?3",
@@ -2047,7 +2047,7 @@ fn begin_side_effect_in_tx(
                 && !terminal_refusal(tx, a.idempotency_key)? =>
         {
             let attempt = rec.attempts + 1;
-            note_began(tx, &rec)?;
+
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
                  attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \

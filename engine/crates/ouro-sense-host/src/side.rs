@@ -159,7 +159,7 @@ impl Unheard {
 
     /// Something reached the chat. It says nothing to whoever wrote once it was on its way.
     fn heard(&mut self, sent: Reached) {
-        self.waiting.retain(|(came, _)| *came > sent.began_ms);
+        self.waiting.retain(|(came, _)| *came > sent.landed_ms);
         // What they heard may not have been about it, so its sender still hears how it stands.
         for followed in &mut self.followed {
             followed.since_ms = followed.since_ms.max(sent.landed_ms + 1);
