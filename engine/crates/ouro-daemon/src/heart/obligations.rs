@@ -175,7 +175,7 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         // A run proves only that a turn ended, unless it had someone to reach.
         "completed" if task.target_sense.is_none() || task.target_conversation_id.is_none() => {
             Keeper::Done(format!(
-                "scheduled task {kept_by} woke only me, run {}",
+                "scheduled task {kept_by} ran {}, which doesn't show they were told",
                 ran()
             ))
         }
@@ -199,7 +199,7 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
                 let next = if steps.iter().any(|s| s["done"].is_null()) {
                     "finish each step left and mark it with `step`"
                 } else if body["origin"]["friendId"].is_string() {
-                    "tell them, then `close` it"
+                    "tell them if you haven't, then `close` it"
                 } else {
                     "`close` it with how it ended"
                 };
@@ -566,7 +566,7 @@ mod tests {
         for (id, card) in [("p1", "site/launch"), ("p2", "site/art")] {
             assert_eq!(body(id)["status"], "pending", "{id}");
             let why = format!(
-                "card {card} done, updated 2026-12-18T09:00:00Z: tell them, then `close` it"
+                "card {card} done, updated 2026-12-18T09:00:00Z: tell them if you haven't, then `close` it"
             );
             let mut body = body(id);
             assert!(
@@ -614,14 +614,14 @@ mod tests {
                 "{id}"
             );
         }
-        // A reminder that woke only the agent told nobody, so its promise is there to be told.
+        // A reminder that only wakes the agent doesn't show whether its turn told them.
         let mut quiet = body("quiet");
         assert_eq!(quiet["status"], "pending");
         quiet["origin"] = json!({"friendId": "friend-sam"});
         assert_eq!(
             unkept(&arc, &root, &quiet).as_deref(),
             Some(
-                "scheduled task task-quiet woke only me, run 2026-12-19T12:00:00Z: tell them, then `close` it"
+                "scheduled task task-quiet ran 2026-12-19T12:00:00Z, which doesn't show they were told: tell them if you haven't, then `close` it"
             )
         );
         assert_eq!(
