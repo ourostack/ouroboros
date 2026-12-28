@@ -43,6 +43,9 @@ use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
 const T: Duration = Duration::from_secs(5);
+/// How long a parked turn waits to be let go: longer than the test's own waits, each up to `T`,
+/// add up to. It only ends a test that failed before letting its turn go.
+const PARKED: Duration = Duration::from_secs(300);
 const PRIMARY_CHAT: &str = "ahp-chat:/00000000-0000-4000-8000-0000000000a1";
 const TOKEN: &str = "ahp-token";
 /// The app's AHP `clientId`, which the host knows as the owner's.
@@ -384,7 +387,10 @@ impl Gate {
         state.0 += 1;
         let me = state.0;
         self.cv.notify_all();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
+        let (_state, wait) = self
+            .cv
+            .wait_timeout_while(state, PARKED, |s| s.1 < me)
+            .unwrap();
         assert!(!wait.timed_out(), "arrival {me} was never let go");
     }
 
