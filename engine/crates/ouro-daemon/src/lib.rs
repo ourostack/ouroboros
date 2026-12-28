@@ -269,6 +269,9 @@ pub enum DaemonError {
     Hooks(String),
     #[error("no stored history for session `{0}`, so there is nothing to approve")]
     NoPendingApproval(String),
+    /// The daemon stopped before the answer was used, so the next one can take it up.
+    #[error("the daemon is stopping; the approval still waits for an answer")]
+    ApprovalStillWaits,
     #[error("control API error: {0}")]
     ControlApi(String),
     #[error("unknown action `{0}`")]
@@ -293,7 +296,7 @@ impl DaemonError {
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
-            Self::ControlApi(_) => "control_api_error",
+            Self::ControlApi(_) | Self::ApprovalStillWaits => "control_api_error",
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
         }
@@ -7327,9 +7330,7 @@ impl Daemon {
         let already_stopped =
             matches!(&mailbox, TurnMailbox::Caller(token) if token.is_cancelled());
         if !already_stopped && !self.wait_for_model(req.lane, model) {
-            return early_err(DaemonError::ControlApi(
-                "the daemon is stopping; the approval still waits for an answer".into(),
-            ));
+            return early_err(DaemonError::ApprovalStillWaits);
         }
         if model.stopped() {
             return early_err(TurnError::Model(ModelError::Cancelled).into());
@@ -7469,19 +7470,21 @@ impl Daemon {
             .as_ref()
             .filter(|cp| answer.approved && cp.stage.is_pending());
         let active_tools = match approved {
-            Some(cp) => hands::approved_call::once_started(
-                &self.mcp_tools,
-                active_tools,
-                &cp.tool_call,
-                &|| cancel.is_cancelled() || self.stopping.is_cancelled(),
-            ),
+            Some(cp) => {
+                let ready = hands::approved_call::once_started(
+                    &self.mcp_tools,
+                    active_tools,
+                    &cp.tool_call,
+                    &cancel,
+                    &self.stopping,
+                );
+                match ready {
+                    Some(tools) => tools,
+                    None => return early_err(DaemonError::ApprovalStillWaits),
+                }
+            }
             None => active_tools,
         };
-        if approved.is_some() && self.stopping.is_cancelled() {
-            return early_err(DaemonError::ControlApi(
-                "the daemon is stopping; the approval still waits for an answer".into(),
-            ));
-        }
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
