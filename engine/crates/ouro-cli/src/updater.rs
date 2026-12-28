@@ -513,23 +513,21 @@ pub trait ReleaseTransport {
 #[derive(Debug)]
 struct GhFailure {
     why: String,
-    /// `gh` isn't here or isn't signed in, so a sign-in is what's missing.
-    no_sign_in: bool,
+    /// How to sign in, when `gh` isn't here or isn't signed in. A token set in a shell wouldn't
+    /// reach an automatic update; this does.
+    advice: &'static str,
 }
 
 impl GhFailure {
     fn other(why: String) -> Self {
-        Self {
-            why,
-            no_sign_in: false,
-        }
+        Self { why, advice: "" }
     }
 
     fn not_started(e: &std::io::Error) -> Self {
         if e.kind() == std::io::ErrorKind::NotFound {
             return Self {
                 why: "`gh` isn't installed".into(),
-                no_sign_in: true,
+                advice: "; to sign in, install `gh`, then run `gh auth login`",
             };
         }
         Self::other(format!("`gh` couldn't start: {e}"))
@@ -542,9 +540,14 @@ impl GhFailure {
         if !line.is_empty() {
             why += &format!(": {}", SecretRedactor::new().redact(line));
         }
+        let signed_out = status.code() == Some(4) || line.contains("(HTTP 401)");
         Self {
             why,
-            no_sign_in: status.code() == Some(4) || line.contains("(HTTP 401)"),
+            advice: if signed_out {
+                "; to sign in, run `gh auth login`"
+            } else {
+                ""
+            },
         }
     }
 }
@@ -815,16 +818,9 @@ impl ReleaseTransport for HttpsReleaseTransport {
                 url,
                 "; set `GITHUB_TOKEN` or `GH_TOKEN` in your environment and retry",
             ),
-            Some(Err(GhFailure { why, no_sign_in })) => {
-                // A shell's token wouldn't reach an automatic update; `gh`'s sign-in does.
-                let advice = if no_sign_in {
-                    "; to sign in, run `gh auth login`"
-                } else {
-                    ""
-                };
-                self.ask_github(url, advice)
-                    .map_err(|e| format!("{why}; then, with no sign-in, {e}"))
-            }
+            Some(Err(GhFailure { why, advice })) => self
+                .ask_github(url, advice)
+                .map_err(|e| format!("{why}; then, with no sign-in, {e}")),
         }
     }
 
@@ -1536,6 +1532,8 @@ pub(crate) fn newest_first<'a>(refs: impl Iterator<Item = &'a str>) -> Vec<&'a s
     tags.into_iter().map(|(_, tag)| tag).collect()
 }
 
+const NO_RELEASES: &str = "no published `v2-*` GitHub Releases found";
+
 /// The newest published `v2-*` release, from GitHub's API or, when that can't say, from the files
 /// GitHub serves without counting requests.
 fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
@@ -1553,12 +1551,12 @@ fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<Releas
                 }
             })
         });
-    listed
-        .or_else(|refused| {
-            newest_tagged_release(transport, repo)
-                .map_err(|e| format!("{refused}; its tag list didn't help either: {e}"))
-        })?
-        .ok_or_else(|| "no published `v2-*` GitHub Releases found".into())
+    match listed {
+        Ok(found) => found.ok_or_else(|| NO_RELEASES.into()),
+        Err(refused) => newest_tagged_release(transport, repo)
+            .and_then(|found| found.ok_or_else(|| NO_RELEASES.into()))
+            .map_err(|e| format!("{refused}; its tag list didn't help either: {e}")),
+    }
 }
 
 /// The release of the first of `tags`, newest first, or of the next one down while a tag's release
@@ -2131,10 +2129,20 @@ mod tests {
         assert!(err.starts_with("HTTP 403 for"), "{err}");
         assert!(!err.contains("either"), "{err}");
 
+        // Finding no release doesn't hide why the API couldn't be asked.
+        opts.requested_version = None;
+        let bare = Refusing {
+            files: tagged_files(&["v2-2.0.11"], tag, &archive),
+            down: false,
+            asked: Default::default(),
+        };
+        let err = run_update(&opts, &bare).unwrap_err();
+        assert!(err.starts_with("HTTP 403 for"), "{err}");
+        assert!(err.ends_with(NO_RELEASES), "{err}");
+
         // A network that fails isn't a missing release: it ends the look at the first file.
         github.down = true;
         github.asked.borrow_mut().clear();
-        opts.requested_version = None;
         let err = run_update(&opts, &github).unwrap_err();
         assert!(err.starts_with("HTTP 403 for"), "{err}");
         assert!(err.ends_with("status code 503"), "{err}");
@@ -2706,7 +2714,7 @@ mod tests {
         let gone = Command::new("ouro-test-no-such-program");
         let failure = HttpsReleaseTransport::gh_json(gone, Duration::from_secs(5)).unwrap_err();
         assert_eq!(failure.why, "`gh` isn't installed");
-        assert!(failure.no_sign_in);
+        assert!(failure.advice.contains("install `gh`"));
     }
 
     #[cfg(unix)]
