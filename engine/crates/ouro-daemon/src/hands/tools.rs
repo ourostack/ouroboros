@@ -26,6 +26,7 @@ use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
+use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::sense_bridge::voice_note_transcriber;
@@ -1411,13 +1412,24 @@ impl DaemonTools {
         Ok(receipt.to_string())
     }
 
-    /// Whose ask a message from this turn passes on, when it goes to another agent.
+    /// Whose ask a message from this turn passes on, when it goes to another agent. Someone the
+    /// owner keeps off the board goes unnamed.
     fn passes_on(&self, sense: &str, to: &str, ctx: &ToolContext) -> Option<AskedBy> {
         let steering = self
             .steering
             .as_ref()
             .filter(|_| sense == receipts::PEERS)?;
-        steering.asked_by(&ctx.session_id, ctx.trust, to)
+        let asked = steering.asked_by(&ctx.session_id, ctx.trust, to)?;
+        let named = asked.name.as_deref();
+        Some(
+            match named.is_none_or(|name| peer_board::may_hear(&self.bundle_root, name)) {
+                true => asked,
+                false => AskedBy {
+                    trust: asked.trust,
+                    ..AskedBy::default()
+                },
+            },
+        )
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content
