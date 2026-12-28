@@ -31,6 +31,27 @@ fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
 }
 
 #[test]
+fn a_chat_note_waits_through_a_restart_and_one_replaced_since_it_was_read_is_kept() {
+    let b = bundle();
+    let first = store_in(b.path());
+    first.leave_chat_note("chat-a", "m2", "two").unwrap();
+    first.leave_chat_note("chat-a", "m1", "one").unwrap();
+    first.leave_chat_note("chat-b", "m3", "other").unwrap();
+    drop(first);
+    let back = store_in(b.path());
+    let notes = |chat: &str| -> Vec<String> {
+        let read = back.chat_notes(chat).unwrap();
+        read.into_iter().map(|n| n.note).collect()
+    };
+    let read = back.chat_notes("chat-a").unwrap();
+    assert_eq!(notes("chat-a"), ["two", "one"]);
+    back.leave_chat_note("chat-a", "m1", "one again").unwrap();
+    back.drop_chat_notes(&read).unwrap();
+    assert_eq!(notes("chat-a"), ["one again"]);
+    assert_eq!(notes("chat-b"), ["other"]);
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());

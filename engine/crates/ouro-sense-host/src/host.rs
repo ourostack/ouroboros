@@ -33,9 +33,9 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
-    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    ApprovalStop, ArcStore, ChatNote, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
+    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
@@ -772,9 +772,6 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
-    /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
-    /// agent reads them at the top of its next turn there.
-    undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
 }
 
 #[derive(Clone)]
@@ -1043,7 +1040,6 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
-                undelivered: Mutex::new(HashMap::new()),
             }),
         };
         host.restore_decisions();
@@ -1746,10 +1742,8 @@ impl Host {
                  they write shows that they don't have it, tell them then.]",
                 clip(handed.text, RECOVERY_SEND_CHARS)
             );
-            lock(&self.inner.undelivered)
-                .entry(conv_key(&job.params.transport, conversation_id))
-                .or_default()
-                .push((job.key.clone(), note));
+            let chat = conv_key(&job.params.transport, conversation_id);
+            self.leave_note(&chat, &job.key, &note);
             return true;
         }
         let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
@@ -2959,6 +2953,7 @@ impl Host {
             wrote: false,
             stalled: false,
             preface: None,
+            notes: Vec::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -2978,10 +2973,14 @@ impl Host {
                 })
             },
         );
-        ctx.refusal_settled
+        let settled = ctx.refusal_settled
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
-                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
+                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed));
+        if settled {
+            self.drop_notes(&ctx);
+        }
+        settled
     }
 
     /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
@@ -3066,7 +3065,7 @@ impl Host {
                 return true;
             }
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
-            let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
+            let brief = self.take_notes(ctx, &ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
@@ -3235,7 +3234,7 @@ impl Host {
             text.push_str(note);
         }
         let owed = self.owed_here(p, &ctx.job.key);
-        text.insert_str(0, &self.take_notes(&ck, &owed));
+        text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
             ctx.preface = Some(self.owed_preface(&owed));
@@ -5898,22 +5897,39 @@ impl Host {
             "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
              seen part of it or none. It began: \"{start}\". {next}]"
         );
-        lock(&self.inner.undelivered)
-            .entry(conv_key(&params.transport, &params.conversation_id))
-            .or_default()
-            .push((key.to_string(), note));
+        let chat = conv_key(&params.transport, &params.conversation_id);
+        self.leave_note(&chat, key, &note);
     }
 
-    /// The notes [`Self::tell_agent`] left in a conversation, one per line, without those about
-    /// a message in `owed`, which the turn is shown as owed instead.
-    fn take_notes(&self, ck: &str, owed: &[OwedMessage]) -> String {
-        let notes = lock(&self.inner.undelivered).remove(ck).unwrap_or_default();
+    fn leave_note(&self, ck: &str, key: &str, note: &str) {
+        if let Err(e) = self.inner.store.leave_chat_note(ck, key, note) {
+            self.alert("chat_note_not_kept", key, &e.to_string());
+        }
+    }
+
+    /// The notes left for the agent in a conversation ([`Self::leave_note`]), one per line,
+    /// without those about a message in `owed`, which the turn is shown as owed instead. They go
+    /// once the turn is finished ([`Self::drop_notes`]).
+    fn take_notes(&self, ctx: &mut Ctx<'_>, ck: &str, owed: &[OwedMessage]) -> String {
+        ctx.notes = self.inner.store.chat_notes(ck).unwrap_or_else(|e| {
+            self.alert("chat_notes_not_read", &ctx.job.key, &e.to_string());
+            Vec::new()
+        });
         let told = |key: &str| {
             let of = |m: &OwedMessage| key.starts_with(&format!("out:{}:", m.inbound_key));
             owed.iter().any(of)
         };
-        let left = notes.into_iter().filter(|(key, _)| !told(key));
-        left.map(|(_, note)| note + "\n").collect()
+        let left = ctx.notes.iter().filter(|note| !told(&note.key));
+        left.map(|note| format!("{}\n", note.note)).collect()
+    }
+
+    fn drop_notes(&self, ctx: &Ctx<'_>) {
+        if ctx.notes.is_empty() {
+            return;
+        }
+        if let Err(e) = self.inner.store.drop_chat_notes(&ctx.notes) {
+            self.alert("chat_notes_not_dropped", &ctx.job.key, &e.to_string());
+        }
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
@@ -7702,6 +7718,8 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// The notes the turn read ([`Host::take_notes`]).
+    notes: Vec<ChatNote>,
 }
 
 #[derive(Default)]
