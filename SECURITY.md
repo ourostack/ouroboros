@@ -33,8 +33,8 @@ Ouroboros is built to give personal and coding agents real capability while keep
 - Shell commands in every other turn execute inside native OS sandboxes:
   - **macOS:** Seatbelt profiles (`sandbox-exec`) restricting reads, writes, and network egress.
   - **Linux:** Landlock LSM + `seccomp-bpf` syscall filtering.
-  - **Windows:** no native confinement yet. Commands that need it are refused, and a Job Object ends a command's whole process tree and limits its memory.
-  - **Fail-closed probing:** At startup, `ouro-sandbox` probes what the host can actually enforce with live canary checks and returns a typed `SandboxUnavailable` error rather than silently downgrading (unless an operator explicitly configures a verified OCI container fallback).
+  - **Windows:** no native confinement yet. Commands that need it are refused, and a Job Object ends a command's whole process tree.
+  - **Fail-closed probing:** At startup, `ouro-sandbox` probes what the host can actually enforce with live canary checks and returns a typed `SandboxUnavailable` error rather than silently downgrading. The crate can also use a verified OCI container, but the daemon has no setting for one yet.
 
 ### Trust Boundaries, Approvals & Consent
 
