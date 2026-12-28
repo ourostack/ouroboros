@@ -6,12 +6,13 @@
 //! socket a dead daemon of its own bundle left, and to remove only the socket file it made.
 //! Every file here is opened as a reparse point (never followed), sharing everything.
 
+use crate::winjob::Boot;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
 };
@@ -23,7 +24,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
     SetFileInformationByHandle,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -200,37 +200,33 @@ pub fn windows_process(pid: u32) -> WindowsProcess {
     }
 }
 
-/// Whether the process that had `pid` at `at_ms` (Unix milliseconds) is running, gone, or can't
-/// be told. Windows gives an exited process's id to another one, most of all after a reboot, so
-/// an id in use now is not that process when the one that has it started later. Where that one
-/// may not be inspected, as another account's may not, it is when Windows itself started later.
-/// Both times follow the wall clock, which can be set: a caller about to act on `Gone` checks
-/// something else too.
-pub fn windows_process_from(pid: u32, at_ms: u64) -> WindowsProcess {
-    let now = windows_process(pid);
-    if now != WindowsProcess::Running {
-        return now;
-    }
-    let since = started_at_ms(pid).or_else(booted_at_ms);
-    if since.is_some_and(|since| since > at_ms) {
-        return WindowsProcess::Gone;
-    }
-    now
+/// A PID can be reused. Compare the kernel's exact creation stamp, never the wall clock.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WindowsProcessIdentity {
+    created: Option<u64>,
+    boot: Option<Boot>,
 }
 
-/// When this Windows started, in Unix milliseconds.
-fn booted_at_ms() -> Option<u64> {
-    // SAFETY: GetTickCount64 takes nothing and returns the milliseconds since Windows started.
-    #[allow(unsafe_code)]
-    let uptime = unsafe { GetTickCount64() };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    u64::try_from(now.as_millis()).ok()?.checked_sub(uptime)
+impl WindowsProcessIdentity {
+    pub fn current(host: &str) -> Self {
+        Self {
+            created: creation_stamp(std::process::id()),
+            boot: Boot::current(host),
+        }
+    }
+
+    pub fn replaced(&self, pid: u32, host: &str) -> bool {
+        if let Some((then, now)) = self.created.zip(creation_stamp(pid)) {
+            return then != now;
+        }
+        // Another account's process may be inaccessible. Require proof of a new boot.
+        self.boot
+            .as_ref()
+            .is_some_and(|before| Boot::current(host).is_some_and(|now| before.replaced_by(&now)))
+    }
 }
 
-/// When the process `pid` started, in Unix milliseconds; `None` where it may not be inspected.
-fn started_at_ms(pid: u32) -> Option<u64> {
-    /// From 1601, where a `FILETIME` counts from, to 1970, in its units of 100 ns.
-    const TO_1970: u64 = 116_444_736_000_000_000;
+fn creation_stamp(pid: u32) -> Option<u64> {
     // SAFETY: OpenProcess takes plain values and returns either null or a handle this function
     // owns and closes below.
     #[allow(unsafe_code)]
@@ -249,8 +245,5 @@ fn started_at_ms(pid: u32) -> Option<u64> {
         CloseHandle(handle);
     }
     let started = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
-    (ok != 0)
-        .then(|| started.checked_sub(TO_1970))
-        .flatten()
-        .map(|since_1970| since_1970 / 10_000)
+    (ok != 0 && started != 0).then_some(started)
 }

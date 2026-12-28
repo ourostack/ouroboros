@@ -61,6 +61,9 @@ pub struct DaemonDescriptor {
     pub token: String,
     pub agent: String,
     pub started_at_ms: u64,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_process: Option<ouro_sandbox::WindowsProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sense_socket: Option<String>,
     /// The sense socket file's id on Windows (`<volume>:<id>` in hex), so a later daemon removes
@@ -76,6 +79,20 @@ impl DaemonDescriptor {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Only a positive identification lets a new daemon take over a stale Windows socket.
+    #[cfg(windows)]
+    pub fn windows_process_gone(&self) -> bool {
+        use ouro_sandbox::WindowsProcess;
+        match ouro_sandbox::windows_process(self.pid) {
+            WindowsProcess::Gone => true,
+            WindowsProcess::Unknown => false,
+            WindowsProcess::Running => self
+                .windows_process
+                .as_ref()
+                .is_some_and(|id| id.replaced(self.pid, crate::heart::copies::host_id())),
+        }
     }
 }
 
@@ -403,6 +420,10 @@ impl ControlServer {
                 token: token.clone(),
                 agent: daemon.bundle().agent.name.clone(),
                 started_at_ms,
+                #[cfg(windows)]
+                windows_process: Some(ouro_sandbox::WindowsProcessIdentity::current(
+                    crate::heart::copies::host_id(),
+                )),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
             };
@@ -3238,6 +3259,8 @@ mod tests {
             token: "t".into(),
             agent: "keeper".into(),
             started_at_ms: T0,
+            #[cfg(windows)]
+            windows_process: None,
             sense_socket: None,
             sense_socket_id: None,
         };

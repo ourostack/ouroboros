@@ -62,7 +62,20 @@ function Start-Daemon([int]$Old) {
     while ($true) {
         # A record can be read while the daemon is still writing it.
         $record = try { Get-Content -LiteralPath $descriptor -Raw | ConvertFrom-Json } catch { $null }
-        if ($record.pid -and $record.pid -ne $Old) { return $record }
+        if ($record.pid -and $record.pid -ne $Old) {
+            if ($record.addr -notmatch '^127\.0\.0\.1:\d+$') { throw 'Expected loopback control.' }
+            $health = Invoke-RestMethod -Uri "http://$($record.addr)/v1/health" -NoProxy `
+                -Headers @{ Authorization = "Bearer $($record.token)" } -TimeoutSec $WaitSeconds
+            if (!$health.ok -or $health.pid -ne $record.pid -or $health.agent -ne 'keeper') {
+                throw 'The loopback health response is not from the scheduled daemon.'
+            }
+            $status = & $exe status --bundle $bundle --json | ConvertFrom-Json
+            if ($LASTEXITCODE) { throw 'Could not check the scheduled daemon.' }
+            if ($status.data.daemon_running -and $status.data.ready) {
+                Write-Host "Health and status confirmed ready PID $($record.pid)."
+                return $record
+            }
+        }
         if ([DateTime]::UtcNow -ge $deadline) {
             $result = (Get-ScheduledTaskInfo -InputObject $task).LastTaskResult
             throw ('No new daemon record. Task result: 0x{0:X}' -f $result)
@@ -103,7 +116,7 @@ try {
     # The runner already has batch logon. Exercise the registered action in Session 0
     # under that identity rather than granting any right to the new account.
     Disable-ScheduledTask -InputObject $task | Out-Null
-    $principal = New-ScheduledTaskPrincipal -UserId $runnerSid -LogonType S4U -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType S4U -RunLevel Limited
     $task = Register-ScheduledTask -TaskName 'Ouro-startup-demand' -Principal $principal `
         -Action $task.Actions -Settings $task.Settings -Trigger $task.Triggers
 
@@ -113,22 +126,13 @@ try {
     $owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
     if ($process.Path -ne $exe -or $process.SessionId -ne 0 -or
         $owner.Sid -ne $runnerSid -or $process.PriorityClass -ne 'Normal' -or
-        !$instance.CommandLine.Contains($bundle) -or $desc.addr -notmatch '^127\.0\.0\.1:\d+$') {
+        !$instance.CommandLine.Contains($bundle)) {
         throw 'Expected the runner account and the release executable for this bundle in Session 0, at normal priority.'
     }
     $daemon = $process
     $api = @{ Headers = @{ Authorization = "Bearer $($desc.token)" }; NoProxy = $true; TimeoutSec = $WaitSeconds }
     $url = "http://$($desc.addr)/v1"
-    $health = Invoke-RestMethod @api -Uri "$url/health"
-    if (!$health.ok -or $health.pid -ne $daemon.Id -or $health.agent -ne 'keeper') {
-        throw 'The loopback health response is not from the scheduled daemon.'
-    }
     Write-Host "Demand start, runner account, Session 0: healthy daemon PID $($daemon.Id)."
-    $status = & $exe status --bundle $bundle --json | ConvertFrom-Json
-    if ($LASTEXITCODE -or !$status.data.daemon_running -or !$status.data.ready) {
-        throw 'ouro-v2 status did not see a ready daemon.'
-    }
-    Write-Host 'ouro-v2 status confirmed data.daemon_running and data.ready.'
     $turn = Invoke-RestMethod @api -Uri "$url/conversations/cli/messages" -Method Post `
         -ContentType 'application/json' -Body '{"message":"Check unattended startup","trust":"friend"}'
     if ($turn.text -ne 'Boot check received.') { throw 'No reply from the synthetic provider.' }
@@ -146,26 +150,38 @@ try {
     $sense.Kill()
     if (!$sense.WaitForExit($WaitSeconds * 1000)) { throw 'The test sense did not stop.' }
 
-    # A power loss leaves the daemon's record and socket, and after the next boot another process often has its ID.
+    # Another process can have both the old PID and control port. Neither belongs to the daemon.
     Stop-Daemon
-    $other = Start-Process -FilePath 'ping.exe' -ArgumentList '-n 3600 127.0.0.1' -PassThru -WindowStyle Hidden
+    $other = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $other.Start()
     try {
         $left = Get-Content -LiteralPath $descriptor -Raw | ConvertFrom-Json
-        $left.pid = $other.Id
-        # Simulate a record from before this boot.
-        $boot = [DateTimeOffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-        $left.started_at_ms = $boot.AddHours(-1).ToUnixTimeMilliseconds()
-        [IO.File]::WriteAllText($descriptor, ($left | ConvertTo-Json))
-        $desc = Start-Daemon $other.Id
+        $left.pid = $PID
+        $left.addr = $other.LocalEndpoint.ToString()
+        [IO.File]::WriteAllText($descriptor, ($left | ConvertTo-Json -Depth 10))
+        $desc = Start-Daemon $PID
         $daemon = Get-Process -Id $desc.pid
+        if ($other.Pending()) { throw 'A request went to the unrelated listener.' }
     } finally {
-        $other.Kill()
-        if (!$other.WaitForExit($WaitSeconds * 1000)) { throw 'The PID reuse fixture did not stop.' }
+        $other.Stop()
     }
-    Write-Host "Started again after a kill, with its old process ID in use: PID $($daemon.Id)."
+    Write-Host "Started again after a kill, with its old process ID and port in use: PID $($daemon.Id)."
+
+    # A copied record cannot authorize removing the original bundle's socket.
+    Stop-Daemon
+    $copy = Join-Path $Root 'copy\keeper.ouro'
+    New-Item -ItemType Directory -Path "$copy\state" -Force | Out-Null
+    Copy-Item -LiteralPath "$bundle\agent.json", "$bundle\psyche" -Destination $copy -Recurse
+    Copy-Item -LiteralPath $descriptor -Destination "$copy\state"
+    $refusal = & $exe down --bundle $copy --json | ConvertFrom-Json
+    if (!$LASTEXITCODE -or $refusal.error.code -ne 'sense_socket_unconfirmed' -or
+        !(Test-Path -LiteralPath "$copy\state\daemon.json") -or
+        !(Get-ChildItem -LiteralPath (Join-Path $bundle 'state') -Filter 'sense.sock' -Force)) {
+        throw 'Expected down to keep the copied record and the original socket.'
+    }
+    Write-Host 'A copied record could not remove another bundle''s socket.'
 
     # Clearing up after a crash must leave the next start free too.
-    Stop-Daemon
     & $exe down --bundle $bundle --json | Out-Null
     if ($LASTEXITCODE) { throw 'ouro-v2 down failed after a kill.' }
     $desc = Start-Daemon 0
