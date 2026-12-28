@@ -5,7 +5,8 @@
 //! another model, the model answers after all, or the turn or daemon is stopped.
 
 use crate::credentials::{
-    CredentialError, CredentialLookup, CredentialManager, SECOND_COPILOT, is_copilot,
+    CredentialError, CredentialLookup, CredentialManager, CredentialSource, ResolvedCredential,
+    SECOND_COPILOT, is_copilot, vault_unread,
 };
 use crate::heart::copies::Copies;
 use crate::providers::{LOOK_AGAIN, LaneExecutorRegistry, LiveLanes, parse_lane_fallbacks};
@@ -67,6 +68,17 @@ impl SignIns {
             }
         }
         names
+    }
+
+    fn tell_unread(&self, name: &str, error: &CredentialError) {
+        let now = self.clock.now_ms();
+        if self.credentials.unread_is_news(name, ASK_AGAIN, now) {
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "sign_in_unread", Level::Warn, now)
+                    .attr("credential", name)
+                    .attr("why", self.credentials.redact(&error.to_string())),
+            );
+        }
     }
 }
 
@@ -167,6 +179,8 @@ where
         self.check_stop(sign_ins, cancel)
     }
 
+    /// Takes up a sign-in that replaced a refused one. What this machine keeps is looked at first,
+    /// and again while the vault answers, which may take it half a minute.
     fn refresh(
         &self,
         sign_ins: &SignIns,
@@ -177,12 +191,75 @@ where
         if names.is_empty() {
             return Ok(());
         }
+        let here = |names: &BTreeSet<String>| self.look_here(sign_ins, cancel, provider, names);
+        let Some(not_kept) = here(&names)? else {
+            return Ok(());
+        };
+        let mut looked = Instant::now();
+        let now = sign_ins.clock.now_ms();
+        let in_vault = |(name, as_of): (String, u64)| {
+            let creds = &sign_ins.credentials;
+            let look = creds.look_in_vault(&name, as_of, ASK_AGAIN, now)?;
+            Some((name, as_of, look))
+        };
+        let mut looks: Vec<_> = not_kept.into_iter().filter_map(in_vault).collect();
+        while !looks.is_empty() {
+            let Some(done) = looks.iter().position(|(.., look)| look.answer().is_some()) else {
+                self.pause(STOP_CHECK, sign_ins, cancel)?;
+                if self.move_on(sign_ins) {
+                    return Ok(());
+                }
+                if looked.elapsed() >= LOOK_AGAIN {
+                    if here(&names)?.is_none() {
+                        return Ok(());
+                    }
+                    looked = Instant::now();
+                }
+                continue;
+            };
+            let (name, as_of, look) = looks.swap_remove(done);
+            // One stored here while the vault answered is newer than what it said, and may be all
+            // there is when it said nothing.
+            let Some(not_kept) = here(&names)? else {
+                return Ok(());
+            };
+            looked = Instant::now();
+            let secret = match look.answer() {
+                Some(Ok(Some(secret))) => secret,
+                Some(Err(why)) => {
+                    sign_ins.tell_unread(&name, &vault_unread(why.clone()));
+                    continue;
+                }
+                _ => continue,
+            };
+            if !not_kept.iter().any(|(kept_none, _)| *kept_none == name) {
+                continue;
+            }
+            let creds = &sign_ins.credentials;
+            let found = creds.for_retry(&name, secret, CredentialSource::Vault);
+            if self.take(sign_ins, cancel, provider, vec![(name, as_of, found)])? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes up what this machine keeps for `names`. `None` when the lane has another model to ask
+    /// now; otherwise the names it keeps nothing for, with their `times_forgotten`.
+    fn look_here(
+        &self,
+        sign_ins: &SignIns,
+        cancel: &CancelToken,
+        provider: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Option<Vec<(String, u64)>>, ModelError> {
         self.check_stop(sign_ins, cancel)?;
-        // The vault may take seconds. A cancelled turn or an explicit reload need not wait
-        // for it. Only this turn, never the reader, can install the result.
+        // A cancelled turn or an explicit reload need not wait for a slow keychain. Only this turn,
+        // never the reader, can install the result.
         let credentials = Arc::clone(&sign_ins.credentials);
         let stopped = sign_ins.stopping.clone();
         let cancelled = cancel.clone();
+        let names = names.clone();
         let read = std::thread::spawn(move || {
             names
                 .into_iter()
@@ -190,7 +267,7 @@ where
                 .map(|name| {
                     let as_of = credentials.times_forgotten(&name);
                     // Bound a keychain helper to one existing poll interval.
-                    let found = credentials.read_for_retry(&name, LOOK_AGAIN);
+                    let found = credentials.read_kept(&name, LOOK_AGAIN);
                     (name, as_of, found)
                 })
                 .collect::<Vec<_>>()
@@ -198,20 +275,40 @@ where
         while !read.is_finished() {
             self.pause(STOP_CHECK, sign_ins, cancel)?;
             if self.move_on(sign_ins) {
-                return Ok(());
+                return Ok(None);
             }
         }
         let readings = read
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let (mut kept, mut not_kept) = (Vec::new(), Vec::new());
+        for (name, as_of, found) in readings {
+            match found.transpose() {
+                Some(found) => kept.push((name, as_of, found)),
+                None => not_kept.push((name, as_of)),
+            }
+        }
+        let taken = self.take(sign_ins, cancel, provider, kept)?;
+        Ok((!taken).then_some(not_kept))
+    }
+
+    /// Installs what was found, and says whether the lane has another model to ask now.
+    fn take(
+        &self,
+        sign_ins: &SignIns,
+        cancel: &CancelToken,
+        provider: &str,
+        readings: Vec<(String, u64, Result<ResolvedCredential, CredentialError>)>,
+    ) -> Result<bool, ModelError> {
         let _watcher = sign_ins
             .watcher
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.check_stop(sign_ins, cancel)?;
         if self.move_on(sign_ins) {
-            return Ok(());
+            return Ok(true);
         }
+        let mut taken = false;
         for (name, as_of, result) in readings {
             match result {
                 Ok(found) => {
@@ -223,22 +320,13 @@ where
                         .take_repair(&name, as_of, found, keep_working)
                     {
                         sign_ins.rebuild(&name);
+                        taken = true;
                     }
                 }
-                Err(CredentialError::Missing { .. }) => {}
-                Err(error) => sign_ins.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "sign_in_unread",
-                        Level::Warn,
-                        sign_ins.clock.now_ms(),
-                    )
-                    .attr("credential", name)
-                    .attr("why", sign_ins.credentials.redact(&error.to_string())),
-                ),
+                Err(error) => sign_ins.tell_unread(&name, &error),
             }
         }
-        Ok(())
+        Ok(taken)
     }
 
     fn check_stop(&self, sign_ins: &SignIns, cancel: &CancelToken) -> Result<(), ModelError> {
