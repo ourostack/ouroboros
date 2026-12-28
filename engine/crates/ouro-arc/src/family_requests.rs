@@ -13,7 +13,19 @@ pub struct FamilyRequest {
     pub step: String,
     pub why: String,
     pub evidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_session: Option<TargetSession>,
     pub at_ms: u64,
+}
+
+/// What the requester reported, separate from the session and time of the request itself.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetSession {
+    pub title: Option<String>,
+    pub session_id: Option<String>,
+    pub machine: Option<String>,
+    pub last_activity: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
