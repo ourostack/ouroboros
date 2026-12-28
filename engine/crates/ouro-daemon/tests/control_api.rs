@@ -1149,6 +1149,17 @@ fn sense_socket_connector(path: &Path) -> impl ouro_sense_sdk::transport::Connec
 #[cfg(unix)]
 fn leave_stale_socket(path: &Path) {
     drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    // A process another test is just starting holds a copy of the listener until it runs its own
+    // program, and the socket answers until then.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(path).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped listener at {} still answers",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(windows)]
