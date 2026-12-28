@@ -6,7 +6,7 @@ for A in aa$1 ab$1; do bundle $A; cred $A; run ouro up --agent $A | tail -1; don
 say() { T=90 run ouro msg --to $1 --why test "$2" | sed '1d' | cut -c1-${C:-900}; }
 echo "--- connect"; run ouro connect a2a --agent aa$1 </dev/null; run ouro connect a2a --agent ab$1 </dev/null; myjobs $1; for A in aa$1 ab$1; do grep -A3 a2a $HOME/AgentBundles/$A.ouro/agent.json; done
 echo "--- again, and another port"; run ouro connect a2a --agent aa$1 </dev/null | tail -8; run ouro connect a2a --agent aa$1 --port 18899 </dev/null | tail -8; python3 -m http.server 18900 --bind 127.0.0.1 >/dev/null 2>&1 & H=$!; sleep 1; run ouro connect a2a --agent aa$1 --port 18900 </dev/null | tail -4; run ouro connect a2a --agent aa$1 --host 203.0.113.9 </dev/null | tail -4; kill $H
-echo "--- cards"; run ouro a2a card --agent aa$1; run ouro a2a card --agent ab$1; for A in aa$1 ab$1; do P=$(ouro a2a card --agent $A --json 2>/dev/null | grep -o 'http[^"]*agent-card[^"]*' | head -1); [ "$P" ] || P=$(ouro connect a2a --agent $A </dev/null 2>&1 | grep -o 'http[^ ]*card[^ ]*' | head -1); echo "card of $A: $P"; eval "U${A:1:1}=$P"; done
+echo "--- cards"; run ouro a2a card --agent aa$1; run ouro a2a card --agent ab$1; for A in aa$1 ab$1; do P=$(ouro a2a card --agent $A --json 2>/dev/null | grep -o 'http[^"]*agent-card[^"]*' | head -1); [ "$P" ] || P=$(ouro connect a2a --agent $A </dev/null 2>&1 | grep -o 'http[^ ]*card[^ ]*' | head -1); P=${P%.}; echo "card of $A: $P"; eval "U${A:1:1}=$P"; done
 echo "--- before onboarding"; python3 - <<'P'
 import json; t=[json.loads(l) for l in open("../w/model.jsonl")][-1]["tools"]; print("tools:",[x for x in t if "a2a" in x or "agent" in x or "message" in x or "send" in x or "friend" in x])
 P

@@ -8,6 +8,7 @@ class M(lived.ModelMock):
         t = r.final_text()
         with open(logf, "a") as f:
             f.write(json.dumps({"at": time.time(), "role": r.final_role(), "text": t[-3000:], "system": r.system_text(), "tools": [x.get("function", {}).get("name") for x in r.body.get("tools") or []]}) + "\n")
+        open(logf + ".tools", "w").write(json.dumps(r.body.get("tools") or []))
         if r.final_role() == "tool": return lived.Reply(text="TOOL SAID: " + t[:6000])
         m = re.findall(r"SLOW (\d+)", t)
         if m: time.sleep(int(m[-1]))
