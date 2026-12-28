@@ -137,15 +137,22 @@ impl CancelToken {
         }
     }
 
-    /// A real adapter records at dispatch. Its sign-in checks and model listings are not calls.
-    pub fn for_provider(&self, account: &str) -> Self {
-        let mut routed = self.clone();
+    /// A wrapper that never dispatched this request must not leave a provisional call behind.
+    pub fn skip_model_call(&self) {
         if let Some(scope) = &self.1.0 {
             scope
                 .pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
+        }
+    }
+
+    /// A real adapter records at dispatch. Its sign-in checks and model listings are not calls.
+    pub fn for_provider(&self, account: &str) -> Self {
+        let mut routed = self.clone();
+        if let Some(scope) = &self.1.0 {
+            self.skip_model_call();
             routed.1 = CallReport(Some(Arc::new(Scope {
                 log: scope.log.clone(),
                 account: Some(account.into()),
@@ -201,11 +208,7 @@ impl CancelToken {
         };
         // Only the innermost executor attempted a call. Never record a second row for the
         // retry loop, the failover chain or the sign-in that handed the attempt to it.
-        parent
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        self.skip_model_call();
         let account = account.or(parent.account.as_deref()).map(str::to_owned);
         let scope = Arc::new(Scope {
             log: Arc::clone(&parent.log),
