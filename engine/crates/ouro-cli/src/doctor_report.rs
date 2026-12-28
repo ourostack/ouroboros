@@ -1758,6 +1758,27 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     {
         return Some(ambiguous());
     }
+    // Each copy reads the bot for itself, minutes apart, so either may be the one that is behind.
+    let differs = |c: &&Value| {
+        let (own, w) = (teams(view), teams(c));
+        c["alive"] == true
+            && w["bot"] == *bot
+            && w["unread"] != true
+            && w["points_at"].is_string()
+            && w["points_at"] != own["points_at"]
+    };
+    if let Some(other) = words.iter().copied().find(differs) {
+        let other = name(other);
+        return Some(red(
+            format!(
+                "{looker} and {other} read different addresses for the bot, so nobody can tell which copy holds it"
+            ),
+            format!(
+                "check again in six minutes, once both have read it again; if they still differ, compare what `az bot show` says on {looker} and on {other} for the bot their Teams setups name"
+            ),
+            agent,
+        ));
+    }
     if unread {
         return Some(red(
             format!(
@@ -4243,6 +4264,28 @@ for line in sys.stdin:
         let mut d = data();
         d["copies"] = all.clone();
         assert!(lines(&d).iter().any(|l| l.area == "teams bot" && l.ok));
+
+        // Mini and studio each read the bot as their own: neither is shown as holding it.
+        let mut split = all.clone();
+        split[1]["teams"] = word("a-studio", json!({"kind": "here"}));
+        split[1]["teams"]["points_at"] = json!("a-studio");
+        let said = line(split.clone()).unwrap();
+        assert!(!said.ok);
+        assert_eq!(
+            said.says,
+            "studio (here) and mini read different addresses for the bot, so nobody can tell which \
+             copy holds it"
+        );
+        // A read that failed, a copy not heard from and another bot's copy say nothing about it.
+        for (field, value) in [("unread", json!(true)), ("bot", json!("b2"))] {
+            let mut other = split.clone();
+            other[0]["teams"][field] = value;
+            let says = line(other).unwrap().says;
+            assert!(!says.contains("different addresses"), "{says}");
+        }
+        split[0]["alive"] = json!(false);
+        let says = line(split).unwrap().says;
+        assert!(!says.contains("different addresses"), "{says}");
 
         // The holder is found by its machine, not by a name another copy may share.
         let mut twins = all.clone();
