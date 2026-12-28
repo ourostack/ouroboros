@@ -383,10 +383,16 @@ fn follow_job(
         })
     };
     let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
-    // SIGKILL can take the command and leave the job's shell to write 137 down. A command that prints
-    // lines to watch hasn't finished then; for `wake_on: exit` the code is the answer, so it's told.
-    let killed =
-        monitor.wake_on == WakeOn::Line && job.as_ref().and_then(|j| j.exit_code) == Some(128 + 9);
+    // SIGKILL can take the command and leave the job's shell to write 137 down. A standing watch
+    // with wakes left hasn't finished then. For any other, the code is the answer, so it's told.
+    let killed = monitor.wake_on == WakeOn::Line
+        && monitor.max_wakes > 1
+        && monitor.wakes + u32::from(!monitor.matched.is_empty()) < monitor.max_wakes
+        && now_ms < monitor.expires_at_ms
+        && job.as_ref().and_then(|j| j.exit_code) == Some(128 + 9);
+    if killed && !caught_up {
+        return false; // the new job has a log of its own, so this one is read to its end first
+    }
     let resume = monitor.resume_job;
     if resume && (!caught_up || (!monitor.matched.is_empty() && now_ms < monitor.expires_at_ms)) {
         // Deliver buffered matches with their own job's tail. The last may finish the watch.
@@ -430,6 +436,7 @@ fn follow_job(
                     }
                 }
                 None if resume => monitor.ended = end("resume_failed", None),
+                None if killed => monitor.ended = end("exited", Some(128 + 9)),
                 None => monitor.ended = end("crashed", None),
             }
         }

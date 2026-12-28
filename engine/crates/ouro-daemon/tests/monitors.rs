@@ -868,18 +868,20 @@ fn a_standing_watch_whose_command_was_killed_is_started_again() {
         assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
         Some(id)
     };
-    let line = || json!({"wake_on": "line", "match": "^RED"});
-    let Some(killed) = ended("kill -KILL $$", line()) else {
+    let line = |wakes: u32| json!({"wake_on": "line", "match": "^RED", "max_wakes": wakes});
+    let Some(killed) = ended("kill -KILL $$", line(5)) else {
         return;
     };
-    let finished = ended("exit 3", line()).unwrap();
+    let finished = ended("exit 3", line(5)).unwrap();
     let waited_for = ended("kill -KILL $$", json!({"wake_on": "exit"})).unwrap();
+    let last_wake = ended("echo RED; kill -KILL $$", line(1)).unwrap();
     assert_eq!(w.job(&killed).exit_code, Some(137));
     let first_job = w.record(&killed).job_id;
 
     let mut fired = w.scheduler.tick().monitors_fired;
     fired.sort();
-    let mut told = [finished, waited_for];
+    assert_eq!(w.record(&last_wake).relaunches, 0);
+    let mut told = [finished, waited_for, last_wake];
     told.sort();
     assert_eq!(fired, told);
     let monitor = w.record(&killed);
@@ -893,6 +895,8 @@ fn a_standing_watch_whose_command_was_killed_is_started_again() {
     }
     assert!(wait_for(|| w.job(&killed).status == JobStatus::Exited));
     assert_eq!(w.scheduler.tick().monitors_fired, vec![killed]);
+    let told = w.model.all().pop().unwrap();
+    assert!(told.contains("it exited with code 137"), "{told}");
 }
 
 /// Its process id means nothing on the machine the database was copied to.
