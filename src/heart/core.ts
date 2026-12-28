@@ -19,7 +19,7 @@ import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type Too
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ValidatedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
-import { materializeApprovalTerminal } from "./session-events";
+import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "./session-events";
 import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
@@ -1066,6 +1066,12 @@ function messageContentText(content: unknown): string {
 
 type HistoricalFailedEffect = { name: string; fingerprint: string }
 
+const LAPSED_APPROVAL_RESULTS = new Set([
+  APPROVAL_TERMINAL_TEXT.expired,
+  APPROVAL_TERMINAL_TEXT.drifted,
+  APPROVAL_TERMINAL_TEXT.abandoned_before_attempt,
+])
+
 function toolResultIndicatesFailure(content: string): boolean {
   const normalized = content.trim().toLowerCase()
   return normalized.startsWith("error:")
@@ -1143,7 +1149,8 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
       || content.startsWith('{"ok":false,"error":{"code":"routine_action_denied",')) continue
     if (toolResultIndicatesFailure(content)) {
       if (index < current.index) failedEffects.set(effect.fingerprint, effect)
-    } else {
+    } else if (!LAPSED_APPROVAL_RESULTS.has(content)) {
+      // A lapse leaves the earlier failure alone. A denial or a possible execution must end forced retries.
       failedEffects.delete(effect.fingerprint)
     }
   }
