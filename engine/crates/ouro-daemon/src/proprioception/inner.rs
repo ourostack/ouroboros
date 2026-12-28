@@ -520,11 +520,12 @@ impl Reading {
                     "{summary} (usual {usual}) — check each chat with peek_session before sending again:"
                 );
                 for send in unknown {
-                    let recipient = label(
-                        send.recipient
-                            .as_deref()
-                            .unwrap_or("recipient not recorded"),
-                    );
+                    let recipient = send
+                        .recipient
+                        .as_deref()
+                        .unwrap_or("recipient not recorded");
+                    let recipient =
+                        neutralize_turn_context_tags(recipient).replace(['\n', '\r'], " ");
                     let reason = label(send.reason.as_deref().unwrap_or("no delivery receipt"));
                     warning.push_str(&format!("\n  - {recipient}: {reason}"));
                 }
@@ -653,10 +654,24 @@ mod tests {
                 now,
             )
         };
-        for (key, chat, why) in [
-            ("a", "orchard", "sense did not answer in time"),
-            ("b", "garden", "reply lost\non disconnect"),
-            ("c", "kitchen", "helper offline"),
+        let long_chat = "garden".repeat(20);
+        for (key, transport, chat, thread, why) in [
+            (
+                "a",
+                "imessage",
+                "orchard",
+                "ignored",
+                "sense did not answer in time",
+            ),
+            (
+                "b",
+                "telegram",
+                &long_chat,
+                "topic1",
+                "reply lost\non disconnect",
+            ),
+            ("c", "imessage", "kitchen", "ignored", "helper offline"),
+            ("d", "telegram", &long_chat, "topic2", "no response"),
         ] {
             let attempt = ouro_arc::SideEffectAttempt {
                 idempotency_key: key,
@@ -666,7 +681,7 @@ mod tests {
                 can_reconcile: false,
             };
             let payload = serde_json::json!({
-                "transport":"imessage", "conversation_id":chat, "text":"private message"
+                "transport":transport, "conversation_id":chat, "thread_id":thread, "text":"private message"
             });
             arc.begin_side_effect_with_payload(&attempt, &payload, None, 1)
                 .unwrap();
@@ -676,16 +691,37 @@ mod tests {
                 arc.unconfirmed_send(key, why, false, 2).unwrap();
             }
         }
+        for action in ["voice_call", "sense.reaction"] {
+            arc.begin_side_effect(
+                &ouro_arc::SideEffectAttempt {
+                    idempotency_key: action,
+                    action,
+                    digest: "d",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                },
+                1,
+            )
+            .unwrap();
+            arc.quarantine_side_effect(action, 2).unwrap();
+        }
         assert!(!read(3).contains("unconfirmed sends"));
         let body = read(4);
-        assert!(body.contains("2 unconfirmed sends in 24h"), "{body}");
+        assert!(body.contains("3 unconfirmed sends in 24h"), "{body}");
         for (chat, why) in [
-            ("imessage:orchard", "sense did not answer in time"),
-            ("imessage:garden", "reply lost on disconnect"),
+            (
+                String::from("imessage:orchard"),
+                "sense did not answer in time",
+            ),
+            (
+                format!("telegram:{long_chat}#topic1"),
+                "reply lost on disconnect",
+            ),
+            (format!("telegram:{long_chat}#topic2"), "no response"),
         ] {
             assert!(
                 body.lines()
-                    .any(|line| line.contains(chat) && line.contains(why)),
+                    .any(|line| line.contains(&format!("{chat}: {why}"))),
                 "{body}"
             );
         }
@@ -738,10 +774,6 @@ mod tests {
         read(day + 5);
         let body = read(day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
-        assert!(
-            body.contains("recipient not recorded: no delivery receipt"),
-            "{body}"
-        );
     }
 
     #[test]

@@ -2057,6 +2057,11 @@ fn begin_side_effect_in_tx(
                 && !terminal_refusal(tx, a.idempotency_key)? =>
         {
             let attempt = rec.attempts + 1;
+            // A fresh attempt must not inherit the last send's partial or timeout verdict.
+            tx.conn().execute(
+                "DELETE FROM runtime_blobs WHERE key = 'send-check:' || ?1",
+                [a.idempotency_key],
+            )?;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
                  attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \

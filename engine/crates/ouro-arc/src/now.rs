@@ -379,17 +379,26 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             let mut stmt = c.prepare(
-                "SELECT coalesce(json_extract(p.payload, '$.transport') || ':', '') ||
-                        json_extract(p.payload, '$.conversation_id'), json_extract(note.body, '$.detail')
+                "SELECT json_extract(p.payload, '$.transport') || ':' ||
+                        json_extract(p.payload, '$.conversation_id') ||
+                        CASE WHEN json_extract(p.payload, '$.transport') IN (SELECT value FROM json_each(?2))
+                             THEN '' ELSE coalesce('#' || json_extract(p.payload, '$.thread_id'), '') END,
+                        json_extract(note.body, '$.detail')
                  FROM side_effect_journal j
                  LEFT JOIN side_effect_payloads p USING (idempotency_key)
                  LEFT JOIN runtime_blobs note ON note.key = 'send-check:' || j.idempotency_key
-                 WHERE j.status = 'unknown' AND j.resolved_at_ms >= ?1
+                 WHERE j.status = 'unknown' AND j.resolved_at_ms >= ?1 AND j.action IN ('sense.outbound', 'send_message')
                  ORDER BY j.resolved_at_ms DESC, j.idempotency_key",
             )?;
-            let sends = stmt.query_map([since], |r| {
-                Ok(UnconfirmedSend { recipient: r.get(0)?, reason: r.get(1)? })
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let unified = serde_json::json!(UNIFIED_THREAD_TRANSPORTS).to_string();
+            let sends = stmt
+                .query_map(params![since, unified], |r| {
+                    Ok(UnconfirmedSend {
+                        recipient: r.get(0)?,
+                        reason: r.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((u64::try_from(abandoned).unwrap_or(0), sends))
         })
     }

@@ -330,6 +330,25 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
 }
 
 #[test]
+fn a_new_attempt_does_not_inherit_a_previous_send_warning() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let send = attempt("restart", false, false);
+    store.begin_side_effect(&send, 1).unwrap();
+    store
+        .unconfirmed_send("restart", "first timeout", true, 2)
+        .unwrap();
+    store.clear_side_effect("restart", 3).unwrap();
+    store.begin_side_effect(&send, 4).unwrap();
+    store
+        .unconfirmed_send("restart", "connection closed", false, 5)
+        .unwrap();
+    let (_, warnings) = store.failures_since(1).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].reason.as_deref(), Some("connection closed"));
+}
+
+#[test]
 fn a_refusal_before_handoff_cannot_clear_a_newer_attempt_or_a_lost_answer() {
     let b = bundle();
     let store = store_in(b.path());
