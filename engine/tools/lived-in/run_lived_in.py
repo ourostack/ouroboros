@@ -3736,9 +3736,11 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
-        # Half a minute in, they have heard nothing about the photos either.
-        w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
+        # Seconds in, they have heard nothing about the photos, so one line goes out about them.
+        word = when_user_says("Write the one short line they get now")
+        w.model.add_rule("early-word", lambda q: word(q) and second not in q.final_text(),
                          Reply(text=first))
+        w.model.add_rule("early-word-van", word, Reply(text="NO_REPLY"))
         w.model.add_rule("side-van", side, Reply(
             tool_name="read_file", tool_args={"path": "notes/van.md"}))
         # As slow as the side replies that came after the minute in ouroboros#3756.

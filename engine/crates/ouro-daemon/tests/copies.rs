@@ -87,6 +87,16 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        // The clock here jumps half a minute, so an early word would be due with every side turn:
+        // these are about the answers, so it has none to say.
+        let said = request.messages.last().map(|m| format!("{:?}", m.content));
+        if said.is_some_and(|said| said.contains("the one short line they get now")) {
+            let events = [
+                ModelEvent::TextDelta("NO_REPLY".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         // The daemon marks the opening message. Read its attempt now, not after a possible retry.
         let turn = self.trace_turns.get().map(|store| {
             let key = request

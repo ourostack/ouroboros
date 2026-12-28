@@ -78,6 +78,9 @@ pub use owed::{
     CHECK_IMESSAGE, OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation,
 };
 
+#[path = "early_word.rs"]
+mod early_word;
+
 #[path = "side.rs"]
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
@@ -3162,7 +3165,9 @@ impl Host {
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
-            || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
+            || (stream.id.is_none()
+                && (crate::runner::may_become_silent(&stream.buffer)
+                    || self.may_repeat_word(&ctx.job.params, &stream.buffer)))
         {
             return;
         }
@@ -3199,6 +3204,10 @@ impl Host {
         }
         let said = std::mem::take(stream);
         if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
+            if said.id.is_none() && self.may_repeat_word(&ctx.job.params, &said.buffer) {
+                self.hand_back(&ctx.job.params, &said.buffer);
+                return;
+            }
             let p = &ctx.job.params;
             // A prefix like "NO" only becomes a visible message at the step boundary.
             let buffered_group = group_typing.is_some() && said.id.is_none();

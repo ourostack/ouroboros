@@ -65,6 +65,7 @@ pub use jobs::{
     JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, MonitorEnd, MonitorWake, NewJob,
     TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
+pub use journals::EARLY_WORD;
 pub use journals::{
     ApprovalStop, AttemptOutcome, InboundEvent, InboundOutcome, RecentTurn, ReconcileResult,
     RecoveryDecision, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord,

@@ -15,6 +15,19 @@ use serde::{Deserialize, Serialize};
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
 
+/// What the model is told of a line it wrote on the way to more work before it knew that the
+/// person had got an early word: one that went out while its turn worked.
+pub const SAID_EARLY: &str = "While you worked, they got a short line from you that says you're on it; you'll see it next. If this only says that again, leave it. If it tells them something more, write that part again";
+
+/// The longest text that may only say, as an early word does, that the agent is on it.
+// 280 characters: this lane 12-28, ouroboros#4434, two or three sentences; guess, not measured
+const A_LINE_CHARS: usize = 280;
+
+/// Whether `text` is short enough to say no more than an early word did.
+pub fn is_a_line(text: &str) -> bool {
+    text.chars().count() <= A_LINE_CHARS
+}
+
 /// What the session of a turn that answers beside a chat's busy one adds to the chat's own.
 pub const BESIDE: &str = "#side";
 
@@ -92,6 +105,16 @@ impl Waiting {
                 id == self.conversation_id
                     || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
             })
+    }
+
+    /// Whether `call`, one of a batch of `calls`, may only tell them that the agent is on it. A
+    /// file, a longer text, and a message the turn rests after is more than that.
+    pub fn may_only_say_so(&self, call: &ToolCall, calls: &[ToolCall]) -> bool {
+        let files = call.input["attachments"].as_array();
+        self.reaches_them(call)
+            && files.is_none_or(Vec::is_empty)
+            && call.input["text"].as_str().is_some_and(is_a_line)
+            && !calls.iter().any(|call| call.name == "rest")
     }
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to

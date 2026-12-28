@@ -187,8 +187,16 @@ struct Guidance {
     pictures: Vec<ContentBlock>,
     /// When the person the turn answers sent it. `None` when it is no message of theirs.
     sent_ms: Option<u64>,
-    /// Whether it should change what the turn is about to do.
-    urgent: bool,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It should change what the turn is about to do.
+    Urgent,
+    Note,
+    /// What the person got at this time, while the turn worked.
+    EarlyWord(u64),
 }
 
 #[derive(Debug, Default)]
@@ -444,30 +452,46 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true, None, None);
+        self.queue(text.into(), pictures, Kind::Urgent, None, None);
     }
 
     /// [`Self::steer_with`], for a message the person the turn answers sent at `sent_ms`.
     pub fn steer_said(&self, text: impl Into<String>, pictures: Vec<ContentBlock>, sent_ms: u64) {
-        self.queue(text.into(), pictures, true, None, Some(sent_ms));
+        self.queue(text.into(), pictures, Kind::Urgent, None, Some(sent_ms));
     }
 
     /// Queues a note, which skips the calls that haven't started only when `urgent`. False when
     /// the pending-file reader or another push already took this ID.
     pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
-        self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
+        let kind = if urgent { Kind::Urgent } else { Kind::Note };
+        self.queue(text.into(), Vec::new(), kind, id.map(str::to_owned), None)
+    }
+
+    /// Queues, as [`Self::note`] does, the early word the person got at `at_ms`.
+    pub fn early_word(&self, text: &str, id: Option<&str>, at_ms: u64) -> bool {
+        let id = id.map(str::to_owned);
+        self.queue(text.into(), Vec::new(), Kind::EarlyWord(at_ms), id, None)
+    }
+
+    /// When the person got an early word that the turn hasn't read yet.
+    pub fn early_word_at(&self) -> Option<u64> {
+        let steering = self.steering();
+        steering.queued.iter().find_map(|piece| match piece.kind {
+            Kind::EarlyWord(at) => Some(at),
+            _ => None,
+        })
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
-    pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None, None);
+    pub fn note(&self, text: impl Into<String>) -> bool {
+        self.queue(text.into(), Vec::new(), Kind::Note, None, None)
     }
 
     fn queue(
         &self,
         text: String,
         pictures: Vec<ContentBlock>,
-        urgent: bool,
+        kind: Kind,
         note_id: Option<String>,
         sent_ms: Option<u64>,
     ) -> bool {
@@ -483,7 +507,7 @@ impl CancelToken {
             note_id,
             pictures,
             sent_ms,
-            urgent,
+            kind,
         });
         true
     }
@@ -503,14 +527,21 @@ impl CancelToken {
     /// True while guidance that should change what the turn is about to do is not yet delivered:
     /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
-        self.steering().queued.iter().any(|piece| piece.urgent)
+        self.steering()
+            .queued
+            .iter()
+            .any(|p| p.kind == Kind::Urgent)
     }
 
     /// [`Self::has_steering`], or a note from another session the turn should read before it rests or waits on.
     pub(crate) fn has_unread(&self) -> bool {
         let steering = self.steering();
         let mut queued = steering.queued.iter();
-        queued.any(|piece| piece.urgent || piece.note_id.is_some())
+        queued.any(|piece| match piece.kind {
+            Kind::Urgent => true,
+            Kind::Note => piece.note_id.is_some(),
+            Kind::EarlyWord(_) => false,
+        })
     }
 
     /// How many pieces of guidance are queued and not yet delivered.

@@ -306,6 +306,12 @@ pub trait TurnRunner: Send + Sync {
     fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
         self.run(req, &mut |_| {})
     }
+    /// Writes one short line for a person who has had nothing back for some seconds, while the
+    /// turn that has their message works. `None` when there is none to send. `req` is what they
+    /// wrote, in their chat's session.
+    fn early_word(&self, _req: &TurnRequest) -> Option<String> {
+        None
+    }
     /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.
     /// `None` when that can't be known.
     fn did_beside(&self, _session: &str, _key: &str) -> Option<Vec<String>> {

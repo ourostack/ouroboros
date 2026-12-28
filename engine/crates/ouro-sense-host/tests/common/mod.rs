@@ -324,6 +324,7 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
 }
 
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
+type WordFn = dyn Fn(&TurnRequest) -> Option<String> + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 
 /// A handed message the agent was woken about, what the person got instead, and whether it may
@@ -333,6 +334,8 @@ pub type LeftOut = (String, Vec<String>, bool);
 pub struct FnRunner {
     pub run: Box<RunFn>,
     pub resume: Box<ResumeFn>,
+    /// What it writes for someone who hears nothing, once a test says.
+    pub word: Mutex<Option<Arc<WordFn>>>,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
@@ -347,6 +350,7 @@ impl FnRunner {
         Arc::new(Self {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
+            word: Mutex::default(),
             friction: Mutex::default(),
             left_out: Mutex::default(),
             wrote: false.into(),
@@ -365,6 +369,10 @@ impl TurnRunner for FnRunner {
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)
+    }
+    fn early_word(&self, req: &TurnRequest) -> Option<String> {
+        let word = self.word.lock().unwrap().clone();
+        word?(req)
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
