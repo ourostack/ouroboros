@@ -116,8 +116,8 @@ struct Repo<'a> {
     email: Option<String>,
     /// Another index than the bundle's own.
     index: Option<PathBuf>,
-    /// The scripts that the last commit here left for later.
-    unfinished: RefCell<Unfinished>,
+    /// The scripts that the last commit here left for later, or the last pass before one.
+    unfinished: &'a RefCell<Unfinished>,
 }
 
 impl Repo<'_> {
@@ -1063,7 +1063,13 @@ fn clear_dead_lock(root: &Path) {
 
 /// One try, and `again` more shared between competing local commits and remote pushes.
 /// Returns what it pushed, `null` when the remote was level already.
-fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Result<Value, String> {
+fn cycle(
+    root: &Path,
+    to: &Settings,
+    stopped: &AtomicBool,
+    unfinished: &RefCell<Unfinished>,
+    mut again: u8,
+) -> Result<Value, String> {
     let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
     if !root.join(".git").is_dir() {
         return Err("the bundle is not a git repository of its own".into());
@@ -1077,7 +1083,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
         stopped,
         email: None,
         index: None,
-        unfinished: RefCell::default(),
+        unfinished,
     };
     let theirs = format!("refs/remotes/{remote}/{branch}");
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
@@ -1125,7 +1131,11 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
     if repo.count(&behind)? > 0 {
         let ours = repo.git(&["rev-parse", &head])?;
         let theirs = repo.git(&["rev-parse", &theirs])?;
-        repo.merge(&ours, &theirs, &mut again, &mut left_out)?;
+        repo.merge(&ours, &theirs, &mut again, &mut left_out)
+            .map_err(|why| match &unsaved {
+                Some(unsaved) => format!("{why}. The scripts that wait here couldn't be saved on the remote either: {unsaved}"),
+                None => why,
+            })?;
     }
 
     let mut pushed = Value::Null;
@@ -1146,7 +1156,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
                 .long(&["ls-remote", remote, &head])
                 .is_ok_and(|now| !now.starts_with(&fetched));
             if moved && again > 0 {
-                return cycle(root, to, stopped, again - 1);
+                return cycle(root, to, stopped, unfinished, again - 1);
             }
             return Err(why);
         }
@@ -1166,9 +1176,8 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
         .filter(|(k, _)| matches!(*k, "size" | "size-pack"))
         .filter_map(|(_, v)| v.parse::<u64>().ok())
         .sum();
-    let unfinished = repo.unfinished.into_inner();
     Ok(
-        json!({"pushed": pushed, "repo_bytes": kib * 1024, "left_out": left_out, "unfinished": unfinished, "unsaved": unsaved}),
+        json!({"pushed": pushed, "repo_bytes": kib * 1024, "left_out": left_out, "unsaved": unsaved}),
     )
 }
 
@@ -1186,7 +1195,9 @@ fn last(root: &Path) -> Value {
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     let before = last(root);
-    let done = cycle(root, to, stopped, 3);
+    let unfinished =
+        RefCell::new(serde_json::from_value(before["unfinished"].clone()).unwrap_or_default());
+    let done = cycle(root, to, stopped, &unfinished, 3);
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -1198,12 +1209,14 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
             if before["problem"] != json!(why) {
                 eprintln!("bundle sync: {why}");
             }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "unfinished": before["unfinished"], "problem": why})
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
         }
     };
     if now["pushed"].is_null() {
         now["pushed"] = before["pushed"].clone();
     }
+    // Also after a failure: a deletion waits from when it was first seen.
+    now["unfinished"] = json!(unfinished.into_inner());
     now["at_ms"] = json!(SystemClock.now_ms());
     let pending = record_path(root).with_extension("json.new");
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
@@ -1401,7 +1414,7 @@ git add "$file"
 git -c user.name=w -c user.email=w@x commit -qm writer
 git rev-parse HEAD > state/writer"#;
 
-    fn while_checking_out(file: &str) -> World {
+    pub(super) fn while_checking_out(file: &str) -> World {
         let w = World::new();
         w.diverge();
         fs::write(
