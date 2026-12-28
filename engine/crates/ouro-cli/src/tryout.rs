@@ -55,19 +55,29 @@ pub(crate) fn has_no_model(agent: &Value) -> bool {
 /// What was made and what to expect of it.
 pub(crate) fn about(root: &Path) -> String {
     format!(
+        "{}  Talk to it:       {TOOL_NAME} chat --agent {NAME}\n  \
+         Make a real one:  npx ouro.bot@latest hatch\n{}",
+        made(root),
+        removing()
+    )
+}
+
+fn made(root: &Path) -> String {
+    format!(
         "No agent here runs on {TOOL_NAME} yet, so this made one to try: `{NAME}`, in {}\n\
-         There is no AI behind it. It repeats back what you write, so it shows how {TOOL_NAME} runs, not what an agent is like.\n  \
-         Talk to it:       {TOOL_NAME} chat --agent {NAME}\n  \
-         Make a real one:  npx ouro.bot@latest hatch\n  \
-         Remove it:        {TOOL_NAME} down --agent {NAME}, then delete that folder",
+         There is no AI behind it. It repeats back what you write, so it shows how {TOOL_NAME} runs, not what an agent is like.\n",
         root.display()
     )
 }
 
+fn removing() -> String {
+    format!("  Remove it:        {TOOL_NAME} down --agent {NAME}, then delete that folder")
+}
+
 /// Adds [`about`] to the answer of the `up` that starts it.
 pub(crate) fn explain(root: &Path, out: &mut OutcomeBuilder, text: &mut String) {
-    *text = format!("{}\n{text}", about(root));
     if out.exit_code() != EXIT_DONE {
+        *text = format!("{}{}\n{text}", made(root), removing());
         if let Some(error) = &mut out.error {
             error.problem = format!(
                 "made `{NAME}`, an agent to try, in {}, but it didn't start: {}",
@@ -77,6 +87,7 @@ pub(crate) fn explain(root: &Path, out: &mut OutcomeBuilder, text: &mut String) 
         }
         return;
     }
+    *text = format!("{}\n{text}", about(root));
     out.summary = format!(
         "Made `{NAME}`, an agent with no AI behind it that repeats back what it is told, and started it."
     );

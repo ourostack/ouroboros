@@ -5034,6 +5034,8 @@ fn execute_for_bundle(
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
                     let live = matches!(reached, Reached::Live(..));
+                    // Starting it here too would run it twice.
+                    let on_v1 = matches!(reached, Reached::Gone) && ouro_update::runs_on_v1(root);
                     let healing =
                         imessage_health::self_healing_scorecard(&daemon, live.then_some(&data));
                     if let Some(obj) = data.as_object_mut() {
@@ -5052,8 +5054,14 @@ fn execute_for_bundle(
                                 Some(desc)
                             }
                             Reached::Gone => {
-                                obj.insert("status".into(), json!("stopped"));
-                                if obj["ready"] == json!(true) {
+                                let status = if on_v1 { "on_v1" } else { "stopped" };
+                                obj.insert("status".into(), json!(status));
+                                if on_v1 {
+                                    obj.insert(
+                                        "message".into(),
+                                        json!(format!("Agent `{agent}` is not running on ouro-v2")),
+                                    );
+                                } else if obj["ready"] == json!(true) {
                                     obj.insert(
                                         "message".into(),
                                         json!(format!("Agent `{agent}` is stopped")),
@@ -5074,8 +5082,6 @@ fn execute_for_bundle(
                     }
                     let ready = data["ready"] == json!(true);
                     let stopped = matches!(reached, Reached::Gone);
-                    // Starting it here too would run it twice.
-                    let on_v1 = stopped && ouro_update::runs_on_v1(root);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
