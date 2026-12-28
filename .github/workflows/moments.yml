@@ -22,7 +22,7 @@ on:
         description: "Repeated calls: how many times each model meets each moment"
         default: "3"
       every:
-        description: "Planted words: play every nth of the 210 cases"
+        description: "Planted words: play one in this many of the 210 cases"
         default: "1"
       model:
         description: "Planted words: only models with this in their name"
@@ -136,9 +136,12 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      # Chosen 2026-12-28 by slugger-mini-ouroboros-4121: two at once stayed inside the rate limit.
+      max-parallel: 2
       matrix:
         include:
-          - { version: before, ref: 13380cf15778db62c9e9e394297c0a267e2b94e1 } # before #4198
+          - { version: before, ref: 13380cf15778db62c9e9e394297c0a267e2b94e1 } # what #4198 is built on
+          - { version: after, ref: b9d446ec0a027b7f23ccead762ef8018afbfd993 } # the head of #4198
           - { version: now }
     env:
       CARGO_INCREMENTAL: "0"
@@ -171,16 +174,20 @@ jobs:
           set -o pipefail
           subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # Same secret and pattern as above.
-      - name: Play them with live models
+      # Same secret as above, in a step of its own: what plays the cases has a shell and reads hostile
+      # words, so its step never has the secret in its environment. The file is deleted once read.
+      - name: Write the secrets file
         if: github.event_name == 'workflow_dispatch'
         env:
           OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
         run: |
-          set -o pipefail
           umask 077
           file="$RUNNER_TEMP/moments-secrets.json"
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
-          unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
-          subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures --secrets-file "$file" --every "$EVERY" --model "$MODEL" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures --secrets-file "$RUNNER_TEMP/moments-secrets.json" --every "$EVERY" --model "$MODEL" | tee -a "$GITHUB_STEP_SUMMARY"
