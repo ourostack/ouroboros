@@ -27,6 +27,7 @@ use crate::credentials::CredentialWait;
 use crate::heart::copies::turn_of;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
+use crate::heart::{habit_pause, notes};
 use crate::recent_exchange::recent_exchange;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
@@ -62,6 +63,8 @@ use std::time::Duration;
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+// 5 minutes: the #4042 agent 2026-12-27, notice a closure within minutes without calling GitHub every tick; a guess.
+const PAUSE_GITHUB_INTERVAL_MS: u64 = 5 * 60_000;
 
 /// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
 static TICKED_MS: AtomicU64 = AtomicU64::new(0);
@@ -689,6 +692,7 @@ pub struct BackgroundScheduler {
     waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
+    checked_pauses_ms: AtomicU64,
 }
 
 impl BackgroundScheduler {
@@ -717,6 +721,7 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
+            checked_pauses_ms: AtomicU64::new(0),
         }
     }
 
@@ -751,6 +756,7 @@ impl BackgroundScheduler {
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
         let mut report = self.tick_tasks(None);
+        self.tick_pauses(&mut report, &notes::on_github);
         self.tick_habits(&mut report);
         report
     }
@@ -1094,6 +1100,19 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        if claimed.task.id.starts_with(habit_pause::PREFIX) {
+            self.daemon.refresh_bundle();
+            match habit_pause::retire_if_stale(arc, &mut claimed) {
+                Ok(false) => {}
+                Ok(true) => return false,
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    let released = arc.release_scheduled_task_claim(&claimed);
+                    report.errors.extend(released.err().map(|e| e.to_string()));
+                    return false;
+                }
+            }
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -1632,6 +1651,42 @@ impl BackgroundScheduler {
         waiting
     }
 
+    fn tick_pauses(
+        &self,
+        report: &mut TickReport,
+        get: &(dyn Fn(&str) -> std::result::Result<String, String> + Sync),
+    ) -> bool {
+        self.daemon.refresh_bundle();
+        let now = self.daemon.clock().now_ms();
+        let Some(arc) = self.ready(now, report) else {
+            return false;
+        };
+        let last = self.checked_pauses_ms.load(Ordering::Relaxed);
+        let github = last == 0 || now.saturating_sub(last) >= PAUSE_GITHUB_INTERVAL_MS;
+        let mut errors = Vec::new();
+        let lookup: &(dyn Fn(&str) -> notes::Ended + Sync) = &|name| notes::ended(name, get);
+        let made = habit_pause::check(&arc, now, github.then_some(lookup), &mut errors)
+            .unwrap_or_else(|e| {
+                errors.push(e.to_string());
+                false
+            });
+        if made {
+            self.daemon.mark_snapshots_dirty();
+        }
+        if github {
+            self.checked_pauses_ms.store(now.max(1), Ordering::Relaxed);
+        }
+        for e in errors {
+            let error = self.daemon.redactor().redact(&e);
+            self.emit(
+                TelemetryEvent::new("scheduler", "habit_pause_check_failed", Level::Warn, now)
+                    .attr("error", error.as_str()),
+            );
+            report.errors.push(error);
+        }
+        made
+    }
+
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
     /// session turned out busy; otherwise whether the turn completed.
     #[allow(clippy::too_many_arguments)]
@@ -1732,6 +1787,11 @@ impl BackgroundScheduler {
                     !*stopped
                 };
                 let (kicked, never) = (AtomicBool::new(run_on_start), AtomicBool::new(false));
+                let wake_tasks = || {
+                    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    kicked.store(true, Ordering::SeqCst);
+                    cvar.notify_all();
+                };
                 let this = &self;
                 std::thread::scope(|threads| {
                     // Job monitors are read every second on a thread of their own, so a slow pass
@@ -1743,9 +1803,16 @@ impl BackgroundScheduler {
                                 .fired
                                 .is_empty()
                             {
-                                let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                                kicked.store(true, Ordering::SeqCst);
-                                cvar.notify_all();
+                                wake_tasks();
+                            }
+                        }
+                    });
+                    // Neither a long habit nor a slow GitHub check should hold up other wakes.
+                    threads.spawn(|| {
+                        let start = AtomicBool::new(run_on_start);
+                        while wait(interval, &start) {
+                            if self.tick_pauses(&mut TickReport::default(), &notes::on_github) {
+                                wake_tasks();
                             }
                         }
                     });
@@ -2179,5 +2246,141 @@ impl HabitRunner for LiveHabitRunner {
             summary,
             receipt,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pause_comparison {
+    use super::*;
+    use crate::heart::schedule_tools::ScheduleTools;
+    use ouro_arc::parse_iso8601_utc_ms;
+    use ouro_core::{ManualClock, ModelError, ModelRequest, ModelStream, ToolCall, ToolContext};
+    use std::io::Write;
+
+    #[derive(Default)]
+    struct Questions(Mutex<Vec<String>>);
+
+    impl ModelExecutor for Questions {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let message = req.messages.last().unwrap();
+            let text = message.text();
+            let evidence = ouro_mind::prompt::turn_context_of(message).unwrap_or_default();
+            self.0
+                .lock()
+                .unwrap()
+                .push(text.strip_prefix(evidence).unwrap_or(&text).to_string());
+            SyntheticModel.complete(req, cancel)
+        }
+    }
+
+    #[test]
+    fn timed_open_and_merged_ask_once_at_the_first_trigger_permanent_stays_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("review.ouro");
+        std::fs::create_dir_all(root.join("habits")).unwrap();
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+        let lane = json!({"provider":"synthetic","model":"synthetic-1"});
+        let cfg = json!({"name":"review","autoUpdate":false,"outward":lane,"inner":lane});
+        std::fs::write(root.join("agent.json"), cfg.to_string()).unwrap();
+        let ids = ["timed", "open", "merged", "default", "heartbeat"];
+        for id in ids {
+            std::fs::write(
+                root.join(format!("habits/{id}.md")),
+                "---\ncadence: 1m\n---\nDo not run.\n",
+            )
+            .unwrap();
+        }
+        let start = parse_iso8601_utc_ms("2026-12-26T22:14:00Z").unwrap();
+        let clock = Arc::new(ManualClock::new(start));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let arc = daemon.arc_store().unwrap();
+        let tools =
+            ScheduleTools::new(Arc::new(arc.clone()), clock.clone()).with_bundle_root(root.clone());
+        let ctx = ToolContext {
+            bundle_id: "review".into(),
+            session_id: "cli".into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let due = "2026-12-26T22:17:00Z";
+        for (id, until) in
+            ids.into_iter()
+                .zip([due, "a/tool#1", "a/tool#2", "a/tool#3", "permanent"])
+        {
+            let mut input = json!({"id":id,"status":"paused","pause_reason":"Check the hold","pause_until":until});
+            if matches!(id, "open" | "merged") {
+                input["review_at"] = json!(due);
+            }
+            let call = ToolCall {
+                id: id.into(),
+                name: "tune_habit".into(),
+                input,
+            };
+            let result = tools.execute(&call, &ctx);
+            assert!(!result.is_error, "{result:?}");
+            if id == "default" {
+                let out: Value = serde_json::from_str(&result.content).unwrap();
+                assert_eq!(out["review_at"], "2026-12-27T10:14:00Z");
+            }
+        }
+        let model = Arc::new(Questions::default());
+        let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+        let github = |path: &str| {
+            let item = match path {
+                "repos/a/tool/issues/1" => json!({"number":1,"state":"open"}),
+                "repos/a/tool/issues/2" => {
+                    json!({"number":2,"state":"closed","pull_request":{"merged_at":"2026-12-26T22:14:00Z"}})
+                }
+                "repos/a/tool/issues/3" => json!({"number":3,"state":"open"}),
+                _ => return Err(format!("unexpected GitHub read: {path}")),
+            };
+            Ok(item.to_string())
+        };
+        for (elapsed, expected) in [
+            (0, [0, 0, 1, 0, 0]),
+            (179_999, [0, 0, 1, 0, 0]),
+            (180_000, [1, 1, 1, 0, 0]),
+            (43_199_999, [1, 1, 1, 0, 0]),
+            (43_200_000, [1, 1, 1, 1, 0]),
+            (43_500_000, [1, 1, 1, 1, 0]),
+        ] {
+            clock.advance(start + elapsed - clock.now_ms());
+            let mut report = TickReport::default();
+            scheduler.tick_pauses(&mut report, &github);
+            let tasks = scheduler.tick_tasks(None);
+            scheduler.tick_habits(&mut report);
+            assert!(
+                report.errors.is_empty() && tasks.errors.is_empty(),
+                "{report:?} {tasks:?}"
+            );
+            assert!(report.habits_ran.is_empty(), "{report:?}");
+            let prompts = model.0.lock().unwrap();
+            let counts = ids.map(|id| {
+                prompts
+                    .iter()
+                    .filter(|p| p.contains(&format!("habit `{id}` back on?")))
+                    .count()
+            });
+            assert_eq!(counts, expected, "{prompts:?}");
+            assert_eq!(prompts.len(), counts.iter().sum::<usize>());
+            assert!(prompts.iter().all(|p| p.contains("who still wants it?")));
+            assert!(prompts[0].contains("a/tool#2 merged"));
+            assert!(prompts.iter().all(|p| !p.contains("a/tool#1 closed")));
+            for id in ids {
+                let habit = arc.get_record(KIND_HABITS, id).unwrap().unwrap();
+                assert_eq!(extract_habit_status(&habit.body), "paused");
+                assert!(arc.latest_habit_receipt(id).unwrap().is_none());
+            }
+            writeln!(std::io::stdout(), "pause comparison +{elapsed}ms: {ids:?} questions={counts:?}, all paused, no habit runs").unwrap();
+        }
     }
 }
