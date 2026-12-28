@@ -822,6 +822,51 @@ fn stopping_a_turn_whose_wait_is_over_but_has_not_started_ends_it() {
 }
 
 #[test]
+fn stopping_a_turn_held_back_from_its_replay_ends_the_rest_of_its_burst_too() {
+    let (gate, provider) = (Arc::new(Gate::default()), Arc::new(Provider::default()));
+    let (rig, clock) = burst_rig(&provider, &gate);
+    let (client, rec) = typing_chat(&rig);
+    provider.set_down(true);
+    queue_pair(&rig, &client, &gate, 1, || {
+        client.send_inbound(&dm("m1", "flight is 1")).unwrap();
+        client.send_inbound(&dm("m2", "**4")).unwrap();
+    });
+    // What may be its approval card is still unconfirmed, so it isn't replayed, but "m2" is.
+    rig.store
+        .begin_side_effect(
+            &SideEffectAttempt {
+                idempotency_key: &format!("out:{KEY}:1"),
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            START_MS,
+        )
+        .unwrap();
+
+    provider.set_down(false);
+    clock.advance(15_000);
+    let mut hold = dm("hold-2", "hold");
+    hold.thread_id = Some("hold".into());
+    hold.transport_meta = json!({"mode": QUEUE_MODE});
+    client.send_inbound(&hold).unwrap();
+    gate.wait_reached(2);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Pending);
+    barge(&rig, &client, Some("m1"));
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(provider.runs(), 1, "neither runs again");
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(turn(&rig, KEY2).0, TurnStatus::Completed);
+    assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+    assert_eq!(keys(&rec), [format!("notice:{KEY}:1:1")]);
+    client.shutdown();
+}
+
+#[test]
 fn stopping_a_failed_turn_that_no_replay_is_booked_for_ends_it() {
     let provider = Arc::new(Provider::default());
     let (rig, _clock) = rig(provider.runner(), |c| c.outage_replay.backoff_ms = vec![]);
