@@ -9,6 +9,7 @@
 //! `schedule_task` with `on_event` makes the same monitor with no job: it reads the events log
 //! ([`ouro_arc::events_log_path`]) from the end, and wakes when an event's line matches.
 
+use crate::alarms::Names;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
     WakeOn, format_iso8601_utc,
@@ -17,6 +18,9 @@ use ouro_core::{OsRng, ToolContext, random_hex};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
+
+/// What a job's watch set without a prompt tells the agent.
+pub(crate) const JOB_WOKE: &str = "Your background job woke you. Act on what it found.";
 
 /// What `shell`'s `wake_on`, or `schedule_task`'s `on_event`, asks for.
 pub struct Request {
@@ -70,13 +74,7 @@ impl Request {
             }
             _ => {}
         }
-        Self::finish(
-            input,
-            wake_on,
-            pattern,
-            "Your background job woke you. Act on what it found.",
-        )
-        .map(Some)
+        Self::finish(input, wake_on, pattern, JOB_WOKE).map(Some)
     }
 
     /// The event monitor `schedule_task`'s `input` asks for, or `None` without `on_event`.
@@ -126,16 +124,18 @@ impl Request {
 
     /// Keeps the wake for job `job_id` (running `command` in `cwd`) as a watching scheduled task
     /// and its monitor, together or not at all, and returns what the agent is told.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         self,
         store: &ArcStore,
         ctx: &ToolContext,
+        names: &Names<'_>,
         now_ms: u64,
         job_id: &str,
         command: &str,
         cwd: &str,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, now_ms, job_id, command, cwd, 0)
+        self.keep(store, ctx, names, now_ms, job_id, command, cwd, 0)
     }
 
     /// Keeps an event monitor that reads the events log on from `offset`, its end now.
@@ -143,10 +143,11 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
+        names: &Names<'_>,
         now_ms: u64,
         offset: u64,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, now_ms, "", "", "", offset)
+        self.keep(store, ctx, names, now_ms, "", "", "", offset)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -154,6 +155,7 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
+        names: &Names<'_>,
         now_ms: u64,
         job_id: &str,
         command: &str,
@@ -228,24 +230,27 @@ impl Request {
             (n, _) => format!("up to {n} times"),
         };
         let expires = format_iso8601_utc(expires_at_ms);
-        if event {
-            return Ok(json!({
+        let mut reply = if event {
+            json!({
                 "watch_id": id,
                 "note": format!(
                     "watching events with no model turn; wakes you when {until} ({times}), \
                      until {expires}. list_scheduled_tasks shows it; tune_watch pauses or resumes it; cancel_scheduled_task \
                      `{id}` stops it."
                 ),
-            }));
-        }
-        Ok(json!({
-            "job_id": job_id,
-            "watch_id": id,
-            "note": format!(
-                "running in the background with no model turn; wakes you when {until} ({times}), \
-                 or at {expires} when it expires. list_scheduled_tasks shows it; tune_watch pauses or resumes it; \
-                 cancel_scheduled_task `{id}` stops it and the job."
-            ),
-        }))
+            })
+        } else {
+            json!({
+                "job_id": job_id,
+                "watch_id": id,
+                "note": format!(
+                    "running in the background with no model turn; wakes you when {until} ({times}), \
+                     or at {expires} when it expires. list_scheduled_tasks shows it; tune_watch pauses or resumes it; \
+                     cancel_scheduled_task `{id}` stops it and the job."
+                ),
+            })
+        };
+        crate::alarms::add_related(store, ctx, names, now_ms, &task, Some(&monitor), &mut reply);
+        Ok(reply)
     }
 }

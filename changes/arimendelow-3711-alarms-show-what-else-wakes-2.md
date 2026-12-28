@@ -1,0 +1,1 @@
+- When you set a reminder, event watch or `shell` wake on Ouro v2, the reply shows your other alarms for the same card, GitHub issue or pull request. Each shows the ID to cancel it with, what triggers it, how many turns it started in the last 24 hours and how many ended in `rest`, the one that rested most often first. Both alarms stay set unless you cancel one.

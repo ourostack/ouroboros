@@ -24,7 +24,7 @@ use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
-use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
@@ -2831,6 +2831,7 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
+    let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
@@ -2842,7 +2843,8 @@ pub fn build_base_tools_with_credentials(
     )
     .with_overflow_dir(overflow_dir)
     .with_redactor(Arc::clone(&spec.redactor))
-    .with_clock(Arc::clone(&spec.clock));
+    .with_clock(Arc::clone(&spec.clock))
+    .with_cards(cards);
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
         .with_agent_name(&agent_name)
