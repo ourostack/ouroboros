@@ -96,6 +96,12 @@ function unixSocketPath(dir) {
   return socket
 }
 
+/** The lowest finite value: idle memory a build needs is in every reading, and a noisy reading only adds to it. */
+function lowest(values) {
+  const finite = values.filter((value) => Number.isFinite(value))
+  return finite.length ? Math.min(...finite) : null
+}
+
 function median(values) {
   const sorted = values.filter((value) => Number.isFinite(value)).sort((a, b) => a - b)
   if (sorted.length === 0) return null
@@ -563,7 +569,11 @@ async function measureIdleDaemon(root, parentDir, idleSeconds, index) {
   return first
 }
 
-/** Extra idle readings: one reading flipped the ratchet twice with no change to what the daemon loads (+11% RSS, +17% PSS on a lock-file-only PR and on a prompt-text PR). */
+/**
+ * Extra idle readings: one reading flipped the ratchet twice with no change to what the daemon loads (+11% RSS, +17% PSS
+ * on a lock-file-only PR and on a prompt-text PR). The lowest counts, since two of three have read 9% too high as well
+ * (77480, 78332 and 70960 kB beside a base of about 71000, on 2026-12-28).
+ */
 const EXTRA_IDLE_TAKES = 2
 
 async function idleReadings(count, take) {
@@ -574,7 +584,7 @@ async function idleReadings(count, take) {
   return idles
 }
 
-/** An agentless daemon per package root: idle memory as the median of several readings, time to socket in takes that alternate between the roots. */
+/** An agentless daemon per package root: idle memory as the lowest of several readings, time to socket in takes that alternate between the roots. */
 async function measureDaemon(roots, workDirs, idleSeconds) {
   const idles = await idleReadings(roots.length, (side, i) => measureIdleDaemon(roots[side], workDirs[side], idleSeconds, i))
   // The extra takes start only after every idle daemon is gone, so they never compete with one.
@@ -588,9 +598,10 @@ async function measureDaemon(roots, workDirs, idleSeconds) {
       readyMs: median(takes[side]),
       takes: takes[side],
       processes: first.memory.processes,
-      idleRssKb: median(readings.map((reading) => reading.memory.rssKb)),
-      idlePssKb: median(readings.map((reading) => reading.memory.pssKb)),
-      idleAnonKb: first.memory.anonKb,
+      idleTakes: readings.map(({ memory: { rssKb, pssKb, anonKb } }) => ({ rssKb, pssKb, anonKb })),
+      idleRssKb: lowest(readings.map((reading) => reading.memory.rssKb)),
+      idlePssKb: lowest(readings.map((reading) => reading.memory.pssKb)),
+      idleAnonKb: lowest(readings.map((reading) => reading.memory.anonKb)),
       modules: first.snapshot?.modules ?? null,
       topPackages: topPackages(first.snapshot?.byPackage),
     }
@@ -908,9 +919,9 @@ async function measureStacks(sides, options, take = measureStack) {
       stack: {
         ...stack,
         idleTakes,
-        idleRssKb: median(idleTakes.map((take) => take.rssKb)),
-        idlePssKb: median(idleTakes.map((take) => take.pssKb)),
-        idleAnonKb: median(idleTakes.map((take) => take.anonKb)),
+        idleRssKb: lowest(idleTakes.map((take) => take.rssKb)),
+        idlePssKb: lowest(idleTakes.map((take) => take.pssKb)),
+        idleAnonKb: lowest(idleTakes.map((take) => take.anonKb)),
       },
       turn,
     }
@@ -992,4 +1003,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, lowest, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
