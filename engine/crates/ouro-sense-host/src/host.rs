@@ -7216,7 +7216,7 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
         title: "Approval needed".into(),
         body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
-            label: "Needs".into(),
+            label: "Approval needs".into(),
             value: format!("{needs:?} trust or higher"),
         }],
         actions: vec![
