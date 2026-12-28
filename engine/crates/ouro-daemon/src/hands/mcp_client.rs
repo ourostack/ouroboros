@@ -3344,7 +3344,7 @@ impl McpClientTools {
             let left = if earlier_call.answered()
                 && !earlier_call.answered_elsewhere(&sending.ctx.session_id)
             {
-                "was answered, so it most likely went through, but the turn that made it was cut short and you may not have seen the answer"
+                "was answered, so it most likely went through, but the turn or sub-agent that made it was cut short and you may not have seen the answer"
             } else if earlier_call.answered() {
                 "was answered since you were shown it, in another conversation, so it most likely went through"
             } else if earlier_call.under_way {

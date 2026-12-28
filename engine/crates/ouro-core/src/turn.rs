@@ -6896,6 +6896,7 @@ fn process_calls(
             results.clone(),
         );
         cp.asker_trust = cfg.trust;
+        cp.answers = cfg.message.as_ref().map(|m| m.who().clone());
         // Answered by someone with at least the trust of the turn that asked.
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust);
         cp.assistant_message = assistant_message.cloned();

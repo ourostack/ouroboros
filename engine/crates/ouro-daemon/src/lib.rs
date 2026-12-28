@@ -7308,9 +7308,12 @@ impl Daemon {
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
-        cfg.message = original_key
-            .as_deref()
-            .map(|key| Arc::new(Answering::new(key)));
+        let answers = checkpoint.as_ref().and_then(|cp| cp.answers.clone());
+        cfg.message = match (answers, &original_key) {
+            (Some(answers), _) => Some(Arc::new(Answering::going_on(answers))),
+            (None, Some(key)) => Some(Arc::new(Answering::new(key))),
+            (None, None) => None,
+        };
         let active_tools = self.with_experiments(
             shared,
             &req.session,

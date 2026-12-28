@@ -231,56 +231,80 @@ impl std::fmt::Debug for ApprovalStop {
 /// The message a turn answers, shared by the turn and its sub-agents.
 #[derive(Debug)]
 pub struct Answering {
+    who: Answers,
+    ending: Ending,
+}
+
+/// What an [`Answering`] is told apart by, saved with an approval for the turn that goes on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answers {
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
-    saved: Arc<AtomicU8>,
 }
 
 impl Answering {
     /// `key` stays the same when the turn goes on after an approval or a restart.
     pub fn new(key: &str) -> Self {
-        Self {
+        Self::going_on(Answers {
             key: key.into(),
             afresh: None,
-            saved: Arc::default(),
-        }
+        })
     }
 
     /// A turn that answers `key` without being told what the turn before it did. `id` is its own.
     pub fn afresh(key: &str, id: String) -> Self {
-        Self {
+        Self::going_on(Answers {
+            key: key.into(),
             afresh: Some(id),
-            ..Self::new(key)
+        })
+    }
+
+    /// The turn that goes on after an approval saved with `who`.
+    pub fn going_on(who: Answers) -> Self {
+        Self {
+            who,
+            ending: Ending::default(),
         }
     }
 
+    pub fn who(&self) -> &Answers {
+        &self.who
+    }
+
     pub fn key(&self) -> &str {
-        &self.key
+        &self.who.key
     }
 
     /// Whether the turn knows nothing of an earlier one that answered the same message.
     pub fn is_afresh(&self) -> bool {
-        self.afresh.is_some()
+        self.who.afresh.is_some()
     }
 
     /// What tells apart those who were shown different things: the key, or a fresh turn's own id.
     pub fn reader(&self) -> &str {
-        self.afresh.as_deref().unwrap_or(&self.key)
+        self.who.afresh.as_deref().unwrap_or(&self.who.key)
     }
 
     /// The turn is saved and waits for an approval, after which it goes on from what it saved.
     pub fn pause(&self) {
-        self.saved.store(PAUSED, Ordering::SeqCst);
+        self.ending.saved.store(PAUSED, Ordering::SeqCst);
     }
 
     /// The turn completed and is saved, so no other turn will answer the message.
     pub fn finish(&self) {
-        self.saved.store(COMPLETED, Ordering::SeqCst);
+        self.ending.saved.store(COMPLETED, Ordering::SeqCst);
+    }
+
+    /// The sub-agent in `session` ended without a report, so nobody else knows what it did.
+    pub fn lost(&self, session: &str) {
+        let mut lost = (self.ending.lost.lock()).unwrap_or_else(PoisonError::into_inner);
+        lost.push(session.into());
     }
 
     /// How the turn ended, for whoever outlives it.
     pub fn ending(&self) -> Ending {
-        Ending(Arc::clone(&self.saved))
+        self.ending.clone()
     }
 }
 
@@ -288,16 +312,31 @@ const PAUSED: u8 = 1;
 const COMPLETED: u8 = 2;
 
 /// How a turn ended: neither until it does, nor when it failed or was cut off.
-#[derive(Debug, Clone)]
-pub struct Ending(Arc<AtomicU8>);
+#[derive(Debug, Clone, Default)]
+pub struct Ending {
+    saved: Arc<AtomicU8>,
+    /// The sessions of the sub-agents that ended without a report.
+    lost: Arc<Mutex<Vec<String>>>,
+}
 
 impl Ending {
     pub fn paused(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == PAUSED
+        self.saved.load(Ordering::SeqCst) == PAUSED
     }
 
     pub fn completed(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == COMPLETED
+        self.saved.load(Ordering::SeqCst) == COMPLETED
+    }
+
+    /// Whether `session` can know what `other`, in the same turn, did: no sub-agent that `other`
+    /// is or works for, and `session` doesn't, ended without a report.
+    pub fn told(&self, session: &str, other: &str) -> bool {
+        let within = |session: &str, of: &str| {
+            let rest = session.strip_prefix(of);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        !(lost.iter()).any(|lost| within(other, lost) && !within(session, lost))
     }
 }
 

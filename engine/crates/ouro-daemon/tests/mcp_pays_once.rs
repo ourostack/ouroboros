@@ -230,15 +230,26 @@ fn call_until(
     input: Value,
     stop: &CancelToken,
 ) -> ToolOutcome {
-    let call = ToolCall {
-        id: "call".into(),
-        name: format!("mcp__shop__{tool}"),
-        input,
-    };
     let session = if key.starts_with("kit") {
         "cli:kit"
     } else {
         "cli:shop"
+    };
+    in_session(mcp, session, key, tool, input, stop)
+}
+
+fn in_session(
+    mcp: &McpClientTools,
+    session: &str,
+    key: &str,
+    tool: &str,
+    input: Value,
+    stop: &CancelToken,
+) -> ToolOutcome {
+    let call = ToolCall {
+        id: "call".into(),
+        name: format!("mcp__shop__{tool}"),
+        input,
     };
     let ctx = ToolContext {
         bundle_id: "mock".into(),
@@ -309,10 +320,14 @@ fn a_second_try_that_is_turned_down_says_nothing_of_the_first() {
 fn an_order_left_open_is_shown_again_when_a_later_message_asks_for_one() {
     let dir = tempfile::tempdir().unwrap();
     let mcp = agent(dir.path(), DROPS, "looks");
-    let order = |message: &str, key, input| {
+    let turns = ["m1", "m2"].map(|message| {
         let turn = CancelToken::new();
         turn.answers(Arc::new(Answering::new(message)));
-        call_until(&mcp, key, "place_order", input, &turn)
+        (message, turn)
+    });
+    let order = |message: &str, key, input| {
+        let (_, turn) = turns.iter().find(|(m, _)| *m == message).unwrap();
+        call_until(&mcp, key, "place_order", input, turn)
     };
     let lamp = json!({"item": "lamp"});
     order("m1", "m1-1", lamp.clone());
@@ -635,6 +650,51 @@ fn a_turn_that_goes_on_after_an_approval_knows_what_it_ordered_before() {
     let afresh = turn(Answering::afresh("m1", "f1".into()));
     let shown = order(&afresh, "m1-1", "chair");
     says(&shown, true, &["order #1", "order #2", "order #3"]);
+    // Waiting for an approval of its own, it goes on knowing those it made and was shown.
+    assert_eq!(order(&afresh, "m1-4", "chair").content, "ordered #4");
+    let who = afresh.message().unwrap().who().clone();
+    afresh.message().unwrap().pause();
+    drop(afresh);
+    let goes_on = turn(Answering::going_on(who.clone()));
+    assert_eq!(order(&goes_on, "m1-5", "chair").content, "ordered #5");
+    drop(goes_on);
+    // A restart cut that one off.
+    let shop = agent(dir.path(), "", "looks");
+    let goes_on = turn(Answering::going_on(who));
+    let shown = call_until(
+        &shop,
+        "m1-6",
+        "place_order",
+        json!({"item": "chair"}),
+        &goes_on,
+    );
+    says(&shown, true, &["order #5"]);
+}
+
+#[test]
+fn an_order_of_a_sub_agent_that_never_reported_is_shown_to_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let turn = CancelToken::new();
+    turn.answers(Arc::new(Answering::new("m1")));
+    let order = |session: &str, key, item| {
+        in_session(
+            &shop,
+            session,
+            key,
+            "place_order",
+            json!({"item": item}),
+            &turn,
+        )
+    };
+    assert_eq!(order("s/sub-1", "k1", "lamp").content, "ordered #1");
+    assert_eq!(order("s/sub-1/sub-2", "k2", "desk").content, "ordered #2");
+    // The same from both is meant twice, as long as each can tell what it did.
+    assert_eq!(order("s", "k3", "lamp").content, "ordered #3");
+    turn.message().unwrap().lost("s/sub-1");
+    let shown = order("s", "k4", "a desk");
+    says(&shown, true, &["Another call", "sub-agent", "order #2"]);
+    assert_eq!(order("s", "k4", "a desk").content, "ordered #4");
 }
 
 /// Places an order and waits for its answer, until it is killed.
