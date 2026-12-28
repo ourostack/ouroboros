@@ -200,6 +200,7 @@ describe("a turn whose tool server starts late", () => {
     const result = await whilePassing(run(messages, view))
 
     expect(offered(0)).toEqual(["write_file"])
+    expect(sent(1)).toContain("isn't up yet")
     const refused = messages.filter((message) => message.role === "tool" && message.tool_call_id.includes("-1-")).map((message) => message.content)
     expect(refused).toHaveLength(1 + beside.length)
     for (const answer of refused) expect(answer).toContain("has not succeeded since: write_file")
