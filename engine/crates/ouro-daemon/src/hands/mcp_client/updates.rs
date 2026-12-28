@@ -28,6 +28,14 @@ pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
     Ok((text, config))
 }
 
+/// Whether a command is `npx`, by name or by its full path, as some `agent.json` files have it (#3850).
+fn is_npx(command: &str) -> bool {
+    let path = Path::new(command);
+    let named = path.is_absolute() || path.components().count() == 1;
+    let file = path.file_name().and_then(|name| name.to_str());
+    named && matches!(file, Some("npx" | "npx.cmd"))
+}
+
 // Only the package argument of this known invocation, never a server name, scope prefix,
 // argument to another program, version range, or npm option.
 fn version(entry: &McpServerEntry) -> Option<Version> {
@@ -37,7 +45,7 @@ fn version(entry: &McpServerEntry) -> Option<Version> {
     let [yes, spec, ..] = args.as_slice() else {
         return None;
     };
-    if command != "npx" || !matches!(yes.as_str(), "-y" | "--yes") {
+    if !is_npx(command) || !matches!(yes.as_str(), "-y" | "--yes") {
         return None;
     }
     Version::parse(spec.strip_prefix(FRIENDS)?.strip_prefix('@')?).ok()
@@ -873,6 +881,24 @@ impl McpClientTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npx_is_known_by_its_full_path_too() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let full = |name: &str| format!("{root}opt/homebrew/bin/{name}");
+        for npx in ["npx", "npx.cmd", &full("npx"), &full("npx.cmd")] {
+            assert!(is_npx(npx), "{npx}");
+        }
+        for other in [
+            "",
+            "./npx",
+            "tools/npx",
+            &full("npx-wrapper"),
+            &full("npx/run"),
+        ] {
+            assert!(!is_npx(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_release_waits_for_the_ouro_it_needs() {

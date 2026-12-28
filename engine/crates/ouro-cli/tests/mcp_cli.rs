@@ -157,6 +157,7 @@ fn mcp_updates_needs_an_explicit_choice_for_an_exact_first_party_launch() {
         dir.path(),
         json!({
             "active":{"command":"npx","args":["--yes","@ouro.bot/friends@0.1.0-alpha.57"]},
+            "full-path":{"command":std::env::temp_dir().join("npx"),"args":["-y","@ouro.bot/friends@0.1.0-alpha.60"]},
             "friends":{"command":"npx","args":["-y","@external/friends@1.0.0"]},
             "other":{"command":"npx","args":["-y","@ouro.bot/unknown@1.0.0"]},
             "range":{"command":"npx","args":["-y","@ouro.bot/friends@^1.0.0"]},
@@ -199,6 +200,12 @@ fn mcp_updates_needs_an_explicit_choice_for_an_exact_first_party_launch() {
             wanted
         );
     }
+    let out = cli(&root, &["mcp", "updates", "full-path", "--mode", "auto"]);
+    assert_eq!(out.exit, EXIT_DONE, "{}", out.stderr);
+    let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let saved = &config["mcpServers"]["full-path"];
+    assert_eq!(saved["autoUpdate"], true);
+    assert_eq!(saved["command"], json!(std::env::temp_dir().join("npx")));
 }
 
 #[test]
