@@ -8,7 +8,7 @@ import type { ToolDefinition } from "./tools-base";
 import { withCode, type ToolContext } from "./tools-base";
 import { fileToolPath, psycheEditNote, psycheFileClass } from "./guardrails";
 import { emitNervesEvent } from "../nerves/runtime";
-import { valueHider } from "./hidden-values";
+import { RESULT_WITHHELD, valueHider } from "./hidden-values";
 import { SKIP_DIRS, TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice, looksBinary } from "./tool-limits";
 
 /** The profile of a file tool that only reads, so a card can say `read`; it is the dispatcher's own default. */
@@ -128,7 +128,9 @@ export const fileToolDefinitions: ToolDefinition[] = [
       if (looksBinary(raw)) return `[binary file, ${raw.length} bytes; not shown]`
       const original = raw.toString("utf-8")
       // Hidden before the text is cut to fit, since a cut could split a key.
-      const full = valueHider(ctx).hide(original)
+      const hider = valueHider(ctx)
+      if (hider.withheld) return RESULT_WITHHELD
+      const full = hider.hide(original)
       // A final newline ends the last line; it is not another, empty line.
       const endsWithNewline = full.endsWith("\n")
       const lines = (endsWithNewline ? full.slice(0, -1) : full).split("\n")
@@ -408,6 +410,7 @@ export const fileToolDefinitions: ToolDefinition[] = [
 
       const home = homeOf(ctx)
       const hider = valueHider(ctx)
+      if (hider.withheld) return RESULT_WITHHELD
       const skipsState = searchesWholeHome(targetPath, home)
       const stateDir = path.join(home, RUNTIME_DATA_DIR)
       // Paths inside the home are shown relative to it.

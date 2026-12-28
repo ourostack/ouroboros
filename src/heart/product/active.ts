@@ -241,11 +241,11 @@ export function productToolSelection(agentName: string | undefined, input: Produ
 }
 
 /** The saved values the product wants hidden from this agent's conversations; none when it names none. A throw holds the output back. */
-export function productHiddenValues(agentName: string, agentRoot: string): readonly ProductHiddenValue[] {
+export function productHiddenValues(agentName: string, homeOf: () => string): readonly ProductHiddenValue[] {
   const product = productFor(agentName)
   if (!product?.tools?.hiddenValues) return []
   try {
-    return product.tools.hiddenValues({ agentName, agentRoot }).map(({ name, value }) => ({ name: String(name), value: String(value) }))
+    return product.tools.hiddenValues({ agentName, agentRoot: homeOf() }).map(({ name, value }) => ({ name: String(name), value: String(value) }))
   } catch (error) {
     // Only the kind of error is logged: a parse error quotes the file, which holds the very values to hide.
     hookFailed(product, "tools.hiddenValues", agentName, error instanceof Error ? error.name : "not an Error", "the product's saved values couldn't be read, so a tool's output is held back")

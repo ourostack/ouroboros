@@ -13,28 +13,46 @@ const WORD = /^[A-Za-z]?[a-z]*$/
 const SHORT_VALUE_LIMIT = 8
 // 16 characters: harness-small-fixes 12-28, longer than nearly every single word; guess, not measured
 const WORD_VALUE_LIMIT = 16
-// What comes right before a password or key in settings, JSON, XML, a header or an address: `password=`, `"apiKey": "`, `<Password>`, `://admin:`.
-const LABEL_WORDS = ["password", "passwd", "passphrase", "pass", "pwd", "secret", "token", "key"].map((word) => word.replace(/./g, (letter) => `[${letter}${letter.toUpperCase()}]`)).join("|")
-const LABEL = String.raw`(?:(?:${LABEL_WORDS})\\*["']?(?:[ \t]*(?:=>|[:=])[ \t]*|>|[ \t]+)\\*["']?|:\/\/[^\s\/:@]*:)`
+const anyCase = (text: string) => text.replace(/[a-z]/gi, (letter) => `[${letter.toLowerCase()}${letter.toUpperCase()}]`)
+// "pass" and "key" also end ordinary words (compass, monkey), so they count only as a word of their own or a camelCase one.
+const SECRET_WORD = `(?:${["password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "api[_-]key", "authkey", "accesskey"].map(anyCase).join("|")}|(?<![A-Za-z])(?:${anyCase("pass")}|${anyCase("key")})|(?<=[a-z])(?:Pass|Key))`
+/** Where a word is labelled as a secret: what comes right before it, and what must come after. */
+const LABELLED = [
+  // `password=`, `"apiKey": "`, `<Password>`, `--password `
+  { before: String.raw`(?:${SECRET_WORD}\\*["']?(?:[ \t]*(?:=>|[:=])[ \t]*|>)\\*["']?|(?<=--?[\w-]{0,40})${SECRET_WORD}[ \t]+["']?)`, after: "(?![A-Za-z0-9])" },
+  // The password in an address: `http://admin:deluge@tv`
+  { before: String.raw`:\/\/[^\s\/:@]*:`, after: "(?=@)" },
+]
 
 /** Whether a value could be an ordinary word, so it's hidden only where it is labelled as a secret. */
 function ordinary(value: string): boolean {
   return value.length < SHORT_VALUE_LIMIT || (value.length < WORD_VALUE_LIMIT && WORD.test(value))
 }
 
-/** The value as it is, and as JSON, a URL and XML write it. */
-function forms(value: string): string[] {
-  const json = JSON.stringify(value).slice(1, -1)
-  const xml = value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-  // JSON inside JSON escapes twice, as a tool that answers in JSON does with output that was JSON already.
-  return [value, json, JSON.stringify(json).slice(1, -1), encodeURIComponent(value.toWellFormed()), xml, xml.replace(/"/g, "&quot;").replace(/'/g, "&apos;")]
-}
+const NAMED: Record<string, string> = { "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" }
 
-const escaped = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")
+/**
+ * Matches the value however JSON, a URL or HTML writes it. Which characters each one escapes differs from program to program
+ * (`/` may be `/`, `\/`, `%2F`, `%2f` or `&#47;`), so every character but a letter or digit matches in any of its forms.
+ */
+function matcher(value: string): string {
+  return [...value].map((char) => {
+    if (/[A-Za-z0-9]/.test(char)) return char
+    const code = char.codePointAt(0)!
+    const url = [...Buffer.from(char)].map((byte) => `%${anyCase(byte.toString(16).padStart(2, "0"))}`).join("")
+    const json = Array.from({ length: char.length }, (_, i) => String.raw`\\{1,8}u${anyCase(char.charCodeAt(i).toString(16).padStart(4, "0"))}`).join("")
+    const html = `&#0*${code};|&#[xX]0*${anyCase(code.toString(16))};${NAMED[char] ? `|&${NAMED[char]};` : ""}`
+    // JSON inside JSON escapes again, so a character can have several backslashes before it.
+    const plain = char === "\\" ? String.raw`\\{1,8}` : String.raw`\\{0,8}${char.replace(/[$^.*+?()[\]{}|/]/g, "\\$&")}`
+    return `(?:${plain}|${url}|${json}|${html}${char === " " ? String.raw`|\+` : ""})`
+  }).join("")
+}
 
 /** Hides the values the product names in what a tool prints. */
 export interface ValueHider {
   hide(text: string): string
+  /** Whether the values couldn't be read, so every text is held back. A tool that cuts its output says so at once instead. */
+  readonly withheld: boolean
   /** The first replacement `text` holds, or undefined: writing one to a file would put it where the real key was. */
   replacementIn(text: string): string | undefined
   /** Reads the values again and hides them too, so a key that was added or changed while the tool ran is covered both ways. */
@@ -44,8 +62,9 @@ export interface ValueHider {
 /** The hider for one call. Make it before the tool runs, and `reread` it before hiding what a command printed. */
 export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): ValueHider {
   const replacements = new Map<string, string>()
+  let shownFor: string[] = []
   let pattern: RegExp | null = null
-  let unreadable = false
+  let withheld = false
 
   const read = (): readonly ProductHiddenValue[] => {
     let agentName: string
@@ -54,39 +73,62 @@ export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): 
     } catch {
       return [] // A caller without an agent has no product.
     }
-    return productHiddenValues(agentName, ctx?.agentRoot ?? getAgentRoot(agentName))
+    return productHiddenValues(agentName, () => ctx?.agentRoot ?? getAgentRoot(agentName))
   }
 
   const hider: ValueHider = {
+    get withheld() { return withheld },
     hide(text) {
-      if (unreadable) return text === "" ? text : RESULT_WITHHELD
-      return pattern ? text.replace(pattern, (found, label: string | undefined, labelled: string | undefined) =>
-        label === undefined ? replacements.get(found)! : `${label}${replacements.get(labelled!)!}`) : text
+      if (withheld) return text === "" ? text : RESULT_WITHHELD
+      if (!pattern) return text
+      return text.replace(pattern, (_found, ...rest) => {
+        // Each part of the pattern has one group for the label and then one for each value.
+        const part = shownFor.length + 1
+        const hit = rest.findIndex((group, i) => i % part > 0 && group !== undefined)
+        return `${rest[hit - (hit % part)]}${shownFor[(hit % part) - 1]}`
+      })
     },
-    replacementIn: (text) => [...replacements.values()].find((replacement) => text.includes(replacement)),
+    replacementIn: (text) => shownFor.find((replacement) => text.includes(replacement)),
     reread() {
       try {
         for (const { name, value } of read()) {
           const shown = `[hidden: ${name.replace(/["'\\<>&\s]+/g, " ").trim()}; read it into a variable]`
           // A key of several lines is hidden line by line, so line numbers stay true and any part of it is covered.
           for (const line of value.split(/\r?\n/).map((part) => part.trim())) {
-            if (line === "" || line.startsWith("-----")) continue
-            for (const form of forms(line)) replacements.set(form, shown)
+            if (line !== "" && !line.startsWith("-----")) replacements.set(line, shown)
           }
         }
       } catch {
-        unreadable = true
+        withheld = true
         emitNervesEvent({ level: "warn", component: "tools", event: "tool.output_withheld", message: "the values to hide couldn't be read, so this tool's output is held back", meta: {} })
       }
       if (replacements.size > 0) {
         // The longest first, so a key that starts with another one is hidden whole.
-        const all = [...replacements.keys()].sort((a, b) => b.length - a.length)
-        const anywhere = all.filter((value) => !ordinary(value)).map(escaped)
-        const labelled = `(${LABEL})(${all.map(escaped).join("|")})(?![A-Za-z0-9])`
-        pattern = new RegExp([labelled, ...anywhere].join("|"), "g")
+        const values = [...replacements.keys()].sort((a, b) => b.length - a.length)
+        shownFor = values.map((value) => replacements.get(value)!)
+        const all = values.map((value) => `(${matcher(value)})`).join("|")
+        // An ordinary word never matches without a label: `[]` matches nothing.
+        const unlabelled = values.map((value) => `(${ordinary(value) ? "[]" : matcher(value)})`).join("|")
+        pattern = new RegExp([...LABELLED.map(({ before, after }) => `(${before})(?:${all})${after}`), `()(?:${unlabelled})`].join("|"), "g")
       }
       return hider
     },
   }
   return hider.reread()
+}
+
+/** What a tool threw, with the values hidden in it: the engine shows the error's own message, not only the result's text. */
+export function hiddenError(error: unknown, hider: ValueHider): unknown {
+  if (!(error instanceof Error)) {
+    const shown = hider.hide(String(error))
+    return shown === String(error) ? error : shown
+  }
+  const changed = (["message", "stack"] as const).filter((part) => error[part] && hider.hide(error[part]) !== error[part])
+  try {
+    // Defined, not assigned: an aborted fetch's error has a message that can't be assigned.
+    for (const part of changed) Object.defineProperty(error, part, { value: hider.hide(error[part]!), configurable: true, writable: true })
+    return error
+  } catch {
+    return Object.assign(new Error(hider.hide(error.message)), { name: error.name })
+  }
 }
