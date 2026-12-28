@@ -1487,6 +1487,44 @@ fn a_watch_resumed_after_its_expiry_covers_its_step_only_for_a_match_it_printed(
 
 #[cfg(unix)]
 #[test]
+fn a_job_that_finished_as_its_watch_was_paused_covers_its_step_once_resumed() {
+    // The engine can stop after saving a pause and before stopping the job, which then ends alone.
+    for (status, code) in [(JobStatus::Exited, Some(4)), (JobStatus::Dead, None)] {
+        for when in [
+            json!({"wake_on":"exit"}),
+            json!({"wake_on":"line","match":"^other"}),
+        ] {
+            let w = asked_world();
+            let mut input = when.clone();
+            input["expires_in_minutes"] = json!(1);
+            input["prompt"] = json!("Promise-Step: cut#1");
+            let id = w.monitor("sleep 60", input).unwrap();
+            w.tune(&id, "paused");
+            let job = w.job(&id);
+            w.arc()
+                .set_job_status(&job.job_id, job.generation, status, code)
+                .unwrap();
+            w.clock.advance(60_000);
+            w.tune(&id, "watching");
+            let monitor = w.record(&id);
+            let board = w.board();
+            let exited = status == JobStatus::Exited;
+            assert_eq!(
+                board.contains(&format!("watch {id}: #1 cut it")),
+                exited,
+                "{when}: {board}"
+            );
+            assert_eq!(w.record(&id), monitor, "reading changed the watch");
+            scan(&w.daemon, w.daemon.clock().now_ms());
+            let wake = w.record(&id).wake.unwrap();
+            let reason = if exited { "exited" } else { "expired" };
+            assert_eq!((wake.reason.as_str(), wake.exit_code), (reason, code));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_standing_watch_covers_its_step_between_two_wakes() {
     let w = asked_world();
     let (made, error) = w.call(

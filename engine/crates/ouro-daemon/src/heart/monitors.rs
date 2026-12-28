@@ -298,6 +298,7 @@ pub(super) fn pause(
 }
 
 pub(super) fn resume(
+    jobs: &JobManager,
     task: &mut ScheduledTask,
     watch: &mut JobMonitor,
     now_ms: u64,
@@ -314,6 +315,23 @@ pub(super) fn resume(
         watch.ended = Some(MonitorEnd {
             reason: "expired".into(),
             exit_code: None,
+        });
+    }
+    // The job can finish by itself after the pause was saved and before the pause stopped it. That
+    // end is told whatever the time, so the board counts on it as it does on one noted at the
+    // pause. Before the expiry, the scan decides whether a killed command starts again.
+    if watch.resume_job
+        && watch.ended.is_none()
+        && !watch.wake.as_ref().is_some_and(|w| w.last)
+        && let Ok(job) = jobs.status(&watch.job_id)
+        && job.status == JobStatus::Exited
+        && !jobs.ended_by_restart(&job)
+        && (now_ms >= watch.expires_at_ms || job.exit_code != Some(128 + 9))
+    {
+        watch.resume_job = false;
+        watch.ended = Some(MonitorEnd {
+            reason: "exited".into(),
+            exit_code: job.exit_code,
         });
     }
     Ok(())

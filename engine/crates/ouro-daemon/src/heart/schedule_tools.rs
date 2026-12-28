@@ -796,7 +796,7 @@ impl ScheduleTools {
             if pause {
                 monitors::pause(jobs, &mut task, &mut watch)?;
             } else {
-                monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
+                monitors::resume(jobs, &mut task, &mut watch, self.clock.now_ms())?;
             }
             monitors::save(
                 &self.store,
