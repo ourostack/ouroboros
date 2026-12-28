@@ -180,6 +180,20 @@ impl FriendIdentity {
     pub(crate) fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
     }
+
+    /// Check the profile's own words, including notes stored as lists, without
+    /// mistaking an escaped quote in JSON for a change to what it says.
+    pub(crate) fn profile_contains(&self, text: &str) -> Option<bool> {
+        fn contains(value: &Value, text: &str) -> bool {
+            match value {
+                Value::String(s) => s.contains(text),
+                Value::Array(items) => items.iter().any(|v| contains(v, text)),
+                Value::Object(fields) => fields.values().any(|v| contains(v, text)),
+                _ => false,
+            }
+        }
+        Some(contains(self.profile.as_ref()?, text))
+    }
 }
 
 /// Every friend in `<bundle>/friends/*.json`, read once per use.
