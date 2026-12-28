@@ -2137,7 +2137,7 @@ fn a_refused_ask_stays_refused_through_a_peer() {
     };
     assert!(to == PEER && !answer.contains("PLUMS"), "{answer}");
     let shown = a.world.model.shown_with("/tool read_file");
-    let why = "known sender: family; limited by whose ask it passes on";
+    let why = "known sender: Family; limited by whose ask it passes on";
     assert!(
         shown.iter().any(|(_, said)| said.contains(why)),
         "{shown:?}"

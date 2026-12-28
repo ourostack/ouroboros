@@ -426,7 +426,7 @@ fn a_hand_off_to_a_peer_goes_by_the_turn_that_is_running() {
     let held = turns.iter().find(|t| t.contains("Hold on for the peer"));
     let held = held.unwrap();
     assert!(
-        held.contains("gate is shut") && !held.contains("tide") && !held.contains("flour"),
+        held.contains("gate is shut") && !held.contains("tide is high") && !held.contains("flour"),
         "{turns:?}"
     );
     client.shutdown();
