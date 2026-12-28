@@ -5230,6 +5230,23 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
     let (early, early_job) = watch("sleep 603");
+    let lines = |command: &str| {
+        let input = json!({"command": command, "wake_on": "line", "match": "^READY",
+                           "debounce_seconds": 3600});
+        let made = tool_on(&first, "shell", input).unwrap();
+        let printed = || {
+            let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
+            job["log_tail"].as_str().unwrap().contains("READY")
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !printed() {
+            assert!(std::time::Instant::now() < until, "it never printed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        made["watch_id"].as_str().unwrap().to_string()
+    };
+    let unsent = lines("echo READY copied; sleep 605");
+    let left = lines("echo READY left; sleep 606");
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -5274,6 +5291,9 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     assert!(done["job"].as_str().unwrap().contains("not confirmed"));
     assert_eq!(listed(&second, &early).0, "cancelled");
     assert!(runs(&early_job));
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": left})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.contains("cancel it again after that"), "{job}");
 
     w.pass(MINUTE, &up);
     assert!(!runs(&early_job));
@@ -5300,6 +5320,21 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     };
     let done = until_sent(&w, &up, cancel(&second, &kept)).unwrap();
     assert_eq!(done["job"], "stopped on mini");
+    assert!(done.get("unsent_lines").is_none(), "{done}");
+    // Its matched lines come back too, whether or not this machine has a record of it.
+    let unknown = lines("echo READY unknown; sleep 604");
+    for (id, line) in [(&unsent, "READY copied"), (&unknown, "READY unknown")] {
+        let done = until_sent(&w, &up, cancel(&second, id)).unwrap();
+        assert_eq!(done["job"], "stopped on mini");
+        assert_eq!(done["unsent_lines"], json!([line]), "{done}");
+    }
+    // One whose cancel was left for that machine has them once it is cancelled again.
+    let after = until_sent(&w, &up, cancel(&second, &left)).unwrap();
+    assert_eq!(after["job"], "had already ended on mini");
+    assert_eq!(after["unsent_lines"], json!(["READY left"]), "{after}");
+    // The answer may have been lost, so asking again gives them again.
+    let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
+    assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
@@ -5334,7 +5369,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         listed(&second, &ends),
         (json!("ended"), mini.clone(), json!(true))
     );
-    let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
     assert_eq!(over["job"], "had already ended on mini");
 
     // Its machine doesn't get the call, but reads the note.
@@ -5342,6 +5377,18 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let done = until_sent(&w, &up, cancel(&second, &here)).unwrap();
     let job = done["job"].as_str().unwrap();
     assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    // One known to be over there says so, and that its lines are still to be had.
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
+    let said = over["job"].as_str().unwrap();
+    assert!(
+        said.starts_with("had already ended on mini. ")
+            && said.contains("lines you hadn't had are still there")
+            && !said.contains("Not cancelled"),
+        "{said}"
+    );
+    // An id only that machine could know may still be there.
+    let said = until_sent(&w, &up, cancel(&second, "watch-unheard")).unwrap_err();
+    assert!(said.contains("so it may be there"), "{said}");
     std::fs::remove_file(&hook).unwrap();
     w.pass(MINUTE, &up);
     assert!(!runs(&here_job));
