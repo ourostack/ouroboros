@@ -103,6 +103,10 @@ impl Harness {
     }
 
     fn call(&self, name: &str, input: Value) -> Result<Value, String> {
+        self.call_in("imessage:chat-jordan", name, input)
+    }
+
+    fn call_in(&self, session: &str, name: &str, input: Value) -> Result<Value, String> {
         self.clock.advance(1_000);
         let outcome = self.tools.execute(
             &ToolCall {
@@ -112,7 +116,7 @@ impl Harness {
             },
             &ToolContext {
                 bundle_id: "continuity-agent".into(),
-                session_id: "imessage:chat-jordan".into(),
+                session_id: session.into(),
                 trust: Trust::Family,
                 approved: false,
                 subagent_depth: 0,
@@ -211,6 +215,27 @@ fn friend_context_leaves_promises_to_the_board_and_never_injects_notes() {
     for injected in ["preferences:", "notes:", "Jordan's week", "verbose profile"] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
+}
+
+#[test]
+fn only_the_session_that_made_a_promise_reads_its_private_link_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let hidden = "https://plans.example/s/[REDACTED:link-key]";
+    h.promise("Jordan", &format!("Update the plan at {link}"), None);
+    let recall = json!({"friend": "Jordan", "kinds": ["obligations"]});
+
+    let mine = h.ok("recall_memory", recall.clone());
+    assert!(mine.to_string().contains(link), "{mine}");
+    assert!(mine.get("hidden").is_none(), "{mine}");
+
+    let theirs = h.call_in("mcp:worker-3", "recall_memory", recall).unwrap();
+    let text = theirs.to_string();
+    assert!(text.contains(hidden) && !text.contains(link), "{theirs}");
+    let how = theirs["hidden"].as_str().unwrap();
+    assert!(how.contains("sessions --message"), "{how}");
 }
 
 #[test]

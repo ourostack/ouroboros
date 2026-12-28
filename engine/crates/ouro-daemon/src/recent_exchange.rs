@@ -31,6 +31,12 @@ pub const RECENT_TEXT_CHARS: usize = 280;
 pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone \
     in; `ouro-v2 sessions --message <id>` prints that message whole.";
 
+/// [`WHOLE_LINK`] for a list that holds more than messages.
+pub(crate) const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
+    lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`; for a \
+    scheduled task, `list_scheduled_tasks` with its `id`; for anything else, find the message it \
+    came from with `peek_session`.";
+
 /// A one-to-one chat is a conversation when each side said at least this much within
 /// [`LIVE_WINDOW_MS`]; fewer is a question and its answer.
 const LIVE_EACH: usize = 3;

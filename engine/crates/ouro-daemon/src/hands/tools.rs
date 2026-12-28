@@ -28,7 +28,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
-use crate::recent_exchange::WHOLE_LINK;
+use crate::recent_exchange::{WHOLE_LINK, WHOLE_LINK_IN_RECORD};
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
@@ -1646,7 +1646,7 @@ impl DaemonTools {
         if shown.contains(LINK_KEY)
             && let Ok(Value::Object(mut out)) = serde_json::from_str(&shown)
         {
-            out.insert("hidden".into(), json!(WHOLE_LINK));
+            out.insert("hidden".into(), json!(WHOLE_LINK_IN_RECORD));
             shown = Value::Object(out).to_string();
         }
         Ok(shown)
@@ -1968,7 +1968,16 @@ impl DaemonTools {
                 found
             })
             .collect();
-        json!({"query": query, "matches": matches, "truncated": truncated})
+        let hidden = matches.iter().any(|m| {
+            m["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains(LINK_KEY))
+        });
+        let mut out = json!({"query": query, "matches": matches, "truncated": truncated});
+        if hidden {
+            out["hidden"] = json!(WHOLE_LINK_IN_RECORD);
+        }
+        out
     }
 }
 

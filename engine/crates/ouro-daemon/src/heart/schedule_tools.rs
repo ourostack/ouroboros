@@ -12,7 +12,7 @@ use ouro_arc::{
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
     parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
-use ouro_core::redact::SecretRedactor;
+use ouro_core::redact::{LINK_KEY, SecretRedactor, hide_link_keys};
 use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
@@ -27,6 +27,10 @@ const MS_PER_MINUTE: u64 = 60_000;
 /// 2026-12-24 (ourostack/ouroboros#3509): enough to tell two tasks with similar titles apart, a
 /// guess to be changed if it isn't. `id` shows the whole.
 const BRIEF_CHARS: usize = 120;
+
+/// How the agent gets a link that another session put in a task.
+const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the task's `id` shows it whole. Copy a prompt from there.";
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -176,9 +180,12 @@ impl ScheduleTools {
     }
 
     /// The start of `text` on one line, ending in `…` when cut. Secrets are hidden first, since
-    /// half of one isn't recognized.
-    fn brief(&self, text: &str) -> String {
-        let clean = self.redactor.redact(text);
+    /// half of one isn't recognized, and so are the keys in links unless this chat wrote it.
+    fn brief(&self, text: &str, own: bool) -> String {
+        let clean = match own {
+            true => self.redactor.redact(text),
+            false => self.redactor.redact_elsewhere(text),
+        };
         let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         match line.char_indices().nth(BRIEF_CHARS) {
             Some((cut, _)) => format!("{}…", &line[..cut]),
@@ -193,8 +200,10 @@ impl ScheduleTools {
         status: &str,
         machine: Option<&str>,
         watch: Option<&JobMonitor>,
+        own: bool,
     ) -> Value {
-        let (title, prompt) = (self.brief(&task.title), self.brief(&task.prompt));
+        let brief = |text: &str| self.brief(text, own);
+        let (title, prompt) = (brief(&task.title), brief(&task.prompt));
         let last = self.store.latest_habit_receipt(&task.id).ok().flatten();
         said(json!({
             "id": task.id,
@@ -202,7 +211,7 @@ impl ScheduleTools {
             "title": title,
             "status": status,
             "enabled": (!task.enabled).then_some(false),
-            "schedule": self.brief(&task.schedule),
+            "schedule": brief(&task.schedule),
             "next_run_utc": task.next_run_ms.map(format_iso8601_utc),
             "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
             "last_outcome": last.map(|r| r.outcome),
@@ -212,8 +221,8 @@ impl ScheduleTools {
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
-                "command": (m.wake_on != WakeOn::Event).then(|| self.brief(&m.command)),
-                "pattern": m.pattern.as_deref().map(|p| self.brief(p)),
+                "command": (m.wake_on != WakeOn::Event).then(|| brief(&m.command)),
+                "pattern": m.pattern.as_deref().map(brief),
                 "wakes_left": m.max_wakes.saturating_sub(m.wakes),
                 "expires_utc": format_iso8601_utc(m.expires_at_ms),
             }))),
@@ -250,6 +259,13 @@ impl ScheduleTools {
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
         !ctx.trust.is_guest()
             || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx))
+    }
+
+    /// Whether `ctx`'s chat made `task`, so may read the links in it whole.
+    fn is_own(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
+        task.created_by_session.as_ref().is_some_and(|by| {
+            *by == ctx.session_id || *by == ouro_hands::chat_of(Some(&self.store), ctx)
+        })
     }
 
     /// The machines the agent runs on, by id and name.
@@ -480,12 +496,13 @@ impl ScheduleTools {
                 status,
                 "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
             );
+            let own = self.is_own(&task, ctx);
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
                     scheduled_tasks.push(json!({
                         "id": task.id,
-                        "title": self.brief(&task.title),
+                        "title": self.brief(&task.title, own),
                         "status": status,
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
@@ -500,7 +517,7 @@ impl ScheduleTools {
             );
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
-                let mut brief = self.brief_task(&task, status, machine, watch);
+                let mut brief = self.brief_task(&task, status, machine, watch, own);
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
@@ -547,7 +564,7 @@ impl ScheduleTools {
         };
         if asked.is_none() {
             for (id, title, watch) in &unknown_here {
-                scheduled_tasks.push(noted(id, &self.brief(title), watch));
+                scheduled_tasks.push(noted(id, &self.brief(title, false), watch));
             }
         }
 
@@ -582,7 +599,7 @@ impl ScheduleTools {
             if asked.is_none() {
                 habits.push(said(json!({
                     "id": rec.id,
-                    "title": self.brief(&title),
+                    "title": self.brief(&title, true),
                     "status": status,
                     "cadence": cadence,
                     "machine": machine,
@@ -635,6 +652,7 @@ impl ScheduleTools {
             };
             let mut task = noted(id, title, watch);
             task["not_whole"] = json!(why);
+            task["title"] = json!(hide_link_keys(title));
             return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
         }
 
@@ -660,6 +678,9 @@ impl ScheduleTools {
             payload["left_out_note"] = json!(
                 "tasks that are over, by status: include_completed true lists them, and id shows one whole"
             );
+        }
+        if payload["scheduled_tasks"].to_string().contains(LINK_KEY) {
+            payload["hidden"] = json!(WHOLE_TASK);
         }
         Ok(self.scrub(&payload))
     }
@@ -830,17 +851,24 @@ impl ScheduleTools {
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
-        let task = self
+        let mut task = self
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
+        if !self.is_own(&task, ctx) {
+            task.title = hide_link_keys(&task.title);
+            task.prompt = hide_link_keys(&task.prompt);
+        }
         let mut payload = json!({
             "cancelled": true,
             "task": task,
         });
+        if payload["task"].to_string().contains(LINK_KEY) {
+            payload["hidden"] = json!(WHOLE_TASK);
+        }
         if let Some(job) = job {
             payload["job"] = json!(job);
         } else if let Some(copies) = copies {

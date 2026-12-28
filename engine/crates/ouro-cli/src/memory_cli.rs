@@ -1137,13 +1137,24 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .filter(|m| {
             matches!(
                 m.kind,
-                MomentKind::Received | MomentKind::Handed | MomentKind::Sent
+                MomentKind::Received
+                    | MomentKind::Handed
+                    | MomentKind::Sent
+                    | MomentKind::Unconfirmed
+                    | MomentKind::NotSent
             )
         })
         .map(|m| {
-            let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(&m.text));
-            (format!("\n{text}\n"), m.key, m.kind == MomentKind::Sent)
+            let said = match m.kind {
+                // Its first line says why nobody knows whether it arrived.
+                MomentKind::Unconfirmed => m.text.split_once('\n').map_or("", |(_, said)| said),
+                _ => &m.text,
+            };
+            let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(said));
+            let theirs = matches!(m.kind, MomentKind::Received | MomentKind::Handed);
+            (format!("\n{text}\n"), m.key, !theirs)
         })
+        .filter(|(text, ..)| !text.trim().is_empty())
         .collect();
     sent.sort_by_key(|(text, ..)| std::cmp::Reverse(text.len()));
     let whole = |turn: &str, by_agent: bool| -> Vec<String> {

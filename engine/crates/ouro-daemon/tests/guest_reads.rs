@@ -393,6 +393,34 @@ fn a_guest_sees_and_cancels_only_the_tasks_its_own_chat_scheduled() {
 }
 
 #[test]
+fn another_session_lists_a_task_without_its_link_key_and_reads_it_whole_by_id() {
+    let w = world();
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let hidden = "https://plans.example/s/[REDACTED:link-key]";
+    let task = json!({"title": "Plan", "prompt": format!("Update {link}"), "in_minutes": 60});
+    let (made, _) = w.call("cli", Trust::Own, "schedule_task", task);
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let id = json!({"id": made["id"]});
+
+    let (mine, _) = w.call("cli", Trust::Own, "list_scheduled_tasks", json!({}));
+    assert!(mine.contains(link), "{mine}");
+    let other = |tool: &str, input: Value| w.call("cli:other", Trust::Own, tool, input).0;
+    let listed = other("list_scheduled_tasks", json!({}));
+    assert!(
+        listed.contains(hidden) && !listed.contains(link) && listed.contains("shows it whole"),
+        "{listed}"
+    );
+    let whole = other("list_scheduled_tasks", id.clone());
+    assert!(whole.contains(link), "{whole}");
+    let cancelled = other("cancel_scheduled_task", id);
+    assert!(
+        cancelled.contains(hidden) && !cancelled.contains(link),
+        "{cancelled}"
+    );
+}
+
+#[test]
 fn a_guest_hears_nothing_of_the_agents_habits_promises_or_events() {
     let w = world();
     let arc = w.daemon.arc_store().unwrap();

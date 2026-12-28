@@ -272,8 +272,18 @@ const DOORS: &[&str] = &[
 ];
 
 /// `text` with every long random part of a link's path replaced by [`LINK_KEY`]. The rest of the
-/// link stays, and so do long names, commit hashes and document ids.
+/// link stays, and so do long names, commit hashes and document ids. JSON is read string by string:
+/// in its text, the `n` of a newline's `\n` would join the name of the site after it.
 pub fn hide_link_keys(text: &str) -> String {
+    if text.trim_start().starts_with(['{', '['])
+        && let Ok(value) = serde_json::from_str::<Value>(text)
+    {
+        let shown = hide_link_keys_in(&value);
+        return match shown == value {
+            true => text.to_string(),
+            false => shown.to_string(),
+        };
+    }
     let (Some(link), Some(after), Some(inside)) = (&*LINK, &*AFTER_QUERY, &*LINK_INSIDE) else {
         return text.to_string();
     };
@@ -299,6 +309,20 @@ pub fn hide_link_keys(text: &str) -> String {
         format!("{}{}", &link[1], hide_in_path(&link[1], &link[2], slash))
     });
     shown.into_owned()
+}
+
+/// `value` with [`hide_link_keys`] applied to every string in it, names included.
+pub fn hide_link_keys_in(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(hide_link_keys(s)),
+        Value::Array(items) => Value::Array(items.iter().map(hide_link_keys_in).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (hide_link_keys(k), hide_link_keys_in(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// `path` with its keys hidden, its parts parted by `slash`. `address` is what the link has before
@@ -646,6 +670,20 @@ mod link_key_tests {
         ] {
             assert_eq!(hide_link_keys(link), link);
         }
+    }
+
+    /// A record holds its body as JSON text, so a row of them is JSON inside JSON.
+    #[test]
+    fn json_is_read_string_by_string() {
+        let doc = "docs.google.com/document/d/1q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQd7/edit";
+        let said = |key: &str| format!("Two links:\n{doc}\nplans.example/s/{key}");
+        let row = |key: &str| {
+            let body = serde_json::json!({"text": said(key)}).to_string();
+            serde_json::json!({"rows": [[1, body]]}).to_string()
+        };
+        assert_eq!(hide_link_keys(&row(KEY)), row(LINK_KEY));
+        let spaced = format!("{{ \"text\": \"\\n{doc}\" }}");
+        assert_eq!(hide_link_keys(&spaced), spaced);
     }
 
     #[test]
