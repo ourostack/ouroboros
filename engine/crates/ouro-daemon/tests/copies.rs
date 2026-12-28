@@ -3588,6 +3588,12 @@ fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
         !said.never_sent && said.why.contains("may have"),
         "{said:?}"
     );
+    // Made again by a newer version, which also says who asked, it is still that call.
+    let input = json!({
+        "sense": "teams", "conversation_id": "chat-ari", "text": "dinner?",
+        "asked_by": {"trust": "family"},
+    });
+    assert!(second.copies.carries(true, "cli:here", "call-1", &input));
     w.pass(60 * MINUTE, &[&second]);
     w.pass(MINUTE, &[&first, &second]);
     first.copies.make_calls();
