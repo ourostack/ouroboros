@@ -1340,7 +1340,7 @@ fn a_stop_that_comes_back_after_carry_on_pauses_nothing() {
         TurnReply::Silent
     });
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-    let rig = rig_on(clock, runner.clone(), |c| c.settle_ms = 0);
+    let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
     assert!(client.wait_connected(T));
     let say = |key: &str, text: &str| {
@@ -1350,6 +1350,13 @@ fn a_stop_that_comes_back_after_carry_on_pauses_nothing() {
     say("k1", "copy the photos over");
     gate.wait_reached(1);
     let turn = turns.lock().unwrap()[0].clone();
+    // Her first message has its answer, so the side turn takes only the "stop".
+    clock.advance(SEC);
+    (rig.host)
+        .send_proactive("chat", "c1", "On it.", "w1")
+        .unwrap();
+    clock.advance(46 * SEC);
+    std::thread::sleep(Duration::from_millis(1_500));
     say("k2", "stop");
     wait_for("the pause", || turn.is_paused());
     answer.wait_reached(1);
@@ -1363,7 +1370,7 @@ fn a_stop_that_comes_back_after_carry_on_pauses_nothing() {
     assert!(runner.judged.lock().unwrap().is_empty());
     // Nor is she told that it is on hold, now that it isn't.
     assert_eq!(ended(&rig), ["gave way"]);
-    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    assert_eq!(rec.texts(), ["On it."]);
     (0..9).for_each(|_| gate.release());
     assert!(rig.host.wait_idle(T));
     client.shutdown();
