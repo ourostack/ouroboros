@@ -275,6 +275,52 @@ fn a_backup_that_takes_over_mid_answer_is_told_and_only_a_whole_answer_counts() 
     assert_eq!(answers, [("a/m1".to_string(), true, true)]);
 }
 
+/// The turn asks again after a blank answer, so it is neither a mention nor the main model being back.
+#[test]
+fn a_blank_answer_counts_for_neither_model() {
+    let down = || Err(ModelError::Unavailable("down".into()));
+    let a = Scripted::new(vec![Scripted::ok(" \n"), down()]);
+    let b = Scripted::new(vec![Scripted::ok("")]);
+    let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("m1");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    events(&chain, &request);
+    events(&chain, &request);
+    assert_eq!((a.calls(), b.calls()), (2, 1));
+    assert!(teller.0.lock().unwrap().is_empty());
+}
+
+/// The main model's cut can be tried again; what stopped its backup can't.
+#[test]
+fn an_answer_cut_off_with_no_backup_left_fails_with_the_error_worth_retrying() {
+    let cut = ModelError::Unavailable("cut".into());
+    let no_access = map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
+    let partly = |text: &str, error| Ok(vec![Ok(ModelEvent::TextDelta(text.into())), Err(error)]);
+    for backup in [
+        Err(no_access),
+        partly("l", ModelError::QuotaExhausted("used up".into())),
+    ] {
+        let a = Scripted::new(vec![partly("Hel", cut.clone())]);
+        let b = Scripted::new(vec![backup]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
+        assert_eq!(stream.last(), Some(Err(cut.clone())));
+        assert_eq!(b.calls(), 1);
+    }
+
+    // The backup had begun, so it is asked to go on before anyone waits for the main sign-in.
+    let refused = Err(ModelError::SignInRefused {
+        provider: None,
+        why: "HTTP 401".into(),
+    });
+    let a = Scripted::new(vec![refused]);
+    let b = Scripted::new(vec![partly("Hel", cut.clone())]);
+    let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
+    assert_eq!(stream.last(), Some(Err(cut)));
+}
+
 #[test]
 fn lane_guard_blocks_cross_lane_requests_and_entries() {
     let a = Scripted::new(vec![Scripted::ok("a")]);

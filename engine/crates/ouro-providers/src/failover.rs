@@ -37,12 +37,31 @@ impl FailoverEntry {
     fn name(&self) -> String {
         format!("{}/{}", self.provider, self.model)
     }
+
+    /// `error`, saying whose sign-in it is when that was refused.
+    fn failed_with(&self, mut error: ModelError) -> ModelError {
+        if let ModelError::SignInRefused { provider, .. } = &mut error {
+            provider.get_or_insert_with(|| self.provider.clone());
+        }
+        error
+    }
 }
 
 /// Whether to ask the next entry. An account that may not use Copilot any more says so with a 403,
 /// which isn't a refused sign-in to the caller.
 fn next_may_answer(why: &ModelError) -> bool {
     why.fails_over() || is_sign_in_turned_away(why)
+}
+
+/// Of the failures in one chain, the one the caller should act on, the newest of equals. A turn
+/// waits for a sign-in as long as it takes, asking the others meanwhile. Else the model that can be
+/// tried again soonest decides whether waiting helps. That one comes first `partway` through an
+/// answer too, because a model that had begun can be asked to go on.
+fn decisive(out: &[(String, ModelError)], partway: bool) -> Option<ModelError> {
+    let refused = |e: &ModelError| !partway && matches!(e, ModelError::SignInRefused { .. });
+    let rank = |e: &ModelError| (!refused(e), !is_retryable(e), retry_after_hint_ms(e));
+    let newest_first = out.iter().rev().map(|(_, error)| error);
+    newest_first.min_by_key(|e| rank(e)).cloned()
 }
 
 /// Adds what the turn wants its backup model told to the end of the message it answers.
@@ -222,6 +241,7 @@ pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) 
 impl FailoverStream {
     fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
         let failed_entry = &self.state.entries[self.index];
+        let initial_err = failed_entry.failed_with(initial_err);
         self.state.record(
             failed_entry,
             self.state.entries.get(self.index + 1),
@@ -230,7 +250,6 @@ impl FailoverStream {
             None,
         );
         self.out.push((failed_entry.name(), initial_err.clone()));
-        let mut last = initial_err;
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
             let mut told = self.original_request.clone();
@@ -249,15 +268,15 @@ impl FailoverStream {
                     return Ok(());
                 }
                 Err(e) if next_may_answer(&e) => {
+                    let e = entry.failed_with(e);
                     self.state
                         .record(entry, self.state.entries.get(next_idx + 1), &e, true, asked);
-                    self.out.push((entry.name(), e.clone()));
-                    last = e;
+                    self.out.push((entry.name(), e));
                 }
                 Err(other) => return Err(other),
             }
         }
-        Err(last)
+        Err(decisive(&self.out, true).unwrap_or(initial_err))
     }
 }
 
@@ -282,7 +301,12 @@ impl Iterator for FailoverStream {
                         }
                         ModelEvent::Stop(reason) => {
                             self.done = true;
-                            if let Some(teller) = &self.original_request.on_backup {
+                            // The turn asks again after a blank answer, so that one tells nothing.
+                            let said =
+                                self.emitted_tool_use || !self.emitted_text.trim().is_empty();
+                            if let Some(teller) = &self.original_request.on_backup
+                                && said
+                            {
                                 let main = self.state.entries[0].name();
                                 let ends_turn = *reason == StopReason::EndTurn;
                                 teller.0.answered(&main, !self.out.is_empty(), ends_turn);
@@ -305,7 +329,13 @@ impl Iterator for FailoverStream {
                 }
                 Some(Err(e)) => {
                     self.done = true;
-                    return Some(Err(e));
+                    if !next_may_answer(&e) {
+                        return Some(Err(e));
+                    }
+                    let entry = &self.state.entries[self.index];
+                    let e = entry.failed_with(e);
+                    self.out.push((entry.name(), e.clone()));
+                    return Some(Err(decisive(&self.out, true).unwrap_or(e)));
                 }
             }
         }
@@ -332,7 +362,6 @@ impl ModelExecutor for FailoverChain {
                 request.lane, self.state.lane
             )));
         }
-        let mut last: Option<ModelError> = None;
         let mut out: Vec<(String, ModelError)> = Vec::new();
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
@@ -355,25 +384,16 @@ impl ModelExecutor for FailoverChain {
                         done: false,
                     }));
                 }
-                Err(mut e) if next_may_answer(&e) => {
-                    if let ModelError::SignInRefused { provider, .. } = &mut e {
-                        provider.get_or_insert_with(|| entry.provider.clone());
-                    }
+                Err(e) if next_may_answer(&e) => {
+                    let e = entry.failed_with(e);
                     self.state
                         .record(entry, self.state.entries.get(i + 1), &e, false, asked);
-                    out.push((entry.name(), e.clone()));
-                    // A turn waits for a sign-in as long as it takes, asking the others meanwhile.
-                    // Else the model that can be tried again soonest decides whether waiting helps.
-                    let refused = |e: &ModelError| matches!(e, ModelError::SignInRefused { .. });
-                    let rank =
-                        |e: &ModelError| (!refused(e), !is_retryable(e), retry_after_hint_ms(e));
-                    if last.as_ref().is_none_or(|held| rank(&e) <= rank(held)) {
-                        last = Some(e);
-                    }
+                    out.push((entry.name(), e));
                 }
                 Err(other) => return Err(other),
             }
         }
-        Err(last.unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
+        Err(decisive(&out, false)
+            .unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
     }
 }

@@ -863,8 +863,8 @@ pub struct StandIn<'a> {
 pub trait OnBackup: Send + Sync {
     /// A line for the backup's copy of the request.
     fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
-    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step, from
-    /// that model or `by_backup`. `ends_turn` when the answer asks for no tool.
+    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step, not a
+    /// blank one, from that model or `by_backup`. `ends_turn` when the answer asks for no tool.
     fn answered(&self, main: &str, by_backup: bool, ends_turn: bool);
 }
 
