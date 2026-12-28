@@ -4877,7 +4877,7 @@ impl Daemon {
         };
         if taken.is_none() {
             // 20 ms: this lane 12-28, ouroboros#3801, too short to notice in a chat; a guess.
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         taken.filter(|_| std::ptr::eq(lock, Arc::as_ptr(&self.session_lock(session))))
     }
