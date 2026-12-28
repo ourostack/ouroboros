@@ -18,6 +18,7 @@ import { V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { v2Runner } from "./v2-lifecycle"
 
 const GUIDE = "https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md"
+const VOICE_GUIDE = `${GUIDE}#36-voice-sense-voice`
 
 /** A channel ouro-v2 talks through: a program of its own, which the guide says how to set up. */
 interface Channel {
@@ -33,7 +34,7 @@ const CHANNELS: Channel[] = [
   { target: "teams", label: "Teams", senses: ["teams"], guide: `${GUIDE}#33-thin-teams-sense-sense-teams` },
   { target: "mail", label: "Mail", senses: ["mail"], guide: `${GUIDE}#34-hosted-mail-sense-sense-mail--retiring-embedded-smtp` },
   { target: "telegram", label: "Telegram", senses: ["telegram"], guide: `${GUIDE}#39-telegram-sense-telegram` },
-  { target: "voice", label: "Voice", senses: ["voice"], guide: `${GUIDE}#36-voice-sense-voice` },
+  { target: "voice", label: "Voice", senses: ["voice"], guide: VOICE_GUIDE },
   { target: "a2a", label: "Other agents (A2A)", senses: ["a2a"], guide: `${GUIDE}#35-agent-to-agent-sense-sense-a2a--moving-the-v1-key` },
 ]
 
@@ -591,7 +592,7 @@ async function connectMail(agent: string, command: ConnectCommand, deps: OuroCli
 }
 
 function voiceFlag(command: ConnectCommand): string | undefined {
-  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : a2aFlag(command)
+  return command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : a2aFlag(command)
 }
 
 /** The port `ouro-v2` takes calls on when nothing says another, as v1's setup steps named it. */
@@ -605,13 +606,17 @@ interface PhoneSecrets {
   openaiKey?: string
 }
 
+function unclearSecret(): Error {
+  return connectRefusal("phone-secret-unclear", `One of these is neither a Twilio auth token, which is 32 letters and digits, nor an OpenAI API key, which starts with sk-. A Twilio API key won't do. Copy them again: the auth token from the front page of the Twilio console, the key from platform.openai.com. Nothing was sent or saved. An Azure OpenAI key won't do here; to use Azure, follow ${VOICE_GUIDE}`)
+}
+
 /** Which of the given words is the Twilio auth token and which the OpenAI key, by their shape, so neither ever goes to the other's service. */
 function phoneSecrets(text: string): PhoneSecrets {
   const words = text.split(/\s+/).filter(Boolean)
   const twilioToken = words.find((word) => /^[0-9a-f]{32}$/i.test(word))
   const openaiKey = words.find((word) => /^sk-[\x21-\x7e]+$/.test(word))
   if (words.some((word) => word !== twilioToken && word !== openaiKey)) {
-    throw connectRefusal("phone-secret-unclear", "One of these is neither a Twilio auth token, which is 32 letters and digits, nor an OpenAI API key, which starts with sk-. A Twilio API key won't do. Copy them again: the auth token from the front page of the Twilio console, the key from platform.openai.com. Nothing was sent or saved.")
+    throw unclearSecret()
   }
   return { twilioToken, openaiKey }
 }
@@ -656,13 +661,14 @@ async function v1Voice(agent: string, deps: OuroCliDeps): Promise<{ had: V1Voice
 }
 
 /** Has ouro-v2 check the phone line and set up what isn't. What isn't given stays as ouro-v2 has it here. */
-function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
+function setUpVoice(agent: string, listen: string, line: { account?: string; publicUrl?: string; number?: string; voice?: string; speechModel?: string }, secrets: PhoneSecrets, v1: { was: string[]; keys?: PhoneSecrets }, deps: OuroCliDeps): Promise<string> {
   return runOnV2(agent, "senses", [
     "--connect", "voice", "--listen", listen,
     ...(line.account ? ["--account-sid", line.account] : []),
     ...(line.publicUrl ? ["--public-url", line.publicUrl] : []),
     ...(line.number ? ["--number", line.number] : []),
     ...(line.voice ? ["--voice", line.voice] : []),
+    ...(line.speechModel ? ["--speech-model", line.speechModel] : []),
   ], "nothing was changed", deps, JSON.stringify({ ...secrets, v1: v1.keys, was: v1.was }))
 }
 
@@ -703,10 +709,10 @@ async function connectVoice(agent: string, command: ConnectCommand, deps: OuroCl
   if (!now && !asks && (!account || !publicUrl || (command.apiKeyFile === undefined && !(kept.twilioToken && kept.openaiKey)))) {
     await askForKey({
       question: "",
-      noTerminal: `${agent} needs a Twilio account with a phone number, an OpenAI API key, and an https address that leads to port ${port} of this Mac, and there is no terminal to type them in. Put the Twilio auth token and the OpenAI key in a file, each on its own line, or pipe them in, and run: ouro connect voice --agent ${name} --account-sid <AC…> --public-url <https address> --api-key-file <path, or /dev/stdin>${v1.problem ? `\nIf ${agent} had a phone line on v1, its vault has them but can't be read: ${v1.problem} To use those: ouro vault unlock --agent ${name}` : ""}`,
+      noTerminal: `${agent} needs a Twilio account with a phone number, an OpenAI API key, and an https address that leads to port ${port} of this Mac, and there is no terminal to type them in. For Azure OpenAI, follow ${VOICE_GUIDE} instead. Put the Twilio auth token and the OpenAI key in a file, each on its own line, or pipe them in, and run: ouro connect voice --agent ${name} --account-sid <AC…> --public-url <https address> --api-key-file <path, or /dev/stdin>${v1.problem ? `\nIf ${agent} had a phone line on v1, its vault has them but can't be read: ${v1.problem} To use those: ouro vault unlock --agent ${name}` : ""}`,
     }, { ...deps, promptSecret: undefined })
   }
-  if (!now && asks) deps.writeStdout(`People will call ${agent} at a Twilio number, and OpenAI's voice model speaks for it. Both charge for calls. Twilio needs an https address that leads to port ${port} of this Mac: start a tunnel to it first, such as Tailscale Funnel or Cloudflare Tunnel.`)
+  if (!now && asks) deps.writeStdout(`People will call ${agent} at a Twilio number, and OpenAI's voice model speaks for it. Both charge for calls. Twilio needs an https address that leads to port ${port} of this Mac: start a tunnel to it first, such as Tailscale Funnel or Cloudflare Tunnel. To use Azure OpenAI instead, follow ${VOICE_GUIDE}`)
   if (!now && !account) account = (await promptInput!("Twilio Account SID, from the front page of the Twilio console (it starts with AC): ")).trim()
   if (!now && !publicUrl) publicUrl = (await promptInput!(`The tunnel's https address, which leads to port ${port}: `)).trim()
   let secrets: PhoneSecrets
@@ -719,12 +725,14 @@ async function connectVoice(agent: string, command: ConnectCommand, deps: OuroCl
       await promptSecret(`Twilio auth token, from the same page.${or(kept.twilioToken)} `),
       await promptSecret(`OpenAI API key, from platform.openai.com.${or(kept.openaiKey)} `),
     ]
+    // An Azure key can look like a Twilio token.
+    if (!typed[0]!.trim() && phoneSecrets(typed[1]!).twilioToken) throw unclearSecret()
     secrets = phoneSecrets(typed.join("\n"))
   } else {
     secrets = {}
     if (!now) deps.writeStdout(`Using the Twilio account and OpenAI key ${agent} had on v1. For new ones, add --api-key-file <path, or /dev/stdin>.`)
   }
-  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
+  return setUpVoice(agent, listen, { account, publicUrl, number: command.number, voice: command.voice ?? had.voice, speechModel: command.speechModel }, secrets, { was: had.was, keys: now ? undefined : kept }, deps)
 }
 
 function a2aFlag(command: ConnectCommand): string | undefined {
