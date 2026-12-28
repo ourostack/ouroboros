@@ -49,7 +49,12 @@ if (!$child) {
     exit($!{ENOENT} ? 127 : 126);
 }
 $SIG{$_} = \&stop for grep { ($SIG{$_} // "") ne "IGNORE" } qw(TERM INT HUP QUIT);
+my $last = time;
 until (waitpid($child, WNOHANG) == $child) {
+    # Frozen with its command: that time doesn't count.
+    my $now = time;
+    $deadline += $now - $last if $deadline && $now - $last > 1;
+    $last = $now;
     stop("KILL") if !kill(0, $leader) && $!{ESRCH};
     if ($deadline && time >= $deadline) {
         $timed_out = 1;
