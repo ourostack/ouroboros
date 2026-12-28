@@ -746,6 +746,8 @@ describe("choosing the agent when none is named", () => {
     writeBundle(bundlesRoot, "resting", { agentJson: { ...V2_AGENT_JSON, enabled: false }, meta: V2_META })
     writeBundle(bundlesRoot, "guide", { agentJson: { ...V2_AGENT_JSON, kind: "library" }, meta: V2_META })
     writeBundle(bundlesRoot, "bare", { agentJson: plain })
+    const { humanFacing: _human, agentFacing: _agent, ...lanes } = V2_AGENT_JSON as Record<string, unknown>
+    writeBundle(bundlesRoot, "tryout", { agentJson: { ...lanes, outward: { provider: "synthetic", model: "synthetic" }, inner: { provider: "synthetic", model: "synthetic" } }, meta: V2_META })
 
     expect(listChoosableAgents({ bundlesRoot })).toEqual(["butler", "slugger"])
   })

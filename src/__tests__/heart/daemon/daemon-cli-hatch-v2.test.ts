@@ -100,6 +100,37 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(deps.startChat).not.toHaveBeenCalled()
   })
 
+  it("asks for the provider again until it gets one, by the name the page uses", async () => {
+    const answers = ["", "nope", "OpenAI Codex"]
+    const promptInput = vi.fn(async () => answers.shift()!)
+    const { done, out, root } = run(["hatch", "--agent", "Ada", "--human", "Sam", "--no-chat"], { canAskPerson: () => true, promptInput, promptSecret: vi.fn(async () => "sk-made-up") })
+    await done
+    expect(promptInput).toHaveBeenCalledTimes(3)
+    expect(out.join("\n")).toContain('"nope" isn\'t one of these')
+    expect(read(root, "agent.json")).toMatchObject({ outward: { provider: "openai-codex" } })
+  })
+
+  it("makes nothing when the person leaves at the provider", async () => {
+    const { done, root } = run(["hatch", "--agent", "Ada", "--human", "Sam"], { canAskPerson: () => true, promptInput: vi.fn(async () => "q") })
+    await expect(done).rejects.toThrow("Nothing was changed")
+    expect(fs.existsSync(root)).toBe(false)
+  })
+
+  it("gives commands this terminal can run when ouro isn't on its PATH yet", async () => {
+    fs.mkdirSync(path.join(home, ".ouro-cli", "bin"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".ouro-cli", "bin", process.platform === "win32" ? "ouro.cmd" : "ouro"), "")
+    vi.stubEnv("PATH", "")
+    try {
+      const { done, out } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"])
+      await done
+      const text = out.join("\n")
+      expect(text).toMatch(/Talk to it: \S*\.ouro-cli\S* chat Ada/)
+      expect(text).not.toMatch(/(^|[ `])ouro (chat|connect|vault|auth|up)/m)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("waits for the first up to report on the copy before opening chat", async () => {
     const order: string[] = []
     const { done } = run(["hatch", "--answers", answersFile(ANSWERS)], {

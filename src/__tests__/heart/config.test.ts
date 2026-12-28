@@ -411,6 +411,9 @@ describe("getOpenAICodexConfig", () => {
     expect(codex.oauthAccessToken).toBe("oauth-token-123")
     expect(codex.refreshToken).toBe("refresh-token-123")
     expect(codex.expiresAt).toBe(1770000000000)
+
+    config.patchRuntimeConfig({ providers: { "openai-codex": { apiKey: "sk-made-up" } } })
+    expect((config as any).getOpenAICodexConfig().apiKey).toBe("sk-made-up")
   })
 })
 
