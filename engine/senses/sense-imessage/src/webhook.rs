@@ -381,9 +381,14 @@ impl Webhook {
         if known || meta.get("is_group").and_then(Value::as_bool) != Some(true) {
             return;
         }
-        let Some(info) = self.chat_info(&params.conversation_id, &params.sender_external_id) else {
+        let sender = &params.sender_external_id;
+        let Some(mut info) = self.chat_info(&params.conversation_id, sender) else {
             return;
         };
+        // Whoever writes is in the group, even if BlueBubbles lists another of their addresses.
+        if !info.participants.contains(sender) {
+            info.participants.push(sender.clone());
+        }
         if let Some(meta) = params.transport_meta.as_object_mut() {
             // The cached list can predate a new member. Use it for labels, never as
             // evidence of who could read this event, even if the counts happen to match.

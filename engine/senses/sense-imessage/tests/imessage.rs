@@ -2792,7 +2792,8 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
             if url.starts_with("/api/v1/chat/") {
                 seen.lock().unwrap().push(url.clone());
             }
-            let (status, body) = if url.starts_with("/api/v1/chat/any%3B%2B%3Btrip?") {
+            let trip = url.starts_with("/api/v1/chat/any%3B%2B%3Btrip?");
+            let (status, body) = if trip && !current.lock().unwrap().is_empty() {
                 let data = json!({"displayName": "Trip", "participants": *current.lock().unwrap()});
                 (200, json!({"status": 200, "data": data}))
             } else {
@@ -2870,11 +2871,23 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
             .status,
         200
     );
+    // A lookup that fails keeps the list there was, and whoever wrote is still in the group.
+    members.lock().unwrap().clear();
+    let unlisted = json!({"type": "new-message", "data": {
+        "guid":"m7", "text":"hi", "handle":{"address":"later@example.test"},
+        "chats":[{"guid":"any;+;trip", "participants": []}],
+    }});
+    assert_eq!(
+        webhook
+            .handle(Some("s"), unlisted.to_string().as_bytes())
+            .status,
+        200
+    );
 
     let lookups = lookups.lock().unwrap().clone();
     assert_eq!(
         lookups.len(),
-        3,
+        4,
         "one lookup per group, cached until someone new writes: {lookups:?}"
     );
     assert!(lookups[0].contains("with=participants"), "{lookups:?}");
@@ -2895,12 +2908,21 @@ fn a_group_webhook_without_members_is_filled_in_from_bluebubbles_once_and_fails_
     assert_eq!(meta[4]["participant_count"], 3);
     assert_eq!(meta[4]["participants"][2], "new@example.test");
     assert_eq!(meta[5]["participants"][2], "new@example.test");
+    assert_eq!(
+        meta[6]["participants"],
+        json!([
+            "+15550100289",
+            "+15550102204",
+            "new@example.test",
+            "later@example.test"
+        ])
+    );
     let failed: Vec<_> = telemetry
         .events()
         .into_iter()
         .filter(|e| e.name == "chat_info_failed")
         .collect();
-    assert_eq!(failed.len(), 1);
+    assert_eq!(failed.len(), 2);
     let error = failed[0].attrs["error"].as_str().unwrap();
     assert!(
         error.contains("500") && !error.contains("bb-pass"),

@@ -300,8 +300,8 @@ pub fn outbound_observation(
 
 /// `upsert_group`'s arguments for everyone in the group `req` came from. Only iMessage says who is in
 /// a group; an empty list means it couldn't say. friends finds someone only by the exact handle on
-/// their record, so a friend goes by that one. If a friend's record has none it can look up, there is
-/// no roster, because friends would call them a stranger.
+/// their record, so a friend goes by that one. If a friend's record has none it can look up, it
+/// isn't told, because it would call them a stranger; a roster it already has stays.
 pub fn roster(req: &TurnRequest, room: &str, friends: &[FriendRecord]) -> Option<Value> {
     const PROVIDER: &str = "imessage-handle";
     let people = &req.group.as_ref()?.participants;
