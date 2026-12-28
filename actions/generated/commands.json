@@ -1,5 +1,5 @@
 {
-  "generator": "ouro-actions 1.17.10",
+  "generator": "ouro-actions 1.17.14",
   "set": "ouro",
   "tool": "ouro",
   "commands": [
