@@ -205,6 +205,7 @@ impl Conv {
         let framed = |job: &mut Job| {
             let handed = Handed::of(&job.params).filter(|handed| {
                 handed.key != sent.idempotency_key
+                    && (unified_threads(&sent.transport) || job.params.thread_id == sent.thread_id)
                     && handed.in_reply_to == sent.in_reply_to.as_deref()
                     && handed.text.trim() == sent.text.trim()
             })?;
@@ -243,7 +244,9 @@ impl Host {
             // A side turn has had it: the turn that has it now sees it through.
             && !job.key.starts_with(BACK)
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
-            && self.reply_to(job, &session_of(ck, p)).is_some()
+            // A side turn's hand-off can address only the main session.
+            && session_of(ck, p) == ck
+            && self.reply_to(job, ck).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
     }
 

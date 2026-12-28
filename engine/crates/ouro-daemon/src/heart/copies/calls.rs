@@ -574,19 +574,34 @@ impl Copies {
             (For::SendMessage, ouro_sense_sdk::method::OUTBOUND) => (
                 // A key made from the message settles what the row can't: its sense or chat may
                 // have moved since.
-                match sent.and_then(|sent| self.is_of(&row, &sent.payload, input)) {
+                match sent
+                    .as_ref()
+                    .and_then(|sent| self.is_of(&row, &sent.payload, input))
+                {
                     Some(false) => Some(false),
                     known => key_is_of(key, input).or(known),
                 },
-                said_receipt(input, receipt),
+                said_receipt(
+                    destination(input)?,
+                    receipt,
+                    sent.as_ref().map(|s| &s.payload),
+                ),
             ),
             (For::SendMessage, SENT_ELSEWHERE) => {
                 // Its digest is the receipt's own, which names the chat but not the words: those
                 // are in the key, unless a caller chose it.
-                let chat = |v| destination(v).map(|to| (to.sense, to.conversation_id));
-                let chats = chat(input).ok().zip(chat(receipt).ok());
-                let same = chats.map(|(asked, went)| asked == went);
                 let (of, mut said) = (key_is_of(key, input), receipt.clone());
+                let chats = destination(input).ok().zip(destination(receipt).ok());
+                let same = chats.map(|(asked, went)| {
+                    let thread = receipt["thread_id"].as_str().or(went.thread_id);
+                    let fallback = receipt["thread_fallback"].is_string()
+                        && of == Some(true)
+                        && asked.thread_id.is_some()
+                        && thread.is_none();
+                    asked.sense == went.sense
+                        && asked.conversation_id == went.conversation_id
+                        && (asked.thread_id == thread || fallback)
+                });
                 if of.is_none() {
                     said["receipt_of"] = json!(
                         "the first message sent with this key, whose words aren't kept here; if \
@@ -633,6 +648,11 @@ impl Copies {
         };
         let same_files = went.len() == asked.len() && went.iter().zip(&asked).all(same_file);
         if !same_files || !says_the_same(payload, &to, input) {
+            return Some(false);
+        }
+        // A main-chat fallback can be identified by the key of the original request.
+        // A different explicit thread is always a different message.
+        if !payload["thread_id"].is_null() && payload["thread_id"] != json!(to.thread_id) {
             return Some(false);
         }
         if is_same_message(row, payload, &to, &address, input) {
@@ -1847,6 +1867,68 @@ mod tests {
             copy.made_before(None, "teams", &call),
             Some(Err(_))
         ));
+    }
+
+    #[test]
+    fn a_receipt_on_either_copy_belongs_to_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let input = |chat: &str| json!({"sense":"a2a","conversation_id":chat,"text":"Ready."});
+        let topic = input("a2a:did:key:p#boat");
+        let sent = json!({"transport":"a2a","conversation_id":"did:key:p","thread_id":"boat",
+            "idempotency_key":"local","text":"Ready."});
+        journal(&copy, "local", &sent);
+        copy.store
+            .record_receipt(
+                "local",
+                &json!({"external_message_id":"m1","delivered_at":11}),
+                11,
+            )
+            .unwrap();
+        let local = ask(&copy, "local", &topic).unwrap();
+        let receipt: Value = serde_json::from_str(&local).unwrap();
+        assert_eq!(receipt["thread_id"], "boat");
+        assert_eq!(receipt["delivered_at"], 11);
+        assert_eq!(receipt["session"], "a2a:did:key:p#boat");
+        copy.store
+            .record_sent_elsewhere("remote", &receipt, 12)
+            .unwrap();
+        for key in ["local", "remote"] {
+            assert!(ask(&copy, key, &topic).is_ok());
+            for other in ["a2a:did:key:p#dock", "did:key:p"] {
+                assert!(
+                    ask(&copy, key, &input(other))
+                        .unwrap_err()
+                        .why
+                        .contains(FOR_ANOTHER)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_can_confirm_the_main_chat_fallback_only_for_the_requested_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let input =
+            json!({"sense":"teams","conversation_id":"teams:test-chat#one","text":"synthetic"});
+        let key = sent_key("cli:test", "local-id", &input).unwrap();
+        begin(&copy, &key);
+        copy.store
+            .record_receipt(&key, &json!({"external_message_id":"m1"}), 11)
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&ask(&copy, &key, &input).unwrap()).unwrap();
+        assert_eq!(receipt["session"], "teams:test-chat");
+        assert!(receipt["thread_fallback"].is_string());
+        let remote = sent_key("cli:test", "remote-id", &input).unwrap();
+        copy.store
+            .record_sent_elsewhere(&remote, &receipt, 12)
+            .unwrap();
+        assert!(ask(&copy, &remote, &input).is_ok());
+        let other =
+            json!({"conversation_id":"teams:test-chat#two", "sense":"teams","text":"synthetic"});
+        assert!(ask(&copy, &remote, &other).is_err());
+        assert!(ask(&copy, &key, &other).is_err());
     }
 
     #[test]
