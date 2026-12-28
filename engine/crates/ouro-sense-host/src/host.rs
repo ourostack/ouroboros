@@ -34,9 +34,9 @@ use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
     ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn, SideEffectAttempt,
-    SideEffectPayloadKind, SideEffectRecord, SideEffectStatus, SideEffectWithPayloadOutcome,
-    StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
+    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
+    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
@@ -283,6 +283,7 @@ impl Job {
         (!text.is_empty()).then(|| Said {
             message_id: (self.params.transport_meta.get("message_id")).and_then(id_text),
             text,
+            at_ms: Some(self.params.sent_at).filter(|at| *at > 0),
         })
     }
 
@@ -330,6 +331,9 @@ struct Turn {
     absorbed: Vec<Job>,
     /// Prefix covered by a confirmed write, even if a barge-in later closes the mailbox.
     written_through: usize,
+    /// Prefix it had read when it last said something on the way to its answer
+    /// ([`Host::turn_spoke`]).
+    spoken_through: usize,
     notes: ouro_core::SteerNotes,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
@@ -337,12 +341,14 @@ struct Turn {
     tell: Option<Sender<Told>>,
 }
 
-/// One message a turn was given, in its sender's own words.
+/// One message a turn was given or wrote, in its sender's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
     /// Its platform id, when its sense gives one.
     pub message_id: Option<String>,
     pub text: String,
+    /// When it was sent, or for one a turn wrote, delivered.
+    pub at_ms: Option<u64>,
 }
 
 /// What [`Host::said`]'s listener hears while a turn runs, in the order it happened.
@@ -352,8 +358,7 @@ pub enum Told {
     Read(Said),
     /// The turn wrote to the chat it answers.
     Wrote {
-        /// The message's platform id, when its sense gives one.
-        message_id: Option<String>,
+        said: Said,
         /// Whether an earlier attempt of the turn wrote it, so it may have been told before.
         earlier: bool,
         /// Dropped once it is told.
@@ -394,6 +399,7 @@ impl Turn {
             mailbox: None,
             absorbed: Vec::new(),
             written_through: 0,
+            spoken_through: 0,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -1239,8 +1245,15 @@ impl Host {
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
         let transport = self.unprompted_transport(sense_id);
-        let key = format!("{sense_id}:{transport}:{}", relay::journal_key(key));
+        let key = relay::turn_key(sense_id, &transport, key);
         Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
+    /// The hand-off's worker still owns the send and will record either its receipt or
+    /// uncertainty. Recovery must not race it to send the same words on a new connection.
+    fn handing_off(&self, sense_id: &str, params: &OutboundParams) -> bool {
+        let key = relay::turn_key(sense_id, &params.transport, &params.idempotency_key);
+        lock(&self.inner.active_keys).contains(&key)
     }
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
@@ -1258,7 +1271,7 @@ impl Host {
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
-        let key = format!("{sense_id}:{transport}:{}", handed.journal_key());
+        let key = relay::turn_key(sense_id, &transport, handed.key);
         let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
         if self.was_handed(sense_id, handed.key).map_err(unread)? {
@@ -1376,10 +1389,23 @@ impl Host {
     /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
     /// with `send_message`: it has had its say on what it had been handed by then.
     pub fn turn_wrote(&self, ck: &str) {
-        let mut convs = lock(&self.inner.convs);
-        let Some(conv) = convs.get_mut(ck) else {
-            return;
-        };
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            self.had_its_say(conv);
+            conv.turn.written_through = conv.turn.absorbed.len();
+        }
+    }
+
+    /// Notes that words the turn in `ck` wrote before a tool call went out as a message. That is
+    /// its say on what it had been handed by then too, but no answer to what the person asked.
+    fn turn_spoke(&self, ck: &str) {
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            self.had_its_say(conv);
+            conv.turn.spoken_through = conv.turn.absorbed.len();
+        }
+    }
+
+    /// Takes what the open turn has read out of its mailbox, and joins to it what it was handed.
+    fn had_its_say(&self, conv: &mut Conv) {
         let Some(mailbox) = conv.turn.mailbox.as_mut() else {
             return;
         };
@@ -1391,7 +1417,6 @@ impl Host {
             }
             conv.turn.absorbed.push(job);
         }
-        conv.turn.written_through = conv.turn.absorbed.len();
     }
 
     /// A resumed session can be answering a card from another thread. Its mailbox,
@@ -1440,20 +1465,20 @@ impl Host {
         })
     }
 
-    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers, by
-    /// platform id. What comes back closes once they are told. `None` when nobody listens.
+    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers.
+    /// What comes back closes once they are told. `None` when nobody listens.
     pub fn tell_wrote(
         &self,
         turn_key: &str,
-        messages: Vec<Option<String>>,
+        messages: Vec<Said>,
         earlier: bool,
     ) -> Option<Receiver<()>> {
         let tell = self.on_turn(turn_key, |turn| turn.tell.clone())??;
         let (done, told) = std::sync::mpsc::channel();
-        for message_id in messages {
+        for said in messages {
             let done = done.clone();
             let _ = tell.send(Told::Wrote {
-                message_id,
+                said,
                 earlier,
                 done,
             });
@@ -1525,8 +1550,10 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let mut unsure = says(&sent("j.status = 'unknown'"));
-        let wrote = |turn: &String| !landed.is_empty() || self.answered(turn);
+        let lost = sent("j.status = 'unknown'");
+        let mut unsure = says(&lost);
+        // It may have said it in other words, in a message that may not have arrived.
+        let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
         if !unsure && !turn.as_ref().is_some_and(wrote) {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
@@ -1551,6 +1578,18 @@ impl Host {
         if unsure && handed.in_doubt() {
             let why = "a second message with these words in it may not have arrived";
             self.alert("handed_message_unconfirmed", &job.key, why);
+            // Nobody is woken again, or each round could send another copy. The chat's next turn
+            // hears of it instead, when someone there writes.
+            let note = format!(
+                "[Ouro: another of your sessions had this for them, and it went out twice in \
+                 messages that may not have arrived: \"{}\". Don't send it again now. If what \
+                 they write shows that they don't have it, tell them then.]",
+                clip(handed.text, RECOVERY_SEND_CHARS)
+            );
+            lock(&self.inner.undelivered)
+                .entry(conv_key(&job.params.transport, conversation_id))
+                .or_default()
+                .push((job.key.clone(), note));
             return true;
         }
         let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
@@ -3027,7 +3066,9 @@ impl Host {
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
             // Not the turn's answer, so not one of the keys that say it was answered.
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
-            self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+            let p = &ctx.job.params;
+            self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
+            self.typing(ctx.link, p, TypingState::Start);
         }
     }
 
@@ -3039,6 +3080,29 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        // A tool error does not count as a successful reply. It must not make
+        // the same turn's final text a second copy of an uncertain caption.
+        let reply = if let TurnReply::Text(text) = &reply
+            && ctx.job.sense_id == "imessage"
+            && let Some(since) = self.on_turn(&ctx.job.key, |turn| turn.started_ms)
+            && self
+                .recent_sends(
+                    &format!(
+                        "j.status IN ('unknown', 'receipt') AND instr(j.idempotency_key, {}) = 1",
+                        sql_text(&format!("tool:send_message:{ck}:"))
+                    ),
+                    "imessage",
+                    &ctx.job.params.conversation_id,
+                    since,
+                    DEFAULT_QUERY_MAX_ROWS,
+                )
+                .iter()
+                .any(|(_, attempted)| attempted.trim() == text.trim())
+        {
+            TurnReply::Silent
+        } else {
+            reply
+        };
         let sent = reply == TurnReply::Sent;
         match reply {
             TurnReply::Deferred => {
@@ -4441,8 +4505,9 @@ impl Host {
             // answers what a turn took in if nobody approves, so each runs next, as a message
             // sent while the card waits does. The burst it opened with is part of what it asks
             // about.
+            let said = written.max(conv.turn.spoken_through);
             let absorbed = conv.turn.absorbed.iter().enumerate();
-            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < written));
+            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < said));
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
@@ -5561,6 +5626,44 @@ impl Host {
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
+        let imessage = sense_id == "imessage" && params.transport == "imessage";
+        // A reconnect must not start crash recovery while this caller can still settle the send.
+        let _claim = if imessage {
+            Some(
+                self.claim_imessage(idempotency_key)
+                    .ok_or_else(|| format!("iMessage send still in progress. {CHECK_IMESSAGE}"))?,
+            )
+        } else {
+            None
+        };
+        if imessage && idempotency_key.starts_with("tool:send_message:") {
+            // A model can repeat a timed-out call under a fresh ID, including files.
+            for previous in store
+                .checked_sends(&conv_key("imessage", conversation_id))
+                .map_err(|e| e.to_string())?
+            {
+                if previous.key == idempotency_key || !self.may_be_repeated(&previous) {
+                    continue;
+                }
+                if let (_, Some(stored)) = store
+                    .get_side_effect_and_payload(&previous.key)
+                    .map_err(|e| e.to_string())?
+                {
+                    let mut earlier = stored.payload;
+                    earlier["idempotency_key"] = json!(idempotency_key);
+                    if earlier == payload {
+                        return Err(match previous.message_id {
+                            Some(id) => {
+                                format!("Already accepted as iMessage {id}. Not sent again.")
+                            }
+                            None => format!(
+                                "An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         match store
             .begin_side_effect_with_payload(
                 &SideEffectAttempt {
@@ -5582,6 +5685,31 @@ impl Host {
                 }
                 if record.status == SideEffectStatus::Cleared && sense_id == "voice" {
                     return Err(RpcError::call_ended().message);
+                }
+                if imessage {
+                    if record.status == SideEffectStatus::Cleared {
+                        return Err("iMessage refused this send; nothing was sent.".into());
+                    }
+                    if record.status == SideEffectStatus::Unknown && record.digest == digest {
+                        match link.imessage_receipt(params, SEND_TIMEOUT) {
+                            Ok(v) => {
+                                store
+                                    .record_receipt(idempotency_key, &v, self.now())
+                                    .map_err(|e| e.to_string())?;
+                                return Ok((receipt_message_id(&v, idempotency_key), true));
+                            }
+                            Err(e) if e.imessage_refused() => {
+                                store
+                                    .refuse_unconfirmed(idempotency_key, self.now())
+                                    .map_err(|e| e.to_string())?;
+                                return Err(format!(
+                                    "iMessage refused this send; nothing was sent: {e}"
+                                ));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    return Err(format!("iMessage delivery unconfirmed. {CHECK_IMESSAGE}"));
                 }
                 return Err(format!(
                     "outbound `{idempotency_key}` already attempted without receipt; refusing duplicate send"
@@ -5606,9 +5734,20 @@ impl Host {
         );
         self.inner.runner.sending(sense_id);
         let patience = receipt_timeout(params.attachments.len());
-        match link.request(method::OUTBOUND, params, patience) {
+        let result = if imessage {
+            link.send_imessage(params, patience)
+        } else {
+            link.request(method::OUTBOUND, params, patience)
+        };
+        match result {
             Ok(v) => {
-                let _ = store.record_receipt(idempotency_key, &v, self.now());
+                if let Err(error) = store.record_receipt(idempotency_key, &v, self.now()) {
+                    self.alert(
+                        "outbound_receipt_not_saved",
+                        idempotency_key,
+                        &error.to_string(),
+                    );
+                }
                 let msg_id = receipt_message_id(&v, idempotency_key);
                 self.emit(
                     "outbound_delivered",
@@ -5630,6 +5769,54 @@ impl Host {
                 }
                 // The agent hears of the failure and decides what to do next, so recovery must
                 // never send this later on its own. It may have partly gone out: unknown.
+                if imessage {
+                    if e.imessage_refused() {
+                        if let Err(error) = store.record_refusal(idempotency_key, None, self.now())
+                        {
+                            self.alert(
+                                "outbound_refusal_not_saved",
+                                idempotency_key,
+                                &error.to_string(),
+                            );
+                        }
+                        return Err(format!("iMessage refused this send: {e}"));
+                    }
+                    let why = match &e {
+                        LinkError::Rejected(r) => r.message.clone(),
+                        _ => e.to_string(),
+                    };
+                    let detail = failure_detail(&self.inner.config.redactor, &why);
+                    let partial = e.partial().is_some();
+                    let warning = if partial {
+                        ""
+                    } else {
+                        " It may already have arrived."
+                    };
+                    let message = format!(
+                        "iMessage delivery unconfirmed: {}.{warning} Do not resend. Check this chat with peek_session.",
+                        detail.trim_end_matches('.')
+                    );
+                    self.emit(
+                        "outbound_uncertain",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(sense_id)),
+                            ("key", json!(idempotency_key)),
+                            ("error", json!(detail)),
+                        ],
+                    );
+                    if let Err(error) =
+                        store.unconfirmed_send(idempotency_key, &detail, partial, self.now())
+                    {
+                        self.alert(
+                            "outbound_uncertainty_not_saved",
+                            idempotency_key,
+                            &error.to_string(),
+                        );
+                        return Err(format!("{message} Could not save the outcome: {error}"));
+                    }
+                    return Err(message);
+                }
                 let _ = store.quarantine_side_effect(idempotency_key, self.now());
                 self.emit(
                     "outbound_uncertain",
@@ -5642,6 +5829,127 @@ impl Host {
                 );
                 Err(format!("sense `{sense_id}` failed to deliver: {e}"))
             }
+        }
+    }
+
+    /// Whether saying `send` again would be a repeat: it went, or may have, within
+    /// [`REPEAT_WINDOW_MS`]. After that the same words are a new message, as for any other send.
+    fn may_be_repeated(&self, send: &Moment) -> bool {
+        send.kind != MomentKind::NotSent
+            && self.now().saturating_sub(send.at_ms) <= REPEAT_WINDOW_MS
+    }
+
+    /// Why `text` may not be handed to the turn running in this iMessage chat: the same words,
+    /// answering the same message, may already have arrived.
+    pub fn unsettled_repeat(
+        &self,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+    ) -> Result<Option<String>, String> {
+        let store = &self.inner.store;
+        for send in store
+            .checked_sends(&conv_key("imessage", conversation_id))
+            .map_err(|e| e.to_string())?
+        {
+            if send.kind != MomentKind::Unconfirmed || !self.may_be_repeated(&send) {
+                continue;
+            }
+            let (_, stored) = store
+                .get_side_effect_and_payload(&send.key)
+                .map_err(|e| e.to_string())?;
+            if let Some(StoredSideEffectPayload { payload, .. }) = stored
+                && payload["text"] == text
+                && payload["in_reply_to"].as_str() == in_reply_to
+                && payload["attachments"].as_array().is_none_or(Vec::is_empty)
+            {
+                return Ok(Some(format!(
+                    "An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Recheck just this chat's uncertain sends. Never use crash recovery here:
+    /// that can finish a partially posted message after the caller was told to stop.
+    pub fn check_imessage_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
+        let Some(chat) = session.strip_prefix("imessage:") else {
+            return Ok(Vec::new());
+        };
+        let store = &self.inner.store;
+        let sends = store.checked_sends(session)?;
+        let Ok(link) = self.link_for("imessage") else {
+            return Ok(sends);
+        };
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        let mut changed = false;
+        for send in &sends {
+            if send.kind != MomentKind::Unconfirmed {
+                continue;
+            }
+            let key = &send.key;
+            let Some(_claim) = self.claim_imessage(key) else {
+                continue;
+            };
+            let (Some(record), Some(stored)) = store.get_side_effect_and_payload(key)? else {
+                continue;
+            };
+            if record.status != SideEffectStatus::Unknown {
+                changed = true;
+                continue;
+            }
+            if record.action != method::OUTBOUND
+                || !Self::retry_matches(&record, &stored, &record.digest)
+                || !matches!(stored.kind, SideEffectPayloadKind::NonApproval)
+            {
+                self.alert(
+                    "outbound_digest_mismatch",
+                    key,
+                    "cannot verify the original iMessage",
+                );
+                continue;
+            }
+            let params: OutboundParams = serde_json::from_value(stored.payload)?;
+            if params.idempotency_key != *key
+                || params.transport != "imessage"
+                || params.conversation_id != chat
+            {
+                self.alert(
+                    "outbound_digest_mismatch",
+                    key,
+                    "the iMessage belongs to another chat",
+                );
+                continue;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match link.imessage_receipt(&params, left) {
+                Ok(receipt) => {
+                    store.record_receipt(key, &receipt, self.now())?;
+                    changed = true;
+                }
+                // The sense gives this verdict once, then forgets the parts that failed.
+                Err(error) if error.imessage_refused() => {
+                    store.refuse_unconfirmed(key, self.now())?;
+                    changed = true;
+                }
+                Err(error) => {
+                    if let Some(partial) = error.partial() {
+                        let detail = failure_detail(&self.inner.config.redactor, partial);
+                        if !send.text.starts_with(&detail) {
+                            store.unconfirmed_send(key, &detail, true, self.now())?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            store.checked_sends(session)
+        } else {
+            Ok(sends)
         }
     }
 
@@ -5829,6 +6137,7 @@ impl Host {
             let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
+                || self.handing_off(&link.sense_id, &params)
             {
                 waiting = true;
                 continue;
@@ -5838,7 +6147,9 @@ impl Host {
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
                 continue;
             }
-            match self.may_resend(key) {
+            // Another sweep can claim the send while we ask the other copies. Only the
+            // attempt we saw is old enough to retry or retire.
+            match self.may_resend_attempt(key, Some(rec.attempts)) {
                 Say::Act => {}
                 Say::Wait => {
                     waiting = true;
@@ -5849,29 +6160,34 @@ impl Host {
                     continue;
                 }
             }
-            handled += 1;
             let why = self.too_late_to_resend(rec, now).or_else(|| {
                 (!rec.supports_idempotency).then_some("the sense cannot confirm a resend")
             });
-            if let Some(why) = why {
-                let _ = store.quarantine_side_effect(key, now);
-                self.alert("outbound_unknown", key, why);
-                self.tell_agent(&params, why);
-            } else if self
-                .verified_side_effect_retry_pair(key, &rec.digest)
-                .is_some()
-                && let Ok(attempt) = store.retry_with_same_key(key, now)
+            if why.is_none()
+                && self
+                    .verified_side_effect_retry_pair(key, &rec.digest)
+                    .is_some()
             {
+                let Ok(attempt) = store.retry_planned_attempt(key, rec.attempts, now) else {
+                    waiting = true;
+                    continue;
+                };
                 let approval = self.outbound_approval_identity(key, &params);
                 waiting |= !self.send_and_settle(link, &params, approval, Some(attempt));
+            } else if !matches!(store.expire_attempt(key, rec.attempts, now), Ok(true)) {
+                waiting = true;
+                continue;
+            } else if let Some(why) = why {
+                self.alert("outbound_unknown", key, why);
+                self.tell_agent(&params, why);
             } else {
-                let _ = store.quarantine_side_effect(key, now);
                 self.alert(
                     "outbound_digest_mismatch",
                     key,
                     "journaled outbound digest does not match stored payload; quarantined without resending",
                 );
             }
+            handled += 1;
         }
         self.inner.replays.end_sweep(requests, waiting);
         if handled > 0 {
@@ -5919,6 +6235,9 @@ impl Host {
                     );
                     continue;
                 };
+                if self.handing_off(sense_id, &params) {
+                    continue;
+                }
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {
@@ -6025,14 +6344,18 @@ impl Host {
                 .saturating_sub(self.inner.config.turn_replay_window_ms);
             for t in turns.replay {
                 // It waits for the others' word ([`Self::judge`]), when there is any to be had.
-                if self.inner.copies.get().is_none()
+                // What a session handed over here has no other sender, so it is settled here.
+                let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
+                if !handed
+                    && self.inner.copies.get().is_none()
                     && store.elsewhere()(t.machine_id.as_deref())
                     && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
                 {
                     let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
                     continue;
                 }
-                if self.is_stale_unanswered(&t, stale_before) {
+                // However late, a handed line is sent or told about, never dropped unsaid.
+                if !handed && self.is_stale_unanswered(&t, stale_before) {
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;

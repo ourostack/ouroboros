@@ -86,6 +86,7 @@ fn open(root: &Path, now_ms: u64) -> (Arc<ManualClock>, Arc<Daemon>) {
             .unwrap()
             .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
     );
+    daemon.capture_test_telemetry();
     (clock, daemon)
 }
 

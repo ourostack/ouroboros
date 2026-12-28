@@ -2099,6 +2099,7 @@ fn doctor_and_the_startup_log_name_agent_json_keys_the_engine_does_not_read() {
         &agent(json!({"context": {"maxTokens": 8000, "softCompactionRatio": 0.72}})),
     );
     let d = Daemon::open(&root).unwrap();
+    d.capture_test_telemetry();
     let doctor = d.doctor();
     let unread: Vec<&Value> = doctor["diagnostics"]
         .as_array()

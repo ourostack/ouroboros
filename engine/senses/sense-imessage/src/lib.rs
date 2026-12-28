@@ -161,6 +161,7 @@ impl IMessageSense {
             )
             .with_delivery_dir(cfg.staging_dir.clone()),
         );
+        handler.open_delivery_book();
         let mut client_config = ClientConfig::new(SENSE_ID, sense_token, capabilities());
         client_config.require_outbound_recovery = true;
         let client = Arc::new(SenseClient::start(

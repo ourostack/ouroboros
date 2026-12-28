@@ -164,8 +164,9 @@ enum End {
 pub struct Watch {
     /// The machine, as people call it.
     pub on: String,
-    /// Whether it still runs there, when that is known.
+    /// Whether it is still kept there, including a paused watch.
     pub runs: Option<bool>,
+    pub paused: bool,
     /// Whether the watch is known to be that machine's.
     known: bool,
     /// It is up, but its build takes no call to end a watch.
@@ -180,6 +181,7 @@ impl Watch {
         Self {
             on: peer.note.name.clone(),
             runs: (up && takes).then(|| peer.keeps(id)),
+            paused: up && peer.note.watching.iter().any(|w| w.id == id && w.paused),
             known: true,
             too_old: up && !takes,
             machine: (up && takes).then(|| peer.note.machine.clone()),
@@ -629,6 +631,7 @@ impl Copies {
             return Watch {
                 on: machine.into(),
                 runs: None,
+                paused: false,
                 known: true,
                 too_old: false,
                 machine: None,

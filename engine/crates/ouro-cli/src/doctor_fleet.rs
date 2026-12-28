@@ -591,7 +591,7 @@ fn headline(results: &[(Member, Vec<Line>)]) -> String {
         .count();
     let unproven = agents
         .iter()
-        .filter(|(_, l)| l.iter().any(|l| l.ok && l.unread))
+        .filter(|(_, l)| l.iter().any(Line::unproven))
         .count();
     let mut head = match red {
         0 if unproven > 0 => format!(

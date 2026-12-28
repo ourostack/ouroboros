@@ -199,6 +199,7 @@ function isMaterialActiveObligation(
   liveCodingLabels: Set<string>,
   nowMs: number,
 ): boolean {
+  if (obligation.owedTo || obligation.returnReadyAt) return true
   if (obligation.currentArtifact?.trim()) return true
   if (obligation.status === "waiting_for_merge" || obligation.status === "updating_runtime") return true
 
@@ -459,7 +460,6 @@ function formatNextAction(frame: ActiveWorkFrame, obligation: Obligation | null)
 }
 
 type SessionOrigin = { friendId: string; channel: string; key: string }
-const RECENT_OTHER_LIVE_SESSION_WINDOW_MS = 60 * 60 * 1000
 
 function sessionOriginKey(origin: SessionOrigin): string {
   return `${origin.friendId}/${origin.channel}/${sanitizeKey(origin.key)}`
@@ -527,16 +527,15 @@ function formatOtherSessionLine(
   return `- ${label}: [${status}] ${activeLane}; artifact ${artifact}; next ${nextAction}`
 }
 
-export function formatOtherActiveSessionSummaries(frame: ActiveWorkFrame, nowMs = Date.now()): string[] {
+export function formatOtherActiveSessionSummaries(frame: ActiveWorkFrame): string[] {
   const originMap = new Map<string, SessionOrigin>()
+  const activityByOrigin = new Map<string, SessionActivityRecord>()
 
   for (const session of frame.friendActivity?.allOtherLiveSessions ?? []) {
     if (session.friendId === "self" || session.channel === "inner") continue
-    originMap.set(sessionOriginKey(session), {
-      friendId: session.friendId,
-      channel: session.channel,
-      key: session.key,
-    })
+    const key = sessionOriginKey(session)
+    activityByOrigin.set(key, session)
+    if (session.unansweredInboundCount > 0) originMap.set(key, session)
   }
 
   const orphanCodingSummaries = (frame.otherCodingSessions ?? [])
@@ -567,32 +566,19 @@ export function formatOtherActiveSessionSummaries(frame: ActiveWorkFrame, nowMs 
   }
 
   for (const obligation of frame.pendingObligations ?? []) {
-    if (obligation.status === "fulfilled" || matchesCurrentSession(frame, obligation)) continue
+    if (!isOpenObligation(obligation) || matchesCurrentSession(frame, obligation)) continue
     originMap.set(sessionOriginKey(obligation.origin), obligation.origin)
   }
 
   const summaries = [...originMap.values()].map((origin) => {
     const originKey = sessionOriginKey(origin)
     const obligation = [...(frame.pendingObligations ?? [])]
-      .filter((candidate) => candidate.status !== "fulfilled" && sessionOriginKey(candidate.origin) === originKey)
+      .filter((candidate) => isOpenObligation(candidate) && sessionOriginKey(candidate.origin) === originKey)
       .sort(newestObligationFirst)[0] ?? null
     const codingSession = [...(frame.otherCodingSessions ?? [])]
       .filter((candidate) => candidate.originSession && sessionOriginKey(candidate.originSession) === originKey)
       .sort((left, right) => codingSessionTimestampMs(right) - codingSessionTimestampMs(left))[0] ?? null
-    const liveSession = (frame.friendActivity?.allOtherLiveSessions ?? []).find((candidate) => sessionOriginKey(candidate) === originKey) ?? null
-    const hasMaterialLiveSession = liveSession
-      ? (
-        (nowMs - liveSession.lastActivityMs) <= RECENT_OTHER_LIVE_SESSION_WINDOW_MS
-        || (
-          frame.currentSession != null
-          && liveSession.friendId === frame.currentSession.friendId
-          && liveSession.channel !== frame.currentSession.channel
-        )
-      )
-      : false
-    if (!obligation && !codingSession && !hasMaterialLiveSession) {
-      return null
-    }
+    const liveSession = activityByOrigin.get(originKey)
     const timestampMs = Math.max(
       liveSession?.lastActivityMs ?? 0,
       codingSession ? codingSessionTimestampMs(codingSession) : 0,
@@ -609,8 +595,7 @@ export function formatOtherActiveSessionSummaries(frame: ActiveWorkFrame, nowMs 
       timestampMs,
       line: formatOtherSessionLine(`${label}/${origin.channel}/${origin.key}`, status, activeLane, artifact, nextAction),
     }
-  }).filter((entry): entry is { timestampMs: number; line: string } => entry !== null)
-    .sort((left, right) => right.timestampMs - left.timestampMs)
+  }).sort((left, right) => right.timestampMs - left.timestampMs)
 
   const lines = summaries.map((entry) => entry.line)
   return [...lines, ...orphanCodingSummaries.map((entry) => entry.line)]
@@ -803,7 +788,9 @@ export function formatActiveWorkFrame(frame: ActiveWorkFrame, options?: ActiveWo
   const lines = ["## what i'm holding"]
   lines.push("this is my top-level live world-state right now. private-runtime work, coding lanes, other sessions, and return obligations all belong inside this picture.")
   lines.push("if older checkpoints elsewhere in the transcript disagree with this picture, this picture wins.")
-  const freshestContact = selectFreshestFriendFacingActivity(frame.friendActivity?.allOtherLiveSessions ?? [])
+  const freshestContact = selectFreshestFriendFacingActivity(
+    (frame.friendActivity?.allOtherLiveSessions ?? []).filter((entry) => entry.unansweredInboundCount > 0),
+  )
   const friendContactTiming = describeSessionActivityTiming(freshestContact, { prefix: "freshest friend-facing contact" })
   if (friendContactTiming) {
     const reach = describeChannelReach(freshestContact!.channel)

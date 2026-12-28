@@ -23,6 +23,7 @@ import type { InboundTurnInput, InboundTurnResult } from "../../senses/pipeline"
 import { readAgentProviderSelectionFixture, writeAgentProviderSelectionFixture, type AgentProviderSelectionFixture } from "../helpers/agent-provider-selection"
 import { a003Event, a003RetainedHistoryEnvelope } from "../fixtures/a003-session"
 import { parseSessionEnvelope, projectProviderMessages } from "../../heart/session-events"
+import { PENDING_MESSAGES_INTRO } from "../../mind/prompt"
 
 const mockEmitNervesEvent = vi.hoisted(() => vi.fn())
 const mockFindBridgesForSession = vi.fn()
@@ -1119,7 +1120,8 @@ describe("handleInboundTurn", () => {
     it("promotes operator CLI pending for self dialog into current user message context", async () => {
       const pendingMsgs: PendingMessage[] = [
         { from: "instinct", content: "background thought", timestamp: 999 },
-        { from: "ouro-cli", content: "answer this exact operator request", timestamp: 1000 },
+        { from: "ouro-cli", content: "an earlier request", timestamp: 1000 },
+        { from: "ouro-cli", content: "answer this exact operator request", timestamp: 1001 },
       ]
       const input = makeInput({
         channel: "inner" as Channel,
@@ -1135,10 +1137,14 @@ describe("handleInboundTurn", () => {
       const userMessages = messagesArg.filter((message) => message.role === "user")
       expect(userMessages.map((message) => typeof message.content === "string" ? message.content : "")).toEqual([
         "...time passing. anything stirring?",
-        "answer this exact operator request",
+        `${PENDING_MESSAGES_INTRO}\n- sent with \`ouro msg\`: an earlier request`,
+        "- sent with `ouro msg`: answer this exact operator request",
       ])
       const options = runAgentCall[4] as RunAgentOptions
       expect(options.toolContext?.currentUserMessage).toBe("answer this exact operator request")
+      expect(options.orientationFrame?.currentUserSpeech).toEqual([
+        "...time passing. anything stirring?", "an earlier request", "answer this exact operator request",
+      ])
       expect(options.pendingMessages).toEqual([
         { from: "instinct", content: "background thought" },
       ])

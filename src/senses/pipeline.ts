@@ -68,6 +68,7 @@ import { withTurnExecutionLease } from "../heart/turn-execution-lease"
 import { beginTurnInFlight, isWatchedSense, watchTurnCallbacks } from "./turn-watch"
 import { parseLinkCode, redeemLinkCode } from "../mind/friend-link-codes"
 import { appendGatedObserve, askReplyGate, readReplyGateConfig, type ReplyGateVerdict } from "./reply-gate"
+import { PENDING_MESSAGES_INTRO } from "../mind/prompt"
 
 export interface FailoverState {
   pending: FailoverContext | null
@@ -1307,8 +1308,16 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     input.messages[0] = prependTurnSections(input.messages[0], extraPrefixSections)
   }
 
+  // The orientation frame quotes what was said, so it reads the messages without their label.
+  const spokenMessages = [...sessionMessages, ...input.messages, ...promotedPendingUserMessages]
+  // Placed bare under the wake-up text, an `ouro msg` message reads as more of the agent's own notes and is ignored.
+  const labelledPendingUserMessages = promotedPendingUserMessages.map((message, index): ChatCompletionMessageParam => ({
+    role: "user",
+    content: `${index === 0 ? `${PENDING_MESSAGES_INTRO}\n` : ""}- sent with \`ouro msg\`: ${message.content as string}`,
+  }))
+
   // Append user messages from the inbound turn
-  for (const msg of [...input.messages, ...promotedPendingUserMessages]) {
+  for (const msg of [...input.messages, ...labelledPendingUserMessages]) {
     stampIngressTime(msg)
     sessionMessages.push(msg)
   }
@@ -1321,7 +1330,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
       ? buildOrientationFrame({
           channel: input.channel,
           // Current speech is every message they sent since the last reply, so a burst reads as all of its lines.
-          messages: sessionMessages,
+          messages: spokenMessages,
           structuredOutputs: session.structuredOutputs ?? [],
           familySpeaker,
         })

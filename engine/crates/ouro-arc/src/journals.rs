@@ -1461,22 +1461,50 @@ impl ArcStore {
     /// recovery detects a digest mismatch between `side_effect_journal` and its stored
     /// payload) so subsequent restarts never schedule a same-key retry for it.
     pub fn quarantine_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
-        self.quarantine_attempt(key, None, now_ms).map(|_| ())
+        self.quarantine_attempt(key, None, now_ms, None).map(|_| ())
+    }
+
+    /// Keep the reason beside the attempt, never in `receipt`: even a partial
+    /// success there would count as proof of the whole send throughout the host.
+    pub fn unconfirmed_send(
+        &self,
+        key: &str,
+        detail: &str,
+        partial: bool,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.quarantine_attempt(key, None, now_ms, Some((detail, partial)))
+            .map(|_| ())
     }
 
     /// The waiter may have read an earlier attempt on another connection. Only
     /// expire that attempt; a newer one must get its own chance to settle.
     pub fn expire_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
-        self.quarantine_attempt(key, Some(attempt), now_ms)
+        self.quarantine_attempt(key, Some(attempt), now_ms, None)
     }
 
-    fn quarantine_attempt(&self, key: &str, attempt: Option<u32>, now_ms: u64) -> Result<bool> {
+    fn quarantine_attempt(
+        &self,
+        key: &str,
+        attempt: Option<u32>,
+        now_ms: u64,
+        detail: Option<(&str, bool)>,
+    ) -> Result<bool> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if attempt
                 .is_some_and(|n| n != rec.attempts || rec.status != SideEffectStatus::Attempted)
             {
                 return Ok(false);
+            }
+            if let Some((detail, partial)) = detail {
+                // A later lookup can discover accepted parts, but an absent
+                // reservation must not erase a known refusal of the next part.
+                tx.conn().execute(
+                    "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_object('detail',?2,'partial',?3)) \
+                     ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE ?3 AND NOT json_extract(body,'$.partial')",
+                    params![key, detail, partial],
+                )?;
             }
             match rec.status {
                 SideEffectStatus::Unknown => Ok(true),
@@ -1527,6 +1555,27 @@ impl ArcStore {
                     set_turn(tx, inbound, TurnStatus::Completed, turn.attempts, None, None)?;
                 }
             }
+            flight(tx, now_ms, "side_effect.cleared", &rec)
+        })
+    }
+
+    /// A send already reported as unconfirmed turns out to have reached nobody. The same key never
+    /// sends it later: the agent decides whether to say it again.
+    pub fn refuse_unconfirmed(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Unknown {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "only an unconfirmed send can be refused late",
+                ));
+            }
+            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            tx.conn().execute(
+                "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+                params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
+            )?;
             flight(tx, now_ms, "side_effect.cleared", &rec)
         })
     }

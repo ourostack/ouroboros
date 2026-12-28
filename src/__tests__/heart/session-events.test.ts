@@ -238,7 +238,7 @@ describe("A003 strict raw redaction authority", () => {
       "[-2m] actual human", "[-2m] Accepted choices:\n1. First\n2. Second",
     ])
     expect(m.deriveSessionChronology(parsed.events)).toEqual({
-      lastInboundAt: A003_AT, lastOutboundAt: A003_AT, lastActivityAt: A003_AT, unansweredInboundCount: 0,
+      lastInboundAt: A003_AT, lastOutboundAt: A003_AT, lastReplyAt: A003_AT, lastActivityAt: A003_AT, unansweredInboundCount: 0,
     })
     expect(m.describeCurrentSessionTiming(parsed.events, Date.parse(A003_AT) + 120_000)).not.toContain("unanswered")
     expect(parsed.events).toContainEqual(target)
@@ -789,6 +789,28 @@ describe("session events", () => {
     expect(updated.events.slice(0, envelope.events.length)).toEqual(envelope.events)
     expect(updated.projection.eventIds).toEqual(["evt-000001", "evt-000004", "evt-000005"])
     expect(projectProviderMessages(updated)).toEqual(trimmedMessages)
+  })
+
+  it("keeps the last answer distinct from later notices, empty drafts and tool steps", async () => {
+    const { deriveSessionChronology, describeCurrentSessionTiming, parseSessionEnvelope } = await import("../../heart/session-events")
+    const replyAt = "2026-04-09T10:20:00.000Z"
+    const sentAt = "2026-04-09T10:59:00.000Z"
+    const { events } = parseSessionEnvelope({
+      version: 2,
+      projection: {},
+      events: [
+        { role: "user", content: "Please send the picture" },
+        { role: "assistant", content: "", attachments: ["photo"], time: { recordedAt: replyAt } },
+        { role: "user", content: "Where was that?" },
+        { role: "assistant", content: " ", time: { recordedAt: sentAt } },
+        { role: "assistant", content: "Looking it up", toolCalls: [{ id: "c", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+        { role: "assistant", content: "Your reminder", time: { recordedAt: sentAt }, provenance: { outbound: { origin: "reminder", deliveryId: "r" } } },
+      ],
+    })!
+    expect(deriveSessionChronology(events)).toMatchObject({
+      lastOutboundAt: sentAt, lastReplyAt: replyAt, unansweredInboundCount: 1,
+    })
+    expect(describeCurrentSessionTiming(events, Date.parse("2026-04-09T11:00:00Z"))).toContain("i last replied 40m ago; 1 unanswered inbound message")
   })
 
   it("describes current session timing with reply cadence and unanswered inbound count", async () => {

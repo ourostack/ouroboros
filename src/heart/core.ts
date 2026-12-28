@@ -23,13 +23,34 @@ import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
 import type { AssistantMessageWithReasoning, ResponseItem } from "./streaming";
-import { sendableToolCall, SettleFinalizationCallbackError } from "./streaming";
+import { sendableToolCall, sendableToolFunction, SettleFinalizationCallbackError } from "./streaming";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { TurnResult } from "./streaming";
 import type { UsageData } from "../mind/context";
 
 export type ToolCallBoundaryCall = { id: string; name: string; arguments: string }
 export type ToolCallBoundaryReceipt = { name: string; reason: "profile_excluded" | "invalid_arguments" | "dependency_rejected" | "dispatched"; globallyResolvable: boolean; invoked: boolean; sideEffect: boolean }
+
+// 64 characters: Copilot 2026-12-27, keep a refusal quote to one tool name; derived from OpenAI's documented name limit.
+const REFUSAL_QUOTE_LIMIT = 64
+
+function refusedCallReplayNote(call: ToolCallBoundaryCall, callableNames: ReadonlySet<string>): string {
+  const replay = sendableToolFunction(call)
+  let note = ""
+  // Neither field is trusted. Only repeat a name we offered (possibly qualified with functions.) or bare JSON punctuation.
+  if (call.name !== replay.name) {
+    const known = callableNames.has(call.name) || callableNames.has(call.name.replace(/^functions\./, ""))
+    note += known && call.name.length <= REFUSAL_QUOTE_LIMIT
+      ? `\nOriginal tool name: ${JSON.stringify(call.name)} (replayed as ${JSON.stringify(replay.name)}).`
+      : "\nThe replay uses a substitute tool name."
+  }
+  if (call.arguments !== replay.arguments) {
+    note += call.arguments.length <= REFUSAL_QUOTE_LIMIT && /^[{}[\],:]*$/.test(call.arguments)
+      ? `\nOriginal arguments: ${JSON.stringify(call.arguments)} (replayed as ${JSON.stringify(replay.arguments)}).`
+      : "\nThe replay uses substitute arguments."
+  }
+  return note
+}
 
 export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundaryCall[], activeTools: OpenAI.ChatCompletionFunctionTool[]) {
   const callIdCounts = new Map<string, number>()
@@ -1818,9 +1839,10 @@ async function runCountedTurn(
   let providerRuntime: ProviderRuntime = options?.providerRuntimeOverride ?? await getProviderRuntime(facing, owner);
   turnTally.route(providerRuntime.id, providerRuntime.model);
   const fallbackChain = options?.providerRuntimeOverride ? [] : resolveTurnFallbackChain(facing, owner);
+  const fallbackRoot = () => owner?.agentRoot ?? getAgentRoot();
   let chainIndex = 0;
   const switchToChainEntry = async (from: number, firstCandidate: number | null, reason: { classification: ProviderErrorClassification; error: Error } | null): Promise<boolean> => {
-    for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackChain, candidate)) {
+    for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackRoot(), fallbackChain, candidate)) {
       try {
         providerRuntime = await getChainEntryRuntime(fallbackChain[candidate], owner);
         turnTally.route(providerRuntime.id, providerRuntime.model);
@@ -1842,7 +1864,7 @@ async function runCountedTurn(
         });
         return true;
       } catch (error) {
-        coolDownProviderEntry(fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
+        coolDownProviderEntry(fallbackRoot(), fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
         emitNervesEvent({
           level: "warn",
           component: "engine",
@@ -1855,7 +1877,7 @@ async function runCountedTurn(
     return false;
   };
   if (fallbackChain.length > 0) {
-    const startIndex = firstReadyChainIndex(fallbackChain);
+    const startIndex = firstReadyChainIndex(fallbackRoot(), fallbackChain);
     if (startIndex > 0) await switchToChainEntry(0, startIndex, null);
   }
   const rebuildCurrentRuntime = (): Promise<ProviderRuntime> => chainIndex === 0
@@ -1863,13 +1885,13 @@ async function runCountedTurn(
     : getChainEntryRuntime(fallbackChain[chainIndex], owner);
   const fallBackAfterTerminalError = async (error: Error, classification: ProviderErrorClassification): Promise<boolean> => {
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
-    coolDownProviderEntry(fallbackChain[chainIndex], classification, error);
+    coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
     const from = chainIndex;
-    if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackChain, from), { classification, error })) return false;
+    if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackRoot(), fallbackChain, from), { classification, error })) return false;
     providerRuntime.resetTurnState(messages);
     return true;
   };
-  let servedByProvider = false;
+  let servedAt: number | undefined;
   const provider = providerRuntime.id;
   const toolChoiceRequired = options?.hardDisableTools ? false : options?.toolChoiceRequired ?? true;
   const traceId = options?.traceId;
@@ -2573,7 +2595,7 @@ async function runCountedTurn(
         run: callProviderTurnWithOverflowRecovery,
         classifyError: (error) => providerRuntime.classifyError(error),
         // Spent credit will not come back in seconds: move straight to the next provider when one is ready.
-        shouldRetry: (classification) => classification !== "usage-limit" || nextReadyChainIndex(fallbackChain, chainIndex) === null,
+        shouldRetry: (classification) => classification !== "usage-limit" || fallbackChain.length === 0 || nextReadyChainIndex(fallbackRoot(), fallbackChain, chainIndex) === null,
         onRetry: async (record, maxAttempts) => {
           const delayMs = record.delayMs as number
           const seconds = delayMs / 1000
@@ -2617,7 +2639,7 @@ async function runCountedTurn(
       }
 
       const result = attempt.value;
-      servedByProvider = true;
+      servedAt = Date.now();
       nextAttemptControls = [];
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
@@ -2941,17 +2963,19 @@ async function runCountedTurn(
           const rejections: string[] = []
           for (const entry of validatedCalls) {
             const detail = "error" in entry ? entry.error : "another call in this batch had invalid arguments"
+            const advertised = callableToolNames.has(entry.call.name)
+            const note = refusedCallReplayNote(entry.call, callableToolNames)
             const rejection = refusedForEarlierFailure
               ? notRunBecauseOfEarlierFailure(unresolvedHistoricalEffects)
               : unadvertisedCall
-              ? withCode(`rejected: ${entry.call.name} was not advertised for this channel; no handler was executed.`, "unknown-tool")
-              : withCode(`invalid tool arguments: ${detail}`, "invalid-arguments")
+              ? withCode(`rejected: ${advertised ? "another tool in this batch" : "this tool"} was not advertised for this channel; no handler was executed.${note}`, "unknown-tool")
+              : withCode(`invalid tool arguments: ${detail}${note}`, "invalid-arguments")
             rejections.push(rejection)
             // A rejected call never reaches onToolEnd; count it as a failed call (a name the turn never offered is "unknown").
             turnTally.rejected(entry.call.name)
             options?.toolBoundaryObserver?.({
               name: entry.call.name,
-              reason: callableToolNames.has(entry.call.name) ? "invalid_arguments" : "profile_excluded",
+              reason: advertised ? "invalid_arguments" : "profile_excluded",
               globallyResolvable: typeof resolveToolDefinition(entry.call.name)?.handler === "function",
               invoked: false,
               sideEffect: false,
@@ -3236,9 +3260,11 @@ async function runCountedTurn(
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: resumeWork });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, resumeWork);
             } else {
-              const delivered = checkBackFiled ? `(delivered; check-back ${checkBackFiled.name} filed for ${checkBackFiled.at})` : "(delivered)";
-              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: delivered });
-              providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
+              // A2A only writes its HTTP reply after this turn returns. Settling isn't a delivery receipt.
+              const status = channel === "a2a" ? "reply prepared; delivery unconfirmed" : "delivered"
+              const ack = checkBackFiled ? `(${status}; check-back ${checkBackFiled.name} filed for ${checkBackFiled.at})` : `(${status})`;
+              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: ack });
+              providerRuntime.appendToolOutput(result.toolCalls[0].id, ack);
               outcome = intent === "blocked" ? "blocked" : "settled";
               done = true;
             }
@@ -3914,22 +3940,23 @@ async function runCountedTurn(
     providerRuntime.resetTurnState(messages)
   }
   options?.captureGeneratedMessages?.(structuredClone(generatedMessages));
-  if (servedByProvider && !terminalError) {
+  if (servedAt !== undefined && !terminalError) {
     const chain = fallbackChain.length > 0 ? fallbackChain : [{ provider: providerRuntime.id, model: providerRuntime.model }];
     try {
-      noteProviderServed({
+      await noteProviderServed({
         agentName: owner?.agentName ?? getAgentName(),
-        agentRoot: owner?.agentRoot ?? getAgentRoot(),
+        agentRoot: fallbackRoot(),
         lane: providerLaneForFacing(facing),
         chain,
         index: fallbackChain.length > 0 ? chainIndex : 0,
+        now: servedAt,
       });
     /* v8 ignore next 3 -- defensive: attribution must never fail a turn that already answered @preserve */
     } catch {
       // The answer stands; attribution is best effort.
     }
   } else if (terminalErrorClassification && fallbackChain.length > 0 && fallsBackOn(terminalErrorClassification)) {
-    noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: owner?.agentRoot ?? getAgentRoot(), chain: fallbackChain });
+    await noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: fallbackRoot(), chain: fallbackChain });
   }
   emitNervesEvent({
     event: "engine.turn_end",

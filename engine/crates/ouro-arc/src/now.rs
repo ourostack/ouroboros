@@ -12,6 +12,10 @@ use serde_json::Value;
 pub enum MomentKind {
     /// A message delivered to the session's chat.
     Sent,
+    /// A send the caller was told may already have reached this chat.
+    Unconfirmed,
+    /// A send first reported as unconfirmed that turned out to have reached nobody.
+    NotSent,
     /// A message that arrived in the session.
     Received,
     /// The session's turn ended on a decision to say nothing.
@@ -96,23 +100,30 @@ pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
 /// [`UNIFIED_THREAD_TRANSPORTS`] as JSON.
 const MOMENTS_SQL: &str = "\
 WITH moments AS (
-  SELECT j.action AS kind, j.idempotency_key AS key,
+  SELECT CASE j.status WHEN 'unknown' THEN 'unconfirmed' WHEN 'cleared' THEN 'not_sent' ELSE j.action END AS kind, j.idempotency_key AS key,
          CAST(json_extract(j.receipt, '$.external_message_id') AS TEXT) AS message_id,
          json_extract(j.receipt, '$.session') AS named,
          json_extract(p.payload, '$.transport') AS transport,
          json_extract(p.payload, '$.conversation_id') AS conv,
          json_extract(p.payload, '$.thread_id') AS thread,
          NULL AS sender,
-         CASE WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
+         CASE WHEN check_note.key IS NOT NULL THEN
+              iif(j.status = 'unknown', json_extract(check_note.body, '$.detail') || char(10), '') ||
+              coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
+                        FROM json_each(p.payload, '$.attachments') a) || char(10), '') ||
+              coalesce(json_extract(p.payload, '$.text'), '')
+              WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'steer-read:' || j.idempotency_key)
               THEN '[guidance for a refused turn]'
               ELSE coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
                   json_extract(j.receipt, '$.text')) END AS text,
          json_array_length(p.payload, '$.attachments') AS files,
-         coalesce(j.resolved_at_ms, j.attempted_at_ms) AS at
+         iif(check_note.key IS NULL, coalesce(j.resolved_at_ms, j.attempted_at_ms), j.attempted_at_ms) AS at
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
-  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6) AND j.status = 'receipt'
-    AND coalesce(j.resolved_at_ms, j.attempted_at_ms) BETWEEN ?2 AND ?4
+  LEFT JOIN runtime_blobs check_note ON check_note.key = 'send-check:' || j.idempotency_key
+  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6)
+    AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
+    AND at BETWEEN ?2 AND ?4
   UNION ALL
   SELECT 'received', idempotency_key,
          CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT),
@@ -193,6 +204,18 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
 ORDER BY seq DESC LIMIT 1";
 
 impl ArcStore {
+    /// Sends originally reported as uncertain, including any later verdict.
+    /// The same journal key, chat and time survive that change of verdict.
+    pub fn checked_sends(&self, session: &str) -> Result<Vec<Moment>> {
+        self.moments(
+            &Span { session: Some(session), ..Span::default() },
+            "SELECT * FROM spanned WHERE key IN
+             (SELECT substr(key, length('send-check:') + 1) FROM runtime_blobs WHERE key GLOB 'send-check:*')
+             ORDER BY at DESC, key DESC LIMIT ?7",
+            &-1,
+        )
+    }
+
     /// What `span` covers, newest first.
     pub fn timeline(&self, span: &Span<'_>) -> Result<Vec<Moment>> {
         // SQLite reads a negative limit as none.
@@ -283,6 +306,8 @@ impl ArcStore {
                     "received" => MomentKind::Received,
                     "rest" => MomentKind::Rested,
                     "steer" => MomentKind::Steered,
+                    "unconfirmed" => MomentKind::Unconfirmed,
+                    "not_sent" => MomentKind::NotSent,
                     _ => MomentKind::Sent,
                 },
                 key: r.get(1)?,

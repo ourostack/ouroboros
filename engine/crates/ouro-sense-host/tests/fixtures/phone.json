@@ -4,6 +4,7 @@
     {"file": "IMG_0524.mov", "mime": "video/quicktime", "expect": ["picture", "heard"], "why": "iPhone video, QuickTime HEVC"},
     {"file": "IMG_0525.heic", "mime": "image/heic", "expect": ["picture"], "why": "iPhone photo"},
     {"file": "IMG_0526.HEIC", "mime": "image/heic", "expect": ["picture"], "why": "Live Photo still"},
+    {"file": "portrait-in-tiles.heic", "mime": "image/heic", "expect": ["picture"], "why": "iPhone photo at full size, which the phone stores in tiles"},
     {"file": "IMG_0526.MOV", "mime": "video/quicktime", "expect": ["picture", "heard"], "why": "Live Photo motion, when a sense passes it on"},
     {"file": "RPReplay_Final1766275200.MP4", "mime": "video/mp4", "expect": ["picture", "heard"], "why": "screen recording"},
     {"file": "IMG_0527.JPG", "mime": "image/jpeg", "expect": ["picture"], "why": "photo saved as JPEG"},

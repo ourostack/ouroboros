@@ -17,6 +17,7 @@ use crate::realtime::{Readback, append_audio_frame, session_update, speak_frame}
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ouro_sense_sdk::polled::PolledStream;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{RpcError, code, now_ms};
 use ouro_voice_sense::control::dtmf_mulaw;
@@ -601,15 +602,15 @@ fn caller_id(cfg: &BridgeConfig, answer_url: &str) -> Result<String, RpcError> {
 
 /// The model socket: plain for a local `ws://` peer, TLS for the real ones.
 pub(crate) enum ModelStream {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Plain(PolledStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, PolledStream>>),
 }
 
 impl ModelStream {
     fn tcp(&self) -> &TcpStream {
         match self {
-            ModelStream::Plain(s) => s,
-            ModelStream::Tls(s) => s.get_ref(),
+            ModelStream::Plain(s) => s.get_ref(),
+            ModelStream::Tls(s) => s.get_ref().get_ref(),
         }
     }
 }
@@ -667,7 +668,7 @@ fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, CredentialProblem> {
     let stream = if url.scheme() == "wss" {
         ModelStream::Tls(Box::new(tls(&host, tcp)?))
     } else {
-        ModelStream::Plain(tcp)
+        ModelStream::Plain(PolledStream::new(tcp))
     };
     let mut request = url_text
         .into_client_request()
@@ -697,7 +698,7 @@ fn open_session(cfg: &BridgeConfig) -> Result<ModelSocket, CredentialProblem> {
 fn tls(
     host: &str,
     tcp: TcpStream,
-) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, PolledStream>, String> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -714,7 +715,7 @@ fn tls(
         .map_err(|e| format!("bad TLS server name {host}: {e}"))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), name)
         .map_err(|e| format!("TLS setup failed: {e}"))?;
-    Ok(rustls::StreamOwned::new(conn, tcp))
+    Ok(rustls::StreamOwned::new(conn, PolledStream::new(tcp)))
 }
 
 /// How one stretch of pumping the model socket ended.
@@ -869,14 +870,13 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
             ) else {
                 return;
             };
-            let audible = {
-                let replies = lock(&leg.replies);
-                replies
-                    .by_model_id
-                    .get(model_id)
-                    .is_some_and(|reply| !replies.cancelled.contains(&reply.id))
-            };
-            if audible {
+            // Held while it plays, so a cancel's `clear` always follows the audio it flushes.
+            let replies = lock(&leg.replies);
+            if replies
+                .by_model_id
+                .get(model_id)
+                .is_some_and(|reply| !replies.cancelled.contains(&reply.id))
+            {
                 let _ = leg.play(&delta);
             }
         }

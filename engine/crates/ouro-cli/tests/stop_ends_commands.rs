@@ -412,6 +412,7 @@ fn delayed_recovery(lose_observer: bool) {
         .unwrap();
     store.begin_turn("held", 3, 1).unwrap();
     let daemon = Runtime::open(&root).unwrap();
+    daemon.capture_test_telemetry();
     let attempt = || store.turn_attempt("held").unwrap().unwrap();
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     assert_eq!(attempt().attempts, 1);

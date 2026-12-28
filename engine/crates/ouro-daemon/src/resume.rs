@@ -188,6 +188,20 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+/// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
+/// holds until the turn goes on.
+pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
+    let mut history = history.to_vec();
+    let calls = |m: &Message| m.tool_uses().iter().any(|c| c.0 == waiting.tool_call.id);
+    let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+    if let Some(at) = history.iter().rposition(calls)
+        && !(history[at + 1..].iter()).any(|m| m.content.iter().any(result))
+    {
+        history.insert(at + 1, Message::user(waiting.completed.clone()));
+    }
+    history
+}
+
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
@@ -204,6 +218,23 @@ pub(crate) enum Found {
     Approval(Box<ApprovalCheckpoint>),
     /// Steps from `start` on. `ask` is the message that has the agent go on from them.
     Steps { start: usize, ask: String },
+}
+
+/// What turn `key` was handed that the host still leaves to it, as it read it.
+fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let mut left = Vec::new();
+    for joined in store.joined_to(key)? {
+        if let Some(payload) = store.find_payload(sql, &[&joined])? {
+            let text = &payload["params"]["content_blocks"][0]["text"];
+            left.extend(
+                text.as_str()
+                    .filter(|t| relay::holds_handed(t))
+                    .map(str::to_string),
+            );
+        }
+    }
+    Ok(left)
 }
 
 /// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
@@ -261,13 +292,21 @@ pub(crate) fn find(
         return Ok(Found::Reply(reply));
     }
     let mut ask = String::from(GO_ON);
-    let holds = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if relay::holds_handed(text));
-    let steps = &history[start..end];
-    let read = steps.iter().rposition(|m| m.content.iter().any(holds));
-    let here = |d: &Delivered| {
-        (req.reply_to.as_ref()).is_some_and(|to| d.is_to(&to.sense, &to.conversation_id))
-    };
-    if read.is_some_and(|at| !deliveries(&steps[at..]).iter().any(here)) {
+    // The host left the turn what it was handed before it last wrote, and settles the rest itself.
+    // Ask what it did: a turn can write in ways its history doesn't show going out.
+    let texts = history[start..end]
+        .iter()
+        .rev()
+        .flat_map(|m| m.content.iter().rev());
+    let mut handed = texts.filter_map(|b| match b {
+        ContentBlock::Text { text, .. } if relay::holds_handed(text) => Some(text),
+        _ => None,
+    });
+    if let Some(last) = handed.next()
+        && !left_with(store, key)?
+            .iter()
+            .any(|kept| last.contains(kept))
+    {
         ask = format!("{ask}\n\n{}", relay::SEEN_TO);
     }
     // Other turns ran in this conversation since: say which message this is about.
@@ -380,6 +419,60 @@ mod tests {
         );
     }
 
+    /// What it wrote before a tool call goes out on some chats and not on others, and its history
+    /// looks the same: only the host knows whether the line still waits for it.
+    #[test]
+    fn a_retry_leaves_out_a_handed_line_only_when_the_host_did_not_leave_it_to_the_turn() {
+        let (_dir, store) = store();
+        let handed = |key: &str, text| {
+            let line = relay::Handed {
+                from: "cli",
+                text,
+                in_reply_to: None,
+                key,
+            };
+            let framed = line.framed();
+            let payload = json!({"params": {"content_blocks": [{"type": "text", "text": framed}]}});
+            let event = ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+            framed
+        };
+        let (train, gate) = (
+            handed("train", "Your train is at 9"),
+            handed("gate", "It's gate 4"),
+        );
+        let history = |last: &[&str]| {
+            let mut history = vec![
+                opening("book it", "k"),
+                Message::user_text(&train),
+                Message::assistant(vec![
+                    ContentBlock::text("Let me check."),
+                    ContentBlock::tool_use("t1", "lookup", json!({})),
+                ]),
+                Message::user(vec![ContentBlock::tool_result("t1", "ok", false)]),
+            ];
+            history.extend(last.iter().map(|text| Message::user_text(*text)));
+            history
+        };
+        let told = |last: &[&str]| match found(&store, &mut history(last)) {
+            Found::Steps { ask, .. } => ask.contains(relay::SEEN_TO),
+            _ => panic!("the turn goes on from its steps"),
+        };
+        assert!(told(&[]), "it has gone out as written");
+        store.join_turn("k", "train", 2).unwrap();
+        assert!(!told(&[]), "the host waits for this turn to say it");
+        assert!(told(&[&gate]), "one read since it last wrote");
+        store.join_turn("k", "gate", 3).unwrap();
+        assert!(!told(&[&gate]));
+        store.leave_turn("k", "train").unwrap();
+        store.leave_turn("k", "gate").unwrap();
+        assert!(told(&[&gate]));
+    }
+
     #[test]
     fn a_message_that_went_out_before_the_cut_counts_as_sent_and_any_other_is_unknown() {
         let (_dir, store) = store();
@@ -400,7 +493,11 @@ mod tests {
             )
             .unwrap();
         store
-            .record_receipt(&to, &json!({"external_message_id": "m9"}), 2)
+            .record_receipt(
+                &to,
+                &json!({"external_message_id": "m9", "delivered_at": 1}),
+                2,
+            )
             .unwrap();
         // The same fallback call id with other words, or in a call that isn't valid, is not it.
         for (input, sent) in [(send, true), (reply, false), (json!({}), false)] {
@@ -412,7 +509,12 @@ mod tests {
                 found(&store, &mut history),
                 Found::Steps { start: 0, .. }
             ));
-            assert_eq!(delivered(&history, "k").len(), usize::from(sent));
+            let went = delivered(&history, "k");
+            assert_eq!(went.len(), usize::from(sent));
+            if sent {
+                let first = (went[0].text.as_str(), went[0].at_ms);
+                assert_eq!(first, ("On my way", Some(1)), "as first sent");
+            }
             let result = serde_json::to_string(&history[2].content[0]).unwrap();
             assert_eq!(result.contains("m9"), sent, "{result}");
             assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");

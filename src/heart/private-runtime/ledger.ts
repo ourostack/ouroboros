@@ -73,6 +73,11 @@ export function privateTurnLedgerPath(agent: string, deps: PrivateTurnPolicyDeps
   return path.join(deps.bundlesRoot ?? getAgentBundlesRoot(), `${agent}.ouro`, "state", DEFAULT_LEDGER_DIR, DEFAULT_LEDGER_FILE)
 }
 
+export function privateTurnExecutionPath(ledgerPath: string, receiptId: string): string {
+  const safeReceiptId = receiptId.replace(/[^A-Za-z0-9_.-]/g, "_")
+  return path.join(path.dirname(ledgerPath), "executions", `${safeReceiptId}.json`)
+}
+
 function readRows(ledgerPath: string): PrivateTurnDecision[] {
   if (!fs.existsSync(ledgerPath)) return []
   const raw = fs.readFileSync(ledgerPath, "utf-8").trim()

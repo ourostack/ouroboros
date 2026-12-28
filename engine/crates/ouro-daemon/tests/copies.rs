@@ -13,8 +13,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
-    report_at,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
+    report_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -598,6 +598,22 @@ fn copies_started_together_run_each_habit_and_task_once() {
 }
 
 #[test]
+fn one_live_copy_is_first_to_do_what_all_of_them_share() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let turn = |copy: &Copy| copy.copies.turn("mcp-updates");
+    let first = |copy: &Copy| turn(copy) == Turn::First;
+    assert_eq!((turn(&a), turn(&b)), (Turn::Unsure, Turn::Unsure));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    assert_ne!(first(&a), first(&b));
+    assert!([turn(&a), turn(&b)].contains(&Turn::Later));
+    let (gone, left) = if first(&a) { (a, b) } else { (b, a) };
+    drop(gone);
+    w.pass(5 * MINUTE, &[&left]);
+    assert!(first(&left), "the other may still come back");
+}
+
+#[test]
 fn a_copy_that_dies_loses_nothing_and_repeats_nothing_when_it_returns() {
     for (dies, stays) in [("mini", "studio"), ("studio", "mini")] {
         let w = World::new();
@@ -692,9 +708,13 @@ fn refused_in_a_run(w: &World, a: &Copy, b: &Copy) {
 }
 
 fn bins(copy: &Copy) -> Option<ouro_arc::TurnStatus> {
+    Some(bins_turn(copy)?.status)
+}
+
+fn bins_turn(copy: &Copy) -> Option<ouro_arc::TurnAttempt> {
     let turns = copy.store.recent_turns(0, 50).unwrap();
     let turn = turns.iter().find(|t| t.key.starts_with("scheduled:bins"))?;
-    Some(copy.store.turn_attempt(&turn.key).unwrap()?.status)
+    copy.store.turn_attempt(&turn.key).unwrap()
 }
 
 #[test]
@@ -751,9 +771,16 @@ fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy(
     });
     assert!(ticking.errors.is_empty(), "{:?}", ticking.errors);
     assert_eq!(ticking.skipped_session_busy, 1, "it gave way");
+    // Its own asks don't tell: each refused minute adds one, and a reload gives it another model.
+    let tries = bins_turn(&a).unwrap().attempts;
     a.model.refused.store(false, SeqCst);
     w.pass(5 * MINUTE, &[&a, &b]);
-    assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
+    assert_eq!(
+        bins_turn(&a).unwrap().attempts,
+        tries,
+        "it isn't started again"
+    );
+    assert_eq!(b.asked("remember bins"), 1);
 }
 
 #[test]
@@ -1462,13 +1489,16 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
 
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
-    let w = World::new();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let mut w = World::new();
+    // Git dates the note that can't be read, so this clock starts at the real time too.
+    w.clock = Arc::new(ManualClock::new(now));
     std::fs::remove_file(w.root("studio").join("state/copies.key")).unwrap();
     // A remote may refuse commits from any other address than the bundle's own.
     git(&w.root("mini"), &["config", "user.email", "twin@work"]);
     git(&w.root("studio"), &["config", "user.email", "twin@work"]);
     let (a, b) = (w.start("mini"), w.start("studio"));
-    a.remind("bins", T0 + 60 * MINUTE);
+    a.remind("bins", now + 60 * MINUTE);
     a.hear(w.message("one"));
     w.pass(2 * MINUTE, &[&a, &b]);
     let out = Command::new("git")
@@ -1483,13 +1513,19 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     for private in ["15550199", "bins", "imessage", "mini"] {
         assert!(!said.contains(private), "{private}");
     }
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-    let seen = report(&w.root("mini"), now);
+    let seen = report(&w.root("mini"), w.clock.now_ms());
     let seen = seen.as_array().unwrap();
     assert!(
         seen.iter()
             .any(|c| c["machine"] == "studio" && c["unreadable"] == true)
     );
+
+    // A copy that can't be read is still another copy, and so may one be that can't be looked for.
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let turn = |copies, bundle: &Path| turn_of(copies, bundle, "mcp-updates");
+    assert_eq!(turn(Some(&*a.copies), &w.root("mini")), Turn::First);
+    assert_eq!(turn(None, &w.root("mini")), Turn::First);
+    assert_eq!(turn(None, w.dir.path()), Turn::Alone, "not synced");
 }
 
 /// How many notes `machine`'s own repository of them holds.
@@ -1845,6 +1881,8 @@ fn a_recurring_task_cut_off_long_ago_waits_for_its_next_time() {
 fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
+    a.daemon.capture_test_telemetry();
+    b.daemon.capture_test_telemetry();
     w.pass(3 * MINUTE, &[&a, &b]);
     let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
     for times in 1..=2 {
@@ -4056,6 +4094,19 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         let as_it_is = (watching.clone(), mini.clone(), json!(false));
         assert_eq!(listed(copy, &kept), as_it_is, "{}", copy.machine);
     }
+    tool_on(&first, "tune_watch", json!({"id":kept, "status":"paused"})).unwrap();
+    w.pass(MINUTE, &up);
+    assert_eq!(
+        listed(&second, &kept),
+        (json!("paused"), mini.clone(), json!(false))
+    );
+    let refused = tool_on(
+        &second,
+        "tune_watch",
+        json!({"id":kept, "status":"watching"}),
+    )
+    .unwrap_err();
+    assert!(refused.contains("Run tune_watch there"), "{refused}");
     let cancel = |copy: &Copy, id: &str| {
         let (daemon, id) = (Arc::clone(&copy.daemon), id.to_string());
         std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &json!({"id": id})))
@@ -4210,11 +4261,19 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
     // It is listed by what it is for.
     let watch = json!({"command": "sleep 600", "wake_on": "exit", "prompt": "The film is cut."});
     let made = tool_on(&first, "shell", watch).unwrap();
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id":made["watch_id"], "status":"paused"}),
+    )
+    .unwrap();
     w.pass(MINUTE, &up);
     let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
     let listed_as = list["scheduled_tasks"].as_array().unwrap().iter();
     let mut listed_as = listed_as.filter(|t| t["id"] == made["watch_id"]);
-    assert_eq!(listed_as.next().unwrap()["title"], "The film is cut.");
+    let task = listed_as.next().unwrap();
+    assert_eq!(task["title"], "The film is cut.");
+    assert_eq!(task["status"], "paused");
     cancelled_on(&w, &up, &second, made["watch_id"].as_str().unwrap()).unwrap();
 
     // An ordinary task has no job to speak of, and its machine is named whether or not a note

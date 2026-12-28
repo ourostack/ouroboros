@@ -187,6 +187,17 @@ async function evaluatePolicy(
     }
   }
   if (
+    request.triggerSource === "self-update"
+    && request.origin === "daemon.private.wake"
+    && hasNonEmptyOriginRef(originRefs, "update-wait")
+    && hasOriginRef(originRefs, "cli-command", "ouro self-update")
+  ) {
+    return {
+      result: "allow",
+      reason: "an unattended update needs attention",
+    }
+  }
+  if (
     request.triggerSource === "operator-cli"
     && hasOriginRef(originRefs, "cli-command", "ouro msg")
     && hasNonEmptyOriginRef(originRefs, "daemon-receipt")

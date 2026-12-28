@@ -1,0 +1,1 @@
+An ouro-v2 agent on Linux now sees an iPhone photo (HEIC) whole and the right way up, with ffmpeg 7.1 or later. Before, it was shown one corner of the photo, or nothing. When ffmpeg can't put the photo together, or finds it cut short or damaged, the agent is told that there is no picture and why.

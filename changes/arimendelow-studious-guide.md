@@ -1,0 +1,1 @@
+Your agent's senses and one-off runs now share provider cooldowns and owner notices across restarts. You hear once when a backup takes over, and separately if nothing can answer, instead of hearing the same warning from every process.

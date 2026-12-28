@@ -620,6 +620,68 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_waits_for_the_report_and_the_one_matching_pull_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let arc = ArcStore::open_bundle(root).unwrap();
+        for (slug, repos, step) in [
+            (
+                "report",
+                "  - name: a/tool",
+                "#1422 once a real report arrives from a build with #1423",
+            ),
+            (
+                "merge",
+                "  - name: a/app\n  - name: a/requests",
+                "When #1447 merges",
+            ),
+        ] {
+            let card = root.join("desk/work").join(slug);
+            std::fs::create_dir_all(&card).unwrap();
+            std::fs::write(
+                card.join("task.md"),
+                format!("---\nstatus: processing\nrepos:\n{repos}\n---\n**Next step:** {step}\n"),
+            )
+            .unwrap();
+        }
+        let merge = ouro_arc::parse_iso8601_utc_ms("2026-12-27T04:02:00Z").unwrap();
+        let beat = |now| {
+            let merged = |number: u64, at: &str| {
+                serde_json::json!({
+                    "number": number, "state": "closed", "pull_request": {"merged_at": at}
+                })
+                .to_string()
+            };
+            let github = |path: &str| match path {
+                "repos/a/tool/issues/1423" => Ok(merged(1423, "2026-12-26T08:00:00Z")),
+                "repos/a/app/issues/1447" if now >= merge => {
+                    Ok(merged(1447, "2026-12-27T04:02:00Z"))
+                }
+                "repos/a/app/issues/1447" => Ok(r#"{"number":1447,"state":"open"}"#.into()),
+                "repos/a/requests/issues/1447" => Err("gh: Not Found (HTTP 404)".into()),
+                "repos/a/requests/issues?state=all&per_page=1" => Ok("[]".into()),
+                other => Err(format!("unexpected request: {other}")),
+            };
+            let past = || notes::past(&arc, root, now, &github);
+            sense(&arc, root, &[], "habit:heartbeat", None, None, &past, now)
+        };
+        for now in [merge - 2, merge - 1] {
+            let body = beat(now);
+            assert!(body.starts_with("body: steady — call rest"), "{body}");
+        }
+        let body = beat(merge);
+        assert!(body.contains("1 note(s) to settle"), "{body}");
+        assert!(
+            body.contains("card work/merge: \"When #1447\", but a/app#1447 merged"),
+            "{body}"
+        );
+        assert_eq!(
+            beat(merge + 1),
+            "body: steady — notes still to settle: card work/merge"
+        );
+    }
+
+    #[test]
     fn a_note_past_its_time_is_told_once_to_the_heartbeat_then_only_named_while_it_stands() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();

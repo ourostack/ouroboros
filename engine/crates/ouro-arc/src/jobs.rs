@@ -310,6 +310,8 @@ pub const KIND_JOB_MONITORS: &str = "job_monitors";
 /// Status of a scheduled task that waits for its job monitor to fire. Only `active` tasks are
 /// claimed, so a daemon that doesn't know monitors leaves it alone.
 pub const TASK_WATCHING: &str = "watching";
+/// A watch held by request, including any wake already in the queue.
+pub const TASK_PAUSED: &str = "paused";
 
 /// What wakes the agent from a monitored background job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -327,6 +329,13 @@ pub enum WakeOn {
 /// `tailscale ...`), which event monitors read as a line monitor reads its job's output.
 pub fn events_log_path(bundle_root: &std::path::Path) -> std::path::PathBuf {
     bundle_root.join("state").join("events").join("events.log")
+}
+
+/// A watch can be waiting, due, or between a turn ending and its wake being settled.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WatchPosition {
+    pub status: String,
+    pub next_run_ms: Option<u64>,
 }
 
 /// A background job the daemon watches with no model turn, waking the agent through a scheduled
@@ -363,6 +372,11 @@ pub struct JobMonitor {
     /// The wake whose turn is queued or running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<MonitorWake>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_from: Option<WatchPosition>,
+    /// Drain the previous job's log before starting a fresh command on resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_job: bool,
     /// True once the monitor has nothing left to do.
     #[serde(default)]
     pub done: bool,

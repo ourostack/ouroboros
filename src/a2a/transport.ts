@@ -1,29 +1,6 @@
 import type { A2ATransport, A2AMessage as FriendsA2AMessage } from "@ouro.bot/friends/a2a-client"
 import { emitNervesEvent } from "../nerves/runtime"
-import { A2AHttpStatusError, A2ARpcError, postA2AMessageEnvelope } from "./client"
-
-/** Failures that prove the request never reached the peer's agent. */
-const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"])
-
-function causeCodes(error: Error): string[] {
-  const cause = error.cause as { code?: unknown; errors?: Array<{ code?: unknown }> } | undefined
-  const codes = [cause?.code, ...(cause?.errors ?? []).map((inner) => inner.code)]
-  return codes.filter((code): code is string => typeof code === "string")
-}
-
-/** Gateway answers that can come after the request reached the agent: a bad gateway after the agent failed mid-turn,
- * a gateway timeout, and Cloudflare's origin errors and timeouts. */
-const MAY_HAVE_ARRIVED_STATUSES = new Set([502, 504, 520, 521, 522, 523, 524])
-
-/** True when the direct attempt certainly did not reach the agent: a refused or unroutable connection, or a reply from
- * something other than the agent (a tunnel or proxy page, except a gateway answer that can follow a delivery). */
-function certainlyNotArrived(error: unknown): boolean {
-  if (error instanceof A2AHttpStatusError) return !MAY_HAVE_ARRIVED_STATUSES.has(error.status)
-  /* v8 ignore next -- fetch only throws Error instances @preserve */
-  if (!(error instanceof Error)) return false
-  const codes = causeCodes(error)
-  return codes.length > 0 && codes.every((code) => NOT_SENT_CODES.has(code))
-}
+import { A2ARpcError, certainlyNotArrived, postA2AMessageEnvelope } from "./client"
 
 /** The dependency seams for the harness A2A transport. */
 export interface MakeA2ATransportInput {

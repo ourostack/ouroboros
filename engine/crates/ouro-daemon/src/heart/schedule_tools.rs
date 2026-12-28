@@ -1,16 +1,16 @@
 //! Agent tools for scheduling durable one-shot reminders and recurring autonomous tasks,
-//! inspecting synced habits, cancelling scheduled tasks, and manually
+//! inspecting synced habits, pausing and resuming watches, cancelling scheduled tasks, and manually
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
-use crate::heart::scheduler::{resolve_habit_trust, will_run_as_guest};
+use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
-    extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
-    sync_bundle_habits_dir,
+    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
+    ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
+    parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -88,6 +88,7 @@ pub struct ScheduleTools {
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
     copies: CopiesSlot,
+    jobs: Option<Arc<ouro_hands::JobManager>>,
 }
 
 /// `fields` without those that say nothing.
@@ -117,7 +118,13 @@ impl ScheduleTools {
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
             copies: CopiesSlot::default(),
+            jobs: None,
         }
+    }
+
+    pub(crate) fn with_jobs(mut self, jobs: Arc<ouro_hands::JobManager>) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     /// Reaches the watches the agent's other machines keep.
@@ -194,6 +201,7 @@ impl ScheduleTools {
             "machine": machine,
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
+                "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
                 "command": (m.wake_on != WakeOn::Event).then(|| self.brief(&m.command)),
                 "pattern": m.pattern.as_deref().map(|p| self.brief(p)),
                 "wakes_left": m.max_wakes.saturating_sub(m.wakes),
@@ -414,7 +422,7 @@ impl ScheduleTools {
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
-        for task in all_tasks {
+        for mut task in all_tasks {
             if asked.is_some_and(|id| id != task.id) {
                 continue;
             }
@@ -424,29 +432,48 @@ impl ScheduleTools {
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
             let theirs = kept_by.map(|by| {
-                self.copies.get().map_or((by.clone(), None), |copies| {
-                    let watch = copies.watch(&by, &task.id, task.created_at_ms);
-                    (watch.on, watch.runs)
-                })
+                self.copies
+                    .get()
+                    .map_or((by.clone(), None, false), |copies| {
+                        let watch = copies.watch(&by, &task.id, task.created_at_ms);
+                        (watch.on, watch.runs, watch.paused)
+                    })
             });
             // Between two wakes a watch's task has ended and the watch goes on.
             let last = |m: &JobMonitor| m.done || m.wake.as_ref().is_some_and(|w| w.last);
             let over = task.status == "cancelled"
-                || !matches!(task.status.as_str(), "active" | "running" | "watching")
-                    && monitor.as_ref().is_some_and(last);
+                || !matches!(
+                    task.status.as_str(),
+                    "active" | "running" | TASK_WATCHING | TASK_PAUSED
+                ) && monitor.as_ref().is_some_and(last);
             let status = match &theirs {
                 // One cancelled here may still run there: an older build didn't pass it on.
-                Some((_, Some(true))) => "watching",
+                Some((_, Some(true), true)) => TASK_PAUSED,
+                Some((_, Some(true), false)) => TASK_WATCHING,
                 Some(_) if over => task.status.as_str(),
-                Some((_, None)) => "unknown",
-                Some((_, Some(false))) => "ended",
+                Some((_, None, _)) => "unknown",
+                Some((_, Some(false), _)) => "ended",
+                None if !over
+                    && monitor.is_some()
+                    && !task.enabled
+                    && task.status != TASK_PAUSED =>
+                {
+                    TASK_WATCHING
+                }
                 None => task.status.as_str(),
             };
+            if matches!(status, TASK_PAUSED | TASK_WATCHING) {
+                task.enabled = status == TASK_WATCHING;
+                task.next_run_ms = None;
+            }
             let machine = theirs.as_ref().map_or_else(
                 || task.machine_id.as_deref().map(machine),
-                |(on, _)| Some(machine(on)),
+                |(on, ..)| Some(machine(on)),
             );
-            let is_active = matches!(status, "active" | "running" | "watching" | "unknown");
+            let is_active = matches!(
+                status,
+                "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
+            );
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
@@ -495,7 +522,7 @@ impl ScheduleTools {
                 "last_receipt": last_receipt,
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
-                    if let Some((_, runs)) = theirs {
+                    if let Some((_, runs, _)) = theirs {
                         monitor["done"] = json!(runs.map(|runs| !runs));
                     }
                     monitor
@@ -508,7 +535,7 @@ impl ScheduleTools {
             json!({
                 "id": id,
                 "title": title,
-                "status": if runs { "watching" } else { "unknown" },
+                "status": if !runs { "unknown" } else if watch.paused { TASK_PAUSED } else { TASK_WATCHING },
                 "machine": watch.on,
             })
         };
@@ -631,6 +658,107 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
+    fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        ctx.needs_friend("tune_watch")?;
+        let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
+        let pause = match text(input, "status") {
+            Some(TASK_PAUSED) => true,
+            Some(TASK_WATCHING) => false,
+            _ => return Err("set `status` to `paused` or `watching` to resume".into()),
+        };
+        let _scanning = monitors::scanning();
+        let elsewhere = |on: &str| format!("Watch `{id}` belongs to {on}. Run tune_watch there.");
+        let Some(rec) = self
+            .store
+            .get_scheduled_task(id)
+            .map_err(|e| e.to_string())?
+            .filter(|t| self.is_shown(&t.body, ctx))
+        else {
+            if !ctx.trust.is_guest()
+                && let Some(copies) = self.copies.get()
+                && let Some((_, _, watch)) =
+                    copies.watches_elsewhere().iter().find(|(w, ..)| w == id)
+            {
+                return Err(elsewhere(&watch.on));
+            }
+            return Err(format!(
+                "No watch `{id}` here. Check list_scheduled_tasks for its id and machine."
+            ));
+        };
+        let mut task = rec.body;
+        let saved = self
+            .store
+            .get_record(KIND_JOB_MONITORS, id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!("`{id}` isn't a watch. Choose a watch from list_scheduled_tasks.")
+            })?;
+        let mut watch: JobMonitor =
+            serde_json::from_value(saved.body).map_err(|e| e.to_string())?;
+        if let Some(on) = monitors::kept_by(&self.store, &task, &watch) {
+            return Err(elsewhere(&on));
+        }
+        if resolve_task_trust(&task) > ctx.trust {
+            return Err(format!(
+                "watch `{id}` runs with {} trust, more than this {}-trust turn has, so it can't be \
+                 changed from here; a turn with that trust can change it",
+                crate::format_trust(resolve_task_trust(&task)),
+                crate::format_trust(ctx.trust)
+            ));
+        }
+        let paused = task.status == TASK_PAUSED;
+        let last = watch.wake.as_ref().is_some_and(|w| w.last);
+        let over = format!("Watch `{id}` has ended. Set a new watch instead.");
+        if watch.done
+            || task.status == "cancelled"
+            || (!paused
+                && !matches!(task.status.as_str(), TASK_WATCHING | "active" | "running")
+                && (last || watch.wake.is_none()))
+        {
+            return Err(over);
+        }
+        let jobs = self
+            .jobs
+            .as_deref()
+            .ok_or("Run tune_watch in the daemon that keeps this watch.")?;
+        if pause != paused {
+            if pause {
+                monitors::pause(jobs, &mut task, &mut watch)?;
+            } else {
+                monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
+            }
+            monitors::save(
+                &self.store,
+                id,
+                saved.generation,
+                &watch,
+                Some((rec.generation, &task)),
+            )
+            .map_err(|e| {
+                format!("Watch `{id}` wasn't changed: {e}. Check list_scheduled_tasks and retry.")
+            })?;
+            if let Some(hook) = &self.on_arc_write {
+                hook();
+            }
+        }
+        let note = if pause {
+            monitors::stop_paused_job(jobs, &watch)
+                .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
+            "No wakes until you set status `watching`. The expiry stays the same."
+        } else if paused && self.clock.now_ms() >= watch.expires_at_ms {
+            "The watch expired while paused. The scheduler will settle it without restarting its command."
+        } else if watch.resume_job {
+            "The scheduler will read any remaining output and start the command afresh if needed. The script needs its own checkpoint to continue its work."
+        } else {
+            "The scheduler will continue from the saved position."
+        };
+        Ok(self.scrub(&json!({
+            "id": id, "status": if pause { TASK_PAUSED } else { TASK_WATCHING },
+            "changed": pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
+            "note": note,
+        })))
+    }
+
     fn cancel_scheduled_task(
         &self,
         call: &ToolCall,
@@ -693,6 +821,9 @@ impl ScheduleTools {
                 });
             }
         }
+        // Never wait on another machine under the scan lock. Once cancelled locally a
+        // concurrent scan must not be able to start the command again.
+        let _scanning = monitors::scanning();
         let task = self
             .store
             .cancel_scheduled_task(id)
@@ -926,7 +1057,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -937,8 +1068,21 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
+                "tune_watch",
+                "Pause or resume one watch on its own machine. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                json!({
+                    "type": "object",
+                    "required": ["id", "status"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Watch id, not the job id."},
+                        "status": {"type": "string", "enum": ["paused", "watching"], "description": "`paused` holds the watch; `watching` resumes it."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -992,6 +1136,7 @@ impl ToolExecutor for ScheduleTools {
         let result = match call.name.as_str() {
             "schedule_task" => self.schedule_task(&call.input, ctx),
             "list_scheduled_tasks" => self.list_scheduled_tasks(call, ctx, cancel),
+            "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),

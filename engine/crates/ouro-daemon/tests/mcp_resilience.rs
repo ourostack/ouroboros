@@ -436,6 +436,7 @@ fn a_turn_and_status_can_run_while_all_mcp_servers_wait_for_credentials() {
     }).to_string()).unwrap();
     let (release, gate) = mpsc::channel();
     let daemon = Daemon::open(&root).unwrap();
+    daemon.capture_test_telemetry();
     let credentials = CredentialManager::new("mock", daemon.redactor())
         .with_keychain(Arc::new(MemoryKeychain::new()))
         .with_vault(Arc::new(BlockedVault(Mutex::new(gate))));

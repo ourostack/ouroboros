@@ -2,8 +2,10 @@
 //! sheet of frames across it (and its length), an image a vision model refuses (HEIC, or too
 //! big) becomes a JPEG. The original stays where it was staged; the agent gets its path too.
 
+use crate::heif::{self, Photo};
 use crate::transcribe::run;
 use ouro_core::tools::Tools;
+use serde_json::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -74,15 +76,92 @@ impl Ffmpeg {
         } else {
             &[]
         };
-        self.jpeg(keyframes, video, &filter)
+        Ok(self.jpeg(keyframes, video, &["-vf", &filter])?.0)
     }
 
-    /// `image` as a JPEG no wider than 1600 pixels.
+    /// `image` as a JPEG no wider than 1600 pixels: the whole of it, the right way up.
     pub fn still(&self, image: &Path) -> Result<Vec<u8>, String> {
-        self.jpeg(&[], image, "scale='min(1600,iw)':-2")
+        const SCALE: &str = "scale='min(1600,iw)':-2";
+        let file = std::fs::read(image).map_err(|e| format!("the file can't be read: {e}"))?;
+        let Some(photo) = heif::photo(&file)? else {
+            return Ok(self.jpeg(&[], image, &["-vf", SCALE])?.0);
+        };
+        let mut filter = self.whole(image, &photo)?;
+        for turn in photo.turns.iter().chain([&SCALE]) {
+            filter.push_str(turn);
+            filter.push(',');
+        }
+        let filter = format!("{}[whole]", filter.trim_end_matches(','));
+        // It is turned here, so a version of ffmpeg that does so too must not turn it back.
+        let made = self.jpeg(
+            &["-noautorotate"],
+            image,
+            &["-filter_complex", &filter, "-map", "[whole]"],
+        );
+        match made? {
+            (jpeg, complaint) if complaint.is_empty() => Ok(jpeg),
+            // ffmpeg fills in what it can't read and calls that a success. It doesn't notice all
+            // damage: a few wrong bytes can pass as another picture.
+            (_, complaint) => Err(format!("part of it can't be read: {complaint}")),
+        }
     }
 
-    fn jpeg(&self, input_options: &[&str], input: &Path, filter: &str) -> Result<Vec<u8>, String> {
+    /// The start of an ffmpeg filter that gives `photo` whole, putting its tiles together.
+    fn whole(&self, image: &Path, photo: &Photo) -> Result<String, String> {
+        let is_it = |one: &&Value| one["id"] == format!("{:#x}", photo.id);
+        if !photo.in_tiles {
+            let found = self.probe(image, &["-show_entries", "stream=index,id"])?;
+            let streams = found["streams"].as_array().map_or(&[][..], Vec::as_slice);
+            // Before 7, ffmpeg numbers a lone image itself.
+            let lone = (photo.alone && streams.len() == 1).then(|| &streams[0]);
+            let stream = streams.iter().find(is_it).or(lone);
+            let index = stream.and_then(|s| s["index"].as_u64());
+            let index = index.ok_or("ffmpeg can't read how this photo is stored")?;
+            return Ok(format!("[0:{index}]"));
+        }
+        let found = self.probe(image, &["-show_stream_groups"]).map_err(|why| {
+            format!("it is stored in tiles, which takes ffmpeg 7.1 or later to put together: {why}")
+        })?;
+        let mut groups = found["stream_groups"].as_array().into_iter().flatten();
+        let grid = groups.find(is_it).map(|group| &group["components"][0]);
+        let whole = grid.and_then(|grid| {
+            let n = |of: &Value, name: &str| of[name].as_u64();
+            let tiles = grid["subcomponents"].as_array()?;
+            let (mut inputs, mut layout) = (String::new(), Vec::new());
+            for tile in tiles {
+                inputs.push_str(&format!("[0:{}]", n(tile, "stream_index")?));
+                let left = n(tile, "tile_horizontal_offset")?;
+                layout.push(format!("{left}_{}", n(tile, "tile_vertical_offset")?));
+            }
+            if tiles.len() > 1 {
+                let (count, layout) = (tiles.len(), layout.join("|"));
+                inputs.push_str(&format!("xstack=inputs={count}:layout={layout},"));
+            }
+            let (width, height) = (n(grid, "width")?, n(grid, "height")?);
+            let (x, y) = (n(grid, "horizontal_offset")?, n(grid, "vertical_offset")?);
+            Some(format!("{inputs}crop={width}:{height}:{x}:{y},"))
+        });
+        whole.ok_or_else(|| "ffmpeg can't put the tiles it is stored in together".into())
+    }
+
+    /// What ffprobe says about `file` when asked for `what`.
+    fn probe(&self, file: &Path, what: &[&str]) -> Result<Value, String> {
+        let work = scratch()?;
+        let mut args = os(&SAFE_INPUT);
+        args.extend(os(&["-v", "error", "-of", "json"]));
+        args.extend(os(what));
+        args.push(file.into());
+        let out = run(&self.ffprobe, &args, self.timeout, work.path()).map_err(|f| f.0)?;
+        serde_json::from_str(&out).map_err(|e| format!("ffprobe's answer can't be read: {e}"))
+    }
+
+    /// The JPEG ffmpeg makes of `input`, and the last fault it found in the picture, or "".
+    fn jpeg(
+        &self,
+        input_options: &[&str],
+        input: &Path,
+        filter: &[&str],
+    ) -> Result<(Vec<u8>, String), String> {
         let work = scratch()?;
         let out = work.path().join("picture.jpg");
         let mut args = os(&["-nostdin", "-y", "-loglevel", "error"]);
@@ -90,18 +169,23 @@ impl Ffmpeg {
         args.extend(os(input_options));
         args.push("-i".into());
         args.push(input.into());
-        args.extend(os(&["-vf", filter, "-frames:v", "1", "-q:v", "5"]));
+        args.extend(os(filter));
+        args.extend(os(&["-frames:v", "1", "-q:v", "5"]));
         args.push(out.clone().into());
         run(&self.ffmpeg, &args, self.timeout, work.path()).map_err(|f| f.0)?;
+        let told = std::fs::read_to_string(work.path().join("stderr")).unwrap_or_default();
+        // Exif that ffmpeg can't read takes nothing from the picture.
+        let of_the_picture = |l: &&str| !l.trim().is_empty() && !l.to_lowercase().contains("exif");
+        let complaint = told.lines().rfind(of_the_picture);
         match std::fs::read(&out) {
-            Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+            Ok(bytes) if !bytes.is_empty() => Ok((bytes, complaint.unwrap_or_default().into())),
             _ => Err("ffmpeg wrote no picture".into()),
         }
     }
 }
 
-/// `image` as a JPEG no bigger than 1600 pixels a side, made by macOS itself. ffmpeg would show
-/// one corner of an iPhone's photo: HEIC stores it in tiles, and ffmpeg 8 takes the first.
+/// `image` as a JPEG no bigger than 1600 pixels a side, made by macOS itself, so a Mac
+/// needs no ffmpeg to see a photo.
 pub fn still_on_mac(image: &Path) -> Result<Vec<u8>, String> {
     let work = scratch()?;
     let out = work.path().join("picture.jpg");

@@ -40,9 +40,12 @@ use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, r
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
+use ouro_sense_host::relay;
+use ouro_sense_host::runner::ReplyTo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, TryLockError};
@@ -149,7 +152,7 @@ pub fn recorded_text(via: &str, text: &str) -> String {
 }
 
 /// The words a turn reads for a note, as its history keeps them.
-fn note_text(from: &str, at_ms: u64, guidance: &str) -> String {
+pub(crate) fn note_text(from: &str, at_ms: u64, guidance: &str) -> String {
     let at = crate::format_utc_iso8601(at_ms);
     neutralize_turn_context_tags(&format!("{NOTE_PREFIX}{from} at {at}] {guidance}")).into_owned()
 }
@@ -188,7 +191,7 @@ pub(crate) fn note_read(
 }
 
 /// The private record, never the payload sent to the person.
-fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> String {
+pub(crate) fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> String {
     let from = from
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!(" from {s}"))
@@ -487,6 +490,69 @@ impl TakenSends {
 
     pub(crate) fn holds(&self, text: &str) -> bool {
         !self.0.is_empty() && text.starts_with(SENT_PREFIX) && self.0.contains(&digest(text))
+    }
+}
+
+/// Where the name of the session a harness line came from is in `text`, when it is one of those.
+fn session_named(text: &str) -> Option<std::ops::Range<usize>> {
+    if let Some(rest) = text.strip_prefix(relay::HEAD) {
+        let start = relay::HEAD.len();
+        return Some(start..start + rest.find(", for this chat")?);
+    }
+    let header = &text[..text.find(']')?];
+    let start = if header.starts_with(SENT_PREFIX) {
+        header.find(" from ")? + " from ".len()
+    } else {
+        header.strip_prefix(NOTE_PREFIX)?;
+        NOTE_PREFIX.len()
+    };
+    // The first notes gave no time, so their header ends with the name.
+    let timed = header.len().checked_sub(" at YYYY-MM-DDTHH:MM:SSZ".len());
+    let has_time = |at| header.get(at..).is_some_and(|t| t.starts_with(" at "));
+    let end = timed.filter(|&at| at >= start && has_time(at));
+    Some(start..end.unwrap_or(header.len()))
+}
+
+/// Takes the names of the agent's sessions outside `room` out of the lines the harness wrote in
+/// `history`: a chat's session is named after it, so one can be another person's phone number.
+pub(crate) fn hide_sessions(history: &mut Cow<'_, [Message]>, room: Option<&ReplyTo>) {
+    let room = room.map(|room| format!("{}:{}", room.sense, room.conversation_id));
+    // This chat's own turn, or one beside it (`<chat>#side`).
+    let here = |name: &str| {
+        let rest = room.as_deref().and_then(|room| name.strip_prefix(room));
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '/']))
+    };
+    let mut hidden = Vec::new();
+    for i in 0..history.len() {
+        // What the agent said itself, it said in the chat.
+        if history[i].role == Role::Assistant && !history[i].proactive_outbound {
+            continue;
+        }
+        for j in 0..history[i].content.len() {
+            let ContentBlock::Text { text, .. } = &history[i].content[j] else {
+                continue;
+            };
+            let Some(name) = session_named(text).filter(|name| !here(&text[name.clone()])) else {
+                continue;
+            };
+            let mut line = text.clone();
+            line.replace_range(name, "elsewhere");
+            hidden.push((digest(text), digest(&line)));
+            if let ContentBlock::Text { text, .. } = &mut history.to_mut()[i].content[j] {
+                *text = line;
+            }
+        }
+    }
+    if hidden.is_empty() {
+        return;
+    }
+    // A send's id holds its line's digest ([`send_id`]), so it has to follow the line.
+    for id in history.to_mut().iter_mut().flat_map(|m| &mut m.read_notes) {
+        for (was, now) in &hidden {
+            if let Some(key) = id.strip_suffix(was.as_str()) {
+                *id = format!("{key}{now}");
+            }
+        }
     }
 }
 

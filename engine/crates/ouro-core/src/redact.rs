@@ -99,6 +99,15 @@ impl SecretRedactor {
         }
     }
 
+    /// Reject an entire identifier rather than storing a partly redacted one.
+    pub fn contains_secret(&self, input: &str) -> bool {
+        let Ok(values) = self.vault_values.read() else {
+            return true;
+        };
+        values.iter().any(|v| input.contains(v.as_str()))
+            || self.patterns.iter().any(|p| p.re.is_match(input))
+    }
+
     pub fn redact(&self, input: &str) -> String {
         let mut out = input.to_string();
         if let Ok(values) = self.vault_values.read() {

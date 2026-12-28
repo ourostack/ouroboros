@@ -19,6 +19,8 @@ pub mod method {
     /// A verified retry, never an instruction to start a send with no local record.
     /// A distinct method keeps older plugins from treating it as a fresh message.
     pub const RECOVER_OUTBOUND: &str = "sense.outbound.recover";
+    /// Check the original send only. Unlike recovery this must never post a missing part.
+    pub const OUTBOUND_RECEIPT: &str = "sense.outbound.receipt";
     pub const TYPING: &str = "sense.typing";
     pub const REACTION: &str = "sense.reaction";
     pub const MEDIA_UPLOAD: &str = "sense.media.upload";

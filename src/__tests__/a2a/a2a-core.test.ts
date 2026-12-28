@@ -170,9 +170,9 @@ describe("A2A core substrate", () => {
     await expect(sendA2AMessage({
       endpointUrl: "https://bad.example/a2a",
       message: "hello",
-      fetchImpl: async () => new Response(JSON.stringify({
+      fetchImpl: async (_url, init) => new Response(JSON.stringify({
         jsonrpc: "2.0",
-        id: "rpc-1",
+        id: JSON.parse(String(init?.body)).id,
         error: { code: -32000, message: "remote refused" },
       }), { status: 200 }) as Response,
     })).rejects.toThrow("remote refused")
@@ -192,7 +192,7 @@ describe("A2A core substrate", () => {
         directRequest = JSON.parse(String(init?.body ?? "{}")) as A2AJsonRpcRequest
         return new Response(JSON.stringify({
         jsonrpc: "2.0",
-        id: "rpc-1",
+        id: directRequest.id,
         result: directTask,
         }), { status: 200 }) as Response
       },
@@ -220,13 +220,13 @@ describe("A2A core substrate", () => {
           if (fallbackRequests.length === 1) {
             return new Response(JSON.stringify({
               jsonrpc: "2.0",
-              id: "rpc-1",
+              id: request.id,
               error: { code: -32601, message: "method not found" },
             }), { status: 200 }) as Response
           }
           return new Response(JSON.stringify({
             jsonrpc: "2.0",
-            id: "rpc-2",
+            id: request.id,
             result: { task: fallbackTask },
           }), { status: 200 }) as Response
         },

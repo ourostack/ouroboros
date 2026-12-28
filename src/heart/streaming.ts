@@ -599,13 +599,20 @@ function toResponsesUserContent(
  */
 export function sendableToolCall(call: OpenAI.ChatCompletionMessageToolCall): OpenAI.ChatCompletionMessageToolCall {
   if (call.type !== "function") return call
-  const name = call.function.name.replace(/[^a-zA-Z0-9_-]/g, "_") || "unnamed"
+  const fn = sendableToolFunction(call.function)
+  return fn === call.function ? call : { ...call, function: fn }
+}
+
+type ToolFunction = OpenAI.ChatCompletionMessageFunctionToolCall["function"]
+
+export function sendableToolFunction(fn: ToolFunction): ToolFunction {
+  const name = fn.name.replace(/[^a-zA-Z0-9_-]/g, "_") || "unnamed"
   let args = "{}"
   try {
-    const parsed: unknown = JSON.parse(call.function.arguments)
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = call.function.arguments
+    const parsed: unknown = JSON.parse(fn.arguments)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = fn.arguments
   } catch { /* unparseable arguments go out as {} */ }
-  return name === call.function.name && args === call.function.arguments ? call : { ...call, function: { ...call.function, name, arguments: args } }
+  return name === fn.name && args === fn.arguments ? fn : { ...fn, name, arguments: args }
 }
 
 export function toResponsesInput(

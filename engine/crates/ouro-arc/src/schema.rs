@@ -246,13 +246,26 @@ const INBOUND_ACTIVITY: &str = "\
 CREATE INDEX IF NOT EXISTS inbound_activity ON inbound_journal (received_at_ms)
 WHERE json_type(payload, '$.sense_id') IS NOT NULL;";
 
+// 512 rows: Copilot 2026-12-27, room for hundreds of recent turn boundaries and warnings; guess.
+// INSERT OR REPLACE reuses the oldest slot in one statement, even across writers and restarts.
+const DAEMON_EVENTS: &str = "
+CREATE TABLE IF NOT EXISTS daemon_events (
+    seq INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    level TEXT NOT NULL,
+    component TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    turn_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS daemon_event_slot ON daemon_events (seq % 512);";
+
 /// Whether the database has what came without a new schema version.
 fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
-         AND 2 = (SELECT count(*) FROM sqlite_master \
-                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity'))",
+         AND 3 = (SELECT count(*) FROM sqlite_master \
+                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'daemon_event_slot'))",
         [],
         |r| r.get(0),
     )?;
@@ -359,6 +372,7 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
     }
     tx.execute_batch(INBOUND_CHAT)?;
     tx.execute_batch(INBOUND_ACTIVITY)?;
+    tx.execute_batch(DAEMON_EVENTS)?;
     *phase = OpenPhase::Commit(SCHEMA_VERSION);
     tx.commit()?;
     Ok(())

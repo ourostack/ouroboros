@@ -216,8 +216,13 @@ impl Book {
             (Connection::open_in_memory().map_err(storage)?, None)
         };
         db.busy_timeout(Duration::ZERO).map_err(storage)?;
+        // Each commit is still flushed before the post it guards. A write-ahead log usually does
+        // that with one flush where a rollback journal takes several, and one transaction makes
+        // a new log's tables together. On a slow disk they held a first text for seconds (#3691).
         db.execute_batch(
             "PRAGMA synchronous = FULL;
+             PRAGMA journal_mode = WAL;
+             BEGIN;
              CREATE TABLE IF NOT EXISTS sends (
                key TEXT PRIMARY KEY, request TEXT NOT NULL, plan TEXT NOT NULL, receipt TEXT
              );
@@ -228,9 +233,21 @@ impl Book {
                       OR (since IS NOT NULL AND until_ms IS NOT NULL AND until_ms >= since))
              );
              CREATE INDEX IF NOT EXISTS claimed ON parts(guid);
-             CREATE INDEX IF NOT EXISTS pending ON parts(content) WHERE since IS NOT NULL AND guid IS NULL;"
+             CREATE INDEX IF NOT EXISTS pending ON parts(content) WHERE since IS NOT NULL AND guid IS NULL;
+             COMMIT;"
         ).map_err(storage)?;
         Ok(Self { db, _owner: owner })
+    }
+
+    #[cfg(test)]
+    pub fn durability(&self) -> (String, i64) {
+        let journal = self
+            .db
+            .pragma_query_value(None, "journal_mode", |r| r.get(0));
+        let synchronous = self
+            .db
+            .pragma_query_value(None, "synchronous", |r| r.get(0));
+        (journal.unwrap(), synchronous.unwrap())
     }
 
     pub fn lookup<'a>(
@@ -418,7 +435,7 @@ impl Delivery<'_> {
         slot: usize,
         part: &Part,
         deadline: Instant,
-        post: impl FnOnce(&str) -> Result<String, RpcError>,
+        post: Option<impl FnOnce(&str) -> Result<String, RpcError>>,
     ) -> Result<String, RpcError> {
         let (since, until, guid, identity) = self
             .db
@@ -459,6 +476,9 @@ impl Delivery<'_> {
             }
             guid
         } else {
+            let Some(post) = post else {
+                return Err(uncertain(&format!("no pending post for {}", part.label())));
+            };
             // A later identical message on another device is not evidence for this request.
             let since = now_ms();
             let until = since.saturating_add(self.api.timeout().as_millis() as u64);

@@ -35,6 +35,7 @@ pub const QUERYABLE_TABLES: &[&str] = &[
     "habit_receipts",
     "context_loss_sentinel",
     "flight_events",
+    "daemon_events",
     "evolution_trace_lines",
     "arc_records",
     "jobs",
@@ -783,7 +784,7 @@ pub fn query_readonly_table(
     let order_by = match table {
         "flight_events" => "day DESC, seq DESC",
         "evolution_trace_lines" => "case_id ASC, seq ASC",
-        "inbound_journal" => "seq DESC",
+        "inbound_journal" | "daemon_events" => "seq DESC",
         "turn_attempts" => "last_started_ms DESC, inbound_key ASC",
         "side_effect_journal" => "attempted_at_ms DESC, idempotency_key ASC",
         "jobs" => "start_time_ns DESC, job_id ASC",

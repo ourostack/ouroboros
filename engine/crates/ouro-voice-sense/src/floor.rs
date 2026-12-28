@@ -252,7 +252,15 @@ impl VoiceFloorController {
         if self.pending_response_id.as_deref() == Some(response_id) {
             self.pending_response_id = None;
         }
-        if !self.is_terminal() {
+        self.reply_over();
+    }
+
+    /// Frees the floor when no reply holds it. A caller keeps theirs: stopping a reply makes
+    /// Twilio return its mark at once, while they are still talking.
+    fn reply_over(&mut self) {
+        let reply_holds_floor =
+            self.active_response_id.is_some() || self.pending_response_id.is_some();
+        if !self.is_terminal() && self.owner != VoiceFloorOwner::Caller && !reply_holds_floor {
             self.owner = VoiceFloorOwner::None;
             self.phase = VoiceFloorPhase::Listening;
         }
@@ -300,12 +308,7 @@ impl VoiceFloorController {
                 self.pending_response_id = None;
             }
         }
-        let reply_holds_floor =
-            self.active_response_id.is_some() || self.pending_response_id.is_some();
-        if !self.is_terminal() && self.owner != VoiceFloorOwner::Caller && !reply_holds_floor {
-            self.owner = VoiceFloorOwner::None;
-            self.phase = VoiceFloorPhase::Listening;
-        }
+        self.reply_over();
         realtime_response_cancel_frame(target.as_deref())
     }
 
