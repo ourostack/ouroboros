@@ -192,7 +192,8 @@ pub(crate) trait Host {
     /// that is marked bad it is the newest one not in `failed`, whichever way that lies, and on
     /// `hold` one before it if there is any. On hold nothing else is left.
     fn newer(&self, hold: bool, failed: &[String]) -> Result<Option<String>, String>;
-    /// The marked releases the last [`Host::newer`] met: what is installed, and newer ones.
+    /// The marked releases the last [`Host::newer`] or [`Host::install`] met: what is installed,
+    /// and newer ones.
     fn marked(&self) -> Vec<BadRelease> {
         Vec::new()
     }
@@ -500,13 +501,19 @@ fn update(host: &dyn Host) -> Done {
         return none();
     }
     let mut state = host.state();
-    let up_to_date = |mut state: State| {
+    let end_wait = |mut state: State, done| {
         if state.candidate.take().is_some() {
             state.held = None;
             state.looked_ms = 0;
             host.save(&state);
         }
-        Done::UpToDate
+        done
+    };
+    let up_to_date = |state| end_wait(state, Done::UpToDate);
+    let mark = |here: Option<&String>| {
+        let marked = host.marked();
+        let ours = marked.iter().find(|bad| Some(&bad.tag) == here);
+        ours.or(marked.first()).cloned()
     };
     let here = host.installed().map(|(tag, _)| tag);
     let failed = state.all_failed();
@@ -518,8 +525,7 @@ fn update(host: &dyn Host) -> Done {
         let old = state.clone();
         state.no_answer = None;
         let marked = host.marked();
-        let ours = marked.iter().find(|bad| Some(&bad.tag) == here.as_ref());
-        state.marked = ours.or(marked.first()).cloned();
+        state.marked = mark(here.as_ref());
         let still = |back: &WentBack| marked.iter().any(|bad| bad.tag == back.bad.tag);
         state.went_back = state.went_back.filter(still);
         if state != old {
@@ -544,7 +550,8 @@ fn update(host: &dyn Host) -> Done {
         }
     };
     if failed.contains(&tag) {
-        return Done::KnownBad(tag);
+        // The one that waited may have been marked since.
+        return end_wait(state, Done::KnownBad(tag));
     }
     if state.candidate.as_deref() != Some(tag.as_str()) {
         // One installed by hand since the last look has ended its wait.
@@ -626,7 +633,10 @@ fn update(host: &dyn Host) -> Done {
     if let Some(hold) = new_hold() {
         return Done::OnHold(hold);
     }
-    let tag = match host.install(hold.is_some(), &skip) {
+    let installed = host.install(hold.is_some(), &skip);
+    // The build it leaves, or the one that waited, may have been marked during the wait.
+    state.marked = mark(Some(&from));
+    let tag = match installed {
         Ok(Some(tag)) => tag,
         Ok(None) => return up_to_date(state),
         Err(e) => {
@@ -1124,9 +1134,15 @@ impl Host for Mac {
             updater::UpdateResult::Installed(rep) => {
                 // Where builds before this one kept the replaced build.
                 let _ = std::fs::remove_dir_all(self.state.join("auto-update-previous"));
+                *self.marked.borrow_mut() = rep.marked;
                 Ok(Some(rep.latest_version))
             }
-            _ => Ok(None),
+            updater::UpdateResult::UpToDate(updater::CheckReport { marked, .. })
+            | updater::UpdateResult::NoneGood { marked, .. } => {
+                *self.marked.borrow_mut() = marked;
+                Ok(None)
+            }
+            updater::UpdateResult::Check(_) => Ok(None),
         }
     }
 
@@ -1399,6 +1415,9 @@ mod tests {
         /// Why GitHub can't be read.
         offline: Option<&'static str>,
         marked: Vec<BadRelease>,
+        /// The marked ones once the job has paused, when someone marks more meanwhile.
+        marked_later: Option<Vec<BadRelease>>,
+        paused: Cell<bool>,
         installed: RefCell<&'static str>,
         /// A build someone installs by hand at the job's first pause.
         by_hand: Cell<Option<&'static str>>,
@@ -1459,6 +1478,8 @@ mod tests {
                 release: Some(NEW),
                 offline: None,
                 marked: Vec::new(),
+                marked_later: None,
+                paused: Cell::new(false),
                 installed: RefCell::new(OLD),
                 by_hand: Cell::new(None),
                 good,
@@ -1500,9 +1521,14 @@ mod tests {
             self.steps.borrow_mut().push(step.into());
         }
 
+        fn marks(&self) -> &[BadRelease] {
+            let later = self.marked_later.as_ref().filter(|_| self.paused.get());
+            later.unwrap_or(&self.marked)
+        }
+
         fn on_a_marked_build(&self) -> bool {
             let here = *self.installed.borrow();
-            self.marked.iter().any(|bad| bad.tag == here)
+            self.marks().iter().any(|bad| bad.tag == here)
         }
 
         fn pick(&self, hold: bool, failed: &[String]) -> Option<&'static str> {
@@ -1514,7 +1540,8 @@ mod tests {
             } else {
                 (self.release, self.before)
             };
-            let good = |tag: &&str| !failed.iter().any(|one| one == tag);
+            let marked = |tag: &str| self.marks().iter().any(|bad| bad.tag == tag);
+            let good = |tag: &&str| !failed.iter().any(|one| one == tag) && !marked(tag);
             first.filter(good).or(second.filter(good))
         }
 
@@ -1534,6 +1561,7 @@ mod tests {
         fn pause(&self, time: Duration) {
             let ms = u64::try_from(time.as_millis()).unwrap();
             self.now.set(self.now.get() + ms);
+            self.paused.set(true);
             if let Some(build) = self.by_hand.take() {
                 *self.installed.borrow_mut() = build;
             }
@@ -1590,7 +1618,7 @@ mod tests {
             }
         }
         fn marked(&self) -> Vec<BadRelease> {
-            self.marked.clone()
+            self.marks().to_vec()
         }
         fn installed(&self) -> Option<(String, String)> {
             let tag = *self.installed.borrow();
@@ -1738,6 +1766,44 @@ mod tests {
             works_on: works_on.into(),
             case: "a message sent during a restart is lost".into(),
         }
+    }
+
+    #[test]
+    fn a_step_back_from_a_release_marked_during_the_wait_says_so() {
+        let mut world = World::new(true);
+        *world.installed.borrow_mut() = NEW;
+        *world.turns.borrow_mut() = vec![1, 0];
+        world.release = Some(NEWER);
+        world.before = Some(OLD);
+        world.marked_later = Some(vec![bad(NEWER, OLD), bad(NEW, OLD)]);
+        let done = run(&world);
+        let Done::WentBack { back, .. } = &done else {
+            panic!("{done:?}")
+        };
+        assert_eq!((&*back.bad.tag, &*back.to), (NEW, OLD));
+        assert_eq!(world.state().went_back.as_ref(), Some(back));
+    }
+
+    #[test]
+    fn a_release_marked_while_it_waited_no_longer_waits() {
+        let world = World::new(true);
+        world.save(&State {
+            candidate: Some(NEWER.into()),
+            held: Some("slugger is running 1 turn(s)".into()),
+            failed: Some(Failure {
+                tag: NEW.into(),
+                from: OLD.into(),
+                at_ms: 0,
+                why: "slugger did not restart".into(),
+                rolled_back: true,
+                agents: vec!["slugger".into()],
+            }),
+            ..State::default()
+        });
+        assert_eq!(run(&world), Done::KnownBad(NEW.into()));
+        let state = world.state();
+        assert!(state.candidate.is_none() && state.held.is_none());
+        assert!(state.failed.is_some());
     }
 
     #[test]
