@@ -283,8 +283,13 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
             : directoryBytes(path.join(versionDir, "node_modules", "@ouro.bot", "cli"), "node_modules")
         const reserveBytes = (readHostSelfUpdateConfig(cliHome)?.reserveMb ?? 0) * 1024 * 1024
         // Another version is about the size of this one; without one to measure, assume a full install.
-        const installBytes = currentBytes || 256 * 1024 * 1024
-        return { freeBytes: stats.bavail * stats.bsize, installBytes, neededBytes: installBytes + INSTALL_HEADROOM_BYTES + reserveBytes }
+        const keptBytes = (currentBytes || 256 * 1024 * 1024) + INSTALL_HEADROOM_BYTES + reserveBytes
+        return {
+          freeBytes: stats.bavail * stats.bsize,
+          neededBytes: withNpm ? Math.max(keptBytes, currentBytes * NPM_PEAK) : keptBytes,
+          // alpha.3254 downloads as 9.9 MiB and unpacks to 29.7.
+          downloadBytes: currentBytes / 2,
+        }
       } catch {
         return null
       }
@@ -326,6 +331,11 @@ function whichCommand(command: string): string | null {
 
 /** Room left after an install, for logs, sessions and the next update's download. */
 const INSTALL_HEADROOM_BYTES = 64 * 1024 * 1024
+/**
+ * What npm has on disk at its fullest, with its downloads, as a multiple of the installed version: 305 to 319 MB for a
+ * 92 MB one, and an install with 280 MB free ran out (Ouroboros agent, from the #4427 run, 2026-12-28; sure for that size).
+ */
+const NPM_PEAK = 3.5
 
 /** Disk used by a directory tree (allocated blocks, symlinks not followed), leaving out directories named `except`. */
 function directoryBytes(dir: string, except?: string): number {

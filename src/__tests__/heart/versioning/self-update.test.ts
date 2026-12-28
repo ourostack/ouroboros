@@ -867,6 +867,51 @@ describe("runSelfUpdate", () => {
     }
   })
 
+  it("keeps the previous version when memory is too short to install", async () => {
+    const d = onDisk()
+    try {
+      d.m.deps.diskSpace = () => ({ freeBytes: 0, neededBytes: 1024 ** 2 })
+      d.m.deps.memory = () => ({ availableBytes: 180 * 1024 ** 2, floorBytes: 250 * 1024 ** 2 })
+      expect((await runSelfUpdate(d.deps())).summary).toContain("not enough free memory")
+      expect(fs.existsSync(d.dir(d.previous))).toBe(true)
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps the recorded way back when the version it removes next is one that failed", async () => {
+    const d = onDisk()
+    try {
+      d.m.deps.readState = () => ({
+        schemaVersion: 1, lastRunAt: "", outcome: "rolled-back", currentVersion: d.current, consecutiveFailures: 1, detail: "",
+        failedVersions: [d.previous], removedPrevious: "0.1.0-alpha.803",
+      })
+      d.m.deps.diskSpace = () => ({ freeBytes: fs.existsSync(d.dir(d.previous)) ? 0 : 1024 ** 2, neededBytes: 1024 ** 2 })
+      d.m.deps.install = async () => { throw new Error("npm failed") }
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(fs.existsSync(d.dir(d.previous))).toBe(false)
+      expect(d.m.state?.removedPrevious).toBe("0.1.0-alpha.803")
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("counts what npm has on disk at its fullest, and only the download to look at a release", async () => {
+    const d = onDisk()
+    try {
+      const own = path.join(d.dir(d.current), "node_modules", "@ouro.bot", "cli")
+      fs.mkdirSync(own, { recursive: true })
+      fs.writeFileSync(path.join(own, "own"), Buffer.alloc(40 * 1024 ** 2, 1))
+      const { diskSpace } = createDefaultSelfUpdateDeps({ homeDir: d.homeDir, socketPath: path.join(d.homeDir, "none.sock") })
+      // With npm, a 92 MB version took 305 to 319 MB, and 280 MB was too little (#4427).
+      expect(diskSpace!(true)!.neededBytes).toBeGreaterThan(41 * (305 / 92) * 1024 ** 2)
+      expect(diskSpace!(false)!.neededBytes).toBeLessThan(106 * 1024 ** 2)
+      expect(diskSpace!(false)!.downloadBytes).toBeLessThan(21 * 1024 ** 2)
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
   it("leaves no link to a previous version it removed when the install then fails, and records its name until an update succeeds", async () => {
     const d = onDisk()
     try {

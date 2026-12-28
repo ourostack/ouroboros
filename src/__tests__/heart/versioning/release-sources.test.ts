@@ -625,7 +625,7 @@ describe("installRelease beside a version with the same dependencies", () => {
       diskSpace: (withNpm) => ({
         freeBytes: (free + (fs.existsSync(dir(previous)) ? 0 : 36)) * 1024 ** 2,
         neededBytes: (withNpm ? 220 : 160) * 1024 ** 2,
-        installBytes: 130 * 1024 ** 2,
+        downloadBytes: 130 * 1024 ** 2,
       }),
       install: (version, found, beforeNpm, beforeUnpack) => installRelease(version, found, m.cliHome, { ...m.deps, beforeNpm, beforeUnpack }),
       smokeTest: async () => ({ ok: true }),
