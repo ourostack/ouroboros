@@ -1,0 +1,1 @@
+When an agent calls a tool whose server failed to start, the answer now says why it failed, when Ouro tries again, and where what the server printed is. Before, it said only "unknown or disconnected MCP tool".

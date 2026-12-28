@@ -849,6 +849,15 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
     assert!(mcp.descriptors().is_empty());
     let refused = call(&mcp, "mcp__crashy__echo", "hello");
     assert!(refused.is_error, "{}", refused.content);
+    let why = &refused.content;
+    assert!(
+        why.contains("the server process exited during startup (")
+            && why.contains("tries it again")
+            && why.contains(&stderr_file.display().to_string()),
+        "{why}"
+    );
+    let unknown = call(&mcp, "mcp__nobody__echo", "hello").content;
+    assert!(unknown.starts_with("unknown"), "{unknown}");
     assert_eq!(server(&mcp, "crashy")["restarts"], 3);
     assert_eq!(started_pids(dir.path()).len(), 4);
 }

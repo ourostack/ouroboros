@@ -2703,6 +2703,23 @@ impl McpClientTools {
         Some(line)
     }
 
+    /// [`Self::boot_line`] for the server that `tool`, a name as the model calls it, belongs to.
+    fn never_started(&self, tool: &str) -> Option<String> {
+        let guard = self.lock_inner();
+        let views = self.views(&guard);
+        let of = |slot: &ServerSlot| format!("mcp__{}__", sanitize_ident(&slot.entry.name));
+        let (slot, view) = guard
+            .slots
+            .iter()
+            .zip(&views)
+            .filter(|(slot, _)| tool.starts_with(&of(slot)))
+            .max_by_key(|(slot, _)| of(slot).len())?;
+        if !slot.tools.is_empty() {
+            return None;
+        }
+        self.boot_line(slot, view)
+    }
+
     /// Configuration and startup diagnostics, then a line for each server that is down or has
     /// been restarted (all redacted).
     fn diagnostics_from(&self, inner: &InnerState, views: &[ServerView]) -> Vec<String> {
@@ -3074,6 +3091,12 @@ impl McpClientTools {
             })
         };
         let Some((route, server, revival)) = found else {
+            if let Some(why) = self.never_started(&call.name) {
+                return self.failure(&format!(
+                    "`{}` did not run, because its MCP server hasn't started. {why}",
+                    call.name
+                ));
+            }
             return ToolOutcome::error(format!("unknown or disconnected MCP tool `{}`", call.name));
         };
         let args = if call.input.is_null() {
