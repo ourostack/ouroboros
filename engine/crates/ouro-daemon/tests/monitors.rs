@@ -1300,9 +1300,50 @@ fn a_gone_job_is_missing_on_the_board_and_both_lists_without_running_the_watch()
     assert_eq!(arc.list_jobs(None).unwrap(), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_queued_wake_still_covers_its_card_and_step_when_the_job_has_gone() {
+    let w = world();
+    w.card(false);
+    let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+        "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+        "steps":[{"step":"cut it"}]});
+    let arc = w.arc();
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+        .unwrap();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "echo news; while [ ! -f go ]; do sleep 0.1; done",
+            json!({"wake_on":"line","match":"^news","max_wakes":3,
+                "prompt":"Read site/film-day.\nPromise-Step: cut#1"}),
+        )
+        .unwrap();
+    let job = w.record(&id).job_id;
+    jobs.keep(&job);
+    w.wait_output(&id, "news");
+    assert!(wait_for(|| {
+        w.clock.advance(60_000);
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired == [id.clone()]
+    }));
+    assert!(!w.record(&id).wake.unwrap().last);
+    w.touch("go");
+    assert!(wait_for(
+        || arc.get_job(&job).unwrap().unwrap().status == JobStatus::Exited
+    ));
+    let board = w.board();
+    assert!(
+        board.contains("- on site/film-day (")
+            && board.contains("wake queued; not looking: job gone"),
+        "{board}"
+    );
+    assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
+}
+
 #[test]
 fn a_standing_watch_reports_quiet_checks_during_a_wake_and_keeps_them_on_pause() {
     let w = world();
+    w.card(false);
     let (made, error) = w.call(
         "schedule_task",
         json!({"title":"Film", "prompt":"Check the film.", "on_event":"^news", "max_wakes":2}),
@@ -1324,6 +1365,20 @@ fn a_standing_watch_reports_quiet_checks_during_a_wake_and_keeps_them_on_pause()
         "{board}"
     );
     let arc = w.arc();
+    // Its last wake covers as much as the ones before it.
+    let set_last = |last: bool| {
+        let mut rec = arc.get_record(KIND_JOB_MONITORS, id).unwrap().unwrap();
+        rec.body["wake"]["last"] = json!(last);
+        arc.cas_update(KIND_JOB_MONITORS, id, rec.generation, &rec.body)
+            .unwrap();
+    };
+    set_last(true);
+    let board = w.board();
+    assert!(
+        board.contains("name no card and may cover some: \"Check the film.\": wake queued"),
+        "{board}"
+    );
+    set_last(false);
     let claim = arc
         .claim_due_scheduled_task(checked, "busy", false, &[])
         .unwrap()

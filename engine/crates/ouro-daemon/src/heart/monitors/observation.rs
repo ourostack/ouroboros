@@ -8,8 +8,6 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    #[default]
-    Unknown,
     Waiting,
     Checked,
     /// It has finished looking, and its last wake hasn't run yet.
@@ -18,12 +16,29 @@ enum State {
     Frozen,
     Missing,
     Unreadable,
+    /// Also a state from a newer build: one word must not make its machine's whole note unreadable.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A source this build doesn't know is none, for the same reason.
+fn known_source<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<WakeOn>, D::Error> {
+    let source = Value::deserialize(from)?;
+    Ok(serde_json::from_value(source).unwrap_or_default())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Observation {
     state: State,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// A wake it fired hasn't been dealt with, so it still covers its work even if its job is over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wake_due: bool,
+    #[serde(
+        default,
+        deserialize_with = "known_source",
+        skip_serializing_if = "Option::is_none"
+    )]
     source: Option<WakeOn>,
     last_scan_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +55,7 @@ impl Observation {
     pub(crate) fn here(arc: &ArcStore, groups: &JobGroups, id: &str, m: &JobMonitor) -> Self {
         let mut result = Self {
             source: Some(m.wake_on),
+            wake_due: m.wake.is_some(),
             last_scan_ms: arc.last_monitor_scan(id).or(m.last_scan_ms),
             ..Self::default()
         };
@@ -100,8 +116,18 @@ impl Observation {
         }
     }
 
-    pub(crate) fn stopped(self) -> bool {
+    /// Its job can't look any more.
+    fn job_stopped(self) -> bool {
         matches!(self.state, State::Frozen | State::Missing)
+    }
+
+    /// It has stopped looking and owes no wake, so it covers nothing.
+    pub(crate) fn stopped(self) -> bool {
+        self.job_stopped() && !self.wake_due
+    }
+
+    pub(crate) fn wake_due(self) -> bool {
+        self.wake_due
     }
 
     pub(crate) fn fields(self) -> Value {
@@ -126,8 +152,7 @@ impl Observation {
             State::Missing => parts.push("not looking: job gone".into()),
             State::Unknown => parts.push("watch state unknown".into()),
             State::Unreadable => parts.push("could not check".into()),
-            State::Waking => parts.push("last wake due".into()),
-            State::Waiting | State::Checked => {}
+            State::Waiting | State::Checked | State::Waking => {}
         }
         let what = match self.source {
             Some(WakeOn::Exit) => "exit",
@@ -150,9 +175,31 @@ impl Observation {
             if let Some(at) = self.relay_failed_ms {
                 parts.push(format!("relay pull failed {}", format_iso8601_utc(at)));
             }
-        } else if self.source.is_some() && !self.stopped() && self.state != State::Waking {
+        } else if self.source.is_some() && !self.job_stopped() && self.state != State::Waking {
             parts.push("script check unknown".into());
         }
         parts.join("; ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_builds_words_read_as_unknown_and_keep_the_rest() {
+        let newer = json!({"state":"dreaming", "source":"smell", "last_scan_ms":7});
+        let read: Observation = serde_json::from_value(newer).unwrap();
+        assert_eq!((read.state, read.source), (State::Unknown, None));
+        assert_eq!((read.last_scan_ms, read.stopped()), (Some(7), false));
+        let own = Observation {
+            state: State::Frozen,
+            source: Some(WakeOn::Line),
+            ..read
+        };
+        assert_eq!(
+            serde_json::from_value::<Observation>(json!(own)).unwrap(),
+            own
+        );
     }
 }

@@ -457,7 +457,11 @@ impl View<'_> {
         let groups = ouro_hands::jobs::JobGroups::default();
         let line = |what: String, obs: monitors::Observation, standing: bool| WatchLine {
             what,
-            observation: obs.words(),
+            observation: if obs.wake_due() {
+                format!("wake due; {}", obs.words())
+            } else {
+                obs.words()
+            },
             stopped: obs.stopped(),
             may_cover_others: standing && !obs.stopped(),
         };
@@ -466,7 +470,7 @@ impl View<'_> {
             let monitor = watches.get(&task.id);
             let waking = monitor
                 .and_then(|m| m.wake.as_ref())
-                .is_some_and(|w| !w.last);
+                .is_some_and(|w| !w.last || monitor.is_some_and(monitors::standing));
             if task.status == TASK_WATCHING || waking {
                 let obs = monitor.map_or_else(monitors::Observation::default, |m| {
                     monitors::Observation::here(self.arc, &groups, &task.id, m)
@@ -476,10 +480,13 @@ impl View<'_> {
                     obs,
                     monitor.is_some_and(monitors::standing),
                 );
-                match task.status.as_str() {
-                    "active" => watch.observation.insert_str(0, "wake queued; "),
-                    "running" => watch.observation.insert_str(0, "wake running; "),
-                    _ => {}
+                let now = match task.status.as_str() {
+                    "active" => "wake queued; ",
+                    "running" => "wake running; ",
+                    _ => "wake due; ",
+                };
+                if let Some(rest) = watch.observation.strip_prefix("wake due; ") {
+                    watch.observation = format!("{now}{rest}");
                 }
                 local.insert(&task.id, watch);
             }
