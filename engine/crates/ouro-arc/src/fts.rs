@@ -1368,6 +1368,21 @@ fn latest_line(fts_query: &str, name: &str, body: &str, file_ms: u64) -> Option<
     Some((at_ms, clean_snippet(&shown, "", "")))
 }
 
+/// The FTS snippet `snip` of `body`, begun at the start of the word it was cut in. FTS cuts at any
+/// punctuation, and the end of a link no longer looks like one to redaction.
+fn from_word_start(snip: &str, body: &str) -> String {
+    let whole = || {
+        let cut = snip.strip_prefix("...")?;
+        let start = body.find(cut.strip_suffix("...").unwrap_or(cut))?;
+        let word = body[..start]
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        Some(format!("...{word}{cut}"))
+    };
+    whole().unwrap_or_else(|| snip.to_string())
+}
+
 /// Fills a hit's snippet from its indexed row: the latest matching line of a diary or notes file,
 /// with the time that line was written, else the FTS snippet around the match.
 fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut MemoryHit) {
@@ -1379,6 +1394,7 @@ fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .unwrap_or_default();
+    let snip = from_word_start(&snip, &body);
     let line = matches!(hit.kind.as_str(), KIND_DIARY | KIND_NOTES)
         .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms))
         .flatten();
@@ -1752,6 +1768,18 @@ mod tests {
 
         assert!(build_fts_query_candidates("??? --- !!!").is_empty());
         assert!(build_fts_query_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn a_snippet_never_begins_inside_a_link() {
+        let body = "note: see https://plans.example/s/abc and he read it";
+        let whole = "...https://plans.example/s/abc and he...";
+        assert_eq!(from_word_start("...example/s/abc and he...", body), whole);
+        assert_eq!(
+            from_word_start("...and he read it", body),
+            "...and he read it"
+        );
+        assert_eq!(from_word_start("note: see...", body), "note: see...");
     }
 
     #[test]

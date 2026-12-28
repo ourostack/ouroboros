@@ -559,10 +559,20 @@ impl MemoryTools {
         let wanted = required_str(input, "step", "which step, as the now board words it")?;
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
+        let fits = |s: &Value| left(s) && s["step"].as_str() == Some(wanted);
         // Another session was shown the step with a link's key hidden.
-        let named = |step: &str| step == wanted || hide_link_keys(step) == wanted;
-        let fits = |s: &&mut Value| left(s) && s["step"].as_str().is_some_and(named);
-        let Some(step) = steps.iter_mut().find(fits) else {
+        let shown = |s: &Value| {
+            left(s) && s["step"].as_str().map(hide_link_keys).as_deref() == Some(wanted)
+        };
+        let at = steps.iter().position(fits);
+        if at.is_none() && steps.iter().filter(|s| shown(s)).count() > 1 {
+            return Err(format!(
+                "several steps left read `{wanted}`, each with a different link; the session \
+                 that made the promise can finish them by their whole names"
+            ));
+        }
+        let at = at.or_else(|| steps.iter().position(shown));
+        let Some(step) = at.and_then(|at| steps.get_mut(at)) else {
             let open: Vec<&str> = steps
                 .iter()
                 .filter(|s| left(s))
@@ -911,7 +921,7 @@ fn reads_whole(body: &Value, session: &str) -> bool {
     for step in steps.into_iter().flatten() {
         *step = step["done"].clone();
     }
-    body["origin"]["key"] == session && !hide_link_keys_in(&since).to_string().contains(LINK_KEY)
+    body["origin"]["key"] == session && hide_link_keys_in(&since) == since
 }
 
 /// The `steps` in `input`, none of them done.
