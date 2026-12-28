@@ -117,11 +117,6 @@ impl Unheard {
         self.in_a_row += 1;
     }
 
-    /// Something reached the chat at `at`.
-    fn heard(&mut self, at: u64) {
-        self.waiting.retain(|(came, _)| *came > at);
-    }
-
     fn due(&self) -> Option<u64> {
         let ((first, _), (last, _)) = (self.waiting.first()?, self.waiting.last()?);
         let said_all = (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS);
@@ -201,7 +196,7 @@ impl Mailbox {
 impl Turn {
     /// Pauses the turn, or lets it go on.
     pub(super) fn hear(&mut self, word: WaitWord) {
-        self.guessed = false;
+        (self.guessed, self.partly) = (false, false);
         let Some(token) = self.open_mailbox().map(|mailbox| &mailbox.token) else {
             return;
         };
@@ -238,9 +233,17 @@ struct Question {
 }
 
 impl Conv {
-    /// Whether the message `key` still waits to be read, and no side turn has it.
-    fn unread(&mut self, key: &str) -> bool {
-        let waits = |job: &Job| job.key == key && !job.taken();
+    /// Something reached the chat at `at`. It answers nobody whose turn is paused: they still have
+    /// to hear that.
+    fn heard(&mut self, at: u64, ck: &str) {
+        let turn = &self.turn;
+        (self.unheard.waiting)
+            .retain(|(came, job)| *came > at || turn.paused_for(job, ck).is_some());
+    }
+
+    /// Whether the message `key` still waits to be read, and no side turn has it unless `taken`.
+    fn unread(&mut self, key: &str, taken: bool) -> bool {
+        let waits = |job: &Job| job.key == key && (taken || !job.taken());
         self.queue.iter().any(waits)
             || (self.turn.open_mailbox())
                 .is_some_and(|mailbox| mailbox.unread().0.any(|job| waits(job)))
@@ -254,8 +257,8 @@ impl Conv {
     }
 
     /// What to ask the model about `job`, which `came` then, with these `jobs` running for the
-    /// chat. `None` when they said to go on since, when
-    /// nothing that runs is its sender's to stop, or their turn has read it or is paused.
+    /// chat. `None` when they said to go on since, when nothing that runs is its sender's to stop,
+    /// or their turn has read it. While that is paused, only what still runs beside it counts.
     fn question(
         &mut self,
         job: &Job,
@@ -263,12 +266,17 @@ impl Conv {
         came: &Option<CameDuring>,
         jobs: Vec<RunningJob>,
     ) -> Option<(Question, Running)> {
-        if !self.turn.same_voice(job, ck) || !self.unread(&job.key) {
+        let token = self.turn.open_mailbox()?.token.clone();
+        let paused = token.is_paused();
+        if !self.turn.same_voice(job, ck) || !self.unread(&job.key, paused) {
             return None;
         }
-        let token = self.turn.open_mailbox()?.token.clone();
         let calls = token.under_way();
-        if token.is_paused() || (calls.is_empty() && jobs.is_empty()) {
+        let runs = match paused {
+            true => self.turn.partly && !jobs.is_empty(),
+            false => !(calls.is_empty() && jobs.is_empty()),
+        };
+        if !runs {
             return None;
         }
         let went_on = token.went_on();
@@ -278,7 +286,10 @@ impl Conv {
             return None;
         }
         self.turn.questions += 1;
-        let theirs = self.unheard.waiting.iter().map(|(_, job)| job);
+        let waiting = self.unheard.waiting.iter().map(|(_, job)| job);
+        // Something may have reached the chat since it came, or a side turn may have it.
+        let gone = waiting.clone().all(|waits| waits.key != job.key);
+        let theirs = waiting.chain(gone.then_some(job));
         let theirs =
             theirs.filter(|job| job.key != self.turn.opening.key && self.turn.same_voice(job, ck));
         let running = Running {
@@ -298,8 +309,8 @@ impl Conv {
 
     /// Acts at `now` on the `answer` to what was `asked` about `job`, with these `jobs` running for
     /// the chat. Whether the turn is paused for it: not once it has read the message, was told to
-    /// go on since, or a later question was answered with no. An answer that comes after the
-    /// question paused the turn still counts, though a side turn has the message by then.
+    /// go on since, or a later question was answered with no. An answer that comes after a
+    /// question paused only part of the work still counts, though a side turn has the message.
     fn answered(
         &mut self,
         asked: &mut Question,
@@ -321,17 +332,21 @@ impl Conv {
             jobs,
             ..Running::default()
         };
+        let paused = asked.token.is_paused();
+        let unread = self.unread(&job.key, false);
+        let widens = paused && self.turn.partly && self.unread(&job.key, true);
         let outdated = asked.token.went_on() != asked.went_on
             || self.turn.ruled_out > asked.nth
-            || !(asked.paused || self.unread(&job.key));
+            || !(asked.paused || unread || widens);
         if outdated || !answer.pauses(&running) {
             return false;
         }
-        self.turn.guessed |= !asked.token.is_paused();
+        self.turn.guessed |= !paused;
+        self.turn.partly = answer == Wait::Unsure && (!paused || self.turn.partly);
         asked.token.pause();
         // Words that reached the chat since the message came answered it, but not the pause.
         let waiting = &mut self.unheard.waiting;
-        if !asked.paused && waiting.iter().all(|(_, waits)| waits.key != job.key) {
+        if !asked.paused && unread && waiting.iter().all(|(_, waits)| waits.key != job.key) {
             waiting.push((now, job.clone()));
         }
         asked.paused = true;
@@ -567,7 +582,7 @@ impl Host {
         self.on_conv(&ck, |conv| {
             conv.unheard.writing = writing;
             if shows {
-                conv.unheard.heard(now);
+                conv.heard(now, &ck);
             }
         });
     }
@@ -625,7 +640,7 @@ impl Host {
             return;
         };
         if !paused && let Some(at) = self.reached(&params, came) {
-            self.on_conv(ck, |conv| conv.unheard.heard(at));
+            self.on_conv(ck, |conv| conv.heard(at, ck));
             return;
         }
         if !lock(&self.inner.active_keys).insert(key.clone()) {

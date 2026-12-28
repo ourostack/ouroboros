@@ -347,6 +347,8 @@ pub struct FnRunner {
     pub let_go: std::sync::atomic::AtomicUsize,
     /// Where holding them waits, when the test sets it.
     pub holding: Mutex<Option<Arc<Gate>>>,
+    /// Where listing them waits, when the test sets it.
+    pub listing: Mutex<Option<Arc<Gate>>>,
 }
 
 impl FnRunner {
@@ -365,6 +367,7 @@ impl FnRunner {
             held: Mutex::default(),
             let_go: 0.into(),
             holding: Mutex::default(),
+            listing: Mutex::default(),
         })
     }
 }
@@ -398,6 +401,10 @@ impl TurnRunner for FnRunner {
         Ok(())
     }
     fn jobs(&self, _: &str) -> Vec<RunningJob> {
+        let listing = self.listing.lock().unwrap().clone();
+        if let Some(gate) = listing {
+            gate.pass();
+        }
         self.jobs.lock().unwrap().clone()
     }
     fn should_wait(&self, running: &Running) -> Wait {

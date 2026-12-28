@@ -337,6 +337,8 @@ struct Turn {
     notes: ouro_core::SteerNotes,
     /// Whether it is paused because the model took a message to mean that.
     guessed: bool,
+    /// Whether that paused only what can't be undone, so its other work runs on.
+    partly: bool,
     /// How many times the model was asked that, and the last of them it answered with no.
     questions: u64,
     ruled_out: u64,
@@ -407,6 +409,7 @@ impl Turn {
             spoken_through: 0,
             notes: Default::default(),
             guessed: false,
+            partly: false,
             questions: 0,
             ruled_out: 0,
             opening: job.clone(),
