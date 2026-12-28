@@ -62,12 +62,12 @@ const LATE: &str = " (late, from ";
 pub fn append(bundle_root: &Path, lines: &[String]) -> std::io::Result<()> {
     let path = ouro_arc::events_log_path(bundle_root);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        ouro_core::private_files::create_dir(dir)?;
     }
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= ROTATE_BYTES) {
         std::fs::rename(&path, path.with_extension("log.1"))?;
     }
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = ouro_core::private_files::options()
         .create(true)
         .append(true)
         .open(&path)?;
@@ -640,8 +640,8 @@ pub(crate) fn remember(
     seen: &impl serde::Serialize,
 ) -> std::io::Result<()> {
     let path = remembered_path(root, name);
-    std::fs::create_dir_all(path.parent().unwrap_or(root))?;
-    std::fs::write(path, serde_json::to_string(seen)?)
+    ouro_core::private_files::create_dir(path.parent().unwrap_or(root))?;
+    ouro_core::private_files::write(&path, serde_json::to_string(seen)?)
 }
 
 fn remembered_path(root: &Path, name: &str) -> PathBuf {

@@ -163,7 +163,8 @@ TAKEOVER_BOUND_SECONDS = 240.0
 # heading, and the code of each repair `doctor --fix` makes (`ouro_cli::doctor_fix`).
 NOTE_HABIT = "# Water the plants\nEvery few days, check the soil — not the leaves.\n"
 NOTE_TITLE = "Water the plants"
-FIX_CODES = ("state_dir_missing", "sense_token_permissions_loose", "habit_frontmatter_missing")
+FIX_CODES = ("state_permissions_loose", "state_dir_missing", "sense_token_permissions_loose",
+             "habit_frontmatter_missing")
 # Scenario S: the friend's request, with an API key pasted in by mistake (`{key}`, made up at run
 # time by `planted_key`, so no key-shaped text sits in the repository), and the agent's promise,
 # said in passing, which opens no obligation (only `track_promise` does). What the owner's
@@ -4129,6 +4130,8 @@ def scenario_r(ctx: Context) -> ScenarioResult:
     key = imessage_turn_key("li-r-1")
     media, token_path, note = "state/media", "state/sense-tokens/imessage.token", "habits/note.md"
     want = [
+        {"code": "state_permissions_loose", "path": "state", "action": "chmod",
+         "from": "0755", "to": "0700"},
         {"code": "state_dir_missing", "path": media, "action": "create_dir", "mode": "0700"},
         {"code": "sense_token_permissions_loose", "path": token_path, "action": "chmod",
          "from": "0644", "to": "0600"},
@@ -4137,12 +4140,13 @@ def scenario_r(ctx: Context) -> ScenarioResult:
     ]
     with World("R", ctx, habits={"note.md": NOTE_HABIT}) as w:
         # The bundle comes back from a backup that kept state/senses and state/sense-tokens, as
-        # 0700 folders, but skipped the empty state/media and left the iMessage sense token
-        # readable by everyone. The owner had written the habit note by hand. The agent is not
+        # 0700 folders, but skipped the empty state/media and left state/ and the iMessage sense
+        # token readable by everyone. The owner had written the habit note by hand. The agent is not
         # running: the owner repairs first.
         for folder in ("senses", "sense-tokens"):
             (w.state / folder).mkdir(parents=True)
             (w.state / folder).chmod(0o700)
+        w.state.chmod(0o755)
         token = os.urandom(32).hex() + "\n"
         token_digest = hashlib.sha256(token.encode()).hexdigest()
         token_file = w.bundle / token_path
@@ -4195,8 +4199,8 @@ def scenario_r(ctx: Context) -> ScenarioResult:
             and plan.get("applied") == [] and plan.get("failed") == [] \
             and same_repairs(plan.get("planned"), want) and not changed[1]
         r.check("dry_run_plans_and_writes_nothing", planned,
-                "doctor --fix --dry-run --json planned exactly the three repairs (create "
-                "state/media at 0700, set the token to 0600, add frontmatter to the note, "
+                "doctor --fix --dry-run --json planned exactly the four repairs (set state "
+                "to 0700, create state/media at 0700, set the token to 0600, add frontmatter to the note, "
                 "keeping its bytes) and changed no file" if planned
                 else f"doctor --fix --dry-run --json exited {dry['exit']}, state "
                      f"{dry['out'].get('state')!r}, writes {plan.get('writes')!r}, planned "
@@ -4207,23 +4211,25 @@ def scenario_r(ctx: Context) -> ScenarioResult:
         after = snaps[3]
         repaired = fixed["exit"] == stopped and fixed["out"].get("state") == "done" \
             and (fixed["out"].get("postcondition") or {}).get("holds") is True \
-            and done.get("dry_run") is False and is_count(done.get("writes"), 3) \
+            and done.get("dry_run") is False and is_count(done.get("writes"), 4) \
             and same_repairs(done.get("applied"), want) and done.get("planned") == [] \
             and done.get("failed") == [] \
             and [m.get("code") for m in dicts(done.get("skipped_manual"))] == [STOPPED_CODE, "copies"] \
-            and changed[2] == sorted([media, token_path, note]) \
+            and changed[2] == sorted(["state", media, token_path, note]) \
+            and after.get("state") == ("dir", 0o700, None) \
             and after.get(media) == ("dir", 0o700, None) \
             and after.get(token_path) == ("file", 0o600, token_digest)
-        r.check("fix_makes_the_three_repairs", repaired,
-                "doctor --fix --json made exactly the three repairs, its postcondition holds, "
-                "and only those paths changed: state/media is a 0700 folder and the token is "
-                "0600 with the same bytes" if repaired
+        r.check("fix_makes_the_four_repairs", repaired,
+                "doctor --fix --json made exactly the four repairs, its postcondition holds, "
+                "and only those paths changed: state and state/media are 0700 folders and the "
+                "token is 0600 with the same bytes" if repaired
                 else f"doctor --fix --json exited {fixed['exit']}, state "
                      f"{fixed['out'].get('state')!r}, postcondition "
                      f"{json.dumps(fixed['out'].get('postcondition'))[:300]}, writes "
                      f"{done.get('writes')!r}, applied {json.dumps(done.get('applied'))[:600]}, "
                      f"failed {json.dumps(done.get('failed'))[:300]}; paths changed "
-                     f"{changed[2]}; state/media {after.get(media)}, token "
+                     f"{changed[2]}; state {after.get('state')}, state/media "
+                     f"{after.get(media)}, token "
                      f"{after.get(token_path, ('?', 0, None))[:2]}")
         head = frontmatter_over(habit, NOTE_HABIT.encode())
         paused = head is not None and "status: paused" in head

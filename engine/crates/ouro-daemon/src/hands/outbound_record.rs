@@ -628,10 +628,10 @@ fn write_pending(bundle_root: &Path, pending: &PendingRecord) -> Result<(), Stri
     let dir = pending_dir(bundle_root, &pending.session);
     let path = dir.join(format!("{name}.json"));
     let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    std::fs::create_dir_all(&dir).map_err(fail)?;
+    ouro_core::private_files::create_dir(&dir).map_err(fail)?;
     let text = serde_json::to_string(pending).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(fail)?;
+    ouro_core::private_files::write(&tmp, text).map_err(fail)?;
     std::fs::rename(&tmp, &path).map_err(fail)
 }
 

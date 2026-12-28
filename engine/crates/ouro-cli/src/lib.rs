@@ -2591,6 +2591,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             host.get_ready_for_files();
         }
         // Before anything can arrive or fall due.
+        ouro_arc::close_state(&root);
         let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
