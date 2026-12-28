@@ -2658,9 +2658,18 @@ impl ControlClient {
 
     /// A stopping daemon still owns the bundle, but won't take new work.
     pub fn is_stopping(&self) -> std::result::Result<bool, String> {
-        match self.get("/v1/health") {
-            Ok((503, body)) if body["error"]["code"] == "daemon_stopping" => Ok(true),
-            other => expect_200(other).map(|_| false),
+        Ok(self.get_unless_stopping("/v1/health")?.is_none())
+    }
+
+    /// Shutdown can begin after the health check. Only an explicit stop is `None`.
+    pub fn status_unless_stopping(&self) -> std::result::Result<Option<Value>, String> {
+        self.get_unless_stopping("/v1/status")
+    }
+
+    fn get_unless_stopping(&self, path: &str) -> std::result::Result<Option<Value>, String> {
+        match self.get(path) {
+            Ok((503, body)) if body["error"]["code"] == "daemon_stopping" => Ok(None),
+            other => expect_200(other).map(Some),
         }
     }
 

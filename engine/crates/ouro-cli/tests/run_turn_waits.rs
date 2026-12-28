@@ -59,6 +59,47 @@ fn reply(out: &Output) -> Value {
 }
 
 #[test]
+fn status_recognizes_shutdown_between_health_and_status() {
+    use tiny_http::{Response, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let desc = serde_json::from_value(json!({
+        "pid": std::process::id(), "addr": server.server_addr().to_string(),
+        "token": "t", "agent": "long", "started_at_ms": 1, "sense_socket": "long.sock"
+    }))
+    .unwrap();
+    ouro_daemon::write_descriptor(&root, &desc).unwrap();
+    let serve = std::thread::spawn(move || {
+        let next = || server.recv_timeout(PATIENCE).unwrap().unwrap();
+        let health = next();
+        assert_eq!(health.url(), "/v1/health");
+        health
+            .respond(Response::from_string(r#"{"ok":true}"#))
+            .unwrap();
+        let status = next();
+        assert_eq!(status.url(), "/v1/status");
+        status
+            .respond(
+                Response::from_string(r#"{"error":{"code":"daemon_stopping"}}"#)
+                    .with_status_code(503),
+            )
+            .unwrap();
+    });
+    let out = cli(&root, "status").output().unwrap();
+    serve.join().unwrap();
+    let result = reply(&out);
+    assert!(out.status.success(), "{result}");
+    let data = &result["data"];
+    assert_eq!(data["status"], "stopping");
+    assert_eq!(data["sense_socket"], "long.sock");
+    assert_eq!(data["daemon_running"], true);
+    assert_eq!(data["can_answer"], false);
+    assert_eq!(data["cannot_answer"]["reason"], "stopping");
+}
+
+#[test]
 fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
