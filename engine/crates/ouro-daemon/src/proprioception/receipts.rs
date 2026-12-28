@@ -31,10 +31,15 @@ pub(crate) fn ran(turn: &[Message]) -> Vec<String> {
     names
 }
 
+/// `text` without what the harness says a turn ran.
+pub(crate) fn own_words(text: &str) -> &str {
+    text.split(RAN_MARK).next().unwrap_or_default().trim_end()
+}
+
 /// `text` as another agent gets it from a turn that `ran` these tools. Only the harness says what
 /// a turn ran: a mark the agent wrote itself is left out.
 pub(crate) fn with(text: &str, ran: &[String]) -> String {
-    let text = text.split(RAN_MARK).next().unwrap_or_default().trim_end();
+    let text = own_words(text);
     if text.is_empty() {
         return String::new();
     }

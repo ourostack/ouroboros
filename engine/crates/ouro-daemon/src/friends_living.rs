@@ -265,8 +265,8 @@ pub fn sent_observation(
 }
 
 /// `observe` arguments for how the agent answered in this turn's room, less what friends was `told`
-/// while the turn ran: each `send_message` it delivered there, or else its reply (the turn's own
-/// text, which the sense sends). A finished turn that said nothing there is `rest`, the agent
+/// while the turn ran: each `send_message` it delivered there. Its reply, the turn's own text, is
+/// told only once the sense says it arrived. A finished turn that said nothing there is `rest`, the agent
 /// choosing to stay quiet, with the reason it gave the `rest` tool; a tapback it confirmed sending
 /// is also a `reaction` on the message it went on. A turn that didn't
 /// finish has no answer (see [`sent_observation`]).
@@ -299,11 +299,7 @@ pub fn outbound_observation(
         }
     }
     match TurnReply::from_text(text.to_string()) {
-        TurnReply::Text(said) if events.is_empty() && told.wrote == 0 => {
-            events.push(answering(
-                json!({ "type": "message", "from": "agent", "text": said }),
-            ));
-        }
+        TurnReply::Text(_) if events.is_empty() && told.wrote == 0 => return None,
         _ if events.is_empty() => {
             if let Some((reaction, on)) =
                 rest.and_then(|r| r.react.as_ref().zip(r.react_to.as_ref()))
@@ -544,21 +540,10 @@ mod tests {
     }
 
     #[test]
-    fn the_agents_reply_is_observed_as_its_message_in_the_room() {
-        let args = outbound_observation(
-            &turn(true),
-            "completed",
-            "on it",
-            &[],
-            None,
-            &ToldSoFar::default(),
-            NOW,
-        )
-        .unwrap();
-        assert_eq!(
-            args["events"],
-            json!([{ "type": "message", "from": "agent", "text": "on it", "replyTo": "m1" }])
-        );
+    fn the_agents_reply_is_not_observed_before_it_arrives() {
+        let told = ToldSoFar::default();
+        let args = outbound_observation(&turn(true), "completed", "on it", &[], None, &told, NOW);
+        assert_eq!(args, None);
     }
 
     #[test]

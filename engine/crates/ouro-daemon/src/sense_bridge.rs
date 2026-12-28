@@ -632,6 +632,19 @@ impl TurnRunner for DaemonTurnRunner {
         }
     }
 
+    fn arrived(&self, to: &ReplyTo, group: Option<&GroupChat>, said: &Said) {
+        let mut turn = TurnRequest::new(&format!("{}:{}", to.sense, to.conversation_id), "");
+        turn.reply_to = Some(to.clone());
+        turn.group = group.cloned();
+        let said = Said {
+            // friends keeps what was said, without what the harness added for another agent.
+            text: receipts::own_words(&said.text).to_string(),
+            ..said.clone()
+        };
+        self.daemon
+            .observe_wrote(&turn, &said, to.message_id.as_deref());
+    }
+
     /// Sends it as `send_message` would have, recorded in the chat it went to.
     fn send_handed(
         &self,
