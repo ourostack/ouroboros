@@ -267,6 +267,7 @@ impl Conv {
         let same = |job: &Job| {
             job.sense_id == first.sense_id
                 && job.params.sender_external_id == first.params.sender_external_id
+                && identity::same_asker(&job.params, &first.params)
                 && session_of(ck, &job.params) == theirs
         };
         let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
@@ -481,6 +482,7 @@ impl Host {
         let ck = errand.chat_key();
         let last = errand.jobs.last().unwrap_or(first);
         let to = self.reply_to(last, &session_of(&ck, p));
+        let asked_by = sender.asked_by.clone();
         let request = TurnRequest {
             session_id: side.to_string(),
             text: self.side_brief(errand),
@@ -513,6 +515,7 @@ impl Host {
             text: &text,
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
             key: &errand.key,
+            asked_by: asked_by.as_ref(),
         };
         let runner = &self.inner.runner;
         match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {

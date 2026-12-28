@@ -64,13 +64,13 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Address, Host};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::outside;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
-use ouro_sense_sdk::{ActionName, ActionStatus, code};
+use ouro_sense_sdk::{ActionName, ActionStatus, AskedBy, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -1238,6 +1238,12 @@ impl DaemonTools {
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
             let mut input = input.clone();
+            if let Some(input) = input.as_object_mut() {
+                input.remove("asked_by");
+                if let Some(asked) = self.passes_on(sense, conversation_id, ctx) {
+                    input.insert("asked_by".into(), json!(asked));
+                }
+            }
             if !attachments.is_empty() {
                 input["attachments"] = attachments
                     .iter()
@@ -1276,6 +1282,11 @@ impl DaemonTools {
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
         let tried = earlier.is_some();
+        let asked_by = match &earlier {
+            Some(sent) => AskedBy::read(&sent.payload["asked_by"]),
+            None if made_here => self.passes_on(sense, conversation_id, ctx),
+            None => AskedBy::read(&input["asked_by"]),
+        };
         let goes = earlier
             .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
             .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
@@ -1307,8 +1318,9 @@ impl DaemonTools {
             }
         }
         // One voice per chat: a message from any other session goes out through the turn running
-        // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
-        if attachments.is_empty() {
+        // there (see `Host::relay`). Files can't be handed over, so those are sent directly, and
+        // so is what somebody asked for that another agent gets (see `Handed::asked_by`).
+        if attachments.is_empty() && asked_by.is_none() {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
@@ -1321,6 +1333,7 @@ impl DaemonTools {
                 text: goes,
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
+                asked_by: None,
             };
             let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
                 Relayed::NoRunningTurn => None,
@@ -1349,14 +1362,14 @@ impl DaemonTools {
                             format!("could not save the iMessage turn before sending: {e}")
                         })?;
                 }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
+                let to = Address {
+                    sense_id: sense,
                     conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
+                    in_reply_to: to.in_reply_to,
+                    asked_by: asked_by.as_ref(),
+                };
+                let (message_id, replayed) =
+                    host.send_proactive_to(&to, goes, &attachments, &idempotency_key)?;
                 Ok(Sent {
                     message_id,
                     replayed,
@@ -1396,6 +1409,15 @@ impl DaemonTools {
                 .collect();
         }
         Ok(receipt.to_string())
+    }
+
+    /// Whose ask a message from this turn passes on, when it goes to another agent.
+    fn passes_on(&self, sense: &str, to: &str, ctx: &ToolContext) -> Option<AskedBy> {
+        let steering = self
+            .steering
+            .as_ref()
+            .filter(|_| sense == receipts::PEERS)?;
+        steering.asked_by(&ctx.session_id, ctx.trust, to)
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content

@@ -837,6 +837,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
                 session_id: "imessage:chat-jordan".into(),
                 text: text.into(),
                 sender: BoundSender {
+                    asked_by: None,
                     transport: "imessage".into(),
                     external_id: "+15551234567".into(),
                     friend_id: Some("friend-jordan".into()),

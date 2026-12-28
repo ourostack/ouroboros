@@ -249,6 +249,112 @@ fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
     client.shutdown();
 }
 
+/// Whose ask a peer passes on lowers how far its message is trusted and never raises it, is told
+/// in the mark, and keeps the message out of a turn that runs for somebody else.
+#[test]
+fn a_peers_message_counts_at_the_trust_of_whoever_asked() {
+    let gate = Arc::new(Gate::default());
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (g, h) = (gate.clone(), heard.clone());
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            if req.text.contains("Hold on") {
+                g.pass();
+            }
+            let mut said = vec![req.text.clone()];
+            said.extend(req.cancel.take_steering());
+            h.lock().unwrap().push(said.join("\n"));
+            TurnReply::Text(format!("{:?}", req.sender.effective))
+        }),
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "a2a",
+                "tok-a2a",
+                vec![TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ))
+        },
+    );
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    let send = |id: &str, text: &str, peers: bool, asked: serde_json::Value| {
+        let mut msg = inbound("a2a", peer, peer, id, text);
+        msg.transport_meta = json!({"peer": peers, "asked_by": asked});
+        client.send_inbound(&msg).unwrap();
+    };
+    let kit = json!({"name": "Kit", "trust": "friend", "chat": "imessage", "message": "m-12"});
+    let whole =
+        "who says Kit asked for this in imessage (message m-12) and trusts them as a friend";
+    let cases = [
+        (true, json!(null), "Family", "agent, did:key:butler\">"),
+        (true, kit.clone(), "Friend", whole),
+        (
+            true,
+            json!({"name": "Nora", "trust": "family"}),
+            "Family",
+            "Nora asked for this and trusts them as family",
+        ),
+        (
+            false,
+            json!({"trust": "family"}),
+            "Friend",
+            "someone asked for this and trusts them as family",
+        ),
+        (
+            true,
+            json!({"trust": "Acquaintance", "name": " "}),
+            "Acquaintance",
+            "someone asked for this and trusts them as an acquaintance",
+        ),
+        (
+            true,
+            json!({"trust": "emperor"}),
+            "Friend",
+            "trusts them as a friend",
+        ),
+        (
+            true,
+            json!("Nora"),
+            "Friend",
+            "someone asked for this and not how far it trusts them",
+        ),
+    ];
+    for (i, (peers, asked, trust, mark)) in cases.into_iter().enumerate() {
+        let (sent, turns) = (rec.texts().len(), heard.lock().unwrap().len());
+        send(&format!("case-{i}"), "Pay the baker.", peers, asked.clone());
+        wait_for("the turn", || heard.lock().unwrap().len() > turns);
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts()[sent], trust, "{asked}");
+        assert_eq!(
+            rec.outbound.lock().unwrap()[sent].asked_by,
+            AskedBy::read(&asked),
+            "the answer goes back as an answer to the same person"
+        );
+        let told = heard.lock().unwrap()[turns].clone();
+        assert!(told.contains(mark), "{asked}: {told}");
+    }
+
+    heard.lock().unwrap().clear();
+    send("h1", "Hold on for Kit.", true, kit.clone());
+    gate.wait_reached(1);
+    send("h2", "And the flour, for Kit.", true, kit);
+    send("h3", "The agent's own question.", true, json!(null));
+    gate.release();
+    wait_for("both turns", || heard.lock().unwrap().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    let turns = heard.lock().unwrap().clone();
+    assert!(
+        turns[0].contains("flour") && !turns[0].contains("own question"),
+        "{turns:?}"
+    );
+    assert!(turns[1].contains("own question"), "{turns:?}");
+    client.shutdown();
+}
+
 /// An email or another agent's message says who it is from around its words, in the turn it opens,
 /// in one it joins and in the quote a failed turn leaves. A person's chat, the mail sense's own
 /// notice and a line another of the agent's sessions hands over are as they were.
@@ -851,6 +957,7 @@ fn a_sentinel_followed_by_words_or_punctuation_sends_nothing_while_streaming() {
 
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
@@ -1891,6 +1998,7 @@ fn recovery_stops_resending_a_send_that_failed_every_attempt() {
     let rig = rig_with(echo_runner(), |_| {});
     let key = "out:chat-dm:stuck:1";
     let payload = serde_json::to_value(OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

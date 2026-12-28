@@ -459,6 +459,42 @@ pub enum OutboundKind {
     StreamFinal,
 }
 
+/// Whose ask a message to another agent passes on, as the agent that sends it says. The one that
+/// gets it counts the message at that person's trust when it is below the sending agent's own.
+/// Only a missing one leaves the sending agent's trust as it is: a `trust` that is missing or
+/// names no level is a friend's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How far the sending agent trusts them: a trust level's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    /// The transport they asked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    /// The id of the message they asked in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl AskedBy {
+    /// What `value`, which another agent sent, says. One that can't be read still says somebody
+    /// asked.
+    pub fn read(value: &serde_json::Value) -> Option<Self> {
+        let said = |key: &str| {
+            let said = value[key].as_str().map(str::trim);
+            said.filter(|s| !s.is_empty()).map(String::from)
+        };
+        (!value.is_null()).then(|| Self {
+            name: said("name"),
+            trust: said("trust"),
+            chat: said("chat"),
+            message: said("message"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutboundParams {
     #[serde(flatten)]
@@ -481,6 +517,9 @@ pub struct OutboundParams {
     pub composed_ui: Option<ComposedUi>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
+    /// Whose ask it passes on, for a sense that reaches another agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<AskedBy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

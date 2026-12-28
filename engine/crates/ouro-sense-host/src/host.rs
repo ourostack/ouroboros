@@ -47,11 +47,11 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
-    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
-    ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
-    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
-    code, method,
+    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AskedBy, AttachmentRef,
+    BargeIn, ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams,
+    HandshakeResult, HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams,
+    PauseParams, ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction,
+    UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -443,11 +443,13 @@ impl Turn {
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
-    /// same session. A handed message the turn may not read is no one's: it holds nothing up.
+    /// same session, and from another agent, for the same person. A handed message the turn may
+    /// not read is no one's: it holds nothing up.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         (job.steer.is_some() || !job.is_handed())
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
+            && (job.is_handed() || identity::same_asker(&job.params, &self.opening.params))
             && session_of(ck, &job.params) == self.session_id
     }
 
@@ -3777,6 +3779,7 @@ impl Host {
             text,
             composed_ui: None,
             attachments: Vec::new(),
+            asked_by: None,
         };
         let delivered = self.deliver_params(ctx.link, &params, None);
         self.emit(
@@ -4820,6 +4823,8 @@ impl Host {
             text: text.into(),
             composed_ui: composed,
             attachments: Vec::new(),
+            // Or a guest's ask would come back to the agent that passed it on as this one's own.
+            asked_by: ctx.sender.asked_by.clone(),
         }
     }
 
@@ -5514,6 +5519,24 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
+        let to = Address {
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            asked_by: None,
+        };
+        self.send_proactive_to(&to, text, attachments, idempotency_key)
+    }
+
+    /// [`Self::send_proactive_with_receipt`] to `to`, saying whose ask it passes on.
+    pub fn send_proactive_to(
+        &self,
+        to: &Address<'_>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+    ) -> Result<(String, bool), String> {
+        let (sense_id, conversation_id) = (to.sense_id, to.conversation_id);
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -5556,7 +5579,7 @@ impl Host {
             transport,
             conversation_id,
             thread_id: None,
-            in_reply_to: in_reply_to.map(str::to_string),
+            in_reply_to: to.in_reply_to.map(str::to_string),
             kind: OutboundKind::Message,
             stream_id: None,
             text: text.into(),
@@ -5565,6 +5588,7 @@ impl Host {
                 .iter()
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
+            asked_by: to.asked_by.cloned(),
         };
         self.send_unprompted(&link, &params)
     }
@@ -7116,6 +7140,17 @@ fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
     } else {
         reply
     }
+}
+
+/// Where a message the agent sends on its own goes.
+#[derive(Debug, Clone, Copy)]
+pub struct Address<'a> {
+    pub sense_id: &'a str,
+    pub conversation_id: &'a str,
+    /// The message it answers inline.
+    pub in_reply_to: Option<&'a str>,
+    /// Whose ask it passes on to another agent.
+    pub asked_by: Option<&'a AskedBy>,
 }
 
 struct Ctx<'a> {

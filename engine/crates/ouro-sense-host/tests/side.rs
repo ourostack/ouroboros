@@ -754,6 +754,7 @@ fn a_side_turns_words_do_not_settle_a_line_the_busy_turn_was_handed() {
     clock.advance(SEC);
     nora("k2", "book a table for two");
     let handed = Handed {
+        asked_by: None,
         from: "cli",
         text: LINE,
         in_reply_to: None,

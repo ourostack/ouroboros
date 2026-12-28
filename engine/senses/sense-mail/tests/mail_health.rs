@@ -198,6 +198,7 @@ impl Rig {
     /// Asks the sense to email `to` and returns whether it reported the send done.
     fn reply(&self, id: u64, to: &str) -> bool {
         let out = OutboundParams {
+            asked_by: None,
             meta: self.host.meta(),
             idempotency_key: format!("mail-out-{id}"),
             transport: "mail".into(),

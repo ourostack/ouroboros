@@ -29,8 +29,8 @@ use crate::{SENSE_ID, TRANSPORT};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
+    AskedBy, Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind, OutboundParams,
+    RpcError, SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -624,6 +624,7 @@ impl A2AHandler {
                         text: String::new(),
                         composed_ui: None,
                         attachments: vec![],
+                        asked_by: None,
                     };
                     self.deliver(&news, &to, true).is_ok()
                 });
@@ -667,11 +668,21 @@ impl A2AHandler {
         }
         // What this agent is working on, for a Family peer: signed and sealed with the message.
         let board = self.board_file.get();
-        if let (Some(board), Some(fields)) = (
-            board.and_then(|file| crate::peers::board_for(file, &peer.peer_did)),
-            plain.as_object_mut(),
-        ) {
+        let board = board.and_then(|file| crate::peers::board_for(file, &peer.peer_did));
+        // Whose ask it passes on. Only a Family peer hears who and where; the rest hear how far
+        // that person is trusted.
+        let asked = p.asked_by.clone().map(|asked| match &board {
+            Some(_) => asked,
+            None => AskedBy {
+                trust: asked.trust,
+                ..AskedBy::default()
+            },
+        });
+        if let (Some(board), Some(fields)) = (board, plain.as_object_mut()) {
             fields.insert("board".into(), board);
+        }
+        if let (Some(asked), Some(fields)) = (asked, plain.as_object_mut()) {
+            fields.insert("askedBy".into(), json!(asked));
         }
         if let (Some(handoffs), Some(fields)) = (self.own_handoffs(), plain.as_object_mut()) {
             fields.insert(KEY_HANDOFFS_FIELD.into(), json!(handoffs));
