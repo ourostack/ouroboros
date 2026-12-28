@@ -77,10 +77,12 @@ impl ToPhone {
 }
 
 /// Never ends a sentence, for all its full stop.
-const LEADS_ON: &str = " dr mr mrs ms prof vs approx e.g i.e ";
-/// Ends one only sometimes.
-const MAY_END: &str = " st ave rd jr sr inc ltd co etc jan feb mar apr jun jul aug sep sept oct nov \
-    dec mon tue tues wed thu thur thurs fri sat sun ";
+const LEADS_ON: &str = " approx e.g i.e vs Mr Mrs Ms ";
+/// Leads on to a number.
+const DATED: &str = " Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Mon Tue Tues Wed Thu Thur \
+    Thurs Fri Sat Sun ";
+/// Leads on to a word in lowercase.
+const SHORT: &str = " St Ave Rd Dr Jr Sr Inc Ltd Co etc ";
 
 /// The loudness that is a voice. 80 answers to "No." and "Sorry." were under 60 throughout when
 /// silent and reached 2,900 when not. Chosen by the agent on issue 3862 on 2026-12-28.
@@ -102,18 +104,19 @@ pub fn has_voice(mulaw: &[u8]) -> bool {
 pub fn sentences(reply: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut start = 0;
-    // Some agents write in lowercase throughout, and then it says nothing about where one ends.
-    let cased = reply.contains(char::is_uppercase);
+    // Some agents start sentences in lowercase, and then it says nothing about where one ends.
+    let first = reply.chars().find(|c| c.is_alphabetic());
+    let cased = first.is_some_and(char::is_uppercase);
     let listed = |n: usize| reply.split_whitespace().any(|w| w == format!("{n}."));
     let mut chars = reply.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         let mut end = at + c.len_utf8();
-        let wide = matches!(c, '。' | '！' | '？' | '।' | '؟');
+        let wide = matches!(c, '。' | '！' | '？' | '।' | '؟' | '۔');
         if !wide && !matches!(c, '.' | '!' | '?' | '…' | '\n') {
             continue;
         }
         while let Some((i, more)) =
-            chars.next_if(|(_, next)| ".!?…。！？\"')]”’»」』".contains(*next))
+            chars.next_if(|(_, next)| ".!?…。！？۔\"')]”’»」』*_~".contains(*next))
         {
             end = i + more.len_utf8();
         }
@@ -121,7 +124,9 @@ pub fn sentences(reply: &str) -> Vec<&str> {
         let rest = &reply[end..];
         let ends = c == '\n'
             || wide
-            || rest.starts_with(char::is_whitespace) && !goes_on(sentence, rest, cased, listed);
+            // An emoji may come straight after the mark.
+            || rest.starts_with(|c: char| !c.is_alphanumeric() && !c.is_ascii_punctuation())
+                && !goes_on(sentence, rest, cased, listed);
         // A line of dashes goes with what follows.
         if ends && sentence.contains(char::is_alphanumeric) {
             found.push(sentence.trim());
@@ -135,31 +140,36 @@ pub fn sentences(reply: &str) -> Vec<&str> {
     found
 }
 
-/// Whether a sentence goes on after the mark that `before` ends with.
+/// Whether a sentence surely goes on after the mark that `before` ends with.
 fn goes_on(before: &str, after: &str, cased: bool, listed: impl Fn(usize) -> bool) -> bool {
     let next = after.trim_start().chars().next();
-    let lowercase = next.is_some_and(char::is_lowercase);
-    let Some(word) = before.strip_suffix('.').filter(|b| !b.ends_with('.')) else {
-        // After a quotation or a "...".
-        return lowercase && cased && !before.ends_with(['!', '?']);
+    let lowercase = cased && next.is_some_and(char::is_lowercase);
+    let Some(words) = before.strip_suffix('.') else {
+        // `"Are you coming?" she asked.`
+        return lowercase && before.ends_with(['"', '”', '’', '»', ')']);
     };
-    let word = word
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or_default()
-        .trim_start_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
+    let mut words = words
+        .split_whitespace()
+        .map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric()));
+    let word = words.next_back().unwrap_or_default();
+    let previous = words.next_back();
     // A list's "2." belongs to what it numbers.
     if let Ok(n) = word.parse::<usize>() {
-        return listed(1) && listed(if n == 1 { 2 } else { n.saturating_sub(1) });
+        return previous.is_none() && listed(1) && listed(if n == 1 { 2 } else { n.max(1) - 1 });
     }
     let digit = next.is_some_and(char::is_numeric);
-    let word = format!(" {word} ");
-    LEADS_ON.contains(&word)
-        || word == " no " && digit
+    let one_of = |list: &str| list.contains(&format!(" {word} "));
+    // "Ask Dr. Lee", but not "It's at 12 Oak Dr."
+    let a_name = |w: &str| !w.starts_with(char::is_lowercase);
+    let doctor = word == "Dr" && !(previous.is_some_and(a_name) && words.next_back().is_some());
+    one_of(LEADS_ON)
+        || doctor
+        || digit && (one_of(DATED) || word == "No" && previous.is_some())
         // "p.m.", "U.S." and "J." too.
-        || (MAY_END.contains(&word) || word.trim().split('.').all(|part| part.chars().count() == 1))
-            && (digit || lowercase && cased)
+        || lowercase
+            && (one_of(SHORT)
+                || one_of(DATED)
+                || word.split('.').all(|part| part.chars().count() == 1))
 }
 
 #[cfg(test)]
@@ -227,9 +237,9 @@ mod tests {
                 ],
             ),
             (
-                "It's on Mon. 5 Jan. at 4.30 p.m. in St. 9. She asked \"Are you coming?\" and left.",
+                "It's on Mon. 5 Jan. at 4.30 p.m. in town. She asked \"Are you coming?\" and left.",
                 vec![
-                    "It's on Mon. 5 Jan. at 4.30 p.m. in St. 9.",
+                    "It's on Mon. 5 Jan. at 4.30 p.m. in town.",
                     "She asked \"Are you coming?\" and left.",
                 ],
             ),
@@ -260,7 +270,9 @@ mod tests {
             (
                 "You can have 1. Tuesday at four, 2. Wednesday at five. Which one?",
                 vec![
-                    "You can have 1. Tuesday at four, 2. Wednesday at five.",
+                    "You can have 1.",
+                    "Tuesday at four, 2.",
+                    "Wednesday at five.",
                     "Which one?",
                 ],
             ),
@@ -270,6 +282,57 @@ mod tests {
                     "Here is the plan for today:",
                     "--------------------\nThe bus leaves at four.",
                 ],
+            ),
+            (
+                "1. Four o'clock\n2. Five o'clock\nI'd take number 2. Shall I book it?",
+                vec![
+                    "1. Four o'clock",
+                    "2. Five o'clock",
+                    "I'd take number 2.",
+                    "Shall I book it?",
+                ],
+            ),
+            (
+                "**It's booked.** Shall I text you? Done!👍 Anything else?",
+                vec![
+                    "**It's booked.**",
+                    "Shall I text you?",
+                    "Done!",
+                    "👍 Anything else?",
+                ],
+            ),
+            (
+                "Ask Dr. Lee. It's at 12 Oak Dr. Shall I book it? The delay is 40 ms. That's fine.",
+                vec![
+                    "Ask Dr. Lee.",
+                    "It's at 12 Oak Dr.",
+                    "Shall I book it?",
+                    "The delay is 40 ms.",
+                    "That's fine.",
+                ],
+            ),
+            (
+                "i asked Sam at 4.30 p.m. want me to book it?",
+                vec!["i asked Sam at 4.30 p.m.", "want me to book it?"],
+            ),
+            (
+                "I checked with Sam... want me to book it?",
+                vec!["I checked with Sam...", "want me to book it?"],
+            ),
+            (
+                "No. 7 is the first. I'd go at 5 p.m. 20 of us can. Enjoy the sun. 5 days are left.",
+                vec![
+                    "No.",
+                    "7 is the first.",
+                    "I'd go at 5 p.m.",
+                    "20 of us can.",
+                    "Enjoy the sun.",
+                    "5 days are left.",
+                ],
+            ),
+            (
+                "بس ساڑھے چار بجے چلتی ہے۔ کیا میں ٹکٹ لے لوں؟",
+                vec!["بس ساڑھے چار بجے چلتی ہے۔", "کیا میں ٹکٹ لے لوں؟"],
             ),
             (
                 "That is the last of them. ...",

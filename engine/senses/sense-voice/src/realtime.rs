@@ -1,6 +1,7 @@
 //! OpenAI Realtime: the session the media plane opens for each call, the frames it sends, and
 //! the handling of the events that concern the sense (transcripts, caller speech, failed
-//! transcriptions). The model is the call's ears and voice; the agent's mind writes the replies.
+//! transcriptions). The model is the call's ears, and its voice unless a speech model is; the
+//! agent's mind writes the replies.
 
 use crate::handler::{TranscriptionRecovery, VoiceHandler};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
