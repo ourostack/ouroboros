@@ -911,3 +911,19 @@ fn the_owner_is_the_one_family_human_with_a_local_id() {
     write("f.json", record("other", "human", "family", &["local"]));
     assert_eq!(bundle.owner(), None, "two possible owners means no owner");
 }
+
+/// Two copies of an agent each changed Pat, and git kept both records, one a line.
+#[test]
+fn a_friend_two_copies_changed_is_one_person_with_the_lower_access() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("friends")).unwrap();
+    let merged = include_str!("../../ouro-core/tests/fixtures/merged-friend.jsonl");
+    std::fs::write(dir.path().join("friends/pat.json"), merged).unwrap();
+    let friends = BundleFriends::new(dir.path());
+    let records = friends.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].name, "Pat");
+    assert_eq!(records[0].trust_level, Trust::Stranger);
+    assert!(records[0].revoked());
+    assert!(friends.lookup("github", "old").is_none());
+}
