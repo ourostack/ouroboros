@@ -49,7 +49,7 @@ for (const name of fs.readdirSync(path.join(repo, "SerpentGuide.ouro/psyche"))) 
   if (name.endsWith(".md")) fs.copyFileSync(path.join(repo, "SerpentGuide.ouro/psyche", name), path.join(root, "psyche", name))
 }
 const lane = { provider: "azure", model: "gpt-5" }
-fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ version: 2, enabled: true, humanFacing: lane, agentFacing: lane }))
+fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ version: 2, enabled: true, vault: { email: "stand-in@example.invalid", serverUrl: "http://127.0.0.1:1" }, humanFacing: lane, agentFacing: lane }))
 fs.writeFileSync(lock, "")
 
 let daemon
@@ -63,10 +63,12 @@ function start() {
   say("daemon started")
 }
 async function restart() {
-  const gone = new Promise((done) => daemon.once("exit", done))
-  daemon.kill("SIGTERM")
-  setTimeout(() => daemon.kill("SIGKILL"), 20_000).unref()
+  const old = daemon
+  const gone = new Promise((done) => old.once("exit", done))
+  old.kill("SIGTERM")
+  const force = setTimeout(() => old.kill("SIGKILL"), 20_000)
   await gone
+  clearTimeout(force)
   start()
 }
 const state = () => { try { return JSON.parse(fs.readFileSync(stateFile, "utf8")) } catch { return null } }
@@ -90,7 +92,7 @@ async function watch(minutes, until) {
     const now = JSON.stringify(state())
     if (now !== shown) { say("STATE", now); shown = now }
     for (const [file, text] of notes()) if (!seen.has(file)) { seen.add(file); say("NOTE FILE", file, text) }
-    if (daemon.exitCode !== null) throw new Error("the daemon died")
+    if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error("the daemon died")
     if (until?.()) return true
     await sleep(2_000)
   }
@@ -104,6 +106,7 @@ const turnsWith = (text, since = 0) => turns.filter((turn) => turn.at >= since &
 try {
   start()
   check("a critical result is recorded", await watch(6, () => Object.keys(state()?.incidents ?? {}).length > 0))
+  if (!results[0]) throw new Error("nothing was recorded, so the rest can't be tried")
   const first = JSON.stringify(Object.fromEntries(Object.entries(state()?.incidents ?? {}).map(([name, incident]) => [name, incident.since])))
   say("start times", first)
   await watch(4)
