@@ -152,7 +152,7 @@ export interface MaterializedApprovalTerminal {
   revision: string
 }
 
-const APPROVAL_TERMINAL_TEXT: Partial<Record<ApprovalRecord["state"], string>> = {
+export const APPROVAL_TERMINAL_TEXT: Readonly<Partial<Record<ApprovalRecord["state"], string>>> = {
   denied: "approval-denied: approval denied by requester; the protected action was not executed",
   expired: "approval expired before execution; the protected action was not executed",
   drifted: "approval became invalid before execution; the protected action was not executed",

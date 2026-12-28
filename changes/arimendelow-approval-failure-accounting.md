@@ -1,0 +1,1 @@
+On v1, if a change failed and approval for a retry expired, became invalid or was abandoned, asking again still requires the agent to retry the change or say it remains unconfirmed. A denial or a change that may already have run stops forced retries.

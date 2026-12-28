@@ -109,6 +109,7 @@ vi.mock("../../arc/obligations", () => ({
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, RunAgentOutcome } from "../../heart/core"
+import { APPROVAL_TERMINAL_TEXT } from "../../heart/session-events"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { houseChoreTool, loadSampleProductNow, sampleProduct } from "../test-helpers/sample-product"
 
@@ -960,6 +961,48 @@ describe("rest tool in runAgent", () => {
 
     expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_restart"])
     expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
+  })
+
+  const lapsedApprovals = ["expired", "drifted", "abandoned_before_attempt"] as const
+  const restartApproval = (state: keyof typeof APPROVAL_TERMINAL_TEXT) => [
+    restartCall("call_approval"),
+    { role: "tool", tool_call_id: "call_approval", content: APPROVAL_TERMINAL_TEXT[state] },
+  ]
+
+  it.each(lapsedApprovals)("keeps a failed restart owed when approval ends as %s", async (state) => {
+    mockCreate.mockImplementation(() => makeStream([makeChunk("It restarted.")]))
+    const result = await runAgent([
+      ...earlierFailedRestart.slice(0, -1),
+      ...restartApproval(state),
+      { role: "user", content: restartRequest },
+    ], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
+
+    expect(mockCreate.mock.calls[0][0].tools).toMatchObject([{ function: { name: "house_restart" } }])
+    expect(result).toMatchObject({ outcome: "blocked", completion: { answer: expect.stringContaining("without confirming") } })
+  })
+
+  it.each(lapsedApprovals)("does not force a restart when only the approval ended as %s", async (state) => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("The restart didn't run.")))
+    const result = await runAgent([
+      { role: "user", content: restartRequest },
+      ...restartApproval(state),
+      { role: "user", content: restartRequest },
+    ], makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
+
+    expect(result.outcome).toBe("settled")
+  })
+
+  it.each(["denied", "attempted_indeterminate"] as const)("does not force a failed restart again after %s", async (state) => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I won't retry the restart.")))
+    const execTool = vi.fn()
+    const result = await runAgent([
+      ...earlierFailedRestart.slice(0, -1),
+      ...restartApproval(state),
+      { role: "user", content: restartRequest },
+    ], makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool })
+
+    expect(result.outcome).toBe("settled")
+    expect(execTool).not.toHaveBeenCalled()
   })
 
   it("rejects a different mutation while forcing an unresolved historical effect", async () => {
