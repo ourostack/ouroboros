@@ -344,13 +344,22 @@ pub(super) fn report_with(
     data
 }
 
-/// The bundle's own findings.
+/// The bundle's own findings. This binary looks for the plugins of the release it is from, so while
+/// the update job has installed it and has yet to restart the agent, one the running daemon has
+/// isn't missing.
 fn bundle_report(
     daemon: &Daemon,
-    _status: Option<&Value>,
-    _restarting: Option<&crate::auto_update::Restarting>,
+    status: Option<&Value>,
+    restarting: Option<&crate::auto_update::Restarting>,
 ) -> Value {
-    daemon.doctor()
+    let waits = |s: &&Value| {
+        restarting.is_some_and(|r| {
+            s["installed_engine"]["commit"] == r.commit && s["engine"]["commit"] != r.commit
+        })
+    };
+    let has = status.filter(waits).and_then(|s| s["plugins"].as_array());
+    let has = has.into_iter().flatten().filter_map(Value::as_str);
+    daemon.doctor_beside(&has.collect::<Vec<_>>())
 }
 
 const DATABASE_LOCK_LOST: &str = "database_lock_lost";

@@ -3488,8 +3488,14 @@ impl Daemon {
     }
 
     pub fn doctor(&self) -> Value {
+        self.doctor_beside(&[])
+    }
+
+    /// [`Self::doctor`], when the daemon that runs the agent is another build that `has` these
+    /// plugins loaded: this build lacking its own copy of one isn't a fault yet.
+    pub fn doctor_beside(&self, has: &[&str]) -> Value {
         let mut diagnostics = self.bundle().diagnostics().to_vec();
-        let plugin_problems = self.extensions().plugin_problems();
+        let plugin_problems = self.extensions().plugin_problems_beside(has);
         diagnostics.extend(plugin_problems.iter().map(|why| {
             Diagnostic::new(
                 Severity::Error,
