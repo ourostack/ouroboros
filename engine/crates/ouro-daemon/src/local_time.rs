@@ -223,11 +223,16 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
 
 /// A local time in `tz` as UTC milliseconds: `HH:MM` (24-hour) or `9am`/`9:30pm` is its next
 /// occurrence after `now_ms`; `YYYY-MM-DDTHH:MM[:SS]` is that wall-clock time. A time skipped
-/// by a daylight-saving jump lands just after it.
-pub(crate) fn local_run_at(tz: &TimeZone, text: &str, now_ms: u64) -> Result<u64, String> {
+/// by a daylight-saving jump lands just after it. `field` is the input an error names.
+pub(crate) fn local_time_ms(
+    tz: &TimeZone,
+    field: &str,
+    text: &str,
+    now_ms: u64,
+) -> Result<u64, String> {
     let bad = || {
         format!(
-            "`run_at` `{text}` with `time_zone`: give a local time like `09:00`, `9am` or \
+            "`{field}` `{text}` with `time_zone`: give a local time like `09:00`, `9am` or \
              `2026-12-21T09:00`"
         )
     };
@@ -457,27 +462,27 @@ mod tests {
         // 20:00Z on 7 March is noon in Los Angeles; the next morning is after the jump to PDT.
         let now = ms("2026-03-07T20:00:00Z");
         assert_eq!(
-            local_run_at(&la, "9am", now),
+            local_time_ms(&la, "run_at", "9am", now),
             Ok(ms("2026-03-08T16:00:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "12:30pm", now),
+            local_time_ms(&la, "run_at", "12:30pm", now),
             Ok(ms("2026-03-07T20:30:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "12am", now),
+            local_time_ms(&la, "run_at", "12am", now),
             Ok(ms("2026-03-08T08:00:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "18:45", now),
+            local_time_ms(&la, "run_at", "18:45", now),
             Ok(ms("2026-03-08T02:45:00Z"))
         );
         assert_eq!(
-            local_run_at(&la, "2026-07-01T09:00", now),
+            local_time_ms(&la, "run_at", "2026-07-01T09:00", now),
             Ok(ms("2026-07-01T16:00:00Z"))
         );
         for bad in ["9", "13pm", "25:00", "soon"] {
-            assert!(local_run_at(&la, bad, now).is_err(), "{bad}");
+            assert!(local_time_ms(&la, "run_at", bad, now).is_err(), "{bad}");
         }
         assert_eq!(
             local_label(&la, ms("2026-07-01T16:00:00Z"), "Sam's time"),
