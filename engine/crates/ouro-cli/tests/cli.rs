@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -1879,6 +1880,69 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
     assert!(down.status.success());
     let down_json: Value = serde_json::from_slice(&down.stdout).unwrap();
     assert_eq!(down_json["data"]["was_running"], true);
+}
+
+#[test]
+fn up_says_why_a_daemon_ended_while_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let taken = dir.path().join("somebody-elses-file");
+    std::fs::write(&taken, "kept").unwrap();
+    let asked = Instant::now();
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--bundle", b, "--synthetic", "--json"])
+        .args(["--sense-socket", taken.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let took = asked.elapsed();
+    assert!(!up.status.success());
+    let v: Value = serde_json::from_slice(&up.stdout).unwrap();
+    println!("took {took:?}: {}", v["error"]["problem"]);
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(
+        problem.starts_with("the daemon stopped while starting: cannot bind sense socket")
+            && problem.contains("refusing to replace"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("--sense-socket")
+    );
+    // Half the minute it used to wait, so a busy runner's slow process start doesn't fail this.
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "kept");
+}
+
+#[test]
+fn up_refuses_a_path_too_long_for_its_socket_before_it_starts_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("a".repeat(120));
+    std::fs::create_dir(&deep).unwrap();
+    let root = bundle(&deep, "synthetic");
+    let b = root.to_str().unwrap();
+    let len = root.join("state").join("sense.sock").as_os_str().len();
+    let longest = if cfg!(target_os = "macos") { 103 } else { 107 };
+    for args in [
+        &["up", "--bundle", b, "--json"][..],
+        &["up", "--check", "--bundle", b, "--json"],
+    ] {
+        let asked = Instant::now();
+        let v = json_of(&call(args));
+        println!("took {:?}: {}", asked.elapsed(), v["error"]["problem"]);
+        let problem = v["error"]["problem"].as_str().unwrap();
+        assert!(
+            problem.ends_with(&format!(
+                "its path is {len} bytes and this system allows {longest}, so it is {} too long",
+                len - longest
+            )),
+            "{v}"
+        );
+    }
+    assert!(!root.join("state/daemon.starting").exists());
 }
 
 #[test]

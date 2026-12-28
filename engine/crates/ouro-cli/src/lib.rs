@@ -24,6 +24,7 @@ mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
+mod early_end;
 mod first_backup;
 mod flight_cli;
 mod hatch;
@@ -70,7 +71,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -2418,11 +2419,43 @@ fn starting_status(agent: String) -> ExecResult {
 
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
+    let result = start_daemon(p, daemon, lane, stdin);
+    if has(p, "foreground")
+        && !has(p, "check")
+        && let ExecResult::Outcome { outcome, .. } = &result
+        && let Some(error) = &outcome.error
+    {
+        early_end::leave(&root, error);
+    }
+    result
+}
+
+/// The refusal for a sense socket path longer than this system allows.
+fn socket_path_refusal(p: &Parsed, root: &Path) -> Option<Box<OutcomeBuilder>> {
+    let path = flag(p, "sense-socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_sense_socket_path(root));
+    let problem = ouro_daemon::sense_bridge::socket_path_too_long(&path)?;
+    Some(Box::new(failure(
+        "up",
+        "control_api_error",
+        format!("cannot make the sense socket `{}`: {problem}", path.display()),
+        "move the agent to a folder with a shorter path, or pass `--sense-socket <path>` naming a shorter one"
+            .into(),
+    )))
+}
+
+fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
+    let asked_ms = early_end::now_ms();
+    let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
     let explicit_model =
         has(p, "synthetic") || has(p, "credential-stdin") || has(p, "credential-file");
     if has(p, "check") {
         if explicit_model && let Err(o) = model_for(p, &daemon, lane, stdin) {
+            return refused(o);
+        }
+        if let Some(o) = socket_path_refusal(p, &root) {
             return refused(o);
         }
         let text = format!("The daemon for `{agent}` would start.");
@@ -2465,6 +2498,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             Err(silent) => return *silent,
         }
     };
+    if running.is_none()
+        && let Some(o) = socket_path_refusal(p, &root)
+    {
+        return refused(o);
+    }
     let custom = UP_SETUP.iter().any(|name| has(p, name));
     let managed = !custom
         && !has(p, "foreground")
@@ -2685,6 +2723,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 };
             }
         };
+        early_end::clear(&root);
         // A service can start this process directly, with no `up` waiting for it to answer.
         let minder = minded();
         if !minder.is_empty() {
@@ -2802,39 +2841,43 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     };
     let launch_agent = by_launchd.ok().flatten();
     let spawned = if launch_agent.is_some() || systemd_unit.is_some() {
-        Ok(())
+        Ok(None)
     } else {
         let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
         spawn_detached_daemon(&exe, &bg_args, forwarded_stdin.as_ref())
     };
     drop(forwarded_stdin);
-    if let Err(e) = spawned {
-        let o = OutcomeBuilder::failed(
-            "up",
-            AxErrorShape {
-                code: "spawn_failed".into(),
-                exit: EXIT_ERROR,
-                thing: "up".into(),
-                problem: format!("failed to launch background daemon: {e}"),
-                fix: Some(format!(
-                    "run `{TOOL_NAME} up --foreground --bundle {}`",
-                    root.display()
-                )),
-                actor: Some("agent-runnable".into()),
-                valid: None,
-                detail: None,
-            },
-        );
-        let text = o
-            .error
-            .as_ref()
-            .map(|s| error_line(TOOL_NAME, s))
-            .unwrap_or_default();
-        return ExecResult::Outcome {
-            outcome: Box::new(o),
-            text,
-        };
-    }
+    let child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let o = OutcomeBuilder::failed(
+                "up",
+                AxErrorShape {
+                    code: "spawn_failed".into(),
+                    exit: EXIT_ERROR,
+                    thing: "up".into(),
+                    problem: format!("failed to launch background daemon: {e}"),
+                    fix: Some(format!(
+                        "run `{TOOL_NAME} up --foreground --bundle {}`",
+                        root.display()
+                    )),
+                    actor: Some("agent-runnable".into()),
+                    valid: None,
+                    detail: None,
+                },
+            );
+            let text = o
+                .error
+                .as_ref()
+                .map(|s| error_line(TOOL_NAME, s))
+                .unwrap_or_default();
+            return ExecResult::Outcome {
+                outcome: Box::new(o),
+                text,
+            };
+        }
+    };
+    let mut watch = early_end::Watch::new(&root, asked_ms, child);
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
@@ -2884,6 +2927,36 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 ),
                 outcome: Box::new(out),
             };
+        }
+        if let Some(ended) = watch.ended() {
+            let again = match (&launch_agent, &systemd_unit) {
+                (Some(label), _) => format!("; launchd starts it again, as {label}"),
+                (_, Some(unit)) => format!("; systemd starts it again, as {unit}"),
+                _ => String::new(),
+            };
+            let error = match ended {
+                early_end::Ended::Because(mut error) => {
+                    error.problem = format!(
+                        "the daemon stopped while starting: {}{again}",
+                        error.problem.trim_end_matches('.')
+                    );
+                    error
+                }
+                early_end::Ended::Unexplained(exit) => {
+                    let how = exit.map_or(String::new(), |exit| format!(" ({exit})"));
+                    let inspect = failure(
+                        "up",
+                        "control_api_error",
+                        format!("the daemon stopped while starting{how} and left no reason{again}"),
+                        format!(
+                            "run `{TOOL_NAME} up --foreground --bundle {}` to see what it says",
+                            root.display()
+                        ),
+                    );
+                    return refused(Box::new(inspect));
+                }
+            };
+            return refused(Box::new(OutcomeBuilder::failed("up", error)));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -3001,7 +3074,8 @@ fn windows_quote_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Spawns the background daemon without leaking the caller's stdout/stderr pipes.
+/// Spawns the background daemon without leaking the caller's stdout/stderr pipes, and answers its
+/// process where this one is its parent (not on Windows).
 ///
 /// When `credential_stdin` is provided, the secret is piped solely over the child's stdin
 /// (never in argv, environment variables, or disk files).
@@ -3016,7 +3090,7 @@ fn spawn_detached_daemon(
     exe: &Path,
     args: &[String],
     credential_stdin: Option<&Zeroizing<String>>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<Child>> {
     #[cfg(windows)]
     {
         fn ps_quote(s: &str) -> String {
@@ -3087,7 +3161,7 @@ fn spawn_detached_daemon(
             }
             let status = child.wait()?;
             return if status.success() {
-                Ok(())
+                Ok(None)
             } else {
                 Err(std::io::Error::other(format!(
                     "powershell credential relay exited with {status}"
@@ -3115,7 +3189,7 @@ fn spawn_detached_daemon(
             .stderr(Stdio::null())
             .status()?;
         if status.success() {
-            Ok(())
+            Ok(None)
         } else {
             Err(std::io::Error::other(format!(
                 "powershell Start-Process exited with {status}"
@@ -3131,16 +3205,17 @@ fn spawn_detached_daemon(
             .stderr(Stdio::null());
         // A terminal that closes, or Ctrl-C in it, ends everything in the group of what it runs.
         ouro_core::hooks::own_process_group(&mut daemon);
-        if let Some(cred) = credential_stdin {
+        let child = if let Some(cred) = credential_stdin {
             let mut child = daemon.stdin(Stdio::piped()).spawn()?;
             if let Some(mut child_stdin) = child.stdin.take() {
                 child_stdin.write_all(cred.as_bytes())?;
                 child_stdin.flush()?;
             }
+            child
         } else {
-            daemon.stdin(Stdio::null()).spawn()?;
-        }
-        Ok(())
+            daemon.stdin(Stdio::null()).spawn()?
+        };
+        Ok(Some(child))
     }
 }
 
