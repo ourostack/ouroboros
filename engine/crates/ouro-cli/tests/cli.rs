@@ -2380,7 +2380,8 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
         format!(
             "case \"$1 $2\" in\n\
              print\\ */bot.*) [ -f '{at}/loaded' ];;\n\
-             bootout*) kill \"$(cat '{at}/loaded')\"; rm '{at}/loaded';;\n\
+             bootout*) pid=\"$(cat '{at}/loaded')\"; kill \"$pid\"; rm '{at}/loaded'\n\
+             while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done;;\n\
              bootstrap*) '{exe}' up --foreground --bundle '{b}' >/dev/null 2>&1 & echo $! > '{at}/loaded';;\n\
              esac"
         ),
@@ -2410,6 +2411,8 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
     let down = ouro("down");
     assert_eq!(down["data"]["was_running"], true, "{down}");
     assert_eq!(down["data"]["launch_agent"], label);
+    // The daemon took its record away as it ended, and `down` still says which one it stopped.
+    assert!(down["data"]["pid"].is_u64(), "{down}");
     assert!(!home.join("loaded").exists() && !running());
 }
 
