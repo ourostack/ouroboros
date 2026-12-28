@@ -2553,10 +2553,20 @@ mod tests {
         mac.untouched();
     }
 
-    /// An address on this Mac that nothing listens on.
+    /// An address on this Mac that nothing listens on, and that no other test here is given. It is
+    /// below the ports a system picks for `:0`, where a server in another test could take it.
     fn free() -> String {
-        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        at.local_addr().unwrap().to_string()
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        const FIRST: u16 = 20_000;
+        const COUNT: u16 = 10_000;
+        // Test runs side by side start apart.
+        let start = (std::process::id() % u32::from(COUNT)) as u16;
+        (0..COUNT)
+            .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed) % COUNT) % COUNT)
+            .map(|port| format!("127.0.0.1:{port}"))
+            .find(|at| !answers(at.parse().unwrap()) && std::net::TcpListener::bind(at).is_ok())
+            .unwrap()
     }
 
     #[test]
