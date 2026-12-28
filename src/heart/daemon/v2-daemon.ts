@@ -6,9 +6,32 @@ import * as path from "path"
 import { StringDecoder } from "string_decoder"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { isLibraryKind, listAllBundleAgents, type AgentDiscoveryOptions } from "./agent-discovery"
+import type { AgentProvider } from "../identity"
 import { readJsonObject, runsOnOuroV2 } from "./v2-bundle"
 
 export { findLiveV2Daemon, isV2Bundle, runsOnOuroV2, type LiveV2Daemon } from "./v2-bundle"
+
+/** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
+export const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
+
+export interface OuroCommandLookup {
+  homeDir?: string
+  searchPath?: string
+  platform?: NodeJS.Platform
+}
+
+/**
+ * How to run `ouro` in the terminal the person is in. A first `npx ouro.bot` adds ouro to the shell's profile, which only
+ * new terminals read, so until then its commands need the whole path. That install adds nothing on Windows.
+ */
+export function ouroHere(lookup: OuroCommandLookup = {}): string {
+  const { homeDir = os.homedir(), searchPath = process.env.PATH ?? "", platform = process.platform } = lookup
+  if (platform === "win32") return "ouro"
+  // npx and npm put node_modules/.bin on the PATH of what they run, and the person's own terminal doesn't have it.
+  const dirs = searchPath.split(path.delimiter).filter((dir) => dir && !/[\\/]node_modules[\\/]\.bin[\\/]?$/.test(dir))
+  const installed = fs.existsSync(path.join(homeDir, ".ouro-cli", "bin", "ouro"))
+  return installed && !dirs.some((dir) => fs.existsSync(path.join(dir, "ouro"))) ? "~/.ouro-cli/bin/ouro" : "ouro"
+}
 
 export function hasStartupOwnerFile(bundleRoot: string): boolean {
   return fs.existsSync(path.join(bundleRoot, "state", "daemon.starting.owner"))
@@ -266,7 +289,9 @@ async function runInTerminal(binary: string, args: string[], input?: string, sug
   if (suggestsForAgent !== undefined) {
     // Loaded here because this file is part of every `ouro` start.
     const { sayOuro } = await import("./say-ouro")
-    asOuro = (text) => sayOuro(text, suggestsForAgent)
+    const { commandsHere } = await import("./hatch-prompts")
+    const ouro = ouroHere()
+    asOuro = (text) => commandsHere(sayOuro(text, suggestsForAgent), ouro)
   }
   let child: ChildProcess | undefined
   // A coding tool stops its server by signalling this process alone, and must not leave ouro-v2 behind.

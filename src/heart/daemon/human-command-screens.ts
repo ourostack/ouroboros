@@ -131,7 +131,8 @@ export function resolveOuroHomeAction(answer: string, actions: HomeScreenAction[
   if (byKey) return byKey
   const byAgent = actions.find((action) => action.agent?.toLowerCase() === normalized)
   if (byAgent) return byAgent
-  return actions.find((action) => action.kind === normalized || action.label.toLowerCase() === normalized)
+  const kind = ["q", "quit", "cancel"].includes(normalized) ? "exit" : normalized
+  return actions.find((action) => action.kind === kind || action.label.toLowerCase() === normalized)
 }
 
 export function renderOuroHomeScreen(options: HomeScreenOptions): string {

@@ -2,7 +2,8 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { askForProvider, commandsHere, ouroHere, providerNamed, V2_PROVIDERS } from "../../../heart/daemon/hatch-prompts"
+import { askForProvider, commandsHere, providerNamed } from "../../../heart/daemon/hatch-prompts"
+import { ouroHere, V2_PROVIDERS } from "../../../heart/daemon/v2-daemon"
 
 describe("which provider a new person means", () => {
   it.each([
@@ -57,7 +58,7 @@ describe("how ouro runs in this terminal", () => {
   })
 
   it("replaces only commands", () => {
-    expect(commandsHere("Ada: ouro is fine. See: ouro doctor --agent Ada, or `ouro up`\nouro status", "~/o")).toBe("Ada: ouro is fine. See: ~/o doctor --agent Ada, or `~/o up`\n~/o status")
+    expect(commandsHere("Ada: ouro updates itself. See: ouro doctor --agent Ada, or `ouro up`\nouro status", "~/o")).toBe("Ada: ouro updates itself. See: ~/o doctor --agent Ada, or `~/o up`\n~/o status")
   })
 
   it("is ouro where npx installed nothing", () => expect(ouroHere({ homeDir: home, searchPath: "", platform: "linux" })).toBe("ouro"))

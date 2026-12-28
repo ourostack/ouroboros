@@ -43,6 +43,7 @@ describe("human command screens", () => {
     expect(resolveOuroHomeAction("slugger", actions)?.kind).toBe("chat")
     expect(resolveOuroHomeAction("repair", actions)?.kind).toBe("repair")
     expect(resolveOuroHomeAction("Show help", actions)?.kind).toBe("help")
+    expect(resolveOuroHomeAction("Q", actions)?.kind).toBe("exit")
     expect(resolveOuroHomeAction("   ", actions)).toBeUndefined()
   })
 
