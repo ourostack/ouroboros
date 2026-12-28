@@ -1,0 +1,1 @@
+- `track_promise` takes a one-time reminder that wakes only the agent as `kept_by`. It used to refuse one. That reminder never closes the promise: once it has run, the promise is back on the now board until the agent tells the person and closes it.
