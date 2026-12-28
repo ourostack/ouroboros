@@ -18,6 +18,7 @@ import { DEFAULT_DAEMON_SOCKET_PATH, checkDaemonSocketAlive, sendDaemonCommand }
 import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
+import { refreshInstalledLauncher } from "./ouro-path-installer"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
 import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
@@ -198,7 +199,11 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         return { ok: false, detail: failureTail(error instanceof Error ? error.message : String(error)) }
       }
     },
-    activate: (version) => activateVersion(version, { homeDir }),
+    activate: (version) => {
+      activateVersion(version, { homeDir })
+      // A machine without this daemon has nothing else that keeps the launcher current.
+      refreshInstalledLauncher({ homeDir, runningFrom: __dirname })
+    },
     uncertainDaemonFallback: version => version === "unknown" || (!version && fs.existsSync(socketPath)) ? getPreviousVersion({ homeDir }) : null,
     pruneAfterUpdate: (preserve) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, preserve }) },
     pruneWaiting: (waiting, preserve) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, waiting, preserve }) },

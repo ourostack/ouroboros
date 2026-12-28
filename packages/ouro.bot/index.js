@@ -26,7 +26,6 @@ const LAUNCHER_SCRIPT = `#!/usr/bin/env node
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const cp = require("child_process");
 const home = path.join(os.homedir(), ".ouro-cli");
 const current = path.join(home, "CurrentVersion");
 const intentPath = path.join(home, "version-intent.json");
@@ -69,10 +68,9 @@ if (!fs.existsSync(entry)) {
   process.stderr.write("ouro not installed. Run: npx ouro.bot@latest\\n");
   process.exit(1);
 }
-const result = cp.spawnSync(process.execPath, [entry, ...process.argv.slice(2)], { stdio: "inherit" });
-if (result.error) throw result.error;
-if (result.signal) process.kill(process.pid, result.signal);
-process.exit(result.status == null ? 1 : result.status);
+// Become the program: a second Node process waiting beside it would hold 40 MB for as long as the command runs.
+process.argv[1] = entry;
+require(entry);
 `;
 
 function resolveBundledVersion() {

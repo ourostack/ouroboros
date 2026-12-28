@@ -80,3 +80,17 @@ describe.runIf(process.platform === "darwin")("ouro up started by an agent's she
     expect(check("0")).toEqual({ inside: true, reason: "daemon_ancestor", xpcServiceName: "0", daemonPid: process.pid })
   })
 })
+
+describe("the launcher", () => {
+  it("becomes the command it runs, so no second Node process waits beside it", () => {
+    const { home } = installChain()
+    const entry = path.join(home, ".ouro-cli", "CurrentVersion", "node_modules", "@ouro.bot", "cli", "dist", "heart", "daemon", "ouro-entry.js")
+    fs.writeFileSync(entry, "console.log(JSON.stringify({ parent: process.ppid, argv: process.argv.slice(1) })); process.exitCode = 7")
+    const result = spawnSync(process.execPath, [path.join(home, ".ouro-cli", "bin", "ouro-launcher.js"), "msg", "--to", "butler"], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: home },
+    })
+    expect(JSON.parse(result.stdout)).toEqual({ parent: process.pid, argv: [entry, "msg", "--to", "butler"] })
+    expect(result.status).toBe(7)
+  })
+})

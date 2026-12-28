@@ -4,6 +4,9 @@ import type { ChildProcess, SpawnOptionsWithoutStdio } from "child_process"
 import {
   buildMcpBridgeRepairGuidance,
   classifyMcpBoundary,
+  MCP_CANARY_HEALTHY_MS,
+  MCP_CANARY_LONGEST_RETRY_MS,
+  MCP_CANARY_RETRY_MS,
   createMcpStatusCanaryProbe,
   DEFAULT_CANARY_TIMEOUT_MS,
   formatMcpStatusDoctorResult,
@@ -710,12 +713,64 @@ describe("mcp canary", () => {
     const probe = createMcpStatusCanaryProbe({
       agent: "slugger",
       spawnImpl: spawnFake(child),
-    } as Parameters<typeof createMcpStatusCanaryProbe>[0])
+    } as Parameters<typeof createMcpStatusCanaryProbe>[0], () => "")
 
     await expect(probe.check()).resolves.toEqual({
       ok: true,
       detail: expect.stringContaining("mcp canary ok"),
     })
+  })
+
+  function statusProbe(statuses: string[]) {
+    const spawnImpl = vi.fn(() => createFakeChild(statuses.shift()!) as unknown as ChildProcess)
+    const world = { clock: 0, senses: "mail:running" }
+    const probe = createMcpStatusCanaryProbe({ agent: "slugger", spawnImpl }, () => world.senses, () => world.clock)
+    return { spawnImpl, world, probe }
+  }
+
+  it("asks a healthy bridge again only after an hour, and a failing one less and less often", async () => {
+    const good = "daemon=running\thealth=ok"
+    const bad = "daemon=stopped\thealth=error"
+    const { spawnImpl, world, probe } = statusProbe([good, bad, bad, bad, bad, good, bad])
+
+    const first = await probe.check()
+    world.clock = MCP_CANARY_HEALTHY_MS - 1
+    expect(await probe.check()).toEqual(first)
+    expect(spawnImpl).toHaveBeenCalledTimes(1)
+
+    world.clock = MCP_CANARY_HEALTHY_MS
+    expect((await probe.check()).ok).toBe(false)
+    let asked = 2
+    for (const wait of [MCP_CANARY_RETRY_MS, MCP_CANARY_RETRY_MS * 2, MCP_CANARY_RETRY_MS * 4, MCP_CANARY_LONGEST_RETRY_MS]) {
+      world.clock += wait - 1
+      expect((await probe.check()).ok).toBe(false)
+      expect(spawnImpl).toHaveBeenCalledTimes(asked)
+      world.clock += 1
+      await probe.check()
+      expect(spawnImpl).toHaveBeenCalledTimes(asked += 1)
+    }
+
+    // It answered, so the next failure starts from the short wait again.
+    world.clock += MCP_CANARY_HEALTHY_MS
+    expect((await probe.check()).ok).toBe(false)
+    world.clock += MCP_CANARY_RETRY_MS - 1
+    await probe.check()
+    expect(spawnImpl).toHaveBeenCalledTimes(7)
+  })
+
+  it("asks again at once when the daemon sees a sense fail or recover", async () => {
+    const { spawnImpl, world, probe } = statusProbe([
+      "daemon=running\thealth=ok\nsense=mail:running",
+      "daemon=running\thealth=ok\nsense=mail:error",
+      "daemon=running\thealth=ok\nsense=mail:running",
+    ])
+    expect((await probe.check()).ok).toBe(true)
+    world.senses = "mail:error"
+    expect(await probe.check()).toMatchObject({ ok: false, detail: expect.stringContaining("sense=mail:error") })
+    await probe.check()
+    expect(spawnImpl).toHaveBeenCalledTimes(2)
+    world.senses = "mail:running"
+    expect((await probe.check()).ok).toBe(true)
   })
 
   it("formats canary output for the CLI", () => {
