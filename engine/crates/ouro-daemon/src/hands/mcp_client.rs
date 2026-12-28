@@ -2884,8 +2884,8 @@ fn version(entry: &McpServerEntry) -> Option<Version> {
 }
 
 /// The friends version `client` is connected to: what it says itself, or `launch` when it says the
-/// `0.1.0` that every alpha so far does. A server of another name, such as a proxy or a fork, says
-/// its own version and not that of the friends behind it.
+/// `0.1.0` that every alpha through 58 does. A server of another name, such as a proxy or a fork,
+/// says its own version and not that of the friends behind it.
 fn running(client: &Client, launch: &Version) -> Option<Version> {
     let info = client.server_info();
     if info["name"] != "friends-mcp-server" {

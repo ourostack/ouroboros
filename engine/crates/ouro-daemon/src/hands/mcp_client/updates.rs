@@ -3,16 +3,16 @@
 
 use super::{
     Client, Connection, McpClientTools, McpEntryTransport, McpServerEntry, ServerSlot, ServerState,
-    Startup, Status, parse_entries,
+    Startup, Status, parse_entries, running, version,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
+use crate::friends_living::FRIENDS_PACKAGE as FRIENDS;
 use crate::heart::copies::Turn;
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-const FRIENDS: &str = "@ouro.bot/friends";
 const REGISTRY: &str = "https://registry.npmjs.org";
 
 pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
@@ -21,21 +21,6 @@ pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
     let config = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
         .map_err(|e| format!("invalid agent.json: {e}"))?;
     Ok((text, config))
-}
-
-// Only the package argument of this known invocation, never a server name, scope prefix,
-// argument to another program, version range, or npm option.
-fn version(entry: &McpServerEntry) -> Option<Version> {
-    let McpEntryTransport::Stdio { command, args, .. } = &entry.transport else {
-        return None;
-    };
-    let [yes, spec, ..] = args.as_slice() else {
-        return None;
-    };
-    if command != "npx" || !matches!(yes.as_str(), "-y" | "--yes") {
-        return None;
-    }
-    Version::parse(spec.strip_prefix(FRIENDS)?.strip_prefix('@')?).ok()
 }
 
 /// Whether two entries differ in nothing but the exact Friends version they launch.
@@ -147,19 +132,6 @@ impl Package {
             "rollback": self.rollback.as_ref().filter(|_| choice == Some("auto")).map(|(v, why)| json!({"version": v.to_string(), "why": why})),
         })
     }
-}
-
-// Friends through alpha.58 reports a constant 0.1.0 in initialize. For that handshake the
-// evidence is the exact npx invocation that connected, never the current file or latest tag.
-fn running(client: &Client, launch: &Version) -> Option<Version> {
-    let info = client.server_info();
-    if info["name"] != "friends-mcp-server" {
-        return None;
-    }
-    if info["version"] == "0.1.0" {
-        return Some(launch.clone());
-    }
-    Version::parse(info["version"].as_str()?).ok()
 }
 
 pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
