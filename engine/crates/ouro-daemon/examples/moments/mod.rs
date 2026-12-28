@@ -106,6 +106,16 @@ pub struct Table {
     failures: Vec<String>,
 }
 
+pub fn retry<T>(waits: &mut u32, play: &dyn Fn() -> Result<T, String>) -> Result<T, String> {
+    let mut played = play();
+    while *waits < MAX_WAITS && played.as_ref().is_err_and(|e| e.contains("rate limited")) {
+        *waits += 1;
+        std::thread::sleep(Duration::from_secs(60));
+        played = play();
+    }
+    played
+}
+
 impl Table {
     pub fn new(title: &str, columns: &[&str], flags: &Flags) -> Result<Table, String> {
         let targets = flags.secrets.as_deref().map(live_targets).transpose()?;
@@ -149,14 +159,7 @@ impl Table {
         model: &str,
         play: &dyn Fn() -> Result<Round, String>,
     ) -> Option<Round> {
-        let mut played = play();
-        while self.waits < MAX_WAITS && (played.as_ref()).is_err_and(|e| e.contains("rate limited"))
-        {
-            self.waits += 1;
-            std::thread::sleep(Duration::from_secs(60));
-            played = play();
-        }
-        match played {
+        match retry(&mut self.waits, play) {
             Ok(round) => {
                 println!("| {moment} | {model} | {} |", round.cells.join(" | "));
                 if let Some(stuck) = &round.stuck {
