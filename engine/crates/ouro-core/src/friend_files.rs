@@ -23,7 +23,11 @@ pub fn read_friends(friends: &Path) -> Vec<(PathBuf, Result<Value, String>)> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) && path.is_file())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && path.is_file()
+        })
         .collect();
     paths.sort();
     let read = |path: PathBuf| {
