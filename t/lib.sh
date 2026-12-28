@@ -24,7 +24,7 @@ open(b+"/.gitignore","w").write("state/\n")
 P
   echo "{\"token\":\"made-up\",\"base_url\":\"http://127.0.0.1:$PORT\"}" > "$HOME/cred.json"; chmod 600 "$HOME/cred.json"
 }
-run() { echo "\$ $*"; perl -e 'alarm shift; exec @ARGV' "${T:-90}" "$@" 2>&1; echo "[exit $?]"; }
+run() { echo "\$ $*"; perl -e '$t=shift; $p=fork; if(!$p){setpgrp; exec @ARGV} $SIG{ALRM}=sub{print "[gave up after $t s]\n"; kill 9,-$p; exit 142}; alarm $t; waitpid $p,0; exit($?>>8)' "${T:-90}" "$@" 2>&1; echo "[exit $?]"; }
 daemons() { ps -axo pid,ppid,pgid,tty,command | grep "[o]uro-v2" | cut -c1-260; }
 keys() { # a keychain of this home's own; the newest release on a Mac uses the machine's real login keychain
   [ "${SAMEHOME:-}" ] && { security default-keychain; return; }
