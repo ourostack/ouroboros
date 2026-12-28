@@ -585,6 +585,14 @@ fn a_friend_cannot_use_up_an_approval_that_needs_the_owner() {
         }}}),
     );
     let d = Daemon::open(&root).unwrap();
+    let ran = || {
+        std::fs::read_dir(root.join("state/sessions"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter(|text| text.contains("tabs: [0]"))
+            .count()
+    };
     // `ouro-v2 approvals` answers as `Own` unless it is told otherwise.
     for owner in [Trust::Own, Trust::Family] {
         let mut turn = TurnRequest::new(
@@ -610,14 +618,7 @@ fn a_friend_cannot_use_up_an_approval_that_needs_the_owner() {
         turn.trust = owner;
         let done = d.resume(&turn, &answer, &SyntheticModel).unwrap();
         assert_eq!(done.status, "completed", "{owner:?}");
-        let sessions = root.join("state/sessions");
-        let ran = std::fs::read_dir(sessions)
-            .unwrap()
-            .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-            .filter(|text| text.contains("tabs: [0]"))
-            .count();
-        assert_eq!(ran, if owner == Trust::Own { 1 } else { 2 });
+        assert_eq!(ran(), if owner == Trust::Own { 1 } else { 2 });
     }
 
     let mut turn = TurnRequest::new("chat:sam", "/tool mcp__payments__browser_tabs {}");
@@ -635,6 +636,7 @@ fn a_friend_cannot_use_up_an_approval_that_needs_the_owner() {
     };
     let done = d.resume(&turn, &taken_back, &SyntheticModel).unwrap();
     assert_eq!(done.status, "completed");
+    assert_eq!(ran(), 2, "a denied call ran");
 }
 
 fn last_tool_result_from_sessions(root: &Path) -> (String, bool) {
