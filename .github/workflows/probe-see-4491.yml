@@ -1,0 +1,39 @@
+name: probe see 4491
+on:
+  push:
+    branches: [probe/see-4491]
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: ${{ matrix.scenario }} on ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: handed, version: v2-2.0.20 }
+          - { scenario: handed, version: v2-2.0.25 }
+          - { scenario: photo never, version: v2-2.0.20 }
+          - { scenario: photo never, version: v2-2.0.25 }
+          - { scenario: lesson, version: v2-2.0.21 }
+          - { scenario: lesson, version: v2-2.0.25 }
+          - { scenario: friends, version: v2-2.0.21 }
+          - { scenario: friends, version: v2-2.0.25 }
+          - { scenario: card, version: v2-2.0.22 }
+          - { scenario: card, version: v2-2.0.25 }
+          - { scenario: drop, version: v2-2.0.22 }
+          - { scenario: drop, version: v2-2.0.25 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/rel && cd /tmp/rel
+          gh release download ${{ matrix.version }} -R ourostack/ouroboros -p '*x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS.txt
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+          tar xzf *.tar.gz --strip-components=1
+          ./ouro-v2 --version
+      - run: python3 probe/harness.py /tmp/rel ${{ matrix.scenario }}
