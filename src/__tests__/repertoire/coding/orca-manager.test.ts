@@ -405,10 +405,13 @@ describe("OrcaCodingSessionManager input and kill", () => {
       seen.push(update.kind)
     })
 
-    expect(await manager.sendInput("orca-abc12345", "yes, ship it")).toEqual({ ok: true, message: "input sent to orca-abc12345" })
+    const refused = { ok: false, message: "not allowed" }
+    expect(await manager.sendInput("orca-abc12345", "no", () => refused)).toEqual(refused)
+    expect(cli.sendText).not.toHaveBeenCalled()
+    expect(await manager.sendInput("orca-abc12345", "yes, ship it", () => null)).toEqual({ ok: true, message: "input sent to orca-abc12345" })
     expect(cli.sendText).toHaveBeenCalledWith("term_1", "yes, ship it")
     expect(seen).toEqual(["progress"])
-    expect(await manager.sendInput("missing", "x")).toEqual({ ok: false, message: "session not found: missing" })
+    expect(await manager.sendInput("missing", "x", () => null)).toEqual({ ok: false, message: "session not found: missing" })
     manager.shutdown()
   })
 
@@ -416,8 +419,8 @@ describe("OrcaCodingSessionManager input and kill", () => {
     const { manager, cli } = setup()
     await manager.spawnSession(request)
     cli.sendText.mockRejectedValueOnce(new Error("terminal_handle_stale")).mockRejectedValueOnce("odd")
-    expect((await manager.sendInput("orca-abc12345", "x")).message).toBe("Orca refused input for orca-abc12345: terminal_handle_stale")
-    expect((await manager.sendInput("orca-abc12345", "x")).message).toBe("Orca refused input for orca-abc12345: odd")
+    expect((await manager.sendInput("orca-abc12345", "x", () => null)).message).toBe("Orca refused input for orca-abc12345: terminal_handle_stale")
+    expect((await manager.sendInput("orca-abc12345", "x", () => null)).message).toBe("Orca refused input for orca-abc12345: odd")
   })
 
   it("closes the terminal tab on kill and keeps the worktree", async () => {
@@ -436,7 +439,7 @@ describe("OrcaCodingSessionManager input and kill", () => {
     unsubscribe()
 
     expect(await manager.killSession("orca-abc12345")).toEqual({ ok: true, message: "session orca-abc12345 has already ended (killed)" })
-    expect(await manager.sendInput("orca-abc12345", "x")).toEqual({ ok: false, message: "session orca-abc12345 has ended (killed); its Orca terminal is closed" })
+    expect(await manager.sendInput("orca-abc12345", "x", () => null)).toEqual({ ok: false, message: "session orca-abc12345 has ended (killed); its Orca terminal is closed" })
     expect(await manager.killSession("missing")).toEqual({ ok: false, message: "session not found: missing" })
   })
 
@@ -553,12 +556,18 @@ describe("OrcaCodingSessionManager polling and persistence", () => {
     const first = setup()
     await first.manager.spawnSession(request)
     const saved = JSON.parse(first.files.get("/state/orca-sessions.json")!)
+    saved.records[0].request.turn = "saved turn"
     saved.records.push({ session: { id: 5 } }, { session: { id: "no-orca" } }, null)
     first.files.set("/state/orca-sessions.json", JSON.stringify(saved))
 
     const restored = new OrcaCodingSessionManager({ ...first.options })
 
     expect(restored.listSessions().map((session) => [session.id, session.backend])).toEqual([["orca-abc12345", "orca"]])
+    const refused = { ok: false, message: "not allowed" }
+    expect(await restored.sendInput("orca-abc12345", "answer", (turn) => turn === "saved turn" ? refused : null)).toEqual(refused)
+    expect(first.cli.sendText).not.toHaveBeenCalled()
+    restored.shutdown()
+    first.manager.shutdown()
   })
 
   it("starts empty when the state file has no records or cannot be parsed", () => {

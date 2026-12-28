@@ -6,6 +6,7 @@ import { buildCodingPrompt } from "./spawner"
 import type {
   CodingActionResult,
   CodingFailureDiagnostics,
+  CodingInputGuard,
   CodingRunner,
   CodingSession,
   CodingSessionManagerApi,
@@ -313,12 +314,12 @@ export class WorkbenchCodingSessionManager implements CodingSessionManagerApi, R
     }
   }
 
-  async sendInput(sessionId: string, input: string): Promise<CodingActionResult> {
-    return this.queueAction(sessionId, "sendInput", { text: input, appendNewline: true })
+  async sendInput(sessionId: string, input: string, guard: CodingInputGuard): Promise<CodingActionResult> {
+    return this.queueAction(sessionId, { action: "sendInput", text: input, guard })
   }
 
   async killSession(sessionId: string): Promise<CodingActionResult> {
-    const actionResult = await this.queueAction(sessionId, "terminate", {})
+    const actionResult = await this.queueAction(sessionId, { action: "terminate" })
     if (actionResult.ok) {
       const record = this.records.get(sessionId)!
       record.session.status = "killed"
@@ -341,8 +342,7 @@ export class WorkbenchCodingSessionManager implements CodingSessionManagerApi, R
 
   private async queueAction(
     sessionId: string,
-    action: "sendInput" | "terminate",
-    extra: Record<string, unknown>,
+    request: { action: "sendInput"; text: string; guard: CodingInputGuard } | { action: "terminate" },
   ): Promise<CodingActionResult> {
     let record = this.records.get(sessionId)
     if (!record) {
@@ -353,11 +353,16 @@ export class WorkbenchCodingSessionManager implements CodingSessionManagerApi, R
       return { ok: false, message: `session not found: ${sessionId}` }
     }
 
+    const { action } = request
+    if (action === "sendInput") {
+      const refused = request.guard(record.request.turn)
+      if (refused) return refused
+    }
     const ack = await this.client.requestAction({
       source: this.source,
       action,
       entry: sessionId,
-      ...extra,
+      ...(action === "sendInput" ? { text: request.text, appendNewline: true } : {}),
     })
     if (!ack.requestId) {
       return { ok: ack.ok === true, message: ack.message ?? `${action} queued for ${sessionId}` }

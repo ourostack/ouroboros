@@ -83,7 +83,7 @@ describe("coding session manager", () => {
       nowIso: () => "2026-03-05T23:42:00.000Z",
     })
 
-    const result = manager.sendInput("coding-404", "continue")
+    const result = manager.sendInput("coding-404", "continue", () => null)
     expect(result.ok).toBe(false)
     expect(result.message).toContain("not found")
   })

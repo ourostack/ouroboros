@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { getChannelCapabilities } from "@ouro.bot/friends"
 
 vi.mock("../../../repertoire/coding", () => ({
   getCodingSessionManager: vi.fn(),
@@ -23,6 +24,8 @@ vi.mock("../../../repertoire/coding/context-pack", () => ({
 }))
 
 import { attachCodingSessionFeedback, formatCodingTail, getCodingSessionManager } from "../../../repertoire/coding"
+import { CodingSessionRouter } from "../../../repertoire/coding/router"
+import { WorkbenchCodingSessionManager } from "../../../repertoire/coding/workbench-manager"
 import { prepareCodingContextPack } from "../../../repertoire/coding/context-pack"
 import { advanceObligation, createObligation, findPendingObligationForOrigin } from "../../../arc/obligations"
 
@@ -1536,11 +1539,52 @@ describe("coding tool contracts", () => {
     expect(missingInput).toContain("input is required")
   })
 
+  it("offers coding input to a friend, but only delivers the starting caller's authorized answer", async () => {
+    const { selectToolsForChannel } = await import("../../../repertoire/tools")
+    const channel = getChannelCapabilities("bluebubbles")
+    const caller = (trustLevel: "family" | "friend") => ({
+      friend: {
+        id: "speaker", name: "Sam", trustLevel, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {},
+        createdAt: "2026-03-08T00:00:00.000Z", updatedAt: "2026-03-08T00:00:00.000Z", schemaVersion: 1 as const,
+      },
+      channel,
+    })
+    const toolSelection = selectToolsForChannel(channel, undefined, caller("friend"))
+    expect(toolSelection.ordinary.some((def) => def.tool.function.name === "coding_send_input")).toBe(true)
+    const session = { id: "worker", name: "coding-review", status: "waitingForInput" as const }
+    const requestAction = vi.fn().mockResolvedValue({ ok: true })
+    const workbench = new WorkbenchCodingSessionManager({
+      agentName: "test", schedule: () => () => {},
+      client: {
+        createCodingSession: async () => ({
+          session, createAck: { queued: true }, promptAck: { ok: true }, promptResult: { requestId: "prompt", state: "applied" },
+        }),
+        listSessions: async () => [{ ...session, id: "restored" }], requestAction, waitForAction: vi.fn(), transcriptTail: vi.fn(),
+      },
+    })
+    const router = new CodingSessionRouter({ preferredBackend: "workbench", createManager: () => workbench })
+    vi.mocked(getCodingSessionManager).mockReturnValue(router)
+    const answer = (context: ReturnType<typeof caller>, sessionId = "worker") => execTool("coding_send_input", { sessionId, input: "continue" }, { context, toolSelection })
+    const task = { runner: "claude", workdir: "/repo", prompt: "Review", taskRef: "review" } as const
+    const started = await execTool("coding_spawn", task, { context: caller("family"), toolSelection })
+    expect(JSON.parse(started)).toMatchObject({ id: "worker", status: "waiting_input" })
+    expect(JSON.parse(await answer(caller("friend"), "restored"))).toMatchObject({ ok: false, code: "input-not-allowed" })
+    expect(JSON.parse(await answer(caller("friend")))).toMatchObject({ ok: false, code: "input-not-allowed" })
+    expect(requestAction).not.toHaveBeenCalled()
+    expect(JSON.parse(await answer(caller("family"))).ok).toBe(true)
+    await router.spawnSession({ ...task, turn: JSON.stringify({ id: "speaker", trust: "friend", rung: "friend", replay: false }) })
+    expect(JSON.parse(await execTool("coding_send_input", { sessionId: "worker", input: "go" }))).toMatchObject({ ok: false, code: "input-not-allowed" })
+    expect(JSON.parse(await answer(caller("friend"))).ok).toBe(true)
+    expect(requestAction).toHaveBeenCalledTimes(2)
+    expect(requestAction).toHaveBeenLastCalledWith(expect.objectContaining({ entry: "worker", text: "continue" }))
+    router.shutdown()
+  })
+
   it("coding_send_input returns manager action payload as JSON", async () => {
     manager.sendInput.mockReturnValue({ ok: true, message: "input sent to coding-001" })
 
     const result = await execTool("coding_send_input", { sessionId: "coding-001", input: "continue" })
-    expect(manager.sendInput).toHaveBeenCalledWith("coding-001", "continue")
+    expect(manager.sendInput).toHaveBeenCalledWith("coding-001", "continue", expect.any(Function))
     expect(JSON.parse(result)).toEqual({ ok: true, message: "input sent to coding-001" })
   })
 

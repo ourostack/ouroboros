@@ -248,7 +248,7 @@ describe("Workbench coding session manager", () => {
     const secondListener = vi.fn()
     const unsubscribeSecond = manager.subscribe("workbench-session-1", secondListener)
     unsubscribeSecond()
-    await expect(manager.sendInput("workbench-session-1", "continue")).resolves.toEqual({
+    await expect(manager.sendInput("workbench-session-1", "continue", () => null)).resolves.toEqual({
       ok: true,
       message: "sendInput applied for workbench-session-1",
     })
@@ -418,19 +418,19 @@ describe("Workbench coding session manager", () => {
       nowIso: () => "2026-07-08T01:06:00.000Z",
     })
 
-    await expect(manager.sendInput("missing", "continue")).resolves.toEqual({
+    await expect(manager.sendInput("missing", "continue", () => null)).resolves.toEqual({
       ok: false,
       message: "session not found: missing",
     })
-    await expect(manager.sendInput("workbench-session-1", "continue")).resolves.toEqual({
+    await expect(manager.sendInput("workbench-session-1", "continue", () => null)).resolves.toEqual({
       ok: false,
       message: "denied by Workbench",
     })
-    await expect(manager.sendInput("workbench-session-1", "continue")).resolves.toEqual({
+    await expect(manager.sendInput("workbench-session-1", "continue", () => null)).resolves.toEqual({
       ok: true,
       message: "sendInput queued for workbench-session-1",
     })
-    await expect(manager.sendInput("workbench-session-1", "continue")).resolves.toEqual({
+    await expect(manager.sendInput("workbench-session-1", "continue", () => null)).resolves.toEqual({
       ok: false,
       message: "sendInput queued for workbench-session-1 but not confirmed",
     })
@@ -439,7 +439,7 @@ describe("Workbench coding session manager", () => {
       message: "session is not running",
     })
     client.requestAction.mockResolvedValueOnce({ ok: true, requestId: "failed-2" } satisfies WorkbenchActionAck)
-    await expect(manager.sendInput("workbench-session-1", "again")).resolves.toEqual({
+    await expect(manager.sendInput("workbench-session-1", "again", () => null)).resolves.toEqual({
       ok: false,
       message: "sendInput unknown for workbench-session-1",
     })
