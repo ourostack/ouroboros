@@ -1000,7 +1000,8 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
 #[test]
 fn a_later_cut_no_model_answered_reaches_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({}));
+    // The first cut takes 8 of the 13 messages, so the one from 12:00 stays for the second.
+    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
     let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
     earlier[8] = attach_turn_context(
         &Message::user_text("Next batch"),
@@ -1032,6 +1033,8 @@ fn a_later_cut_no_model_answered_reaches_the_next_turn() {
     }
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 7);
+    let first = format!("{CUT} Known turn time: 2025-12-31T09:00:00Z.");
+    assert_eq!(cut_notice(&calls[1]), first);
     let both = format!("{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T12:00:00Z.");
     for call in &calls[3..6] {
         assert_eq!(cut_notice(call), both);
