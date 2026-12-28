@@ -3718,6 +3718,36 @@ fn a_message_the_other_copy_sent_for_the_same_turn_is_not_sent_again() {
     assert_eq!(sent_by(&teams), 1);
 }
 
+/// A key a caller chose can come back for another chat after the turn moved. Neither machine takes
+/// the first chat's receipt for it, and the first message still finds its own.
+#[test]
+fn a_receipt_for_one_chat_never_confirms_another_on_either_copy() {
+    let (w, first, second, teams) = teams_on_the_first();
+    first
+        .host
+        .send_proactive("teams", "chat-ari", "ready", "call-1")
+        .unwrap();
+    let up = [&first, &second];
+    w.pass(11 * MINUTE, &up);
+    // The second asks the first, then answers from the receipt it kept.
+    for asks in [&second, &first, &second] {
+        let other = until_sent(&w, &up, sending_to(asks, "chat-sam", "ready", "call-1"));
+        let other = other.unwrap_err();
+        assert!(other.why.contains("a different message"), "{other:?}");
+        let same = until_sent(&w, &up, sending(asks, "ready", "call-1")).unwrap();
+        let same: Value = serde_json::from_str(&same).unwrap();
+        assert_eq!(
+            (
+                &same["delivered"],
+                &same["conversation_id"],
+                &same["message_id"]
+            ),
+            (&json!(true), &json!("chat-ari"), &json!("sent"))
+        );
+    }
+    assert_eq!(sent_by(&teams), 1);
+}
+
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
 fn move_dir(from: &std::path::Path, to: &std::path::Path) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
@@ -3814,8 +3844,13 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     assert!(!said.never_sent, "{said:?}");
     move_dir(&away, &remote);
     w.pass(MINUTE, &up);
-    let said = until_sent(&w, &up, sending(&third, "ready", "call-1")).unwrap_err();
-    assert!(!said.never_sent, "{said:?}");
+    // The first machine did send it, and says so though Teams has left it.
+    let said = until_sent(&w, &up, sending(&third, "ready", "call-1")).unwrap();
+    let said: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(
+        (&said["delivered"], &said["via"]),
+        (&json!(true), &json!("mini"))
+    );
     assert_eq!(sent_by(&there), 0);
 }
 
@@ -4655,9 +4690,9 @@ mod phone {
     fn a_phone_call_the_other_copy_made_for_the_same_turn_is_not_made_again() {
         let (w, first, second, phone) = phone_on_the_first();
         let up = [&first, &second];
-        let input = json!({"sense": "voice", "to": "+15550142", "purpose": ""});
-        let ask = |key: &'static str| {
-            let (copies, input) = (Arc::clone(&second.copies), input.clone());
+        let ask_for = |key: &'static str, to: &str| {
+            let copies = Arc::clone(&second.copies);
+            let input = json!({"sense": "voice", "to": to, "purpose": ""});
             std::thread::spawn(move || {
                 let cancel = CancelToken::new();
                 let trust = Trust::Family;
@@ -4672,11 +4707,16 @@ mod phone {
                 )
             })
         };
+        let ask = |key| ask_for(key, "+15550142");
+        let digest = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest("+15550142\0"))
+        };
         let began = |key| {
             let attempt = ouro_arc::SideEffectAttempt {
                 idempotency_key: key,
                 action: "voice_call",
-                digest: "d",
+                digest: &digest,
                 supports_idempotency: false,
                 can_reconcile: false,
             };
@@ -4691,6 +4731,8 @@ mod phone {
             .store
             .record_receipt("answered", &ended, w.clock.now_ms())
             .unwrap();
+        let other = until_sent(&w, &up, ask_for("answered", "+15550143")).unwrap_err();
+        assert!(other.never_sent, "{other:?}");
         let said = until_sent(&w, &up, ask("answered")).unwrap();
         assert!(said.contains("no-answer"), "{said}");
 

@@ -635,7 +635,7 @@ impl MessagesTools {
                 "Read on {on}: \"this Mac\" and the chat numbers are its own. The files were brought here for now; copy any you want to keep.\n{files}"
             );
         }
-        let old = match input["files"].is_string()
+        let old = match text(input, "files").is_some()
             && (input["chat"].is_number() || text(input, "chat").is_some())
         {
             true => format!(
@@ -1017,7 +1017,19 @@ mod tests {
         };
         let old = said(json!({"chat": 7, "files": "voice_notes"}));
         assert!(old.starts_with("mini's Ouro is too old") && old.ends_with("\nT1 Pat: hi"));
-        assert!(said(json!({"chat": 7})).starts_with("Read on mini"));
+        for input in [json!({"chat": 7}), json!({"chat": 7, "files": ""})] {
+            assert!(said(input).starts_with("Read on mini"));
+        }
+    }
+
+    #[test]
+    fn a_blank_field_is_the_same_as_leaving_it_out() {
+        let mac = busy_mac();
+        let chat = mac.call(json!({"chat": 7, "limit": 2})).unwrap();
+        let blank = json!({"chat": 7, "limit": 2, "files": "", "before": ""});
+        assert_eq!(mac.call(blank).unwrap(), chat);
+        let blank = json!({"chat": "", "files": "", "before": ""});
+        assert_eq!(mac.call(blank).unwrap(), mac.call(json!({})).unwrap());
     }
 
     #[test]

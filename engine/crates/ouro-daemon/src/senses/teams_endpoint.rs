@@ -163,6 +163,14 @@ pub struct Word {
     /// Why it can't take Teams now, when it can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Unready>,
+    /// Whether its own address reached its own sense-teams at its last look. Checked even while
+    /// another job stands in the way, so an operator moving off it can see the address works
+    /// first; `None` when it isn't set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<bool>,
+    /// Why that check failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unproved: Option<Unready>,
     /// A digest of where it read the bot pointing, when its last read worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points_at: Option<String>,
@@ -173,6 +181,10 @@ pub struct Word {
     /// unclear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<bool>,
+    /// What else on its machine may move the bot, also when it isn't set up for Teams; `None`
+    /// from a copy too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<Controller>,
     #[serde(default)]
     pub verdict: Verdict,
 }
@@ -181,6 +193,27 @@ impl Word {
     /// Whether it proved its own address and nothing here stands in the way.
     pub fn ready(&self) -> bool {
         self.offers.is_some() && self.why.is_none()
+    }
+
+    /// Whether it proved its own address at its last look, whatever else keeps it from ready: a
+    /// tunnel job still loaded there says nothing against the address. A copy too old to say it
+    /// proved it is taken at its `ready`.
+    pub fn proves_address(&self) -> bool {
+        self.offers.is_some() && self.proved.unwrap_or_else(|| self.ready())
+    }
+
+    /// Whether it says the same as `other`, but for how many looks an address has failed for: that
+    /// goes up with every look.
+    pub fn says_the_same(&self, other: &Self) -> bool {
+        let uncounted = |word: &Self| {
+            let mut word = word.clone();
+            if let Verdict::Doubted { looks, .. } | Verdict::Lost { looks, .. } = &mut word.verdict
+            {
+                *looks = 0;
+            }
+            word
+        };
+        uncounted(self) == uncounted(other)
     }
 
     /// Whether it can take Teams for `bot`: ready, and it reads that bot.
@@ -343,11 +376,17 @@ pub enum Probe {
     Unclear,
 }
 
-/// Whether another job may move the bot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether another job may move the bot. That a job is loaded says nothing of whether Teams
+/// reaches the agent through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Controller {
     None,
+    /// v1's tunnel job, [`V1_TUNNEL`], which points the bot at a quick tunnel of its own.
+    V1,
+    /// Another job with `teams-tunnel` in its label.
     Other,
+    /// launchd can't be asked.
     Unknown,
 }
 
@@ -513,11 +552,23 @@ pub fn controller_in(listed: Option<&str>) -> Controller {
         return Controller::Unknown;
     };
     let labels = listed.lines().filter_map(|l| l.split_whitespace().nth(2));
-    let mut labels = labels.map(str::to_ascii_lowercase);
-    if labels.any(|l| l == V1_TUNNEL || l.contains("teams-tunnel")) {
+    let labels: Vec<String> = labels.map(str::to_ascii_lowercase).collect();
+    if labels.iter().any(|l| l == V1_TUNNEL) {
+        Controller::V1
+    } else if labels.iter().any(|l| l.contains("teams-tunnel")) {
         Controller::Other
     } else {
         Controller::None
+    }
+}
+
+/// Why a copy can't take Teams now, if it can't: another job that may move the bot comes first,
+/// however well its own address works.
+fn unready(controller: Controller, proof: Result<(), Unready>) -> Option<Unready> {
+    match controller {
+        Controller::V1 | Controller::Other => Some(Unready::OtherController),
+        Controller::Unknown => Some(Unready::ControllerUnknown),
+        Controller::None => proof.err(),
     }
 }
 
@@ -614,7 +665,8 @@ impl Endpoint {
     pub fn tick(&self, others: &[Other], observing: bool) {
         let now = self.clock.now_ms();
         let mut state = lock(&self.state).clone();
-        let word = match (self.setup)() {
+        let controller = self.look.controller();
+        let mut word = match (self.setup)() {
             Err(why) => {
                 state = State::default();
                 Word {
@@ -622,8 +674,9 @@ impl Endpoint {
                     ..Word::default()
                 }
             }
-            Ok(setup) => self.look_as(&setup, &mut state, others, observing, now),
+            Ok(setup) => self.look_as(&setup, controller, &mut state, others, observing, now),
         };
+        word.controller = Some(controller);
         match &word.verdict {
             Verdict::Lost {
                 holder,
@@ -652,6 +705,7 @@ impl Endpoint {
     fn look_as(
         &self,
         setup: &Setup,
+        controller: Controller,
         state: &mut State,
         others: &[Other],
         observing: bool,
@@ -664,10 +718,15 @@ impl Endpoint {
                 ..State::default()
             };
         }
+        let proof = self
+            .look
+            .prove(&setup.url, &setup.health, &setup.bot.app_id);
         let mut word = Word {
             bot: Some(bot_digest(&setup.bot)),
             offers: Some(digest("address", &setup.url)),
-            why: self.unready(setup),
+            why: unready(controller, proof),
+            proved: Some(proof.is_ok()),
+            unproved: proof.err(),
             ..Word::default()
         };
         let stale = state
@@ -692,19 +751,6 @@ impl Endpoint {
         word.points_at = Some(digest("address", &at));
         word.verdict = self.judge(&mut word, &at, state, others, observing);
         word
-    }
-
-    /// Why this copy can't take Teams now, if it can't.
-    fn unready(&self, setup: &Setup) -> Option<Unready> {
-        match self.look.controller() {
-            Controller::Other => return Some(Unready::OtherController),
-            Controller::Unknown => return Some(Unready::ControllerUnknown),
-            Controller::None => {}
-        }
-        let proved = self
-            .look
-            .prove(&setup.url, &setup.health, &setup.bot.app_id);
-        proved.err()
     }
 
     fn judge(
@@ -735,7 +781,7 @@ impl Endpoint {
             return Verdict::Unclaimed;
         };
         let (name, machine) = (holder.name.clone(), holder.machine.clone());
-        let proves = heard(holder) && holder.teams.as_ref().is_some_and(Word::ready);
+        let proves = heard(holder) && holder.teams.as_ref().is_some_and(Word::proves_address);
         match self.look.probe(at) {
             Probe::Answers => {
                 word.answers = Some(true);
@@ -864,6 +910,34 @@ mod tests {
         "health": "http://127.0.0.1:3978/health",
         "bot": {"subscription": "sub-1", "resource_group": "rg", "name": "ouro-bot",
                 "app_id": "00000000-0000-0000-0000-000000000001"}}"#;
+
+    #[test]
+    fn a_word_says_the_same_however_often_an_address_has_failed() {
+        let lost = |looks: u32, first: Option<&str>| Word {
+            verdict: Verdict::Lost {
+                holder: "studio".into(),
+                holder_machine: "m-studio".into(),
+                looks,
+                first: first.map(Into::into),
+                first_machine: None,
+            },
+            ..Word::default()
+        };
+        let few = |looks: u32| Word {
+            verdict: Verdict::Doubted {
+                holder: "studio".into(),
+                holder_machine: "m-studio".into(),
+                looks,
+                doubt: Doubt::Few,
+            },
+            ..Word::default()
+        };
+        assert!(lost(3, None).says_the_same(&lost(90, None)));
+        assert!(few(1).says_the_same(&few(2)));
+        assert!(!few(2).says_the_same(&lost(3, None)));
+        assert!(!lost(3, None).says_the_same(&lost(3, Some("mini"))));
+        assert!(!Word::default().says_the_same(&few(1)));
+    }
 
     #[test]
     fn a_setup_that_could_reach_beyond_its_own_bot_and_address_is_refused() {
@@ -1019,7 +1093,9 @@ mod tests {
         let quiet = listed(&["bot.ouro.v2.slugger", "com.apple.Finder"]);
         assert_eq!(controller_in(Some(&quiet)), Controller::None);
         let v1 = listed(&["bot.ouro.v2.slugger", V1_TUNNEL]);
-        assert_eq!(controller_in(Some(&v1)), Controller::Other);
+        assert_eq!(controller_in(Some(&v1)), Controller::V1);
+        let both = listed(&["com.example.teams-tunnel", V1_TUNNEL]);
+        assert_eq!(controller_in(Some(&both)), Controller::V1);
         let other = listed(&["com.example.Teams-Tunnel-Controller"]);
         assert_eq!(controller_in(Some(&other)), Controller::Other);
         assert_eq!(controller_in(None), Controller::Unknown);

@@ -601,7 +601,10 @@ impl Connect<'_> {
     /// What this can't do: Azure sends the bot's messages where a person points it.
     fn left_in_azure(&self, app: &str, port: u16, endpoint: Option<&str>) -> String {
         let listed = (self.run)("launchctl", &["list"]).ok();
-        let moved = teams_endpoint::controller_in(listed.as_deref()) == Controller::Other;
+        let moved = matches!(
+            teams_endpoint::controller_in(listed.as_deref()),
+            Controller::V1 | Controller::Other
+        );
         let there = match endpoint {
             Some(endpoint) => endpoint.to_string(),
             None => format!("https://<the address of your tunnel to port {port}>/api/messages"),
@@ -1289,11 +1292,15 @@ impl Connect<'_> {
         )
     }
 
-    fn failed(&self, (problem, fix): Stop) -> ExecResult {
+    fn refusal(&self, (problem, fix): Stop) -> OutcomeBuilder {
         let mut out = failure("senses", "sense_connect_failed", problem, fix);
         out.postcondition.how =
             "asked launchd, the daemon and what the channel answers with".into();
-        reply(out, String::new())
+        out
+    }
+
+    fn failed(&self, stop: Stop) -> ExecResult {
+        reply(self.refusal(stop), String::new())
     }
 
     fn outcome(&self, state: OutcomeState, data: Value, text: String) -> ExecResult {

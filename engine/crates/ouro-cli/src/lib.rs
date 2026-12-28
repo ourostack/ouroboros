@@ -4689,7 +4689,7 @@ fn execute_for_bundle(
             if let Reached::Live(desc, client) = &reached {
                 match live_status(&client.clone().with_read_timeout(SOON)) {
                     Ok(status) if status["ready"].is_boolean() && status["agent"] == agent => {
-                        answer = Some(Ok((status, true)));
+                        answer = Some(Ok(status));
                     }
                     Ok(_) => {
                         answer = Some(Err(DaemonError::ControlApi(
@@ -4705,57 +4705,56 @@ fn execute_for_bundle(
                     Err(_) => reached = Reached::Gone,
                 }
             }
-            let silent = match &reached {
-                Reached::Silent(desc, why) => Some((desc.pid, why.clone())),
-                _ => None,
-            };
-            let live = reached.live();
-            let fetched = answer.unwrap_or_else(|| daemon.status().map(|v| (v, false)));
-            match fetched {
-                Ok((mut data, daemon_running)) => {
+            match answer.unwrap_or_else(|| daemon.status()) {
+                Ok(mut data) => {
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
-                    let healing = imessage_health::self_healing_scorecard(
-                        &daemon,
-                        daemon_running.then_some(&data),
-                    );
+                    let live = matches!(reached, Reached::Live(..));
+                    let healing =
+                        imessage_health::self_healing_scorecard(&daemon, live.then_some(&data));
                     if let Some(obj) = data.as_object_mut() {
-                        let running = daemon_running || silent.is_some();
-                        obj.insert("daemon_running".into(), json!(running));
-                        if let Some((pid, why)) = &silent {
-                            obj.insert("ready".into(), json!(false));
-                            obj.insert("status".into(), json!("not_answering"));
-                            obj.insert("daemon_silent".into(), json!({"pid": pid, "why": why}));
+                        let running = match &reached {
+                            Reached::Live(desc, _) => {
+                                obj.insert("daemon_addr".into(), json!(desc.addr));
+                                Some(desc)
+                            }
+                            Reached::Silent(desc, why) => {
+                                obj.insert("ready".into(), json!(false));
+                                obj.insert("status".into(), json!("not_answering"));
+                                obj.insert(
+                                    "daemon_silent".into(),
+                                    json!({"pid": desc.pid, "why": why}),
+                                );
+                                Some(desc)
+                            }
+                            Reached::Gone => None,
+                        };
+                        obj.insert("daemon_running".into(), json!(running.is_some()));
+                        if let Some(sock) = running.and_then(|desc| desc.sense_socket.as_ref()) {
+                            obj.entry("sense_socket").or_insert_with(|| json!(sock));
                         }
                         obj.insert("self_healing".into(), healing.to_json());
                         obj.insert(
                             "lanes".into(),
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
                         );
-                        if let Some((desc, _)) = &live {
-                            obj.insert("daemon_addr".into(), json!(desc.addr));
-                            if let Some(sock) = &desc.sense_socket {
-                                obj.entry("sense_socket".to_string())
-                                    .or_insert_with(|| json!(sock));
-                            }
-                        }
                     }
                     let ready = data["ready"] == json!(true);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
                         if ready { "ready" } else { "not ready" },
-                        match (&live, &silent) {
-                            (Some((desc, _)), _) => format!(" (daemon up at {})", desc.addr),
-                            (None, Some((pid, _))) =>
-                                format!(" (daemon running, pid {pid}, not answering)"),
-                            (None, None) => String::new(),
+                        match &reached {
+                            Reached::Live(desc, _) => format!(" (daemon up at {})", desc.addr),
+                            Reached::Silent(desc, _) =>
+                                format!(" (daemon running, pid {}, not answering)", desc.pid),
+                            Reached::Gone => String::new(),
                         }
                     );
                     let mut lines = vec![headline.clone()];
-                    if daemon_running {
+                    if live {
                         let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(
                             "  build: {}",
