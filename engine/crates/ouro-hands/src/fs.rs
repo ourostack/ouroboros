@@ -220,38 +220,33 @@ impl Place {
         let Ok(there) = there.canonicalize() else {
             return false;
         };
-        // This agent's bundle, or another's.
         let own = self.bundle();
-        let is_bundle = |dir: &&Path| *dir == own || dir.extension().is_some_and(|e| e == "ouro");
-        let bundle = there.ancestors().find(is_bundle);
+        let is_checkout = |dir: &Path| dir.join(".git").exists();
         let in_state = |bundle: &Path| {
             let state = bundle.join("state");
             there.starts_with(state.canonicalize().unwrap_or(state))
         };
-        if in_state(&own) || bundle.is_some_and(in_state) {
+        if in_state(&own) {
             return false;
         }
-        let is_checkout = |dir: &Path| dir.join(".git").exists();
-        if let Some(bundle) = bundle {
-            // A bundle is a checkout of its own, which doesn't count. One that a project ships is
-            // part of the project's checkout. A repository that holds this agent's own bundle, such
-            // as the home folder's, is no project.
+        // This agent's bundle or another's. One that a project ships, such as `SerpentGuide.ouro`,
+        // has no state or repository of its own: it's the project's.
+        let is_agents = |dir: &&Path| {
+            let is_bundle = dir.extension().is_some_and(|e| e == "ouro");
+            *dir == own || is_bundle && (dir.join("state").exists() || is_checkout(dir))
+        };
+        if let Some(bundle) = there.ancestors().find(is_agents) {
             let mut inside = there.ancestors().take_while(|dir| *dir != bundle);
-            let above = bundle.ancestors().skip(1);
-            let mut above = above.take_while(|dir| !own.starts_with(dir));
-            return inside.any(is_checkout) || (bundle != own && above.any(is_checkout));
+            return !in_state(bundle) && inside.any(is_checkout);
         }
-        // A folder of the bundle may be a link to another disk.
+        // What the bundle links to is the agent's own too, such as a diary on another disk, unless
+        // it's in a checkout. A repository around the bundle itself, such as the home folder's,
+        // isn't one.
         let entries = std::fs::read_dir(&own).into_iter().flatten().flatten();
         let links = entries.map(|e| e.path()).filter(|p| p.is_symlink());
         let mut targets = links.filter_map(|link| link.canonicalize().ok());
-        match targets.find(|target| there.starts_with(target)) {
-            Some(target) => {
-                let mut inside = there.ancestors().take_while(|d| d.starts_with(&target));
-                inside.any(is_checkout)
-            }
-            None => true,
-        }
+        let mut around = there.ancestors().take_while(|dir| !own.starts_with(dir));
+        !targets.any(|target| there.starts_with(target)) || around.any(is_checkout)
     }
 
     /// Makes the file about to be written at `path` when it is missing and gets a checkout's usual

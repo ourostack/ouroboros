@@ -291,51 +291,101 @@ fn a_patch_puts_modes_where_the_content_goes() {
     }
 }
 
-/// #4097: what an agent keeps outside its bundle, and another agent's files, are private too.
+/// #4097: what an agent keeps outside its bundle, and another agent's files, are private too,
+/// wherever this agent lives. A bundle that a project ships is the project's.
 #[test]
-fn linked_folders_and_other_agents_files_stay_private() {
-    if !under_umask("077", "linked_folders_and_other_agents_files_stay_private") {
+fn an_agents_own_files_stay_private_wherever_it_lives() {
+    if !under_umask("077", "an_agents_own_files_stay_private_wherever_it_lives") {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let top = dir.path().canonicalize().unwrap();
-    let bundle = top.join("me.ouro");
-    for made in [
-        "me.ouro/.git",
-        "me.ouro/backup/old.ouro",
-        ".git",
-        "disk/diary",
-        "disk/repo/.git",
-        "other.ouro/state",
-        "code",
-    ] {
-        std::fs::create_dir_all(top.join(made)).unwrap();
-    }
-    std::os::unix::fs::symlink(top.join("disk/diary"), bundle.join("diary")).unwrap();
-    std::os::unix::fs::symlink(top.join("disk/repo"), bundle.join("repo")).unwrap();
-    let files = FsTools::new(Place::new(top.join("code"), &bundle, None));
-    for (path, mode) in [
-        ("me.ouro/diary/today.md", 0o600),
-        ("me.ouro/repo/main.rs", 0o644),
-        ("me.ouro/backup/old.ouro/note.md", 0o600),
-        ("other.ouro/note.md", 0o600),
-        ("other.ouro/state/token", 0o600),
-        ("code/missing/../../me.ouro/note.md", 0o600),
-        ("code/main.rs", 0o644),
-        ("disk/repo/guide.ouro/note.md", 0o644),
-    ] {
-        let call = ToolCall {
-            id: "c".into(),
-            name: "write_file".into(),
-            input: json!({"path": top.join(path), "content": "x"}),
-        };
+    // In a home folder that is a repository, on another disk, and in a project.
+    for home in ["home/me.ouro", "disk/me.ouro", "home/project/me.ouro"] {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let bundle = top.join(home);
+        for made in [
+            format!("{home}/.git").as_str(),
+            format!("{home}/backup/old.ouro").as_str(),
+            "home/.git",
+            "home/other.ouro/state/repo/.git",
+            "home/other.ouro/work/.git",
+            "home/cloned.ouro/.git",
+            "home/project/.git",
+            "home/project/docs",
+            "home/project/guide.ouro/psyche",
+            "disk/diary",
+            "plain",
+        ] {
+            std::fs::create_dir_all(top.join(made)).unwrap();
+        }
+        // One that lives in a project has no need of a link to it.
+        let in_project = home == "home/project/me.ouro";
+        for (link, to) in [
+            ("diary", "disk/diary"),
+            ("repo", "home/project"),
+            ("docs", "home/project/docs"),
+        ] {
+            if link == "diary" || !in_project {
+                std::os::unix::fs::symlink(top.join(to), bundle.join(link)).unwrap();
+            }
+        }
+        let files = FsTools::new(Place::new(top.join("plain"), &bundle, None));
         let family = ToolContext {
             trust: Trust::Family,
             ..ctx()
         };
-        let out = files.execute(&call, &family);
-        assert!(!out.is_error, "{path}: {}", out.content);
-        let made = top.join(path).canonicalize().unwrap();
-        assert_eq!(mode_of(&made), mode, "{path}");
+        let own = |path: &str| format!("{home}/{path}");
+        for (path, mode) in [
+            (own("diary/linked.md"), 0o600),
+            (own("backup/old.ouro/note.md"), 0o600),
+            (
+                own("repo/linked.rs"),
+                if in_project { 0o600 } else { 0o644 },
+            ),
+            (
+                own("docs/linked.md"),
+                if in_project { 0o600 } else { 0o644 },
+            ),
+            (format!("plain/missing/../../{home}/note.md"), 0o600),
+            ("home/other.ouro/note.md".into(), 0o600),
+            ("home/other.ouro/state/token".into(), 0o600),
+            ("home/other.ouro/state/repo/file".into(), 0o600),
+            ("home/other.ouro/work/main.rs".into(), 0o644),
+            ("home/cloned.ouro/note.md".into(), 0o600),
+            ("home/project/docs/direct.md".into(), 0o644),
+            ("home/project/guide.ouro/psyche/SOUL.md".into(), 0o644),
+            ("disk/diary/direct.md".into(), 0o600),
+            ("plain/file".into(), 0o644),
+        ] {
+            let call = ToolCall {
+                id: "c".into(),
+                name: "write_file".into(),
+                input: json!({"path": top.join(&path), "content": "x"}),
+            };
+            let out = files.execute(&call, &family);
+            assert!(!out.is_error, "{home}, {path}: {}", out.content);
+            let made = top.join(&path).canonicalize().unwrap();
+            assert_eq!(mode_of(&made), mode, "{home}, {path}");
+        }
+
+        // Moving in among any agent's own files closes a file; moving elsewhere doesn't.
+        let patches = PatchTools::new(Place::new(top.join("plain"), &bundle, None));
+        for (to, mode) in [
+            (own("moved"), 0o600),
+            ("home/other.ouro/moved".into(), 0o600),
+            ("home/project/moved".into(), 0o644),
+        ] {
+            let from = top.join("plain/open");
+            std::fs::write(&from, "x\n").unwrap();
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let to = top.join(to);
+            let patch = format!(
+                "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-x\n+y\n*** End Patch\n",
+                from.display(),
+                to.display()
+            );
+            patches.apply(&patch, &family).unwrap();
+            assert_eq!(mode_of(&to), mode, "{}", to.display());
+        }
     }
 }
