@@ -1,0 +1,1 @@
+An agent is no longer woken with "your peer is dark" while that peer is only being restarted. The peer watch sees the restart running on the peer's machine and waits for it, for up to 15 minutes of silence, so a restart that hangs is still reported, and the wake then says where to read why.
