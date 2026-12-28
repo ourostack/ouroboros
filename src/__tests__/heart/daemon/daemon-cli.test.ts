@@ -4497,6 +4497,29 @@ describe("multi-agent prompt, agent-name shortcut, and help", () => {
     await expect(runOuroCli([], deps)).resolves.toBe("")
   })
 
+  it("asks again on the home screen after a typo, then does what was picked", async () => {
+    const answers = ["hlep", "3"]
+    const promptInput = vi.fn(async (_question: string) => answers.shift()!)
+    const deps = {
+      socketPath: "/tmp/ouro-test.sock",
+      sendCommand: vi.fn(async () => ({ ok: true })),
+      startDaemonProcess: vi.fn(async () => ({ pid: 1 })),
+      writeStdout: vi.fn(),
+      checkSocketAlive: vi.fn(async () => true),
+      cleanupStaleSocket: vi.fn(),
+      fallbackPendingMessage: vi.fn(() => "/tmp/pending.jsonl"),
+      listDiscoveredAgents: vi.fn(async () => []),
+      promptInput,
+      isTTY: true,
+      stdoutColumns: 78,
+    } as OuroCliDeps
+
+    const result = await runOuroCli([], deps)
+    expect(promptInput).toHaveBeenCalledTimes(2)
+    expect(promptInput.mock.calls[1]![0]).toContain("Type a number from 1 to 4, or q to leave")
+    expect(result).toContain("Usage: ouro <command> [options]")
+  })
+
   it("lets the populated home screen exit quietly", async () => {
     const deps = {
       socketPath: "/tmp/ouro-test.sock",

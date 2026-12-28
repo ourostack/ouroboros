@@ -52,6 +52,16 @@ describe("how ouro runs in this terminal", () => {
     expect(ouroHere({ homeDir: home, searchPath: [npx, bin].join(path.delimiter), platform: "linux" })).toBe("ouro")
   })
 
+  it("is the whole path in a terminal with no PATH", () => {
+    put(".ouro-cli", "bin", "ouro")
+    vi.stubEnv("PATH", undefined)
+    try {
+      expect(ouroHere({ homeDir: home, platform: "linux" })).toBe("~/.ouro-cli/bin/ouro")
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("is ouro on Windows, where npx installs none", () => {
     put(".ouro-cli", "bin", "ouro")
     expect(ouroHere({ homeDir: home, searchPath: "", platform: "win32" })).toBe("ouro")
