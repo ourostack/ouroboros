@@ -404,10 +404,7 @@ impl ScheduleTools {
             machine_id: self.store.machine(),
         };
 
-        let source = self
-            .store
-            .tool_source(ctx, now_ms)
-            .map_err(|e| e.to_string())?;
+        let source = self.store.tool_source(ctx, now_ms);
         self.store
             .create_local_task(&task, Some(&source))
             .map_err(|e| e.to_string())?;

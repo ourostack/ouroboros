@@ -719,3 +719,40 @@ fn a_rebuild_reads_an_old_intention_file_as_a_promise_unless_the_promise_is_ther
         (json!("lapsed"), json!("moot"))
     );
 }
+
+#[test]
+fn two_machines_that_write_the_same_line_never_write_the_same_file() {
+    let (a, b) = (bundle(), bundle());
+    let (mini, studio) = (store_in(a.path()), store_in(b.path()));
+    let room = ouro_arc::Source::session("teams:room", Some(1));
+    let other = ouro_arc::Source::session("teams:other", Some(2));
+    let from = |s: &ArcStore, lines: &str| s.line_source(" Done. ", lines.lines()).unwrap();
+    // A machine that isn't named yet might be either, so it keeps nothing.
+    mini.keep_line_sources("Done.", &room).unwrap();
+    assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
+    mini.set_machine("mini").unwrap();
+    studio.set_machine("studio").unwrap();
+    mini.keep_line_sources("Done.\n\n  Done.\n", &room).unwrap();
+    studio.keep_line_sources("Done.", &other).unwrap();
+    let files = |s: &ArcStore, dir: &std::path::Path| {
+        ouro_arc::export_snapshots(s, dir).unwrap();
+        let lines = std::fs::read_dir(dir.join("arc/record_sources/lines")).unwrap();
+        lines
+            .map(|f| f.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (ours, theirs) = (files(&mini, a.path()), files(&studio, b.path()));
+    assert_eq!((ours.len(), theirs.len()), (1, 1));
+    assert!(ours.is_disjoint(&theirs));
+
+    assert_eq!(from(&mini, "Hello.\n  Done."), room);
+    assert_eq!(from(&studio, "Done."), other);
+    // With both diaries merged, neither line can be told from the other.
+    assert_eq!(from(&mini, "Done.\nDone."), ouro_arc::Source::default());
+    assert_eq!(from(&mini, "gone"), ouro_arc::Source::default());
+    // From two chats on one machine it is from neither, even with one of them deleted since.
+    mini.keep_line_sources("Done.", &other).unwrap();
+    assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
+    mini.keep_line_sources("Done.", &room).unwrap();
+    assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
+}
