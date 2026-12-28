@@ -111,8 +111,9 @@ pub(crate) fn is_card(arc: &ArcStore, bundle_root: &Path, id: &str) -> bool {
     id.contains('/') && !matches!(keeper(arc, bundle_root, id), Keeper::Gone(_))
 }
 
-/// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a scheduled task
-/// that sends to a chat, whose run counts only once the message is delivered.
+/// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a one-time scheduled
+/// task. One that sends to a chat counts only once the message is delivered. One that only wakes the
+/// agent can hold the promise until it runs, but its run never shows they were told.
 pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keeper {
     let gone = |why: &str| Keeper::Gone(format!("{kept_by} {why}"));
     if let Some((track, slug)) = kept_by.split_once('/') {
@@ -161,10 +162,6 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         };
     }
     let task = task.body;
-    // A run proves only that a turn ended, unless it had someone to reach.
-    if task.target_sense.is_none() || task.target_conversation_id.is_none() {
-        return gone("sends to no one, so its run proves nothing");
-    }
     if arc
         .get_record(KIND_JOB_MONITORS, kept_by)
         .ok()
@@ -173,11 +170,16 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
     {
         return gone("watches a job and can wake more than once");
     }
+    let ran = || task.last_run_ms.map(format_iso8601_utc).unwrap_or_default();
     match task.status.as_str() {
-        "completed" => Keeper::Told(format!(
-            "scheduled task {kept_by} delivered, run {}",
-            task.last_run_ms.map(format_iso8601_utc).unwrap_or_default()
-        )),
+        // A run proves only that a turn ended, unless it had someone to reach.
+        "completed" if task.target_sense.is_none() || task.target_conversation_id.is_none() => {
+            Keeper::Done(format!(
+                "scheduled task {kept_by} woke only me, run {}",
+                ran()
+            ))
+        }
+        "completed" => Keeper::Told(format!("scheduled task {kept_by} delivered, run {}", ran())),
         "rested" => gone("ran and chose to send nothing"),
         "active" | "running" if task.one_shot => Keeper::Working,
         "active" | "running" => gone("repeats, so it never completes"),
@@ -508,7 +510,8 @@ mod tests {
                 "enabled": true, "one_shot": one_shot, "status": status, "last_run_ms": NOW,
                 "target_sense": "imessage", "target_conversation_id": "any;-;jordan"});
             task["next_run_ms"] = Value::Null;
-            if id == "task-quiet" {
+            if id.starts_with("task-quiet") {
+                task["target_sense"] = Value::Null;
                 task["target_conversation_id"] = Value::Null;
             }
             arc.put_record("scheduled_tasks", id, &task).unwrap();
@@ -516,6 +519,8 @@ mod tests {
         task("task-sent", "completed", true);
         task("task-waiting", "active", true);
         task("task-quiet", "completed", true);
+        task("task-quiet-waiting", "active", true);
+        task("task-quiet-poll", "active", false);
         task("task-watch", "completed", true);
         arc.put_record(KIND_JOB_MONITORS, "task-watch", &json!({}))
             .unwrap();
@@ -533,6 +538,8 @@ mod tests {
             ("rested", "task-rested"),
             ("poll", "task-poll"),
             ("quiet", "task-quiet"),
+            ("quiet-waiting", "task-quiet-waiting"),
+            ("quiet-poll", "task-quiet-poll"),
             ("watch", "task-watch"),
             ("missing", "site/nope"),
             ("no-task", "task-nope"),
@@ -584,9 +591,10 @@ mod tests {
             ("dead", Some("task-dead ended failed")),
             ("rested", Some("task-rested ran and chose to send nothing")),
             ("poll", Some("task-poll repeats, so it never completes")),
+            ("quiet-waiting", None),
             (
-                "quiet",
-                Some("task-quiet sends to no one, so its run proves nothing"),
+                "quiet-poll",
+                Some("task-quiet-poll repeats, so it never completes"),
             ),
             (
                 "watch",
@@ -606,6 +614,16 @@ mod tests {
                 "{id}"
             );
         }
+        // A reminder that woke only the agent told nobody, so its promise is there to be told.
+        let mut quiet = body("quiet");
+        assert_eq!(quiet["status"], "pending");
+        quiet["origin"] = json!({"friendId": "friend-sam"});
+        assert_eq!(
+            unkept(&arc, &root, &quiet).as_deref(),
+            Some(
+                "scheduled task task-quiet woke only me, run 2026-12-19T12:00:00Z: tell them, then `close` it"
+            )
+        );
         assert_eq!(
             unkept(&arc, &root, &json!({})).as_deref(),
             Some("nothing is set to keep it")

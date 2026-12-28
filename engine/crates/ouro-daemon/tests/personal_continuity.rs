@@ -416,6 +416,37 @@ fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_to
 }
 
 #[test]
+fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let reminder = |status: &str| {
+        let task = json!({"id": "task-noon", "title": "Noon", "prompt": "Text Jordan",
+            "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
+            "last_run_ms": 1_000, "next_run_ms": null});
+        h.store
+            .put_record("scheduled_tasks", "task-noon", &task)
+            .unwrap();
+    };
+    reminder("active");
+    let id = h.promise("Jordan", "Text Jordan the flight options", None);
+    let link = json!({"action": "link", "id": id, "kept_by": "task-noon"});
+    let linked = h.ok("track_promise", link.clone());
+    assert_eq!(linked["kept_by"], "task-noon");
+    assert_eq!(linked["next"], Value::Null);
+
+    reminder("completed");
+    let next = h.ok("track_promise", link)["next"].clone();
+    assert!(
+        next.as_str()
+            .unwrap()
+            .ends_with("tell them, then `close` it"),
+        "{next}"
+    );
+    let stored = h.store.get_record(KIND_OBLIGATIONS, &id).unwrap().unwrap();
+    assert_eq!(stored.body["status"], "pending");
+}
+
+#[test]
 fn closed_promises_and_concerns_never_resurface_as_open() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
