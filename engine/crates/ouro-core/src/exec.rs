@@ -1348,6 +1348,13 @@ pub trait ToolExecutor: Send + Sync {
     }
 }
 
+/// The `tools` a turn at `trust` is told of.
+pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescriptor> {
+    let mut offered = tools.descriptors();
+    offered.retain(|d| !(d.hidden_from_guests && trust.is_guest()));
+    offered
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentSpec {
     pub task: String,
