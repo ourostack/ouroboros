@@ -2,6 +2,7 @@ import * as crypto from "node:crypto"
 import * as os from "node:os"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getCredentialStore } from "../repertoire/credential-access"
+import { parseVaultJson } from "../repertoire/vault-json"
 import type { AgentProvider } from "./identity"
 
 export type ProviderCredentialProvenanceSource = "auth-flow" | "manual"
@@ -254,7 +255,7 @@ function recordFromPayload(payload: ProviderCredentialVaultPayload): ProviderCre
 }
 
 export function parseProviderCredentialRecord(raw: string, provider: AgentProvider): ProviderCredentialRecord {
-  return recordFromPayload(validateProviderCredentialPayload(JSON.parse(raw) as unknown, provider))
+  return recordFromPayload(validateProviderCredentialPayload(parseVaultJson(raw, providerCredentialItemName(provider)), provider))
 }
 
 function missingPool(agentName: string, error = PROVIDER_CREDENTIAL_POOL_NOT_LOADED_ERROR): ProviderCredentialPoolReadResult {

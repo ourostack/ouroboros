@@ -183,10 +183,10 @@ describe("container credential bootstrap", () => {
   it("preserves malformed claimed imports for explicit reconciliation", async () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), "container-bootstrap-malformed-"))
     const file = path.join(directory, "credentials.json")
-    fs.writeFileSync(file, "not-json", { mode: 0o600 })
+    fs.writeFileSync(file, "sk-made-up-key", { mode: 0o600 })
 
     await expect(loadContainerCredentialBootstrap(["sanctuary"], { path: file, persist: async () => true, apply: () => true }))
-      .rejects.toThrow()
+      .rejects.toThrow(/^container credential bootstrap envelope is not valid JSON$/)
     expect(fs.existsSync(file)).toBe(false)
     expect(fs.existsSync(`${file}.consuming`)).toBe(true)
   })

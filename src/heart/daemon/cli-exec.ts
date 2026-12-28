@@ -43,6 +43,7 @@ const readUnlockSecretFromEscrow: VaultEscrowModule["readUnlockSecretFromEscrow"
 const resealEscrowAfterUnlockChange: VaultEscrowModule["resealEscrowAfterUnlockChange"] = async (...args) => (await import("./vault-escrow-command")).resealEscrowAfterUnlockChange(...args)
 import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
+import { parseVaultJson } from "../../repertoire/vault-json"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import { getVaultUnlockStatus, promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName, vaultUnlockReplaceRecoverFix, type VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
@@ -4624,7 +4625,7 @@ async function executeDnsWorkflow(
   const reader = {
     readSecretField: async (item: string, field: string): Promise<string> => {
       const raw = await store.getRawSecret(item, "password")
-      const payload = JSON.parse(raw) as { secretFields?: Record<string, unknown> } & Record<string, unknown>
+      const payload = parseVaultJson(raw, item) as { secretFields?: Record<string, unknown> } & Record<string, unknown>
       const value = [payload.secretFields?.[field], payload[field]]
         .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
       if (!value) {
