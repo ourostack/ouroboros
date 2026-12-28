@@ -5,8 +5,26 @@ use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+fn bundle_in(dir: &Path) -> PathBuf {
+    let root = dir.join("slow-daemon-test.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "slow-daemon-test", "outward": lane, "inner": lane});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Stay sharp.").unwrap();
+    root
+}
+
+/// Records this process as the agent's daemon, listening at `addr`.
+fn record_daemon(root: &Path, addr: &str) {
+    let desc = json!({"pid": std::process::id(), "addr": addr, "token": "t",
+        "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+}
 
 /// What `command` says about an agent whose daemon takes connections and says nothing, as one on
 /// an overloaded machine does, and how long it took to say it.
@@ -30,13 +48,7 @@ fn ask_with<T>(
     after: impl FnOnce(&Path, T),
 ) -> (i32, Value, Duration) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("slow-daemon-test.ouro");
-    std::fs::create_dir_all(root.join("psyche")).unwrap();
-    std::fs::create_dir_all(root.join("state")).unwrap();
-    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
-    let agent = json!({"name": "slow-daemon-test", "outward": lane, "inner": lane});
-    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-    std::fs::write(root.join("psyche/SOUL.md"), "Stay sharp.").unwrap();
+    let root = bundle_in(dir.path());
     // One turn, so there is a database.
     let bundle = root.to_str().unwrap();
     let turn = [
@@ -71,9 +83,7 @@ fn ask_with<T>(
             drop(answering.accept());
         });
     }
-    let desc = json!({"pid": std::process::id(), "addr": addr, "token": "t",
-        "agent": "slow-daemon-test", "started_at_ms": 1});
-    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+    record_daemon(&root, &addr);
 
     let mut args: Vec<String> = command.iter().map(ToString::to_string).collect();
     args.extend(["--bundle", bundle, "--json"].map(String::from));
@@ -218,6 +228,38 @@ fn down_says_it_is_still_running() {
         v["error"]["problem"].as_str().unwrap().contains(&pid),
         "{v}"
     );
+}
+
+#[test]
+fn down_says_it_stopped_one_whose_last_reply_was_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    record_daemon(&root, &listener.local_addr().unwrap().to_string());
+    let record = root.join("state/daemon.json");
+    let daemon = std::thread::spawn(move || {
+        loop {
+            let (mut asked, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = asked.read(&mut request).unwrap();
+            let stop = request[..n].starts_with(b"POST /v1/actions/shutdown");
+            let body = if stop { "" } else { "{\"ok\":true}" };
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{body}");
+            asked.write_all(reply.as_bytes()).unwrap();
+            if stop {
+                return std::fs::remove_file(&record).unwrap();
+            }
+        }
+    });
+
+    let args = ["down", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run(&args, &mut Cursor::new(Vec::new()));
+    daemon.join().unwrap();
+    assert_eq!(out.exit, 0, "{}{}", out.stdout, out.stderr);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["data"]["was_running"], true, "{v}");
+    let summary = v["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Stopped daemon"), "{v}");
 }
 
 #[test]
