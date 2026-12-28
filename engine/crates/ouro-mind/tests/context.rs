@@ -1,12 +1,15 @@
-//! Ari's context design (docs/design/context.md): trim the oldest messages to
-//! `maxTokens × (1 − contextMargin/100)`, never summarize. Changing it needs Ari's say-so.
+//! Ari's context design (docs/design/context.md): old tool output leaves first, then the oldest
+//! messages, down to `maxTokens × (1 − contextMargin/100)`, and nothing is ever summarized.
+//! Changing it needs Ari's say-so.
 
 use ouro_core::{ContentBlock, Message, Role};
+use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs, trim_report};
 use ouro_mind::{ContextBudget, TrimReport, trim_messages};
 use serde_json::json;
+use std::path::Path;
 
-const DESIGN: &str = "Ari's design, docs/design/context.md: trim the oldest messages to \
-maxTokens × (1 − contextMargin/100) and never summarize. Changing this needs Ari's say-so.";
+const DESIGN: &str = "Ari's design, docs/design/context.md: old tool output leaves first, \
+then the oldest messages, down to maxTokens × (1 − contextMargin/100), and never summarize. Changing this needs Ari's say-so.";
 
 fn exchange(i: usize) -> Vec<Message> {
     vec![
@@ -33,6 +36,229 @@ fn thread(exchanges: usize) -> Vec<Message> {
 fn trim_all(messages: &mut Vec<Message>, budget: &ContextBudget, measured: usize) -> TrimReport {
     let n = messages.len();
     trim_messages(messages, budget, measured, n)
+}
+
+/// A call of `tool` and the `output` it returned.
+fn call(id: &str, tool: &str, output: &str) -> [Message; 2] {
+    [
+        Message::assistant(vec![ContentBlock::tool_use(id, tool, json!({"path": id}))]),
+        Message::user(vec![ContentBlock::tool_result(id, output, false)]),
+    ]
+}
+
+/// Nora's request, two long file listings, then ordinary talk: about 21,000 tokens.
+fn noras_chat() -> Vec<Message> {
+    let mut chat = vec![Message::user_text(
+        "Please keep the back door locked while Kit is away.",
+    )];
+    chat.extend(call("shed", "list_files", &"shed/a.txt\n".repeat(3_600)));
+    chat.extend(call("barn", "list_files", &"barn/b.txt\n".repeat(3_600)));
+    for i in 0..6 {
+        chat.push(Message::assistant_text(format!("Frank fed the hens, {i}.")));
+        chat.push(Message::user_text(format!("Thanks, {i}.")));
+    }
+    chat
+}
+
+fn output(message: &Message) -> &str {
+    match &message.content[0] {
+        ContentBlock::ToolResult { content, .. } => content,
+        other => panic!("not a tool result: {other:?}"),
+    }
+}
+
+#[test]
+fn old_tool_output_goes_before_anything_a_person_said() {
+    let original = noras_chat();
+    let mut messages = original.clone();
+    // One listing is about half of the chat, so down to 80% takes only the older one.
+    let budget = ContextBudget::new(20_000, 20);
+    let report = trim_all(&mut messages, &budget, 20_000);
+    assert_eq!(
+        (report.outputs_dropped, report.messages_dropped),
+        (1, 0),
+        "{DESIGN}"
+    );
+    assert_eq!(messages[1], original[1], "the call stays");
+    assert_eq!(output(&messages[2]), OUTPUT_LEFT);
+    assert_eq!(messages[..2], original[..2]);
+    assert_eq!(messages[3..], original[3..], "{DESIGN}");
+
+    // Far over the target, both go, and everything anyone said is still there.
+    let mut messages = original.clone();
+    let report = trim_all(&mut messages, &budget, 40_000);
+    assert_eq!((report.outputs_dropped, report.messages_dropped), (2, 0));
+    assert_eq!(messages[0], original[0], "Nora's words stay. {DESIGN}");
+    assert_eq!(messages[5..], original[5..]);
+}
+
+#[test]
+fn when_output_is_not_enough_the_oldest_messages_go_as_before() {
+    let mut original = noras_chat();
+    // What people said is now most of the chat.
+    for m in original.iter_mut().skip(5) {
+        *m = Message::user_text("Frank says hello. ".repeat(1_000));
+    }
+    let mut messages = original.clone();
+    let report = trim_all(&mut messages, &ContextBudget::new(20_000, 20), 40_000);
+    assert_eq!(report.outputs_dropped, 2);
+    assert!(report.messages_dropped > 0, "{report:?}");
+    let at = report.messages_dropped;
+    assert_eq!(messages[messages.len() - 1], original[original.len() - 1]);
+    assert_eq!(messages.len(), original.len() - at);
+}
+
+#[test]
+fn a_call_whose_output_was_dropped_is_still_a_valid_history() {
+    let mut messages = noras_chat();
+    trim_all(&mut messages, &ContextBudget::new(20_000, 20), 40_000);
+    for at in [1, 3] {
+        let (id, ..) = messages[at].tool_uses()[0];
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } = &messages[at + 1].content[0]
+        else {
+            panic!("a call without its result: {messages:?}");
+        };
+        assert_eq!((tool_use_id.as_str(), *is_error), (id, false));
+        assert!(!content.is_empty());
+    }
+    // Every request of the chat is trimmed again, so a second time has to change nothing.
+    let once = messages.clone();
+    let all = messages.len();
+    drop_tool_outputs(&mut messages, all, Path::new(""));
+    assert_eq!(messages, once);
+}
+
+#[test]
+fn the_current_turns_output_stays() {
+    let mut messages = noras_chat();
+    let turn_start = messages.len();
+    messages.push(Message::user_text("What is in the loft?"));
+    messages.extend(call("loft", "list_files", &"loft/c.txt\n".repeat(3_600)));
+    let current = messages[turn_start..].to_vec();
+    let budget = ContextBudget::new(20_000, 20);
+    let report = trim_messages(&mut messages, &budget, 200_000, turn_start);
+    assert_eq!(report.outputs_dropped, 2);
+    assert_eq!(messages[messages.len() - current.len()..], current);
+}
+
+/// The daemon reads these results to know what the agent said in a chat, and to whom.
+#[test]
+fn what_a_send_returned_stays() {
+    let receipt = json!({"status": "delivered", "note": "x".repeat(4_000)}).to_string();
+    let mut messages = [
+        call("one", "send_message", &receipt),
+        // Providers can use an id again for another tool.
+        call("one", "read_file", &"y".repeat(4_000)),
+    ]
+    .concat();
+    drop_tool_outputs(&mut messages, 4, Path::new(""));
+    assert_eq!(output(&messages[1]), receipt);
+    assert_eq!(output(&messages[3]), OUTPUT_LEFT);
+}
+
+/// A guest's request has none of a Family turn's output, so losing that makes it no shorter.
+#[test]
+fn output_a_request_leaves_out_makes_no_room() {
+    let stored = noras_chat();
+    let mut sent = stored.clone();
+    for at in [2, 4] {
+        sent[at].content.clear();
+    }
+    let budget = ContextBudget::new(20_000, 20);
+    let report = trim_report(&stored, &sent, &budget, 40_000, stored.len(), stored.len());
+    assert_eq!(report.outputs_dropped, 0);
+    assert!(report.messages_dropped > 0, "{report:?}");
+}
+
+/// A turn that goes on after an approval has its question and the approved call in the stored
+/// history, and the call's result comes after. Dropping either would leave a result alone.
+#[test]
+fn a_resumed_turn_gives_up_only_its_earlier_output_and_only_last() {
+    let mut messages = vec![Message::user_text("Good morning.")];
+    messages.push(Message::user_text("What is in the shed?"));
+    messages.extend(call("shed", "list_files", &"shed/a.txt\n".repeat(3_600)));
+    let [approved, result] = call("barn", "list_files", &"barn/b.txt\n".repeat(3_600));
+    messages.push(approved);
+    let resumed = messages.len();
+    messages.push(result);
+    let budget = ContextBudget::new(20_000, 20);
+    let report = trim_report(&messages, &messages, &budget, 200_000, 1, resumed);
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (1, 1));
+    assert_eq!(report.outputs_before, 4, "the approved call's result stays");
+
+    // When what is older is enough, the turn keeps all of its own.
+    let mut long = messages.clone();
+    long[0] = Message::user_text("Good morning. ".repeat(3_000));
+    let report = trim_report(&long, &long, &budget, 20_000, 1, resumed);
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (1, 0));
+
+    // Many short messages make little room, however many go.
+    let short = (0..30).map(|n| Message::user_text(format!("Egg count {n}.")));
+    messages.splice(0..1, short);
+    let report = trim_report(&messages, &messages, &budget, 41_000, 30, resumed + 29);
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (22, 1));
+}
+
+/// Starting a job again to see its id would run it twice.
+#[test]
+fn a_jobs_id_stays_when_its_output_leaves() {
+    let started = json!({"job_id": "job-7", "note": "n".repeat(400)}).to_string();
+    let mut messages = call("start", "shell", &started);
+    drop_tool_outputs(&mut messages, 2, Path::new(""));
+    assert_eq!(
+        output(&messages[1]),
+        format!("{OUTPUT_LEFT} Its job_id is `job-7`.")
+    );
+}
+
+#[test]
+fn what_was_saved_of_an_output_can_still_be_found() {
+    let shell = |full: serde_json::Value| {
+        json!({"exit_code": 0, "stdout": "z".repeat(4_000), "full_output": full}).to_string()
+    };
+    let mut messages = [
+        call("long", "shell", &shell(json!("/tmp/all-of-it.txt"))),
+        call("short", "shell", &shell(json!(null))),
+        [
+            Message::assistant(vec![ContentBlock::tool_use(
+                "shot",
+                "screenshot",
+                json!({}),
+            )]),
+            Message::user(vec![ContentBlock::tool_result_with_media(
+                "shot",
+                "the screen",
+                false,
+                vec![
+                    ContentBlock::media("session-media:abc", "image/png", Some("hens".into())),
+                    ContentBlock::media("data:image/png;base64,AAAA", "image/png", None),
+                    ContentBlock::text("[image not kept: empty]"),
+                ],
+            )]),
+        ],
+    ]
+    .concat();
+    drop_tool_outputs(&mut messages, 6, Path::new("/agent"));
+    assert_eq!(
+        output(&messages[1]),
+        format!("{OUTPUT_LEFT} All of it is saved in `/tmp/all-of-it.txt`.")
+    );
+    assert_eq!(output(&messages[3]), OUTPUT_LEFT);
+    let shot = output(&messages[5]);
+    let path = Path::new("/agent")
+        .join("state")
+        .join("session-media")
+        .join("abc");
+    assert!(
+        shot.contains(&format!("view_image `{}`: hens]", path.display())),
+        "{shot}"
+    );
+    assert_eq!(messages[5].media_handles().count(), 0);
 }
 
 #[test]
