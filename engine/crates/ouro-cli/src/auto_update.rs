@@ -533,6 +533,21 @@ struct Mac {
     starter: Option<PathBuf>,
     state: PathBuf,
     target: updater::ReleaseTarget,
+    /// Kept for the whole run, so the install can use what the look for a release found.
+    releases: updater::Remembering,
+}
+
+/// Adds a line to the update log, which launchd keeps of the job's output.
+fn log(text: &str) {
+    let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{now} {text}");
+    let _ = stdout.flush();
+}
+
+fn github() -> updater::Remembering {
+    let github = updater::HttpsReleaseTransport::new(crate::cli_version());
+    updater::Remembering::new(Box::new(github), log)
 }
 
 impl Mac {
@@ -549,8 +564,7 @@ impl Mac {
             install_dir: Some(self.dir.clone()),
             target: self.target,
         };
-        let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
-        updater::run_update(&options, &transport)
+        updater::run_update(&options, &self.releases)
     }
 }
 
@@ -804,15 +818,10 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
         starter,
         state: state_dir().ok_or("no home folder to keep the update's state in")?,
         target: updater::current_target()?,
+        releases: github(),
     };
     // launchd names the job a process runs in XPC_SERVICE_NAME.
     if std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB) {
-        let log = |text: &str| {
-            let now = ouro_arc::format_iso8601_utc(SystemClock.now_ms());
-            let mut stdout = std::io::stdout();
-            let _ = writeln!(stdout, "{now} {text}");
-            let _ = stdout.flush();
-        };
         // First, since it needs no lull and the run below may wait an hour for one.
         if let Some(home) = crate::user_home_dir()
             && let Some(did) =
@@ -1001,6 +1010,59 @@ mod tests {
         fn save(&self, state: &State) {
             *self.state.borrow_mut() = state.clone();
         }
+    }
+
+    /// GitHub lists a release once and refuses every look after that. Downloads still work.
+    struct RefusesTheSecondLook {
+        listed: RefCell<Option<Value>>,
+        files: Vec<(String, Vec<u8>)>,
+    }
+
+    impl updater::ReleaseTransport for RefusesTheSecondLook {
+        fn get_json(&self, _: &str) -> Result<Value, String> {
+            self.listed.take().ok_or("HTTP 403".into())
+        }
+        fn get_bytes(&self, url: &str, _: usize) -> Result<Vec<u8>, String> {
+            let file = self.files.iter().find(|(name, _)| name == url);
+            file.map(|(_, bytes)| bytes.clone()).ok_or("404".into())
+        }
+    }
+
+    #[test]
+    fn a_refusal_at_the_lull_installs_the_release_the_run_found() {
+        use updater::tests::{build_mock_archive, release_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let target = updater::current_target().unwrap();
+        let archive = build_mock_archive(target, NEW, &[("ouro-v2", &release_bytes(NEW))]);
+        let name = target.archive_name(NEW);
+        let sums = format!("{}  {name}\n", updater::sha256_hex(&archive));
+        let listed = json!([{"tag_name": NEW, "draft": false, "prerelease": true, "assets": [
+            {"name": name, "browser_download_url": "https://example.invalid/archive"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums"}
+        ]}]);
+        let github = RefusesTheSecondLook {
+            listed: RefCell::new(Some(listed)),
+            files: vec![
+                ("https://example.invalid/archive".into(), archive),
+                ("https://example.invalid/sums".into(), sums.into_bytes()),
+            ],
+        };
+        let mac = Mac {
+            dir: dir.path().join("bin"),
+            starter: None,
+            state: dir.path().join("kept"),
+            target,
+            releases: updater::Remembering::new(Box::new(github), log),
+        };
+        std::fs::create_dir(&mac.dir).unwrap();
+        std::fs::write(mac.main_binary(), release_bytes(OLD)).unwrap();
+
+        assert_eq!(mac.newer(), Ok(Some(NEW.into())));
+        assert_eq!(mac.install(), Ok(Some(NEW.into())));
+        assert_eq!(
+            std::fs::read(mac.main_binary()).unwrap(),
+            release_bytes(NEW)
+        );
     }
 
     #[test]
@@ -1809,6 +1871,7 @@ mod tests {
                 starter: Some(root.clone()),
                 state: dir.join("kept"),
                 target,
+                releases: github(),
             },
             agent: Agent {
                 name: "twin".into(),

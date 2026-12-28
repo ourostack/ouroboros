@@ -9,13 +9,17 @@
 //!   atomically with `.bak` rollback on error.
 
 use crate::previous::{self, Hold};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -26,6 +30,9 @@ pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 pub(crate) const NOT_INSTALLED: &str = "not_installed";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
 const MAX_API_REDIRECTS: usize = 5;
+// 4 KiB: agent on issue 4272 12-27, room for any one line `gh` prints when it fails; guess, not
+// measured.
+const MAX_GH_LINE_BYTES: u64 = 4 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
@@ -537,11 +544,94 @@ pub trait ReleaseTransport {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String>;
 }
 
+/// Answers a look GitHub refuses with what it said to the same question earlier in this run, so an
+/// install at a lull doesn't depend on a second counted request. The downloads aren't counted, and
+/// they are always fetched and verified again.
+pub(crate) struct Remembering {
+    asked: Box<dyn ReleaseTransport>,
+    answers: RefCell<BTreeMap<String, Value>>,
+    log: fn(&str),
+}
+
+impl Remembering {
+    pub(crate) fn new(asked: Box<dyn ReleaseTransport>, log: fn(&str)) -> Self {
+        Self {
+            asked,
+            answers: RefCell::default(),
+            log,
+        }
+    }
+}
+
+impl ReleaseTransport for Remembering {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        let mut answers = self.answers.borrow_mut();
+        match self.asked.get_json(url) {
+            Ok(answer) => {
+                answers.insert(url.to_string(), answer.clone());
+                Ok(answer)
+            }
+            Err(why) => {
+                let earlier = answers.get(url).cloned().ok_or_else(|| why.clone())?;
+                (self.log)(&format!(
+                    "used what GitHub said earlier in this run, since asking again failed: {why}"
+                ));
+                Ok(earlier)
+            }
+        }
+    }
+
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        self.asked.get_bytes(url, max_bytes)
+    }
+}
+
+/// Why `gh` gave no answer.
+#[derive(Debug)]
+struct GhFailure {
+    why: String,
+    /// `gh` isn't here or isn't signed in, so a sign-in or a token is what's missing.
+    no_sign_in: bool,
+}
+
+impl GhFailure {
+    fn other(why: String) -> Self {
+        Self {
+            why,
+            no_sign_in: false,
+        }
+    }
+
+    fn not_started(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Self {
+                why: "`gh` isn't installed".into(),
+                no_sign_in: true,
+            };
+        }
+        Self::other(format!("`gh` couldn't start: {e}"))
+    }
+
+    /// `line` is the first one `gh` printed on stderr. It exits with 4 when it has no sign-in, and
+    /// GitHub answers 401 to one it no longer accepts.
+    fn exited(status: ExitStatus, line: &str) -> Self {
+        let mut why = format!("`gh` failed ({status})");
+        if !line.is_empty() {
+            why += &format!(": {}", SecretRedactor::new().redact(line));
+        }
+        Self {
+            why,
+            no_sign_in: status.code() == Some(4) || line.contains("(HTTP 401)"),
+        }
+    }
+}
+
 pub struct HttpsReleaseTransport {
     agent: ureq::Agent,
     api_agent: ureq::Agent,
     user_agent: String,
     github_token: Option<Zeroizing<String>>,
+    gh_wait: Duration,
     #[cfg(test)]
     allow_http_in_tests: bool,
     #[cfg(test)]
@@ -566,6 +656,7 @@ impl HttpsReleaseTransport {
             api_agent,
             user_agent: format!("ouro-v2/{current_version}"),
             github_token: env_github_token(),
+            gh_wait: Duration::from_secs(10),
             #[cfg(test)]
             allow_http_in_tests: false,
             #[cfg(test)]
@@ -612,8 +703,8 @@ impl HttpsReleaseTransport {
     }
 
     // Keep credentials with gh. Only delegate the original official metadata request,
-    // never a redirect, a custom repository or an asset download.
-    fn gh_release(&self, url: &str) -> Option<Value> {
+    // never a redirect, a custom repository or an asset download. `None` when gh wasn't asked.
+    fn gh_release(&self, url: &str) -> Option<Result<Value, GhFailure>> {
         if self.github_token.is_some() || !self.should_attach_github_token(url) {
             return None;
         }
@@ -631,49 +722,93 @@ impl HttpsReleaseTransport {
             .env_remove("GH_HOST")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
+            // Its request log would come before the reason on stderr.
+            .env_remove("GH_DEBUG")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         ouro_core::exec::find_program(&mut gh);
-        Self::gh_json(gh, Duration::from_secs(10))
+        Some(Self::gh_json(gh, self.gh_wait))
     }
 
-    fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
+    fn gh_json(mut gh: Command, limit: Duration) -> Result<Value, GhFailure> {
         let mut child = gh
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        // Drain while gh runs so a full pipe can't stall it. Bound both the process
-        // and the read: a descendant might keep the pipe open after gh exits.
-        let reader =
-            std::thread::Builder::new().spawn(move || Self::read_capped(stdout, MAX_API_BYTES));
-        if let Ok(reader) = reader {
-            let started = Instant::now();
-            while started.elapsed() < limit {
-                match child.try_wait() {
-                    Ok(Some(status)) if !status.success() => return None,
-                    Ok(Some(_)) if reader.is_finished() => {
-                        let body = reader.join().ok()?.ok()?;
-                        return serde_json::from_slice(&body).ok();
-                    }
-                    Ok(_) => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => break,
+            .map_err(|e| GhFailure::not_started(&e))?;
+        let answer = Self::gh_answer(&mut child, limit);
+        if answer.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        answer
+    }
+
+    fn gh_answer(child: &mut Child, limit: Duration) -> Result<Value, GhFailure> {
+        let unread =
+            |e: std::io::Error| GhFailure::other(format!("`gh` ran but couldn't be read: {e}"));
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(GhFailure::other("`gh` ran with no output to read".into()));
+        };
+        // Drain both while gh runs so a full pipe can't stall it. Bound the process and the
+        // reads: a descendant might keep a pipe open after gh exits.
+        let (tell, first_line) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let mut stderr = BufReader::new(stderr);
+                let _ = tell.send(Self::first_line(&mut stderr));
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            })
+            .map_err(unread)?;
+        let body = std::thread::Builder::new()
+            .spawn(move || Self::read_capped(stdout, MAX_API_BYTES))
+            .map_err(unread)?;
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            match child.try_wait().map_err(unread)? {
+                Some(status) if !status.success() => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    let line = first_line.recv_timeout(left).unwrap_or_default();
+                    return Err(GhFailure::exited(status, &line));
                 }
+                Some(_) if body.is_finished() => {
+                    let useless = |e: String| {
+                        GhFailure::other(format!("`gh` gave an answer that can't be used: {e}"))
+                    };
+                    let body = body
+                        .join()
+                        .unwrap_or_else(|_| Err("reading it stopped".into()))
+                        .map_err(useless)?;
+                    return serde_json::from_slice(&body).map_err(|e| useless(e.to_string()));
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        None
+        Err(GhFailure::other(format!(
+            "`gh` didn't answer within {limit:?}"
+        )))
     }
-}
 
-impl ReleaseTransport for HttpsReleaseTransport {
-    fn get_json(&self, url: &str) -> Result<Value, String> {
-        if let Some(release) = self.gh_release(url) {
-            return Ok(release);
+    /// The first line that isn't blank, or nothing.
+    fn first_line(from: &mut impl BufRead) -> String {
+        let mut line = Vec::new();
+        while line.trim_ascii().is_empty() {
+            line.clear();
+            let read = from
+                .by_ref()
+                .take(MAX_GH_LINE_BYTES)
+                .read_until(b'\n', &mut line);
+            if !matches!(read, Ok(1..)) {
+                break;
+            }
         }
+        String::from_utf8_lossy(&line).trim().to_string()
+    }
+
+    /// Asks GitHub itself, with the token when there is one. `advice` says how to be signed in, for
+    /// a refusal that a sign-in would get past.
+    fn ask_github(&self, url: &str, advice: &str) -> Result<Value, String> {
         let mut current = url.to_string();
         for hop in 0..=MAX_API_REDIRECTS {
             self.validate_url(&current)?;
@@ -692,7 +827,7 @@ impl ReleaseTransport for HttpsReleaseTransport {
                 Err(ureq::Error::Status(403, _)) => {
                     if self.github_token.is_none() {
                         return Err(format!(
-                            "GitHub Releases API returned HTTP 403 for `{current}` (likely unauthenticated GitHub API rate limit); set `GITHUB_TOKEN` or `GH_TOKEN` in your environment and retry"
+                            "GitHub Releases API returned HTTP 403 for `{current}` (likely unauthenticated GitHub API rate limit){advice}"
                         ));
                     }
                     return Err(format!(
@@ -734,6 +869,28 @@ impl ReleaseTransport for HttpsReleaseTransport {
         Err(format!(
             "too many redirects (exceeded limit of {MAX_API_REDIRECTS}) for `{url}`"
         ))
+    }
+}
+
+impl ReleaseTransport for HttpsReleaseTransport {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        match self.gh_release(url) {
+            Some(Ok(release)) => Ok(release),
+            // Only a token signs in a request `gh` is never asked to make.
+            None => self.ask_github(
+                url,
+                "; set `GITHUB_TOKEN` or `GH_TOKEN` in your environment and retry",
+            ),
+            Some(Err(GhFailure { why, no_sign_in })) => {
+                let advice = if no_sign_in {
+                    "; sign in with `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN` in your environment, and retry"
+                } else {
+                    ""
+                };
+                self.ask_github(url, advice)
+                    .map_err(|e| format!("{why}; then, with no sign-in, {e}"))
+            }
+        }
     }
 
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -1637,11 +1794,10 @@ pub fn run_update(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
-    fn release_bytes(tag: &str) -> Vec<u8> {
+    pub(crate) fn release_bytes(tag: &str) -> Vec<u8> {
         let sha = "1".repeat(40);
         format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e").into_bytes()
     }
@@ -1686,7 +1842,11 @@ mod tests {
         }
     }
 
-    fn build_mock_archive(target: ReleaseTarget, tag: &str, binaries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_mock_archive(
+        target: ReleaseTarget,
+        tag: &str,
+        binaries: &[(&str, &[u8])],
+    ) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let stem = format!("ouro-v2-{tag}-{}", target.triple);
         let payload_dir = tmp.path().join(&stem);
@@ -2371,12 +2531,20 @@ mod tests {
         let mut slow = Command::new("sleep");
         slow.arg("10");
         let started = Instant::now();
-        assert!(HttpsReleaseTransport::gh_json(slow, Duration::from_millis(50)).is_none());
+        assert!(HttpsReleaseTransport::gh_json(slow, Duration::from_millis(50)).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let mut large = Command::new("sh");
         large.args(["-c", &format!("printf '%{}s{{}}' ''", MAX_API_BYTES)]);
-        assert!(HttpsReleaseTransport::gh_json(large, Duration::from_secs(5)).is_none());
+        assert!(HttpsReleaseTransport::gh_json(large, Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn a_missing_gh_is_a_missing_sign_in() {
+        let gone = Command::new("ouro-test-no-such-program");
+        let failure = HttpsReleaseTransport::gh_json(gone, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(failure.why, "`gh` isn't installed");
+        assert!(failure.no_sign_in);
     }
 
     #[cfg(unix)]
@@ -2398,6 +2566,16 @@ if [ "$OURO_TEST_GH" = signed-out ]; then
   echo '{"tag_name":"v2-ignored"}'
   exit 4
 fi
+case "$OURO_TEST_GH" in
+  slow) exec sleep 30 ;;
+  spent)
+    echo >&2
+    echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2
+    echo 'a second line' >&2
+    exit 1 ;;
+  refused-sign-in) echo 'gh: Bad credentials ghp_abcdefghijklmnopqrstuvwxyz (HTTP 401)' >&2; exit 1 ;;
+  no-sign-in) echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4 ;;
+esac
 case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.29') echo '{"tag_name":"v2-alpha.29"}' ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases?per_page=50') echo '[{"tag_name":"v2-alpha.29"}]' ;;
@@ -2408,7 +2586,17 @@ esac
             )
             .unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            for mode in ["signed-in", "signed-out", "both", "secondary", "missing"] {
+            for mode in [
+                "signed-in",
+                "signed-out",
+                "both",
+                "secondary",
+                "slow",
+                "spent",
+                "refused-sign-in",
+                "no-sign-in",
+                "missing",
+            ] {
                 let mut child = Command::new(std::env::current_exe().unwrap());
                 child
                     .args([
@@ -2447,7 +2635,24 @@ esac
             "secondary" => Some("Bearer second"),
             _ => None,
         };
-        let rate_limited = mode == "signed-in";
+        // What the error says of `gh`, and whether it says how to sign in.
+        let both_fail = match mode.as_str() {
+            "slow" => Some(("`gh` didn't answer within 300ms; then", false)),
+            "spent" => Some((
+                "`gh` failed (exit status: 1): gh: API rate limit exceeded for user ID 1. (HTTP 403); then",
+                false,
+            )),
+            "refused-sign-in" => Some((
+                "`gh` failed (exit status: 1): gh: Bad credentials [REDACTED:github] (HTTP 401); then",
+                true,
+            )),
+            "no-sign-in" => Some((
+                "`gh` failed (exit status: 4): To get started with GitHub CLI, please run:  gh auth login; then",
+                true,
+            )),
+            _ => None,
+        };
+        let rate_limited = mode == "signed-in" || both_fail.is_some();
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
                 let auth = req
@@ -2466,6 +2671,18 @@ esac
         transport.allow_http_in_tests = true;
         transport.api_origin_override = Some(origin.clone());
         let releases = format!("{origin}/repos/{DEFAULT_REPO}/releases");
+        if let Some((gh, sign_in)) = both_fail {
+            if mode == "slow" {
+                transport.gh_wait = Duration::from_millis(300);
+            }
+            let err = transport
+                .get_json(&format!("{releases}?per_page=50"))
+                .unwrap_err();
+            assert!(err.starts_with(gh), "{err}");
+            assert!(err.contains("HTTP 403 for"), "{err}");
+            assert_eq!(err.contains("GITHUB_TOKEN"), sign_in, "{err}");
+            return;
+        }
         if !rate_limited {
             let json = transport
                 .get_json(&format!("{releases}/tags/v2-alpha.29"))

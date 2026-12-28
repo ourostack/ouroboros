@@ -87,7 +87,7 @@ The installer verifies `github.com/ourostack/ouroboros` as the source. It builds
 
 `ouro-v2 update --check --install-dir <directory> --json` reports `not_installed` for an empty destination without writing there. The suggested command keeps the directory and any `--repo` you chose. `update` checks the destination again just before it replaces anything, installs into an empty directory and won't automatically replace a newer or unverified build. Use `--version <tag>` to choose a release explicitly.
 
-For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, then `GH_TOKEN`. If neither is set, it asks `gh` to use your existing github.com sign-in. If `gh` is unavailable or signed out, `update` still checks public releases anonymously.
+For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, then `GH_TOKEN`. If neither is set, it asks `gh` to use your existing github.com sign-in. If `gh` fails for any reason, `update` still checks public releases anonymously. When GitHub refuses that too, the error says why `gh` failed as well, and says how to sign in only when `gh` is missing or signed out. An automatic update that GitHub refuses at its install step installs the release it found when that run began, and its log says why GitHub refused.
 
 On macOS, grant the few permissions the engine needs once, up front: [macOS permissions](../docs/macos-permissions.md) lists each one, which program asks and what stops working without it.
 
