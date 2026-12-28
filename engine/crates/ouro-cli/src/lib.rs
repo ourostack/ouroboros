@@ -4911,10 +4911,7 @@ fn execute_for_bundle(
                     );
                     let mut lines = vec![headline.clone()];
                     if live {
-                        let restarting = auto_update::restarting(
-                            auto_update::read_state(),
-                            &ouro_daemon::heart::launchd::system,
-                        );
+                        let restarting = auto_update::restarting_now();
                         let build = doctor_build::report(Some(&data), None, restarting.as_ref());
                         lines.push(format!(
                             "  build: {}",

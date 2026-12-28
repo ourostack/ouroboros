@@ -269,11 +269,7 @@ pub(super) fn report_with(
     data["build"] = crate::doctor_build::report(
         status.as_ref(),
         probe.then_some(github),
-        crate::auto_update::restarting(
-            crate::auto_update::read_state(),
-            &ouro_daemon::heart::launchd::system,
-        )
-        .as_ref(),
+        crate::auto_update::restarting_now().as_ref(),
     );
     // As `--agent` takes it; agent.json may call the agent something else.
     let root = daemon.bundle().root();

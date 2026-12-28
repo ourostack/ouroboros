@@ -121,12 +121,19 @@ pub(crate) struct Failure {
 pub(crate) struct Restarting {
     pub tag: String,
     pub commit: String,
+    /// The commit of the build it replaced, which agents run until their restart.
+    pub from: String,
     pub at_ms: u64,
     /// The job's process. The record means nothing once launchd's job is another, or none.
     pub pid: u32,
 }
 
-/// The release the job is moving agents onto now, by its own record and launchd's.
+/// The release this machine's job is moving agents onto now.
+pub(crate) fn restarting_now() -> Option<Restarting> {
+    restarting(read_state(), &ouro_daemon::heart::launchd::system)
+}
+
+/// The release the job is moving agents onto, by its own record in `state` and launchd's.
 pub(crate) fn restarting(
     state: State,
     run: ouro_daemon::heart::launchd::Runner<'_>,
@@ -556,6 +563,7 @@ fn update(host: &dyn Host) -> Done {
         state.restarting = Some(Restarting {
             tag: tag.clone(),
             commit: commit.clone(),
+            from: from_commit.clone(),
             at_ms: host.now_ms(),
             pid: std::process::id(),
         });
@@ -1346,11 +1354,6 @@ mod tests {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "restarted during a running turn");
             let tag = *self.installed.borrow();
-            if tag != OLD {
-                let now = self.state().restarting.unwrap();
-                assert_eq!((now.tag.as_str(), now.pid), (tag, std::process::id()));
-                assert_eq!(now.commit, format!("commit-of-{tag}"));
-            }
             self.step(&format!("restart onto {tag}"));
             if self.down == Some("during") {
                 self.stopped.set(true);
@@ -1948,7 +1951,15 @@ mod tests {
                 self.0.now_ms()
             }
             fn pause(&self, time: Duration) {
-                self.0.pause(time)
+                // What doctor reads during the wait.
+                let now = self
+                    .state()
+                    .restarting
+                    .expect("the job says what it installed");
+                assert_eq!((now.tag.as_str(), now.pid), (NEW, std::process::id()));
+                assert_eq!(now.commit, format!("commit-of-{NEW}"));
+                assert_eq!(now.from, format!("commit-of-{OLD}"));
+                self.0.pause(time);
             }
             fn agents(&self) -> Vec<Agent> {
                 self.0.agents()
