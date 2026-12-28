@@ -758,7 +758,7 @@ impl LiveSkills {
                 // A problem can name a plugin and where it is kept.
                 hidden if ctx.trust.is_guest() => (
                     "plugin_problems",
-                    json!(format!("{} not loaded", hidden.len())),
+                    json!(format!("{} found; the owner can see them", hidden.len())),
                 ),
                 problems => ("plugin_problems", json!(problems)),
             },
@@ -9452,6 +9452,11 @@ mod skill_usage_tests {
                 why.contains("`No Such` can't be a plugin's name"),
                 "{answer}"
             );
+            let told = daemon
+                .run_tool_unattended("s1", Trust::Friend, &call)
+                .unwrap();
+            assert!(!told.is_error, "{}", told.content);
+            assert!(!told.content.contains("No Such"), "{}", told.content);
         }
     }
 
