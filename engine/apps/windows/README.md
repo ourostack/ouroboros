@@ -21,7 +21,7 @@ The companion remembers only the path of the bundle you used last, in `%LOCALAPP
 - **Conversations:** your conversations with Ouro, with unread counts and a filter. Write in the composer; while Ouro works on its reply, **Stop waiting** (Esc) stops the companion waiting for it.
 - **Approvals:** each checkpoint Ouro is waiting on, with the tool, what it wants to do, when it expires and the digest it's bound to. Approve or Deny decides it in one press. The decision carries the digest you saw, so Ouro refuses it if the request changed since.
 - **Senses:** a health badge for each sense: running, ready, needs setup (such as voice before its call connection is set up), not connected, off, paused or error, with the sense's own words about it. The iMessage sense also shows send failures and webhooks it rejected, with what to do about them. Each sense can be paused and resumed.
-- **Continuity, Search, Import v1 history and Composed view:** obligations, habits, cares and episodes; a search of Ouro's memory; the import of an agent's v1 history, which only you can start and which never copies a record twice; and views Ouro composes with Ouro HX, whose buttons run through the `Ouro.Actions` runtime and the same consent checks.
+- **Continuity, Search, Import v1 history and Composed view:** obligations, habits and episodes, and the page Ouro keeps of what it cares about, `cares.md`, which only Ouro writes; a search of Ouro's memory; the import of an agent's v1 history, which only you can start and which never copies a record twice; and views Ouro composes with Ouro HX, whose buttons run through the `Ouro.Actions` runtime and the same consent checks.
 
 Narrator reads page headings, each control's name, new replies, and errors as they appear.
 

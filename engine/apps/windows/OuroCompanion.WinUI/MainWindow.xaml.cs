@@ -1434,13 +1434,12 @@ public sealed partial class MainWindow : Window
         // Counts appear only once Ouro has answered, so a zero is a real zero.
         var loaded = model.LastRefreshedAt is not null;
         ContinuityLoading.Visibility = Vis(StillLoading(model));
-        foreach (var badge in new OuroBadge[] { ObligationsCountBadge, HabitsCountBadge, ScheduledCountBadge, EpisodesCountBadge, CaresCountBadge })
+        foreach (var badge in new OuroBadge[] { ObligationsCountBadge, HabitsCountBadge, ScheduledCountBadge, EpisodesCountBadge })
             badge.Visibility = Vis(loaded);
         ObligationsCountBadge.Text = $"Obligations {model.ObligationsCount}";
         HabitsCountBadge.Text = $"Habits {model.HabitsCount}";
         ScheduledCountBadge.Text = $"Scheduled {model.ScheduledTasksCount}";
         EpisodesCountBadge.Text = $"Episodes {model.EpisodesCount}";
-        CaresCountBadge.Text = $"Cares {model.CaresCount}";
 
         var tab = ContinuityTabs.Value;
         ContinuityTabs.Visibility = Vis(loaded);
@@ -1463,7 +1462,13 @@ public sealed partial class MainWindow : Window
 
         RenderContinuityGroup(HabitsGroup, HabitsNote, model.Habits, model.HabitsCount, "habit");
         RenderContinuityGroup(ScheduledTasksGroup, ScheduledNote, model.ScheduledTasks, model.ScheduledTasksCount, "scheduled task");
-        RenderContinuityGroup(CaresGroup, CaresNote, model.Cares, model.CaresCount, "care");
+        var caresNote = model.CaresPage is { } page ? page.Note : "Ouro hasn't sent this page yet.";
+        CaresNote.Text = caresNote ?? "";
+        CaresNote.Visibility = Vis(caresNote is not null);
+        var cares = caresNote is null ? OuroMarkdownFormatter.ToReadableText(model.CaresPage?.Text) : "";
+        // Setting the same text again would drop the person's selection.
+        if (CaresText.Text != cares) CaresText.Text = cares;
+        CaresText.Visibility = Vis(caresNote is null);
         RenderContinuityGroup(EpisodesGroup, EpisodesNote, model.Episodes, model.EpisodesCount, "episode");
     }
 

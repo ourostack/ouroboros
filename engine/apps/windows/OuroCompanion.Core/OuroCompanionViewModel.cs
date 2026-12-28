@@ -67,7 +67,7 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
     private IReadOnlyList<OuroContinuityItem> habits = [];
     private IReadOnlyList<OuroContinuityItem> scheduledTasks = [];
     private IReadOnlyList<OuroContinuityItem> episodes = [];
-    private IReadOnlyList<OuroContinuityItem> cares = [];
+    private OuroCaresPage? caresPage;
     private IReadOnlyList<OuroSense> senses = [];
     private OuroIMessageHealth? imessageHealth;
     private IReadOnlyList<OuroDiagnostic> doctorFindings = [];
@@ -126,7 +126,10 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
     public IReadOnlyList<OuroContinuityItem> Habits { get => habits; private set => Set(ref habits, value); }
     public IReadOnlyList<OuroContinuityItem> ScheduledTasks { get => scheduledTasks; private set => Set(ref scheduledTasks, value); }
     public IReadOnlyList<OuroContinuityItem> Episodes { get => episodes; private set => Set(ref episodes, value); }
-    public IReadOnlyList<OuroContinuityItem> Cares { get => cares; private set => Set(ref cares, value); }
+
+    /// <summary>What Ouro cares about, as it wrote it; <c>null</c> until Ouro first answers.</summary>
+    public OuroCaresPage? CaresPage { get => caresPage; private set => Set(ref caresPage, value); }
+
     public IReadOnlyList<OuroSense> Senses { get => senses; private set => Set(ref senses, value); }
 
     /// <summary>The iMessage sense's own health from Ouro's doctor check, when there's an iMessage sense and Ouro reached it.</summary>
@@ -166,8 +169,7 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
     public int HabitsCount => Math.Max(Habits.Count, Status?.State?.RecordCount("habits") ?? 0);
     public int ScheduledTasksCount => Math.Max(ScheduledTasks.Count, Status?.State?.RecordCount("scheduled_tasks") ?? 0);
     public int EpisodesCount => Math.Max(Episodes.Count, Status?.State?.RecordCount("episodes") ?? 0);
-    public int CaresCount => Math.Max(Cares.Count, Status?.State?.RecordCount("cares") ?? 0);
-    public int ContinuityTotalCount => ObligationsCount + HabitsCount + ScheduledTasksCount + EpisodesCount + CaresCount;
+    public int ContinuityTotalCount => ObligationsCount + HabitsCount + ScheduledTasksCount + EpisodesCount;
 
     /// <summary>Senses that need the person: an error or missing setup, or a sense that's on but not connected.</summary>
     public int SensesNeedingAttention => Senses.Count(sense => sense.Condition.NeedsAttention);
@@ -332,7 +334,7 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
             Habits = continuity.Habits;
             ScheduledTasks = continuity.ScheduledTasks;
             Episodes = continuity.Episodes;
-            Cares = continuity.Cares;
+            CaresPage = continuity.CaresPage;
         }
         else
         {
@@ -972,7 +974,7 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
         {
             nameof(AgentName), nameof(EngineVersion), nameof(EffectiveLanes), nameof(LaneSource), nameof(SkillsCount),
             nameof(PluginsCount), nameof(McpServers), nameof(IsPaused), nameof(ObligationsCount), nameof(HabitsCount),
-            nameof(ScheduledTasksCount), nameof(EpisodesCount), nameof(CaresCount), nameof(ContinuityTotalCount),
+            nameof(ScheduledTasksCount), nameof(EpisodesCount), nameof(ContinuityTotalCount),
             nameof(SensesNeedingAttention), nameof(SelectedApproval),
         })
         {

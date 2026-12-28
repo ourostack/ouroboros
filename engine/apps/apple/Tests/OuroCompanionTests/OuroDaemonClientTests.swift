@@ -368,7 +368,9 @@ final class OuroDaemonClientTests: XCTestCase {
             XCTAssertEqual(state.habitsCount, 3)
             XCTAssertEqual(state.scheduledTasksCount, 2)
             XCTAssertEqual(state.episodesCount, 5)
-            XCTAssertEqual(state.caresCount, 2)
+            // Old care records are closed; what Ouro cares about is its page, which this Ouro doesn't send.
+            XCTAssertEqual(state.continuityTotalCount, 12)
+            XCTAssertEqual(state.caresPage, OuroCaresPage())
             XCTAssertTrue(state.habits.isEmpty)
             // Ouro doesn't report its model, and this state has no bundle to read it from.
             XCTAssertNil(state.effectiveLanes)
@@ -378,6 +380,21 @@ final class OuroDaemonClientTests: XCTestCase {
         let requests = await transport.recordedRequests()
         XCTAssertFalse(requests.contains { $0.url?.path == "/v1/actions/doctor" }, "no findings and no iMessage sense, so no doctor run")
         XCTAssertFalse(requests.contains { $0.url?.path == "/v1/bundle" })
+    }
+
+    func testCaresPageShowsWhatOuroWroteOrSaysWhyNot() async throws {
+        func page(_ json: String) async throws -> OuroCaresPage {
+            try await makeClient(routed(["/v1/obligations": #"{"outward":[],"inner":[],"total":0\#(json)}"#])).continuity().caresPage
+        }
+        let written = try await page(#","cares_page":{"text":"# Bikes\n\n- The blue one"}"#)
+        XCTAssertEqual(written.text, "# Bikes\n\n- The blue one")
+        XCTAssertNil(written.note)
+        let empty = try await page(#","cares_page":{"text":""}"#)
+        XCTAssertEqual(empty.note, "Ouro hasn't written anything here yet.")
+        let unread = try await page(#","cares_page":{"error":"permission denied"}"#)
+        XCTAssertEqual(unread.note, "Ouro couldn't read this page: permission denied")
+        let older = try await page("")
+        XCTAssertEqual(older.note, "This version of Ouro doesn't share this page. Update Ouro to read it here.")
     }
 
     func testModelAndEffortComeFromTheBundleAndSayWhenTheyChanged() async throws {

@@ -165,12 +165,25 @@ public sealed record OuroObligation(
     DateTimeOffset? DueAt = null,
     string? Lane = null);
 
+/// <summary>The page Ouro keeps of what it cares about, its <c>cares.md</c> (<c>cares_page</c> in <c>GET /v1/obligations</c>).</summary>
+/// <param name="Text">What Ouro wrote, in Markdown; <c>null</c> when Ouro didn't send it.</param>
+/// <param name="Error">Why Ouro couldn't read its own page.</param>
+public sealed record OuroCaresPage(string? Text = null, string? Error = null)
+{
+    /// <summary>What to say instead of the page when there's nothing to read.</summary>
+    public string? Note =>
+        Error is not null ? $"Ouro couldn't read this page: {Error}" :
+        Text is null ? "This version of Ouro doesn't share this page. Update Ouro to read it here." :
+        Text.Length == 0 ? "Ouro hasn't written anything here yet." :
+        null;
+}
+
 public sealed record OuroContinuitySnapshot(
     IReadOnlyList<OuroObligation> Obligations,
     IReadOnlyList<OuroContinuityItem> Habits,
     IReadOnlyList<OuroContinuityItem> ScheduledTasks,
     IReadOnlyList<OuroContinuityItem> Episodes,
-    IReadOnlyList<OuroContinuityItem> Cares);
+    OuroCaresPage CaresPage);
 
 public sealed record OuroSearchMatch(
     string Id,
