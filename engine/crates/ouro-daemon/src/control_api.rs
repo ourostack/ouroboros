@@ -2575,8 +2575,21 @@ impl ControlClient {
         self.turn_timeout
     }
 
-    pub fn get(&self, path: &str) -> std::result::Result<(u16, Value), String> {
+    fn url(&self, path: &str) -> std::result::Result<String, String> {
         let url = format!("{}{path}", self.base_url);
+        // ureq 3 sends the request, token included, to port 80 when it can't read the port.
+        if let Ok(uri) = url.parse::<control_ureq::http::Uri>()
+            && let Some(authority) = uri.authority()
+            && authority.port().is_none()
+            && !authority.as_str().ends_with(authority.host())
+        {
+            return Err(format!("`{}` is not an address: bad port", self.base_url));
+        }
+        Ok(url)
+    }
+
+    pub fn get(&self, path: &str) -> std::result::Result<(u16, Value), String> {
+        let url = self.url(path)?;
         let resp = self
             .agent
             .get(&url)
@@ -2591,7 +2604,7 @@ impl ControlClient {
         path: &str,
         body: &Value,
     ) -> std::result::Result<(u16, Value), String> {
-        let url = format!("{}{path}", self.base_url);
+        let url = self.url(path)?;
         let resp = agent
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.token))
@@ -2647,7 +2660,7 @@ impl ControlClient {
     /// [`TurnStream::Unsupported`] means the daemon predates streamed turns, so the turn has not
     /// run: send it with [`Self::post_message`].
     pub fn stream_turn(&self, body: &Value) -> std::result::Result<TurnStream, String> {
-        let url = format!("{}/v1/turns/stream", self.base_url);
+        let url = self.url("/v1/turns/stream")?;
         let resp = self
             .turn_agent
             .post(&url)
