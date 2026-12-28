@@ -80,7 +80,7 @@ pub use owed::{
 
 #[path = "side.rs"]
 mod side;
-pub use side::{BRIEF, HANDED_BACK};
+pub use side::{BACK, BRIEF, HANDED_BACK};
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,

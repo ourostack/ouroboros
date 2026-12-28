@@ -2927,6 +2927,45 @@ fn a_teams_message_both_copies_failed_to_answer_is_still_each_ones_to_answer() {
     }
 }
 
+/// The same for a message a side turn took on each copy, which came in again once it ended.
+#[test]
+fn a_handed_back_teams_message_both_copies_failed_to_answer_is_still_each_ones_to_answer() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let reach = w.reach(&[&a, &b]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let first = reach.teams_message("one");
+    let mut next = reach.teams_message("two");
+    next.conversation = first.conversation.clone();
+    let mut keys = Vec::new();
+    for copy in [&a, &b] {
+        let busy = w.hang_next();
+        reach.teams_to(copy, &first, w.clock.now_ms());
+        wait_for("the busy turn", || w.hang.lock().unwrap().is_none());
+        let id = reach.teams_to(copy, &next, w.clock.now_ms());
+        w.pass_for_chats_while_busy(2 * MINUTE, &[&a, &b]);
+        reach.bots.refuses.store(true, SeqCst);
+        busy.store(false, SeqCst);
+        assert!(copy.host.wait_idle(Duration::from_secs(30)));
+        reach.bots.refuses.store(false, SeqCst);
+        w.clock.advance(1);
+        copy.copies.beat();
+        let turns = copy.store.recent_turns(T0, 50).unwrap();
+        let back = turns
+            .into_iter()
+            .find(|t| t.key.starts_with(ouro_sense_host::host::BACK) && t.key.ends_with(&id));
+        let back = back.expect("a side turn handed the second message back");
+        assert_eq!(back.went_out, Some(true), "{back:?}");
+        keys.push(back.key);
+    }
+    a.copies.beat();
+    assert_eq!(keys[0], keys[1]);
+    for copy in [&a, &b] {
+        assert!(copy.copies.done(&keys[0]));
+        assert_ne!(copy.copies.given(&keys[0]), Say::Done);
+    }
+}
+
 #[test]
 fn a_teams_answer_to_the_first_message_does_not_silence_the_rest_of_a_burst() {
     let w = World::new();

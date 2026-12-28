@@ -38,7 +38,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use ouro_sense_host::host::{BACK, Copies as OtherCopies, Host, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1830,8 +1830,12 @@ impl OtherCopies for Copies {
 
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
-        let sense = answers(key).split(':').next().unwrap_or_default();
+        // What a side turn handed back is still the message it took.
+        let message = answers(key);
+        let message = message.strip_prefix(BACK).unwrap_or(message);
+        let sense = message.split(':').next().unwrap_or_default();
         let lands = ANSWERED_WHERE_IT_LANDS.contains(&sense);
+        let key = if lands { message } else { key };
         let gave = |t: &RecentTurn| t.went_out == Some(true) && (!lands || answer_arrived(t));
         if state.any_says(key, gave) {
             Say::Done

@@ -52,7 +52,7 @@ pub const HANDED_BACK: [&str; 2] = [
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
 /// Starts the journal key of a message a side turn took, followed by the message's own.
-pub(super) const BACK: &str = "back:";
+pub const BACK: &str = "back:";
 
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
