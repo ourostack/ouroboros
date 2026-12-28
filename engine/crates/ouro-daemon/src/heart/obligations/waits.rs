@@ -505,7 +505,7 @@ mod tests {
             id: "site/art#ship".into(),
             state: RowState::Recorded(state.into()),
             evidence: Some(evidence.into()),
-            by: Vec::new(),
+            paused: false,
             needs_notice: false,
             wait: None,
         }
