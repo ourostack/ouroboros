@@ -127,8 +127,15 @@ impl Waiting {
     }
 
     /// What the model reads as the turn would end: `theirs`, what they wrote. `replied` is whether
-    /// its own text is their reply, and `wrote` whether `send_message` was.
-    pub fn look_again(&self, theirs: &[String], replied: bool, wrote: bool) -> Option<String> {
+    /// its own text is their reply, `wrote` whether `send_message` was, and `streamed` whether they
+    /// saw text it wrote on the way.
+    pub fn look_again(
+        &self,
+        theirs: &[String],
+        replied: bool,
+        wrote: bool,
+        streamed: bool,
+    ) -> Option<String> {
         let who = self.who.as_ref().filter(|_| !theirs.is_empty())?;
         let (went, how) = if wrote {
             (
@@ -137,11 +144,13 @@ impl Waiting {
             )
         } else if replied {
             (
-                "Your reply goes out as you wrote it.",
+                "Your reply goes out as you wrote it, with anything you write now under it.",
                 "write only that answer",
             )
+        } else if streamed {
+            ("They have what you wrote so far.", "write only that answer")
         } else {
-            ("You sent no reply.", "write only that answer")
+            ("You have not replied.", "write only that answer")
         };
         let keep = if self.guest {
             "schedule_task a check on it, with their words in it"

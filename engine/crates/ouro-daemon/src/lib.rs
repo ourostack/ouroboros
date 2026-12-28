@@ -62,7 +62,7 @@ use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
-    TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
+    TurnError, TurnObserver, TurnOutcome, held_reply, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
@@ -452,6 +452,8 @@ pub struct TurnReport {
     pub events: Vec<String>,
     /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
     pub delivered: Vec<Delivered>,
+    /// Whether `text` was finished before a second look, so it goes out whatever the look sent.
+    pub(crate) held: bool,
     /// Present only for a deliberate, recorded rest, including the legacy marker.
     pub rest: Option<RestDecision>,
     /// Guidance [`Daemon::steer_turn`] queued after the turn's last step, so the turn never saw
@@ -2324,6 +2326,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         inbound_key: key.into(),
         events: Vec::new(),
         delivered: Vec::new(),
+        held: false,
         rest: None,
         undelivered_guidance: 0,
     }
@@ -6504,7 +6507,11 @@ impl Daemon {
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, &by, &mut history)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
-            Found::Reply(text) => report(key, "completed", &text),
+            Found::Reply { text, held } => {
+                let mut done = report(key, "completed", &text);
+                done.held = held;
+                done
+            }
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
         ended.delivered = resume::delivered(&history, &by);
@@ -6664,9 +6671,10 @@ impl Daemon {
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),
-            Found::Reply(text) => {
+            Found::Reply { text, held } => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
+                done.held = held;
                 done.delivered = resume::delivered(&history, key);
                 return Ok(done);
             }
@@ -7056,7 +7064,7 @@ impl Daemon {
             Ok(news)
         };
         let their_words = |history: &[Message]| {
-            recent_exchange::their_words(history.get(mine..).unwrap_or_default(), req)
+            recent_exchange::their_words(history.get(mine..).unwrap_or_default(), Some(key), req)
         };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
@@ -7107,6 +7115,7 @@ impl Daemon {
         let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
+        report.held = held_reply(&history).is_some();
         looped.annotate(&mut report);
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
@@ -7664,7 +7673,9 @@ impl Daemon {
             }
         };
         let their_words = |history: &[Message]| {
-            recent_exchange::their_words(history.get(opened..).unwrap_or_default(), req)
+            let key = original_key.as_deref();
+            let from = if key.is_some() { 0 } else { opened };
+            recent_exchange::their_words(history.get(from..).unwrap_or_default(), key, req)
         };
         let observer = TurnObserver {
             on_step_complete: Some(&mut saved_step),
@@ -7758,6 +7769,7 @@ impl Daemon {
             deliveries,
         );
         let mut report = self.render("resume", outcome, 0);
+        report.held = held_reply(&history).is_some();
         looped.annotate(&mut report);
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);

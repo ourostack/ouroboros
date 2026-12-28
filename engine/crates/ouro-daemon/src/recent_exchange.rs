@@ -314,13 +314,28 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
     out
 }
 
-/// What the person wrote in `turn`, the messages of one turn, since it was last shown their words
-/// again ([`ouro_core::waiting::LOOK_AGAIN`]): each message on one line, whole, in order.
-/// Nothing on a phone call, where a second look would be silence on the line and they can ask again.
-pub(crate) fn their_words(turn: &[Message], req: &TurnRequest) -> Vec<String> {
+/// What the person wrote in turn `key` since it was last shown their words again ([`ouro_core::waiting::LOOK_AGAIN`]): each message on one line, whole, in order.
+/// Other turns may have run in `history` between two attempts of it; without a `key`, all of
+/// `history` is the turn's. Nothing on a phone call, where a second look would be silence on the line and they can ask again.
+pub(crate) fn their_words(
+    history: &[Message],
+    key: Option<&str>,
+    req: &TurnRequest,
+) -> Vec<String> {
     if req.reply_to.as_ref().is_some_and(|to| to.sense == "voice") {
         return Vec::new();
     }
+    let mut own = key.is_none();
+    let turn: Vec<Message> = history
+        .iter()
+        .filter(|m| {
+            if let (Some(key), Some(turn)) = (key, crate::resume::turn_key(m)) {
+                own = turn == key;
+            }
+            own
+        })
+        .cloned()
+        .collect();
     let looks = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN));
     let seen = turn
         .iter()
@@ -328,7 +343,7 @@ pub(crate) fn their_words(turn: &[Message], req: &TurnRequest) -> Vec<String> {
         .rev()
         .find_map(|(at, m)| Some((at, m.content.iter().rposition(looks)? + 1)));
     let (start, seen) = seen.unwrap_or_default();
-    let sends = TakenSends::of(turn);
+    let sends = TakenSends::of(&turn);
     let mut words = Vec::new();
     for (at, m) in turn.iter().enumerate().skip(start) {
         if m.role != Role::User || m.removed.is_some() {
@@ -343,7 +358,8 @@ pub(crate) fn their_words(turn: &[Message], req: &TurnRequest) -> Vec<String> {
             if harness_wrote(text) || text.starts_with(NOT_SENT) || sends.holds(text) {
                 continue;
             }
-            let said = split_headings(spoken(text)).1;
+            let said = without_notes(spoken(text));
+            let said = split_headings(&said).1;
             let said = said.lines().filter(|l| !l.starts_with("[reaction :"));
             let said = said.flat_map(str::split_whitespace);
             let said = said.collect::<Vec<_>>().join(" ");
@@ -1310,7 +1326,7 @@ mod tests {
         turn.push(result(&["Kit is here too"]));
         turn.push(Message::user_text(CONTINUE_PROMPT));
         assert_eq!(
-            their_words(&turn, &req),
+            their_words(&turn, None, &req),
             [
                 "Is the van back? and milk?",
                 "and pears?",
@@ -1319,24 +1335,43 @@ mod tests {
         );
         // Beside the look itself, only what came after it is new.
         turn.push(result(&["before", &look, "and Marek?"]));
-        assert_eq!(their_words(&turn, &req), ["and Marek?"]);
+        assert_eq!(their_words(&turn, None, &req), ["and Marek?"]);
         turn.push(Message::user(vec![
             ContentBlock::text(NOT_SENT),
             ContentBlock::text(&look),
         ]));
-        assert!(their_words(&turn, &req).is_empty());
+        assert!(their_words(&turn, None, &req).is_empty());
         // A heart asks nothing.
         turn.push(Message::user_text("[reaction :heart: to message m1]"));
-        assert!(their_words(&turn, &req).is_empty());
+        assert!(their_words(&turn, None, &req).is_empty());
         turn.push(Message::user_text("You there?"));
-        assert_eq!(their_words(&turn, &req), ["You there?"]);
+        assert_eq!(their_words(&turn, None, &req), ["You there?"]);
         req.reply_to = Some(ReplyTo {
             sense: "voice".into(),
             conversation_id: "call".into(),
             message_id: None,
             in_reply_to: None,
         });
-        assert!(their_words(&turn, &req).is_empty(), "on a call");
+        assert!(their_words(&turn, None, &req).is_empty(), "on a call");
+    }
+
+    #[test]
+    fn their_words_leave_out_another_turns_and_a_side_turns_note() {
+        let req = TurnRequest::new("imessage:nora", "");
+        let opening =
+            |text: &str, key: &str| Message::user_text(text).with_id(format!("turn:{key}"));
+        let asked = format!(
+            "Is the van back?{}answered beside{}",
+            HANDED_BACK[0], HANDED_BACK[1]
+        );
+        let history = [
+            opening(&asked, "k"),
+            opening("Can I call?", "next"),
+            Message::user_text(format!("{LOOK_AGAIN}Nora wrote: Can I call?]")),
+            opening(GO_ON, "k"),
+        ];
+        assert_eq!(their_words(&history, Some("k"), &req), ["Is the van back?"]);
+        assert!(their_words(&history, Some("next"), &req).is_empty());
     }
 
     #[test]

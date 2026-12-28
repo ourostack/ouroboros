@@ -211,7 +211,7 @@ fn wrote_to(report: &crate::TurnReport, to: Option<&ReplyTo>) -> bool {
 }
 
 /// A turn has one voice in the chat it answers (`to`): what it wrote there with `send_message`,
-/// or else its final text.
+/// or else its final text. A reply finished before a second look goes out whatever the look sent.
 fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnReply {
     if let Some(a) = report.approval {
         let min_trust = a
@@ -228,7 +228,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
     }
     match report.status.as_str() {
         "in_progress" => TurnReply::Deferred,
-        "completed" if wrote_to(&report, to) => TurnReply::Sent,
+        "completed" if !report.held && wrote_to(&report, to) => TurnReply::Sent,
         "completed" => TurnReply::from_text(report.text),
         "refused" => TurnReply::Refused {
             reason: report
@@ -1332,6 +1332,29 @@ pub(crate) fn senses_with_pauses(
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn a_reply_finished_before_a_second_look_goes_out_whatever_the_look_sent() {
+        let to = ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "nora".into(),
+            message_id: None,
+            in_reply_to: None,
+        };
+        for held in [true, false] {
+            let mut report = crate::report("k", "completed", "At 10.");
+            report.held = held;
+            report.delivered = vec![crate::Delivered {
+                sense: "imessage".into(),
+                conversation_id: "nora".into(),
+                message_id: None,
+                text: "Marek comes Wednesday.".into(),
+                at_ms: None,
+            }];
+            let reply = reply_from_report(report, Some(&to));
+            assert_eq!(matches!(reply, TurnReply::Text(_)), held, "{reply:?}");
+        }
+    }
 
     #[test]
     fn a_peer_refusal_is_neither_a_failure_to_recover_nor_a_delivery_receipt() {

@@ -48,6 +48,7 @@ impl ToolExecutor for Tools {
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
             ToolDescriptor::new("rest", "end the turn", json!({})),
+            ToolDescriptor::new("pay", "pay", json!({})).with_effect(Effect::Consequential, true),
         ]
     }
 
@@ -510,15 +511,16 @@ fn a_reply_goes_out_whole_with_what_a_second_look_adds() {
     assert_eq!(finished_reply(&history), Some(text));
     assert_eq!(finished_reply(&later).as_deref(), Some("Yes."));
 
-    // Nothing to add, with a job saved on the way: the rest that ends it isn't recorded as one.
+    // What it wrote beside a call is part of the reply, and the rest that ends it isn't recorded.
     let steps = vec![
         Ok(says("Lovely.")),
-        Ok(calls("Saving it.", &[shell("save")])),
+        Ok(calls("Marek comes Wednesday.", &[shell("save")])),
         Ok(calls("", &[rest("r")])),
     ];
     let (text, history, ran, _) = Look::new(steps).run();
-    assert_eq!((text.as_str(), ran), ("Lovely.", vec!["save".to_string()]));
-    assert_eq!(finished_reply(&history).as_deref(), Some("Lovely."));
+    assert_eq!(text, "Lovely.\n\nMarek comes Wednesday.");
+    assert_eq!(ran, ["save"]);
+    assert_eq!(finished_reply(&history), Some(text));
 }
 
 #[test]
@@ -579,23 +581,76 @@ fn a_text_after_a_word_gets_the_hand_back_and_the_second_look_together() {
 }
 
 #[test]
-fn a_reply_silenced_by_a_later_send_is_handed_back() {
+fn a_finished_reply_goes_out_whatever_the_second_look_sends() {
     let steps = vec![
         Ok(says("The van is back at 10.")),
         Ok(calls("", &[word("w", false)])),
-        Ok(calls("", &[rest("r1")])),
-        Ok(calls("", &[word("both", false)])),
-        Ok(calls("", &[rest("r2")])),
+        Ok(calls("", &[rest("r")])),
     ];
     let (text, history, ran, _) = Look::new(steps).run();
     assert_eq!(
         (text.as_str(), ran),
-        (
-            ouro_core::SILENT_REPLY,
-            vec!["w".into(), "both".into(), "r2".into()]
-        )
+        ("The van is back at 10.", vec!["w".into()])
     );
-    assert!(history[6].text().contains(NOT_SENT), "{:?}", history[6]);
+    assert_eq!(held_reply(&history), Some(text));
+    assert!(lines(&history).is_empty(), "nobody is still waiting for it");
+}
+
+#[test]
+fn a_finished_reply_does_not_wait_for_an_approval() {
+    let steps = vec![
+        Ok(says("Lovely.")),
+        Ok(calls("", &[("p", "pay", json!({"amount": 5}))])),
+        Ok(says("Shall I pay Marek?")),
+    ];
+    let (text, _, ran, _) = Look::new(steps).run();
+    assert_eq!(text, "Lovely.\n\nShall I pay Marek?");
+    assert!(ran.is_empty());
+}
+
+#[test]
+fn a_heart_goes_out_when_the_second_look_fails() {
+    let react = ("r", "rest", json!({"reason": "answered", "react": "heart"}));
+    let failed = Err(ModelError::Invalid("down".into()));
+    let (text, history, ran, _) = Look::new(vec![Ok(calls("", &[react])), failed]).run();
+    assert_eq!(text, ouro_core::SILENT_REPLY);
+    assert_eq!(ran.len(), 1);
+    let (_, name, input) = history[history.len() - 2].tool_uses()[0];
+    assert_eq!((name, &input["react"]), ("rest", &json!("heart")));
+}
+
+/// Their next message can share a message with the hand-back, in a group too.
+#[test]
+fn an_answer_to_what_they_said_after_a_hand_back_is_not_lost() {
+    let mut group = ari(false);
+    group.who = None;
+    let (history, ran) = run_hearing(
+        Some(group),
+        false,
+        vec![
+            (1_000, calls("", &[word("w", false)])),
+            (2_000, says("Your flight is at 4.")),
+            (3_000, says("NO_REPLY")),
+        ],
+        &[2_000],
+    );
+    assert_eq!(ran, ["w"]);
+    assert!(history[4].text().contains("and this"), "{:?}", history[4]);
+    let (history, _) = run_hearing(
+        Some(Waiting {
+            who: None,
+            ..ari(false)
+        }),
+        false,
+        vec![
+            (1_000, calls("", &[word("w", false)])),
+            (2_000, says("Your flight is at 4.")),
+            (3_000, says("And yes to this.")),
+            (4_000, says("NO_REPLY")),
+        ],
+        &[2_000],
+    );
+    assert!(history[6].text().starts_with(NOT_SENT), "{:?}", history[6]);
 }
 
 #[test]
@@ -648,12 +703,12 @@ fn a_guest_is_told_the_way_to_keep_an_ask_that_a_guest_has() {
         guest: true,
         ..ari(false)
     };
-    let look = kit.look_again(&theirs, true, false).unwrap();
+    let look = kit.look_again(&theirs, true, false, false).unwrap();
     assert!(
         look.contains("schedule_task") && !look.contains("track_promise"),
         "{look}"
     );
-    let nora = ari(false).look_again(&theirs, true, false).unwrap();
+    let nora = ari(false).look_again(&theirs, true, false, false).unwrap();
     assert!(
         nora.contains("track_promise") && !nora.contains("schedule_task"),
         "{nora}"
