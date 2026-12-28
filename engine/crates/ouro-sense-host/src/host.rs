@@ -3569,7 +3569,9 @@ impl Host {
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
         if matches!(status, Some(Ok(TurnStatus::Pending))) {
-            if !(ctx.stalled && self.goes_on_at_once(ctx.job)) {
+            if ctx.stalled {
+                self.go_on_after_stall(ctx, &detail);
+            } else {
                 self.book_replay(ctx.job, ctx.attempt);
             }
             // A turn says it failed once: a replay that fails again stays quiet.
@@ -3858,6 +3860,31 @@ impl Host {
         });
     }
 
+    /// Tells the owner, in their own 1:1 on the same sense, that a turn has died `stalls` times and
+    /// goes on after a wait. Repeats for the same turn widen on the notice ladder. It is told even
+    /// when the turn had written to its chat: the work isn't finished.
+    fn tell_owner_of_stalls(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        stalls: u32,
+        detail: &str,
+    ) {
+        let key = format!("turn-stalled:{}", ctx.job.key);
+        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+            let (what, it) = if own_chat {
+                ("My answer".to_string(), "it")
+            } else {
+                (format!("A turn in {label}"), "there")
+            };
+            let text = format!(
+                "{what} has got stuck {stalls} times, so I haven't finished {it} yet. I'm still \
+                 trying, with a wait between tries."
+            );
+            (key, text)
+        });
+    }
+
     /// Sends the owner one notice about the chat `ctx` is in, in their own 1:1 on the same
     /// sense: `notice` gets whether that is the owner's own chat and the chat's name, and
     /// returns the notice's dedupe key and text. With no owner chat known an alert carrying
@@ -4034,6 +4061,26 @@ impl Host {
         })
     }
 
+    /// Runs the turn again after its attempt died: at once the first time, then after a widening
+    /// wait, which lets the chat's newer messages go first, and the owner hears of it. Only starts
+    /// that finish no step are bounded, so one that dies a step further on each time never ends.
+    fn go_on_after_stall(&self, ctx: &mut Ctx<'_>, detail: &str) {
+        let stalls = match self.inner.store.note_turn_stall(&ctx.job.key) {
+            Ok(stalls) => stalls,
+            Err(e) => {
+                self.alert("turn_stall_unrecorded", &ctx.job.key, &e.to_string());
+                ctx.attempt
+            }
+        };
+        if stalls > 1 || !self.goes_on_at_once(ctx.job) {
+            self.book_nth_wait(ctx.job, ctx.attempt, stalls.saturating_sub(1));
+        }
+        if stalls > 1 {
+            let owner = self.inner.friends.owner();
+            self.tell_owner_of_stalls(ctx, owner.as_ref(), stalls, detail);
+        }
+    }
+
     /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
     /// recover first. Says whether it does, which it can't while an answer it sent is in doubt.
     fn goes_on_at_once(&self, job: &Job) -> bool {
@@ -4048,7 +4095,12 @@ impl Host {
 
     /// Books the turn to be replayed once the wait after this attempt is over.
     fn book_replay(&self, job: &Job, attempt: u32) {
-        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(attempt) else {
+        self.book_nth_wait(job, attempt, attempt);
+    }
+
+    /// Books the turn to be replayed after this attempt, once the policy's `nth` wait is over.
+    fn book_nth_wait(&self, job: &Job, attempt: u32, nth: u32) {
+        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(nth) else {
             return;
         };
         let due_ms = self.now().saturating_add(wait_ms);
