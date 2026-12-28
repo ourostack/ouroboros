@@ -918,7 +918,7 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
     assert_eq!(heard(), expected);
     model.let_on(3);
     assert!(host.wait_idle(PATIENCE));
-    expected.push(("agent".into(), String::new(), REPLY.into()));
+    expected.push(("agent".into(), "sent-1".into(), REPLY.into()));
     assert_eq!(heard(), expected);
     sense.shutdown();
     host.shutdown();
@@ -1475,6 +1475,34 @@ fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
     }
 }
 
+/// friends counted a turn's last words as said before they were sent, so a message whose answer
+/// never arrived was no longer owed one (ouroboros#4314).
+#[test]
+fn a_message_whose_answer_never_arrived_is_still_owed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    let model = Script::new(vec![], Ok(LOST));
+    model.let_on(usize::MAX);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("no turn", &root, || model.asked.load(Ordering::SeqCst) == 1);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(ours(&root), [[""; 3]; 0]);
+    clock.advance(MIN);
+    say(&sense, "m2", READ[0], NOON + MIN);
+    until("no second turn", &root, || {
+        model.asked.load(Ordering::SeqCst) >= 2
+    });
+    assert!(host.wait_idle(PATIENCE));
+    let owed = model.owed.lock().unwrap();
+    assert!(owed.last().unwrap().contains("\"m1\""), "{owed:?}");
+    drop(owed);
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// friends heard nothing more of a turn once it had stopped for an approval (ouroboros#3664).
 #[test]
 fn friends_hears_the_rest_of_a_turn_an_approval_lets_go_on() {
@@ -1506,7 +1534,8 @@ fn friends_hears_the_rest_of_a_turn_an_approval_lets_go_on() {
     assert!(host.wait_idle(PATIENCE));
 
     let sam = |id: &str, text: &str| ("sam".to_string(), id.to_string(), text.to_string());
-    let answer = ("agent".to_string(), String::new(), REPLY.to_string());
+    // The card was the first message.
+    let answer = ("agent".into(), "sent-2".into(), REPLY.into());
     assert_eq!(
         heard(),
         [
