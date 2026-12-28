@@ -603,6 +603,9 @@ fn update(host: &dyn Host) -> Done {
                     Err(halt) if halt.busy => {
                         left.push(format!("{}, so it was left on {tag}", halt.why));
                     }
+                    // The new build may have been what started a late one, and nothing says that
+                    // build failed.
+                    Err(why) if late && halt.busy => left.push(why.why),
                     // A late one that still doesn't start is as it was before.
                     Err(halt) if !(late && was_down && down()) => return Err(halt.why),
                     _ => {}
@@ -1135,7 +1138,8 @@ mod tests {
         busy_neighbour: bool,
         /// What happens once the old build is back, instead of that second agent being idle: it is
         /// "silent" until restarted, or "on the new build" with a turn that doesn't end, or its
-        /// "sense" is on that build; or the "first" agent has a turn that doesn't end.
+        /// "sense" is on that build; or the "first" agent has a turn that doesn't end; or the
+        /// "twin" doesn't start on the old build.
         then: Option<&'static str>,
         /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
         /// it and then `up --foreground`.
@@ -1318,6 +1322,10 @@ mod tests {
                 return Err("no new daemon answered".into());
             }
             if self.dead {
+                return Err("no new daemon answered".into());
+            }
+            if agent.name == "twin" && tag == OLD && self.then == Some("twin") {
+                self.twin_at.set(Some(u64::MAX));
                 return Err("no new daemon answered".into());
             }
             self.stopped.set(false);
@@ -1788,6 +1796,30 @@ mod tests {
             assert!(why.contains(says), "{why}");
             assert!(world.state().failed.is_none(), "{then}");
             assert_eq!(world.steps.borrow().len(), steps, "{then}");
+        }
+    }
+
+    #[test]
+    fn a_release_that_revived_an_agent_is_not_failed_because_another_was_busy() {
+        for (good, may_cut) in [(true, false), (false, true)] {
+            let mut world = World::new(good);
+            world.busy_neighbour = true;
+            world.may_cut = may_cut;
+            world.twin_at.set(Some(u64::MAX));
+            world.then = Some("twin");
+            let done = run(&world);
+            assert_eq!(*world.installed.borrow(), OLD);
+            let failed = world.state().failed;
+            if good {
+                let Done::Waiting(why) = done else {
+                    panic!("nobody judged the build: {done:?}")
+                };
+                assert!(why.contains("no new daemon answered"), "{why}");
+                assert!(failed.is_none(), "{failed:?}");
+            } else {
+                assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
+                assert!(failed.is_some());
+            }
         }
     }
 
