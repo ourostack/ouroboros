@@ -96,6 +96,26 @@ impl Chat {
         self.clock.advance(secs * SEC);
     }
 
+    /// Holds the next message on its way to the chat, until the gate lets it land.
+    fn slow(&self) -> Arc<Gate> {
+        let landing = Arc::new(Gate::default());
+        let held = landing.clone();
+        *self.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+        landing
+    }
+
+    /// Nora writes `text` while a message to her is held, for `secs` more. Her own is only
+    /// acknowledged once that one lands.
+    fn nora_during(&self, landing: &Gate, key: &str, text: &str, secs: u64) {
+        let before = told(&self.rig);
+        std::thread::scope(|s| {
+            s.spawn(|| self.nora(key, text));
+            wait_for("her message to come", || told(&self.rig) > before);
+            self.pass(secs);
+            landing.release();
+        });
+    }
+
     /// What the side turns were asked by now, once the host has had time to look at the clock.
     fn asked(&self) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(1_500));
@@ -152,6 +172,56 @@ fn a_word_from_the_busy_turn_stops_the_clock() {
     let asked = chat.side(1);
     assert!(asked.contains("what time's the van?"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == [said, "side: 1"]);
+    chat.end(&gate);
+}
+
+/// The word was on its way before she wrote again, so it can't be about what she wrote.
+#[test]
+fn a_word_already_on_its_way_does_not_answer_what_comes_before_it_lands() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "can you make the album?");
+    gate.wait_reached(1);
+    chat.pass(5);
+    let landing = chat.slow();
+    let said = "On it, about ten minutes.";
+    let host = chat.rig.host.clone();
+    let word = std::thread::spawn(move || host.send_proactive("chat", "c1", said, "w1"));
+    landing.wait_reached(1);
+    chat.pass(1);
+    chat.nora_during(&landing, "k2", "what time's the van?", 9);
+    word.join().unwrap().unwrap();
+    chat.pass(20);
+    assert!(chat.asked().is_empty());
+    chat.nora("k3", "and where from?");
+    chat.pass(30);
+    // The two still waiting share one answer.
+    let asked = chat.side(1);
+    assert!(wrote(&asked).contains("what time's the van?"), "{asked}");
+    assert!(wrote(&asked).contains("and where from?"), "{asked}");
+    assert!(!wrote(&asked).contains("album"), "{asked}");
+    wait_for("the side's words", || chat.rec.texts() == [said, "side: 1"]);
+    chat.end(&gate);
+}
+
+#[test]
+fn a_word_sent_after_the_last_message_answers_all_of_them_however_slowly_it_lands() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "can you make the album?");
+    gate.wait_reached(1);
+    chat.pass(5);
+    chat.nora("k2", "what time's the van?");
+    chat.pass(1);
+    let landing = chat.slow();
+    let host = chat.rig.host.clone();
+    let word = std::thread::spawn(move || host.send_proactive("chat", "c1", "Two.", "w1"));
+    landing.wait_reached(1);
+    chat.pass(9);
+    landing.release();
+    word.join().unwrap().unwrap();
+    chat.pass(60);
+    assert!(chat.asked().is_empty());
     chat.end(&gate);
 }
 
@@ -411,6 +481,36 @@ fn words_already_showing_in_the_chat_stop_the_clock() {
     // It is still writing, as far as anyone can tell.
     chat.pass(40);
     assert!(chat.side(1).contains("and where from?"));
+    chat.end(&gate);
+}
+
+#[test]
+fn words_slow_to_show_do_not_answer_what_comes_before_they_do() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..typing()
+    };
+    let chat = Chat::new(caps, false, move |_, on_delta| {
+        busy.pass();
+        on_delta("Let me look at the van times.");
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(5);
+    let landing = chat.slow();
+    gate.release();
+    landing.wait_reached(1);
+    chat.pass(1);
+    chat.nora_during(&landing, "k2", "and where from?", 9);
+    gate.wait_reached(2);
+    chat.pass(31);
+    let asked = chat.side(1);
+    assert!(wrote(&asked).contains("and where from?"), "{asked}");
+    assert!(!wrote(&asked).contains("what time's"), "{asked}");
     chat.end(&gate);
 }
 

@@ -3161,7 +3161,7 @@ impl Host {
             },
         );
         self.close_mailbox(ck, &reply, &cancel, None);
-        self.note_writing(job, false, false);
+        self.note_writing(job, false, None);
         if *lock(&typing) {
             self.typing(link, &job.params, TypingState::Stop);
         }
@@ -3255,7 +3255,7 @@ impl Host {
         let starts = stream.buffer.is_empty() && !delta.is_empty();
         stream.buffer.push_str(delta);
         if starts {
-            self.note_writing(ctx.job, true, false);
+            self.note_writing(ctx.job, true, None);
         }
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
@@ -3275,9 +3275,10 @@ impl Host {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
+        let began = self.now();
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
         if sent.is_ok() {
-            self.note_writing(ctx.job, true, true);
+            self.note_writing(ctx.job, true, Some(began));
         }
     }
 
@@ -3290,7 +3291,7 @@ impl Host {
         stream: &mut StreamState,
         group_typing: Option<&Mutex<bool>>,
     ) {
-        self.note_writing(ctx.job, false, false);
+        self.note_writing(ctx.job, false, None);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
             return;

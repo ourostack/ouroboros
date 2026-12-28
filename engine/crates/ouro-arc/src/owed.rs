@@ -326,6 +326,7 @@ impl ArcStore {
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'began:' AND name < 'began;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)

@@ -68,10 +68,10 @@ pub use jobs::{
     TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, InboundEvent, InboundOutcome, RecentTurn, ReconcileResult,
-    RecoveryDecision, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord,
-    SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery,
-    TurnStart, TurnStatus,
+    ApprovalStop, AttemptOutcome, InboundEvent, InboundOutcome, Reached, RecentTurn,
+    ReconcileResult, RecoveryDecision, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt,
+    SideEffectRecord, SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome,
+    TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 pub use now::{Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
 pub use owed::{

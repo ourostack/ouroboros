@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
+use ouro_arc::Reached;
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -156,12 +157,12 @@ impl Unheard {
         }
     }
 
-    /// Something reached the chat at `at`.
-    fn heard(&mut self, at: u64) {
-        self.waiting.retain(|(came, _)| *came > at);
+    /// Something reached the chat. It says nothing to whoever wrote once it was on its way.
+    fn heard(&mut self, sent: Reached) {
+        self.waiting.retain(|(came, _)| *came > sent.began_ms);
         // What they heard may not have been about it, so its sender still hears how it stands.
         for followed in &mut self.followed {
-            followed.since_ms = followed.since_ms.max(at + 1);
+            followed.since_ms = followed.since_ms.max(sent.landed_ms + 1);
         }
     }
 
@@ -386,14 +387,18 @@ impl Host {
         self.renewing(LOOK_EVERY, || self.look_beside(ck), work)
     }
 
-    /// Notes that the turn answering `job` is `writing`, and whether what it wrote `shows`.
-    pub(super) fn note_writing(&self, job: &Job, writing: bool, shows: bool) {
+    /// Notes that the turn answering `job` is `writing`, and since when what it wrote was on its
+    /// way, if it `shows`.
+    pub(super) fn note_writing(&self, job: &Job, writing: bool, shows: Option<u64>) {
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let now = self.now();
         self.on_conv(&ck, |conv| {
             conv.unheard.writing = writing;
-            if shows {
-                conv.unheard.heard(now);
+            if let Some(began_ms) = shows {
+                conv.unheard.heard(Reached {
+                    began_ms,
+                    landed_ms: now,
+                });
             }
         });
     }
@@ -419,9 +424,9 @@ impl Host {
         let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
-    /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
-    fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
-        let sent = self.inner.store.last_sent(&p.conversation_id, since_ms);
+    /// What reached the chat of `p`, of what was first sent since `since_ms`.
+    fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<Reached> {
+        let sent = self.inner.store.last_reached(&p.conversation_id, since_ms);
         sent.ok().flatten()
     }
 
@@ -443,8 +448,8 @@ impl Host {
         let Some((came, params)) = due.flatten() else {
             return;
         };
-        if let Some(at) = self.reached(&params, came) {
-            self.on_conv(ck, |conv| conv.unheard.heard(at));
+        if let Some(sent) = self.reached(&params, came) {
+            self.on_conv(ck, |conv| conv.unheard.heard(sent));
             return;
         }
         if !lock(&self.inner.active_keys).insert(key.clone()) {

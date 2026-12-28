@@ -1,0 +1,1 @@
+While your agent is busy, a message you send as another of its messages is still on its way gets its own quick answer. Before, a slow delivery could count as the answer to something you wrote after it was sent, and you heard nothing until the agent was free.

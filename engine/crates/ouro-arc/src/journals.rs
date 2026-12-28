@@ -295,6 +295,13 @@ pub enum SideEffectWithPayloadOutcome {
     },
 }
 
+/// When the last of some messages to a chat was first tried, and when the last of them arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reached {
+    pub began_ms: u64,
+    pub landed_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryDecision {
     /// Target deduplicates on the key: retry with the identical key (call `retry_with_same_key`).
@@ -544,6 +551,36 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             Ok(last.and_then(|ms| u64::try_from(ms).ok()))
+        })
+    }
+
+    /// What this machine sent to `conversation_id` and first tried since `since_ms`. A later try
+    /// doesn't count as a new start: its words were written before whatever came between.
+    pub fn last_reached(&self, conversation_id: &str, since_ms: u64) -> Result<Option<Reached>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            let (began, landed): (Option<i64>, Option<i64>) = tx.conn().query_row(
+                "SELECT max(began), max(landed) FROM (
+                   SELECT coalesce(f.changed_at_ms, j.attempted_at_ms) AS began,
+                          j.resolved_at_ms AS landed
+                   FROM side_effect_journal j
+                   JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                   LEFT JOIN control_flags f ON f.name = 'began:' || j.idempotency_key
+                   WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
+                   AND json_extract(p.payload, '$.conversation_id') = ?2)
+                 WHERE began >= ?1",
+                params![since, conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let ms = |at: i64| u64::try_from(at).ok();
+            Ok(
+                (began.and_then(ms).zip(landed.and_then(ms))).map(|(began_ms, landed_ms)| {
+                    Reached {
+                        began_ms,
+                        landed_ms,
+                    }
+                }),
+            )
         })
     }
 
@@ -1518,6 +1555,7 @@ impl ArcStore {
                 ));
             }
             let attempt = rec.attempts + 1;
+            note_began(tx, &rec)?;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET attempts = ?1, attempted_at_ms = ?2, \
                  generation = generation + 1 WHERE idempotency_key = ?3",
@@ -1968,6 +2006,15 @@ impl ArcStore {
     }
 }
 
+/// Keeps when `rec` was first tried, before another try moves its time on.
+fn note_began(tx: &Tx<'_>, rec: &SideEffectRecord) -> Result<()> {
+    tx.conn().execute(
+        "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) VALUES ('began:' || ?1, 1, ?2)",
+        params![rec.idempotency_key, to_i64(rec.attempted_at_ms, "attempted_at_ms")?],
+    )?;
+    Ok(())
+}
+
 fn begin_side_effect_in_tx(
     tx: &Tx<'_>,
     a: &SideEffectAttempt<'_>,
@@ -2000,6 +2047,7 @@ fn begin_side_effect_in_tx(
                 && !terminal_refusal(tx, a.idempotency_key)? =>
         {
             let attempt = rec.attempts + 1;
+            note_began(tx, &rec)?;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
                  attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \
@@ -2183,6 +2231,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reader.joined_to("turn").unwrap(), ["live", "waiting"]);
+    }
+
+    #[test]
+    fn a_send_tried_again_still_began_when_it_first_did() {
+        for cleared in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let send = SideEffectAttempt {
+                idempotency_key: "w1",
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            };
+            let words = json!({"conversation_id": "c1", "text": "On it."});
+            let begin = |now_ms| store.begin_side_effect_with_payload(&send, &words, None, now_ms);
+            begin(5).unwrap();
+            for now_ms in [8, 9] {
+                if cleared {
+                    store.clear_side_effect("w1", now_ms).unwrap();
+                    begin(now_ms).unwrap();
+                } else {
+                    store.retry_with_same_key("w1", now_ms).unwrap();
+                }
+            }
+            store
+                .record_receipt("w1", &json!({"id": "m1"}), 15)
+                .unwrap();
+            let landed = Reached {
+                began_ms: 5,
+                landed_ms: 15,
+            };
+            assert_eq!(store.last_reached("c1", 0).unwrap(), Some(landed));
+            assert_eq!(store.last_reached("c1", 6).unwrap(), None);
+        }
     }
 
     #[test]
