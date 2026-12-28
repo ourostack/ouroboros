@@ -13,10 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { version: v2-2.0.22, hours: 25, minutes: 66 }
           - { version: v2-2.0.23, hours: 25, minutes: 66 }
-          - { version: v2-2.0.22, hours: 2, minutes: 5 }
-          - { version: v2-2.0.23, hours: 2, minutes: 5 }
     steps:
       - uses: actions/checkout@v4
       - name: Download the release

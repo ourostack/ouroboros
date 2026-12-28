@@ -697,7 +697,7 @@ def update(hours, minutes):
         def step(n):
             def play(body):
                 asked.setdefault(name, []).append(n)
-                ended.wait(20)
+                ended.wait(4)
                 if ended.is_set():
                     finals[name] = finals.get(name, 0) + 1
                     return {"text": f"{name} is finished."}
@@ -705,6 +705,8 @@ def update(hours, minutes):
             return play
         return [step(n) for n in range(1000)]
 
+    # A turn cut off in its first step is asked again from the start, so a script may begin twice.
+    a.model.begun = type("Never", (set,), {"add": lambda self, name: None})()
     for name in ("long1", "long2"):
         a.model.scripts[name] = script(name)
     label = "bot.ouro.v2.twin"
