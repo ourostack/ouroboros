@@ -272,6 +272,12 @@ fn a_moved_agent_is_told_what_stayed_behind() {
     assert!(left["fix"].is_string(), "{said}");
 }
 
+/// A temporary folder whose path leaves room for a socket's: macOS allows 103 bytes, and its own
+/// temporary folder takes about half of them.
+fn short_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
 /// `ouro-v2 clone` run on a computer whose home folder is `home`: its exit code and its answer.
 fn clone_to(home: &Path, args: &[&str]) -> (Option<i32>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
@@ -348,7 +354,7 @@ fn left_a_computer(world: &Path, vault: Option<&str>) -> String {
 
 #[test]
 fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behind() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = short_dir();
     let world = dir.path();
     let vault = ouro_vault::stand_in::StandIn::start("twin@example.com", "correct horse");
     let key = format!("{}=", "A".repeat(43));
@@ -396,7 +402,7 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
 
 #[test]
 fn a_clone_says_when_it_compared_nothing_and_a_running_daemon_takes_up_sync() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = short_dir();
     let world = dir.path();
     let remote = left_a_computer(world, None);
     let home = world.join("new-mac");
@@ -586,6 +592,8 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
 fn up_says_why_the_daemon_it_started_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let machine = Machine::new(dir.path(), "mac", "mac");
+    // As on a computer it never ran on.
+    std::fs::remove_dir_all(machine.root().join("state")).unwrap();
     let taken = dir.path().join("taken.sock");
     std::fs::write(&taken, "someone's").unwrap();
     let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))

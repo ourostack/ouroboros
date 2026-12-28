@@ -3261,6 +3261,10 @@ fn spawn_detached_daemon(
 #[cfg(not(windows))]
 fn daemon_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
     use std::os::unix::fs::OpenOptionsExt;
+    // An agent that never ran here has no `state` folder yet.
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
     let file = std::fs::File::options()
         .create(true)
         .append(true)
