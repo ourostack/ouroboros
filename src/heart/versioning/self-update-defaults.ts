@@ -19,7 +19,7 @@ import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { refreshInstalledLauncher } from "./ouro-path-installer"
-import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
+import { activateVersion, bytesFreedWithoutPrevious, cliVersionAtLeast, getCurrentVersion, getMissingPrevious, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
 import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
@@ -189,7 +189,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     },
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
     isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
-    install: (version, lookup, beforeNpm) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm }),
+    install: (version, lookup, beforeNpm, beforeUnpack) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm, beforeUnpack }),
     validate: (version) => validateInstalledVersionForActivation(version, { homeDir }),
     smokeTest: async (version) => {
       try {
@@ -286,13 +286,22 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         const currentBytes = !versionDir ? 0
           : withNpm ? directoryBytes(versionDir)
             : directoryBytes(path.join(versionDir, "node_modules", "@ouro.bot", "cli"), "node_modules")
-        const reserveBytes = (readHostSelfUpdateConfig(cliHome)?.reserveMb ?? 0) * 1024 * 1024
+        const config = readHostSelfUpdateConfig(cliHome)
+        const reserveBytes = (config?.reserveMb ?? 0) * 1024 * 1024
         // Another version is about the size of this one; without one to measure, assume a full install.
-        return { freeBytes: stats.bavail * stats.bsize, neededBytes: (currentBytes || 256 * 1024 * 1024) + INSTALL_HEADROOM_BYTES + reserveBytes }
+        const keptBytes = (currentBytes || 256 * 1024 * 1024) + INSTALL_HEADROOM_BYTES + reserveBytes
+        return {
+          freeBytes: stats.bavail * stats.bsize,
+          neededBytes: withNpm && config?.lean ? Math.max(keptBytes, currentBytes * LEAN_NPM_PEAK) : keptBytes,
+          // alpha.3254 downloads as 9.9 MiB and unpacks to 29.7.
+          downloadBytes: currentBytes / 2,
+        }
       } catch {
         return null
       }
     },
+    missingPrevious: () => getMissingPrevious(homeDir),
+    previousFrees: (preserve) => bytesFreedWithoutPrevious(homeDir, preserve),
     reclaimDisk: (preserve, releasePrevious) => {
       const pruned = pruneOldVersions(0, { homeDir, preserve, releasePrevious })
       emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "pruned unused versions to make room for an update", meta: { releasePrevious, deleted: pruned.deleted } })
@@ -328,6 +337,12 @@ function whichCommand(command: string): string | null {
 
 /** Room left after an install, for logs, sessions and the next update's download. */
 const INSTALL_HEADROOM_BYTES = 64 * 1024 * 1024
+/**
+ * What npm has on disk at its fullest on a lean machine, where its downloads go in staging too, as a multiple of the
+ * installed version: 305 to 319 MB for a 92 MB one, and an install with 280 MB free ran out (Ouroboros agent, from
+ * the #4427 run, 2026-12-28; sure for that size). Not measured on other machines, which use npm's own cache.
+ */
+const LEAN_NPM_PEAK = 3.5
 
 /** Disk used by a directory tree (allocated blocks, symlinks not followed), leaving out directories named `except`. */
 function directoryBytes(dir: string, except?: string): number {
