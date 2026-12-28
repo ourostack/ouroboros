@@ -765,6 +765,18 @@ fn a_chat_turn_that_goes_on_counts_the_wait_from_the_message_not_answered_yet() 
     host.shutdown();
 }
 
+/// Every event the friends server has finished writing down: it writes a line in pieces, so the last
+/// may still be one it is in the middle of.
+fn finished_events(root: &Path) -> Vec<Value> {
+    let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
+    let finished = heard
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'));
+    finished
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 /// The friends server of a test's bundle: keeps the events it is told of in a file beside it.
 struct Listener;
 
@@ -789,11 +801,7 @@ impl ServerBackend for Listener {
         if name == "perceive" {
             // As friends counts it: what people said since the agent last did. Up to alpha.61 that
             // goes by time, or when it was heard for an event without one; then by what was told.
-            let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
-            let events = heard
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap());
-            let mut events: Vec<Value> = events.collect();
+            let mut events = finished_events(Path::new("."));
             let time = |event: &Value| {
                 let at = event["at"].as_str().or(event["heard"].as_str());
                 at.unwrap().to_string()
@@ -852,11 +860,10 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> + use<> {
         "args": ["--ignored", "--exact", "restart_resumes_turns::serve_friends", "--nocapture"],
     }});
     std::fs::write(&path, agent.to_string()).unwrap();
-    let heard = root.join("heard.jsonl");
+    let root = root.to_path_buf();
     move || {
-        let heard = std::fs::read_to_string(&heard).unwrap_or_default();
-        let heard = heard.lines().map(|line| {
-            let event: Value = serde_json::from_str(line).unwrap();
+        let events = finished_events(&root);
+        let heard = events.iter().map(|event| {
             let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
             (part("from"), part("messageId"), part("text"))
         });
@@ -1116,10 +1123,7 @@ fn kept(root: &Path) -> Vec<[String; 3]> {
 }
 
 fn kept_of(root: &Path, which: impl Fn(&Value) -> bool) -> Vec<[String; 3]> {
-    let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
-    let events = heard
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap());
+    let events = finished_events(root).into_iter();
     let part = |event: &Value, name: &str| event[name].as_str().unwrap_or_default().to_string();
     let events = events.filter(|event| which(event));
     events
