@@ -254,7 +254,11 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
         threads.spawn(|| {
             let aside = open.join("aside");
             while !done.load(Relaxed) {
-                std::fs::rename(&dir, &aside).unwrap();
+                // On a Mac, a tool that looked `dir` up as it moved has it by this name, and can make it again.
+                while std::fs::rename(&dir, &aside).is_err() {
+                    assert!(dir.is_dir());
+                    let _ = std::fs::remove_dir_all(&aside);
+                }
                 let _ = std::os::unix::fs::symlink(&other, &dir);
                 std::thread::yield_now();
                 // The link, or a folder a tool made while there was nothing here.
