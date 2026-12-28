@@ -908,6 +908,42 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
     assert_ne!(monitor.job_id, first_job);
 }
 
+/// macOS killed the watch's command and left the job's shell, so the watch ended as if it had finished.
+#[test]
+fn a_standing_watch_whose_command_was_killed_is_started_again() {
+    let w = world();
+    let ended = |command: &str, when: Value| {
+        let id = w.monitor(command, when)?;
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        Some(id)
+    };
+    let line = || json!({"wake_on": "line", "match": "^RED"});
+    let Some(killed) = ended("kill -KILL $$", line()) else {
+        return;
+    };
+    let finished = ended("exit 3", line()).unwrap();
+    let waited_for = ended("kill -KILL $$", json!({"wake_on": "exit"})).unwrap();
+    assert_eq!(w.job(&killed).exit_code, Some(137));
+    let first_job = w.record(&killed).job_id;
+
+    let mut fired = w.scheduler.tick().monitors_fired;
+    fired.sort();
+    let mut told = [finished, waited_for];
+    told.sort();
+    assert_eq!(fired, told);
+    let monitor = w.record(&killed);
+    assert_eq!((monitor.relaunches, monitor.done), (1, false));
+    assert_ne!(monitor.job_id, first_job);
+
+    // Killed every time, it's told once the tries are used up.
+    for _ in 1..MAX_RELAUNCHES {
+        assert!(wait_for(|| w.job(&killed).status == JobStatus::Exited));
+        assert!(w.scheduler.tick().monitors_fired.is_empty());
+    }
+    assert!(wait_for(|| w.job(&killed).status == JobStatus::Exited));
+    assert_eq!(w.scheduler.tick().monitors_fired, vec![killed]);
+}
+
 /// Its process id means nothing on the machine the database was copied to.
 #[test]
 fn a_monitor_of_another_machine_is_left_to_it() {
