@@ -3,8 +3,9 @@
 //! `v2-*` release through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
 //! lull: no turn running in any agent this install starts and no person messaging them for
 //! [`QUIET_MS`], or, after waiting [`FALLBACK_MS`] for a lull, the next moment with no turn
-//! running. Then it restarts each agent the old build ran, checks the new build answers and that
-//! every doctor line that was green still is, and puts the old binaries back when not.
+//! running. An agent on its way back from a restart is no lull either, for up to
+//! [`BACK_LOOKS`]. Then it restarts each agent the old build ran, checks the new build answers
+//! and that every doctor line that was green still is, and puts the old binaries back when not.
 //!
 //! Before any of that the job keeps v1's `ouro` up to date where nothing else does
 //! ([`crate::ouro_update`]).
@@ -21,7 +22,7 @@ use ouro_daemon::heart::launchd;
 use ouro_daemon::installation::Record;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -44,6 +45,10 @@ const SETTLE_LOOKS: u32 = 72;
 // 10 s between checks of a restarted agent: coordinating session for #2979 12-22, so 72 of them
 // make the 12 minutes above; guess, not measured.
 const SETTLE_EVERY: Duration = Duration::from_secs(10);
+// 12 looks, a minute apart: worker for #4279 12-28, the same 12 minutes SETTLE_LOOKS gives a
+// restarted agent; derived from it. After that the update goes ahead, since a newer build may be
+// what a daemon that can't start needs, and the agent is checked once the others are.
+const BACK_LOOKS: u32 = 12;
 
 /// One agent this install starts.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +61,8 @@ pub(crate) struct Agent {
 
 /// What an agent's daemon says now.
 pub(crate) enum Live {
-    /// No daemon runs: the next start runs whatever is installed.
+    /// No daemon runs, as when it is stopped or restarting: the next start runs whatever is
+    /// installed.
     Down,
     /// Its `GET /v1/status`.
     Up(Value),
@@ -78,7 +84,13 @@ pub(crate) enum Done {
     Waiting(String),
     /// Nothing was changed.
     Failed(String),
-    Installed(String),
+    Installed {
+        tag: String,
+        /// The agents it saw running the new build.
+        checked: Vec<String>,
+        /// The rest: stopped, or never back from a restart.
+        unchecked: Vec<String>,
+    },
     RolledBack {
         tag: String,
         why: String,
@@ -135,6 +147,9 @@ pub(crate) trait Host {
     /// Whether launchd is to leave `agent` stopped, as after `ouro-v2 down`. Someone may still have
     /// started it by hand since.
     fn stopped(&self, agent: &Agent) -> bool;
+    /// Whether a restart of `agent` is under way: its daemon is about to go, gone, or back with
+    /// the job still to reload its senses.
+    fn restarting(&self, agent: &Agent) -> bool;
     /// Whether `agent`'s daemon and its senses all run `commit`.
     fn runs(&self, agent: &Agent, commit: &str) -> bool;
     /// Doctor's lines for `agent`, by area and whether each is green, from the installed build.
@@ -148,22 +163,51 @@ fn turns(status: &Value) -> Option<usize> {
     status["active_turns"].as_array().map(Vec::len)
 }
 
-/// Whether all agents can update now, given how long we've waited since `seen_ms`, or everything
-/// that holds them.
-fn at_lull(host: &dyn Host, agents: &[Agent], seen_ms: u64) -> Result<(), String> {
+/// The agents that run and those still not back after [`BACK_LOOKS`], when all can update now,
+/// given how long we've waited since `seen_ms`; or everything that holds them. `back` counts the
+/// looks in a row that found each agent on its way back.
+fn at_lull(
+    host: &dyn Host,
+    agents: &[Agent],
+    seen_ms: u64,
+    back: &mut BTreeMap<String, u32>,
+) -> Result<(Vec<Agent>, Vec<Agent>), String> {
     let now = host.now_ms();
     let waited = now.saturating_sub(seen_ms) >= FALLBACK_MS;
     let mut holds = Vec::new();
+    let (mut running, mut late) = (Vec::new(), Vec::new());
     for agent in agents {
         let name = &agent.name;
-        let status = match host.live(agent) {
-            Live::Down => continue,
+        let live = host.live(agent);
+        let coming_back = match live {
+            Live::Down => !host.stopped(agent),
+            Live::Up(_) => host.restarting(agent),
+            Live::Unsure(_) => false,
+        };
+        if coming_back {
+            let looks = back.entry(name.clone()).or_default();
+            *looks += 1;
+            if *looks <= BACK_LOOKS {
+                holds.push(format!("{name} is restarting or not answering yet"));
+                continue;
+            }
+        } else if !matches!(live, Live::Unsure(_)) {
+            back.remove(name);
+        }
+        let status = match live {
+            Live::Down => {
+                if coming_back {
+                    late.push(agent.clone());
+                }
+                continue;
+            }
             Live::Up(status) => status,
             Live::Unsure(why) => {
                 holds.push(format!("{name} did not answer: {why}"));
                 continue;
             }
         };
+        running.push(agent.clone());
         match turns(&status) {
             Some(0) => {}
             Some(n) => holds.push(format!("{name} is running {n} turn(s)")),
@@ -185,7 +229,7 @@ fn at_lull(host: &dyn Host, agents: &[Agent], seen_ms: u64) -> Result<(), String
         }
     }
     if holds.is_empty() {
-        Ok(())
+        Ok((running, late))
     } else {
         Err(holds.join("; "))
     }
@@ -212,12 +256,14 @@ struct Halt {
 }
 
 /// Restarts each of `agents` onto `commit`, once none runs a turn, and waits until it runs that
-/// build with every area of `before` still green.
+/// build with every area of `before` still green. Answers the names of those it saw do so, which
+/// leaves out any that someone stopped.
 fn restart_onto(
     host: &dyn Host,
     agents: &[(Agent, BTreeSet<String>)],
     commit: &str,
-) -> Result<(), Halt> {
+) -> Result<Vec<String>, Halt> {
+    let mut checked = Vec::new();
     // One started by hand runs the old build, so it is restarted and checked like any other.
     let stopped = |agent: &Agent| host.stopped(agent) && matches!(host.live(agent), Live::Down);
     for (done, (agent, before)) in agents.iter().enumerate() {
@@ -280,7 +326,9 @@ fn restart_onto(
                 agent.name
             );
         }
-        if !why.is_empty() && !stopped(agent) {
+        if why.is_empty() {
+            checked.push(agent.name.clone());
+        } else if !stopped(agent) {
             return Err(Halt {
                 restarted: done + 1,
                 why,
@@ -288,7 +336,7 @@ fn restart_onto(
             });
         }
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// One run of the job: finds a newer release, waits up to an hour for a lull, installs it,
@@ -330,7 +378,8 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         host.save(&state);
     }
     let mut look = 0;
-    let agents = loop {
+    let mut back = BTreeMap::new();
+    let (names, (running, late)) = loop {
         let agents = host.agents();
         if let Some(done) = held(&agents) {
             return done;
@@ -338,8 +387,11 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         if agents.is_empty() {
             return none();
         }
-        match at_lull(host, &agents, state.seen_ms) {
-            Ok(()) => break agents,
+        match at_lull(host, &agents, state.seen_ms, &mut back) {
+            Ok(found) => {
+                let names: Vec<String> = agents.into_iter().map(|a| a.name).collect();
+                break (names, found);
+            }
             Err(why) if look + 1 >= LOOKS => {
                 return Done::Waiting(format!("{tag} waits for a lull: {why}"));
             }
@@ -348,9 +400,10 @@ pub(crate) fn run(host: &dyn Host) -> Done {
         look += 1;
         host.pause(LOOK_EVERY);
     };
-    let running: Vec<(Agent, BTreeSet<String>)> = agents
+    // Those that answered at the lull, without asking again: one that has begun to restart since
+    // is checked like the rest.
+    let running: Vec<(Agent, BTreeSet<String>)> = running
         .into_iter()
-        .filter(|a| matches!(host.live(a), Live::Up(_)))
         .map(|a| {
             let mut before = host.lines(&a).map(|l| green(&l)).unwrap_or_default();
             // `ouro` is another program: how it does says nothing about this build.
@@ -390,10 +443,27 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             busy: false,
         }),
     };
-    let Err(halt) = checked else {
-        state = State::default();
-        host.save(&state);
-        return Done::Installed(tag);
+    let halt = match checked {
+        Ok(mut checked) => {
+            state = State::default();
+            host.save(&state);
+            // One that didn't run before says nothing against this build when it doesn't now, so
+            // it never puts the build back.
+            for agent in late {
+                let commit = build.as_ref().map_or("", |(_, commit)| commit);
+                checked.extend(
+                    restart_onto(host, &[(agent, BTreeSet::new())], commit).unwrap_or_default(),
+                );
+            }
+            let mut unchecked = names;
+            unchecked.retain(|name| !checked.contains(name));
+            return Done::Installed {
+                tag,
+                checked,
+                unchecked,
+            };
+        }
+        Err(halt) => halt,
     };
     if let (Some((_, ours)), Some((other, theirs))) = (&build, host.installed())
         && *ours != theirs
@@ -402,11 +472,18 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             "{other} was installed over {tag} while the job checked it, so the job left it there"
         ));
     }
-    // Only the agents it restarted run the new build; the rest still run the old one.
+    // Only the agents it restarted run the new build, and any whose own restart ended on it; the
+    // rest still run the old one.
+    let came_back = late.into_iter().filter(|a| {
+        let new = build.as_ref();
+        new.is_some_and(|(_, commit)| host.runs(a, commit))
+    });
     let restarted: Vec<(Agent, BTreeSet<String>)> = running
         .iter()
         .take(halt.restarted)
-        .map(|(a, _)| (a.clone(), BTreeSet::new()))
+        .map(|(a, _)| a.clone())
+        .chain(came_back)
+        .map(|a| (a, BTreeSet::new()))
         .collect();
     let back = host
         .put_back()
@@ -414,7 +491,11 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             Some((_, commit)) if commit == from_commit => Ok(()),
             _ => Err(format!("{from} is not what is installed")),
         })
-        .and_then(|()| restart_onto(host, &restarted, &from_commit).map_err(|h| h.why));
+        .and_then(|()| {
+            restart_onto(host, &restarted, &from_commit)
+                .map(drop)
+                .map_err(|h| h.why)
+        });
     let why = halt.why;
     if halt.busy && back.is_ok() {
         // The build was never judged: it is tried again at the next lull.
@@ -675,6 +756,10 @@ impl Host for Mac {
         launchd::stopped(&launchd::system, &agents_dir, &agent.name, &agent.root)
     }
 
+    fn restarting(&self, agent: &Agent) -> bool {
+        launchd::restarting(&launchd::system, &agent.name)
+    }
+
     fn runs(&self, agent: &Agent, commit: &str) -> bool {
         let Some((_, client)) = crate::live_client_for(&agent.root) else {
             return false;
@@ -733,18 +818,26 @@ fn said(done: &Done) -> (String, bool) {
         ),
         Done::Waiting(why) => (why.clone(), false),
         Done::Failed(why) => (why.clone(), true),
-        Done::Installed(tag) => (
-            format!("installed {tag} at a lull and restarted each agent onto it"),
-            false,
-        ),
+        Done::Installed {
+            tag,
+            checked,
+            unchecked,
+        } => {
+            let mut text = format!("installed {tag} at a lull");
+            if !checked.is_empty() {
+                text += &format!("; seen running it: {}", checked.join(", "));
+            }
+            if !unchecked.is_empty() {
+                text += &format!("; not seen running it: {}", unchecked.join(", "));
+            }
+            (text, false)
+        }
         Done::RolledBack { tag, why } => (
-            format!("{tag} failed after the restart ({why}), so the build before it was put back"),
+            format!("{tag} failed ({why}), so the build before it was put back"),
             true,
         ),
         Done::Stuck { tag, from, why } => (
-            format!(
-                "{tag} failed after the restart, and {from} could not be seen running again: {why}"
-            ),
+            format!("{tag} failed, and {from} could not be seen running again: {why}"),
             true,
         ),
     }
@@ -769,7 +862,7 @@ pub(crate) fn command(starter: Option<&str>) -> ExecResult {
                 if matches!(done, Done::Waiting(_)) {
                     out.state = OutcomeState::Queued;
                 }
-                if let Done::Installed(tag) = &done {
+                if let Done::Installed { tag, .. } = &done {
                     out.target = Some(AxRef {
                         kind: "release".into(),
                         id: tag.clone(),
@@ -862,6 +955,15 @@ mod tests {
     const MIN: u64 = 60_000;
     const HOUR: u64 = 60 * MIN;
 
+    /// `tag` installed, and checked on the one agent.
+    fn onto(tag: &str) -> Done {
+        Done::Installed {
+            tag: tag.into(),
+            checked: vec!["slugger".into()],
+            unchecked: Vec::new(),
+        }
+    }
+
     /// A test world: one agent on one install, a release, and every step it was asked for.
     struct World {
         now: Cell<u64>,
@@ -878,6 +980,16 @@ mod tests {
         /// it and then `up --foreground`.
         down: Option<&'static str>,
         stopped: Cell<bool>,
+        /// When a restart someone else started brings the daemon back.
+        back_at: Cell<u64>,
+        /// When that restart's job is done, after its daemon is back.
+        job_done_at: Cell<u64>,
+        /// Whether someone else starts a restart right after the job next finds none under way.
+        goes: Cell<bool>,
+        /// Whether no build's daemon starts.
+        dead: bool,
+        /// When a second agent's daemon is back, with one there.
+        twin_at: Cell<Option<u64>>,
         state: RefCell<State>,
         hold: RefCell<Option<Hold>>,
         hold_during_checks: RefCell<Option<Hold>>,
@@ -897,6 +1009,11 @@ mod tests {
                 good,
                 down: None,
                 stopped: Cell::new(false),
+                back_at: Cell::new(0),
+                job_done_at: Cell::new(0),
+                goes: Cell::new(false),
+                dead: false,
+                twin_at: Cell::new(None),
                 state: RefCell::default(),
                 hold: RefCell::default(),
                 hold_during_checks: RefCell::default(),
@@ -934,10 +1051,20 @@ mod tests {
             }
         }
         fn agents(&self) -> Vec<Agent> {
-            vec![self.agent()]
+            let twin = self.twin_at.get().map(|_| Agent {
+                name: "twin".into(),
+                ..self.agent()
+            });
+            [self.agent()].into_iter().chain(twin).collect()
         }
-        fn live(&self, _: &Agent) -> Live {
-            if self.stopped.get() && self.down != Some("by hand") {
+        fn live(&self, agent: &Agent) -> Live {
+            let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
+            if twin_at.is_some_and(|at| self.now.get() < at) {
+                return Live::Down;
+            }
+            if self.stopped.get() && self.down != Some("by hand")
+                || self.now.get() < self.back_at.get()
+            {
                 return Live::Down;
             }
             let mut status = json!({"active_turns": vec![json!({}); self.turns.borrow()[0]]});
@@ -962,6 +1089,7 @@ mod tests {
             }
             self.step(&format!("install {release}"));
             *self.installed.borrow_mut() = release;
+            self.twin_at.set(self.twin_at.get().map(|_| 0));
             self.stopped
                 .set(matches!(self.down, Some("before" | "by hand")));
             Ok(Some(release.into()))
@@ -979,11 +1107,22 @@ mod tests {
                 self.stopped.set(true);
                 return Err("no new daemon answered".into());
             }
+            if self.dead {
+                return Err("no new daemon answered".into());
+            }
             self.stopped.set(false);
+            self.back_at.set(0);
             Ok(())
         }
         fn stopped(&self, _: &Agent) -> bool {
             self.stopped.get()
+        }
+        fn restarting(&self, _: &Agent) -> bool {
+            let under_way = self.now.get() < self.back_at.get().max(self.job_done_at.get());
+            if self.goes.take() {
+                self.back_at.set(self.now.get() + 5 * MIN);
+            }
+            under_way
         }
         fn runs(&self, _: &Agent, commit: &str) -> bool {
             commit == format!("commit-of-{}", self.installed.borrow())
@@ -1052,7 +1191,7 @@ mod tests {
         let now = world.now.get();
         world.last_inbound.set(Some(now - 5 * MIN));
         // It looks for an hour; ten minutes in, the quiet window has passed.
-        assert_eq!(run(&world), Done::Installed(NEW.into()));
+        assert_eq!(run(&world), onto(NEW));
         assert_eq!(world.now.get(), now + 10 * MIN);
         assert_eq!(
             *world.steps.borrow(),
@@ -1090,8 +1229,17 @@ mod tests {
             }
             let status = ouro_daemon::Daemon::open(&root).unwrap().status().unwrap();
             world.last_inbound.set(status["last_inbound_ms"].as_u64());
-            assert_eq!(run(&world), Done::Installed(NEW.into()));
+            assert_eq!(run(&world), onto(NEW));
             assert_eq!(world.now.get(), now + waits * MIN, "{person_ago:?}");
+        }
+    }
+
+    /// The new build installed with the one agent not running.
+    fn unchecked() -> Done {
+        Done::Installed {
+            tag: NEW.into(),
+            checked: Vec::new(),
+            unchecked: vec!["slugger".into()],
         }
     }
 
@@ -1100,9 +1248,95 @@ mod tests {
         for (down, steps) in [("before", 1), ("during", 2)] {
             let mut world = World::new(true);
             world.down = Some(down);
-            assert_eq!(run(&world), Done::Installed(NEW.into()), "{down}");
+            let done = run(&world);
+            assert_eq!(done, unchecked(), "{down}");
             assert_eq!(world.steps.borrow().len(), steps, "{down}");
+            let said = said(&done).0;
+            let says = "installed v2-alpha.48 at a lull; not seen running it: slugger";
+            assert_eq!(said, says, "{down}");
         }
+    }
+
+    #[test]
+    fn an_agent_that_is_restarting_is_waited_for_and_then_checked() {
+        let checked = ["install v2-alpha.48", "restart onto v2-alpha.48"];
+        let undone = ["put back", "restart onto v2-alpha.47"];
+        for good in [true, false] {
+            let world = World::new(good);
+            let start = world.now.get();
+            world.back_at.set(start + 5 * MIN);
+            let done = run(&world);
+            let steps = world.steps.borrow();
+            if good {
+                assert_eq!(done, onto(NEW));
+                let says = "installed v2-alpha.48 at a lull; seen running it: slugger";
+                assert_eq!(said(&done).0, says);
+                assert_eq!(*steps, checked, "{done:?}");
+                assert_eq!(world.now.get(), start + 5 * MIN);
+            } else {
+                assert_eq!(*steps, [checked, undone].concat(), "{done:?}");
+                assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_holds_the_update_until_its_job_is_done() {
+        let world = World::new(true);
+        let start = world.now.get();
+        world.job_done_at.set(start + 3 * MIN);
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.now.get(), start + 3 * MIN);
+    }
+
+    #[test]
+    fn an_agent_that_starts_restarting_after_the_lull_is_still_checked() {
+        for good in [true, false] {
+            let world = World::new(good);
+            world.goes.set(true);
+            let done = run(&world);
+            assert_eq!(done == onto(NEW), good, "{done:?}");
+            assert_eq!(world.steps.borrow()[1], "restart onto v2-alpha.48");
+        }
+    }
+
+    #[test]
+    fn an_agent_not_back_in_twelve_minutes_gets_the_update_and_is_checked_after_it() {
+        for dead in [false, true] {
+            let mut world = World::new(true);
+            world.dead = dead;
+            let start = world.now.get();
+            world.back_at.set(u64::MAX);
+            let done = run(&world);
+            assert_eq!(done, if dead { unchecked() } else { onto(NEW) });
+            // One that never starts doesn't put the build back.
+            let steps = ["install v2-alpha.48", "restart onto v2-alpha.48"];
+            assert_eq!(*world.steps.borrow(), steps);
+            assert_eq!(world.now.get(), start + 12 * MIN);
+        }
+
+        // One stopped on purpose holds nothing.
+        let world = World::new(true);
+        world.stopped.set(true);
+        let start = world.now.get();
+        assert_eq!(run(&world), unchecked());
+        assert_eq!(world.now.get(), start);
+    }
+
+    #[test]
+    fn a_rollback_takes_along_an_agent_that_came_back_on_the_bad_build() {
+        let world = World::new(false);
+        world.twin_at.set(Some(u64::MAX));
+        let done = run(&world);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        let steps = [
+            "install v2-alpha.48",
+            "restart onto v2-alpha.48",
+            "put back",
+            "restart onto v2-alpha.47",
+            "restart onto v2-alpha.47",
+        ];
+        assert_eq!(*world.steps.borrow(), steps);
     }
 
     #[test]
@@ -1175,7 +1409,7 @@ mod tests {
         world.now.set(check);
         world.last_inbound.set(Some(check));
         *world.turns.borrow_mut() = vec![0];
-        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(run(&world), onto(NEWER));
         assert_eq!(world.now.get(), check, "the first safe check was enough");
     }
 
@@ -1190,7 +1424,7 @@ mod tests {
         });
         world.release = Some(NEWER);
         world.last_inbound.set(Some(now));
-        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(run(&world), onto(NEWER));
         assert_eq!(world.now.get(), now + MIN);
     }
 
@@ -1208,7 +1442,7 @@ mod tests {
 
         world.release = Some(NEWER);
         world.last_inbound.set(Some(now));
-        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(run(&world), onto(NEWER));
         assert_eq!(world.now.get(), now + 15 * MIN);
     }
 
@@ -1223,7 +1457,7 @@ mod tests {
         });
         world.last_inbound.set(Some(world.now.get()));
         *world.turns.borrow_mut() = vec![2, 1, 0];
-        assert_eq!(run(&world), Done::Installed(NEW.into()));
+        assert_eq!(run(&world), onto(NEW));
         assert_eq!(world.steps.borrow()[0], "install v2-alpha.48");
     }
 
@@ -1233,7 +1467,7 @@ mod tests {
             let mut world = World::new(good);
             world.down = Some("by hand");
             let done = run(&world);
-            assert_eq!(matches!(done, Done::Installed(_)), good, "{done:?}");
+            assert_eq!(matches!(done, Done::Installed { .. }), good, "{done:?}");
             let restarts = world.steps.borrow();
             let restarts = restarts.iter().filter(|s| s.starts_with("restart"));
             assert_eq!(restarts.count(), steps);
@@ -1279,6 +1513,9 @@ mod tests {
             fn stopped(&self, a: &Agent) -> bool {
                 self.0.stopped(a)
             }
+            fn restarting(&self, a: &Agent) -> bool {
+                self.0.restarting(a)
+            }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
             }
@@ -1294,7 +1531,7 @@ mod tests {
         }
         let late = Late(World::new(true));
         let before = late.0.now.get();
-        assert_eq!(run(&late), Done::Installed(NEW.into()));
+        assert_eq!(run(&late), onto(NEW));
         assert_eq!(late.0.now.get(), before + 2 * MIN, "it waited out the turn");
     }
 
@@ -1336,6 +1573,9 @@ mod tests {
             }
             fn stopped(&self, a: &Agent) -> bool {
                 self.0.stopped(a)
+            }
+            fn restarting(&self, a: &Agent) -> bool {
+                self.0.restarting(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1401,6 +1641,9 @@ mod tests {
             }
             fn stopped(&self, a: &Agent) -> bool {
                 self.0.stopped(a)
+            }
+            fn restarting(&self, a: &Agent) -> bool {
+                self.0.restarting(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1476,7 +1719,7 @@ mod tests {
         world.release = Some(NEWER);
         world.good = true;
         world.last_inbound.set(Some(now));
-        assert_eq!(run(&world), Done::Installed(NEWER.into()));
+        assert_eq!(run(&world), onto(NEWER));
         assert_eq!(world.now.get(), now + 15 * MIN);
     }
 
@@ -1516,6 +1759,9 @@ mod tests {
             }
             fn stopped(&self, a: &Agent) -> bool {
                 self.0.stopped(a)
+            }
+            fn restarting(&self, a: &Agent) -> bool {
+                self.0.restarting(a)
             }
             fn runs(&self, a: &Agent, c: &str) -> bool {
                 self.0.runs(a, c)
@@ -1701,6 +1947,9 @@ mod tests {
         }
         fn stopped(&self, agent: &Agent) -> bool {
             self.mac.stopped(agent)
+        }
+        fn restarting(&self, agent: &Agent) -> bool {
+            self.mac.restarting(agent)
         }
         fn runs(&self, agent: &Agent, commit: &str) -> bool {
             self.mac.runs(agent, commit)

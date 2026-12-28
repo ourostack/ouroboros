@@ -429,6 +429,12 @@ pub fn stopped(run: Runner<'_>, agents_dir: &Path, agent: &str, bundle: &Path) -
         )
 }
 
+/// Whether a restart of `agent` is under way, which lasts until its new daemon answers and
+/// its job has reloaded the senses.
+pub fn restarting(run: Runner<'_>, agent: &str) -> bool {
+    !restarts(run, agent).is_empty()
+}
+
 /// The labels of `agent`'s restarts under way ([`submit_restart`]).
 fn restarts(run: Runner<'_>, agent: &str) -> Vec<String> {
     let prefix = restart_jobs(agent);
@@ -853,6 +859,7 @@ mod tests {
                 Ok(answer)
             };
             let (agents, bundle) = (Path::new("/agents"), Path::new(BUNDLE));
+            assert_eq!(super::restarting(&run, "slugger"), restarting.get());
             super::stop(&run, agents, "slugger", bundle, Duration::ZERO)
         };
         assert!(stop(false).unwrap_err().contains(job));
