@@ -187,7 +187,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
   const advance = (ms: number) => vi.setSystemTime(Date.now() + ms)
 
-  function harness(options: { context?: Record<string, unknown>; flushNow?: () => Promise<void>; toolMs?: number } = {}) {
+  function harness(options: { context?: Record<string, unknown>; flushNow?: () => Promise<void>; toolMs?: number; run?: Record<string, unknown> } = {}) {
     const visible: Visible[] = []
     const work: WorkRun[] = []
     let pending = ""
@@ -208,7 +208,7 @@ describe("nobody is left on read (keep in touch)", () => {
       return "ok"
     })
     const run = (channel = "bluebubbles") => runAgent([{ role: "user", content: ASK }], callbacks, channel, undefined, {
-      execTool, toolContext: { signin: async () => undefined, ...(options.context ? { context: options.context } : {}) },
+      ...options.run, execTool, toolContext: { signin: async () => undefined, ...(options.context ? { context: options.context } : {}) },
     })
     return { visible, work, run, callbacks }
   }
@@ -295,6 +295,24 @@ describe("nobody is left on read (keep in touch)", () => {
     // Only the settle's own stream clears text here, after the speak went out.
     const speakAt = vi.mocked(callbacks.onTextChunk).mock.invocationCallOrder[0]!
     for (const at of vi.mocked(callbacks.onClearText!).mock.invocationCallOrder) expect(at).toBeGreaterThan(speakAt)
+  })
+
+  it.each([
+    ["that isn't on the menu", call("refused", "not_a_tool", {})],
+    ["whose prerequisite is missing", call("refused", "read_file", { path: "/tmp/report" })],
+  ])("runs no search in silence when a call %s holds the speak beside it", async (_why, refused) => {
+    mockCreate.mockImplementationOnce(() => { advance(40_000); return batch(call("speak_1", "speak", { message: ACK }), refused, call("search_1", "web_search", { query: "soup" })) })
+    mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("speak_2", "speak", { message: ACK }), call("search_2", "web_search", { query: "soup" })) })
+    mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("settle_3", "settle", { answer: "Done.", intent: "complete" })) })
+    const { visible, work, run } = harness({ run: {
+      requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (name: string) => name === "read_file" ? "No report was created." : undefined },
+    } })
+
+    expect((await run()).outcome).toBe("settled")
+
+    expect(visible[0]).toEqual({ at: 45_000, text: ACK })
+    expect(work.map(({ at, name }) => [at, name])).toEqual([[45_000, "web_search"]])
+    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("resend only the calls that weren't refused")
   })
 
   it("stays out of group chats, where staying quiet can be the right reply", async () => {

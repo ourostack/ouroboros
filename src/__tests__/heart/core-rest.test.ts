@@ -949,6 +949,25 @@ describe("rest tool in runAgent", () => {
     expect(result.outcome).toBe("blocked")
   })
 
+  it.each([
+    "invalid tool arguments: container is required (code: invalid-arguments)",
+    "rejected: this tool was not advertised for this channel; no handler was executed. (code: unknown-tool)",
+    "blocked: this habit may not message that chat. No tool side effects from this assistant message were executed.",
+  ])("doesn't force a call that was stopped before it ran when the request is repeated: %s", async (refusal) => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("flaresolverr is back up.")))
+    const result = await runAgent([
+      { role: "user", content: restartRequest },
+      { role: "assistant", tool_calls: [{ id: "refused", type: "function", function: { name: "house_restart", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "refused", content: refusal },
+      restartCall("corrected"),
+      { role: "tool", tool_call_id: "corrected", content: JSON.stringify({ ok: true }) },
+      { role: "user", content: restartRequest },
+    ] as any[], makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
+
+    expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toContain("settle")
+    expect(result.outcome).toBe("settled")
+  })
+
   it("treats an effect the approval runtime already ran in this turn as resolved, so the reply can report it", async () => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("restarted flaresolverr. it's back up.")))
     const callbacks = makeCallbacks()
