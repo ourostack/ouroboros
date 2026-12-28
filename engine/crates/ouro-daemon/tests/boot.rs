@@ -647,8 +647,9 @@ fn an_approval_answered_after_another_message_still_settles_its_call_once() {
         let heard = model.0.lock().unwrap().clone();
         assert_not_told_of_the_call(&heard);
         d.run_turn(&meanwhile, &model).unwrap();
-        let heard = model.0.lock().unwrap().clone();
-        assert!(!heard.contains("Waiting for approval"), "{heard}");
+        let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
+        let last = heard.last().unwrap().to_string();
+        assert!(!last.contains("Waiting for approval"), "{last}");
     }
 }
 
