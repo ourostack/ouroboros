@@ -315,15 +315,16 @@ impl Host {
         {
             return;
         }
+        self.on_conv(ck, |conv| {
+            let waiting = &mut conv.unheard.waiting;
+            waiting.retain(|(_, job)| !self.answered_retry(job));
+        });
         let due = self.on_conv(ck, |conv| {
             let mailbox = conv.turn.mailbox.as_ref();
             if mailbox.is_some_and(|m| m.token.waits()) {
                 conv.unheard.held_ms = now;
             }
             conv.unheard.due().filter(|due| *due <= now)?;
-            conv.unheard
-                .waiting
-                .retain(|(_, job)| !self.answered_retry(job));
             let (came, job) = conv.unheard.waiting.first()?;
             Some((*came, job.params.clone()))
         });
@@ -391,9 +392,7 @@ impl Host {
             _ => return "failed",
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if (!errand.takes() && self.reached(p, began).is_some())
-            || errand.jobs.iter().all(|job| self.answered_retry(job))
-        {
+        if !errand.takes() && self.reached(p, began).is_some() {
             return "overtaken";
         }
         let handed = Handed {
@@ -402,6 +401,9 @@ impl Host {
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
             key: &errand.key(),
         };
+        if errand.jobs.iter().all(|job| self.answered_retry(job)) {
+            return "overtaken";
+        }
         let runner = &self.inner.runner;
         match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
             Ok(()) => "said",
