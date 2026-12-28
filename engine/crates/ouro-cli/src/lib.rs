@@ -317,7 +317,13 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[BUNDLE, AGENT],
-        refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
+        refusals: &[
+            "bundle_unreadable",
+            "control_api_error",
+            "stop_failed",
+            "still_running",
+            "sense_socket_unconfirmed",
+        ],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
@@ -2602,7 +2608,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let mut sense_socket_str: Option<String> = None;
         if let Some(ref host) = sense_host {
             ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path);
-            match SenseSocketServer::bind(&sock_path, Arc::clone(host)) {
+            match bind_once_closed(|| SenseSocketServer::bind(&sock_path, Arc::clone(host))) {
                 Ok(srv) => {
                     sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
                     sense_socket_server = Some(srv);
@@ -2904,6 +2910,26 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     ExecResult::Outcome {
         outcome: Box::new(o),
         text,
+    }
+}
+
+/// How long `up` waits for an old daemon's sense socket to go.
+// 5 s: slugger-mini 12-28, far above the 0.07 s a stopping daemon took on Ubuntu; a guess at a busy machine
+const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
+
+/// A stopping daemon removes its record just before it closes its sense socket, so `up` straight
+/// after `down` can find the socket still in use.
+fn bind_once_closed(
+    bind: impl Fn() -> std::io::Result<SenseSocketServer>,
+) -> std::io::Result<SenseSocketServer> {
+    let give_up = Instant::now() + SOCKET_CLOSES_WITHIN;
+    loop {
+        match bind() {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            bound => return bound,
+        }
     }
 }
 

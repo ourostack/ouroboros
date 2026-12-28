@@ -995,7 +995,11 @@ impl SenseSocketServer {
                             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
                         ) =>
                     {
-                        std::fs::remove_file(&path)?;
+                        // A daemon that is stopping may remove its own socket first.
+                        match std::fs::remove_file(&path) {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                            _ => {}
+                        }
                     }
                     Err(e) => return Err(e),
                 }
