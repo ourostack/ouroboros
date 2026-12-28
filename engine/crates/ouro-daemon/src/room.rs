@@ -476,6 +476,22 @@ mod tests {
             ),
             ("thanks @nora", "Nora Field, not you", "isn't"),
             (
+                "Thanks Nora 🙏 Can you book a table?",
+                "Nora Field, or partly for anyone",
+                "isn't",
+            ),
+            (
+                "Hey Nora and everyone, can you send me your dates?",
+                "Nora Field, or partly for anyone",
+                "isn't",
+            ),
+            (
+                "Thanks Nora, can anyone else drive?",
+                "Nora Field, or partly for anyone",
+                "isn't",
+            ),
+            ("Have you met Pip?", "you or about you, unclear which", "is"),
+            (
                 "Can you text Nora?",
                 "nobody for sure, right after Nora Field's message; it names Nora Field, who it may be for or about",
                 "isn't",
