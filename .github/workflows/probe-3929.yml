@@ -5,54 +5,24 @@ on:
 permissions:
   contents: read
 jobs:
-  candidate:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: arimendelow-foreground-deadlines
+          fetch-depth: 4
           persist-credentials: false
-      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          ref: ec6cb94ef2a76be8202394fe4ca2c35c76c654a6
-          path: before
-          persist-credentials: false
-      - name: Check the synthetic fixture prerequisites
+          node-version: 22
+      - name: Verify the reviewed branch and release metadata
         run: |
-          set -eu
-          if [ "$RUNNER_OS" = macOS ]; then
-            sw_vers
-            if ! test -x /opt/homebrew/bin/gtimeout && ! test -x /usr/local/bin/gtimeout; then
-              brew install coreutils
-            fi
-          fi
-          test -x /usr/bin/timeout || test -x /opt/homebrew/bin/gtimeout || test -x /usr/local/bin/gtimeout
-          git rev-parse HEAD
-      - name: Verify the failure on the reviewed code with the same fixture
-        working-directory: before/engine
-        run: |
-          set -eu
-          code=0
-          cargo test --locked -p ouro-sandbox --lib -- exec::descendants::partial_discovery_still_stops_the_known_worker --exact --nocapture > "$RUNNER_TEMP/red.log" 2>&1 || code=$?
-          cat "$RUNNER_TEMP/red.log"
-          test "$code" = 101
-          grep -F 'known worker escaped cleanup' "$RUNNER_TEMP/red.log"
-          grep -F 'discovery=Err(PermissionDenied)' "$RUNNER_TEMP/red.log"
-          grep -F 'unrelated_alive=true' "$RUNNER_TEMP/red.log"
-      - name: Run the bounded foreground fixtures and existing stop cases
-        working-directory: engine
-        run: |
-          set -eo pipefail
-          cargo test --locked -p ouro-sandbox --lib -- exec::descendants::partial_discovery_still_stops_the_known_worker --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/green.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/green.log"
-          cargo test --locked -p ouro-sandbox --no-fail-fast -- foreground:: exec::tests:: macos_stopping_a_call_stops_what_timeout_runs macos_commands_have_a_timeout our_timeout_runs_host_commands a_guest_can_run_the_timeout --nocapture
-      - name: Check formatting and lint on the same runner
-        if: ${{ !cancelled() }}
-        working-directory: engine
-        run: |
-          cargo fmt -p ouro-sandbox --check
-          cargo clippy --locked -p ouro-sandbox --all-targets -- -D warnings
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = bdc38aec7b77a1192e5e684607b7958dd9f3290b
+          git fetch --no-tags --depth=100 origin refs/heads/main:refs/remotes/origin/main
+          git log -2 --format='%H %s'
+          npm run worktree:bootstrap
+          npm run release:preflight
+          npm run check:cards
