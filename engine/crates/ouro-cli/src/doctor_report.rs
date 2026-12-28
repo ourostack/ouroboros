@@ -790,6 +790,8 @@ pub(crate) struct Line {
     /// previous fault open after the sense has recovered.
     pub incoming_unproven: bool,
     pub owner: Option<crate::doctor_fleet::Owner>,
+    /// Of the line of a doctor that ran out of time: how many checks it had started.
+    pub got_to: u64,
 }
 
 impl Line {

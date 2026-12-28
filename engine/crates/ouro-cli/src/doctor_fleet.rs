@@ -437,6 +437,7 @@ pub(crate) fn run_within(program: &str, args: &[String], limit: Duration) -> Res
     let heard = last.clone();
     let err = std::thread::spawn(move || {
         let mut err = String::new();
+        let mut step = 0;
         for line in stderr
             .into_iter()
             .flat_map(|s| BufReader::new(s).split(b'\n'))
@@ -444,7 +445,10 @@ pub(crate) fn run_within(program: &str, args: &[String], limit: Duration) -> Res
             let Ok(line) = line else { break };
             let line = String::from_utf8_lossy(&line);
             match crate::doctor_progress::read(&line) {
-                Some(said) => {
+                Some(mut said) => {
+                    // Those before anything was read differ with `--fix`.
+                    step += u64::from(said["found"].is_object());
+                    said["step"] = step.into();
                     *heard.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some((said, Instant::now()));
                 }
@@ -495,7 +499,7 @@ fn run_doctor(program: &str, args: &[String], limit: Duration) -> Result<String,
     )))
 }
 
-/// The lines of the agent `m` here, from its own doctor run as `program args`.
+/// The lines of the agent `m` here, from its own doctor run as `program args --progress`.
 fn read_apart(
     m: &Member,
     root: &Path,
@@ -503,7 +507,8 @@ fn read_apart(
     args: &[String],
     limit: Duration,
 ) -> Vec<Line> {
-    let why = match run_doctor(program, args, limit) {
+    let args = [args, &["--progress".into()]].concat();
+    let why = match run_doctor(program, &args, limit) {
         Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
             Ok(outcome) => return lines_of_outcome(m, &outcome),
             Err(e) => e.to_string(),
@@ -590,7 +595,7 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         if mode.fix || mode.apart {
             let mut args = vec!["doctor".to_string(), "--bundle".into()];
             args.push(root.to_string_lossy().into_owned());
-            args.extend(["--json".into(), "--progress".into()]);
+            args.extend(["--json".into()]);
             args.extend(mode.flags().into_iter().map(String::from));
             let me = std::env::current_exe().unwrap_or_else(|_| "ouro-v2".into());
             let me = me.to_string_lossy();
@@ -1115,10 +1120,17 @@ mod tests {
         let said = format!(
             r#"echo '{{"checking":"for updates","found":{{"lanes":{{}}}}}}' >&2; echo '{{"checking":"that each model answers","found":{{"lanes":{{"outward":{lane},"inner":{lane}}}}}}}' >&2;"#
         );
-        let lines = run(&format!("{said} sleep 60"), Duration::from_secs(3));
+        // `sh -c` has the first word after the script as `$0`.
+        let lines = run(
+            &format!(r#"[ "$0" = --progress ] || exit 1; {said} sleep 60"#),
+            Duration::from_secs(3),
+        );
         assert!(lines.iter().any(|l| l.area == "lanes" && l.ok));
         let last = lines.last().unwrap();
-        assert_eq!((last.area.as_str(), last.ok), ("doctor", false));
+        assert_eq!(
+            (last.area.as_str(), last.ok, last.got_to),
+            ("doctor", false, 2)
+        );
         assert!(
             last.says.contains("checking that each model answers"),
             "{}",
@@ -1170,7 +1182,12 @@ mod tests {
         let says = &lines.last().unwrap().says;
         assert!(says.contains("checking that each model answers"), "{says}");
         let red: Vec<_> = lines.iter().filter(|l| !l.ok).collect();
-        assert_eq!(red.len(), 1, "a check that never ran is no fault: {red:?}");
+        // This machine's own login and updates are read before the models are.
+        let read = ["custody", "update", crate::ouro_update::AREA, "doctor"];
+        assert!(
+            red.iter().all(|l| read.contains(&l.area.as_str())),
+            "a check that never ran is no fault: {red:?}"
+        );
         assert!(lines.iter().any(|l| l.area == "lanes" && l.ok));
         drop(release);
         doctor.join().unwrap();

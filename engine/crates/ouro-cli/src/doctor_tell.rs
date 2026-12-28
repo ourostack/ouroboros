@@ -290,12 +290,21 @@ pub(crate) fn tell(
     let mut doubted: Vec<Member> = was_red.iter().map(|(m, _)| m.clone()).collect();
     doubted.dedup();
     if !doubted.is_empty() {
-        // A second look that got no report says nothing about what the first one read.
+        // A second look that got no whole report says nothing about what a whole first one read.
         // Nor does a service it couldn't check.
-        let reported =
-            |(m, lines): &(Member, Vec<Line>)| !lines.iter().any(|l| no_report(m, &l.area));
-        for (m, mut lines) in again(&doubted).into_iter().filter(reported) {
+        for (m, mut lines) in again(&doubted) {
             if let Some(read) = results.iter_mut().find(|(r, _)| *r == m) {
+                let cut_short = |lines: &[Line]| {
+                    let line = lines.iter().find(|l| no_report(&m, &l.area))?;
+                    Some(line.got_to)
+                };
+                // Of two cut short, the later stands if it got as far: a line may read green
+                // until the live check of it that comes after.
+                if let Some(now) = cut_short(&lines)
+                    && cut_short(&read.1).is_none_or(|was| now < was)
+                {
+                    continue;
+                }
                 for l in lines.iter_mut().filter(|l| m.agent == INFRA && l.unread) {
                     if let Some(red) = read
                         .1
@@ -1129,6 +1138,26 @@ mod tests {
             assert_eq!(runs.run(None, &first, &second)["new_red"], 1);
             assert!(runs.sent.borrow()[0].contains(sent));
         }
+        // Both ran out of time: the second stands only if it got as far as the first.
+        let cut = |mail: bool, got_to: u64| {
+            let stopped = Line {
+                got_to,
+                ..line("doctor", false, "slow")
+            };
+            let mail = line("mail", mail, "mail is off");
+            vec![(member("slugger"), vec![mail, stopped])]
+        };
+        for (second, sent) in [
+            (cut(true, 5), 1),
+            (cut(true, 4), 2),
+            (cut(false, 5), 2),
+            (of("doctor", "slow"), 2),
+        ] {
+            assert_eq!(runs().run(None, &cut(false, 5), &second)["new_red"], sent);
+        }
+        // A whole first look stands, whatever one cut short says.
+        let whole = of("mail", "mail is off");
+        assert_eq!(runs().run(None, &whole, &cut(true, 5))["new_red"], 1);
         // Two entries of one name are two agents: each keeps its own lines.
         let there = Member {
             ssh: Some("box".into()),

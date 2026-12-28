@@ -910,6 +910,14 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         held
     });
 
+    let mended = senses.iter().filter(|s| s["ok"] == true);
+    let did: Vec<String> = applied
+        .iter()
+        .map(|r| r.describe(true))
+        .chain(mended.map(|s| format!("sense {}: {}", text_of(&s["sense"]), text_of(&s["did"]))))
+        .collect();
+    crate::doctor_progress::repaired(&did);
+
     let mut data = doctor_report(&reloaded, &after, &agent, probe);
     let lines = judge(&mut data);
     let mut skipped = skipped_manual(&after, &data, &lines);
@@ -919,12 +927,6 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
         }
     }
     let ok = data["ok"] == json!(true);
-    let mended = senses.iter().filter(|s| s["ok"] == true);
-    let did: Vec<String> = applied
-        .iter()
-        .map(|r| r.describe(true))
-        .chain(mended.map(|s| format!("sense {}: {}", text_of(&s["sense"]), text_of(&s["did"]))))
-        .collect();
     data["fix"] = json!({
         "dry_run": false,
         "did": did,

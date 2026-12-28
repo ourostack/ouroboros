@@ -4,28 +4,37 @@
 //! doctor that runs another one with a time limit ([`crate::doctor_fleet`]) keeps the last of
 //! these, so a check that never answers costs only its own result and those after it.
 
+use crate::doctor_fleet::REPAIRED;
 use crate::doctor_report::{self, Line};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 static SAID: AtomicBool = AtomicBool::new(false);
+static REPAIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Has this process say each check from here on.
 pub(crate) fn say() {
     SAID.store(true, Ordering::Relaxed);
 }
 
+/// `did` was repaired, which each check from here on says too: it is news even if none ends.
+pub(crate) fn repaired(did: &[String]) {
+    *REPAIRS.lock().unwrap_or_else(PoisonError::into_inner) = did.to_vec();
+}
+
 /// `check` starts now, after `found`.
 pub(crate) fn checking(check: &str, found: &Value) {
     if SAID.load(Ordering::Relaxed) {
-        let _ = writeln!(std::io::stderr(), "{}", line_of(check, found));
+        let did = REPAIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writeln!(std::io::stderr(), "{}", line_of(check, found, &did));
     }
 }
 
-fn line_of(check: &str, found: &Value) -> Value {
-    json!({"checking": check, "found": found})
+fn line_of(check: &str, found: &Value, repaired: &[String]) -> Value {
+    json!({"checking": check, "found": found, "repaired": repaired})
 }
 
 /// The progress a line of stderr carries, if it is that.
@@ -104,23 +113,27 @@ pub(crate) fn ran_out(
         Value::Object(_) => doctor_report::lines(&said["found"]),
         _ => Vec::new(),
     };
-    let areas = |word: &str, is: &dyn Fn(&Line) -> bool| {
-        let mut areas: Vec<&str> = Vec::new();
-        for line in lines.iter().filter(|l| is(l)) {
-            if !areas.contains(&line.area.as_str()) {
-                areas.push(&line.area);
-            }
+    // Each area once, under the worst of its lines.
+    let mut areas: Vec<(&str, u8)> = Vec::new();
+    for line in &lines {
+        let bad = match line {
+            l if !l.ok => 2,
+            l if l.unproven() => 1,
+            _ => 0,
+        };
+        match areas.iter_mut().find(|(area, _)| *area == line.area) {
+            Some((_, worst)) => *worst = bad.max(*worst),
+            None => areas.push((&line.area, bad)),
         }
-        (!areas.is_empty()).then(|| format!("{word}: {}", areas.join(", ")))
-    };
-    let read: Vec<String> = [
-        areas("red", &|l| !l.ok),
-        areas("unproven", &Line::unproven),
-        areas("green", &|l| l.ok && !l.unproven()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    }
+    let read: Vec<String> = [(2, "red"), (1, "unproven"), (0, "green")]
+        .into_iter()
+        .filter_map(|(bad, word)| {
+            let of = areas.iter().filter(|a| a.1 == bad);
+            let of: Vec<&str> = of.map(|a| a.0).collect();
+            (!of.is_empty()).then(|| format!("{word}: {}", of.join(", ")))
+        })
+        .collect();
     let red = lines.iter().any(|l| !l.ok);
     let check = said["checking"].as_str();
 
@@ -153,9 +166,11 @@ pub(crate) fn ran_out(
         _ if swamped => format!(
             "nothing to repair for this line; start no builds or agents here until the load eases, and {again}"
         ),
-        Some(check) => format!("find out what kept it so long on {check}; {again}"),
+        Some(check) => format!("find out what kept it so long checking {check}; {again}"),
         None => format!("find out what kept it from starting; {again}"),
     };
+    let did = said["repaired"].as_array().into_iter().flatten();
+    lines.extend(did.filter_map(|d| Some(Line::green(REPAIRED, d.as_str()?))));
     lines.push(Line {
         area: "doctor".into(),
         ok: false,
@@ -164,6 +179,7 @@ pub(crate) fn ran_out(
         actor: Some("agent-runnable".into()),
         // The check it was on and the load change while it stays the same problem.
         problem: Some("ran out of time".into()),
+        got_to: said["step"].as_u64().unwrap_or(0),
         ..Line::default()
     });
     lines
@@ -201,7 +217,7 @@ mod tests {
             "inner": {"provider": "p", "model": "m", "complete": true}}});
         let limit = Duration::from_secs(210);
         let run = |found: &Value, busy: &str| {
-            let said = read(&line_of("its peers", found).to_string()).unwrap();
+            let said = read(&line_of("its peers", found, &["added x".into()]).to_string()).unwrap();
             let last = Some((said, Duration::from_secs(140)));
             ran_out("slugger", limit, last, Busy::of(busy, 12).as_ref())
         };
@@ -215,13 +231,20 @@ mod tests {
 
         let mut broken = found;
         broken["lanes"]["inner"]["complete"] = json!(false);
+        broken["senses"] = json!([{"sense": "imessage", "ok": true, "says": "connected"}]);
+        broken["diagnostics"] = json!([{"severity": "error", "code": "imessage_send_failing",
+            "message": "2 failures", "repair": "r", "actor": "agent-runnable"}]);
         let calm = run(&broken, "1.0 1.0 1.0");
         let (says, fix) = last(&calm);
-        assert!(says.contains("red: lanes; green: work, bundle"), "{says}");
+        assert!(
+            says.contains("red: imessage, lanes; green: work, bundle"),
+            "{says}"
+        );
         assert!(!says.contains("too busy") && !says.contains("Nothing was found wrong"));
-        assert!(fix.contains("on its peers"), "{fix}");
+        assert!(fix.contains("checking its peers;"), "{fix}");
         let lane = calm.iter().find(|l| l.area == "lanes").unwrap();
         assert!(!lane.ok && lane.fix.is_some());
+        assert!(calm.contains(&Line::green(REPAIRED, "added x")));
 
         let silent = ran_out("slugger", limit, None, None);
         let (says, _) = last(&silent);
