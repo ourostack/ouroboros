@@ -4,6 +4,7 @@
 //! The shop is this test binary, re-entered as `mock_shop`. It writes each order it takes to its
 //! `SHOP_DIR`, once for each number it is given, and stops as its `SHOP_MODE` says.
 
+use ouro_core::exec::Answering;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{CancelToken, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
 use ouro_daemon::credentials::CredentialManager;
@@ -310,7 +311,7 @@ fn an_order_left_open_is_shown_again_when_a_later_message_asks_for_one() {
     let mcp = agent(dir.path(), DROPS, "looks");
     let order = |message: &str, key, input| {
         let turn = CancelToken::new();
-        turn.answers(message.into());
+        turn.answers(Arc::new(Answering::new(message)));
         call_until(&mcp, key, "place_order", input, &turn)
     };
     let lamp = json!({"item": "lamp"});
@@ -534,7 +535,7 @@ fn an_order_whose_answer_a_restart_may_have_lost_is_shown() {
     };
     let turn = |message: &str| {
         let turn = CancelToken::new();
-        turn.answers(message.into());
+        turn.answers(Arc::new(Answering::new(message)));
         turn
     };
     let before = agent(dir.path(), "", "looks");
@@ -550,12 +551,44 @@ fn an_order_whose_answer_a_restart_may_have_lost_is_shown() {
     let lost = "may not have seen the answer";
     says(&shown, true, &[lost, "order #1", "order #2", "a new one"]);
     assert_eq!(order(&after, &again, "m1-1").content, "ordered #3");
+    again.message().unwrap().finish();
     drop(again);
-    // The turn is over, so nothing is left to show it.
+    // The turn completed, so nothing is left to show it.
     let next = turn("m2");
     assert_eq!(order(&after, &next, "m2-1").content, "ordered #4");
     let late = agent(dir.path(), "", "looks");
     assert_eq!(order(&late, &turn("m1"), "m1-9").content, "ordered #5");
+}
+
+/// A turn that failed is followed by one that is told nothing of what it did.
+#[test]
+fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = |mcp: &McpClientTools, turn: &CancelToken, key| {
+        call_until(mcp, key, "place_order", json!({"item": "lamp"}), turn)
+    };
+    let turn = |answering| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(answering));
+        turn
+    };
+    let shop = agent(dir.path(), "", "looks");
+    let failed = turn(Answering::new("m1"));
+    assert_eq!(order(&shop, &failed, "m1-1").content, "ordered #1");
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    let shown = order(&shop, &afresh, "m1-1");
+    says(&shown, true, &["may not have seen the answer", "order #1"]);
+    assert_eq!(order(&shop, &afresh, "m1-1").content, "ordered #2");
+
+    // One left open that the failed turn had already been shown.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let failed = turn(Answering::new("m1"));
+    order(&shop, &failed, "m1-1");
+    says(&order(&shop, &failed, "m1-2"), true, &["never answered"]);
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    says(&order(&shop, &afresh, "m1-1"), true, &["never answered"]);
+    assert_eq!(numbers(dir.path()).len(), 1);
 }
 
 /// Places an order and waits for its answer, until it is killed.

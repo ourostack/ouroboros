@@ -54,6 +54,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc, update_bundle_runtime_version,
 };
+use ouro_core::exec::Answering;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::media_note;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -6623,7 +6624,12 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none());
         let mut cfg = self.conversation_turn_config(req, model_name);
-        cfg.message = Some(key.into());
+        // A clean turn isn't told what the failed one before it did or was shown.
+        cfg.message = Some(Arc::new(if req.clean_context {
+            Answering::afresh(key, hands::unanswered::fresh_key())
+        } else {
+            Answering::new(key)
+        }));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -6938,6 +6944,11 @@ impl Daemon {
                 .attr("overflow_retries", report.overflow_retries),
         );
         report.events = self.sink.names();
+        if report.status == "completed"
+            && let Some(message) = &cfg.message
+        {
+            message.finish();
+        }
         report
     }
 
@@ -7289,7 +7300,9 @@ impl Daemon {
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
-        cfg.message = original_key.as_deref().map(Into::into);
+        cfg.message = original_key
+            .as_deref()
+            .map(|key| Arc::new(Answering::new(key)));
         let active_tools = self.with_experiments(
             shared,
             &req.session,
@@ -8282,7 +8295,7 @@ mod approval_durability_tests {
     #[test]
     fn a_subagent_and_its_parent_ordering_the_same_thing_use_two_numbers() {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::open(&make_test_bundle(dir.path())).unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
         let mut req = TurnRequest::new("s", "order a lamp for each of us");
         req.inbound_key = Some("m1".into());
         let parent = daemon.lane_turn_config(&req, "m");

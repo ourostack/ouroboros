@@ -105,8 +105,8 @@ pub struct TurnConfig {
     pub rest_enabled: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
-    /// The key of the message the turn answers, for [`CancelToken::message`].
-    pub message: Option<Arc<str>>,
+    /// The message the turn answers, for [`CancelToken::message`].
+    pub message: Option<Arc<crate::exec::Answering>>,
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.

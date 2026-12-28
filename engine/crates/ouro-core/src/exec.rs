@@ -228,6 +228,57 @@ impl std::fmt::Debug for ApprovalStop {
     }
 }
 
+/// The message a turn answers, shared by the turn and its sub-agents.
+#[derive(Debug)]
+pub struct Answering {
+    key: String,
+    afresh: Option<String>,
+    finished: Arc<AtomicBool>,
+}
+
+impl Answering {
+    /// `key` stays the same when the turn goes on after an approval or a restart.
+    pub fn new(key: &str) -> Self {
+        Self {
+            key: key.into(),
+            afresh: None,
+            finished: Arc::default(),
+        }
+    }
+
+    /// A turn that answers `key` without being told what the turn before it did. `id` is its own.
+    pub fn afresh(key: &str, id: String) -> Self {
+        Self {
+            afresh: Some(id),
+            ..Self::new(key)
+        }
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Whether the turn knows nothing of an earlier one that answered the same message.
+    pub fn is_afresh(&self) -> bool {
+        self.afresh.is_some()
+    }
+
+    /// What tells apart those who were shown different things: the key, or a fresh turn's own id.
+    pub fn reader(&self) -> &str {
+        self.afresh.as_deref().unwrap_or(&self.key)
+    }
+
+    /// The turn completed and is saved, so no other turn will answer the message.
+    pub fn finish(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`finish`](Self::finish) was called, for whoever outlives the turn.
+    pub fn finished(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.finished)
+    }
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
@@ -240,8 +291,8 @@ struct TurnSignals {
     waiting: AtomicU64,
     /// The model reply whose calls are running, zero before the first.
     reply: AtomicU64,
-    /// The key of the message the turn answers.
-    message: Mutex<Option<Arc<str>>>,
+    /// The message the turn answers.
+    message: Mutex<Option<Arc<Answering>>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -421,16 +472,15 @@ impl CancelToken {
         None
     }
 
-    /// Says which message the turn answers, by a key that stays the same when the turn goes on
-    /// after an approval or a restart.
-    pub fn answers(&self, message: Arc<str>) {
+    /// Says which message the turn answers.
+    pub fn answers(&self, message: Arc<Answering>) {
         let answers = self.0.message.lock();
         *answers.unwrap_or_else(PoisonError::into_inner) = Some(message);
     }
 
     /// The message given to [`answers`](Self::answers), or `None` when nobody said. The turn and
     /// its sub-agents share the one value, so once it has no other owner they are all over.
-    pub fn message(&self) -> Option<Arc<str>> {
+    pub fn message(&self) -> Option<Arc<Answering>> {
         let mut turn = Some(&*self.0);
         while let Some(signals) = turn {
             let message = signals.message.lock();

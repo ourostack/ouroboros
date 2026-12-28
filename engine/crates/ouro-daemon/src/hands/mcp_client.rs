@@ -3166,7 +3166,7 @@ impl McpClientTools {
                 &route.contract.name,
                 &earlier.thing,
                 &ctx.session_id,
-                message.as_deref(),
+                message.as_ref(),
             );
             // Counted from the start again after a restart, it can be an earlier call's key.
             key = key.filter(|key| !same.iter().any(|u| u.key == *key));
@@ -3263,7 +3263,7 @@ impl McpClientTools {
                     key: sending.key.as_deref().unwrap_or_default(),
                     now_ms: SystemClock.now_ms(),
                     session: &ctx.session_id,
-                    message: message.as_deref(),
+                    message: message.as_ref(),
                     known: &earlier.alike,
                 });
                 match written {
@@ -3312,8 +3312,11 @@ impl McpClientTools {
         let message = sending.cancel.message();
         let to = |u: &Unanswered| Reader {
             session: &sending.ctx.session_id,
-            // Only another go at the same thing can be taken for the one still open.
-            message: (message.as_deref()).filter(|_| !u.answered() && earlier.alike.contains(u)),
+            // Only another go at the same thing can be taken for the one still open, but a turn
+            // that starts afresh knows of none that were shown before it.
+            message: (message.as_ref())
+                .filter(|m| m.is_afresh() || (!u.answered() && earlier.alike.contains(u)))
+                .map(|m| m.reader()),
             reply: sending.cancel.reply(),
         };
         let unseen: Vec<_> = earlier
@@ -3335,7 +3338,7 @@ impl McpClientTools {
             let left = if earlier_call.answered()
                 && !earlier_call.answered_elsewhere(&sending.ctx.session_id)
             {
-                "was answered, so it most likely went through, but Ouro stopped before this turn was over and you may not have seen the answer"
+                "was answered, so it most likely went through, but the turn that made it was cut short and you may not have seen the answer"
             } else if earlier_call.answered() {
                 "was answered since you were shown it, in another conversation, so it most likely went through"
             } else if earlier_call.under_way {
