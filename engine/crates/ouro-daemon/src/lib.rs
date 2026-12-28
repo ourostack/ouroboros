@@ -146,6 +146,13 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 
+/// Why a pause or resume wasn't made.
+fn superseded(action: &str) -> DaemonError {
+    DaemonError::ControlApi(format!(
+        "a later choice superseded this {action}; check `ouro-v2 senses --json`"
+    ))
+}
+
 /// How many starts in a row a turn may have without finishing a step. A guess from the first
 /// build of the engine, never measured.
 const MAX_TURN_ATTEMPTS: u32 = 3;
@@ -3219,6 +3226,7 @@ impl Daemon {
             .ok()
             .flatten()
             .and_then(|arc| arc.flag(PAUSE_CONTROL_FLAG).ok())
+            .or_else(|| ouro_arc::pause_beside_db(self.bundle().root()))
             .unwrap_or(false)
     }
 
@@ -3235,6 +3243,31 @@ impl Daemon {
         let arc = self.arc_store()?;
         arc.set_flag(PAUSE_CONTROL_FLAG, paused, self.clock.now_ms())?;
         Ok(paused)
+    }
+
+    /// [`Self::set_paused`] for a process beside the daemon. When another holds the database, as
+    /// a daemon frozen mid-write does, the choice is saved beside it, where the daemon reads it
+    /// before it sends anything unprompted. A daemon already asked, at `asked_at`, may have made
+    /// the change itself, or a later one, which then stands. Returns whether the agent is now as
+    /// asked.
+    pub fn save_pause(&self, paused: bool, asked_at: Option<u64>) -> Result<bool> {
+        let now = self.clock.now_ms();
+        let saved = match asked_at {
+            None => self.set_paused(paused),
+            Some(at) => self
+                .arc_store()
+                .and_then(|arc| Ok(arc.set_flag_if_newer(PAUSE_CONTROL_FLAG, paused, at)?)),
+        };
+        match saved {
+            Err(DaemonError::Arc(e)) if e.is_busy() => {
+                let at = asked_at.unwrap_or(now);
+                ouro_arc::save_pause_beside_db(self.bundle().root(), paused, at)?;
+            }
+            saved => {
+                saved?;
+            }
+        }
+        Ok(self.is_paused() == paused)
     }
 
     pub fn set_sense_paused(&self, sense_id: &str, paused: bool) -> Result<bool> {
@@ -4356,12 +4389,14 @@ impl Daemon {
                         paused,
                         requested.min(self.clock.now_ms()),
                     )? {
-                        return Err(DaemonError::ControlApi(format!(
-                            "a later choice superseded this {action}; check `ouro-v2 senses --json`"
-                        )));
+                        return Err(superseded(action));
                     }
                 } else {
                     self.set_paused(paused)?;
+                }
+                // A later choice saved beside the database meanwhile still stands.
+                if self.is_paused() != paused {
+                    return Err(superseded(action));
                 }
                 if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
                     h.notify_pause(paused);

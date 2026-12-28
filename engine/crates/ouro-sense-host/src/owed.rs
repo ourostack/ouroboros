@@ -12,7 +12,7 @@
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
-use super::{Ctx, Host, conv_key, lock, sense_pause_flag};
+use super::{Ctx, Host, conv_key, lock};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn,
@@ -312,10 +312,7 @@ impl Host {
             return 0;
         }
         let store = &self.inner.store;
-        // Unreadable counts as paused: holding a reply is safe, sending one into a pause is not.
-        if self.inner.notices.is_paused().unwrap_or(true)
-            || store.flag(&sense_pause_flag(sense_id)).unwrap_or(true)
-        {
+        if self.holds_replays(sense_id) {
             return 0;
         }
         let now = self.now();
@@ -374,6 +371,10 @@ impl Host {
                 now,
             );
             if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
+                continue;
+            }
+            // Paused while it was being recorded.
+            if self.held_by_pause(&key, sense_id) {
                 continue;
             }
             let Some(job) = self.replay_job(

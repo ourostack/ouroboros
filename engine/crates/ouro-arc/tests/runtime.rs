@@ -865,6 +865,31 @@ fn control_flags_persist() {
 }
 
 #[test]
+fn a_pause_beside_the_database_stands_until_a_later_choice() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.set_flag("paused", false, 10).unwrap();
+    ouro_arc::save_pause_beside_db(b.path(), true, 20).unwrap();
+    assert!(s.flag("paused").unwrap());
+    assert!(!s.flag("paused:mail").unwrap(), "it is about nothing else");
+    // A resume asked for before the pause lands after it.
+    assert!(!s.set_flag_if_newer("paused", false, 15).unwrap());
+    s.set_flag("paused", false, 15).unwrap();
+    assert!(s.flag("paused").unwrap());
+    // An older choice doesn't replace the one beside the database either.
+    ouro_arc::save_pause_beside_db(b.path(), false, 19).unwrap();
+    assert!(s.flag("paused").unwrap());
+
+    let copy = b.path().join("elsewhere/ouro.db");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    s.backup_to(&copy).unwrap();
+    assert!(ArcStore::open(&copy).unwrap().flag("paused").unwrap());
+
+    assert!(s.set_flag_if_newer("paused", false, 21).unwrap());
+    assert!(!s.flag("paused").unwrap());
+}
+
+#[test]
 fn delayed_flags_keep_request_order_across_connections() {
     let b = bundle();
     let daemon = store_in(b.path());

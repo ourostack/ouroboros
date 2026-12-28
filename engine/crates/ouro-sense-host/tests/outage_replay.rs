@@ -320,6 +320,28 @@ fn replays_wait_while_the_agent_or_its_sense_is_paused() {
 }
 
 #[test]
+fn a_pause_during_the_write_before_a_replay_holds_it_until_resume() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
+    clock.advance(15_000);
+
+    paused_mid_write(&rig, START_MS, || {
+        assert_eq!(rig.host.poll_outage_replays(), 0);
+    });
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert_eq!(provider.runs(), 1);
+
+    rig.store.set_flag("paused", false, START_MS + 1).unwrap();
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[1], "answer: are you there?");
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_whose_sense_is_away_is_replayed_by_its_reconnect_instead() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
