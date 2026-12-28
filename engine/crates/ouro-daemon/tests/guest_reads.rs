@@ -4,7 +4,7 @@
 use ouro_arc::InboundEvent;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
@@ -902,6 +902,90 @@ fn in_the_group(
     w.clock.advance(10);
     w.daemon.run_turn(&turn, &model).unwrap();
     format!("{:?}", model.requests())
+}
+
+#[test]
+fn an_approval_in_a_restricted_group_keeps_its_call_but_not_earlier_family_steps() {
+    check_group_approval(false);
+}
+
+#[test]
+fn a_family_groups_approval_keeps_its_original_audience_after_a_restart() {
+    check_group_approval(true);
+}
+
+fn check_group_approval(family_only: bool) {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    use ouro_sense_host::runner::ReplyTo;
+    let w = world();
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    let family = in_the_group(&w, Trust::Family, "Is the order in?", note, "It is in.");
+    assert!(family.contains(PRIVATE));
+
+    w.clock.advance(10);
+    let mut turn = TurnRequest::new("chat:orchard-group", "/tool send_money {}");
+    turn.trust = Trust::Family;
+    let trust = if family_only { "family" } else { "friend" };
+    let pat = json!({"id":"pat","name":"Pat","trustLevel":trust});
+    write(&w.root, "friends/pat.json", &pat.to_string());
+    turn.group = Some(GroupChat {
+        name: Some("Orchard".into()),
+        participants: vec![Participant {
+            handle: "pat".into(),
+            friend: Some(("Pat".into(), "pat".into())),
+        }],
+    });
+    turn.reply_to = Some(ReplyTo {
+        sense: "chat".into(),
+        conversation_id: "orchard-group".into(),
+        message_id: Some("thread-17".into()),
+        in_reply_to: Some("thread-17".into()),
+    });
+    let report = w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let card = report.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::Block(ContentBlock::text("Done.")),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let World {
+        _dir,
+        root,
+        clock,
+        daemon,
+    } = w;
+    drop(daemon);
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_clock(clock)
+        .with_extra_tools(Arc::new(SendMoney));
+    daemon
+        .decide_approval(&answer, None, turn.lane, &model)
+        .unwrap();
+    let messages = &model.requests()[0].messages;
+    let sent = serde_json::to_string(messages).unwrap();
+    assert!(messages.iter().all(|m| m.group_all_family.is_none()));
+    assert!(sent.contains("It is in."), "{sent}");
+    assert_eq!(sent.contains(PRIVATE), family_only, "{sent}");
+    for field in [
+        "reply_to:",
+        "message_id: thread-17",
+        "chat: group (Orchard)",
+        "participants: Pat",
+    ] {
+        assert!(sent.contains(field), "{field}: {sent}");
+    }
+    assert!(
+        messages.iter().any(Message::has_tool_use) && sent.contains("sent at family"),
+        "{sent}"
+    );
 }
 
 #[test]

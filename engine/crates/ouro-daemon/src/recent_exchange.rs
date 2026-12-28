@@ -345,7 +345,7 @@ pub(crate) fn heard_by<'h>(
     start: usize,
     sends: &TakenSends,
 ) -> Cow<'h, [Message]> {
-    let mut heard = left_in(viewer, room, history, start, sends);
+    let mut heard = left_in(viewer, room, history, start, sends, &[]);
     if viewer.is_guest() {
         hide_sessions(&mut heard, room);
     }
@@ -356,13 +356,15 @@ pub(crate) fn heard_by<'h>(
 /// turn's own steps stay with it, and a guest's turn gets what was said in the chat by those above
 /// it. A turn whose trust isn't on record counts as above it. From `start` on, the messages are
 /// the running turn's. Each message keeps its place; one with nothing left is marked removed, in
-/// this copy only.
+/// this copy only. On a retry, `attempts` identifies the earlier openings of this same turn:
+/// keep its steps, but not the private context of an earlier or intervening Family turn.
 pub(crate) fn left_in<'h>(
     viewer: Trust,
     room: Option<&ReplyTo>,
     history: &'h [Message],
     start: usize,
     sends: &TakenSends,
+    attempts: &[usize],
 ) -> Cow<'h, [Message]> {
     if !viewer.is_guest() {
         return Cow::Borrowed(history);
@@ -380,11 +382,38 @@ pub(crate) fn left_in<'h>(
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
         if of.is_none_or(|trust| trust > viewer) {
-            keep_said(&mut heard.to_mut()[from..end], room, sends);
+            keep_said(
+                &mut heard.to_mut()[from..end],
+                room,
+                sends,
+                attempts.contains(&from),
+            );
         }
         from = end;
     }
     heard
+}
+
+/// Only the opening header, through the trust line. Later evidence can mention
+/// other chats and must never supply the address of this one.
+fn routing(block: &str) -> Option<String> {
+    let (header, trust) = block.split_once("\ntrust: ")?;
+    let keys = [
+        "time_utc:",
+        "sense:",
+        "reply_to:",
+        "message_id:",
+        "sender:",
+        "chat:",
+        "participants:",
+    ];
+    let kept = header
+        .lines()
+        .filter(|l| keys.iter().any(|key| l.starts_with(key)));
+    let trust = format!("trust: {}", trust.lines().next()?);
+    ouro_mind::prompt::render_turn_context(
+        &kept.chain([trust.as_str()]).collect::<Vec<_>>().join("\n"),
+    )
 }
 
 /// A turn's opening evidence, cut to when it was, who wrote and their trust.
@@ -403,9 +432,9 @@ fn trust_of(block: &str) -> Option<Trust> {
         .find(|&trust| line.starts_with(crate::format_trust(trust)))
 }
 
-/// Leaves only what was said in the chat in `turn`, the messages of one turn. A turn that wrote
-/// to the chat with `send_message` said only that there ([`ouro_core::waiting`]).
-fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
+/// A retry keeps its own routing and steps, but not private updates appended to them.
+/// Of other turns, leave only what was said in the chat ([`ouro_core::waiting`]).
+fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, retry: bool) {
     let sent: Vec<Vec<String>> = (0..turn.len())
         .map(|i| match room {
             Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
@@ -428,10 +457,16 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
         .collect();
     for ((m, sent), back) in turn.iter_mut().zip(sent).zip(back) {
         // What was sent to this chat from another session.
-        if m.proactive_outbound {
+        if m.proactive_outbound || (retry && m.role == Role::Assistant) {
             continue;
         }
-        let evidence = turn_context_of(m).map(when_and_who);
+        let evidence = turn_context_of(m).map(|block| {
+            if retry {
+                routing(block)
+            } else {
+                when_and_who(block)
+            }
+        });
         let mut content = std::mem::take(&mut m.content);
         if m.role == Role::Assistant {
             let unsent = wrote
@@ -454,10 +489,11 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
                     !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
                 }
                 ContentBlock::Media { .. } => true,
+                ContentBlock::ToolResult { .. } => retry,
                 _ => false,
             });
             if let Some(evidence) = evidence.flatten()
-                && !content.is_empty()
+                && (retry || !content.is_empty())
             {
                 content.insert(0, ContentBlock::text(evidence));
             }
@@ -517,6 +553,16 @@ pub(crate) fn turn_taking(
     questions_in(&said, req.group.as_ref(), agent, now)
 }
 
+/// The saved opening still identifies a group when an approval carries no roster.
+pub(crate) fn opened_in_group(message: &Message) -> bool {
+    turn_context_of(message).is_some_and(|context| {
+        context
+            .lines()
+            .take_while(|line| !line.starts_with("trust: "))
+            .any(|line| line == "chat: group" || line.starts_with("chat: group ("))
+    })
+}
+
 /// A continuation must start with the questions from before this turn's own sends.
 pub(crate) fn at_opening(
     history: &[Message],
@@ -529,12 +575,10 @@ pub(crate) fn at_opening(
     // whether this was a group, where only questions addressed to the agent are its own.
     let without_roster = GroupChat::default();
     let group = req.group.as_ref().or_else(|| {
-        let context = turn_context_of(history.last()?)?;
-        let is_group = context
-            .lines()
-            .take_while(|line| !line.starts_with("trust: "))
-            .any(|line| line == "chat: group" || line.starts_with("chat: group ("));
-        is_group.then_some(&without_roster)
+        history
+            .last()
+            .is_some_and(opened_in_group)
+            .then_some(&without_roster)
     });
     questions_in(&said, group, agent, now).1
 }
@@ -894,6 +938,7 @@ mod tests {
                 ],
                 id: None,
                 read_notes: Vec::new(),
+                group_all_family: None,
                 pending_trim: None,
                 wait: None,
                 proactive_outbound: false,
@@ -910,6 +955,7 @@ mod tests {
                 }],
                 id: None,
                 read_notes: Vec::new(),
+                group_all_family: None,
                 pending_trim: None,
                 wait: None,
                 proactive_outbound: false,
