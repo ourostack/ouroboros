@@ -236,7 +236,8 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
                 )
             } else if let Some(bring) = bring {
                 format!(
-                    "check that {on} is up and both machines are online; if it is gone for good, run `{bring}` here"
+                    "check that {on} is up and both machines are online; if it is gone for good, run `{bring} --stopped-there {}` here",
+                    ouro_core::ouro_cli::shell_word(on)
                 )
             } else {
                 fix.to_string()

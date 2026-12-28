@@ -260,7 +260,7 @@ fn on_this<T>(
             Some((id, name.unwrap_or_default()))
         },
         stopped: &|machine| copies::has_stopped(bundle, machine),
-        vouched: true,
+        lost: None,
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -307,8 +307,8 @@ struct Connect<'a> {
     machine: &'a dyn Fn() -> Option<(String, String)>,
     /// Whether the last word of the machine with this id was that it stopped.
     stopped: &'a dyn Fn(&str) -> bool,
-    /// A person asked for the channels, so the agent no longer runs where they came from.
-    vouched: bool,
+    /// The computer a person said the agent no longer runs on.
+    lost: Option<&'a str>,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -1621,7 +1621,9 @@ mod tests {
         copies: Value,
         /// Those that said they stopped.
         stopped: Vec<&'static str>,
-        vouched: bool,
+        /// How often they still say so before they start again.
+        says_stopped: Cell<usize>,
+        lost: Option<&'static str>,
         id: &'static str,
         hears: bool,
         /// The daemon that runs is its LaunchAgent's.
@@ -1698,7 +1700,8 @@ mod tests {
                 comes_back: true,
                 copies: json!({"off": "sync_off"}),
                 stopped: Vec::new(),
-                vouched: true,
+                says_stopped: Cell::new(usize::MAX),
+                lost: Some("old Mac"),
                 id: "old",
                 hears: true,
                 is_the_job: true,
@@ -1857,8 +1860,12 @@ mod tests {
                 hears_limit: Duration::from_millis(5),
                 copies: &|| self.copies.clone(),
                 machine: &|| Some((self.id.into(), format!("{} Mac", self.id))),
-                stopped: &|machine| self.stopped.contains(&machine),
-                vouched: self.vouched,
+                stopped: &|machine| {
+                    let left = self.says_stopped.get();
+                    self.says_stopped.set(left.saturating_sub(1));
+                    left > 0 && self.stopped.contains(&machine)
+                },
+                lost: self.lost,
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {
