@@ -717,7 +717,7 @@ fn long_sessions_drop_their_oldest_turns_and_keep_the_newest_word_for_word() {
         let r = d.run_turn(&req, &SyntheticModel).unwrap();
         trimmed += r.trimmed_messages;
     }
-    assert!(trimmed > 0, "the session should have passed 4,800 tokens");
+    assert!(trimmed > 0, "the session should have passed its limit");
     let stored: Vec<Value> = serde_json::from_str(
         &std::fs::read_to_string(root.join("state/sessions/long.history.json")).unwrap(),
     )

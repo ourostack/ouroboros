@@ -1,7 +1,8 @@
 //! Context trimming, Ari's design (docs/design/context.md): when a session is over
-//! `context.maxTokens × (1 − context.contextMargin/100)`, what old tool calls returned leaves
-//! first, oldest first, and then the oldest messages, until it is under. Nothing is ever
-//! summarized. Agents keep what matters by writing it down as they go.
+//! `context.maxTokens`, what old tool calls returned leaves first, oldest first, and then the
+//! oldest messages, until the chat is `context.contextMargin` percent under its room
+//! ([`ContextBudget`]). Nothing is ever summarized. Agents keep what matters by writing it down
+//! as they go.
 
 use crate::budget::ContextBudget;
 use ouro_core::message::media_note;
@@ -80,12 +81,12 @@ pub fn trim_messages(
     report
 }
 
-/// What has to leave `messages` while `measured_tokens` is over the budget's target. Messages
-/// from `keep_from` on (the current turn) stay whole. `sent` is what a request carries of
+/// What has to leave `messages` once `measured_tokens`, a whole request, is past
+/// [`ContextBudget::trims_past`], to bring it to [`ContextBudget::target_tokens`]. Messages from `keep_from` on (the current turn) stay whole. `sent` is what a request carries of
 /// `messages`, each in its place: output it leaves out makes no room when it goes.
 ///
 /// The output of old tool calls goes first, oldest first, each counted as its estimated share
-/// of `measured_tokens`. If that isn't enough, the oldest tool-coherent blocks go, counting each
+/// of what the chat measures. If that isn't enough, the oldest tool-coherent blocks go, counting each
 /// message as an equal share of what is left, as v1 does. A block is an assistant message with
 /// tool calls and the tool results after it, or any other single message, so the history left
 /// never opens with a tool result. It may open with the agent's own message, which providers
@@ -110,14 +111,16 @@ pub fn trim_report(
         messages_before: messages.len(),
         ..TrimReport::default()
     };
-    if measured_tokens <= target || messages.is_empty() {
+    if measured_tokens <= budget.trims_past() || messages.is_empty() {
         return report;
     }
     let keep_from = keep_from.min(messages.len()).min(sent.len());
     let mut remaining = measured_tokens as f64;
 
     let estimated = estimate_tokens(sent) + session_media_estimate_gap(sent);
-    let share = remaining / estimated.max(1) as f64;
+    // The fixed part stays whatever leaves, so nothing that leaves is credited with any of it.
+    let fixed = budget.fixed_tokens as f64;
+    let share = (remaining - fixed).max(0.0) / estimated.max(1) as f64;
     let take_outputs =
         |range: std::ops::Range<usize>, remaining: &mut f64, report: &mut TrimReport| {
             for at in range {
@@ -141,7 +144,7 @@ pub fn trim_report(
         return report;
     }
 
-    let per_message = remaining / messages.len() as f64;
+    let per_message = (remaining - fixed).max(0.0) / messages.len() as f64;
     let mut cut = 0;
     while cut < keep_from && remaining > target as f64 {
         let end = block_end(messages, cut).min(keep_from);
@@ -158,7 +161,8 @@ pub fn trim_report(
             report.outputs_before.saturating_sub(cut),
             Path::new(""),
         );
-        remaining = share * (estimate_tokens(&left) + session_media_estimate_gap(&left)) as f64;
+        remaining =
+            fixed + share * (estimate_tokens(&left) + session_media_estimate_gap(&left)) as f64;
         take_outputs(keep_from..own_before, &mut remaining, &mut report);
     }
     report

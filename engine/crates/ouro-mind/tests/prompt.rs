@@ -1,5 +1,6 @@
 use crate::common::*;
 use ouro_core::{CacheControl, ContentBlock, Message, ToolDescriptor};
+use ouro_mind::bundle::ContextSettings;
 use ouro_mind::{Bundle, ContextBudget, PromptInput, assemble};
 use serde_json::json;
 use tempfile::tempdir;
@@ -151,7 +152,7 @@ fn budget_reports_deterministic_ratio_and_state() {
         "{}",
         p1.budget.ratio
     );
-    assert!(p1.budget.over_target);
+    assert!(!p1.budget.trims, "over the target, and under maxTokens");
     assert_eq!(p1.budget.target_tokens, 8_000);
     assert_eq!(p1.budget.context_window, 10_000);
 
@@ -159,23 +160,64 @@ fn budget_reports_deterministic_ratio_and_state() {
     assert!(
         !assemble(&PromptInput::new(&b, "", vec![], &small, budget()))
             .budget
-            .over_target
+            .trims
     );
     let huge = vec![
-        Message::user_text("x".repeat(4 * 9_500)),
+        Message::user_text("x".repeat(4 * 10_500)),
         Message::user_text("now"),
     ];
     let over = assemble(&PromptInput::new(&b, "", vec![], &huge, budget())).budget;
-    assert!(over.over_target);
-    assert_eq!(over.headroom_tokens, 10_000 - over.used_tokens);
+    assert!(over.trims);
+    assert_eq!(over.headroom_tokens, 0);
 }
 
 #[test]
-fn the_target_is_max_tokens_less_the_context_margin() {
+fn a_trim_starts_past_max_tokens_and_stops_the_margin_below_it() {
+    assert_eq!(ContextBudget::new(200_000, 20).trims_past(), 200_000);
     assert_eq!(ContextBudget::new(200_000, 20).target_tokens(), 160_000);
     assert_eq!(ContextBudget::new(100_000, 0).target_tokens(), 100_000);
     assert_eq!(ContextBudget::new(100_000, 100).target_tokens(), 0);
     assert_eq!(ContextBudget::new(100_000, 250).context_margin, 100);
+    // The margin is of the chat's room: no trim shortens the 150,000.
+    let fixed = ContextBudget::new(200_000, 50).with_fixed(150_000);
+    assert_eq!(
+        (fixed.trims_past(), fixed.target_tokens()),
+        (200_000, 175_000)
+    );
+}
+
+#[test]
+fn a_model_keeps_room_to_answer() {
+    let settings = |max_tokens| ContextSettings {
+        max_tokens,
+        ..ContextSettings::default()
+    };
+    let trims_past =
+        |window, reply, max| ContextBudget::for_model(window, reply, &settings(max)).trims_past();
+    assert_eq!(trims_past(200_000, 16_000, None), 184_000);
+    assert_eq!(trims_past(200_000, 16_000, Some(500_000)), 184_000);
+    assert_eq!(trims_past(200_000, 16_000, Some(190_000)), 184_000);
+    assert_eq!(trims_past(200_000, 16_000, Some(100_000)), 100_000);
+    // A small model that is asked for a longer answer than its window holds.
+    assert_eq!(trims_past(8_000, 16_000, None), 4_000);
+}
+
+/// With no room at all, every turn would wipe the chat.
+#[test]
+fn a_fixed_part_over_max_tokens_leaves_the_chat_some_room() {
+    let settings = ContextSettings {
+        max_tokens: Some(80_000),
+        ..ContextSettings::default()
+    };
+    let budget = ContextBudget::for_model(200_000, 16_000, &settings);
+    let trims_past = |fixed| budget.clone().with_fixed(fixed).trims_past();
+    assert_eq!(trims_past(50_000), 80_000);
+    assert_eq!(trims_past(90_000), 110_000);
+    assert_eq!(
+        trims_past(180_000),
+        184_000,
+        "never past what the model takes"
+    );
 }
 
 #[test]
