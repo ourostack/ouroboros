@@ -272,7 +272,7 @@ pub(crate) fn report(
     }
     if let Some(r) = moving {
         says.push_str(&format!(
-            "; the update job installed {} at {} and restarts each agent here onto it once it has no turn running, or puts the old build back if one is busy for an hour",
+            "; the update job installed {} at {} and restarts each agent here onto it once it has no turn running (or at once, if the release had waited a day), or puts the old build back if one is busy for an hour",
             r.tag,
             ouro_arc::format_iso8601_utc(r.at_ms),
         ));
