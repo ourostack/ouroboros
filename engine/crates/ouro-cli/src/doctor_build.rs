@@ -145,8 +145,8 @@ fn sense_issues(
             && live != "unknown"
             && daemon["commit"].is_string()
             && daemon["commit"] != live.as_str()
-            // One started again since then runs the release the daemon is about to.
-            && moving.is_none_or(|m| m.commit != *live)
+            // The job restarts the daemon first and then each sense, so either can be ahead.
+            && moving.is_none_or(|m| ![&m.commit, &m.from].contains(&live))
         {
             let problem = if older && commit == Some(live.as_str()) {
                 "older"
@@ -177,7 +177,7 @@ pub(crate) fn behind(status: &Value, commit: &str) -> Vec<String> {
 
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
 /// An unrelated invoking CLI is never evidence that the daemon needs a restart. While the update
-/// job is `restarting` agents onto what it installed, neither is a daemon still on the old build.
+/// job is `restarting` agents onto what it installed, neither is one still on the old build.
 pub(crate) fn report(
     status: Option<&Value>,
     github: Option<Github>,
@@ -197,8 +197,13 @@ pub(crate) fn report(
     out["installed_verified"] = json!(!unverified);
     out["missing_commits"] = json!(missing);
     out["daemon_on_main_at_build"] = daemon["on_main"].clone();
-    let moving = restarting
-        .filter(|r| !unverified && installed["commit"] == r.commit && daemon["commit"] != r.commit);
+    let moving = restarting.filter(|_| false).filter(|r| {
+        !unverified
+            && installed["commit"] == r.commit
+            && running
+                .iter()
+                .any(|(bin, live)| bin != "ouro-v2" && *live != r.commit)
+    });
     let mut says = out["says"].as_str().unwrap_or_default().to_owned();
     if let Some(on_main) = daemon["on_main"].as_bool() {
         says.push_str(if on_main {
@@ -250,10 +255,9 @@ pub(crate) fn report(
     }
     if let Some(r) = moving {
         says.push_str(&format!(
-            "; the update job installed {} at {} and restarts {} onto it when its turn ends",
+            "; the update job installed {} at {} and restarts each agent here onto it once it has no turn running, or puts the old build back if one is busy for an hour",
             r.tag,
             ouro_arc::format_iso8601_utc(r.at_ms),
-            status["agent"].as_str().unwrap_or("the agent"),
         ));
         out["restarting"] = json!(r);
     }
@@ -790,6 +794,7 @@ mod tests {
             restarting: commit.map(|commit| Restarting {
                 tag: "v2-alpha.21".into(),
                 commit: commit.into(),
+                from: OLD.into(),
                 at_ms: 1_766_880_000_000,
                 pid: 42,
             }),
@@ -812,7 +817,7 @@ mod tests {
         let says = result["says"].as_str().unwrap();
         assert!(
             says.contains("the update job installed v2-alpha.21 at 2025-12-28T00:00:00")
-                && says.contains("restarts slugger onto it when its turn ends"),
+                && says.contains("restarts each agent here onto it once it has no turn running"),
             "{says}"
         );
         // The line others read, whose colour is what wakes an agent.
@@ -824,6 +829,11 @@ mod tests {
         let mut status = waiting();
         status["senses"]["senses"][0]["health"]["commit"] = json!(MAIN);
         assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], true);
+        // The new daemon is up, and the job hasn't restarted this sense yet.
+        let mut after = waiting();
+        after["engine"] = after["installed_engine"].clone();
+        assert_eq!(during(&after, Some("42"), Some(MAIN))["ok"], true);
+        assert_eq!(during(&after, None, Some(MAIN))["ok"], false);
         // A daemon from a local build has no order against a release, but the job knows.
         status["engine"]["version"] = json!("0.1.0");
         assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], true);
