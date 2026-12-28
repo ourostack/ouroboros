@@ -2055,7 +2055,11 @@ struct Keys(Mutex<Vec<Option<String>>>);
 
 impl ToolExecutor for Keys {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor::new("write_note", "note", json!({})).with_effect(Effect::Write, false)]
+        ["write_note", "send_message"]
+            .map(|name| {
+                ToolDescriptor::new(name, "note", json!({})).with_effect(Effect::Write, false)
+            })
+            .into()
     }
 
     fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -2092,4 +2096,28 @@ fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
     assert_ne!(first[0], first[2]);
     assert_ne!(first, keys(Some("imessage:m2"), ["a1", "a2", "a3"]));
     assert_eq!(keys(None, ["a1", "a2", "a3"]), [None, None, None]);
+}
+
+#[test]
+fn a_message_has_the_same_key_however_its_line_is_worded() {
+    let key = |tool: &str, line: &str| {
+        let input = json!({"as_said": line, "text": "Dinner is at 7."});
+        let rig = Rig::new(Scripted::new(vec![
+            calls(&[("a", tool, input)]),
+            say("done"),
+        ]));
+        let tools = Keys::default();
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
+        let mut cfg = cfg();
+        cfg.cause = Some(Cause::new("imessage:m1"));
+        run_turn(&deps, &cfg, &mut Vec::new(), Message::user_text("go")).unwrap();
+        tools.0.into_inner().unwrap()
+    };
+    let [first, again] = ["Kit asked when.", "Kit wants the time."].map(|l| key("send_message", l));
+    assert_eq!(first, again);
+    // The word means nothing special to any other tool.
+    assert_ne!(key("write_note", "one"), key("write_note", "two"));
 }

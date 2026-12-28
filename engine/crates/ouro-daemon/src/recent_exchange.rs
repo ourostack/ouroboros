@@ -100,7 +100,8 @@ pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<
 }
 
 fn shown(daemon: &Daemon, tool: &str, input: &serde_json::Value) -> String {
-    let input: String = input.to_string().chars().take(RECENT_TEXT_CHARS).collect();
+    let input = ouro_core::deed(tool, input).to_string();
+    let input: String = input.chars().take(RECENT_TEXT_CHARS).collect();
     daemon.redactor().redact(&format!("{tool} {input}"))
 }
 

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Anthropic-style cache breakpoint; adapters map it to each provider's native mechanism.
@@ -838,6 +839,23 @@ pub struct ToolDescriptor {
 
 /// The argument a call sets when running it twice does no harm.
 pub const REPEATABLE: &str = "repeatable";
+
+/// The argument in which a `send_message` call says how the message fits what people have said.
+/// It is written for the agent's own sake: nobody receives it, and nothing checks it.
+pub const AS_SAID: &str = "as_said";
+
+/// `input` as what the call does: a `send_message` without its [`AS_SAID`], which is worded
+/// afresh each time, so the same message is still the same call.
+pub fn deed<'a>(tool: &str, input: &'a Value) -> Cow<'a, Value> {
+    match input.as_object() {
+        Some(args) if tool == "send_message" && args.contains_key(AS_SAID) => {
+            let mut args = args.clone();
+            args.remove(AS_SAID);
+            Cow::Owned(args.into())
+        }
+        _ => Cow::Borrowed(input),
+    }
+}
 
 impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {

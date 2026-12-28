@@ -15,7 +15,7 @@ use crate::exec::{
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
     ContentBlock, Effect, Message, Role, ToolDescriptor, apply_conversation_cache_checkpoint,
-    cut_off_call, sort_tool_descriptors, tail,
+    cut_off_call, deed, sort_tool_descriptors, tail,
 };
 pub use crate::policy::ApprovalDisposition;
 use crate::policy::{
@@ -130,7 +130,7 @@ impl Cause {
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
     fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
-        let call = format!("{}\0{tool}\0{}", self.key, input);
+        let call = format!("{}\0{tool}\0{}", self.key, deed(tool, input));
         let digest = Sha256::digest(call.as_bytes());
         let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
