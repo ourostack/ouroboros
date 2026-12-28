@@ -3341,6 +3341,39 @@ describe("context-loss Sentinel core", () => {
     expect(sentinelReceiptDetailFileNames(agentRoot)).toHaveLength(512)
   }, 60_000)
 
+  it("puts right a flight recorder that an overlapping refresh left disagreeing with an unchanged receipt", async () => {
+    const health = (root: string, minute: number, status: "ok" | "warn" | "critical") => refreshContextLossSentinel("slugger", root, {
+      trigger: "daemon_health", now: () => new Date(Date.parse("2026-06-08T20:00:00.000Z") + minute * 60_000), createReceiptId: () => `sentinel-agree-${minute}`,
+      providerVisibility: providerVisibility(), daemonHealthResults: [{ name: "disk-space", status, message: "disk" }], gitStatus: () => ({ ok: true, porcelain: "" }),
+    })
+    const eventsOf = (root: string) => fs.readFileSync(path.join(root, "arc", "flight-recorder", "events", "2026-06-08.jsonl"), "utf-8")
+
+    // The other process cleared the blocker after this one recorded it.
+    const clearedRoot = makeAgentRoot()
+    await health(clearedRoot, 0, "ok")
+    const blocked = await health(clearedRoot, 1, "critical")
+    expect(blocked.verdict).toBe("blocked")
+    recordFlightRecorderEvent(clearedRoot, { id: "fr-late-recovery", kind: "agent_note", recordedAt: "2026-06-08T20:01:01.000Z", summary: "late", blockedBecause: [] })
+    expect((await health(clearedRoot, 2, "critical")).id).toBe(blocked.id)
+    expect(readFlightRecorderResume(clearedRoot).canContinue).toBe(false)
+    const settled = eventsOf(clearedRoot)
+    await health(clearedRoot, 3, "critical")
+    expect(eventsOf(clearedRoot)).toBe(settled)
+
+    // The other process recorded its blocker after this one had found nothing to clear.
+    const blockedRoot = makeAgentRoot()
+    await health(blockedRoot, 0, "ok")
+    const watch = await health(blockedRoot, 1, "warn")
+    expect(watch.verdict).toBe("watch")
+    recordFlightRecorderEvent(blockedRoot, {
+      id: "fr-late-blocker", kind: "blocker_detected", recordedAt: "2026-06-08T20:01:01.000Z", summary: "late",
+      blockedBecause: ["context-loss Sentinel blocked: provider:outward failed"], meta: { source: "context-loss-sentinel" },
+    })
+    expect((await health(blockedRoot, 2, "warn")).id).toBe(watch.id)
+    expect(readFlightRecorderResume(blockedRoot).blockedBecause).toEqual([])
+    expect(readFlightRecorderResume(blockedRoot).canContinue).toBe(true)
+  })
+
   it("does not self-poison future refreshes on Sentinel-authored blocker events", async () => {
     const agentRoot = makeAgentRoot()
     await refreshContextLossSentinel("slugger", agentRoot, {

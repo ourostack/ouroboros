@@ -1303,9 +1303,15 @@ function recordRecoveredReceiptEvent(agentRoot: string, receipt: ContextLossSent
   })
 }
 
+/** An unchanged receipt is not written again, so this is where a blocker another process cleared or left behind is put right. */
+function agreeFlightRecorder(agentRoot: string, receipt: ContextLossSentinelReceipt): void {
+  if (readFlightRecorderResume(agentRoot).blockedBecause.length === 0) recordBlockedReceiptEvent(agentRoot, receipt)
+  else recordRecoveredReceiptEvent(agentRoot, receipt)
+}
+
 /**
  * Processes write here at the same time with nothing to wait on: each JSON file is replaced whole. Two that finish together
- * can leave the older receipt as the latest until the next refresh.
+ * can leave the older receipt as the latest, or the flight recorder disagreeing with it, until the next refresh.
  */
 function persistReceipt(agentRoot: string, receipt: ContextLossSentinelReceipt): ContextLossSentinelReceipt {
   const paths = contextLossSentinelPaths(agentRoot)
@@ -1336,7 +1342,10 @@ function persistReceipt(agentRoot: string, receipt: ContextLossSentinelReceipt):
     receipt,
     watermark,
   )
-  if (coalesced) return coalesced
+  if (coalesced) {
+    agreeFlightRecorder(agentRoot, { ...coalesced, generatedAt: receipt.generatedAt })
+    return coalesced
+  }
   const receiptPath = path.join(paths.receiptsDir, `${receipt.id}.json`)
   atomicWriteJson(receiptPath, receipt)
   setReceiptFileMtime(receiptPath, receipt)
