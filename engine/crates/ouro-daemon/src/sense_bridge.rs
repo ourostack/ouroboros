@@ -23,6 +23,7 @@ use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
