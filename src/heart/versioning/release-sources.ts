@@ -192,15 +192,20 @@ export function isTarballNotServedYet(output: string, version: string, githubUrl
   return url.endsWith(`/${CLI_PACKAGE}/-/cli-${version}.tgz`)
 }
 
+/** Only a command stopped by the updater's deadline, not a completed npm error such as ETIMEDOUT. */
+export class CommandTimeout extends Error {}
+
 interface InstallFailure {
   detail: string
   notServedYet: boolean
+  timedOut: boolean
 }
 
 export class ReleaseInstallError extends Error {
   readonly failures: string[]
   readonly firstHardFailure?: string
   readonly notServedYet: boolean
+  readonly allTimedOut: boolean
 
   constructor(version: string, attempts: InstallFailure[]) {
     const failures = attempts.map((attempt) => attempt.detail)
@@ -208,6 +213,7 @@ export class ReleaseInstallError extends Error {
     this.failures = failures
     this.firstHardFailure = attempts.find((attempt) => !attempt.notServedYet)?.detail
     this.notServedYet = attempts.length > 0 && this.firstHardFailure === undefined
+    this.allTimedOut = attempts.length > 0 && attempts.every(attempt => attempt.timedOut)
   }
 }
 
@@ -537,7 +543,8 @@ export async function installRelease(
       const text = message(error)
       // npm often names the missing tarball only in a line the diagnostic drops.
       const notServedYet = isTarballNotServedYet(text, version, source === "github" ? github?.tarballUrl : undefined)
-      failures.push({ notServedYet, detail: `${source}: ${failureTail(text)}` })
+      const timedOut = error instanceof CommandTimeout || (error instanceof DOMException && error.name === "TimeoutError")
+      failures.push({ notServedYet, timedOut, detail: `${source}: ${failureTail(text)}` })
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })

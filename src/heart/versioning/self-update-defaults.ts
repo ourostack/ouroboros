@@ -20,7 +20,7 @@ import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpF
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { refreshInstalledLauncher } from "./ouro-path-installer"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
-import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
+import { commandFailure, CommandTimeout, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
 import { macUpdates, type MacUpdates } from "./mac-updates"
@@ -32,8 +32,6 @@ import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvai
 
 const DAEMON_UP_TIMEOUT_MS = 10 * 60_000
 const DAEMON_HEALTH_WAIT_MS = 90_000
-
-class CommandTimeout extends Error {}
 
 function execFileText(command: string, args: string[], options: { timeoutMs: number; env?: Record<string, string> }): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -72,9 +70,16 @@ async function fetchJson(url: string, timeoutMs: number, headers: Record<string,
 }
 
 async function download(url: string, file: string, timeoutMs: number): Promise<void> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": "ouro-self-update" } })
+  const signal = AbortSignal.timeout(timeoutMs)
+  const response = await fetch(url, { signal, headers: { "user-agent": "ouro-self-update" } })
   if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`)
-  await pipeline(Readable.fromWeb(response.body as ReadableStream), fs.createWriteStream(file))
+  try {
+    await pipeline(Readable.fromWeb(response.body as ReadableStream), fs.createWriteStream(file))
+  } catch (error) {
+    // Once headers arrive, fetch can report the same deadline as an AbortError on the response body.
+    if (signal.aborted && error instanceof Error && error.name === "AbortError") throw signal.reason
+    throw error
+  }
 }
 
 /**
