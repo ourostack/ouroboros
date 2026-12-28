@@ -118,7 +118,7 @@ try {
     check(`new: ${name} left the lock file as it was`, print(name) === before[name])
   }
   await stop()
-  const log = fs.readFileSync(path.join(os.homedir(), ".ouro-cli/logs/daemon.ndjson"), { encoding: "utf8", flag: "a+" }) 
+  const log = fs.readFileSync(path.join(os.homedir(), ".ouro-cli/daemon/logs/daemon.ndjson"), { encoding: "utf8", flag: "a+" }) 
   const timeouts = log.split("\n").filter((line) => line.includes("Sentinel lock timed out")).map((line) => { try { return Date.parse(JSON.parse(line).ts) } catch { return 0 } })
   say("lock timeouts logged: before the update", timeouts.filter((at) => at < updated).length, "after", timeouts.filter((at) => at >= updated).length)
 } catch (error) {
