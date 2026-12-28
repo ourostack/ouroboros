@@ -365,6 +365,9 @@ impl Repo<'_> {
         let Some(theirs) = self.fetched_before_marker()? else {
             return Ok(None);
         };
+        if self.count(&format!("{old}..{theirs}"))? == 0 {
+            return Ok(None); // No merge started from here with that commit.
+        }
         let (target, clashes) = self.joined(old, &theirs)?;
         Ok(clashes.is_empty().then(|| Half {
             old: old.to_string(),
@@ -403,24 +406,20 @@ impl Repo<'_> {
                 .long(&["status", "--porcelain", "--untracked-files=normal"])?
                 .is_empty()
         {
-            // The branch has the remote's commit only once the files do, so when it has, that merge
-            // is finished and what `git status` lists is newer edits.
-            let has = |theirs: &str| Ok::<_, String>(self.count(&format!("HEAD..{theirs}"))? == 0);
+            // When somebody finished it, what `git status` lists is newer edits.
             if let Some(theirs) = pending.strip_prefix("merge") {
                 let theirs = match theirs.trim() {
                     "" => self.fetched_before_marker()?,
                     id => Some(id.to_string()),
                 };
-                if !theirs.is_some_and(|id| has(&id) == Ok(true)) {
+                if !theirs.is_some_and(|id| self.count(&format!("HEAD..{id}")) == Ok(0)) {
                     return Err(self.manual_merge());
                 }
             } else {
                 let Some(mut half) = self.half(&pending)? else {
                     return Err(half_done("some"));
                 };
-                if !has(&half.theirs)? {
-                    return self.finish(&mut half, again, false).map(Some);
-                }
+                return self.finish(&mut half, again, false).map(Some);
             }
         }
         self.clear()?;
@@ -783,6 +782,10 @@ impl Repo<'_> {
                 .moved_head(&half.old)
                 .map_err(|why| format!("{why}. {}", half_done("some")))?
                 .unwrap_or_else(|| half.old.clone());
+            if self.finished(half, &local)? {
+                self.clear()?;
+                return Ok(local);
+            }
             let goal = self.joined(&local, &half.theirs)?.0;
             for commit in [&local, &goal] {
                 let tree = self.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
@@ -802,6 +805,42 @@ impl Repo<'_> {
                 Err(_) => *again -= 1,
             }
         }
+    }
+
+    /// Whether the merge is done, by the pass that stopped or by somebody else, so that what
+    /// differs now is newer edits. A branch only pointed at the remote's commit has the index of
+    /// the commit before for every file. With only some, somebody staged them that way.
+    fn finished(&self, half: &Half, local: &str) -> Result<bool, String> {
+        if self.count(&format!("{local}..{}", half.theirs))? > 0 {
+            return Ok(false);
+        }
+        let of = |commit: &str| self.entries(&["ls-tree", "-r", "-z", commit]);
+        let (old, target, now) = (of(&half.old)?, of(&half.target)?, of(local)?);
+        let index = self.entries(&["ls-files", "-s", "-z"])?;
+        let mut merged = differ(&old, &target);
+        merged.retain(|path| now.get(*path) != old.get(*path));
+        Ok(merged.is_empty() || merged.iter().any(|path| index.get(*path) != old.get(*path)))
+    }
+
+    /// Whether a file's text and the change from `old` to `target` merge without a conflict.
+    fn merges(&self, path: &str, old: &Entries, target: &Entries) -> Result<bool, String> {
+        let (Some(old), Some(target)) = (old.get(path), target.get(path)) else {
+            return Ok(false);
+        };
+        let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
+        let mut files = vec![self.root.join(path)];
+        for (name, entry) in [("old", old), ("target", target)] {
+            let id = entry.get(7..).unwrap_or_default();
+            let as_file = ["cat-file", "--filters", &format!("--path={path}"), id];
+            let file = scratch.path().join(name);
+            fs::write(&file, self.run(&as_file, None, SHORT, self.stopped)?)
+                .map_err(|e| e.to_string())?;
+            files.push(file);
+        }
+        let mut merge = vec!["merge-file", "-p", "-q"];
+        let names: Vec<_> = files.iter().map(|f| f.to_string_lossy()).collect();
+        merge.extend(names.iter().map(AsRef::as_ref));
+        Ok(self.run(&merge, None, SHORT, self.stopped).is_ok())
     }
 
     /// Moves the bundle from a half-replaced state to `goal`, while the branch is at `local`, or
@@ -842,10 +881,14 @@ impl Repo<'_> {
                 };
             } else if !path.starts_with("arc/") || has.is_none() || self.cut_short(path, &known)? {
                 odd.push(format!("`{path}`"));
-            } else if index.get(path) == old.get(path) && old.get(path) != target.get(path) {
+            } else if old.get(path) != target.get(path)
+                && (index.get(path) == old.get(path) || self.merges(path, &old, &target)?)
+            {
+                // Git can stage a file it never put in place, so an index that has the remote's
+                // doesn't show that this text does. Merging the two is right either way.
                 unreached = true;
             }
-            // Else the daemon wrote it after the merge did: an edit on `goal`, for the next commit.
+            // Else it's an edit on `goal`, for the next commit.
         }
         if !odd.is_empty() {
             if first && index == target && self.needs_handoff(&half.target, local, &half.theirs)? {
@@ -868,6 +911,9 @@ impl Repo<'_> {
             .collect();
         self.unheld(|| {
             self.still_at(local)?;
+            if self.entries(&["ls-files", "-s", "-z"])? != index {
+                return Err(RESTAGED.into());
+            }
             self.run(
                 &["update-index", "-z", "--index-info"],
                 Some(&staged),
@@ -1740,8 +1786,14 @@ exec cat
 
     #[test]
     fn a_record_written_over_one_the_merge_had_not_reached_is_merged_with_the_remotes() {
+        for staged in ["", "git read-tree $to"] {
+            unreached_record(staged);
+        }
+    }
+
+    fn unreached_record(staged: &str) {
         let w = World::new();
-        w.sh(
+        w.sh(&format!(
             r"cd other && mkdir arc && echo base > a.md && printf '0\n1\n2\n3\n4\n' > arc/x.json
                git add -A && git commit -qm base && git push -q
                cd ../twin.ouro && git pull -q origin main
@@ -1750,8 +1802,9 @@ exec cat
                cd ../twin.ouro && git fetch -q
                at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
                echo files $at $to $to > state/bundle-sync-interrupted
-               echo remote > a.md && printf 'daemon\n1\n2\n3\n4\n' > arc/x.json",
-        );
+               echo remote > a.md && printf 'daemon\n1\n2\n3\n4\n' > arc/x.json
+               {staged}",
+        ));
         assert!(w.sync(), "{:?}", w.line());
         assert_eq!(
             w.sh("git -C remote.git show main:arc/x.json"),
@@ -1805,13 +1858,33 @@ exec cat
 
     #[test]
     fn an_edit_made_after_the_merge_finished_is_kept_though_its_marker_stayed() {
+        for staged in ["", "git add b.md"] {
+            let w = stopped_partway("files $at $to $to");
+            w.sh(&format!(
+                "cd twin.ouro && git checkout -q -- a.md
+                 git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main
+                 echo base > b.md
+                 {staged}"
+            ));
+            assert!(w.sync(), "{staged}: {:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "base", "{staged}");
+            assert_eq!(
+                w.sh("git -C remote.git show main:a.md"),
+                "remote",
+                "{staged}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_only_pointed_at_the_remote_publishes_no_deletion() {
         let w = stopped_partway("files $at $to $to");
-        w.sh("cd twin.ouro && git checkout -q -- a.md
-              git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main
-              echo base > b.md");
+        w.sh("cd twin.ouro && git reset -q --soft origin/main && git rm -q --cached card.md");
         assert!(w.sync(), "{:?}", w.line());
-        assert_eq!(w.sh("git -C remote.git show main:b.md"), "base");
-        assert_eq!(w.sh("git -C remote.git show main:a.md"), "remote");
+        assert_eq!(
+            w.sh("git -C remote.git show main:b.md main:c.md"),
+            "remote\nremote"
+        );
     }
 
     #[test]
