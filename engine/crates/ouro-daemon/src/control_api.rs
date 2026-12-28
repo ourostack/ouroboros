@@ -386,7 +386,9 @@ impl ControlServer {
             default_lane: config.default_lane,
             started_at_ms,
             events: Arc::clone(&events),
-            stop: Arc::clone(&stop),
+            // Keep listening until request_shutdown joins the scheduler. A refused connection
+            // tells `up` the old daemon is gone, even if its process id is still in use.
+            stop: Arc::default(),
             accept: OnceLock::new(),
             write_descriptor: config.write_descriptor,
             scheduler: Mutex::new(None),
@@ -793,6 +795,18 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
                 "Forbidden",
                 "forbidden_origin",
                 "Host and Origin must be loopback",
+            ),
+        );
+        return;
+    }
+    if state.stop.load(Ordering::SeqCst) && check_bearer(state, &req) {
+        let _ = write_http(
+            &mut stream,
+            &HttpResp::err(
+                503,
+                "Service Unavailable",
+                "daemon_stopping",
+                "the daemon is stopping; wait for it to finish before trying again",
             ),
         );
         return;

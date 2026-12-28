@@ -1968,7 +1968,7 @@ type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
     Live(ouro_daemon::DaemonDescriptor, ControlClient),
-    /// It runs and didn't answer in time, and why.
+    /// It runs but couldn't serve the request, and why.
     Silent(ouro_daemon::DaemonDescriptor, String),
     /// None runs.
     Gone,
@@ -1988,7 +1988,7 @@ impl Reached {
                 let pid = desc.pid;
                 Self::Silent(
                     desc,
-                    format!("the daemon is running (pid {pid}) but didn't answer: {why}"),
+                    format!("the daemon is running (pid {pid}) but isn't ready: {why}"),
                 )
             }
         }

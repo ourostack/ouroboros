@@ -1,5 +1,4 @@
-//! `ouro-v2 run-turn` whose answer gets lost on the way waits for the turn itself, and says how it
-//! ended without starting it again.
+//! A turn runs only once, even if its answer is lost or the daemon is asked to stop.
 
 use ouro_cli::run;
 use ouro_core::{CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream};
@@ -8,6 +7,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +37,88 @@ fn bundle(dir: &Path) -> PathBuf {
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Stay sharp.").unwrap();
     root
+}
+
+#[test]
+fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let store = daemon.arc_store().unwrap();
+    let task = serde_json::from_value(json!({
+        "id": "long", "title": "Long turn", "prompt": "Plan the year.",
+        "schedule": "once", "next_run_ms": daemon.clock().now_ms(),
+        "enabled": true, "one_shot": true, "status": "active", "trust": "friend"
+    }))
+    .unwrap();
+    store.create_scheduled_task(&task).unwrap();
+    let ((asked, was_asked), (tell, told)) = (channel(), channel());
+    let model = Arc::new(Told(Mutex::new(asked), Mutex::new(told)));
+    let server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    was_asked.recv_timeout(PATIENCE).unwrap();
+    let original = read_descriptor(&root).unwrap();
+    let cli = |command: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+        cmd.args([command, "--json", "--bundle"])
+            .arg(&root)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env_remove("OURO_AGENT_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let down = cli("down").output().unwrap();
+    let mut up = cli("up")
+        .args(["--synthetic", "--foreground"])
+        .spawn()
+        .unwrap();
+    // If up starts another daemon, reap our child before failing the test.
+    let began = std::time::Instant::now();
+    while up.try_wait().unwrap().is_none() {
+        if read_descriptor(&root).as_ref() != Some(&original) || began.elapsed() >= PATIENCE {
+            let _ = up.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let up = up.wait_with_output().unwrap();
+    let owner = read_descriptor(&root).map(|d| d.pid);
+    let task = store.get_scheduled_task("long").unwrap().unwrap().body;
+    let during_shutdown = server.client().post("/v1/actions/pause", &json!({}));
+    tell.send(Ok("The year is planned.".into())).unwrap();
+    drop(server);
+    eprintln!(
+        "Before releasing the turn: original pid {}, owner {owner:?}, task {}",
+        original.pid, task.status
+    );
+    assert_eq!(owner, Some(original.pid), "up replaced the draining daemon");
+    assert_eq!(task.status, "running");
+    let (status, body) = during_shutdown.unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "daemon_stopping");
+    for (cmd, out, code) in [
+        ("down", down, "still_running"),
+        ("up", up, "daemon_not_answering"),
+    ] {
+        let reply: Value = serde_json::from_slice(&[out.stdout, out.stderr].concat()).unwrap();
+        eprintln!("{cmd}: {}", reply["error"]["problem"]);
+        assert!(!out.status.success());
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        if cmd == "up" {
+            assert!(
+                reply["error"]["problem"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stopping")
+            );
+        }
+    }
+    assert!(read_descriptor(&root).is_none());
+    let receipts = store.list_habit_receipts(Some("long")).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "completed");
 }
 
 /// Stands between the bundle's daemon and its clients. It hands each message on and hangs up
