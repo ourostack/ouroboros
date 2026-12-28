@@ -411,6 +411,24 @@ fn connected_with(
     Arc<Outbox>,
     Arc<ManualClock>,
 ) {
+    connected_on("imessage", root, tools, model, now, stall)
+}
+
+/// [`connected_with`], with the chat sense `name`.
+fn connected_on(
+    name: &str,
+    root: &Path,
+    tools: Arc<dyn ToolExecutor>,
+    model: Arc<dyn ModelExecutor>,
+    now: u64,
+    stall: Option<Duration>,
+) -> (
+    Arc<Daemon>,
+    Host,
+    SenseClient,
+    Arc<Outbox>,
+    Arc<ManualClock>,
+) {
     let clock = Arc::new(ManualClock::new(now));
     let daemon = Daemon::open(root).unwrap().with_extra_tools(tools);
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
@@ -432,7 +450,7 @@ fn connected_with(
         telemetry: Arc::new(MemorySink::default()),
     });
     daemon.attach_sense_host(host.clone());
-    let (_, token) = ensure_sense_token(root, "imessage").unwrap();
+    let (_, token) = ensure_sense_token(root, name).unwrap();
     let (outbox, serving) = (
         Arc::new(Outbox(Mutex::default(), Arc::clone(&clock))),
         host.clone(),
@@ -444,7 +462,7 @@ fn connected_with(
         Ok(sense)
     };
     let sense = SenseClient::start(
-        ClientConfig::new("imessage", &token, Capabilities::default()),
+        ClientConfig::new(name, &token, Capabilities::default()),
         Arc::new(connector),
         Arc::clone(&outbox) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
@@ -460,7 +478,12 @@ fn say(sense: &SenseClient, id: &str, text: &str, sent_at: u64) {
 
 /// [`say`], with what else the sense says of it.
 fn say_with(sense: &SenseClient, id: &str, text: &str, sent_at: u64, meta: Value) {
-    let message = json!({"idempotency_key": id, "transport": "imessage",
+    say_on("imessage", sense, id, text, sent_at, meta);
+}
+
+/// [`say_with`], on the chat sense `name`.
+fn say_on(name: &str, sense: &SenseClient, id: &str, text: &str, sent_at: u64, meta: Value) {
+    let message = json!({"idempotency_key": id, "transport": name,
         "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": sent_at,
         "transport_meta": meta,
         "content_blocks": [{"kind": "text", "text": text}], "attachments": []});
@@ -1423,44 +1446,69 @@ fn friends_hears_what_a_turn_delivered_before_it_waited_for_an_approval() {
     host.shutdown();
 }
 
-/// The other turn's send counted as this one's, so friends never heard what this one said.
+/// The other turn's send counted as this one's, so friends never heard what this one said. Outside
+/// iMessage the person never got it either (ouroboros#4529).
 #[test]
-fn friends_hears_a_resumed_turn_after_another_turn_wrote_in_its_chat() {
-    let asks = vec![sends("sam", REPLY), ("sign", json!({}))];
+fn a_resumed_turn_is_heard_after_another_turn_wrote_in_its_chat() {
+    for name in ["imessage", "telegram"] {
+        a_resumed_turn_is_heard_on(name);
+    }
+}
+
+fn a_resumed_turn_is_heard_on(name: &str) {
+    let on = |(tool, mut input): (&'static str, Value)| {
+        input["sense"] = json!(name);
+        (tool, input)
+    };
+    let asks = vec![on(sends("sam", REPLY)), ("sign", json!({}))];
     for (how, steps, end) in [
         ("replied", vec![], REPLY),
         ("waits for an approval", vec![asks], "NO_REPLY"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = chat_bundle(dir.path());
+        for file in ["agent.json", "friends/sam.json"] {
+            let path = root.join(file);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, saved.replace("imessage", name)).unwrap();
+        }
         let _heard = listened(&root);
         let result =
             |text: String| Message::user(vec![ContentBlock::tool_result("call_0", text, false)]);
-        let (send, input) = sends("sam", ANSWER);
+        let (send, input) = on(sends("sam", ANSWER));
         let receipt = json!({"delivered": true, "message_id": "other-1", "delivered_at": NOON});
         let history = [
-            asked(CHAT),
+            asked(&format!("{name}:{name}:m1")),
             call("note", json!({})),
             result("noted".into()),
-            asked("imessage:imessage:other"),
+            asked(&format!("{name}:{name}:other")),
             call(send, input),
             result(receipt.to_string()),
             Message::assistant_text("NO_REPLY"),
         ];
         save(
             &ArcStore::open_bundle(&root).unwrap(),
-            "imessage:sam",
+            &format!("{name}:sam"),
             &history,
         );
 
         let model = Script::new(steps, Ok(end));
         let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
-        let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
-        say(&sense, "m1", "note it", NOON);
+        let tool = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+        let (_, host, sense, outbox, _) =
+            connected_on(name, &root, Arc::new(tool), brain, NOON, None);
+        let meta = json!({"message_id": "m1"});
+        say_on(name, &sense, "m1", "note it", NOON, meta);
         until(how, &root, || model.asked.load(Ordering::SeqCst) == 1);
         assert!(host.wait_idle(PATIENCE));
         let told: Vec<_> = ours(&root).into_iter().map(|[_, text, _]| text).collect();
-        assert_eq!(told, [REPLY], "{how}");
+        let got = outbox.0.lock().unwrap().clone();
+        let replies = got.iter().filter(|text| *text == REPLY).count();
+        assert_eq!(
+            (told, replies),
+            (vec![REPLY.to_string()], 1),
+            "{name}, {how}: {got:?}"
+        );
         sense.shutdown();
         host.shutdown();
     }
