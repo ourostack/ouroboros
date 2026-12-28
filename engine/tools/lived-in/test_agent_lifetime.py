@@ -408,22 +408,25 @@ echo result
         self.assertTrue(any(out.glob("*/artifacts.json")))
 
     def test_failed_verdict_keeps_the_evidence_and_reports_where(self):
-        roots = []
+        # J and L open their worlds through `_train_world`.
+        for world in (li.World, li._train_world):
+            roots = []
 
-        def failed(ctx):
-            with li.World("A", ctx) as w:
-                roots.append(w.root)
-            result = li.ScenarioResult("A", "Synthetic failure")
-            result.check("reply", False, "no reply")
-            return result
+            def failed(ctx):
+                with world("A", ctx) as w:
+                    roots.append(w.root)
+                result = li.ScenarioResult("A", "Synthetic failure")
+                result.check("reply", False, "no reply")
+                return result
 
-        err = io.StringIO()
-        with mock.patch.dict(li.SCENARIOS, A=failed), contextlib.redirect_stderr(err):
-            result = li.run_one("A", li.Context(self.base))
-        self.assertFalse(result.passed)
-        self.assertIsNone(result.error)
-        self.assertIn(str(roots[0]), err.getvalue())
-        self.assertTrue((roots[0] / "artifacts.json").is_file())
+            err = io.StringIO()
+            with self.subTest(world=world.__name__), mock.patch.dict(li.SCENARIOS, A=failed), \
+                    contextlib.redirect_stderr(err):
+                result = li.run_one("A", li.Context(self.base))
+                self.assertFalse(result.passed)
+                self.assertIsNone(result.error)
+                self.assertIn(str(roots[0]), err.getvalue())
+                self.assertTrue((roots[0] / "artifacts.json").is_file())
 
     def desk(self, daemon, wait=0.05):
         """`fetch_desk` with `daemon` in place of `World.start_daemon`: the Desk it got, the

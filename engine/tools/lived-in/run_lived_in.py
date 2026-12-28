@@ -3286,8 +3286,7 @@ def scenario_i(ctx: Context) -> ScenarioResult:
 
 def _train_world(label: str, ctx: Context) -> World:
     # Carry the run settings, not a shared Desk preload. J and L supply their own pinned copy.
-    isolated = Context(ctx.bin_dir, ctx.keep_artifacts, ctx.edit_stall_s, ctx.artifacts_dir)
-    return World(label, isolated)
+    return World(label, replace(ctx, desk=None))
 
 
 def _with_train_skills(w: World) -> None:
