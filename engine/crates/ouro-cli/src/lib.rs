@@ -650,7 +650,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "db compact",
         aliases: &[],
-        summary: "Compact flight events. Preview with --dry-run before shortening finished scheduled histories offline",
+        summary: "Remove old flight events. With --dry-run, show which finished scheduled tasks' saved histories could be shortened",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -666,8 +666,8 @@ const COMMANDS: &[Command] = &[
                 "max-rows",
                 "Optional maximum number of flight_events rows to retain after age pruning",
             ),
-            Flag::bool_opt("dry-run", "Preview scheduled histories only. With --retain-days or --max-rows, preview only flight events"),
-            Flag::str_opt("apply-history", "Use the offline preview token to shorten working output after 14 days. Never prunes flight events"),
+            Flag::bool_opt("dry-run", "Show what would go from finished scheduled tasks' histories, and change nothing. With --retain-days or --max-rows, show flight events instead"),
+            Flag::str_opt("apply-history", "Shorten exactly the histories a --dry-run listed, using the token it gave, with the agent stopped. Leaves flight events alone"),
         ],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 db compact --bundle ~/AgentBundles/me.ouro --dry-run --json",
@@ -5361,7 +5361,7 @@ fn execute_for_bundle(
                     "arc_store_error",
                     problem,
                     format!(
-                        "check the database and mirrors, then preview again with `{command} --dry-run`"
+                        "check the database and its session files, then look again with `{command} --dry-run`"
                     ),
                 )))
             };
@@ -5438,25 +5438,27 @@ fn execute_for_bundle(
                     )
                 } else {
                     format!(
-                        "History preview: {} eligible ({} payload bytes, {} mirror bytes), {} protected, {} conflicts, {} mirrors pending. Flight events stay. Nothing changed.",
+                        "{} of {} scheduled histories can be shortened: {} bytes in the database and {} bytes in their session files. {} couldn't be read or changed meanwhile, and {} session files still wait for an earlier shortening. Nothing changed.",
                         history.eligible,
+                        history.protected,
                         history.payload_bytes,
                         history.mirror_bytes,
-                        history.protected,
                         history.conflicts,
                         history.pending_mirrors
                     )
                 };
                 if history.custody_unverified {
-                    text.push_str(" Local continuity unverified or the store is open. Preview again after a clean shutdown.");
+                    text.push_str(" Nothing shows that this database's histories are this Mac's own work rather than a restored copy, so they all stay whole.");
                 }
                 let mut out = OutcomeBuilder::done("db compact", &text);
                 if let Some(token) = &history.confirmation {
                     let apply = format!("{command} --apply-history {token}");
-                    text.push_str(&format!(" With the database idle, run `{apply}`."));
+                    text.push_str(&format!(
+                        " To shorten them, stop the agent and run `{apply}`."
+                    ));
                     out.next.push(next_step(
                         apply,
-                        "apply the preview with all database users stopped",
+                        "shorten these histories, with the agent stopped",
                     ));
                 }
                 if flight_options {
@@ -5477,12 +5479,12 @@ fn execute_for_bundle(
             }
             if confirmation.is_some() {
                 let change = |n: Option<i128>| match n {
-                    Some(n) if n < 0 => format!("grew by {} allocated bytes", -n),
-                    Some(n) => format!("released {n} allocated bytes"),
-                    None => "allocation change unknown".into(),
+                    Some(n) if n < 0 => format!("grew by {} bytes", -n),
+                    Some(n) => format!("shrank by {n} bytes"),
+                    None => "changed by an unknown amount".into(),
                 };
                 let mut text = format!(
-                    "{} histories processed: {} payload bytes and {} mirror bytes removed. Database with WAL and SHM {}; mirrors {}. {} conflicts, {} mirrors pending. Flight events unchanged.",
+                    "{} histories shortened: {} bytes removed in the database and {} bytes in their session files. On disk the database {}, and the session files {}. {} couldn't be read or changed meanwhile, and {} session files still wait. Flight events unchanged.",
                     history.eligible,
                     history.payload_bytes,
                     history.mirror_bytes,
@@ -5492,10 +5494,12 @@ fn execute_for_bundle(
                     history.pending_mirrors
                 );
                 if let Some(error) = &history.reclamation_error {
-                    text.push_str(&format!(" Reclamation incomplete: {error}."));
+                    text.push_str(&format!(
+                        " The freed space wasn't all given back to the disk: {error}."
+                    ));
                 }
                 if history.checkpoint_busy {
-                    text.push_str(" WAL checkpoint busy.");
+                    text.push_str(" Something else had the database open, so the freed space isn't all given back yet.");
                 }
                 let partial = history.pending_mirrors != 0
                     || history.conflicts != 0
@@ -5507,13 +5511,13 @@ fn execute_for_bundle(
                         "arc_store_error",
                         text.clone(),
                         format!(
-                            "check the reported conflicts, then run `{command} --dry-run` again"
+                            "close whatever has the database open, then run `{command} --dry-run` to see what is left"
                         ),
                     )
                 } else {
                     OutcomeBuilder::done("db compact", &text)
                 };
-                out.postcondition=Postcondition {checked:true,holds:Some(!partial),how:"checked committed histories, mirror publication and space measurements under exclusive access".into()};
+                out.postcondition=Postcondition {checked:true,holds:Some(!partial),how:"read the shortened histories and their session files back, and measured the space, with nothing else using the database".into()};
                 out.data = Some(
                     json!({"db_present":true,"history":history,"deleted_total":0,"history_requested":true,
                     "before_bytes":history.database_before,"after_bytes":history.database_after,
