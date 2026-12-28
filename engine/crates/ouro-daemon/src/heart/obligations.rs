@@ -18,6 +18,9 @@ use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub(crate) mod rows;
+pub(crate) mod waits;
+
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A promise made without a due date is due this long after it last changed.
 pub const DEFAULT_DUE_MS: u64 = 14 * DAY_MS;
@@ -83,6 +86,13 @@ pub(crate) fn steps_left(body: &Value) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn unfinished_ask(body: &Value) -> bool {
+    body["status"] == ASKED
+        && body["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| s["done"].is_null()))
+}
+
 /// How the work a promise names in `keptBy` stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Keeper {
@@ -110,34 +120,47 @@ pub(crate) fn is_card(arc: &ArcStore, bundle_root: &Path, id: &str) -> bool {
     id.contains('/') && !matches!(keeper(arc, bundle_root, id), Keeper::Gone(_))
 }
 
+/// First readable live card across all desks, then the archives in the same order.
+fn read_card(bundle_root: &Path, id: &str) -> Result<(Option<String>, String), &'static str> {
+    let plain = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
+    let (track, slug) = id
+        .split_once('/')
+        .filter(|(t, s)| plain(t) && plain(s))
+        .ok_or("is not a desk card's track/slug")?;
+    let desks = ouro_mind::bundle::desk_roots(bundle_root);
+    let live = desks
+        .iter()
+        .map(|(name, desk)| (name, desk.join(track).join(slug)));
+    let archived = desks.iter().flat_map(|(name, desk)| {
+        let archived_track = desk.join("_archive").join(track);
+        [
+            (name, desk.join(track).join("_archive").join(slug)),
+            (name, archived_track.join(slug)),
+            (name, archived_track.join("_archive").join(slug)),
+        ]
+    });
+    live.chain(archived)
+        .find_map(|(name, dir)| {
+            Some((
+                name.clone(),
+                std::fs::read_to_string(dir.join("task.md")).ok()?,
+            ))
+        })
+        .ok_or("is not a card on any of my desks")
+}
+
 /// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a scheduled task
 /// that sends to a chat, whose run counts only once the message is delivered.
 pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keeper {
     let gone = |why: &str| Keeper::Gone(format!("{kept_by} {why}"));
-    if let Some((track, slug)) = kept_by.split_once('/') {
-        let plain = |s: &str| {
-            s.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-        };
-        if !plain(track) || !plain(slug) {
-            return gone("is not a desk card's track/slug");
-        }
-        let desks = ouro_mind::bundle::desk_roots(bundle_root);
-        let live = desks.iter().map(|(_, desk)| desk.join(track).join(slug));
-        let archived = desks.iter().flat_map(|(_, desk)| {
-            let archived_track = desk.join("_archive").join(track);
-            [
-                desk.join(track).join("_archive").join(slug),
-                archived_track.join(slug),
-                archived_track.join("_archive").join(slug),
-            ]
-        });
-        let card = live
-            .chain(archived)
-            .find_map(|dir| std::fs::read_to_string(dir.join("task.md")).ok());
-        let Some(card) = card else {
-            return gone("is not a card on any of my desks");
+    if kept_by.contains('/') {
+        let card = match read_card(bundle_root, kept_by) {
+            Ok((_, card)) => card,
+            Err(why) => return gone(why),
         };
         return match card_field(&card, "status").as_str() {
             "done" => Keeper::Done(format!(
@@ -186,13 +209,16 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
             Keeper::Done(work) => {
                 let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
                 let next = if steps.iter().any(|s| s["done"].is_null()) {
-                    "finish each step left and mark it with `step`"
+                    "check each step left before marking it with `step`"
                 } else if body["origin"]["friendId"].is_string() {
                     "tell them, then `close` it"
                 } else {
                     "`close` it with how it ended"
                 };
                 Some(format!("{work}: {next}"))
+            }
+            Keeper::Told(evidence) if unfinished_ask(body) => {
+                Some(format!("{evidence}; check each step left"))
             }
             Keeper::Told(_) | Keeper::Working => None,
         },

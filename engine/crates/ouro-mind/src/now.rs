@@ -106,13 +106,136 @@ pub struct Asked {
     pub due: Option<String>,
 }
 
-/// A step keeps its original position even when the others are done or have the same words.
+/// A step keeps its original position even when the others are done or have the same words. A tick
+/// belongs to the ask; the state and evidence of the work belong to the card's row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub number: usize,
     pub text: String,
-    /// Only live work that explicitly names this promise and step. Family only.
+    /// The live work that names this step, or its card's row. `running ` starts a task or watch at
+    /// work now. Family only.
     pub by: Vec<String>,
+    pub row: Option<CardRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRow {
+    pub id: String,
+    pub state: RowState,
+    pub evidence: Option<String>,
+    pub needs_notice: bool,
+    /// What it says it waits for.
+    pub wait: Option<RowWait>,
+}
+
+/// How what a row waits for stood when it was last checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowWait {
+    For(String),
+    /// All of it has happened: what, and when.
+    Over(String),
+    /// Why it can't be checked.
+    Unknown(String),
+    /// It is only in words, for the agent to judge.
+    Words,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowState {
+    Missing,
+    Unreadable,
+    Recorded(String),
+}
+
+impl Step {
+    /// A step with no row to read has only its words and who has it.
+    fn label(&self) -> String {
+        let text = clean(&self.text);
+        match &self.row {
+            Some(row) if !row.id.ends_with(&format!("#{}", self.text)) => {
+                format!("#{} {text} (no row {})", self.number, clean(&row.id))
+            }
+            _ => format!("#{} {text}", self.number),
+        }
+    }
+
+    /// What the card's row says of it, or `None` with no row to read.
+    fn detail(&self, paused: bool, unknown: bool) -> Option<String> {
+        let row = self.row.as_ref()?;
+        let mut prefix = format!("  #{} ", self.number);
+        if !row.id.ends_with(&format!("#{}", self.text)) {
+            prefix.push_str(&format!("{} on ", clean(&self.text)));
+        }
+        let state = match &row.state {
+            RowState::Missing => return None,
+            RowState::Unreadable => "row unknown; check the card's Steps table",
+            RowState::Recorded(state) => state,
+        };
+        let mut line = format!("{prefix}{}: {state}", clean(&row.id));
+        if row.state == RowState::Unreadable {
+            if !self.by.is_empty() {
+                line.push_str(&format!("; {}", clean(&self.by.join(", "))));
+            }
+            return Some(line);
+        }
+        if state == "delivered" {
+            line.push_str("; check the result, then tick with `step` and tell them");
+        } else if state == "dropped" {
+            line.push_str("; check what they still need");
+        } else if let Some(RowWait::Over(what)) = &row.wait {
+            // A watch or task set for later doesn't cover it: what it waited for is here now.
+            let (mut running, mut set) = (Vec::new(), Vec::new());
+            for by in &self.by {
+                if let Some(now) = by.strip_prefix("running ") {
+                    running.push(now);
+                } else if by.starts_with("session ") {
+                    running.push(by);
+                } else {
+                    set.push(by.as_str());
+                }
+            }
+            line.push_str(&format!(
+                "; what this waited for has happened: {}. ",
+                clean(what)
+            ));
+            if running.is_empty() && unknown {
+                line.push_str(
+                    "Coverage unknown: check that nobody is on it, then do what comes next",
+                );
+            } else if running.is_empty() {
+                line.push_str("Do what comes next and update the row");
+            } else {
+                line.push_str(&format!(
+                    "Running on it: {}. Check that it does what comes next",
+                    clean(&running.join(", "))
+                ));
+            }
+            if !set.is_empty() {
+                line.push_str(&format!("; still set: {}", clean(&set.join(", "))));
+            }
+        } else {
+            let waits = matches!(row.wait, Some(RowWait::For(_)));
+            if !self.by.is_empty() {
+                line.push_str(&format!("; {}", clean(&self.by.join(", "))));
+            } else if unknown {
+                line.push_str("; coverage unknown");
+            } else if !waits && !paused {
+                line.push_str("; nobody linked");
+            }
+            if let Some(RowWait::For(what) | RowWait::Unknown(what)) = &row.wait {
+                line.push_str(&format!("; waits for {}", clean(what)));
+            } else if row.wait == Some(RowWait::Words) {
+                line.push_str("; only you can tell whether its wait is over");
+            }
+        }
+        if let Some(evidence) = &row.evidence {
+            line.push_str(&format!("; evidence: {}", gist(evidence)));
+        }
+        if row.needs_notice {
+            line.push_str("; note on the card with task_update that a person asked for this row");
+        }
+        Some(line)
+    }
 }
 
 /// What is live on an open card or a task keeping an ask.
@@ -329,7 +452,10 @@ impl NowBoard {
             let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
             if !a.left.is_empty() {
                 show_steps |= self.all_family;
-                line.push_str(&format!("; {} done, {}", a.done, self.steps(a)));
+                line.push_str(&format!("; {} done", a.done));
+                if let Some(part) = self.steps(a) {
+                    line.push_str(&format!(", {part}"));
+                }
             }
             if let Some(due) = &a.due {
                 line.push_str(&format!("; due {due}"));
@@ -339,12 +465,16 @@ impl NowBoard {
                 Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
             out.push(format!("{line} [{}]", clean(&a.id)));
+            if self.all_family {
+                let unknown = self.coverage_unknown();
+                out.extend(a.left.iter().filter_map(|s| s.detail(a.paused, unknown)));
+            }
         }
         if show_steps {
             out.push(
-                "- Only work naming a step counts. Check for unmarked work before starting. \
-                In a session brief or task/watch prompt put `Promise-Step: id#number` on its own \
-                line per step. When done, use track_promise with action `step`, the [id], \
+                "- Only work naming a step or its card row counts. Check for unmarked work before \
+                starting. In a session brief or task/watch prompt name the row, track/slug#row, or \
+                put `Promise-Step: id#number` on its own line per step. When done, use track_promise with action `step`, the [id], \
                 step_number and a note."
                     .into(),
             );
@@ -416,16 +546,22 @@ impl NowBoard {
         (out.len() > 1).then(|| out.join("\n"))
     }
 
-    fn steps(&self, ask: &Asked) -> String {
+    fn coverage_unknown(&self) -> bool {
+        self.work_unknown || self.remote_unknown || self.cards_unknown
+    }
+
+    /// The steps left, on the ask's own line. Those with a card row have a line each instead.
+    fn steps(&self, ask: &Asked) -> Option<String> {
         if !self.all_family {
             let left: Vec<_> = ask.left.iter().map(|s| clean(&s.text)).collect();
-            return format!("left: {}", left.join("; "));
+            return Some(format!("left: {}", left.join("; ")));
         }
         // Keep the gaps first. A task covering several steps needs naming only once.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for step in &ask.left {
-            let label = format!("#{} {}", step.number, clean(&step.text));
-            groups.entry(&step.by).or_default().push(label);
+            if step.detail(ask.paused, false).is_none() {
+                groups.entry(&step.by).or_default().push(step.label());
+            }
         }
         let mut parts = Vec::new();
         if ask.paused {
@@ -440,14 +576,14 @@ impl NowBoard {
                     .join(", ")
             } else if ask.paused {
                 "left".into()
-            } else if self.work_unknown || self.remote_unknown || self.cards_unknown {
+            } else if self.coverage_unknown() {
                 "coverage unknown".into()
             } else {
                 "nobody linked".into()
             };
             parts.push(format!("{who}: {}", labels.join("; ")));
         }
-        parts.join("; ")
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     fn show_work(&self, out: &mut Vec<String>) {
@@ -478,11 +614,21 @@ impl NowBoard {
         if idle.is_empty() {
             return;
         }
-        let asked: std::collections::HashSet<_> = self
+        let mut asked: std::collections::HashSet<_> = self
             .asked
             .iter()
             .filter_map(|a| a.kept_by.as_deref().ok())
             .collect();
+        for row in self
+            .asked
+            .iter()
+            .flat_map(|a| &a.left)
+            .filter_map(|s| s.row.as_ref())
+        {
+            if let Some((card, _)) = row.id.split_once('#') {
+                asked.insert(card);
+            }
+        }
         idle.sort_by_key(|w| std::cmp::Reverse(w.updated_ago_ms));
         let mut shown = Vec::new();
         let mut extra = 0;
@@ -740,6 +886,34 @@ mod tests {
         assert_eq!(board.render(), None);
     }
 
+    #[test]
+    fn a_session_running_on_a_part_whose_wait_is_over_is_not_called_still_set() {
+        let mut step = Step {
+            number: 1,
+            text: "ship".into(),
+            by: vec!["session Boat".into(), "task look".into()],
+            row: Some(CardRow {
+                id: "trips/boat#ship".into(),
+                state: RowState::Recorded("in progress".into()),
+                evidence: None,
+                needs_notice: false,
+                wait: Some(RowWait::Over("a/tool#3 closed 1h ago".into())),
+            }),
+        };
+        assert_eq!(
+            step.detail(false, false).unwrap().trim(),
+            "#1 trips/boat#ship: in progress; what this waited for has happened: a/tool#3 closed \
+             1h ago. Running on it: session Boat. Check that it does what comes next; still set: \
+             task look"
+        );
+        step.by.clear();
+        let unread = step.detail(false, true).unwrap();
+        assert!(
+            unread.contains("1h ago. Coverage unknown: check that nobody is on it"),
+            "{unread}"
+        );
+    }
+
     fn named(id: &str, name: Option<&str>) -> Named {
         Named {
             id: id.into(),
@@ -973,6 +1147,7 @@ mod tests {
                     number: 1,
                     text: "private step".into(),
                     by: vec!["watch private-watch".into()],
+                    row: None,
                 }],
                 paused: false,
                 done: 0,

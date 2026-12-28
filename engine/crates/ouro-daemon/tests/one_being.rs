@@ -938,13 +938,14 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
     let line = "- Pat asked: \"book the boat, then tell Sam\"";
-    // Weeks on it is still there, with no date and no lapse, and only where Family reads.
+    // Weeks on it is still there for the requester, with no date and no lapse.
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
     let seen = board(OWNER_CHAT, "friend-owner");
     let whole =
         format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
     assert!(seen.contains(&whole), "{seen}");
+    assert!(!seen.contains("nobody linked"), "{seen}");
     assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
     assert!(!board("chat-sam", "friend-sam").contains(line));
 
@@ -964,6 +965,11 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         )),
         "{seen}"
     );
+    let full = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(
+        full.contains("1 done, nobody linked: #2 tell Sam;") && !full.contains("#1 book the boat"),
+        "{full}"
+    );
     let last = step(&id, "tell Sam").unwrap();
     assert_eq!(
         (&last["left"], &last["status"]),
@@ -972,6 +978,207 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
+}
+
+#[test]
+fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let card = |state: &str| {
+        write(
+            &root,
+            "desk/trips/boat/task.md",
+            &format!(
+                "---\nstatus: processing\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | book | - | - | {state} | receipt-42 |\n\
+                 | tell | book | - | pending | - |\n\
+                 | tell-crew | - | - | pending | - |\n\
+                 ## Other\n| missing | - | - | delivered | unrelated |\n"
+            ),
+        );
+    };
+    card("delivered");
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"book the boat and tell Sam", "keptBy":"trips/boat",
+        "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"}]});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    let mut watch = json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
+        "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
+    let generation = arc
+        .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+        .unwrap();
+    arc.put_record(
+        ouro_arc::KIND_JOB_MONITORS,
+        "crew",
+        &json!({
+            "job_id":"crew-job", "command":"wait", "cwd":"/", "wake_on":"exit",
+            "expires_at_ms":T1430 + 60 * MIN, "max_wakes":1, "done":false
+        }),
+    )
+    .unwrap();
+    let board = || {
+        clock.advance(1);
+        turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0])
+    };
+    let seen = board();
+    for expected in [
+        "trips/boat#book: delivered",
+        "receipt-42",
+        "check the result, then tick",
+        "trips/boat#tell: pending; nobody",
+        "0 done, nobody linked: #3 missing;",
+        "Check trips/boat#tell-crew",
+    ] {
+        assert!(seen.contains(expected), "missing {expected}: {seen}");
+    }
+    ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
+    let saved = arc
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "boat")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.body, ask);
+
+    // The next turn reads the card again. Only a prompt naming this exact row covers it.
+    card("merged");
+    let task = json!({"id":"sam", "title":"Call Sam", "prompt":"Check trips/boat#tell",
+        "schedule":"once", "status":"active", "enabled":true, "one_shot":true,
+        "next_run_ms": T1430 + MIN});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "sam", &task)
+        .unwrap();
+    let seen = board();
+    assert!(seen.contains("trips/boat#book: merged"), "{seen}");
+    assert!(!seen.contains("then tick"), "{seen}");
+    assert!(
+        seen.contains("trips/boat#tell: pending; task sam"),
+        "{seen}"
+    );
+    assert!(!seen.contains("trips/boat#tell: pending; nobody"), "{seen}");
+
+    // Pausing the card suppresses its idle warning, not the watch on this row.
+    write(
+        &root,
+        "desk/trips/boat/task.md",
+        "---\nstatus: paused\n---\n## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
+         |---|---|---|---|---|\n| tell | - | - | pending | - |\n",
+    );
+    watch["prompt"] = json!("Check trips/boat#tell");
+    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, "crew", generation, &watch)
+        .unwrap();
+    let seen = board();
+    assert!(
+        seen.lines()
+            .any(|line| line.contains("trips/boat#tell: pending") && line.contains("watch crew")),
+        "{seen}"
+    );
+    assert!(!seen.contains("- on trips/boat"), "{seen}");
+}
+
+/// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
+/// still had something set, so none was listed as having nobody (#4074).
+#[test]
+fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock);
+    let arc = d.arc_store().unwrap();
+    let parts = [
+        (
+            "fix",
+            "tell them once a/tool#2 is out; waits for a/tool#2 to be released",
+        ),
+        ("resume", "waits for 2026-12-01"),
+        ("answer", "waits for a/tool#3"),
+        ("ship", "merged; waits for a/tool#6 to be released"),
+        ("ask-sam", "waits for Sam's answer about a/tool#3"),
+    ];
+    let row =
+        |(id, evidence): &(&str, &str)| format!("| {id} | - | - | in progress | {evidence} |\n");
+    write(
+        &root,
+        "desk/trips/boat/task.md",
+        &format!(
+            "---\nstatus: processing\n---\n## Steps\n\n\
+             | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{}",
+            parts.iter().map(row).collect::<String>()
+        ),
+    );
+    let steps: Vec<_> = parts.iter().map(|(id, _)| json!({"step": id})).collect();
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"fix the boat tool", "keptBy":"trips/boat", "steps":steps});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    for (id, status) in [("fix", "active"), ("answer", "running"), ("ship", "active")] {
+        let task = json!({"id":format!("see-{id}"), "title":"Look again",
+            "prompt":format!("Check trips/boat#{id}"), "schedule":"once", "status":status,
+            "enabled":true, "one_shot":true, "next_run_ms": T1430 + 1440 * MIN});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("see-{id}"), &task)
+            .unwrap();
+    }
+    // What the hourly sweep last heard from GitHub.
+    let happened = |what: &str, ago: u64| json!({"Ok": {"what": what, "at_ms": T1430 - ago * MIN}});
+    let heard = json!({
+        "a/tool#2 to be released": happened("a/tool#2 was released in v3", 2 * 1440),
+        "a/tool#3 to close": happened("a/tool#3 closed", 60),
+        "a/tool#6 to be released": {"Ok": null},
+    });
+    write(&root, "state/waits.json", &heard.to_string());
+
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let part = |id: &str| {
+        let line = seen
+            .lines()
+            .find(|l| l.contains(&format!("trips/boat#{id}: ")));
+        line.unwrap_or_else(|| panic!("no {id}: {seen}"))
+            .to_string()
+    };
+    let over = "in progress; what this waited for has happened: ";
+    let fix = part("fix");
+    assert!(
+        fix.contains(&format!("{over}a/tool#2 was released in v3 2d ago")),
+        "{fix}"
+    );
+    assert!(fix.contains("; still set: task see-fix"), "{fix}");
+    let resume = part("resume");
+    assert!(
+        resume.contains(&format!("{over}2026-12-01 has begun")),
+        "{resume}"
+    );
+    let answer = part("answer");
+    assert!(
+        answer.contains(&format!("{over}a/tool#3 closed 1h ago")),
+        "{answer}"
+    );
+    // Its task is already at work, so the board doesn't ask for the same work again.
+    assert!(
+        answer.contains(". Running on it: task see-answer. Check"),
+        "{answer}"
+    );
+    assert!(!answer.contains("still set"), "{answer}");
+    // Merged, but the release that holds it isn't out.
+    let ship = part("ship");
+    assert!(!ship.contains("has happened"), "{ship}");
+    assert!(!ship.contains("not checked yet"), "{ship}");
+    assert!(
+        ship.contains("; waits for a/tool#6 to be released"),
+        "{ship}"
+    );
+    assert!(ship.contains("in progress; task see-ship"), "{ship}");
+    // Only the agent can judge this one.
+    let sam = part("ask-sam");
+    assert!(sam.contains("in progress; nobody linked"), "{sam}");
+    assert!(
+        sam.contains("; only you can tell whether its wait is over"),
+        "{sam}"
+    );
+    // It only shows.
+    let saved = arc.get_record(ouro_arc::KIND_OBLIGATIONS, "boat");
+    assert_eq!(saved.unwrap().unwrap().body, ask);
 }
 
 /// Finished work was closed as kept while the person had never heard. A close names the message that

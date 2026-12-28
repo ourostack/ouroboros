@@ -24,7 +24,7 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const REF: &str = r"(?:https://github\.com/)?(?:[\w-]+/)?[\w.-]*(?:#|/pull/|/issues/)\d+";
 
 #[allow(clippy::expect_used)] // Fixed patterns; the tests run them all.
-fn pattern(text: &str) -> Regex {
+pub(crate) fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a valid pattern")
 }
 
@@ -64,7 +64,7 @@ static ONE_REF: LazyLock<Regex> = LazyLock::new(|| {
 static CARD_REPO: LazyLock<Regex> =
     LazyLock::new(|| pattern(r#"(?:name: ['"]?|github\.com/)([\w-]+/[\w.-]+)"#));
 /// How a pull request or issue ended and when, `None` only for a confirmed open one.
-type Ended = Result<Option<(String, u64)>, String>;
+pub(crate) type Ended = Result<Option<(String, u64)>, String>;
 
 /// One note past what it waited for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,13 +321,7 @@ pub(crate) fn past(
                 };
                 match &found[full] {
                     // Retry a named reference next beat, but never count a failure as a match.
-                    Err(why)
-                        if ["no answer in", "error connecting", "HTTP 5", "rate limit"]
-                            .iter()
-                            .any(|passing| why.contains(passing)) =>
-                    {
-                        last = None;
-                    }
+                    Err(why) if passing(why) => last = None,
                     Err(why) => {
                         says(format!("waits on {full}, which can't be read: {why}"), None);
                         last = None;
@@ -403,6 +397,13 @@ fn drop_line(root: &Path, file: &Path, line: &str, why: &str, now_ms: u64) -> st
     Ok(())
 }
 
+/// Whether GitHub may well answer the next time it is asked.
+pub(crate) fn passing(why: &str) -> bool {
+    ["no answer in", "error connecting", "HTTP 5", "rate limit"]
+        .iter()
+        .any(|passing| why.contains(passing))
+}
+
 /// Read through the `gh` this machine is signed in to.
 pub(crate) fn on_github(path: &str) -> Result<String, String> {
     let mut gh = std::process::Command::new("gh");
@@ -417,7 +418,7 @@ pub(crate) fn on_github(path: &str) -> Result<String, String> {
     )
 }
 
-fn ended(full: &str, get: impl Fn(&str) -> Result<String, String>) -> Ended {
+pub(crate) fn ended(full: &str, get: impl Fn(&str) -> Result<String, String>) -> Ended {
     let (repo, number) = full.split_once('#').ok_or("missing issue number")?;
     let said = get(&format!("repos/{repo}/issues/{number}"))?;
     let issue: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
