@@ -1,0 +1,1 @@
+When a restart cuts off a turn in Telegram, Teams or another chat outside iMessage, and something else writes in that chat before the turn goes on, its reply now reaches the person. It used to count as already answered, so neither the person nor the agent's record of the conversation got it.
