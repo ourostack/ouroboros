@@ -1,0 +1,1 @@
+On macOS and Linux, stopping an `ouro-v2` shell call now reaches workers that moved into another process group, including a nested `timeout` run by its full path. If a worker still holds output open after cleanup, the call reports the failure instead of waiting for the worker to exit.
