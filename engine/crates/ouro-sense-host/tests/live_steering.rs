@@ -222,7 +222,10 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert!(rig.host.wait_idle(T));
     // The model saw the guidance, framed like the person's own message, in its next step;
     // the booking it had planned never ran.
-    let heard = "[message m8, replying to a message: \"the 7pm slot\" (message m7), \
+    let heard = "[This message's reply_to is not the one this turn opened with (in turn_context). \
+                 If both still wait on you, answer each with its own send_message to its own \
+                 reply_to, and keep each topic out of the other.]\n\
+                 [message m8, replying to a message: \"the 7pm slot\" (message m7), \
                  reply_to: {\"conversation_id\":\"c1\",\"in_reply_to\":\"m8\",\"sense\":\"chat\"}]\n\
                  just compare prices, don't book";
     assert_eq!(model.call_count(), 2);
@@ -239,13 +242,15 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
 }
 
 /// The turn's own `reply_to` leads to where it opened, so a message that joins it from somewhere
-/// else in the chat brings its own.
+/// else in the chat brings its own, and says that both want an answer.
 #[test]
 fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
     for (opened, joins) in [
         (None, Some("t1")),
         (Some("t1"), None),
         (Some("t1"), Some("t2")),
+        (None, None),
+        (Some("t1"), Some("t1")),
     ] {
         let gate = Arc::new(Gate::default());
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -283,11 +288,51 @@ fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
             address["in_reply_to"] = json!("m2");
         }
         assert_eq!(read.len(), 1, "{read:?}");
-        assert!(read[0].starts_with("[message m2"), "{read:?}");
+        let apart = opened != joins;
+        let first = ["[message m2", "[This message's reply_to is not the one"][usize::from(apart)];
+        assert!(read[0].starts_with(first), "{read:?}");
+        assert!(read[0].contains("[message m2"), "{read:?}");
         let said = format!(", reply_to: {address}]\nabout this");
         assert!(read[0].ends_with(&said), "{read:?}");
         client.shutdown();
     }
+}
+
+/// A burst written in two places is answered in the main chat, so that is what a message that
+/// joins its turn is held against.
+#[test]
+fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
+    let gate = Arc::new(Gate::default());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (g, h) = (gate.clone(), heard.clone());
+    let runner = Scripted::new(move |req, _| {
+        g.pass();
+        *h.lock().unwrap() = req.cancel.take_steering();
+        TurnReply::Silent
+    });
+    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let (client, _rec) = connected(&rig, typing_caps());
+    let written = |id: &str, thread: Option<&str>| {
+        let mut p = dm(id, "hm");
+        p.transport_meta = json!({"message_id": id});
+        if let Some(root) = thread {
+            p.transport_meta["reply_to"] = json!({"message_id": root});
+        }
+        client.send_inbound(&p).unwrap();
+    };
+    written("m1", Some("t1"));
+    written("m2", None);
+    gate.wait_reached(1);
+    written("m3", Some("t1"));
+    written("m4", None);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let heard = heard.lock().unwrap();
+    let noted: Vec<_> = (heard.iter())
+        .map(|text| text.starts_with("[This message's reply_to is not the one"))
+        .collect();
+    assert_eq!(noted, [true, false], "{heard:?}");
+    client.shutdown();
 }
 
 #[test]
@@ -1572,6 +1617,10 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
     // Each message is headed once, and where two were written apart, each says its own address.
     for ((burst, _), asked) in turns.iter().zip(asked.lock().unwrap().iter()) {
         let apart = burst.iter().any(|(_, thread)| *thread != burst[0].1);
+        let note = "\n[These messages have different reply_to addresses. ";
+        assert_eq!(asked.contains(note), apart, "{asked}");
+        let words = ouro_sense_host::host::split_headings(asked).1;
+        assert_eq!(words, vec!["hm"; burst.len()].join("\n"), "{asked}");
         for (id, thread) in burst.iter().filter(|(_, thread)| thread.is_some()) {
             let heading = format!("[message {id}, replying to message {}", thread.unwrap());
             assert_eq!(asked.matches(&heading).count(), 1, "{asked}");
