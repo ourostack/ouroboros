@@ -1,0 +1,98 @@
+name: Probe 4394 Git replay compatibility
+on:
+  push:
+    branches: [probe/4394-replay-compat]
+permissions: {}
+jobs:
+  replay:
+    runs-on: macos-latest
+    # 2026-12-28, guide author: cap this one-off pair of unoptimized Git builds; duration is an estimate.
+    timeout-minutes: 10
+    steps:
+      - name: Build the two upstream Git versions only
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          build() {
+            git clone -q --depth=1 --branch "v$1" https://github.com/git/git.git "$1"
+            test "$(git -C "$1" rev-parse HEAD)" = "$2"
+            make -s -C "$1" -j"$(sysctl -n hw.ncpu)" git CFLAGS=-O0 NO_RUST=1 NO_OPENSSL=1 NO_CURL=1 NO_ICONV=1 NO_GETTEXT=1
+            "$1/git" --version
+          }
+          build 2.54.0 94f057755b7941b321fd11fec1b2e3ca5313a4e0
+          build 2.56.1 03b41523c576f26ad34085378717a0c1b287470f
+      - name: Compare print-only replay on synthetic histories
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git init -q -b main example
+          cd example
+          git config user.name Example
+          git config user.email example@example.invalid
+          echo base > prefs
+          git add prefs && git commit -qm base
+          git branch conflict
+          git switch -qc feature
+          echo first > app
+          git add app && git commit -qm first
+          echo second >> app && git commit -qam second
+          git switch -q main
+          echo shared > prefs && git commit -qam shared
+          git switch -q conflict
+          echo different > prefs && git commit -qam different
+          git switch -qc merged feature
+          git merge -q --no-edit main
+          git switch -q feature
+          git clone -q --depth=1 --no-single-branch "file://$PWD" ../shallow
+
+          eligible() {
+            local shallow merges
+            shallow=$("$g" rev-parse --is-shallow-repository) || return 1
+            test "$shallow" = false || return 1
+            "$g" merge-base "$1" HEAD >/dev/null || return 1
+            merges=$("$g" rev-list --count --merges "$1..HEAD") || return 1
+            test "$merges" = 0
+          }
+          replay() {
+            "$g" replay --ref-action=print "$@" --onto=main main..HEAD
+          }
+          git show-ref > ../initial
+          for version in 2.54.0 2.56.1; do
+            g="$RUNNER_TEMP/$version/git"
+            git switch -q feature
+            eligible main
+            if eligible missing 2>/dev/null; then exit 1; fi
+            if (cd ../shallow && eligible origin/main); then exit 1; fi
+            expected=$("$g" merge-tree --write-tree main HEAD)
+            line=$(replay)
+            read -r action ref new old <<< "$line"
+            test "$action $ref $old" = "update refs/heads/feature $(git rev-parse HEAD)"
+            test "$("$g" rev-parse "$new^{tree}")" = "$expected"
+            echo "$version: plain replay matches merged tree $expected; missing and shallow ranges excluded"
+            if test "$version" = 2.56.1; then
+              linear=$(replay --linearize)
+              read -r action ref new old <<< "$linear"
+              test "$("$g" rev-parse "$new^{tree}")" = "$expected"
+              echo "$version: linearized replay matches the same tree"
+            fi
+            git switch -q conflict
+            eligible main
+            status=0
+            replay || status=$?
+            test "$status" = 1
+            git switch -q merged
+            if eligible main; then exit 1; fi
+            echo "$version: conflicting chain exits 1; merge range excluded from plain replay"
+            if test "$version" = 2.56.1; then
+              linear=$(replay --linearize)
+              read -r action ref new old <<< "$linear"
+              test "$("$g" rev-parse "$new^{tree}")" = "$expected"
+              echo "$version: linearized replay on the merge range matches the same tree"
+            fi
+            git show-ref > ../after
+            cmp ../initial ../after
+            git diff --exit-code HEAD
+            echo "$version: original branch refs and files unchanged"
+          done
