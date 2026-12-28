@@ -179,7 +179,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { version: before, ref: 3b4d49146860e6041316ecf3ee57626954247610 } # v2-2.0.24
+          - { version: before, ref: 76aacda362c39abeb48050662979fc8d1662aca0 } # v2-2.0.29
           - { version: now }
     env:
       CARGO_INCREMENTAL: "0"
@@ -198,6 +198,7 @@ jobs:
       - name: Check lookup order, missing access and below-Family replies with stand-ins
         working-directory: subject/engine
         run: |
+          echo "Engine: \`$(git rev-parse HEAD)\`" | tee -a "$GITHUB_STEP_SUMMARY"
           cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/"{shared_lookup.rs,moments} crates/ouro-daemon/examples/
           rustup show active-toolchain || rustup toolchain install
           cargo test --locked -p ouro-daemon --example shared_lookup
