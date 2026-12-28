@@ -634,6 +634,36 @@ fn a_message_given_up_in_an_outage_is_answered_at_the_next_connect_on_the_same_b
     }
 }
 
+/// A laptop asleep in the outage: the replay has tries left, but is too old to go on with.
+#[test]
+fn a_replay_its_sense_left_for_an_hour_in_an_outage_is_answered_when_it_returns() {
+    let down = Arc::new(Mutex::new(true));
+    let d2 = down.clone();
+    let (runner, seen) = model(move |_| match *d2.lock().unwrap() {
+        true => unreachable_model(),
+        false => TurnReply::Text("Back now: yes.".into()),
+    });
+    let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 2);
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+    send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
+    client.shutdown();
+    d.clock.advance(HOUR);
+    // Given up as too old, the message gets a replay of its own, which fails once.
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 1);
+    client.shutdown();
+    d.clock.advance(HOUR);
+
+    *down.lock().unwrap() = false;
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
 #[test]
 fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again() {
     let down = Arc::new(Mutex::new(true));

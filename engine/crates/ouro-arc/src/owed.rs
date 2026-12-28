@@ -311,10 +311,11 @@ impl ArcStore {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
     }
 
-    /// Records that an outage, and nothing else, ended the turn `replay_key` after its last try,
-    /// so [`Self::reopen_after_outage`] may run it again.
-    pub fn note_outage(&self, replay_key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&outage_flag(replay_key), true, now_ms)
+    /// Records whether an outage is what stops the turn `replay_key`, before its try is given up:
+    /// however the turn then ends without an answer, a crash or a long absence included,
+    /// [`Self::reopen_after_outage`] may run it again.
+    pub fn note_outage(&self, replay_key: &str, outage: bool, now_ms: u64) -> Result<()> {
+        self.set_flag(&outage_flag(replay_key), outage, now_ms)
     }
 
     /// Puts the turn `replay_key` back to `pending` with all its tries, as if it arrived now, if
@@ -438,13 +439,17 @@ mod tests {
         };
         assert_eq!(give_up(), TurnStatus::Abandoned);
         assert_eq!(store.reopen_after_outage(key, 3_000).unwrap(), None);
-        store.note_outage(key, 3_000).unwrap();
+        store.note_outage(key, true, 3_000).unwrap();
         assert_eq!(store.reopen_after_outage(key, 3_000).unwrap(), Some(1));
         assert_eq!(store.reopen_after_outage(key, 3_000).unwrap(), None);
         // It has its tries again, and another ending is final.
         assert_eq!(give_up(), TurnStatus::Abandoned);
         assert_eq!(store.turn_attempt(key).unwrap().unwrap().attempts, 2);
         assert_eq!(store.reopen_after_outage(key, 4_000).unwrap(), None);
+        // What stopped it last counts.
+        store.note_outage(key, true, 5_000).unwrap();
+        store.note_outage(key, false, 5_000).unwrap();
+        assert_eq!(store.reopen_after_outage(key, 5_000).unwrap(), None);
     }
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them

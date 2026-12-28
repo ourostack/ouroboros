@@ -305,10 +305,20 @@ impl Host {
             .set_flag(&self.failed_here_flag(inbound_key), true, self.now());
     }
 
+    /// Records, for a turn that answers owed messages, whether what stops it passes on its own
+    /// (an outage, or its sense being away), so the next connect tries it again.
+    pub(super) fn note_outage(&self, key: &str, outage: bool) {
+        if is_owed_replay(key)
+            && let Err(e) = self.inner.store.note_outage(key, outage, self.now())
+        {
+            self.alert("owed_replay_failed", key, &e.to_string());
+        }
+    }
+
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
     /// owed message with the earlier ones as context, unless this build already tried that
-    /// chat and something other than an outage ended the try. Returns how many it queued. Held while the agent or the sense is paused; a resume
-    /// calls it again.
+    /// chat and something other than an outage ended the try. Returns how many it queued. Held
+    /// while the agent or the sense is paused; a resume calls it again.
     pub fn replay_owed(&self, sense_id: &str) -> usize {
         if !self.is_connected(sense_id) {
             return 0;
@@ -364,6 +374,10 @@ impl Host {
                 "{OWED_REPLAY_PREFIX}{}:{}",
                 self.inner.config.build, newest.inbound_key
             );
+            // Its last try is still being put away: `start` would drop it. The next connect tries.
+            if lock(&self.inner.active_keys).contains(&key) {
+                continue;
+            }
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
