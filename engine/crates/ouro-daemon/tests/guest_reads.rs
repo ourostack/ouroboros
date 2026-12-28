@@ -35,7 +35,10 @@ impl ToolExecutor for SendMoney {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let takes = json!({"type": "object"});
         let tool = ToolDescriptor::new("send_money", "Send money.", takes);
-        vec![tool.with_effect(Effect::Consequential, true)]
+        vec![
+            tool.with_effect(Effect::Consequential, true)
+                .needing(Trust::Family),
+        ]
     }
 
     fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -120,6 +123,15 @@ fn world() -> World {
 }
 
 impl World {
+    /// The tools a turn at `trust` is shown.
+    fn offered(&self, trust: Trust) -> Vec<ToolDescriptor> {
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "hello");
+        turn.trust = trust;
+        let offered = Offered::default();
+        self.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    }
+
     /// What `tool` answers in a turn of `session` at `trust`, and whether it was an error.
     fn call(&self, session: &str, trust: Trust, tool: &str, input: Value) -> (String, bool) {
         let mut turn = TurnRequest::new(session, &format!("/tool {tool} {input}"));
@@ -214,11 +226,8 @@ impl ModelExecutor for Offered {
 #[test]
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
-    let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
-        .unwrap();
-    let mut tools = offered.0.into_inner().unwrap();
+    // Every tool there is: a guest's turn could call one it isn't shown.
+    let mut tools = w.offered(Trust::Family);
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, BTreeSet::new());
@@ -237,6 +246,55 @@ fn a_guest_turn_answers_from_its_own_chat() {
     }
     assert!(asked > 100, "only {asked} questions");
     assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_turn_is_shown_only_tools_that_can_answer_it() {
+    use std::io::Write;
+
+    let w = world();
+    let all = w.offered(Trust::Family);
+    let visible = |tools: &[ToolDescriptor], name: &str| tools.iter().any(|t| t.name == name);
+    assert!(visible(&all, "peek_session"));
+    assert!(visible(&all, "voice_call"));
+    // What a tool says when no turn at this trust may use it.
+    let refusals = ["needs Family trust", "a guest's turn can't use it"];
+    for trust in [Trust::Friend, Trust::Own] {
+        let shown = w.offered(trust);
+        assert!(visible(&shown, "family_request"));
+        assert!(!visible(&shown, "peek_session"));
+        assert!(!visible(&shown, "voice_call"));
+        for tool in all.iter().filter(|tool| !tool.confirm) {
+            let (said, _) = w.call(
+                &format!("ask:{}", trust.as_str()),
+                trust,
+                &tool.name,
+                json!({}),
+            );
+            let refused = refusals.iter().any(|r| said.contains(r));
+            let is_shown = shown.iter().any(|t| t.name == tool.name);
+            assert_eq!(is_shown, !refused, "{} at {trust:?}: {said}", tool.name);
+        }
+        // The owner may approve this one, so a Friend can still ask for it.
+        assert!(visible(&shown, "send_money"));
+        writeln!(
+            std::io::stdout().lock(),
+            "Synthetic {trust:?}: family_request={}, peek_session={}, voice_call={}, send_money (approval)={}",
+            visible(&shown, "family_request"),
+            visible(&shown, "peek_session"),
+            visible(&shown, "voice_call"),
+            visible(&shown, "send_money")
+        )
+        .unwrap();
+    }
+    let acquaintance = w.offered(Trust::Acquaintance);
+    assert!(visible(&acquaintance, "read_file"));
+    assert!(!visible(&acquaintance, "send_money"));
+    assert!(!visible(&acquaintance, "peek_session"));
+    // The public prefix is shared. Only a Friend can ask for approval.
+    let mut friend = w.offered(Trust::Friend);
+    friend.retain(|tool| tool.name != "send_money");
+    assert_eq!(acquaintance, friend);
 }
 
 #[test]
@@ -730,6 +788,28 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let helped = |r: &ModelRequest| !format!("{:?}", r.messages).contains("Pay for");
     assert!(model.requests().iter().any(helped), "{heard}");
     assert!(!heard.contains(PRIVATE), "{heard}");
+    let requests = model.requests();
+    for request in &requests {
+        assert!(!request.tools.iter().any(|t| t.name == "peek_session"));
+    }
+    let receipt = requests
+        .iter()
+        .flat_map(|req| &req.messages)
+        .flat_map(|msg| &msg.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } if tool_use_id == "ask" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    let receipt: Value = serde_json::from_str(receipt).unwrap();
+    let tools = receipt["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|name| name == "read_file"));
+    assert!(!tools.iter().any(|name| name == "peek_session"));
 }
 
 #[test]
