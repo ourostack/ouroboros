@@ -216,14 +216,23 @@ const NEWEST_META: &str = "newest_message_id";
 /// The key that marks a burst not all written in one place: its messages answer different ones.
 const APART_META: &str = "written_apart";
 
-/// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
-/// what the person wrote.
+/// How the note that an answer may not have arrived starts.
+const LOST_REPLY: &str = "[Ouro: your earlier reply here may not have fully arrived";
+
+/// The message ids in the headings (`Host::heading`) of a turn's text, and what the person wrote:
+/// its other lines, without the host's notes on when it was sent and on a reply that was lost.
 pub fn split_headings(text: &str) -> (Vec<String>, String) {
     let heading = |line: &&str| {
         line.ends_with(']')
-            && ["[message ", "[edited", "[replying to "]
-                .iter()
-                .any(|start| line.starts_with(start))
+            && [
+                "[message ",
+                "[edited",
+                "[replying to ",
+                "[Sent ",
+                LOST_REPLY,
+            ]
+            .iter()
+            .any(|start| line.starts_with(start))
     };
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
@@ -5484,7 +5493,7 @@ impl Host {
             "If it still matters, say it again."
         };
         let note = format!(
-            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
+            "{LOST_REPLY} ({reason}). They may have \
              seen part of it or none. It began: \"{start}\". {next}]"
         );
         lock(&self.inner.undelivered)

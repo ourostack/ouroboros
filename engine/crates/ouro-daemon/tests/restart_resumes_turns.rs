@@ -856,7 +856,9 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> + use<> {
     let heard = root.join("heard.jsonl");
     move || {
         let heard = std::fs::read_to_string(&heard).unwrap_or_default();
-        let heard = heard.lines().map(|line| {
+        // The server may be halfway through writing the last line.
+        let whole = heard.rfind('\n').map_or("", |end| &heard[..end]);
+        let heard = whole.lines().map(|line| {
             let event: Value = serde_json::from_str(line).unwrap();
             let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
             (part("from"), part("messageId"), part("text"))
