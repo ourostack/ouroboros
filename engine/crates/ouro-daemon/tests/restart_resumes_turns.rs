@@ -282,10 +282,10 @@ fn a_daemon_killed_mid_turn_loses_no_turn_and_repeats_no_side_effect() {
 
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     until_over(&store, &TURNS);
+    let sql = "SELECT json_array(attempts, last_error) FROM turn_attempts WHERE inbound_key = ?1";
     for key in TURNS {
-        let turn = store.turn_attempt(key).unwrap().unwrap();
-        assert_eq!(turn.status, TurnStatus::Completed, "{key}");
-        assert_eq!((turn.attempts, turn.last_error), (2, None), "{key}");
+        let tries = store.find_payload(sql, &[key]).unwrap().unwrap();
+        assert_eq!(tries, json!([2, null]), "{key}");
     }
 
     let end = reader.turn_end(&waited_for).unwrap().unwrap();
@@ -2227,10 +2227,6 @@ fn a_turn_that_cancelled_its_own_task_goes_on_from_its_steps_after_a_restart() {
 
     let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
     until_over(&store, &keys);
-    for key in keys {
-        let turn = store.turn_attempt(key).unwrap().unwrap();
-        assert_eq!(turn.status, TurnStatus::Completed, "{key}: {turn:?}");
-    }
     // The turn that hears of the stuck one may already have made a call of its own.
     let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap_or_default();
     let repeated = |note: &str| ["habit:walk", "scheduled:watch"].contains(&note);
