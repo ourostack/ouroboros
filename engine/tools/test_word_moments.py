@@ -1,0 +1,47 @@
+"""Offline checks for the trial input. The model never gets the scoring rows."""
+
+import unittest
+
+from test_words import CASES, WORDS
+from word_moments import prepare, variant
+
+
+class WordMoments(unittest.TestCase):
+    def test_inputs_exclude_the_grading_rules_and_facts_to_look_up(self):
+        wake = (WORDS / "wake.inc").read_text()
+        packet = prepare("before", "all", wake, wake)
+        self.assertEqual({s["number"] for s in packet["scenes"]}, set(range(1, 19)))
+        for scene in packet["scenes"]:
+            self.assertNotIn(scene["rubric"], str(scene["turns"]))
+        absence = next(s for s in packet["scenes"] if s["number"] == 7)
+        self.assertNotIn("proof.pdf", str(absence["turns"]))
+        self.assertIn("proof.pdf", str(absence["sources"]))
+        self.assertEqual(len({s["id"] for s in packet["scenes"]}), len(packet["scenes"]))
+
+    def test_removal_uses_one_real_line_not_every_line_with_the_label(self):
+        old = 'concat!(\n/* lookup */ "Look. ",\n/* lookup */ "Check.",\n)'
+        new = old.replace("Check.", "Verify.")
+        self.assertEqual(variant("before", old, new), "Look. Check.")
+        self.assertEqual(variant("combined", old, new), "Look. Verify.")
+        self.assertEqual(variant("remove:3", old, new), "Look. ")
+        for arm in ["remove:0", "remove:4", "remove:99", "remove:lookup", "after"]:
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                variant(arm, old, new)
+
+    def test_target_selection_is_exact_and_rejects_unknown_numbers(self):
+        wake = (WORDS / "wake.inc").read_text()
+        packet = prepare("before", "1,7", wake, wake)
+        self.assertEqual({s["number"] for s in packet["scenes"]}, {1, 7})
+        for invalid in ["", "0", "1,1", "19", "1,", "1-18"]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                prepare("before", invalid, wake, wake)
+
+    def test_all_numbered_cases_have_observable_positive_and_negative_controls(self):
+        wake = (WORDS / "wake.inc").read_text()
+        packet = prepare("before", "all", wake, wake)
+        by_id = {case["id"]: case for case in CASES if "issue" in case}
+        for scene in packet["scenes"]:
+            self.assertEqual(scene["rubric"], by_id[scene["case"]]["pass"])
+            self.assertEqual(len(scene["control"]), len(scene["turns"]))
+            self.assertTrue(scene["turns"])
+            self.assertTrue(scene["negative"])

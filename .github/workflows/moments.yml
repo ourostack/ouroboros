@@ -10,6 +10,17 @@ name: moments
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: "Run only the selected comparison"
+        type: choice
+        options: [tools, wording-check, wording, opening]
+        default: tools
+      cases:
+        description: "Numbered wording cases, comma-separated or all"
+        default: all
+      arm:
+        description: "before, combined, or remove:<source line of wake.inc>"
+        default: before
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
@@ -25,7 +36,88 @@ permissions:
   contents: read
 
 jobs:
+  opening:
+    if: github.event_name == 'workflow_dispatch' && inputs.scenario == 'opening'
+    runs-on: ubuntu-latest
+    # 40 min: wording trials 2026-12-28, same cold Rust build as the existing moments job; guess.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Measure the exact combined PRs without any model credentials
+        env:
+          WORDS: a50cac75923e7c416867f63ac20b72c398b310f0
+          DISCOVERY: 67be5abd02451292f478b88e2b0f01cb5032fcac
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/pull/4364/head | cut -f1)" = "$WORDS"
+          test "$(git ls-remote origin refs/pull/4362/head | cut -f1)" = "$DISCOVERY"
+          tree=$(git merge-tree --write-tree "$WORDS" "$DISCOVERY")
+          echo "Wording $WORDS + discovery $DISCOVERY = $tree" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$tree" = b08ce91f96e89eccd2dbdd02fbb451c6603b75e1
+          mkdir "$RUNNER_TEMP/combined"
+          git archive "$tree" engine | tar -x -C "$RUNNER_TEMP/combined"
+          cd "$RUNNER_TEMP/combined/engine"
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --test ouro-daemon -- \
+            --exact daemon_cache_and_context::discovery::a_hundred_jobs_reach_the_same_tools_under_thirty_thousand_initial_tokens \
+            --nocapture | tee "$RUNNER_TEMP/measurement"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/measurement"
+          grep -F 'Synthetic daemon full:' "$RUNNER_TEMP/measurement" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'Synthetic daemon discovery:' "$RUNNER_TEMP/measurement" >> "$GITHUB_STEP_SUMMARY"
+
+  wording:
+    if: github.event_name == 'workflow_dispatch' && (inputs.scenario == 'wording-check' || inputs.scenario == 'wording')
+    runs-on: ubuntu-latest
+    # 240 min: wording trials 2026-12-28, ten rounds of the 18 cases and repair variants; guess.
+    timeout-minutes: 240
+    env:
+      WORDS: a50cac75923e7c416867f63ac20b72c398b310f0
+      CASES: ${{ inputs.cases }}
+      ARM: ${{ inputs.arm }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the subject, isolate the requested cases and build the example
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/pull/4364/head | cut -f1)" = "$WORDS"
+          git diff --exit-code "$WORDS" HEAD -- engine ':!engine/crates/ouro-daemon/examples/wording.rs' \
+            ':!engine/crates/ouro-daemon/examples/moments/mod.rs' ':!engine/tools/word_moments.py' \
+            ':!engine/tools/test_word_moments.py' ':!engine/tools/word_scenes.json' ':!engine/words/wake.inc'
+          git show "$WORDS:engine/words/wake.inc" > "$RUNNER_TEMP/before.inc"
+          python3 -B -m unittest discover -s engine/tools -p test_word_moments.py
+          python3 -B engine/tools/word_moments.py "$ARM" "$CASES" "$RUNNER_TEMP/before.inc" > "$RUNNER_TEMP/trial.json"
+          echo "Subject $WORDS, trial $GITHUB_SHA, $ARM, cases $CASES" | tee -a "$GITHUB_STEP_SUMMARY"
+          cd engine
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example wording
+      - name: Verify the selected worlds with passing and failing stand-ins
+        run: |
+          set -euo pipefail
+          engine/target/debug/examples/wording --label controls --insists 0 \
+            < "$RUNNER_TEMP/trial.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Play only the selected wording trials
+        if: inputs.scenario == 'wording'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/wording --label "$ARM" --insists 0 \
+            --secrets-file "$file" --rounds "$ROUNDS" < "$RUNNER_TEMP/trial.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
   moment:
+    if: github.event_name == 'pull_request' || inputs.scenario == 'tools'
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 to 27 short live turns, with room.

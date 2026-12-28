@@ -126,6 +126,18 @@ impl Table {
         self.targets.is_empty()
     }
 
+    /// The wording trial compares a single configured model across arms.
+    #[allow(dead_code)]
+    pub fn one_subject(&mut self) -> Result<(), String> {
+        let subject = self
+            .targets
+            .iter()
+            .find(|t| t.provider == "github-copilot")
+            .ok_or("no configured Copilot subject for this comparison")?;
+        self.targets = vec![subject.clone()];
+        Ok(())
+    }
+
     /// Something a stand-in should have done and didn't.
     pub fn wrong(&mut self, what: String) {
         self.failures.push(what);
