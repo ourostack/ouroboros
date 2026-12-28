@@ -1539,18 +1539,27 @@ describe("coding tool contracts", () => {
     expect(missingInput).toContain("input is required")
   })
 
-  it("offers coding input to a friend, but only delivers the starting caller's authorized answer", async () => {
+  it("keeps a worker's replies within the sender's permissions, even when the menu offers coding input", async () => {
     const { selectToolsForChannel } = await import("../../../repertoire/tools")
     const channel = getChannelCapabilities("bluebubbles")
     const caller = (trustLevel: "family" | "friend") => ({
       friend: {
-        id: "speaker", name: "Sam", trustLevel, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {},
+        id: "speaker", name: "Sam", trustLevel, externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0,
         createdAt: "2026-03-08T00:00:00.000Z", updatedAt: "2026-03-08T00:00:00.000Z", schemaVersion: 1 as const,
       },
       channel,
     })
-    const toolSelection = selectToolsForChannel(channel, undefined, caller("friend"))
-    expect(toolSelection.ordinary.some((def) => def.tool.function.name === "coding_send_input")).toBe(true)
+    const owner = { context: caller("family"), toolSelection: selectToolsForChannel(channel, undefined, caller("family")) }
+    const guest = { context: caller("friend"), toolSelection: selectToolsForChannel(channel, undefined, caller("friend")) }
+    const relationshipAuthorization = {
+      relayed: true, authorizedContextScopes: [], advertisedToolNames: ["coding_spawn", "coding_send_input"],
+      authorizeTool: () => ({ allowed: true as const, receiptId: "test" }),
+    }
+    const relay = {
+      context: caller("family"), agentName: "test", agentRoot: "/test.ouro", relationshipAuthorization,
+      toolSelection: selectToolsForChannel(channel, undefined, caller("family"), undefined, undefined, undefined, { relationshipAuthorization }),
+    }
+    expect(relay.toolSelection.ordinary.some((def) => def.tool.function.name === "coding_send_input")).toBe(true)
     const session = { id: "worker", name: "coding-review", status: "waitingForInput" as const }
     const requestAction = vi.fn().mockResolvedValue({ ok: true })
     let launchCommand = ""
@@ -1566,25 +1575,29 @@ describe("coding tool contracts", () => {
     })
     const router = new CodingSessionRouter({ preferredBackend: "workbench", createManager: () => workbench })
     vi.mocked(getCodingSessionManager).mockReturnValue(router)
-    const answer = (context: ReturnType<typeof caller>, sessionId = "worker") => execTool("coding_send_input", { sessionId, input: "continue" }, { context, toolSelection })
+    const answer = (turn: typeof owner, sessionId = "worker") => execTool("coding_send_input", { sessionId, input: "continue" }, turn)
     const task = { runner: "claude", workdir: "/repo", prompt: "Review", taskRef: "review" } as const
-    const started = await execTool("coding_spawn", task, { context: caller("family"), toolSelection })
+    const started = await execTool("coding_spawn", task, owner)
     expect(JSON.parse(started)).toMatchObject({ id: "worker", status: "waiting_input" })
-    expect(JSON.parse(await answer(caller("friend"), "restored"))).toMatchObject({ ok: false, code: "input-not-allowed" })
-    expect(JSON.parse(await answer(caller("friend")))).toMatchObject({ ok: false, code: "input-not-allowed" })
+    // With a guest menu the dispatcher refuses the call before it reaches the worker.
+    expect(await answer(guest)).toMatch(/unknown-tool|input-not-allowed/)
+    expect(JSON.parse(await answer(relay, "restored"))).toMatchObject({ ok: false, code: "input-not-allowed" })
+    expect(JSON.parse(await answer(relay))).toMatchObject({ ok: false, code: "input-not-allowed" })
     expect(requestAction).not.toHaveBeenCalled()
-    expect(JSON.parse(await answer(caller("family"))).ok).toBe(true)
-    await router.spawnSession({ ...task, turn: JSON.stringify({ id: "speaker", trust: "friend", rung: "friend", replay: false }) })
+    expect(JSON.parse(await answer(owner)).ok).toBe(true)
+    await router.spawnSession({ ...task, turn: JSON.stringify({
+      id: "speaker", trust: "friend", rung: "friend", replay: false, relayed: true, tools: ["coding_spawn", "coding_send_input"],
+    }) })
     expect(JSON.parse(await execTool("coding_send_input", { sessionId: "worker", input: "go" }))).toMatchObject({ ok: false, code: "input-not-allowed" })
-    expect(JSON.parse(await answer(caller("friend"))).ok).toBe(true)
+    expect(JSON.parse(await answer(relay)).ok).toBe(true)
     expect(requestAction).toHaveBeenCalledTimes(2)
     expect(requestAction).toHaveBeenLastCalledWith(expect.objectContaining({ entry: "worker", text: "continue" }))
 
-    // A launcher without OURO_TURN gives the worker full access. Once it carries the friend's turn, they can answer.
-    const friendStarted = await execTool("coding_spawn", { ...task, taskRef: "another review" }, { context: caller("friend"), toolSelection })
-    expect(JSON.parse(friendStarted)).toMatchObject({ id: "worker", status: "waiting_input" })
+    // A launcher without OURO_TURN gives the worker full access. A relay may answer only its own restricted worker.
+    const relayStarted = await execTool("coding_spawn", { ...task, taskRef: "another review" }, relay)
+    expect(JSON.parse(relayStarted)).toMatchObject({ id: "worker", status: "waiting_input" })
     const bound = launchCommand.includes("OURO_TURN")
-    expect(JSON.parse(await answer(caller("friend"))).ok).toBe(bound)
+    expect(JSON.parse(await answer(relay)).ok).toBe(bound)
     expect(requestAction).toHaveBeenCalledTimes(bound ? 3 : 2)
     router.shutdown()
   })
