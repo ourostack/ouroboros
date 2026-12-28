@@ -185,6 +185,95 @@ fn the_turns_token_stops_a_foreground_command_through_every_tool_set() {
     }
 }
 
+/// Runs `command` in the shell while `held`, on its own thread, does what the test says to it.
+fn with_a_hand_on(
+    shell: &ShellTools,
+    input: Value,
+    held: impl FnOnce(&CancelToken) + Send,
+) -> Value {
+    let turn = CancelToken::new();
+    std::thread::scope(|scope| {
+        let hand = scope.spawn(|| held(&turn));
+        let call = turn.in_call();
+        let out = shell.execute_cancellable(&shell_call(input), &ctx(), &turn);
+        drop(call);
+        hand.join().unwrap();
+        body(&out)
+    })
+}
+
+#[test]
+fn a_command_they_paused_stands_still_and_carries_on_where_it_was() {
+    paused_and_carried_on("for i in 1 2 3 4 5 6; do printf x >> out/ticks; sleep 0.2; done");
+}
+
+/// The `timeout` that comes with Ouro doesn't count the time it stood still.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_timeout_in_the_command_waits_too() {
+    paused_and_carried_on(
+        "timeout 4 sh -c 'for i in 1 2 3 4 5 6; do printf x >> out/ticks; sleep 0.2; done'",
+    );
+}
+
+/// As `timeout` gives its command.
+#[test]
+fn so_does_one_in_a_process_group_of_its_own() {
+    paused_and_carried_on(
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sh -c \
+         'for i in 1 2 3 4 5 6; do printf x >> out/ticks; sleep 0.2; done'; true",
+    );
+}
+
+fn paused_and_carried_on(command: &str) {
+    let Some((shell, work, _state)) = sandboxed() else {
+        return;
+    };
+    // The workspace is the bundle here: a turn can't add to its top folder.
+    std::fs::create_dir(work.path().join("out")).unwrap();
+    let ticks = || std::fs::read_to_string(work.path().join("out/ticks")).map_or(0, |t| t.len());
+    // Held for longer than its time limit, which doesn't count that.
+    let input = json!({"command": command, "timeout_ms": 5_000});
+    let v = with_a_hand_on(&shell, input, |turn| {
+        let started = Instant::now();
+        while ticks() == 0 && started.elapsed() < STOPPED_WITHIN {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        turn.pause();
+        std::thread::sleep(Duration::from_secs(1));
+        let then = ticks();
+        std::thread::sleep(Duration::from_millis(4_500));
+        assert_eq!(ticks(), then, "it went on while it was paused");
+        assert!(then < 6, "it had finished before it was paused");
+        turn.carry_on();
+    });
+    assert_eq!((&v["exit_code"], ticks()), (&json!(0), 6), "{v}");
+}
+
+#[test]
+fn a_paused_command_they_stop_ends_without_its_turn() {
+    let Some((shell, _work, _state)) = sandboxed() else {
+        return;
+    };
+    let started = Instant::now();
+    let v = with_a_hand_on(&shell, json!({"command": "sleep 30"}), |turn| {
+        std::thread::sleep(Duration::from_millis(300));
+        turn.pause();
+        std::thread::sleep(Duration::from_millis(300));
+        turn.stop_calls();
+        while turn.has_call() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!turn.is_cancelled() && !turn.call_stopped());
+    });
+    assert!(started.elapsed() < STOPPED_WITHIN);
+    assert_eq!(v["cancelled"], true, "{v}");
+    assert!(
+        v["note"].as_str().unwrap().contains("because they asked"),
+        "{v}"
+    );
+}
+
 /// Replays one tool call, then ends the turn.
 struct OneCall(Mutex<VecDeque<Vec<ModelEvent>>>);
 

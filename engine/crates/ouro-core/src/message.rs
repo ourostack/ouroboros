@@ -854,6 +854,10 @@ pub struct ToolDescriptor {
     /// the owner uses, so [`crate::exec::offered_tools`] keeps it from the guests it would refuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuses_guests: bool,
+    /// Nothing takes back what a call did, such as a message that went, though it isn't
+    /// [`Effect::Consequential`].
+    #[serde(default)]
+    pub lasting: bool,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -887,6 +891,7 @@ impl ToolDescriptor {
             defer_loading: false,
             takes_repeatable: false,
             refuses_guests: false,
+            lasting: false,
         }
     }
 
@@ -894,6 +899,17 @@ impl ToolDescriptor {
     pub fn with_repeatable(mut self) -> Self {
         self.takes_repeatable = true;
         self
+    }
+
+    /// Marks what a call does as [`Self::lasting`].
+    pub fn lasting(mut self) -> Self {
+        self.lasting = true;
+        self
+    }
+
+    /// Whether what a call did may be there for good.
+    pub fn cannot_undo(&self) -> bool {
+        self.lasting || self.effect == Effect::Consequential
     }
 
     /// Whether a call with `input` waits for guidance that arrived before it ran.

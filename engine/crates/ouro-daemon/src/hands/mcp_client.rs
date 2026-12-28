@@ -3022,15 +3022,18 @@ impl ToolExecutor for McpClientTools {
             for tool in &slot.tools {
                 let name = exposed_name(&slot.entry.name, &tool.name);
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
-                out.push(
-                    ToolDescriptor::new(
-                        name,
-                        tool_description(&slot.entry.name, tool),
-                        normalize_input_schema(&tool.input_schema),
-                    )
-                    .with_effect(effect, confirm)
-                    .refusing_guests(),
-                );
+                let desc = ToolDescriptor::new(
+                    name,
+                    tool_description(&slot.entry.name, tool),
+                    normalize_input_schema(&tool.input_schema),
+                )
+                .with_effect(effect, confirm)
+                .refusing_guests();
+                // Its server doesn't say whether what it changes can be changed back.
+                out.push(match effect {
+                    Effect::Read => desc,
+                    _ => desc.lasting(),
+                });
             }
         }
         out
