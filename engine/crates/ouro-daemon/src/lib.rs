@@ -552,6 +552,29 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     }
 }
 
+/// What the turn answering `req` is told of each call in its session that still waits for a
+/// person's approval, so it neither makes the call again nor takes it for dropped. A guest hears
+/// only of calls asked for with no more trust than theirs.
+fn still_waiting(
+    store: &ArcStore,
+    req: &TurnRequest,
+    now_ms: u64,
+) -> Result<Vec<String>, DaemonError> {
+    Ok(store
+        .list_approvals(Some(now_ms))?
+        .iter()
+        .filter(|cp| cp.session_id == req.session && cp.stage.is_pending())
+        .filter(|cp| !req.trust.is_guest() || cp.asker_trust <= req.trust)
+        .map(|cp| {
+            format!(
+                "Waiting for approval: the `{}` call you made in this conversation. It runs if \
+                 it is approved, so don't make the same call again.",
+                cp.tool_call.name
+            )
+        })
+        .collect())
+}
+
 /// The deliveries in `turn` (the messages one turn added to history): every `send_message`
 /// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
 /// result, so it never counts.
@@ -6601,7 +6624,11 @@ impl Daemon {
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
-            self.turn_evidence(req)
+            let mut evidence = self.turn_evidence(req);
+            for line in still_waiting(&shared.arc, req, self.clock.now_ms())? {
+                push_line(&mut evidence, &line);
+            }
+            evidence
         };
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
@@ -7374,19 +7401,26 @@ impl Daemon {
         };
         // The turn goes on under the board it started with; what came since is its news.
         let mut evidence = self.turn_evidence(req);
+        if let Some(waiting) = &checkpoint {
+            resume::bring_back(&mut history, waiting, req.trust, self.clock.now_ms());
+        }
         let origin = checkpoint
             .as_ref()
-            .and_then(|cp| cp.assistant_message_id.as_deref())
-            .and_then(|id| {
-                history
-                    .iter()
-                    .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
-            });
+            .and_then(|cp| resume::asked_at(&history, cp));
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // What the turn did before it last stopped, which later turns can stand between.
+        let earlier = match &original_key {
+            Some(key) => resume::own_steps(&history[..opened], key),
+            None => Vec::new(),
+        };
+        let whole = |history: &[Message]| -> Vec<Message> {
+            let since = history.get(opened..).unwrap_or_default();
+            earlier.iter().chain(since).cloned().collect()
+        };
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7411,7 +7445,7 @@ impl Daemon {
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
-        wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        wrote_already(&mut cfg, &deliveries(&whole(&history)));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
@@ -7540,16 +7574,15 @@ impl Daemon {
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {
-                Some(cp) => resume::with_cut_step(&history[opened..], cp),
-                None => history[opened..].to_vec(),
+                Some(cp) => resume::with_cut_step(&whole(&history), cp),
+                None => whole(&history),
             };
             self.tell_wrote(req, key, &steps, &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
-                let turn = history.get(opened..).unwrap_or_default();
-                self.tell_wrote(req, key, turn, &wrote, false);
+                self.tell_wrote(req, key, &whole(history), &wrote, false);
             }
         };
         let observer = TurnObserver {
@@ -7637,7 +7670,7 @@ impl Daemon {
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();
-        let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);
+        let delivered = delivered_by(&whole(&history), &outcome);
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = delivered;

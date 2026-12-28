@@ -143,6 +143,16 @@ pub enum ActionError {
 struct InboundApprovalBinding {
     checkpoint_id: String,
     digest: String,
+    /// The number its replies start at.
+    #[serde(default = "decisions::first_reply")]
+    first: usize,
+}
+
+impl InboundApprovalBinding {
+    fn is(&self, pending: &PendingApproval) -> bool {
+        self.checkpoint_id == pending.prompt.checkpoint_id
+            && ct_eq_bytes(self.digest.as_bytes(), pending.prompt.digest.as_bytes())
+    }
 }
 
 /// Which approval card (if any) was outstanding in the conversation at inbound ingress time.
@@ -152,8 +162,45 @@ enum IngressApprovalContext {
     Unrecorded,
     /// No approval card was outstanding when this inbound message arrived.
     NoneOpen,
-    /// This exact approval card was outstanding when this inbound message arrived.
-    Open(InboundApprovalBinding),
+    /// These exact approval cards were outstanding when this inbound message arrived.
+    Open(Vec<InboundApprovalBinding>),
+}
+
+impl IngressApprovalContext {
+    fn new(cards: Vec<InboundApprovalBinding>) -> Self {
+        if cards.is_empty() {
+            Self::NoneOpen
+        } else {
+            Self::Open(cards)
+        }
+    }
+
+    fn cards(&self) -> &[InboundApprovalBinding] {
+        match self {
+            Self::Open(cards) => cards,
+            Self::Unrecorded | Self::NoneOpen => &[],
+        }
+    }
+
+    /// How the inbound journal keeps it: null for no card, the card itself when there is one, as
+    /// before several could wait, and a list of several.
+    fn journaled(&self) -> Value {
+        match self.cards() {
+            [] => Value::Null,
+            [card] => json!(card),
+            cards => json!(cards),
+        }
+    }
+
+    fn from_journal(kept: Option<&Value>) -> Self {
+        match kept {
+            None => Self::Unrecorded,
+            Some(many @ Value::Array(_)) => {
+                Self::new(serde_json::from_value(many.clone()).unwrap_or_default())
+            }
+            Some(one) => Self::new(serde_json::from_value(one.clone()).into_iter().collect()),
+        }
+    }
 }
 
 struct PlannedRetry {
@@ -612,9 +659,31 @@ struct PendingApproval {
     out_key: String,
     prompt: ApprovalPrompt,
     ui: ComposedUi,
+    /// The number its typed replies start at, so no two cards open in a chat share one.
+    first: usize,
     /// True only once outbound delivery of the card has been confirmed (receipt recorded).
     /// Typed replies cannot bind to or approve an undelivered card.
     delivered: bool,
+}
+
+impl PendingApproval {
+    /// Whether it asks for the same thing as `older`, or goes out in its place.
+    fn replaces(&self, older: &Self) -> bool {
+        self.prompt.checkpoint_id == older.prompt.checkpoint_id || self.out_key == older.out_key
+    }
+
+    /// The first number after its own replies.
+    fn next(&self) -> usize {
+        self.first + self.ui.actions.len()
+    }
+
+    fn shares_numbers(&self, other: &Self) -> bool {
+        self.first < other.next() && other.first < self.next()
+    }
+
+    fn expired(&self, now_ms: u64) -> bool {
+        self.prompt.expires_at_ms <= now_ms
+    }
 }
 
 struct ActionEntry {
@@ -657,7 +726,8 @@ struct Inner {
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<HashSet<String>>, Condvar),
-    approvals: Mutex<HashMap<String, PendingApproval>>,
+    /// The approvals waiting in each chat, oldest first.
+    approvals: Mutex<HashMap<String, Vec<PendingApproval>>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -947,7 +1017,12 @@ impl Host {
             Err(e) => return self.decision_store_failed("restore", &e),
         };
         let approvals = restored.approvals.len();
-        lock(&self.inner.approvals).extend(restored.approvals);
+        {
+            let mut open = lock(&self.inner.approvals);
+            for (chat, pending) in restored.approvals {
+                open.entry(chat).or_default().push(pending);
+            }
+        }
         if approvals + restored.settled > 0 {
             self.emit(
                 "decisions_restored",
@@ -1058,7 +1133,9 @@ impl Host {
     pub fn chats_asking(&self) -> Vec<String> {
         let now = self.now();
         let open = lock(&self.inner.approvals);
-        let open = open.iter().filter(|(_, p)| p.prompt.expires_at_ms > now);
+        let open = open
+            .iter()
+            .filter(|(_, cards)| cards.iter().any(|p| !p.expired(now)));
         open.map(|(chat, _)| chat.clone()).collect()
     }
 
@@ -1774,13 +1851,15 @@ impl Host {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
-        Some(match self.admit(&job.sense_id, p, None) {
-            Ok(_) => format!(
-                "[{what}: this computer is still getting what it needs to open it{so_far}; \
+        Some(
+            match self.admit(&job.sense_id, p, IngressApprovalContext::NoneOpen) {
+                Ok(_) => format!(
+                    "[{what}: this computer is still getting what it needs to open it{so_far}; \
                  what is in it will follow by itself]"
-            ),
-            Err(why) => format!("[{what}: not opened, {why}]"),
-        })
+                ),
+                Err(why) => format!("[{what}: not opened, {why}]"),
+            },
+        )
     }
 
     /// The transcript line for a file with sound, when the host has a transcriber.
@@ -2165,7 +2244,7 @@ impl Host {
             return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
         }
         let bound_approval =
-            self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
+            self.capture_approval_bindings(&conv_key(&p.transport, &p.conversation_id));
         let seq = self
             .admit(sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
@@ -2182,14 +2261,14 @@ impl Host {
         &self,
         sense_id: &str,
         p: InboundParams,
-        bound_approval: Option<InboundApprovalBinding>,
+        bound_approval: IngressApprovalContext,
     ) -> Result<Option<u64>, String> {
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
         let payload = json!({
             "sense_id": sense_id,
             "key": key,
             "params": p,
-            "bound_approval": bound_approval,
+            "bound_approval": bound_approval.journaled(),
         });
         let outcome = self
             .inner
@@ -2218,23 +2297,45 @@ impl Host {
             waited: None,
             saved: false,
             told: false,
-            bound_approval: match bound_approval {
-                Some(binding) => IngressApprovalContext::Open(binding),
-                None => IngressApprovalContext::NoneOpen,
-            },
+            bound_approval,
             came_from: None,
         });
         Ok(Some(seq))
     }
 
-    fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
+    /// The approvals waiting in a chat, oldest first.
+    fn waiting_cards(&self, ck: &str) -> Vec<PendingApproval> {
         lock(&self.inner.approvals)
             .get(ck)
-            .filter(|pending| pending.delivered)
-            .map(|pending| InboundApprovalBinding {
-                checkpoint_id: pending.prompt.checkpoint_id.clone(),
-                digest: pending.prompt.digest.clone(),
-            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Lets go of one of a chat's cards and settles it, leaving the others waiting.
+    fn let_go(&self, ck: &str, id: u64, reason: &str) {
+        {
+            let mut approvals = lock(&self.inner.approvals);
+            if let Some(cards) = approvals.get_mut(ck) {
+                cards.retain(|p| p.id != id);
+                if cards.is_empty() {
+                    approvals.remove(ck);
+                }
+            }
+        }
+        self.settle_cards(&[id], reason);
+    }
+
+    fn capture_approval_bindings(&self, ck: &str) -> IngressApprovalContext {
+        let cards = self.waiting_cards(ck).into_iter().filter(|p| p.delivered);
+        IngressApprovalContext::new(
+            cards
+                .map(|p| InboundApprovalBinding {
+                    checkpoint_id: p.prompt.checkpoint_id,
+                    digest: p.prompt.digest,
+                    first: p.first,
+                })
+                .collect(),
+        )
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -2768,88 +2869,8 @@ impl Host {
             {
                 return self.handle_control(ctx, intent);
             }
-            let active_approval = lock(&self.inner.approvals).get(&ck).cloned();
-            let approval_match = active_approval.as_ref().and_then(|pending| {
-                let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
-                Some((pending.clone(), granted))
-            });
-            let bound_approval_match = approval_match
-                .as_ref()
-                .filter(|(pending, _)| approval_binding_matches(&ctx.job.bound_approval, pending))
-                .cloned();
-            if let Some((pending, granted)) = bound_approval_match {
-                let decision = if granted {
-                    Decision::Granted
-                } else {
-                    Decision::Denied
-                };
-                return self.handle_answer(
-                    ctx,
-                    &ck,
-                    &pending.prompt.checkpoint_id,
-                    &pending.prompt.digest,
-                    decision,
-                );
-            }
-            if let Some((pending, _)) = approval_match {
-                if pending.prompt.expires_at_ms <= self.now() {
-                    let mut approvals = lock(&self.inner.approvals);
-                    if approvals.get(&ck).is_some_and(|p| p.id == pending.id) {
-                        approvals.remove(&ck);
-                    }
-                    drop(approvals);
-                    self.settle_cards(&[pending.id], "expired");
-                    return self.deliver(
-                        ctx,
-                        OutboundKind::Message,
-                        None,
-                        "That approval expired, so I did nothing.",
-                        None,
-                    );
-                }
-                // The message matches a typed approval reply for the active card, but either
-                // the card was never confirmed delivered, the journal entry lacked an
-                // ingress-time binding (legacy fail-closed), or it arrived before this card
-                // was open. Refuse cleanly and keep the active card pending.
-                self.emit(
-                    "approval_binding_mismatch",
-                    Level::Warn,
-                    &[
-                        ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
-                        ("delivered", json!(pending.delivered)),
-                        (
-                            "bound_checkpoint_id",
-                            match &ctx.job.bound_approval {
-                                IngressApprovalContext::Open(b) => json!(b.checkpoint_id),
-                                IngressApprovalContext::NoneOpen => Value::Null,
-                                IngressApprovalContext::Unrecorded => json!("unrecorded"),
-                            },
-                        ),
-                    ],
-                );
-                let refusal = if !pending.delivered {
-                    "That approval card hasn't been delivered yet, so I left the request \
-                     waiting."
-                } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
-                    "I couldn't verify which approval card your message was replying to, so I \
-                     left the current request waiting. Reply again to approve or deny it."
-                } else {
-                    "A newer approval card appeared after your message was sent, so I left it \
-                     waiting. Reply again to approve or deny the current request."
-                };
-                return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
-            }
-            if active_approval.is_none()
-                && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
-                && is_typed_approval_reply(&text)
-            {
-                return self.deliver(
-                    ctx,
-                    OutboundKind::Message,
-                    None,
-                    "That approval isn't current, so I did nothing.",
-                    None,
-                );
+            if let Some(settled) = self.typed_answer(ctx, &ck, &text) {
+                return settled;
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -3256,8 +3277,19 @@ impl Host {
                     out_key,
                     prompt,
                     ui: ui.clone(),
+                    first: decisions::first_reply(),
                     delivered: false,
                 };
+                // The chat's other requests keep waiting, each under numbers of its own.
+                let now = self.now();
+                let (gone, waiting): (Vec<_>, Vec<_>) = self
+                    .waiting_cards(ck)
+                    .into_iter()
+                    .partition(|p| pending.replaces(p) || p.expired(now));
+                if let Some(next) = waiting.iter().map(PendingApproval::next).max() {
+                    pending.first = next;
+                }
+                let first = pending.first;
                 // Kept before the card goes out so digest-bound button replies and post-receipt
                 // recovery still find it, while typed replies remain ineligible until outbound
                 // delivery confirms success.
@@ -3265,10 +3297,14 @@ impl Host {
                     self.decision_store_failed("open", &e);
                     return false;
                 }
-                let replaced = lock(&self.inner.approvals).insert(ck.to_string(), pending);
-                if let Some(old) = replaced {
-                    self.settle_cards(&[old.id], "replaced");
+                for old in gone {
+                    let expired = old.expired(now);
+                    self.let_go(ck, old.id, if expired { "expired" } else { "replaced" });
                 }
+                lock(&self.inner.approvals)
+                    .entry(ck.to_string())
+                    .or_default()
+                    .push(pending);
                 let kind = if stream_id.is_some() {
                     OutboundKind::StreamFinal
                 } else {
@@ -3278,7 +3314,7 @@ impl Host {
                     ctx,
                     kind,
                     stream_id,
-                    &compose::text_fallback(&ui),
+                    &compose::text_fallback(&ui, first),
                     ui,
                     identity.clone(),
                 );
@@ -3894,6 +3930,101 @@ impl Host {
         )
     }
 
+    /// Handles `text` when it reads as a typed answer to an approval card ("3", "approve"), and
+    /// returns whether the turn is settled. Only a card that was open when the message was sent
+    /// can take it, and a word that fits several asks which.
+    fn typed_answer(&self, ctx: &mut Ctx<'_>, ck: &str, text: &str) -> Option<bool> {
+        let open = self.waiting_cards(ck);
+        let now = self.now();
+        let sent_to = ctx.job.bound_approval.cards();
+        let meant: Vec<_> = sent_to
+            .iter()
+            .filter(|b| is_typed_approval_reply(b.first, text))
+            .collect();
+        let several = meant.len() > 1;
+        let waiting: Vec<_> = open
+            .iter()
+            .filter(|p| p.delivered && meant.iter().any(|b| b.is(p)))
+            .collect();
+        if let ([pending], false) = (waiting.as_slice(), several) {
+            let action = compose::match_reply(&pending.ui, pending.first, text)?;
+            let decision = if action.id == "approve" {
+                Decision::Granted
+            } else {
+                Decision::Denied
+            };
+            let prompt = &pending.prompt;
+            return Some(self.handle_answer(
+                ctx,
+                ck,
+                &prompt.checkpoint_id,
+                &prompt.digest,
+                decision,
+            ));
+        }
+        let fits: Vec<_> = if several {
+            waiting
+        } else {
+            open.iter()
+                .filter(|p| compose::match_reply(&p.ui, p.first, text).is_some())
+                .collect()
+        };
+        let (expired, live): (Vec<_>, Vec<_>) = fits.into_iter().partition(|p| p.expired(now));
+        for card in &expired {
+            self.let_go(ck, card.id, "expired");
+        }
+        let reply = match live.last() {
+            None if !expired.is_empty() => "That approval expired, so I did nothing.".to_string(),
+            None if meant.is_empty() => return None,
+            None => "That approval isn't current, so I did nothing.".to_string(),
+            Some(_) if several => {
+                self.emit(
+                    "approval_reply_unclear",
+                    Level::Info,
+                    &[("waiting", json!(live.len()))],
+                );
+                which_request(&live)
+            }
+            // It fits a card that was never confirmed delivered or that opened after it was
+            // sent, or its journal entry lacks an ingress-time binding (legacy fail-closed).
+            // Refuse cleanly and keep the card waiting.
+            Some(pending) => {
+                let sent_to: Vec<_> = sent_to.iter().map(|b| &b.checkpoint_id).collect();
+                let unrecorded =
+                    matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded);
+                self.emit(
+                    "approval_binding_mismatch",
+                    Level::Warn,
+                    &[
+                        ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
+                        ("delivered", json!(pending.delivered)),
+                        (
+                            "bound_checkpoint_id",
+                            match sent_to.as_slice() {
+                                _ if unrecorded => json!("unrecorded"),
+                                [] => Value::Null,
+                                [one] => json!(one),
+                                many => json!(many),
+                            },
+                        ),
+                    ],
+                );
+                if !pending.delivered {
+                    "That approval card hasn't been delivered yet, so I left the request \
+                     waiting."
+                } else if unrecorded {
+                    "I couldn't verify which approval card your message was replying to, so I \
+                     left the current request waiting. Reply again to approve or deny it."
+                } else {
+                    "A newer approval card appeared after your message was sent, so I left it \
+                     waiting. Reply again to approve or deny the current request."
+                }
+                .to_string()
+            }
+        };
+        Some(self.deliver(ctx, OutboundKind::Message, None, &reply, None))
+    }
+
     fn handle_answer(
         &self,
         ctx: &mut Ctx<'_>,
@@ -3902,7 +4033,15 @@ impl Host {
         digest: &str,
         decision: Decision,
     ) -> bool {
-        let pending = lock(&self.inner.approvals).get(ck).cloned();
+        let fits = |p: &PendingApproval| {
+            request_id == p.prompt.checkpoint_id
+                || p.ui.actions.iter().any(|a| a.id == request_id)
+                || request_id == format!("approval-{}", p.out_key)
+        };
+        let pending = self
+            .waiting_cards(ck)
+            .into_iter()
+            .find(|p| fits(p) && ct_eq_bytes(p.prompt.digest.as_bytes(), digest.as_bytes()));
         let Some(pending) = pending else {
             return self.deliver(
                 ctx,
@@ -3912,27 +4051,13 @@ impl Host {
                 None,
             );
         };
-        if pending.prompt.expires_at_ms <= self.now() {
-            lock(&self.inner.approvals).remove(ck);
-            self.settle_cards(&[pending.id], "expired");
+        if pending.expired(self.now()) {
+            self.let_go(ck, pending.id, "expired");
             return self.deliver(
                 ctx,
                 OutboundKind::Message,
                 None,
                 "That approval expired, so I did nothing.",
-                None,
-            );
-        }
-        let id_matches = request_id == pending.prompt.checkpoint_id
-            || pending.ui.actions.iter().any(|a| a.id == request_id)
-            || request_id == format!("approval-{}", pending.out_key);
-        let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
-        if !id_matches || !digest_matches {
-            return self.deliver(
-                ctx,
-                OutboundKind::Message,
-                None,
-                "That approval isn't current, so I did nothing.",
                 None,
             );
         }
@@ -3968,8 +4093,7 @@ impl Host {
             self.decision_store_failed("decide", &e);
             return false;
         }
-        lock(&self.inner.approvals).remove(ck);
-        self.settle_cards(&[pending.id], "answered");
+        self.let_go(ck, pending.id, "answered");
         self.resume_approved(ctx, ck, &approved)
     }
 
@@ -4272,15 +4396,10 @@ impl Host {
             ctx.origin.clone_from(origin);
         }
         // A crash between recording the decision and letting go of the card left the card open.
-        let left_open = {
-            let mut approvals = lock(&self.inner.approvals);
-            let same = approvals
-                .get(ck)
-                .is_some_and(|p| p.prompt.checkpoint_id == approved.checkpoint_id);
-            if same { approvals.remove(ck) } else { None }
-        };
-        if let Some(card) = left_open {
-            self.settle_cards(&[card.id], "answered");
+        for card in self.waiting_cards(ck) {
+            if card.prompt.checkpoint_id == approved.checkpoint_id {
+                self.let_go(ck, card.id, "answered");
+            }
         }
         let resumed_record = match self.decisions().resumed_record(&ctx.job.key) {
             Ok(record) => record,
@@ -4457,10 +4576,10 @@ impl Host {
             return Some(words);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let answers_card = lock(&self.inner.approvals)
-            .get(&ck)
-            .filter(|pending| pending.delivered)
-            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some());
+        let answers_card = self
+            .waiting_cards(&ck)
+            .iter()
+            .any(|p| p.delivered && compose::match_reply(&p.ui, p.first, &words).is_some());
         if answers_card {
             return None;
         }
@@ -4938,7 +5057,7 @@ impl Host {
             self.decision_store_failed("delivered", &e);
         }
         let mut approvals = lock(&self.inner.approvals);
-        for pending in approvals.values_mut() {
+        for pending in approvals.values_mut().flatten() {
             if pending.prompt.checkpoint_id == checkpoint_id
                 && ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes())
             {
@@ -6445,14 +6564,7 @@ impl Host {
             .payload
             .get("params")
             .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())?;
-        let bound_approval = match t.payload.get("bound_approval") {
-            None => IngressApprovalContext::Unrecorded,
-            Some(Value::Null) => IngressApprovalContext::NoneOpen,
-            Some(v) => match serde_json::from_value::<InboundApprovalBinding>(v.clone()) {
-                Ok(binding) => IngressApprovalContext::Open(binding),
-                Err(_) => IngressApprovalContext::NoneOpen,
-            },
-        };
+        let bound_approval = IngressApprovalContext::from_journal(t.payload.get("bound_approval"));
         let joins = t.attempts == 0
             && !relay::is_relay(&params.transport_meta)
             && matches!(bound_approval, IngressApprovalContext::NoneOpen);
@@ -7002,22 +7114,22 @@ fn sense_pause_flag(sense_id: &str) -> String {
 /// Why a recovered turn that was last alive before the replay window is abandoned.
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
 
-fn approval_binding_matches(ctx: &IngressApprovalContext, pending: &PendingApproval) -> bool {
-    if !pending.delivered {
-        return false;
+/// Asks which of the requests still waiting a word like "approve" was for.
+fn which_request(waiting: &[&PendingApproval]) -> String {
+    let mut out =
+        "I can't tell which request you mean, so I did nothing. Still waiting:\n".to_string();
+    for p in waiting {
+        let answers: Vec<_> = (p.ui.actions.iter().enumerate())
+            .map(|(i, a)| format!("{} to {}", p.first + i, a.label.to_lowercase()))
+            .collect();
+        let answers = answers.join(" or ");
+        out.push_str(&format!("\n- {}: reply {answers}", p.prompt.summary));
     }
-    match ctx {
-        // Legacy journal entries lacking `bound_approval` MUST fail closed so a queued
-        // unbound typed reply can never silently approve an unseen card on replay.
-        IngressApprovalContext::Unrecorded | IngressApprovalContext::NoneOpen => false,
-        IngressApprovalContext::Open(bound) => {
-            bound.checkpoint_id == pending.prompt.checkpoint_id
-                && ct_eq_bytes(bound.digest.as_bytes(), pending.prompt.digest.as_bytes())
-        }
-    }
+    out
 }
 
-fn is_typed_approval_reply(text: &str) -> bool {
+/// Whether `text` answers an approval card whose replies are numbered from `first`.
+fn is_typed_approval_reply(first: usize, text: &str) -> bool {
     let template = ComposedUi {
         title: String::new(),
         body: String::new(),
@@ -7037,7 +7149,7 @@ fn is_typed_approval_reply(text: &str) -> bool {
             },
         ],
     };
-    compose::match_reply(&template, text).is_some()
+    compose::match_reply(&template, first, text).is_some()
 }
 
 /// Whether an inline reply stays part of one ongoing conversation: the turn joins the
