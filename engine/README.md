@@ -240,9 +240,9 @@ status)
   if works; then
     tail -n 5 log | jq -Rs '{state: "working", text: .}'
   else
-    code=$(cat code 2>/dev/null || echo "no code: it was killed")
-    jq -Rs --arg code "$code" --arg turn "$(wc -l < turns)" \
-      '{state: "stopped", text: ., turn: $turn} + if $code == "0" then {} else {why: "exit \($code)"} end' out
+    code=$(cat code 2>/dev/null || echo "code missing, so it was killed")
+    jq -Rs --arg code "$code" --arg log "$(tail -n 5 log)" --arg turn "$(wc -l < turns)" \
+      '{state: "stopped", text: ., turn: $turn} + if $code == "0" then {} else {why: "exit \($code): \($log)"} end' out
   fi
   ;;
 stop) if works; then tmux kill-session -t "=$OURO_JOB"; fi ;;
