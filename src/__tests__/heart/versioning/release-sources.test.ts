@@ -602,6 +602,7 @@ describe("installRelease beside a version with the same dependencies", () => {
     { title: "keeps the previous version and refuses when only it has the dependencies", sqlite: "13.0.2", donor: "0.1.0-alpha.893", free: 140, outcome: "install-failed", keepsPrevious: true },
     { title: "keeps the previous version and refuses without room to look at the release", sqlite: "13.0.2", donor: INSTALLED, free: 129, outcome: "install-failed", keepsPrevious: true },
     { title: "gives up the previous version when npm isn't needed", sqlite: "13.0.2", donor: INSTALLED, free: 140, outcome: "updated", keepsPrevious: false },
+    { title: "removes nothing to install when there is room already", sqlite: "13.0.2", donor: INSTALLED, free: 170, outcome: "updated", keepsPrevious: true },
   ])("$title", async ({ sqlite, donor, free, outcome, keepsPrevious }) => {
     const m = machine({ lock: lock(VERSION, sqlite), ink: true })
     const homeDir = path.dirname(m.cliHome)
@@ -633,7 +634,7 @@ describe("installRelease beside a version with the same dependencies", () => {
     expect(result.outcome).toBe(outcome)
     expect(m.npm).not.toHaveBeenCalled()
     expect(fs.existsSync(dir(previous))).toBe(keepsPrevious)
-    expect(path.basename(fs.readlinkSync(path.join(m.cliHome, "previous")))).toBe(keepsPrevious ? previous : INSTALLED)
+    expect(path.basename(fs.readlinkSync(path.join(m.cliHome, "previous")))).toBe(outcome === "updated" ? INSTALLED : previous)
   })
 
   it.each([
