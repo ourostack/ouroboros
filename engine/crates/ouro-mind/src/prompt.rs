@@ -149,6 +149,7 @@ impl AssembledPrompt {
             thinking: None,
             effort: None,
             on_backup: None,
+            rest_of: None,
         }
     }
 }

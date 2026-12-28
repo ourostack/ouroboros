@@ -5,8 +5,8 @@ use crate::copilot::is_sign_in_turned_away;
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StandIn,
-    StopReason,
+    CancelToken, Clock, CutShort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    StandIn, StopReason,
 };
 use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -235,6 +235,9 @@ pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) 
             "Continue seamlessly from where the previous response was interrupted without repeating any text already emitted.",
         ));
     }
+    if !emitted_text.trim().is_empty() {
+        req.rest_of = Some(CutShort::Partway);
+    }
     req
 }
 
@@ -302,8 +305,10 @@ impl Iterator for FailoverStream {
                         ModelEvent::Stop(reason) => {
                             self.done = true;
                             // The turn asks again after a blank answer, so that one tells nothing.
-                            let said =
-                                self.emitted_tool_use || !self.emitted_text.trim().is_empty();
+                            // A blank end to an answer that had begun still finishes it.
+                            let said = self.original_request.rest_of.is_some()
+                                || self.emitted_tool_use
+                                || !self.emitted_text.trim().is_empty();
                             if let Some(teller) = &self.original_request.on_backup
                                 && said
                             {
@@ -393,7 +398,8 @@ impl ModelExecutor for FailoverChain {
                 Err(other) => return Err(other),
             }
         }
-        Err(decisive(&out, false)
+        let partway = request.rest_of == Some(CutShort::Partway);
+        Err(decisive(&out, partway)
             .unwrap_or_else(|| ModelError::Invalid("failover chain has no entries".into())))
     }
 }

@@ -1,13 +1,13 @@
 use crate::common::*;
 use ouro_core::exec::{
-    BackupTeller, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, OnBackup, StandIn, StopReason,
+    BackupTeller, CancelToken, CutShort, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, OnBackup, SeqRng, StandIn, StopReason,
 };
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
     AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FailoverChain,
     FailoverEntry, FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider,
-    map_http_error,
+    RecordingSleeper, RetryPolicy, RetryingExecutor, map_http_error,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -319,6 +319,90 @@ fn an_answer_cut_off_with_no_backup_left_fails_with_the_error_worth_retrying() {
     let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
     let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
     assert_eq!(stream.last(), Some(Err(cut)));
+}
+
+fn retrying(chain: FailoverChain) -> RetryingExecutor {
+    let clock = Arc::new(ManualClock::new(0));
+    RetryingExecutor::new(
+        Arc::new(chain),
+        RetryPolicy::default(),
+        clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::advancing(clock)),
+        Arc::new(MemorySink::default()),
+    )
+}
+
+/// The backup fails once more before it goes on. The refused sign-in must not end the answer.
+#[test]
+fn a_cut_answer_is_asked_for_again_while_the_main_sign_in_is_refused() {
+    let refused = || {
+        Err(ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401".into(),
+        })
+    };
+    let down = || ModelError::Unavailable("503".into());
+    let a = Scripted::new(vec![refused(), refused(), refused()]);
+    let b = Scripted::new(vec![
+        Ok(vec![Ok(ModelEvent::TextDelta("Hel".into())), Err(down())]),
+        Err(down()),
+        Scripted::ok("lo"),
+    ]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    assert_eq!(text_of(&events(&retrying(failover), &req("m1"))), "Hello");
+    assert_eq!((a.calls(), b.calls()), (3, 3));
+
+    // Before anything is said, or with what was said saved, the turn can wait for the sign-in.
+    for rest_of in [None, Some(CutShort::TokenLimit)] {
+        let a = Scripted::new(vec![refused()]);
+        let b = Scripted::new(vec![Err(down())]);
+        let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let mut request = req("m1");
+        request.rest_of = rest_of;
+        let error = fail(&retrying(failover), &request);
+        assert!(
+            matches!(&error, ModelError::SignInRefused { provider: Some(p), .. } if p == "a"),
+            "{error:?}"
+        );
+    }
+}
+
+/// The backup said it all before its stream dropped, so there was nothing left to add.
+#[test]
+fn a_blank_end_to_an_answer_that_had_begun_counts() {
+    let down = || ModelError::Unavailable("503".into());
+    let a = Scripted::new(vec![Err(down()), Err(down())]);
+    let b = Scripted::new(vec![
+        Ok(vec![Ok(ModelEvent::TextDelta("Hello".into())), Err(down())]),
+        Scripted::ok(""),
+    ]);
+    let (failover, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("m1");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    assert_eq!(text_of(&events(&retrying(failover), &request)), "Hello");
+    let answers = teller.0.lock().unwrap().clone();
+    assert_eq!(answers, [("a/m1".to_string(), true, true)]);
+}
+
+/// With no other model to ask, the turn still hears whose sign-in to wait for.
+#[test]
+fn a_sign_in_refused_partway_names_its_provider() {
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("Hel".into())),
+        Err(ModelError::SignInRefused {
+            provider: None,
+            why: "HTTP 401".into(),
+        }),
+    ])]);
+    let (chain, _) = chain(vec![entry("a", "m1", &a)]);
+    let stream = chain.complete(&req("m1"), &CancelToken::new()).unwrap();
+    let last = stream.last();
+    assert!(
+        matches!(&last, Some(Err(ModelError::SignInRefused { provider: Some(p), .. })) if p == "a"),
+        "{last:?}"
+    );
 }
 
 #[test]

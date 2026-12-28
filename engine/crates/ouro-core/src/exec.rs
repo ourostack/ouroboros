@@ -849,6 +849,18 @@ pub struct ModelRequest {
     /// Who words what a backup model is told. Never sent or saved.
     #[serde(skip)]
     pub on_backup: Option<BackupTeller>,
+    /// Set when this asks for the rest of an answer that was cut short. Never sent or saved.
+    #[serde(skip)]
+    pub rest_of: Option<CutShort>,
+}
+
+/// How the answer a request goes on with was cut short, after it had said something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutShort {
+    /// At the output token limit. The conversation holds what it said, so the turn can wait.
+    TokenLimit,
+    /// The model failed partway. Only this request holds what it said.
+    Partway,
 }
 
 /// A lane's backup model that is about to be asked, because those before it didn't answer.
@@ -895,6 +907,7 @@ impl ModelRequest {
             thinking: None,
             effort: None,
             on_backup: None,
+            rest_of: None,
         }
     }
 
@@ -917,6 +930,7 @@ impl ModelRequest {
             thinking: self.thinking.clone(),
             effort: self.effort,
             on_backup: self.on_backup.clone(),
+            rest_of: self.rest_of,
         }
     }
 

@@ -15,6 +15,7 @@ use ouro_providers::{
     HttpTransport, TransportError,
 };
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -22,10 +23,12 @@ const NOTE: &str = "[harness: backup model]";
 const MENTION: &str = "you can mention it once";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Answers "Fine." or, while `out` is set, with that error, and keeps what it was sent.
+/// Answers "Fine." or what `next` holds, or while `out` is set, with that error, and keeps what it
+/// was sent.
 #[derive(Default)]
 struct Model {
     out: Mutex<Option<ModelError>>,
+    next: Mutex<VecDeque<(&'static str, StopReason)>>,
     sent: Mutex<Vec<ModelRequest>>,
 }
 
@@ -54,10 +57,9 @@ impl ModelExecutor for Model {
         if let Some(error) = self.out.lock().unwrap().clone() {
             return Err(error);
         }
-        let events = [
-            ModelEvent::TextDelta("Fine.".into()),
-            ModelEvent::Stop(StopReason::EndTurn),
-        ];
+        let next = self.next.lock().unwrap().pop_front();
+        let (text, stop) = next.unwrap_or(("Fine.", StopReason::EndTurn));
+        let events = [ModelEvent::TextDelta(text.into()), ModelEvent::Stop(stop)];
         Ok(Box::new(events.into_iter().map(Ok)))
     }
 }
@@ -192,6 +194,19 @@ fn it_is_told_once_not_every_turn() {
         .set(Some(ModelError::Unavailable("503".into())));
     restarted.hears("frank", Trust::Family);
     assert!(!restarted.backup.heard().contains(MENTION));
+}
+
+/// The backup said it all just as it reached its token limit, so its next step adds nothing.
+#[test]
+fn a_mention_in_a_reply_that_ends_blank_is_not_made_again() {
+    let kit = kit();
+    let steps = [("Fine.", StopReason::MaxTokens), ("", StopReason::EndTurn)];
+    kit.backup.next.lock().unwrap().extend(steps);
+    kit.hears("frank", Trust::Family);
+    assert!(kit.backup.heard().contains(MENTION));
+    assert_eq!(kit.backup.sent.lock().unwrap().len(), 2);
+    kit.hears("frank", Trust::Family);
+    assert!(!kit.backup.heard().contains(MENTION));
 }
 
 /// A mention that can't be recorded is a warning in the log, never a failed turn.

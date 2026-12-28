@@ -5950,6 +5950,7 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.on_backup = cfg.on_backup.clone();
+        request.rest_of = continuing.then_some(crate::CutShort::TokenLimit);
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
