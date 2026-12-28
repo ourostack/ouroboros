@@ -951,6 +951,31 @@ mod related_alarms {
     }
 
     #[test]
+    fn another_chats_related_alarm_shows_no_private_links_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tools) = tools_in(dir.path(), clock());
+        // Made up: it opens nothing.
+        let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+        let set = |session: &str, title: &str| {
+            let prompt = format!("boats/dock#7: read {link}");
+            let input = json!({"title": title, "prompt": prompt, "in_minutes": 5});
+            call(&tools, &caller(session, Trust::Own), "schedule_task", input)
+        };
+        set("mcp:maker", "First");
+        let own = &set("mcp:maker", "Second")["related_alarms"];
+        assert!(own.to_string().contains(link), "{own}");
+        let other = &set("mcp:other", "Third")["related_alarms"];
+        assert_eq!(other.as_array().unwrap().len(), 2);
+        assert!(
+            other
+                .to_string()
+                .contains("plans.example/s/[REDACTED:link-key]")
+                && !other.to_string().contains("q7Zt0VbX3n"),
+            "{other}"
+        );
+    }
+
+    #[test]
     fn an_unreadable_alarm_is_left_out_and_hides_no_other() {
         let dir = tempfile::tempdir().unwrap();
         let (store, tools) = tools_in(dir.path(), clock());

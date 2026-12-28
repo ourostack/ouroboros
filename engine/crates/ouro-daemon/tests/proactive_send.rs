@@ -1798,6 +1798,109 @@ fn another_sessions_message_joins_the_turn_running_in_the_chat() {
     }
 }
 
+/// What a Family turn in `session` reads with `tool`.
+fn read(world: &World, session: &str, tool: &str, input: Value) -> Value {
+    let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    // The clock stands still here, so a session's second turn would count as its first again.
+    req.inbound_key = Some(format!("read:{session}:{tool}"));
+    let executor: Arc<dyn ModelExecutor> = world.model.clone();
+    world.daemon.run_turn_arc(&req, executor).unwrap();
+    let requests = world.model.requests.lock().unwrap();
+    let blocks = requests.iter().flat_map(|r| &r.messages);
+    let mut result = blocks.flat_map(|m| &m.content).filter_map(|b| match b {
+        ouro_core::ContentBlock::ToolResult {
+            content, is_error, ..
+        } => {
+            assert!(!is_error, "{content:?}");
+            Some(serde_json::to_value(content).unwrap())
+        }
+        _ => None,
+    });
+    let result = result.next_back().unwrap();
+    let text = result.as_str().or_else(|| result[0]["text"].as_str());
+    serde_json::from_str(text.unwrap()).unwrap()
+}
+
+#[test]
+fn a_handed_message_is_listed_by_the_session_that_sent_it_and_not_as_the_persons() {
+    let (world, _) = World::at_send_time();
+    let asked = format!("{HOLD} yes");
+    world.deliver_from(FAMILY_PHONE, "chat-15", &asked);
+    world.model.wait_until_held();
+    let other = "mcp:friend-ari:worker-3";
+    let text = "Build finished.\nAll green.";
+    let receipt = world.send_message(other, "chat-15", text);
+    assert_eq!(receipt["handed"], true, "{receipt}");
+    world.model.release();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+
+    let peek = read(
+        &world,
+        "cli:reader",
+        "peek_session",
+        json!({"session": "imessage:chat-15"}),
+    );
+    let entries = peek["newest_first"].as_array().unwrap();
+    let of = |kind: &str| -> Vec<&Value> { entries.iter().filter(|e| e["kind"] == kind).collect() };
+    let [received] = of("received")[..] else {
+        panic!("only what they wrote was received: {peek}")
+    };
+    assert_eq!(received["text"], asked);
+    let [handed] = of("handed")[..] else {
+        panic!("{peek}")
+    };
+    assert_eq!(
+        (&handed["by"], &handed["text"]),
+        (&json!(other), &json!(text))
+    );
+    let sent = of("sent").into_iter().filter(|e| e["text"] == text);
+    assert_eq!(sent.count(), 1, "{peek}");
+}
+
+#[test]
+fn only_other_sessions_read_a_private_link_without_its_key() {
+    // Made up: it opens nothing.
+    const KEY: &str = "q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let (world, _) = World::at_send_time();
+    world.deliver_from(FAMILY_PHONE, "chat-16", "Where is the plan?");
+    world.outbox.wait_for(1);
+    let text = format!("Here it is: https://plans.example/s/{KEY}/week");
+    let shown = "Here it is: https://plans.example/s/[REDACTED:link-key]/week";
+    world.send_message("cli:writer", "chat-16", &text);
+
+    // The person and the chat's own history have the working link.
+    assert_eq!(world.outbox.sent()[1].1, text);
+    let kept = world.records("imessage:chat-16");
+    assert!(kept.iter().any(|said| said.contains(KEY)), "{kept:?}");
+
+    let peek = read(
+        &world,
+        "cli:reader",
+        "peek_session",
+        json!({"session": "imessage:chat-16"}),
+    );
+    assert_eq!(peek["newest_first"][0]["text"], shown, "{peek}");
+    let how = peek["hidden"].as_str().unwrap();
+    assert!(how.contains("ouro-v2 sessions --message"), "{how}");
+    // The chat that has the link still reads it whole.
+    let chat = "imessage:chat-16";
+    let own = read(&world, chat, "peek_session", json!({"session": chat})).to_string();
+    assert!(own.contains(&text) && !own.contains("REDACTED"), "{own}");
+    let sql = "SELECT text FROM side_effect_journal WHERE kind = 'sense.outbound'";
+    let rows = read(&world, "cli:reader", "arc_query", json!({"sql": sql})).to_string();
+    assert!(rows.contains(shown) && !rows.contains(KEY), "{rows}");
+
+    let mut req = TurnRequest::new("cli:another", "Anything new?");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("another".into());
+    let executor: Arc<dyn ModelExecutor> = world.model.clone();
+    world.daemon.run_turn_arc(&req, executor).unwrap();
+    let requests = world.model.requests.lock().unwrap();
+    let board = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert!(board.contains(shown) && !board.contains(KEY), "{board}");
+}
+
 #[test]
 fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
     let (world, _) = World::at_send_time();
