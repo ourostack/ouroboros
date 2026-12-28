@@ -44,6 +44,9 @@ pub(crate) struct Kept {
     /// Passes in a row where the installed release's `--version` check timed out.
     #[serde(default)]
     pub check_timeouts: u32,
+    /// Passes in a row where every attempted install source ran out of time.
+    #[serde(default)]
+    pub install_timeouts: u32,
     /// The agent whose `autoUpdate` kept the job from running a pass. Only the job sees every
     /// agent its install starts; doctor and `ouro` read the one in another folder here.
     #[serde(default)]
@@ -251,6 +254,10 @@ fn run_within(
             pass.unreachable = kept(home).map_or(0, |k| k.unreachable).saturating_add(1);
         } else if pass.says.starts_with("check-timed-out:") {
             pass.check_timeouts = kept(home).map_or(0, |k| k.check_timeouts).saturating_add(1);
+        } else if pass.says.starts_with("install-timed-out:") {
+            pass.install_timeouts = kept(home)
+                .map_or(0, |k| k.install_timeouts)
+                .saturating_add(1);
         }
     }
     keep(home, &pass);
@@ -350,7 +357,11 @@ fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
             ..start()
         };
     }
-    if kept.ok || (1..TRANSIENT_IS_RED).contains(&kept.unreachable.max(kept.check_timeouts)) {
+    let streak = kept
+        .unreachable
+        .max(kept.check_timeouts)
+        .max(kept.install_timeouts);
+    if kept.ok || (1..TRANSIENT_IS_RED).contains(&streak) {
         return Line::green(AREA, format!("last update check {when}: {}", kept.says));
     }
     let fix = if Some(kept.says.as_str()) == ouro_cli::no_node(b"ouro needs Node ") {

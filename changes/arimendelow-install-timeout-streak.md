@@ -1,0 +1,1 @@
+When every source runs out of time installing `ouro`, `ouro-v2 doctor` turns red only after three such passes in a row. The current version stays active while the updater retries. A completed install error still turns doctor red immediately, even if another source timed out.
