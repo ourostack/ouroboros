@@ -106,11 +106,15 @@ impl OwedChat {
     }
 }
 
+/// Starts the key of a side turn, which answers one person while the chat's own turn is busy.
+pub const SIDE_TURN_PREFIX: &str = "side:";
+
 /// The messages since `?3` in the chat of message `?1`, and whether turn `?2`, which answers it,
-/// had each.
+/// had each. A side turn (`?4`) had only what it was given: older ones may still wait for the
+/// chat's own turn.
 const READ_BY_SQL: &str = "\
 SELECT trim(json_extract(i.payload, '$.params.transport_meta.message_id')) AS id,
-       i.seq <= m.seq
+       i.seq = m.seq OR (i.seq < m.seq AND NOT ?4)
        OR EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name IN ('joined:' || i.idempotency_key || char(10) || ?2,
                                    'waited:' || i.idempotency_key || char(10) || ?2,
@@ -323,8 +327,8 @@ impl ArcStore {
     }
 
     /// The platform ids of the messages the answer of turn `turn_key` had read since `since_ms`,
-    /// oldest first: those up to `inbound_key`, the message it answers, those that joined it and
-    /// those it answered as a side turn.
+    /// oldest first: `inbound_key`, the message it answers, with those before it and those that
+    /// joined, or for a side turn only those it was given.
     /// `None` when its chat has had no other message since, so the answer covers them all.
     pub fn read_by_answer(
         &self,
@@ -335,7 +339,8 @@ impl ArcStore {
         let since = to_i64(since_ms, "since_ms")?;
         let found: Vec<(String, bool)> = self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(READ_BY_SQL)?;
-            let rows = stmt.query_map(params![inbound_key, turn_key, since], |r| {
+            let beside = turn_key.starts_with(SIDE_TURN_PREFIX);
+            let rows = stmt.query_map(params![inbound_key, turn_key, since, beside], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -428,8 +433,9 @@ mod tests {
         stmt.get_status(StatementStatus::VmStep)
     }
 
-    /// An answer had read what came before its message, what joined its turn and what it answered
-    /// as a side turn, whatever kind of id the platform gives. Another chat's messages don't count.
+    /// An answer had read what came before its message and what joined its turn, and a side turn's
+    /// only what it was given, whatever kind of id the platform gives. Another chat's messages
+    /// don't count.
     #[test]
     fn an_answer_had_read_its_message_and_those_that_joined_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -455,14 +461,14 @@ mod tests {
         store
             .set_flag(&joined_flag("t1", "joined"), true, 1_000)
             .unwrap();
-        write("taken", "c1", json!("m45"));
-        store.answer_beside("t1", "taken", 1_000).unwrap();
         write("no id", "c1", serde_json::Value::Null);
         assert_eq!(read(), None);
 
-        write("other side", "c1", json!("m46"));
-        store.answer_beside("t2", "other side", 1_000).unwrap();
-        assert_eq!(read().unwrap(), ["41", "m42", "m44", "m45"]);
+        write("taken", "c1", json!("m45"));
+        store.answer_beside("side:asked", "taken", 1_000).unwrap();
+        assert_eq!(read().unwrap(), ["41", "m42", "m44"]);
+        let side = store.read_by_answer("side:asked", "asked", 0).unwrap();
+        assert_eq!(side.unwrap(), ["m42", "m45"]);
     }
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them

@@ -977,10 +977,10 @@ fn a_promise_the_busy_turn_never_gets_to_is_followed_up() {
     chat.end(&gate);
 }
 
-/// Bob writes after she does and before her side turn starts, so hers comes back after his. The word
-/// that follows up on hers still doesn't settle his.
+/// Bob's message waits unread when a side turn answers hers, whether he wrote before her or after.
+/// What she is told settles only hers, the first time and when it follows up.
 #[test]
-fn a_follow_up_is_told_without_what_someone_else_wrote() {
+fn a_side_answer_does_not_settle_what_someone_else_wrote() {
     let gate = Arc::new(Gate::default());
     let chat = Chat::stuck(&gate);
     let write = |from: &str, key: &str, text: &str| {
@@ -988,24 +988,28 @@ fn a_follow_up_is_told_without_what_someone_else_wrote() {
     };
     write("alice-ext", "m1", "make the album");
     gate.wait_reached(1);
+    write("bob-ext", "m2", "is the van here?");
     chat.pass(1);
     let host = &chat.rig.host;
     host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
-    chat.pass(1);
-    write("alice-ext", "m2", "book a table for two");
+    // The host has seen that go out, so he isn't waiting for a word any more.
+    chat.pass(30);
+    assert!(chat.asked().is_empty());
+    write("alice-ext", "m3", "book a table for two");
     chat.pass(10);
-    write("bob-ext", "m3", "is the van here?");
-    chat.pass(20);
+    write("alice-ext", "m4", "for eight o'clock");
+    write("bob-ext", "m5", "never mind");
+    chat.pass(30);
     let read = |nth: usize| {
         wait_for("the side turn's end", || ended(&chat.rig).len() == nth);
         chat.runner.arrived_read.lock().unwrap()[nth - 1].clone()
     };
-    let hers = Some(vec!["m1".to_string(), "m2".to_string()]);
+    let hers = Some(vec!["m3".to_string(), "m4".to_string()]);
     assert!(chat.side(1).contains("book a table for two"));
     assert_eq!(read(1), hers);
     chat.pass(31);
-    assert!(wrote(&chat.side(2)).contains("is the van here?"));
-    assert_eq!(read(2), None);
+    assert!(wrote(&chat.side(2)).contains("never mind"));
+    assert_eq!(read(2), Some(vec!["m5".to_string()]));
     chat.pass(601);
     assert!(wrote(&chat.side(3)).contains("book a table for two"));
     assert_eq!(read(3), hers);

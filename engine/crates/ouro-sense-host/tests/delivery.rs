@@ -794,8 +794,8 @@ impl SenseHandler for FoundLater {
 #[test]
 fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
     let own = "side:imessage:imessage:q1";
-    // One that follows up adds when it began, and may start from what came back.
-    let again = "side:back:imessage:imessage:q1@1800000000000";
+    // One that follows up adds when it began.
+    let again = "side:imessage:imessage:q1@1800000000000";
     for (key, wrote_again) in [(own, false), (own, true), (again, true)] {
         let runner = FnRunner::new(|_, _| TurnReply::Silent);
         let rig = rig_with(runner.clone(), imessage);
