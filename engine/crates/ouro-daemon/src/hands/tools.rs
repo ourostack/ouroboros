@@ -1180,6 +1180,31 @@ impl DaemonTools {
         self
     }
 
+    /// Refuses, once, a message to a chat where another copy already sent these words, or may
+    /// have sent something.
+    fn not_sent_by_a_copy(
+        &self,
+        copies: &Copies,
+        session: &str,
+        to: &Destination<'_>,
+        text: &str,
+        said: &str,
+    ) -> Result<(), String> {
+        let Some((key, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
+            return Ok(());
+        };
+        let call = (
+            session.to_string(),
+            format!("copy\0{}", sent_content(to, text)),
+        );
+        let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+        if told.get(&call) == Some(&key) {
+            return Ok(());
+        }
+        told.insert(call, key);
+        Err(note)
+    }
+
     fn send_message(
         &self,
         input: &Value,
@@ -1224,6 +1249,11 @@ impl DaemonTools {
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        // Another copy must know of a send to somebody outside the chat this turn answers before
+        // it goes, whichever way it goes; a plain answer in that chat waits for nothing.
+        let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
+        let told = self.copies.get().filter(|_| elsewhere);
+        let said = sent_text(text, &attachments);
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
@@ -1242,17 +1272,28 @@ impl DaemonTools {
                     .collect();
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
-                return copies
-                    .send_through_another(
-                        For::SendMessage,
-                        &ctx.session_id,
-                        ctx.trust,
-                        &idempotency_key,
-                        &input,
-                        &attachments,
-                        cancel,
-                    )
-                    .map_err(|e| e.why);
+                if let Some(copies) = told {
+                    if !copies.announced(&idempotency_key) {
+                        self.not_sent_by_a_copy(copies, &ctx.session_id, &to, text, &said)?;
+                    }
+                    let from = &ctx.session_id;
+                    // It logs why it couldn't, and the send goes anyway.
+                    let _ =
+                        copies.before_send(&idempotency_key, sense, conversation_id, from, &said);
+                }
+                let sent = copies.send_through_another(
+                    For::SendMessage,
+                    &ctx.session_id,
+                    ctx.trust,
+                    &idempotency_key,
+                    &input,
+                    &attachments,
+                    cancel,
+                );
+                if let Some(copies) = told {
+                    copies.after_send_elsewhere(&idempotency_key, &sent);
+                }
+                return sent.map_err(|e| e.why);
             }
         }
         let host = self.connected_host(sense)?;
@@ -1305,23 +1346,9 @@ impl DaemonTools {
                 return Err(note);
             }
         }
-        // Another copy must know of a send to somebody outside the chat this turn answers before
-        // it goes; a plain answer in that chat waits for nothing.
-        let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
-        let copies = self.copies.get().filter(|_| elsewhere);
-        let said = sent_text(text, &attachments);
-        if let Some(copies) = copies.filter(|_| !tried)
-            && let Some((key, note)) = copies.sent_elsewhere(sense, conversation_id, &said)
-        {
-            let call = (
-                ctx.session_id.clone(),
-                format!("copy\0{}", sent_content(&to, text)),
-            );
-            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            if told.get(&call) != Some(&key) {
-                told.insert(call, key);
-                return Err(note);
-            }
+        let copies = told;
+        if let Some(copies) = copies.filter(|_| !tried) {
+            self.not_sent_by_a_copy(copies, &ctx.session_id, &to, text, &said)?;
         }
         {
             let content = sent_content(&to, text);
@@ -1339,13 +1366,28 @@ impl DaemonTools {
             {
                 return Err(why);
             }
+        }
+        let unannounced = copies.and_then(|copies| {
+            let from = &ctx.session_id;
+            (copies.before_send(&idempotency_key, sense, conversation_id, from, &said)).err()
+        });
+        if attachments.is_empty() {
             let handed = Handed {
                 from: &ctx.session_id,
                 text: goes,
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
             };
-            let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
+            let relayed = host.relay(sense, conversation_id, &handed, ctx.trust);
+            if let Some(copies) = copies {
+                match &relayed {
+                    Ok(Relayed::NoRunningTurn) => {}
+                    Ok(_) => copies
+                        .after_handing(&idempotency_key, host.handed_key(sense, &idempotency_key)),
+                    Err(_) => copies.after_send(&idempotency_key, true),
+                }
+            }
+            let note = match relayed? {
                 Relayed::NoRunningTurn => None,
                 Relayed::Handed => Some(
                     "the turn there says it, or it goes out as written; if left out, it comes back to you. Don't resend it",
@@ -1356,10 +1398,6 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
-        let unannounced = copies.and_then(|copies| {
-            let from = &ctx.session_id;
-            (copies.before_send(&idempotency_key, sense, conversation_id, from, &said)).err()
-        });
         let sent =
             self.recorder()
                 .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {

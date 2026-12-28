@@ -1278,6 +1278,103 @@ mod promises {
     }
 
     #[test]
+    fn a_copy_that_cannot_open_its_own_last_note_still_tells_the_others_it_is_there() {
+        let w = World::new();
+        unreadable_note(&w, "mini", T0);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.store.put_record(OUT, "van", &asked(T0)).unwrap();
+        exchange(&w, &a, &b);
+        assert!(!b.copies.alone());
+        assert!(b.store.get_record(OUT, "van").unwrap().is_some());
+        assert!(a.copies.promises_current() && b.copies.promises_current());
+    }
+
+    #[test]
+    fn a_promise_that_cannot_be_taken_in_holds_no_other_back() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        for id in ["another", "van"] {
+            a.store.put_record(OUT, id, &asked(T0)).unwrap();
+        }
+        rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
+            .unwrap()
+            .execute(
+                "UPDATE arc_records SET id = '../odd' WHERE id = 'another'",
+                [],
+            )
+            .unwrap();
+        a.copies.beat();
+        // Its first look at the notes finds the odd one.
+        exchange(&w, &b, &a);
+        assert!(!a.copies.alone(), "it never published");
+        assert!(b.store.get_record(OUT, "van").unwrap().is_some());
+        assert_eq!(b.store.list(OUT).unwrap().len(), 1);
+        assert!(!b.copies.promises_current());
+    }
+
+    #[test]
+    fn a_send_through_another_machine_is_told_before_it_goes_and_then_how_it_went() {
+        let w = World::new();
+        w.bundle("air");
+        let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("air"));
+        let heard = Arc::new(Heard::default());
+        let _guests = w.connect(&b, Capabilities::default(), heard.clone());
+        let up = [&a, &b, &c];
+        w.pass(MINUTE, &up);
+        let shown = || context(&c, "imessage:requester", "asker", Trust::Family, false);
+        std::thread::scope(|s| {
+            let send = |to: &'static str| {
+                let a = &a;
+                s.spawn(move || send_from(a, "imessage:requester", to, "Shuttle at four"))
+            };
+            let first = send("guest-01");
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !shown().contains("teams guest-01: going out on mini now") {
+                assert!(std::time::Instant::now() < until, "{}", shown());
+                c.copies.beat();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(heard.0.lock().unwrap().is_empty());
+            while !first.is_finished() {
+                assert!(std::time::Instant::now() < until, "it still waits");
+                w.clock.advance(SECOND);
+                b.copies.make_calls();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            first.join().unwrap().unwrap();
+        });
+        exchange(&w, &a, &c);
+        let said = shown();
+        let now = said.rsplit("<turn_context").next().unwrap();
+        assert!(
+            now.contains("teams guest-01: sent, with a receipt"),
+            "{now}"
+        );
+        assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
+    }
+
+    #[test]
+    fn a_message_a_running_turn_was_given_to_say_is_in_the_notes() {
+        let (w, first, second, teams) = teams_on_the_first();
+        let hangs = w.hang_next();
+        assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question one") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let handed = send_from(&first, "imessage:requester", "a:chat", "ready").unwrap();
+        assert_eq!(handed["handed"], true, "{handed}");
+        exchange(&w, &first, &second);
+        let shown = context(&second, "imessage:requester", "asker", Trust::Family, false);
+        assert!(
+            shown.contains("teams a:chat: going out on mini now"),
+            "{shown}"
+        );
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
     fn a_plain_answer_in_the_chat_that_asked_waits_for_no_note() {
         let (w, a, _b, heard, _senses) = guests();
         let remote = w.dir.path().join("remote.git");

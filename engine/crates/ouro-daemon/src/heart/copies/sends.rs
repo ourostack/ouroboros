@@ -10,13 +10,14 @@
 //!
 //! A plain answer in the chat a turn answers waits for none of this.
 
-use super::{Copies, MINUTE, NOTE_WINDOW, Note, lock, same_chat};
+use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat};
 use crate::hands::outbound_record::sent_text;
 use crate::hands::tools::in_chat;
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
-use ouro_arc::SideEffectStatus;
+use ouro_arc::{SideEffectRecord, SideEffectStatus, TurnStatus};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// In the note before it went out, with no journal entry yet.
@@ -45,6 +46,9 @@ pub(super) struct Sent {
     /// The [`digest`] of its words, when they are known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     said: Option<String>,
+    /// The journal key of the turn running in that chat that was given it to say.
+    #[serde(skip)]
+    given_to: Option<String>,
 }
 
 /// Tells one text from another without carrying it.
@@ -54,13 +58,19 @@ fn digest(said: &str) -> String {
 }
 
 /// How a send went, as the journal has it.
-fn went(status: SideEffectStatus) -> &'static str {
-    match status {
+fn went(row: &SideEffectRecord) -> &'static str {
+    match row.status {
+        // The other machine gave it to a turn to say, which is no proof it was said.
+        SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(only_handed) => UNKNOWN,
         SideEffectStatus::Attempted => TRYING,
         SideEffectStatus::Receipt => SENT,
         SideEffectStatus::Cleared => NOT_SENT,
         SideEffectStatus::Unknown => UNKNOWN,
     }
+}
+
+fn only_handed(receipt: &Value) -> bool {
+    receipt["handed"] == true
 }
 
 impl Sent {
@@ -106,6 +116,7 @@ impl Copies {
                 state: PLANNED.into(),
                 at_ms: now,
                 said: Some(digest(said)),
+                given_to: None,
             });
             let first = state.noted_ms == 0;
             (state.alone(now) && state.unread.is_empty(), first)
@@ -139,6 +150,35 @@ impl Copies {
         self.kick();
     }
 
+    /// Whether this copy has told of the send `key`, so that making it again is another try.
+    pub(crate) fn announced(&self, key: &str) -> bool {
+        lock(&self.state).sending.contains_key(key)
+    }
+
+    /// The send `key`, announced here, was left to another machine, which answered `said`.
+    pub(crate) fn after_send_elsewhere(&self, key: &str, said: &Result<String, NoReceipt>) {
+        let how = match said {
+            Ok(receipt) => match serde_json::from_str(receipt) {
+                Ok(receipt) if !only_handed(&receipt) => SENT,
+                _ => UNKNOWN,
+            },
+            Err(e) if e.never_sent => return self.after_send(key, true),
+            Err(_) => UNKNOWN,
+        };
+        if let Some(send) = lock(&self.state).sending.get_mut(key) {
+            send.state = how.into();
+        }
+        self.kick();
+    }
+
+    /// The send `key`, announced here, was given to the turn journaled as `turn` to say.
+    pub(crate) fn after_handing(&self, key: &str, turn: String) {
+        if let Some(send) = lock(&self.state).sending.get_mut(key) {
+            send.given_to = Some(turn);
+        }
+        self.kick();
+    }
+
     /// The sends this copy announced lately, each as the journal now has it.
     pub(super) fn sends_here(&self, now: u64) -> Vec<Sent> {
         let since = now.saturating_sub(NOTE_WINDOW);
@@ -151,12 +191,24 @@ impl Copies {
             .into_iter()
             .map(|mut s| {
                 match self.store.get_side_effect(&s.key) {
-                    // Planned here just now, or from before this copy's store was rebuilt.
-                    Ok(None) => {}
+                    // Planned here just now, or from before this copy's store was rebuilt. Once
+                    // the turn it was given to is over, it was said in that turn's own words or
+                    // came back to the agent, and nothing here says which.
+                    Ok(None) => {
+                        let over = |turn: &String| {
+                            let turn = self.store.turn_attempt(turn).ok().flatten();
+                            turn.is_none_or(|t| {
+                                !matches!(t.status, TurnStatus::Pending | TurnStatus::Running)
+                            })
+                        };
+                        if s.given_to.as_ref().is_some_and(over) {
+                            s.state = UNKNOWN.into();
+                        }
+                    }
                     // Whatever was sending it before a restart isn't any more.
                     Ok(Some(r))
                         if r.status == SideEffectStatus::Attempted && s.state == UNKNOWN => {}
-                    Ok(Some(r)) => s.state = went(r.status).into(),
+                    Ok(Some(r)) => s.state = went(&r).into(),
                     // Unread, it may have gone.
                     Err(_) => s.state = UNKNOWN.into(),
                 }
@@ -197,9 +249,10 @@ impl Copies {
                 sense: sense.into(),
                 to: to.into(),
                 from: from.into(),
-                state: went(row.status).into(),
+                state: went(&row).into(),
                 at_ms: row.attempted_at_ms,
                 said: (!files).then(|| digest(&sent_text(text, &[]))),
+                given_to: None,
             })
         }));
         for s in sends.iter_mut().filter(|s| s.open()) {
@@ -340,6 +393,7 @@ mod tests {
             state: PLANNED.into(),
             at_ms: at,
             said: None,
+            given_to: None,
         }]);
         #[derive(Deserialize)]
         struct Old {

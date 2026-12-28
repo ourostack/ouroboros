@@ -3,7 +3,8 @@
 //! once, not on every beat, and can discard it as soon as the note no longer needs it.
 
 use super::{Copies, NOTE_WINDOW, Note, SILENT, Unread, key, lock, seal, unseal};
-use ouro_arc::{CarriedPromise, promise_changed_ms};
+use ouro_arc::{ArcError, CarriedPromise, promise_changed_ms};
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -63,6 +64,20 @@ impl Copies {
         Ok(Promises { changed, earlier })
     }
 
+    /// The older promises kept as blob `id`. `None` when they can't be opened.
+    fn earlier(&self, id: &str) -> Result<Option<Vec<CarriedPromise>>, String> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let key = key(&self.place.bundle).ok_or("can't read the copies key")?;
+        let sealed = self.git(&["cat-file", "blob", id], None)?;
+        Ok(unseal(&sealed, &key))
+    }
+
+    /// Takes in what `notes` carry, and says whether that is all the other copies have. What
+    /// can't be read is left out: it must not keep this copy from publishing, or the others would
+    /// count it as gone. An error is worth another try before this copy's first note replaces
+    /// the one it left.
     pub(super) fn take_promises(&self, notes: &[Note], unread: &Unread) -> Result<bool, String> {
         let now = self.clock.now_ms();
         let (first, loaded) = {
@@ -77,8 +92,10 @@ impl Copies {
             let first = state.noted_ms == 0;
             (first, state.promises.loaded.clone())
         };
+        let mut skipped = Vec::new();
         if first && unread.iter().any(|(id, _)| id == &self.place.machine) {
-            return Err("can't recover this machine's previous note; check the copies key".into());
+            skipped
+                .push("this machine's previous note: the copies key doesn't open it".to_string());
         }
         // As for the rest of the notes, a machine long gone is no reason to wait.
         let mut complete = !unread.iter().any(|(id, at)| {
@@ -100,26 +117,51 @@ impl Copies {
                 continue;
             };
             if let Some(id) = &promises.earlier
-                && next.insert(id.clone())
-                && !loaded.contains(id)
+                && !next.contains(id)
             {
-                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("invalid promise snapshot id".into());
+                let own = note.machine == self.place.machine;
+                let older = match loaded.contains(id) {
+                    true => Ok(Some(Vec::new())),
+                    false => self.earlier(id),
+                };
+                match older {
+                    Ok(Some(older)) => {
+                        next.insert(id.clone());
+                        records.extend(older);
+                    }
+                    Err(why) if own => return Err(why),
+                    failed => {
+                        let why = failed.err().unwrap_or_else(|| "can't be opened".into());
+                        skipped.push(format!("older promises from {}: {why}", note.name));
+                        complete &= own || now.saturating_sub(note.at_ms) >= super::FORGOTTEN;
+                    }
                 }
-                let key = key(&self.place.bundle).ok_or("can't read the copies key")?;
-                let sealed = self.git(&["cat-file", "blob", id], None)?;
-                let older: Vec<CarriedPromise> =
-                    unseal(&sealed, &key).ok_or("can't open old promises")?;
-                records.extend(older);
             }
             records.extend_from_slice(&promises.changed);
         }
-        if self
-            .store
-            .take_promises(&records)
-            .map_err(|e| e.to_string())?
-        {
+        let changed = self.store.take_promises(&records).or_else(|_| {
+            let mut changed = false;
+            for record in &records {
+                match self.store.take_promises(std::slice::from_ref(record)) {
+                    Ok(took) => changed |= took,
+                    Err(e @ (ArcError::Sqlite(_) | ArcError::Io { .. })) => return Err(e),
+                    Err(e) => {
+                        skipped.push(format!("promise {}: {e}", record.id));
+                        complete = false;
+                        next.clear();
+                    }
+                }
+            }
+            Ok(changed)
+        });
+        if changed.map_err(|e| e.to_string())? {
             self.calls.promises_changed();
+        }
+        if !skipped.is_empty() {
+            self.log.emit(
+                TelemetryEvent::new("copies", "promises_skipped", Level::Warn, now)
+                    .attr("message", skipped.join("; ")),
+            );
         }
         lock(&self.state).promises.loaded = next;
         Ok(complete)

@@ -331,6 +331,10 @@ impl Repo<'_> {
         } else {
             before.clone()
         };
+        // A stale exporter can rewrite a close even without a Git conflict.
+        if self.join_promises(&base, &tree)? {
+            tree = self.git(&["write-tree"])?;
+        }
         let changes = |tree: &str| {
             self.list(&[
                 "diff",
@@ -374,21 +378,6 @@ impl Repo<'_> {
                 let said = why_out(path, nested);
                 if !left_out.contains(&said) {
                     left_out.push(said);
-                }
-            }
-        }
-        // A stale exporter can rewrite a close even without a Git conflict. Never stage a
-        // regression. Compare the immutable blobs, not files being replaced by the daemon.
-        if staged
-            .iter()
-            .any(|(_, _, path)| path.starts_with("arc/obligations/"))
-        {
-            let promises = self.promise_choices(&base, &tree)?;
-            for (_, _, path) in &staged {
-                if promises.get(*path).is_some_and(|(_, from_base)| *from_base)
-                    && !unstage[paths..].contains(path)
-                {
-                    unstage.push(path);
                 }
             }
         }
@@ -445,13 +434,40 @@ impl Repo<'_> {
         self.commit(again)
     }
 
+    /// Stages each changed promise in `tree` as it and `base` have it together, and puts that in
+    /// the file too: left as it was, the file would be an edit that stops the next merge of it.
+    /// Whether any changed.
+    fn join_promises(&self, base: &str, tree: &str) -> Result<bool, String> {
+        let mut entries = String::new();
+        let mut paths = String::new();
+        for (path, (id, staged)) in self.promise_choices(base, tree)? {
+            if id != staged {
+                entries.push_str(&format!("100644 {id}\t{path}\0"));
+                paths.push_str(&format!("{path}\0"));
+            }
+        }
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        self.ready()?;
+        let whole =
+            |args: &[&str], input: &str| self.run(args, Some(input), LONG, &AtomicBool::new(false));
+        whole(&["update-index", "-z", "--index-info"], &entries)?;
+        whole(
+            &["checkout-index", "--force", "--index", "-z", "--stdin"],
+            &paths,
+        )?;
+        Ok(true)
+    }
+
     /// Each changed promise present on both sides: the blob both agree on, which has every step
-    /// either finished, and whether it is the first side's as it was.
+    /// either finished, and the blob the second side has. A side that isn't a promise loses to
+    /// one that is; with none, the file is left to git.
     fn promise_choices(
         &self,
         first: &str,
         second: &str,
-    ) -> Result<BTreeMap<String, (String, bool)>, String> {
+    ) -> Result<BTreeMap<String, (String, String)>, String> {
         let diff = self.list(&[
             "diff",
             "--raw",
@@ -476,24 +492,30 @@ impl Repo<'_> {
             }
             let promise = |id: &str| -> Result<_, String> {
                 let text = self.git(&["cat-file", "blob", id])?;
-                let body = serde_json::from_str(&text)
-                    .map_err(|e| format!("can't read `{path}` as a promise: {e}"))?;
-                ouro_arc::CarriedPromise::from_snapshot(path, body)
-                    .ok_or_else(|| format!("check the id and contents of `{path}` before syncing"))
+                let body = serde_json::from_str(&text).ok();
+                Ok(body.and_then(|body| ouro_arc::CarriedPromise::from_snapshot(path, body)))
             };
-            let (one, two) = (promise(a)?, promise(b)?);
-            let joined = one.joined(&two);
-            let id = if joined == one {
-                a.to_string()
-            } else if joined == two {
-                b.to_string()
-            } else {
-                let text = serde_json::to_string_pretty(&joined.body).map_err(|e| e.to_string())?;
-                let write = ["hash-object", "-w", "--stdin"];
-                let id = self.run(&write, Some(&format!("{text}\n")), SHORT, self.stopped)?;
-                id.trim().to_string()
+            let id = match (promise(a)?, promise(b)?) {
+                (None, None) => continue,
+                (Some(_), None) => a.to_string(),
+                (None, Some(_)) => b.to_string(),
+                (Some(one), Some(two)) => {
+                    let joined = one.joined(&two);
+                    if joined == one {
+                        a.to_string()
+                    } else if joined == two {
+                        b.to_string()
+                    } else {
+                        let text = serde_json::to_string_pretty(&joined.body)
+                            .map_err(|e| e.to_string())?;
+                        let write = ["hash-object", "-w", "--stdin"];
+                        let text = format!("{text}\n");
+                        let id = self.run(&write, Some(&text), SHORT, self.stopped)?;
+                        id.trim().to_string()
+                    }
+                }
             };
-            choices.insert(path.clone(), (id, joined == one));
+            choices.insert(path.clone(), (id, b.to_string()));
         }
         Ok(choices)
     }
@@ -1394,6 +1416,70 @@ mod tests {
             w.sh("git -C remote.git show main:diary.md"),
             "something else"
         );
+        // The file has what the branch has, so the next change to it can still come in.
+        assert_eq!(w.sh(&format!("cat twin.ouro/{path}")), kept);
+        fs::write(w.bundle().join(path), pending).unwrap();
+        let later = r#"{"status":"kept","updatedAtMs":3000}"#;
+        w.sh(&format!(
+            "cd other && git pull -q && echo '{later}' > {path} && git commit -qam later && git push -q"
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh(&show), later);
+        assert_eq!(w.sh(&format!("cat twin.ouro/{path}")), later);
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+    }
+
+    #[test]
+    fn a_step_finished_here_joins_one_the_branch_already_had() {
+        let w = World::new();
+        let path = "arc/obligations/one.json";
+        let body = |at: u64, first: Option<&str>, second: Option<&str>| {
+            json!({"status": "asked", "updatedAtMs": at,
+                   "steps": [{"step": "book", "done": first}, {"step": "tell", "done": second}]})
+        };
+        w.sh(&format!(
+            "cd other && mkdir -p arc/obligations && echo '{}' > {path} &&
+            git add arc && git commit -qm booked && git push -q &&
+            cd ../twin.ouro && git pull -q origin main && echo '{}' > {path}",
+            body(1000, Some("booked"), None),
+            body(2000, None, Some("told")),
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        let both = body(2000, Some("booked"), Some("told"));
+        for show in [
+            format!("git -C remote.git show main:{path}"),
+            format!("cat twin.ouro/{path}"),
+        ] {
+            assert_eq!(serde_json::from_str::<Value>(&w.sh(&show)).unwrap(), both);
+        }
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+    }
+
+    #[test]
+    fn a_promise_file_nobody_can_read_stops_no_sync_and_a_good_one_replaces_it() {
+        let w = World::new();
+        let path = "arc/obligations/one.json";
+        let good = r#"{"status":"asked","updatedAtMs":2000}"#;
+        w.sh(&format!(
+            "cd other && mkdir -p arc/obligations && echo 'half a' > {path} &&
+            git add arc && git commit -qm odd && git push -q &&
+            cd ../twin.ouro && git pull -q origin main && echo 'half b' > {path}"
+        ));
+        let show = format!("git -C remote.git show main:{path}");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh(&show), "half b");
+        // Repaired there, while something else changed here.
+        w.sh(&format!(
+            "cd other && git pull -q && echo '{good}' > {path} && git commit -qam repaired && git push -q
+            cd ../twin.ouro && echo new > diary.md"
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh(&format!("cat twin.ouro/{path}")), good);
+        // Broken here, the branch's good one stays.
+        fs::write(w.bundle().join(path), r#"{"id":"another"}"#).unwrap();
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh(&show), good);
+        assert_eq!(w.sh(&format!("cat twin.ouro/{path}")), good);
     }
 
     #[test]
