@@ -2610,8 +2610,10 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
         .unwrap()
         .unwrap();
     let told = store.list_scheduled_tasks().unwrap();
+    // `status` adds the bundle to a command it names, so it can be pasted.
+    let notice = summary.replace(&format!(" --bundle {b}"), "");
     assert_eq!(
-        told.iter().filter(|t| t.prompt == summary).count(),
+        told.iter().filter(|t| t.prompt == notice).count(),
         1,
         "{told:#?}"
     );
