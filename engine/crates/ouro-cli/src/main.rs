@@ -12,23 +12,15 @@ fn main() {
     ouro_core::panics::end_process_on_panic();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stdout: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
-    let mut printed = Ok(());
     let out = ouro_cli::run_printing(
         &args,
         &mut std::io::stdin().lock() as &mut dyn Read,
         Some(stdout),
-        |out| printed = print(out),
+        |out| {
+            print!("{}", out.stdout);
+            std::io::stdout().flush().expect("print the answer");
+            eprint!("{}", out.stderr);
+        },
     );
-    if let Err(error) = printed {
-        let _ = writeln!(std::io::stderr(), "Cannot print the answer: {error}");
-        std::process::exit(1);
-    }
     std::process::exit(out.exit);
-}
-
-fn print(out: &ouro_cli::Output) -> std::io::Result<()> {
-    let mut stdout = std::io::stdout();
-    stdout.write_all(out.stdout.as_bytes())?;
-    stdout.flush()?;
-    std::io::stderr().write_all(out.stderr.as_bytes())
 }
