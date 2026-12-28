@@ -1,5 +1,6 @@
 //! What a Windows daemon's record proves, and what `up` does when it proves nothing.
 
+use ouro_daemon::control_api::Startup;
 use ouro_daemon::{ControlClient, DaemonDescriptor, read_descriptor};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn bundle(dir: &Path) -> PathBuf {
     let root = dir.join("keeper.ouro");
@@ -43,6 +45,13 @@ struct Down(PathBuf, Option<String>);
 
 impl Down {
     fn stop(&self) {
+        // One still starting has no record to be stopped by.
+        for _ in 0..600 {
+            if !Startup::in_progress(&self.0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let _ = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["down", "--json", "--bundle"])
             .arg(&self.0)
@@ -169,6 +178,16 @@ fn up_starts_nothing_beside_a_daemon_whose_record_cannot_place_it() {
     assert!(unplaced["windows_process"]["bundle_id"].is_string());
     assert_eq!(unplaced["sense_socket"], socket);
 
+    let link = dir.path().join("link.ouro");
+    let linked = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&link, &root])
+        .output()
+        .unwrap();
+    assert!(linked.status.success(), "{linked:?}");
+    let status = call(&link, &["status"]);
+    assert_eq!(status["data"]["daemon_running"], true, "{status}");
+
     // The same record in another folder is proven not to be that folder's.
     let copy = bundle(&dir.path().join("copy"));
     std::fs::write(DaemonDescriptor::path_for(&copy), &record).unwrap();
@@ -182,7 +201,8 @@ fn up_starts_nothing_beside_a_daemon_whose_record_cannot_place_it() {
     std::fs::write(DaemonDescriptor::path_for(&copy), others.to_string()).unwrap();
     let status = call(&copy, &["status"]);
     assert_eq!(status["data"]["daemon_running"], false, "{status}");
-    // The same folder by another path is no other bundle.
+    let own: DaemonDescriptor = serde_json::from_value(others.clone()).unwrap();
+    assert!(own.may_contact(&link), "a link to the folder is no other");
     let detour = dir.path().join("copy").join("..").join("keeper.ouro");
     others["sense_socket"] = json!(detour.join("state").join("sense.sock"));
     let own: DaemonDescriptor = serde_json::from_value(others).unwrap();

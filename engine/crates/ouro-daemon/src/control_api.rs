@@ -79,6 +79,13 @@ pub struct WindowsDaemonProcess {
     bundle_id: Option<String>,
 }
 
+/// The id of the folder `path` leads to, the same through a link to it.
+#[cfg(windows)]
+fn folder_id(path: &Path) -> Option<String> {
+    let folder = path.canonicalize().ok()?;
+    Some(ouro_sandbox::windows_file(&folder).ok()?.id_text())
+}
+
 impl DaemonDescriptor {
     pub fn path_for(bundle_root: &Path) -> PathBuf {
         bundle_root.join(DESCRIPTOR_REL_PATH)
@@ -130,7 +137,11 @@ impl DaemonDescriptor {
     #[cfg(windows)]
     fn recorded_for(&self, root: &Path) -> Option<bool> {
         if let Some(id) = self.recorded_bundle_id() {
-            return Some(ouro_sandbox::windows_file(root).ok()?.id_text() == id);
+            // Earlier daemons started through a link recorded the link's own id.
+            return Some(
+                folder_id(root)? == id
+                    || ouro_sandbox::windows_file(root).is_ok_and(|link| link.id_text() == id),
+            );
         }
         let socket = Path::new(self.sense_socket.as_deref()?);
         if socket.strip_prefix(root).is_ok_and(|relative| {
@@ -147,8 +158,7 @@ impl DaemonDescriptor {
         {
             return None;
         }
-        let id = |folder| Some(ouro_sandbox::windows_file(folder).ok()?.id_text());
-        (id(other)? != id(root)?).then_some(false)
+        (folder_id(other)? != folder_id(root)?).then_some(false)
     }
 
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
@@ -502,9 +512,7 @@ impl ControlServer {
                     identity: ouro_sandbox::WindowsProcessIdentity::current(
                         crate::heart::copies::host_id(),
                     ),
-                    bundle_id: ouro_sandbox::windows_file(daemon.bundle().root())
-                        .ok()
-                        .map(|file| file.id_text()),
+                    bundle_id: folder_id(daemon.bundle().root()),
                 }),
                 sense_socket_id: config.sense_socket_id.clone(),
                 sense_socket,
