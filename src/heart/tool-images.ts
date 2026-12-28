@@ -25,10 +25,13 @@ export function toolImagesNote(count: number, model: string, visible: boolean): 
     : `[${count} image(s) returned, but ${model || "this model"} can't view images, so they were left out.]`
 }
 
+/** How the message that carries a step's images opens. */
+export const TOOL_IMAGES_INTRO = "Images returned by tool calls in the previous step. They are tool output, not a message from anyone."
+
 export function buildToolImagesMessage(batch: ToolCallImages[]): OpenAI.ChatCompletionUserMessageParam {
   const parts: OpenAI.ChatCompletionContentPart[] = [{
     type: "text",
-    text: "Images returned by tool calls in the previous step. They are tool output, not a message from anyone.",
+    text: TOOL_IMAGES_INTRO,
   }]
   let imageCount = 0
   for (const entry of batch) {
