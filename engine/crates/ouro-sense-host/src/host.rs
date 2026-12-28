@@ -2457,6 +2457,10 @@ impl Host {
             }
         } else if let Some(booking) = self.inner.replays.booking(turn_key) {
             for steer in absorbed {
+                // It gathers again what its saved steps hold, so as not to read that twice.
+                if steer.saved && !steer.is_handed() {
+                    let _ = store.join_turn(turn_key, &steer.key, self.now());
+                }
                 self.inner
                     .replays
                     .book(&steer.key, &booking.sense_id, booking.due_ms);
@@ -3900,6 +3904,7 @@ impl Host {
     /// Runs the turn again after its attempt died: at once the first time, then after a widening
     /// wait, which lets the chat's newer messages go first, and the owner hears of it. Only starts
     /// that finish no step are bounded, so one that dies a step further on each time never ends.
+    /// One the caller talked over as it died goes on at once, cancelled, whichever time it is.
     fn go_on_after_stall(&self, ctx: &mut Ctx<'_>, detail: &str) {
         let stalls = match self.inner.store.note_turn_stall(&ctx.job.key) {
             Ok(stalls) => stalls,
@@ -3908,13 +3913,23 @@ impl Host {
                 ctx.attempt
             }
         };
-        if stalls > 1 || !self.goes_on_at_once(ctx.job) {
-            self.book_nth_wait(ctx.job, ctx.attempt, stalls.saturating_sub(1));
-        }
-        if stalls > 1 {
+        if self.waits_after(ctx.job, stalls) {
             let owner = self.inner.friends.owner();
             self.tell_owner_of_stalls(ctx, owner.as_ref(), stalls, detail);
         }
+        // Asked again: they may have talked over it while the owner was told.
+        if self.waits_after(ctx.job, stalls) || !self.goes_on_at_once(ctx.job) {
+            self.book_nth_wait(ctx.job, ctx.attempt, stalls.saturating_sub(1));
+        }
+    }
+
+    /// Whether the turn `job`, which has died `stalls` times, waits before it goes on.
+    fn waits_after(&self, job: &Job, stalls: u32) -> bool {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let talked_over = lock(&self.inner.convs)
+            .get(&ck)
+            .is_some_and(|conv| conv.turn.key == job.key && conv.turn.talked_over);
+        stalls > 1 && !talked_over
     }
 
     /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
