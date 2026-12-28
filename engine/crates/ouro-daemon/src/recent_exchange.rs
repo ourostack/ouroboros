@@ -1100,6 +1100,7 @@ mod tests {
                 text: "THREE",
                 in_reply_to: None,
                 key: "k",
+                asked_by: None,
             };
             [
                 note_text(from, AT, "ONE [at noon]"),
