@@ -977,6 +977,41 @@ fn a_promise_the_busy_turn_never_gets_to_is_followed_up() {
     chat.end(&gate);
 }
 
+/// Bob writes after she does and before her side turn starts, so hers comes back after his. The word
+/// that follows up on hers still doesn't settle his.
+#[test]
+fn a_follow_up_is_told_without_what_someone_else_wrote() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    let write = |from: &str, key: &str, text: &str| {
+        chat.send(from, key, text, json!({ "message_id": key }));
+    };
+    write("alice-ext", "m1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    write("alice-ext", "m2", "book a table for two");
+    chat.pass(10);
+    write("bob-ext", "m3", "is the van here?");
+    chat.pass(20);
+    let read = |nth: usize| {
+        wait_for("the side turn's end", || ended(&chat.rig).len() == nth);
+        chat.runner.arrived_read.lock().unwrap()[nth - 1].clone()
+    };
+    let hers = Some(vec!["m1".to_string(), "m2".to_string()]);
+    assert!(chat.side(1).contains("book a table for two"));
+    assert_eq!(read(1), hers);
+    chat.pass(31);
+    assert!(wrote(&chat.side(2)).contains("is the van here?"));
+    assert_eq!(read(2), None);
+    chat.pass(601);
+    assert!(wrote(&chat.side(3)).contains("book a table for two"));
+    assert_eq!(read(3), hers);
+    chat.end(&gate);
+}
+
 /// The busy turn had read hers, so nothing comes back. She hears how it stands all the same.
 #[test]
 fn a_message_the_busy_turn_read_is_followed_up_too() {

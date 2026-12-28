@@ -7301,7 +7301,7 @@ fn hosts_words(text: &str) -> bool {
 
 /// The turn whose own words went out as `key`, and the message it answers.
 fn answered_by(key: &str) -> Option<(&str, &str)> {
-    if let Some(inbound) = key.strip_prefix("side:") {
+    if let Some(inbound) = side::answered_beside(key) {
         return Some((key, inbound));
     }
     let (turn, _) = key
