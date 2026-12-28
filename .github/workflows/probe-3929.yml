@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
+  candidate:
     strategy:
       fail-fast: false
       matrix:
@@ -16,17 +16,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          ref: 18a1f3b77a906575ee8b45473fb663d634ac8325
-          path: previous
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          ref: 8dc14d9dff6cacaaeb6337752cb0265823f3a643
-          path: released
-          persist-credentials: false
-      - name: Put the same bounded fixtures on each released source tree
+      - name: Check the synthetic fixture prerequisites
         run: |
           set -eu
           if [ "$RUNNER_OS" = macOS ]; then
@@ -36,16 +26,14 @@ jobs:
             fi
           fi
           test -x /usr/bin/timeout || test -x /opt/homebrew/bin/gtimeout || test -x /usr/local/bin/gtimeout
-          for tree in previous released; do
-            git -C "$tree" rev-parse HEAD
-            cp engine/crates/ouro-sandbox/tests/{main,foreground}.rs "$tree/engine/crates/ouro-sandbox/tests/"
-          done
-      - name: v2-2.0.35
-        working-directory: previous/engine
+          git rev-parse HEAD
+      - name: Run the bounded foreground fixtures and existing stop cases
+        working-directory: engine
         run: |
-          cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
-      - name: v2-2.0.36
+          cargo test --locked -p ouro-sandbox --no-fail-fast -- foreground:: exec::tests:: macos_stopping_a_call_stops_what_timeout_runs macos_commands_have_a_timeout our_timeout_runs_host_commands a_guest_can_run_the_timeout --nocapture
+      - name: Check formatting and lint on the same runner
         if: ${{ !cancelled() }}
-        working-directory: released/engine
+        working-directory: engine
         run: |
-          cargo test --locked -p ouro-sandbox --test ouro-sandbox -- foreground:: --nocapture
+          cargo fmt -p ouro-sandbox --check
+          cargo clippy --locked -p ouro-sandbox --all-targets -- -D warnings

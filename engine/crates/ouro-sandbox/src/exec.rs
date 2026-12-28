@@ -10,8 +10,13 @@ use serde::Serialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod descendants;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerHandle {
@@ -77,27 +82,69 @@ pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
     }
 }
 
-fn capture(
-    mut stream: impl Read + Send + 'static,
+#[derive(Clone)]
+struct Capture {
     cap: usize,
     turn: CancelToken,
-) -> JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    turn.beat();
-                    // Keep draining past the cap so the child never blocks on a full pipe.
-                    let room = cap.saturating_sub(kept.len());
-                    kept.extend_from_slice(&buf[..n.min(room)]);
+    #[cfg(unix)]
+    until: Arc<OnceLock<Instant>>,
+}
+
+impl Capture {
+    fn start(
+        &self,
+        #[cfg(unix)] mut stream: impl Read + std::os::fd::AsRawFd + Send + 'static,
+        #[cfg(not(unix))] mut stream: impl Read + Send + 'static,
+    ) -> JoinHandle<std::io::Result<Vec<u8>>> {
+        let capture = self.clone();
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                #[cfg(unix)]
+                if !capture.ready(stream.as_raw_fd())? {
+                    continue;
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => return Ok(kept),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                    Ok(n) => {
+                        capture.turn.beat();
+                        // Keep draining past the cap so the child never blocks on a full pipe.
+                        let room = capture.cap.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
                 }
             }
+        })
+    }
+
+    /// Only this reader owns the pipe. A writer that escaped cleanup must not keep it blocked.
+    #[cfg(unix)]
+    fn ready(&self, fd: std::os::fd::RawFd) -> std::io::Result<bool> {
+        if self.until.get().is_some_and(|end| Instant::now() >= *end) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "a worker still held the command's output open after cleanup",
+            ));
         }
-        kept
-    })
+        let mut pipe = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pipe` is one live pollfd and the stream owns its descriptor for the call.
+        #[allow(unsafe_code)]
+        let n = unsafe { libc::poll(&mut pipe, 1, crate::stop::GRACE.as_millis() as i32) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(n > 0)
+    }
 }
 
 fn clip(text: &str, max_chars: usize) -> (String, bool) {
@@ -157,14 +204,14 @@ pub fn run(
     )?;
     #[cfg(windows)]
     let mut foreground = foreground;
-    let out = child
-        .stdout
-        .take()
-        .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
-    let err = child
-        .stderr
-        .take()
-        .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
+    let capture = Capture {
+        cap: limits.max_capture_bytes,
+        turn: cancel.clone(),
+        #[cfg(unix)]
+        until: Arc::default(),
+    };
+    let out = child.stdout.take().map(|s| capture.start(s));
+    let err = child.stderr.take().map(|s| capture.start(s));
     let _within = cancel.within(limit);
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
@@ -190,7 +237,19 @@ pub fn run(
     // The tool call is over: nothing it started may keep running.
     let interrupted = cancelled || timed_out;
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
-    if let Err(e) = foreground.end(interrupted, output_open)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let workers = (interrupted && !matches!(launch.backend, BackendKind::Container { .. }))
+        .then(|| descendants::Workers::stop(child.id()));
+    let ended = foreground.end(interrupted, output_open);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let ended = workers
+        .map_or(Ok(()), descendants::Workers::finish)
+        .and(ended);
+    #[cfg(unix)]
+    let until = *capture
+        .until
+        .get_or_init(|| Instant::now() + crate::stop::GRACE);
+    if let Err(e) = ended
         && (interrupted || output_open())
     {
         // It still runs, so waiting for it or its output could take as long as it likes.
@@ -198,11 +257,33 @@ pub fn run(
         std::thread::spawn(move || child.wait());
         return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
+    #[cfg(unix)]
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            other => {
+                let pid = child.id();
+                std::thread::spawn(move || child.wait());
+                return Err(SandboxError::Cleanup(format!(
+                    "process {pid} did not exit: {other:?}"
+                )));
+            }
+        }
+    };
+    #[cfg(not(unix))]
     let status = child.wait().ok();
     #[cfg(windows)]
     foreground.finish()?;
-    let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let (out_bytes, err_bytes) = (join(out), join(err));
+    let join = |h: Option<JoinHandle<std::io::Result<Vec<u8>>>>| {
+        h.map_or(Ok(Vec::new()), |reader| {
+            reader
+                .join()
+                .map_err(|_| SandboxError::Cleanup("output reader panicked".into()))?
+                .map_err(|e| SandboxError::Cleanup(e.to_string()))
+        })
+    };
+    let (out_bytes, err_bytes) = (join(out)?, join(err)?);
     let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
     let err_full = String::from_utf8_lossy(&err_bytes).into_owned();
     let (stdout, stdout_truncated) = clip(&out_full, limits.max_output_chars);
@@ -276,6 +357,30 @@ pub fn spawn_detached(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipe_held_open_after_cleanup_cannot_strand_a_reader() {
+        let capture = Capture {
+            cap: 12,
+            turn: CancelToken::new(),
+            until: Arc::default(),
+        };
+        let (reader, writer) = std::io::pipe().unwrap();
+        let thread = capture.start(reader);
+        capture
+            .until
+            .set(Instant::now() + crate::stop::GRACE)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(writer);
+        assert_eq!(
+            thread.join().unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
 
     fn worker(script: &str, turn: &CancelToken, timeout_ms: u64) -> RunOutput {
         #[cfg(target_os = "macos")]

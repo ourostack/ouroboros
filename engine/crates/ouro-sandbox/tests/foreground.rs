@@ -59,21 +59,23 @@ fn stopped(script: &str, cancel: bool) {
 }
 
 #[test]
-fn deadline_stops_an_absolute_timeout_and_its_worker() {
-    let Some(timeout) = [
+fn deadline_and_cancel_stop_a_nested_timeout_and_its_worker() {
+    let timeout = [
         "/usr/bin/timeout",
         "/opt/homebrew/bin/gtimeout",
         "/usr/local/bin/gtimeout",
     ]
     .into_iter()
-    .find(|path| Path::new(path).is_file()) else {
-        // Older Macs have no system timeout.
-        return;
+    .find(|path| Path::new(path).is_file());
+    let script = match timeout {
+        Some(path) => format!(r#"{path} 7 /bin/sh -c 'echo "$PPID $$"; exec /bin/sleep 8'; :"#),
+        // Without a system timeout, make the same separate process group.
+        None => {
+            r#"/usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$\n"; sleep 7'; :"#.into()
+        }
     };
-    stopped(
-        &format!(r#"{timeout} 7 /bin/sh -c 'echo "$PPID $$"; exec /bin/sleep 8'; :"#),
-        false,
-    );
+    stopped(&script, false);
+    stopped(&script, true);
 }
 
 #[test]
