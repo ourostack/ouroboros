@@ -2,6 +2,7 @@
 //! A Family turn may also name any other file on the machine, as its shell can. Below that, a path
 //! that resolves (through `..` or a symlink) outside the root is refused before anything is touched.
 
+use crate::plain::{self, How};
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
 use ouro_core::waiting::BESIDE;
@@ -409,26 +410,15 @@ pub(crate) fn glob_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&out).map_err(|e| format!("bad glob: {e}"))
 }
 
-fn walk(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+fn walk(dir: &Path, trust: Trust, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
+    for (path, is_dir) in plain::list(dir, trust).unwrap_or_default() {
         if skip.contains(&path) {
             continue;
         }
-        if kind.is_dir() {
-            if entry.file_name() != ".git" {
-                walk(&path, skip, out);
-            }
-        } else if kind.is_file() {
+        if !is_dir {
             out.push(path);
+        } else if !path.ends_with(".git") {
+            walk(&path, trust, skip, out);
         }
         if out.len() > MAX_WALK_FILES {
             return;
@@ -447,15 +437,15 @@ pub(crate) fn files_under(place: &Place, trust: Trust, dir: &Path) -> (Vec<PathB
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let mut skip = home.map_or_else(Vec::new, |h| ouro_sandbox::protected_folders(Path::new(&h)));
     skip.extend(place.hidden(trust));
-    files_under_skipping(dir, &skip)
+    files_under_skipping(dir, trust, &skip)
 }
 
 /// [`files_under`] with the folders to leave out given. A workspace that is itself inside one
 /// is still walked: only a folder met on the way down is skipped, so macOS never asks about
 /// Desktop or the Music library because the workspace is the whole home.
-fn files_under_skipping(dir: &Path, skip: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+fn files_under_skipping(dir: &Path, trust: Trust, skip: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     let mut files = Vec::new();
-    walk(dir, skip, &mut files);
+    walk(dir, trust, skip, &mut files);
     let capped = files.len() > MAX_WALK_FILES;
     files.truncate(MAX_WALK_FILES);
     (files, capped)
@@ -520,7 +510,7 @@ fn text_of(place: &Place, trust: Trust, requested: &str, path: &Path) -> Result<
     if meta.is_dir() {
         return Err(format!("`{requested}` is a directory, not a file"));
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = plain::read(path, trust).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".to_string())
 }
 
@@ -638,13 +628,13 @@ impl FsTools {
                 MAX_SCAN_BYTES >> 20
             ));
         }
-        let mut reader = text::open(&path).map_err(|e| e.to_string())?;
+        let mut reader = text::open(&path, ctx.trust).map_err(|e| e.to_string())?;
         if text::looks_binary(&mut reader).map_err(|e| e.to_string())? {
             return Err(format!(
                 "`{requested}` is a binary file (it contains NUL bytes); read_file shows text, and view_image shows images"
             ));
         }
-        let total = text::count_lines(&path).map_err(|e| e.to_string())?;
+        let total = text::count_lines(&path, ctx.trust).map_err(|e| e.to_string())?;
         if total == 0 {
             return Ok("[the file is empty: 0 lines]".into());
         }
@@ -708,17 +698,13 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {
-            let mut file = std::fs::OpenOptions::new();
-            let file = file.create(true).read(true).append(true).open(&path);
+            let file = plain::open(&path, ctx.trust, How::Append);
             let mut last = *b"\n";
             file.and_then(|mut f| {
-                if had > 0 {
+                if f.metadata()?.len() > 0 {
                     f.seek(SeekFrom::End(-1))?;
                     f.read_exact(&mut last)?;
                 }
@@ -732,7 +718,7 @@ impl FsTools {
                 "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
             )
         } else {
-            std::fs::write(&path, content).map_err(|e| e.to_string())?;
+            plain::replace(&path, ctx.trust, content.as_bytes()).map_err(|e| e.to_string())?;
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
                 had => format!(
@@ -793,7 +779,7 @@ impl FsTools {
                 } else {
                     text.replacen(wanted.as_ref(), &replacement, 1)
                 };
-                std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+                plain::replace(&path, ctx.trust, updated.as_bytes()).map_err(|e| e.to_string())?;
                 // Where each replacement now starts: earlier ones shift the later ones.
                 let shift =
                     replacement.matches('\n').count() as i64 - wanted.matches('\n').count() as i64;
@@ -977,11 +963,11 @@ mod tests {
         let skip = ouro_sandbox::protected_folders(&home);
         let names =
             |files: Vec<PathBuf>| -> Vec<String> { files.iter().map(|p| rel(&home, p)).collect() };
-        let (files, capped) = files_under_skipping(&home, &skip);
+        let (files, capped) = files_under_skipping(&home, Trust::Own, &skip);
         assert!(!capped);
         assert_eq!(names(files), vec!["code/c.txt", "notes.txt"]);
         // A workspace inside a guarded folder is the owner's choice and is walked.
-        let (files, _) = files_under_skipping(&home.join("Desktop"), &skip);
+        let (files, _) = files_under_skipping(&home.join("Desktop"), Trust::Own, &skip);
         assert_eq!(names(files), vec!["Desktop/a.txt"]);
     }
 

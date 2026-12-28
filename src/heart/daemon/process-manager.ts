@@ -2,7 +2,9 @@ import { spawn as nodeSpawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import * as path from "path"
 import { getRepoRoot } from "../identity"
+import { redactString } from "../../nerves/redact"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { EXIT_REASON_MESSAGE } from "../../senses/entry-failure"
 import { killProcessTree, listProcesses, processTreeTargets, sendSignal, targetsStillInTree, type ProcessRow } from "./process-tree"
 import { parseMaxOldSpaceMb, parseMaxOldSpaceMbFromNodeOptions } from "./linux-service"
 import type { RuntimeCredentialBootstrapMessage, RuntimeCredentialConfig, RuntimeCredentialItemKind } from "../runtime-credentials"
@@ -531,8 +533,16 @@ export class DaemonProcessManager {
       state.snapshot.pid = child.pid ?? null
       state.snapshot.startedAt = new Date(this.currentTimeMs()).toISOString()
       child.on("message", (message: unknown) => {
-        if (state.process !== child || !message || typeof message !== "object") return
-        const result = message as { type?: unknown; dispatchId?: unknown; ok?: unknown; error?: unknown }
+        if (!message || typeof message !== "object") return
+        const result = message as { type?: unknown; dispatchId?: unknown; ok?: unknown; error?: unknown; reason?: unknown }
+        // Taken from a child that is already gone too: its last words can arrive after its exit.
+        if (result.type === EXIT_REASON_MESSAGE && typeof result.reason === "string") {
+          // Redacted here because the terminal log, which is a container's only log, prints what it is given.
+          const reason = redactString(result.reason)
+          emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_exit_reason", message: `${agent} stopped because of an error: ${reason}`, meta: { error: reason, agent, pid: child.pid } })
+          return
+        }
+        if (state.process !== child) return
         if (result.type !== "ouro.privateRuntimeDispatchResult" || typeof result.dispatchId !== "string") return
         const pending = state.pendingDispatches.get(result.dispatchId)
         if (!pending || pending.child !== child) return

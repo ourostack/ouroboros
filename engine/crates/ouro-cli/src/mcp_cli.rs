@@ -1,6 +1,7 @@
-//! `ouro-v2 mcp list` and `mcp call`: the agent's MCP servers, Desk's among them, from a shell.
+//! `ouro-v2 mcp list`, `mcp call` and `mcp updates`: the agent's MCP servers, Desk's among
+//! them, from a shell.
 //!
-//! Each command starts servers of its own and stops them before it ends. A running daemon keeps
+//! List and call start servers of their own and stop them before they end. A running daemon keeps
 //! the ones its turns use, which may hold state in the middle of a turn, and the notes it leaves
 //! about their failures.
 
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 
 const LIST: &str = "mcp list";
 const CALL: &str = "mcp call";
+const UPDATES: &str = "mcp updates";
 
 /// 30 s: Claude 12-24, for a big desk on a slow disk; guess, not measured. A small one took under
 /// a second, and Desk itself holds other calls for 10 s while it starts.
@@ -161,6 +163,54 @@ pub(crate) fn list(daemon: &Daemon, agent: &str) -> ExecResult {
         "desk": desk.map(|(why, _)| why),
     }));
     finish(out, &lines.join("\n"), &daemon.redactor())
+}
+
+pub(crate) fn updates(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
+    let root = daemon.bundle().root();
+    let server = arg(p, "server").unwrap_or_default();
+    let mode = flag(p, "mode").unwrap_or_default();
+    let version = match ouro_daemon::hands::mcp_client::set_updates(root, server, mode == "auto") {
+        Ok(version) => version,
+        Err(why) => {
+            return finish(
+                failure(
+                    UPDATES,
+                    "mcp_updates_failed",
+                    why,
+                    format!(
+                        "check `mcpServers` in agent.json and choose the exact Friends launch from `ouro-v2 mcp list {}`",
+                        crate::shortest_name(root)
+                    ),
+                ),
+                "",
+                &daemon.redactor(),
+            );
+        }
+    };
+    let summary = if mode == "pinned" {
+        format!("`{server}` pinned at {version}")
+    } else if !daemon.bundle().agent.auto_update {
+        format!(
+            "Automatic updates selected for `{server}` at {version}, paused by the agent's `autoUpdate` setting"
+        )
+    } else {
+        format!(
+            "Automatic updates on for `{server}` at {version}; the daemon checks hourly and switches when idle"
+        )
+    };
+    let mut out = OutcomeBuilder::done(UPDATES, &summary);
+    out.target = Some(agent_ref(agent));
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "read the server's update setting back from agent.json".into(),
+    };
+    out.data = Some(json!({"server": server, "mode": mode, "configured": version}));
+    let mut text = summary;
+    if let Some(sync) = crate::sync::report(root, daemon.clock().now_ms()) {
+        text.push_str(&format!("\nbundle sync: {}", crate::sync::says(&sync).1));
+    }
+    finish(out, &text, &daemon.redactor())
 }
 
 /// A name that isn't among `valid`.

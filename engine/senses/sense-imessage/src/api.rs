@@ -134,7 +134,7 @@ fn target_refusal(why: &str) -> RpcError {
     RpcError {
         code: code::TERMINAL,
         message: format!("Nothing was sent. {why}"),
-        data: Some(json!({"not_sent": true})),
+        data: Some(json!({"not_sent": true, "nothing_sent": true})),
     }
 }
 

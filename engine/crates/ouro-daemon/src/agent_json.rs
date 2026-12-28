@@ -4,6 +4,85 @@ use serde_json::{Deserializer, Value};
 use std::ops::Range;
 use std::path::Path;
 
+pub(crate) enum McpEdit<'a> {
+    AutoUpdate(bool),
+    Package(&'a str),
+}
+
+/// Change only the choice or the package token, preserving the rest of the launch verbatim.
+pub(crate) fn edit_mcp(
+    root: &Path,
+    text: &str,
+    server: &str,
+    edit: McpEdit<'_>,
+    still_running: impl Fn() -> bool,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let path = root.join("agent.json");
+    let entry = text
+        .find('{')
+        .and_then(|at| member(text, at, "mcpServers"))
+        .and_then(|servers| member(text, servers.start, server))
+        .filter(|entry| text[entry.start..].starts_with('{'))
+        .ok_or_else(|| format!("no mcpServers.{server} in agent.json"))?;
+    let edited = match edit {
+        McpEdit::AutoUpdate(on) => match member(text, entry.start, "autoUpdate") {
+            Some(old) => replace(text, old, &on.to_string()),
+            None => insert(text, entry.start, &format!("\"autoUpdate\": {on}")),
+        },
+        McpEdit::Package(spec) => {
+            // The caller verified args[0] is -y or --yes, so the first comma precedes args[1].
+            let token = member(text, entry.start, "args")
+                .and_then(|args| {
+                    let end = args.end;
+                    let (_, rest) = text[args].split_once(',')?;
+                    let rest = rest.trim_start();
+                    let mut arg = Deserializer::from_str(rest).into_iter::<String>();
+                    arg.next()?.ok()?;
+                    let start = end - rest.len();
+                    Some(start..start + arg.byte_offset())
+                })
+                .ok_or("cannot locate the package in agent.json")?;
+            replace(text, token, &Value::String(spec.into()).to_string())
+        }
+    };
+    // The CLI and daemon can both have read the same file. Lock a stable file, not the
+    // inode we're about to replace, through readback and any rollback.
+    let state = root.join("state/mcp");
+    let lock = std::fs::create_dir_all(&state)
+        .and_then(|()| std::fs::File::create(state.join("updates.lock")))
+        .map_err(|e| format!("cannot open the MCP update lock: {e}"))?;
+    lock.try_lock()
+        .map_err(|e| format!("cannot lock MCP updates: {e}"))?;
+    let read =
+        || std::fs::read_to_string(&path).map_err(|e| format!("cannot read agent.json: {e}"));
+    let save = |before: &str, after: &str| -> Result<(), String> {
+        let write = |e| format!("cannot write agent.json: {e}");
+        let mut new = tempfile::NamedTempFile::new_in(root).map_err(write)?;
+        new.write_all(after.as_bytes()).map_err(write)?;
+        let permissions = std::fs::metadata(&path).map_err(write)?.permissions();
+        new.as_file().set_permissions(permissions).map_err(write)?;
+        if read()? != before {
+            return Err("agent.json changed; no update written".into());
+        }
+        new.persist(&path).map_err(|e| write(e.error))?;
+        Ok(())
+    };
+    if edited != text {
+        save(text, &edited)?;
+    }
+    if read()? != edited {
+        return Err("agent.json changed before the update could be verified".into());
+    }
+    if !still_running() {
+        save(&edited, text)
+            .map_err(|e| format!("new server exited; could not restore agent.json: {e}"))?;
+        return Err("new server exited during the switch; restored agent.json".into());
+    }
+    Ok(())
+}
+
 /// Turns `sense` on in the `agent.json` of the bundle at `root`, with one text setting of its own
 /// when there is one; whether that changed the file.
 pub fn enable_sense(
@@ -142,6 +221,29 @@ fn member(text: &str, object: usize, key: &str) -> Option<Range<usize>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_mcp_switch_honours_a_new_pin_and_undoes_a_failed_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("agent.json");
+        let before = "\u{feff}{\n  \"mcpServers\": {\"friends\": {\"autoUpdate\": true, \"args\": [\"-y\", \"@ouro.bot/friends@1.0.0\", \"@ouro.bot/friends@1.0.0\"]}}\n}\n";
+        let after = before.replacen("@1.0.0", "@1.0.1", 1);
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let switch = || McpEdit::Package("@ouro.bot/friends@1.0.1");
+        std::fs::write(&path, before).unwrap();
+        let failed = edit_mcp(root, before, "friends", switch(), || {
+            assert_eq!(read(), after);
+            let concurrent = edit_mcp(root, &after, "friends", McpEdit::AutoUpdate(false), || true);
+            assert!(concurrent.unwrap_err().contains("cannot lock MCP updates"));
+            false
+        });
+        assert!(failed.unwrap_err().contains("restored agent.json"));
+        assert_eq!(read(), before);
+        edit_mcp(root, before, "friends", McpEdit::AutoUpdate(false), || true).unwrap();
+        assert!(edit_mcp(root, before, "friends", switch(), || true).is_err());
+        assert_eq!(read(), before.replace("true", "false"));
+    }
 
     #[test]
     fn a_sense_is_turned_on_and_every_other_byte_stays() {

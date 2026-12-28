@@ -192,7 +192,11 @@ pub(crate) fn restart_sense(bundle: &Path, id: &str) -> Result<String, String> {
 /// Reads this Mac's launchd jobs for `agent` and adds what is wrong to `report`.
 #[cfg(target_os = "macos")]
 pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
-    let run = |program: &str, args: &[&str]| launchd::system(program, args).ok();
+    check_jobs(agent, bundle, report, &launchd::system);
+}
+
+fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::Runner<'_>) {
+    let run = |program: &str, args: &[&str]| runner(program, args).ok();
     let Some(uid) = run("id", &["-u"]) else {
         return;
     };
@@ -217,6 +221,27 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
             .as_ref()
             .is_some_and(|a| runs_this_agent(a, bundle))
     });
+    if !ran
+        && jobs.iter().any(|job| {
+            job.on_disk
+                .as_ref()
+                .is_some_and(|args| launchd::plist_runs_agent(&job.label, args, bundle))
+        })
+        && let Err(why) = launchd::check_gui(runner, &format!("gui/{uid}"))
+    {
+        let code = match why {
+            launchd::GuiError::NoLogin(..) => "launchd_gui_missing",
+            launchd::GuiError::CheckFailed(..) => "launchd_gui_check_failed",
+        };
+        let warning = Diagnostic::new(
+            Severity::Warning,
+            code,
+            format!("Can't confirm this agent's LaunchAgent is loaded: {why}"),
+            RepairActor::AgentRunnable,
+            format!("Check `launchctl print gui/{uid}` before relying on a graphical session."),
+        );
+        crate::doctor_fix::add_findings(report, &[warning]);
+    }
     merge(
         report,
         ran,
@@ -236,7 +261,7 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
             )
         })
         .collect();
-    let senses = launchd::senses(&launchd::system, &agents_dir, bundle);
+    let senses = launchd::senses(runner, &agents_dir, bundle);
     running.extend(
         senses
             .into_iter()
@@ -383,6 +408,40 @@ mod tests {
     fn a_sense_with_no_job_here_is_not_restarted() {
         let e = restart_sense(Path::new("/no/such.ouro"), "teams").unwrap_err();
         assert_eq!(e, "no launchd job runs sense-teams for this bundle");
+    }
+
+    #[test]
+    fn doctor_explains_an_unavailable_desktop_only_for_a_configured_launch_agent() {
+        let report = |configured: bool, desktop: Result<String, String>| {
+            let mut report = json!({"ok": true, "diagnostics": []});
+            let run = |program: &str, args: &[&str]| match (program, args) {
+                ("id", ["-u"]) => Ok("501\n".into()),
+                ("plutil", [.., path])
+                    if configured && path.ends_with("bot.ouro.v2.slugger.plist") =>
+                {
+                    Ok(json!({"ProgramArguments": v2_args()}).to_string())
+                }
+                ("plutil", _) => Err("no plist".into()),
+                ("launchctl", ["print", "gui/501"]) => {
+                    assert!(configured, "do not require a desktop for a headless daemon");
+                    desktop.clone()
+                }
+                ("launchctl", ["print", _]) => Err("service not loaded".into()),
+                _ => unreachable!(),
+            };
+            check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
+            report
+        };
+        let missing = report(true, Err("Could not find domain for user gui: 501".into()));
+        assert_eq!(missing["ok"], true);
+        assert_eq!(missing["diagnostics"][0]["code"], "launchd_gui_missing");
+        let denied = report(true, Err("Operation not permitted".into()));
+        assert_eq!(denied["diagnostics"][0]["code"], "launchd_gui_check_failed");
+        assert_eq!(report(true, Ok(String::new()))["diagnostics"], json!([]));
+        assert_eq!(
+            report(false, Err("Could not find domain for user gui: 501".into()))["diagnostics"],
+            json!([])
+        );
     }
 
     #[test]

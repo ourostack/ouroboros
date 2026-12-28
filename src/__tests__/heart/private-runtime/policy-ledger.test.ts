@@ -293,6 +293,22 @@ describe("private-runtime policy and ledger", () => {
       .resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
   })
 
+  it("denies an updater wake without its wait and command references", async () => {
+    const privateRuntime = await loadPrivateRuntime()
+    const deps = { ...policyDeps(), evaluatePolicy: undefined }
+    const command = { kind: "cli-command", id: "ouro self-update" }
+    const wait = { kind: "update-wait", id: "2026-12-24T00:00:00.000Z" }
+    for (const input of [
+      { origin: "daemon.private.wake", originRefs: [command] },
+      { origin: "daemon.private.wake", originRefs: [wait] },
+      { origin: "daemon.private.wake", originRefs: [command, { ...wait, id: " " }] },
+      { origin: "habit.poke", originRefs: [command, wait] },
+    ]) {
+      const request = privateTurnRequest({ ...input, triggerSource: "self-update" })
+      await expect(privateRuntime.requestPrivateTurnDecision(request, deps)).resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
+    }
+  })
+
   it("allows a filed letter's wake only with the letter and the daemon's filing refs (2026-11-26)", async () => {
     const privateRuntime = await loadPrivateRuntime()
     const deps = policyDeps()

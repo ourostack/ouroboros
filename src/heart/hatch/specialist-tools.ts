@@ -287,7 +287,7 @@ async function execCompleteAdoption(
   }
 
   if (deps.engine === "v2") (await import("./v2-bundle")).makeV2Bundle(targetBundle)
-  updateAgentConfig(targetBundle, { enabled: true })
+  else updateAgentConfig(targetBundle, { enabled: true })
 
   // Play hatch animation
   await playHatchAnimation(name, deps.animationWriter)

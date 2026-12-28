@@ -116,6 +116,22 @@ impl ArcStore {
         self.transaction(|tx| set_flag(tx, name, value, now_ms))
     }
 
+    /// An in-flight request must not replace a choice saved since it was sent. On a tie
+    /// keep the saved choice. The immediate transaction excludes even another process's write.
+    pub fn set_flag_if_newer(&self, name: &str, value: bool, requested_at_ms: u64) -> Result<bool> {
+        self.transaction(|tx| {
+            let superseded: bool = tx.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM control_flags WHERE name = ?1 AND changed_at_ms >= ?2)",
+                params![name, to_i64(requested_at_ms, "requested_at_ms")?],
+                |row| row.get(0),
+            )?;
+            if !superseded {
+                set_flag(tx, name, value, requested_at_ms)?;
+            }
+            Ok(!superseded)
+        })
+    }
+
     pub fn flag(&self, name: &str) -> Result<bool> {
         self.read_transaction(|tx| {
             let v: Option<i64> = tx

@@ -20,6 +20,7 @@
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::doctor_report::{self, Line};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -590,7 +591,7 @@ fn headline(results: &[(Member, Vec<Line>)]) -> String {
         .count();
     let unproven = agents
         .iter()
-        .filter(|(_, l)| l.iter().any(|l| l.ok && l.unread))
+        .filter(|(_, l)| l.iter().any(Line::unproven))
         .count();
     let mut head = match red {
         0 if unproven > 0 => format!(
@@ -602,7 +603,11 @@ fn headline(results: &[(Member, Vec<Line>)]) -> String {
     };
     if let Some((_, lines)) = infra.first() {
         let red = lines.iter().filter(|l| !l.ok).count();
+        let unproven = lines.iter().filter(|l| l.ok && l.unread).count();
         head += &match red {
+            0 if unproven > 0 => {
+                format!(", {unproven} of {} infra checks unproven", lines.len())
+            }
             0 => ", infra green".to_string(),
             n => format!(", {n} of {} infra checks red", lines.len()),
         };
@@ -676,10 +681,21 @@ pub(crate) fn outcome(
     mode: Mode,
     tell: Option<&str>,
 ) -> (OutcomeBuilder, String) {
+    let read_ms = crate::doctor_tell::now_ms();
     let mut results = check_all(members, home, mode);
     let check_infra = || -> Vec<Line> {
-        let checked = infra.iter().map(|e| crate::doctor_infra::check(e, home));
-        checked.collect()
+        // What the agent told of the fleet knows to be red, or any agent here.
+        let hears = |m: &&Member| m.ssh.is_none() && tell.is_none_or(|t| t == m.agent);
+        let told: BTreeMap<String, String> = members
+            .iter()
+            .filter(hears)
+            .flat_map(|m| crate::doctor_tell::infra_told(&m.local_root(home)))
+            .collect();
+        let github = &crate::doctor_build::gh_api;
+        let checked = infra.iter();
+        checked
+            .map(|e| crate::doctor_infra::check(e, home, github, &told))
+            .collect()
     };
     if !infra.is_empty() {
         results.push((
@@ -719,6 +735,7 @@ pub(crate) fn outcome(
         let home = home.unwrap_or(Path::new("~"));
         let run = crate::doctor_tell::Run {
             probe: mode.probe,
+            read_ms,
             // An agent's own daemon has waited for what was starting.
             booted_ms: ouro_daemon::booted_at()
                 .filter(|_| !mode.apart)

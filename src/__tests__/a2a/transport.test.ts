@@ -145,6 +145,31 @@ describe("A2ATransport (unreachable peers, real fetch)", () => {
     }
   })
 
+  it("does not authorize an outbox resend on heartbeats alone or an answer to another request", async () => {
+    const peer = await serveJsonRpc(() => ({ jsonrpc: "2.0", id: "other", result: { id: "elsewhere" } }))
+    const lost = await serve((_req, res) => res.end("  "))
+    try {
+      expect((await unreachable(peer.url)).certainlyNotDelivered).toBe(false)
+      expect((await unreachable(lost.url)).certainlyNotDelivered).toBe(false)
+    } finally {
+      await Promise.all([peer.close(), lost.close()])
+    }
+  })
+
+  it("treats a network that went away under an open connection as uncertain", async () => {
+    const cause = Object.assign(new Error("read EHOSTUNREACH"), { code: "EHOSTUNREACH", syscall: "read" })
+    const transport = makeA2ATransport({ fetchImpl: async () => { throw new Error("fetch failed", { cause }) } })
+    await expect(transport.send({ rung: "direct", address: "https://peer.example/a2a" }, sealedMessage()))
+      .rejects.toMatchObject({ certainlyNotDelivered: false })
+  })
+
+  it("treats a reset as uncertain even if another address refused the connection", async () => {
+    const cause = { errors: [{ code: "ECONNREFUSED" }, { code: "ECONNRESET" }] }
+    const transport = makeA2ATransport({ fetchImpl: async () => { throw new Error("fetch failed", { cause }) } })
+    await expect(transport.send({ rung: "direct", address: "https://peer.example/a2a" }, sealedMessage()))
+      .rejects.toMatchObject({ certainlyNotDelivered: false })
+  })
+
   it("says the message was not delivered when something other than the agent answers", async () => {
     const tunnel = await serve((_req, res) => { res.writeHead(404, { "content-type": "text/html" }); res.end("<html>tunnel offline</html>") })
     const parked = await serve((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html>parked</html>") })

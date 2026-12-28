@@ -1,5 +1,6 @@
 import { approvalRelaySocketPath, forwardApprovalAnswer, RELAY_REFUSED } from "./approval-relay-forward"
 import * as http from "node:http"
+import { once } from "node:events"
 import { createHash, randomUUID } from "node:crypto"
 import { ready } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore } from "@ouro.bot/friends"
@@ -9,7 +10,7 @@ import { runSenseTurn } from "../senses/shared-turn"
 import { MAX_INBOUND_ATTEMPTS, openInboundJournal, type PendingInbound } from "../senses/inbound-journal"
 import { describeTurnSpokes, type TurnSpoke } from "../senses/turn-attempts"
 import { buildA2AAgentCard } from "./card"
-import { A2A_DEFAULT_CONTEXT, A2A_DEFAULT_HOST, a2aPeerSessionId, defaultA2APort, normalizeA2APath } from "./config"
+import { A2A_DEFAULT_CONTEXT, A2A_DEFAULT_HOST, A2A_REPLY_HEARTBEAT_MS, A2A_TURN_TIMEOUT_MS, a2aPeerSessionId, defaultA2APort, normalizeA2APath } from "./config"
 import type { A2AIdentity } from "./identity"
 import { FileA2APinStore } from "./pin-store"
 import { FileA2ASeenLedger } from "./seen-ledger"
@@ -34,8 +35,7 @@ import type { A2AJsonRpcRequest, A2AJsonRpcResponse, A2AMessage, A2ATask } from 
 const MAX_A2A_REQUEST_BYTES = 128 * 1024
 const MAX_A2A_MESSAGE_TEXT_CHARS = 16_000
 
-/** How long one A2A turn may run before it is stopped and recorded as failed: the iMessage turn deadline. */
-export const A2A_TURN_TIMEOUT_MS = 10 * 60_000
+export { A2A_TURN_TIMEOUT_MS }
 
 type A2AResponseStyle = "latest" | "legacy"
 
@@ -143,7 +143,8 @@ class A2ATurnStopped extends Error {
 }
 
 /** The direct sender's view when the process stops mid-turn: the old HTTP reply is gone, so the message is not run again. */
-const STOPPED_BEFORE_ANSWERING = "the agent stopped before answering this message; send it again"
+const STOPPED_BEFORE_ANSWERING = "the agent stopped before answering this message; check what ran before sending again"
+const REPLY_LOST = "the turn finished, but the sender had disconnected and never got the reply"
 
 /** What a message that arrives during shutdown hears. It is recorded, so the next process replays it or records why not. */
 const AGENT_RESTARTING = "the agent is restarting and did not run this message yet"
@@ -178,8 +179,9 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 function writeJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.destroyed || res.writableEnded) return
   const body = `${JSON.stringify(payload, null, 2)}\n`
-  res.writeHead(status, {
+  if (!res.headersSent) res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),
   })
@@ -604,7 +606,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     return jsonResponse(rpcId, publicTask(task, accessToken, responseStyle, true))
   }
 
-  const handleMessageSend = async (rpc: A2AJsonRpcRequest, req: http.IncomingMessage): Promise<A2AJsonRpcResponse> => {
+  const handleMessageSend = async (rpc: A2AJsonRpcRequest, req: http.IncomingMessage, res: http.ServerResponse): Promise<A2AJsonRpcResponse | void> => {
     const responseStyle: A2AResponseStyle = rpc.method === "message/send" ? "legacy" : "latest"
     const parsedInbound = messageFromParams(rpc.params)
     const inbound = parsedInbound ? { ...parsedInbound, kind: parsedInbound.kind ?? "message" } : null
@@ -709,7 +711,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     if (continuationTask && isTerminalTaskState(continuationTask.status.state)) {
       return errorResponse(rpc.id, -32002, "task is terminal; start a new task")
     }
-    const contextId = inbound.contextId ?? continuationTask?.contextId ?? A2A_DEFAULT_CONTEXT
+    const contextId = verifiedChat?.conversationId ?? inbound.contextId ?? continuationTask?.contextId ?? A2A_DEFAULT_CONTEXT
     const taskId = continuationTask?.id ?? randomUUID()
     const accessToken = continuationToken && continuationTask ? continuationToken : randomUUID()
     const clientTaskId = continuationTask ? taskA2AMetadata(continuationTask).clientTaskId as string | undefined : inbound.taskId
@@ -734,7 +736,31 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const inboundId = randomUUID()
     journal.record(inboundId, record)
     if (record.dedupe) dedupe.take(record.dedupe)
-    if (!immediate) return runInboundTurn(rpc.id, inboundId, record, { accessToken, friend: verifiedChat?.friend })
+    if (!immediate) {
+      // Leading JSON whitespace keeps both fetch idle timers alive without acknowledging the request or changing its id.
+      res.setHeader("content-type", "application/json; charset=utf-8")
+      res.setHeader("x-accel-buffering", "no")
+      const heartbeat = setInterval(() => res.write(" "), A2A_REPLY_HEARTBEAT_MS)
+      let answer: A2AJsonRpcResponse
+      try {
+        answer = await runInboundTurn(rpc.id, inboundId, record, { accessToken, friend: verifiedChat?.friend })
+      } finally {
+        clearInterval(heartbeat)
+      }
+      if ("error" in answer) return answer
+      // Only the transport can say it finished writing. A local finish is not proof the peer read the reply.
+      if (!res.destroyed && !req.socket.destroyed) {
+        writeJson(res, 200, answer)
+        // The socket too: a response queued behind another on the same connection never closes when that socket dies.
+        const ended = new AbortController()
+        await Promise.race([res, req.socket].map((stream) => once(stream, "close", { signal: ended.signal }).catch(() => undefined)))
+        ended.abort()
+      }
+      // The turn is done and its task holds the answer. What failed is telling the sender, so the task stays as it is.
+      if (res.writableFinished) journal.settle(inboundId, "answered")
+      else journal.settle(inboundId, "failed", REPLY_LOST)
+      return
+    }
     // Taken: the sender hears so now, and the turn runs off the request. Its outcome is journaled and on the task.
     const working = taskFor({ taskId, accessTokenHash: record.accessTokenHash, contextId, inbound, state: "TASK_STATE_WORKING", clientTaskId: record.clientTaskId, previousTask: record.previousTask })
     taskStore.put(working, accessTokenScope(accessToken))
@@ -748,9 +774,10 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
    * outcome. The journal entry is settled even when the task cannot be written, so it is never left pending for the
    * life of the process.
    */
-  const recordFailure = (inboundId: string, record: A2AInboundRecord, detail: string): void => {
-    if (!journal.get(inboundId)) return
-    if (record.dedupe) dedupe.forget(record.dedupe)
+  const recordFailure = (inboundId: string, record: A2AInboundRecord, detail: string, failure?: { keepDedupe: boolean }): void => {
+    const pending = journal.get(inboundId)
+    if (!pending) return
+    if (record.dedupe && !pending.spoke && !failure?.keepDedupe) dedupe.forget(record.dedupe)
     const task = taskFor({
       taskId: record.taskId,
       accessTokenHash: record.accessTokenHash,
@@ -847,6 +874,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       // A runner that reports its start after the turn has ended must not leave a new deadline running.
       if (!activeTurns.has(active)) return
       started = true
+      journal.markStarted(inboundId)
       clearTimeout(deadline)
       deadline = setTimeout(() => controller.abort(new A2ATurnStopped("deadline")), turnTimeoutMs)
     }
@@ -901,7 +929,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
         : stop === "deadline"
           ? started ? `the turn was stopped after ${seconds} s without finishing` : `the turn was stopped after ${seconds} s waiting for the turn ahead of it`
           : error instanceof Error ? error.message : /* v8 ignore next -- defensive non-Error throw branch @preserve */ String(error)
-      recordFailure(inboundId, record, detail)
+      recordFailure(inboundId, record, detail, { keepDedupe: started && stop === "deadline" })
       return failureResponse(rpcId, record, detail, accessToken)
     } finally {
       clearTimeout(deadline)
@@ -948,7 +976,7 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     }
     const task = taskFor({ taskId: record.taskId, accessTokenHash: record.accessTokenHash, contextId: record.contextId, inbound: record.inbound, state: "TASK_STATE_COMPLETED", response, responseParts, clientTaskId: record.clientTaskId, previousTask: record.previousTask })
     taskStore.put(task, tokenScope)
-    journal.settle(inboundId, "answered")
+    if (record.origin !== "direct") journal.settle(inboundId, "answered")
     // A sender that did not wait and serves its own card hears the reply as a message of its own. An empty turn says nothing.
     const friendId = record.verifiedChat?.friendId
     if (record.origin === "accepted" && friendId && response.trim() && pushTarget(friend)) {
@@ -967,14 +995,19 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
     const entry = journal.get(leftOverEntry.id)
     if (!entry) return
     const record = entry.payload
-    // The task was finished just before the process died, so the journal only catches up with it.
     const state = taskStore.get(record.taskId, tokenHashScope(record.accessTokenHash))?.status.state
-    if (state === "TASK_STATE_COMPLETED" || state === "TASK_STATE_CANCELED") {
-      journal.settle(entry.id, state === "TASK_STATE_COMPLETED" ? "answered" : "canceled")
+    if (state === "TASK_STATE_CANCELED") {
+      journal.settle(entry.id, "canceled")
+      return
+    }
+    if (state === "TASK_STATE_COMPLETED") {
+      // A finished direct task can't tell us the HTTP reply got out before the process died.
+      if (record.origin === "direct") journal.settle(entry.id, "failed", "the turn finished, but the agent stopped before it could confirm the reply was sent")
+      else journal.settle(entry.id, "answered")
       return
     }
     if (record.origin === "direct") {
-      recordFailure(entry.id, record, STOPPED_BEFORE_ANSWERING)
+      recordFailure(entry.id, record, STOPPED_BEFORE_ANSWERING, { keepDedupe: entry.started === true })
       return
     }
     if (entry.attempts >= MAX_INBOUND_ATTEMPTS) {
@@ -1096,7 +1129,8 @@ export async function startA2AServer(options: StartA2AServerOptions): Promise<A2
       }
 
       if (rpc.method === "SendMessage" || rpc.method === "message/send") {
-        writeJson(res, 200, await handleMessageSend(rpc, req))
+        const answer = await handleMessageSend(rpc, req, res)
+        if (answer) writeJson(res, 200, answer)
         return
       }
 

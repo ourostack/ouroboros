@@ -22,6 +22,7 @@ pub mod compose;
 pub mod config;
 pub mod control;
 pub mod friends;
+mod heif;
 pub mod host;
 pub mod identity;
 pub mod link;

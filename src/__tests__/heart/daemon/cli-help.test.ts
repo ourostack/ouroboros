@@ -295,6 +295,7 @@ describe("getCommandHelp()", () => {
     expect(getCommandHelp("vault item set")).toContain("no assumed use")
     expect(getCommandHelp("vault item set")).toContain("notes")
     expect(getCommandHelp("vault item set")).toContain("secret values are not printed")
+    expect(getCommandHelp("vault item set")).toContain("| ouro vault item set --agent <agent> --item ops/service --secret-field secret --secret-stdin")
 
     expect(getCommandHelp("vault ops porkbun set")).toContain("deprecated compatibility alias")
     expect(getCommandHelp("vault ops porkbun set")).toContain("ouro vault item set --template porkbun-api")

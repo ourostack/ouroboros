@@ -1355,6 +1355,14 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["brackets in a comment", `node run.js # it's d[0]\nnode b.js`],
       ["a pattern for other files", `rm -f *.tmp my-*.md notes/*.md`],
       ["a list of lists", `node a.js '/items[]'`],
+      ["Node's ?? and ?. in a here-document", `node - <<'E'\nconst a = b ?? c?.score\nconst d = x ? [1] : [2]\nconsole.log(a, d)\nE`],
+      ["Node's ?? on the command line", `node -e 'console.log(process.env.X ?? "none")'`],
+      ["a mask of stars in Python", `python3 - <<'PY'\nprint("key", "***")\nprint(p[ids[0]])\nPY`],
+      ["a script written to a file and run", `cat > /tmp/look.py <<'E'\nrows = [r[0] ** 2 for r in rows]\nprint("*" * 3)\nE\npython3 /tmp/look.py | head -3`],
+      ["two programs after a cd", `cd notes && python3 -c 'print("**")' && python3 -c "print('??')"`],
+      ["a mask in Python after a quoted heading", `ls mcp/ 2>/dev/null | head -20; echo '---'; python3 -c "\nprint('***' if long else s)\n"`],
+      ["a mask in a jq filter, then in Python", `jq 'walk(if type == "string" then "***" else . end)' a.json 2>/dev/null || python3 -c "\nreturn '***'\n"`],
+      ["a value put into text in brackets", `python3 - <<'PY'\nfor i,v in enumerate(o): shape(v,p+f'[{i}]')\nprint(2*(3), "$")\nPY`],
     ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1382,6 +1390,35 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["quoted for a function", `f() { rm -rf $1; }; f 'fri*'`],
       ["quoted for git", `git rm -rfq 'fri*'`],
       ["quoted for a sourced script", `. /dev/stdin <<'E'\nrm -rf fri*\nE`],
+      ["that a program expands", `python3 - <<'E'\nimport glob, os\nfor f in glob.glob("fri*/*.json"): os.remove(f)\nE`],
+      ["after a program", `python3 -c 'print("**")'; rm -rf fri*`],
+      ["after a program's here-document", `node - <<'E'\nconst a = b ?? c\nE\nrm -rf fri*`],
+      ["in a program's here-document that the shell expands", `python3 - <<E\n$(rm -rf fri*)\nE`],
+      ["in a script that a shell runs", `cat > /tmp/x.py <<'E'\nrm -rf fri*\nE\nsh /tmp/x.py`],
+      ["after an empty here-document", `python3 - <<'E'\nE\nrm -rf fri*\nE`],
+      ["in a loop over words that look like a program", `for g in python3 -c 'fri*'; do rm -rf $g; done`],
+      ["among another command's arguments", `git rm -rfq --ignore-unmatch -- python3 -c 'fri*'`],
+      ["that a program prints for a shell", `python3 -c 'print("rm -rf",\n"fri*")' | sh;`],
+      ["that a program prints for a quoted shell", `python3 -c 'print("rm -rf",\n"fri*")' | "sh"`],
+      ["that a program prints for perl", `python3 -c 'print("rm -rf",\n"fri*")' | perl -ne 'system $_'`],
+      ["in a script a shell reads", `cat > x.py <<'E'\nrm -rf fri*\nE\nsh<x.py`],
+      ["in a script that runs itself", `cat > x.py <<'E'\nrm -rf fri*\nE\nchmod +x x.py; ./x.py`],
+      ["in a script a later program runs", `cat > x.py <<'E'\nrm -rf fri*\nE\npython3 -c 'import os; os.system("sh x.py")'`],
+      ["that a program prints for a loop", `python3 -c 'print(\n"fri*")' | while read f; do rm -rf $f; done`],
+      ["in a file git reads patterns from", `cat > x.py <<'E'\nfri*\nE\ngit rm -rfq --pathspec-from-file=x.py`],
+      ["that node runs from a package file", `cat > x.js <<'E'\n"rm -rf", "fri*"\nE\nnode --run x`],
+      ["that sort runs as a program", `python3 -c 'print(\n"*")' > big; sort -S 1M --compress-program=sh big`],
+      ["that curl reads from a file", `cat > x.js <<'E'\noutput = "*"\nE\ncurl -sK x.js`],
+      ["that a Python program matches names with", `python3 - <<'E'\nfor p in Path(".").iterdir():\n  if p.match("fri*"): shutil.rmtree(p)\nE`],
+      ["that a Node program matches names with", `node - <<'E'\nfor (const d of names) if (d.match("fri*")) fs.rmSync(d)\nE`],
+      ["that quotes hide in an option", `python3 -c 'print(\n"*")' > big; sort "--compress-"'program=sh' big`],
+      ["with a value put into it in a program", `python3 - <<'E'\nif p.match(f"fri{x}*"): drop(p)\nE`],
+      ["of marks alone in a program", `python3 - <<'E'\nfor p in here:\n  if p.match("???????"): drop(p)\nE`],
+      ["of a class and a mark in a program", `python3 - <<'E'\nif p.match("[f]*"): drop(p)\nE`],
+      ["written as a regular expression", `node - <<'E'\nif (d.match("f.*s$") || d.match( "f.*s" )) drop(d)\nE`],
+      ["that sort runs by a shorter option", `python3 -c 'print(\n"*")' > big; sort --co=sh big`],
+      ["behind an option that looks like a jq filter", `python3 -c 'print(\n"*")' > big; sort jq '--compress-program=sh' big`],
+      ["that curl reads by a joined option", `cat > x.js <<'E'\noutput = "*"\nE\ncurl "-#K" x.js`],
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1389,6 +1426,17 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       fs.symlinkSync(".", path.join(root, "home"))
       vi.mocked(fs.existsSync).mockReturnValue(true)
       expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false })
+    })
+    it.each([
+      ["from the home folder", `python3 - <<'E'\nopen("friends/p.json", "w").write("x" * 3)\nE`],
+      ["after a cd", `cd notes && node -e 'fs.writeFileSync("../friends/p.json", a ?? b)'`],
+      ["before a cd elsewhere", `python3 -c 'open("friends/p.json","w").write("***")'; cd /tmp`],
+    ])("still refuses a program that names a path into the store %s", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      fs.mkdirSync(path.join(root, "notes"))
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false, reason: expect.stringContaining("friends/p.json") })
     })
     it("names the word it stopped on and what that word reaches, and nothing beside it (#3792)", async () => {
       const { guardInvocation } = await import("../../repertoire/guardrails")

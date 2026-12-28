@@ -3,13 +3,18 @@
 use ouro_cli::run;
 use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 /// What `command` says about an agent whose daemon takes connections and says nothing, as one on
 /// an overloaded machine does, and how long it took to say it.
 fn ask(command: &[&str]) -> (i32, Value, Duration) {
+    ask_after(0, command)
+}
+
+/// The same, of a daemon that answers its first `answers` requests and then goes silent.
+fn ask_after(answers: usize, command: &[&str]) -> (i32, Value, Duration) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("slow-daemon-test.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -32,6 +37,20 @@ fn ask(command: &[&str]) -> (i32, Value, Duration) {
     assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap().to_string();
+    if answers > 0 {
+        let answering = silent.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..answers {
+                let (mut asked, _) = answering.accept().unwrap();
+                let _ = asked.read(&mut [0; 4096]).unwrap();
+                asked
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                    .unwrap();
+            }
+            // The next is cut off. Any after it wait, unanswered.
+            drop(answering.accept());
+        });
+    }
     let desc = json!({"pid": std::process::id(), "addr": addr, "token": "t",
         "agent": "slow-daemon-test", "started_at_ms": 1});
     std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
@@ -68,6 +87,26 @@ fn senses_says_what_it_cannot_know() {
     let (_, v, _) = ask(&["senses"]);
     let summary = v["summary"].as_str().unwrap();
     assert!(summary.contains("running but not answering"), "{v}");
+    assert_eq!(v["postcondition"]["checked"], false, "{v}");
+}
+
+#[test]
+fn a_pause_the_daemon_has_not_confirmed_says_so() {
+    // Silent all along, and silent only once it is asked.
+    for answers in [0, 1] {
+        for (flag, paused) in [("--pause", true), ("--resume", false)] {
+            let (exit, v, _) = ask_after(answers, &["senses", flag]);
+            assert_ne!(exit, 0, "{v}");
+            assert_eq!(v["state"], "uncertain", "{v}");
+            assert_eq!(v["data"]["paused"], paused, "the setting is saved: {v}");
+            assert_eq!(v["postcondition"]["checked"], false, "{v}");
+            assert_eq!(v["postcondition"]["holds"], Value::Null, "{v}");
+            let summary = v["summary"].as_str().unwrap();
+            assert!(summary.contains("hasn't confirmed it"), "{v}");
+            let next = v["next"][0]["command"].as_str().unwrap();
+            assert!(next.contains(flag), "asking again is what's left: {v}");
+        }
+    }
 }
 
 #[test]

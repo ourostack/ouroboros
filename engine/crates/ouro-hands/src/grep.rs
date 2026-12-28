@@ -8,7 +8,7 @@ use crate::fs::{
     str_arg, uint_arg,
 };
 use crate::text;
-use ouro_core::ToolContext;
+use ouro_core::{ToolContext, Trust};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -115,6 +115,7 @@ impl Scan {
 struct Search<'a> {
     root: &'a Path,
     base: &'a Path,
+    trust: Trust,
     explicit: bool,
     filter: Option<&'a NameFilter>,
     re: &'a Regex,
@@ -147,7 +148,7 @@ impl Search<'_> {
                 scan.too_big.push(from_root);
                 continue;
             }
-            let Ok(mut reader) = text::open(file) else {
+            let Ok(mut reader) = text::open(file, self.trust) else {
                 continue;
             };
             if text::looks_binary(&mut reader).unwrap_or(true) {
@@ -299,6 +300,7 @@ pub(crate) fn grep(place: &Place, input: &Value, ctx: &ToolContext) -> Result<St
     let search = Search {
         root: &canonical,
         base: &base,
+        trust: ctx.trust,
         explicit,
         filter: filter.as_ref(),
         re: &re,

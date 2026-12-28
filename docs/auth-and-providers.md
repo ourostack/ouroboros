@@ -123,6 +123,8 @@ This is not silent. Every switch is an `engine.provider_fallback` nerves event, 
 
 The daemon's start-up check follows the same chain. When a main provider fails it with an error turns fall back on, the daemon asks the rest of the chain and starts if one answers; its health names the provider that failed, why, and the backup, and the main provider is asked again every hour. When nothing answers, the daemon still stays up, because turns that can't be answered are what tell the owner; the container's healthcheck fails meanwhile and the daemon keeps asking.
 
+All processes using the same agent bundle share benches and notice history in `state/provider-fallback.sqlite`. A one-off run or a restart doesn't retry a benched primary when a backup is ready, or repeat an alert. The two notices have separate rolling 24-hour limits. The backup notice also needs a new outage: only a successful response from the affected primary ends the previous one, not the expiry of its bench.
+
 Without `providerFallback`, nothing falls back automatically, and a main provider that fails its start-up check stops the daemon from starting.
 
 ### Reply gate in group chats
@@ -300,11 +302,19 @@ Everything else lives outside that item.
 Use freeform vault items when an agent or human needs to store a credential or secret without teaching Ouro a new capability:
 
 ```bash
-ouro vault item set --agent <agent> --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]
+ouro vault item set --agent <agent> --item <path> --secret-field <name> [--secret-stdin] [--public-field <key=value>] [--note <text>]
 ouro vault item set --agent <agent> --item <path> --template porkbun-api
 ouro vault item status --agent <agent> --item <path>
 ouro vault item list --agent <agent> [--prefix <path-prefix>]
 ```
+
+By default, `set` asks for each secret at a hidden terminal prompt. To store a key directly from another command, have that command write only the key to stdout and close the pipe:
+
+```bash
+generate-key | ouro vault item set --agent <agent> --item ops/service --secret-field secret --secret-stdin
+```
+
+`--secret-stdin` takes no argument. Use it with exactly one `--secret-field`, no template, and a non-terminal input. Ouro reads through EOF (up to 64 KiB of UTF-8 text, no NUL bytes), removes one final LF or CRLF, preserves other whitespace and rejects blank input. The usual vault access checks and item replacement behavior apply. Keep secrets out of arguments, including public fields and notes.
 
 Templates are convenience only. A template may shape hidden prompts and field names, but it does not create a new credential species. `--template porkbun-api` stores an ordinary vault item with hidden `apiKey` and `secretApiKey` fields.
 
@@ -581,6 +591,8 @@ On Windows, run the copy as its own non-admin account and save the unlock under 
 
 `ouro-v2 auth --provider <provider> --credential-stdin` stores the new credential and tells the agent's running daemon, which uses it from the next turn. A turn already running finishes on the old one. A turn that waits because the provider refused the old one (HTTP 401, and no other model on its lane could answer) takes the new one within seconds and goes on; until then `ouro-v2 doctor` names it, and nobody's chat hears of it. `--delete` tells the daemon too. The answer's `daemon` field says `reloaded`, `not-running` (the next start reads the new one) or `needs-restart` with the restart command, for a daemon too old to be told or one that didn't answer.
 
+If the sign-in was repaired without telling the daemon, the waiting turn finds out by itself: before each retry, about once a minute, it reads this machine's stored copy again. For GitHub Copilot it reads the agent's vault instead when this machine has no copy. When it has one, a sign-in repaired only in the vault still needs `--from-vault`, below. While the keychain can't be read, nothing changes until a later retry can read it. It picks up a changed credential, including a second Copilot sign-in, without a restart or a repeat message, and one given to `up` with `--credential-stdin` gives way to the stored one once the provider has refused it, and is then gone, as at a restart. A first Copilot sign-in that the provider hasn't refused is kept while the turn waits for another provider's. An unchanged credential keeps its refusal history.
+
 When the new GitHub Copilot credential is already in the vault, say because someone signed in with `ouro auth` or on another Mac, `ouro-v2 auth --provider github-copilot --from-vault` replaces this machine's copy with the vault's and tells the daemon the same way. It only reads the vault. Where the keychain refuses a write and holds no older copy, such as a Linux host without a Secret Service, the answer's `source` is `vault` and ouro-v2 reads the credential there. On macOS this requires a successful default-keychain check first. If the vault can't be read or has no item, this machine's copy stays as it was. v2 can't read other providers from the vault yet.
 
 An agent on ouro-v2 can hold a second GitHub Copilot sign-in, so that one cancelled login doesn't stop it: `ouro-v2 auth --agent <agent> --provider github-copilot --second --credential-stdin`. Take it from another app or account, because GitHub ends every token of an app at once when a person cancels that app's approval. `--second` works with `--check`, `--from-vault` and `--delete` too. The second one is kept like the first, in the keychain (`providers/github-copilot-second`) and as an item of that name in the agent's vault, where it may have an integration id. `ouro` reads only the first, and `--delete` moves the second's vault item to the trash.
@@ -725,7 +737,7 @@ ouro vault recover --agent <agent> --from <json> [--from <json> ...]
 ouro vault config set --agent <agent> --key <field>
 ouro vault config set --agent <agent> --key <field> --scope machine
 ouro vault config status --agent <agent> [--scope agent|machine|all]
-ouro vault item set --agent <agent> --item <path> --secret-field <field> [--public-field <key=value>] [--note <text>]
+ouro vault item set --agent <agent> --item <path> --secret-field <field> [--secret-stdin] [--public-field <key=value>] [--note <text>]
 ouro vault item set --agent <agent> --item <path> --template porkbun-api
 ouro vault item status --agent <agent> --item <path>
 ouro vault item list --agent <agent> [--prefix <path-prefix>]

@@ -45,6 +45,25 @@ export const ouroV2Actions = defineActions("ouro", [
     },
   }),
   defineAction({
+    id: "tune_watch",
+    consent: "write",
+    label: "Pause or resume a watch",
+    description: "Stop a watch and hold its wakes until you resume it, even across restarts.",
+    agent: "Change one watch on its own machine. Resume keeps the saved position and expiry and starts the command afresh if needed.",
+    when: "Use when a watch should stop temporarily or continue from a pause.",
+    input: {
+      id: { kind: "string", label: "Watch", description: "Watch id from list_scheduled_tasks." },
+      status: { kind: "enum", values: ["paused", "watching"], label: "Status", description: "Pause the watch or resume watching." },
+    },
+    output: {
+      id: { kind: "string", label: "Watch", description: "Watch identifier." },
+      status: { kind: "string", label: "Status", description: "Saved watch status: paused or watching." },
+      changed: { kind: "boolean", label: "Changed", description: "Whether the status changed." },
+      expires: { kind: "string", label: "Expiry", description: "Original expiry in UTC." },
+      note: { kind: "string", label: "Result", description: "What the scheduler will do next.", returned: true },
+    },
+  }),
+  defineAction({
     id: "decide_checkpoint",
     consent: "consequential",
     label: "Decide checkpoint",

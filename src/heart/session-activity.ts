@@ -15,6 +15,7 @@ export interface SessionActivityRecord {
   activitySource: "friend-facing" | "mtime-fallback"
   lastInboundAt: string | null
   lastOutboundAt: string | null
+  lastReplyAt: string | null
   unansweredInboundCount: number
 }
 
@@ -55,14 +56,9 @@ function resolveFriendName(friendId: string, friendsDir: string, agentName: stri
   }
 }
 
-function parseFriendActivity(sessionPath: string, activeThresholdMs: number, nowMs: number): {
-  lastActivityMs: number
-  lastActivityAt: string
-  activitySource: "friend-facing" | "mtime-fallback"
-  lastInboundAt: string | null
-  lastOutboundAt: string | null
-  unansweredInboundCount: number
-} | null {
+type FriendActivity = Omit<SessionActivityRecord, "friendId" | "friendName" | "channel" | "key" | "sessionPath">
+
+function parseFriendActivity(sessionPath: string, activeThresholdMs: number, nowMs: number): FriendActivity | null {
   let mtimeMs: number
   try {
     mtimeMs = fs.statSync(sessionPath).mtimeMs
@@ -76,6 +72,12 @@ function parseFriendActivity(sessionPath: string, activeThresholdMs: number, now
 
   const envelope = loadSessionEnvelopeFile(sessionPath)
   const chronology = envelope ? deriveSessionChronology(envelope.events) : null
+  const timing = {
+    lastInboundAt: chronology?.lastInboundAt ?? null,
+    lastOutboundAt: chronology?.lastOutboundAt ?? null,
+    lastReplyAt: chronology?.lastReplyAt ?? null,
+    unansweredInboundCount: chronology?.unansweredInboundCount ?? 0,
+  }
   const explicit = envelope && envelope.events.length > 0 && selectEffectiveSessionEvents(envelope.events).length !== envelope.events.length
     ? chronology?.lastInboundAt
     : envelope?.state.lastFriendActivityAt
@@ -86,9 +88,7 @@ function parseFriendActivity(sessionPath: string, activeThresholdMs: number, now
         lastActivityMs: parsedMs,
         lastActivityAt: new Date(parsedMs).toISOString(),
         activitySource: "friend-facing",
-        lastInboundAt: chronology?.lastInboundAt ?? null,
-        lastOutboundAt: chronology?.lastOutboundAt ?? null,
-        unansweredInboundCount: chronology?.unansweredInboundCount ?? 0,
+        ...timing,
       }
     }
   }
@@ -100,9 +100,7 @@ function parseFriendActivity(sessionPath: string, activeThresholdMs: number, now
         lastActivityMs: parsedMs,
         lastActivityAt: new Date(parsedMs).toISOString(),
         activitySource: "friend-facing",
-        lastInboundAt: chronology.lastInboundAt,
-        lastOutboundAt: chronology.lastOutboundAt,
-        unansweredInboundCount: chronology.unansweredInboundCount,
+        ...timing,
       }
     }
   }
@@ -111,9 +109,7 @@ function parseFriendActivity(sessionPath: string, activeThresholdMs: number, now
     lastActivityMs: mtimeMs,
     lastActivityAt: new Date(mtimeMs).toISOString(),
     activitySource: "mtime-fallback",
-    lastInboundAt: chronology?.lastInboundAt ?? null,
-    lastOutboundAt: chronology?.lastOutboundAt ?? null,
-    unansweredInboundCount: chronology?.unansweredInboundCount ?? 0,
+    ...timing,
   }
 }
 
@@ -151,6 +147,7 @@ export function listSessionActivity(query: SessionActivityQuery): SessionActivit
   for (const friendId of friendDirs) {
     if (query.friendId !== undefined && friendId !== query.friendId) continue
     const friendPath = path.join(sessionsDir, friendId)
+    let friendName: string | undefined
     let channels: string[]
     try {
       channels = fs.readdirSync(friendPath)
@@ -183,19 +180,8 @@ export function listSessionActivity(query: SessionActivityQuery): SessionActivit
         if (!activity) continue
         if (nowMs - activity.lastActivityMs > activeThresholdMs) continue
 
-        results.push({
-          friendId,
-          friendName: resolveFriendName(friendId, friendsDir, agentName),
-          channel,
-          key,
-          sessionPath,
-          lastActivityAt: activity.lastActivityAt,
-          lastActivityMs: activity.lastActivityMs,
-          activitySource: activity.activitySource,
-          lastInboundAt: activity.lastInboundAt,
-          lastOutboundAt: activity.lastOutboundAt,
-          unansweredInboundCount: activity.unansweredInboundCount,
-        })
+        friendName ??= resolveFriendName(friendId, friendsDir, agentName)
+        results.push({ friendId, friendName, channel, key, sessionPath, ...activity })
       }
     }
   }
@@ -226,13 +212,13 @@ export function describeSessionActivityTiming(
   const nowMs = options.nowMs ?? Date.now()
   const parts: string[] = []
   const inboundMs = record.lastInboundAt ? Date.parse(record.lastInboundAt) : NaN
-  const outboundMs = record.lastOutboundAt ? Date.parse(record.lastOutboundAt) : NaN
+  const replyMs = record.lastReplyAt ? Date.parse(record.lastReplyAt) : NaN
 
   if (Number.isFinite(inboundMs)) {
     parts.push(`last inbound ${formatElapsed(nowMs - inboundMs)}`)
   }
-  if (Number.isFinite(outboundMs)) {
-    parts.push(`i last replied ${formatElapsed(nowMs - outboundMs)}`)
+  if (Number.isFinite(replyMs)) {
+    parts.push(`i last replied ${formatElapsed(nowMs - replyMs)}`)
   }
   if (record.unansweredInboundCount > 0) {
     const count = record.unansweredInboundCount

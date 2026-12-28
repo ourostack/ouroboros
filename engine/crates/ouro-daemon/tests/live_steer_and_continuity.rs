@@ -318,6 +318,7 @@ impl SenseWorld {
         let gate = Arc::new(Gate::default());
         let tools = TripTools::new(&gate);
         let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+        daemon.capture_test_telemetry();
         let daemon = Arc::new(daemon.with_extra_tools(tools.clone()));
         let host = build_sense_host(
             Arc::clone(&daemon),
@@ -661,6 +662,7 @@ fn a_control_api_turn_is_listed_in_status_and_steered_through_the_api() {
     let gate = Arc::new(Gate::default());
     let tools = TripTools::new(&gate);
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_extra_tools(tools.clone()));
+    daemon.capture_test_telemetry();
     let model = trip_model();
     let mut server =
         ControlServer::start(Arc::clone(&daemon), model.clone(), None, control_config()).unwrap();
@@ -753,6 +755,7 @@ fn guidance_a_daemon_turn_never_saw_is_counted_in_its_report() {
         ])
     })));
     let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.capture_test_telemetry();
     let turn = {
         let daemon = Arc::clone(&daemon);
         let executor: Arc<dyn ModelExecutor> = model.clone();
@@ -1466,6 +1469,9 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert!(woken.id.starts_with("left-out-"), "{woken:?}");
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
+        // It is told that it can't check, and which way to lean.
+        let lean = "hearing it twice costs them less than never hearing it";
+        assert_eq!(woken.prompt.contains(lean), !shown, "{woken:?}");
         // They got its words inside something longer. Without being shown that, a wake-up told
         // only that it was left out would send it again.
         let held = Handed {
@@ -1486,10 +1492,18 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert_eq!(woken.prompt.contains("Hi Sam"), shown, "{woken:?}");
         assert!(!woken.prompt.contains("something else"), "{woken:?}");
         // In a message that was lost, it may have arrived all the same.
-        for (sense, rule) in [
-            ("imessage", "Do not resend an unconfirmed iMessage"),
-            ("teams", "Read that chat before you send anything"),
-        ] {
+        // A Friend can't read it to check, so it is told that, and which way to lean.
+        let rules = match shown {
+            true => [
+                ("imessage", "Do not resend an unconfirmed iMessage"),
+                ("teams", "Read that chat before you send anything"),
+            ],
+            false => [
+                ("imessage", "isn't sent again: leave it alone"),
+                ("teams", "say they may already have it"),
+            ],
+        };
+        for (sense, rule) in rules {
             let key = format!("lost on {sense}");
             let lost = Handed {
                 key: &key,
@@ -1501,6 +1515,8 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
             let mut woken = woken.unwrap().into_iter();
             let woken = woken.find(|task| task.prompt.contains(rule)).expect(sense);
             assert!(woken.prompt.contains("may not have arrived"), "{woken:?}");
+            let cannot = woken.prompt.contains("You can't read that chat");
+            assert_eq!(cannot, !shown, "{woken:?}");
             assert!(woken.id.starts_with(IN_DOUBT), "{woken:?}");
         }
         // Left out by the next turn, it is in doubt all the same.

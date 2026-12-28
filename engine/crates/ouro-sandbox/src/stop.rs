@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_spawn::{Child, Job};
 
@@ -192,6 +194,36 @@ impl Foreground {
     /// Close the job before joining the readers: a descendant may still hold a pipe open.
     pub(crate) fn stop(&self) {
         self.0.stop();
+    }
+
+    /// Ends what is left of the command once its call is over. When it was `interrupted`, or its
+    /// workers still hold its output open, they first get a moment to clean up after themselves.
+    /// Call it before the command is reaped, so the group is still its own.
+    pub(crate) fn end(
+        &self,
+        interrupted: bool,
+        output_open: impl Fn() -> bool,
+    ) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if self.0.container.is_none() {
+            if interrupted || output_open() {
+                // A refusal counts only if the kill below is refused too: Linux also refuses to
+                // signal a root command that has just ended and whose output is still being read.
+                let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
+                // enough for a short handler without making a cancelled turn wait (an estimate).
+                // Tests give a busy runner longer.
+                let grace = if cfg!(test) { 2_000 } else { 250 };
+                let deadline = Instant::now() + Duration::from_millis(grace);
+                while (interrupted || output_open()) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            return procinfo::signal_group(self.0.pid, libc::SIGKILL);
+        }
+        let _ = (interrupted, output_open);
+        self.stop();
+        Ok(())
     }
 
     #[cfg(windows)]

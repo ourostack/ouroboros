@@ -3,7 +3,9 @@
 //! a whole file, so a multi-megabyte log (such as a shell call's `full_output`) can be paged or
 //! searched in bounded memory.
 
+use crate::plain::{self, How};
 use ouro_arc::not_live_db;
+use ouro_core::Trust;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
@@ -15,8 +17,8 @@ pub(crate) const MAX_LINE_BYTES: usize = 1 << 20;
 /// Characters of one line shown before it is cut.
 pub(crate) const MAX_LINE_CHARS: usize = 2_000;
 
-pub(crate) fn open(path: &Path) -> std::io::Result<BufReader<File>> {
-    let file = File::open(not_live_db(path)?)?;
+pub(crate) fn open(path: &Path, trust: Trust) -> std::io::Result<BufReader<File>> {
+    let file = plain::open(not_live_db(path)?, trust, How::Read)?;
     Ok(BufReader::with_capacity(64 * 1024, file))
 }
 
@@ -33,8 +35,8 @@ pub(crate) fn looks_binary(reader: &mut impl BufRead) -> std::io::Result<bool> {
 
 /// Lines in the file as [`str::lines`] counts them: every `\n` ends one, and a last line
 /// without one still counts.
-pub(crate) fn count_lines(path: &Path) -> std::io::Result<usize> {
-    let mut file = File::open(path)?;
+pub(crate) fn count_lines(path: &Path, trust: Trust) -> std::io::Result<usize> {
+    let mut file = plain::open(path, trust, How::Read)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut lines = 0usize;
     let mut last = None;
@@ -233,11 +235,12 @@ mod tests {
     #[test]
     fn count_lines_agrees_with_the_reader() {
         let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
         for input in ["", "a", "a\n", "a\nb", "a\r\nb\r\n", "\n\n"] {
-            let path = dir.path().join("f.txt");
+            let path = real.join("f.txt");
             std::fs::write(&path, input).unwrap();
             assert_eq!(
-                count_lines(&path).unwrap(),
+                count_lines(&path, Trust::Own).unwrap(),
                 input.lines().count(),
                 "{input:?}"
             );

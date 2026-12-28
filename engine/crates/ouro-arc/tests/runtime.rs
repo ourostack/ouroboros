@@ -859,6 +859,20 @@ fn control_flags_persist() {
 }
 
 #[test]
+fn delayed_flags_keep_request_order_across_connections() {
+    let b = bundle();
+    let daemon = store_in(b.path());
+    let cli = store_in(b.path());
+    assert!(daemon.set_flag_if_newer("paused", true, 10).unwrap());
+    cli.set_flag("paused", false, 20).unwrap();
+    assert!(!daemon.set_flag_if_newer("paused", true, 15).unwrap());
+    assert!(!daemon.set_flag_if_newer("paused", true, 20).unwrap());
+    assert!(!cli.flag("paused").unwrap());
+    assert!(daemon.set_flag_if_newer("paused", true, 21).unwrap());
+    assert!(cli.flag("paused").unwrap());
+}
+
+#[test]
 fn side_effect_payload_is_kept_once_per_key() {
     let b = bundle();
     let s = store_in(b.path());

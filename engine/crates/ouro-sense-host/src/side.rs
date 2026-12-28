@@ -22,8 +22,8 @@ use crate::runner::{Beside, SILENT_REPLY};
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
-// 45 s: Slugger 12-26, ouroboros#3756 wants a true word within a minute, and a turn takes some of it; guess, not measured
-const ANSWER_AFTER_MS: u64 = 45_000;
+// 30 s: this lane 12-27, ouroboros#3756's minute less the 16 s a slow reply took there, A_MOMENT_MS and 2 s to start; measured
+const ANSWER_AFTER_MS: u64 = 30_000;
 
 /// How long after the first of several messages their sender may still be on one thought.
 // 2 min: Slugger 12-26, ouroboros#3756, the longest anyone who keeps writing waits; guess, not measured
@@ -34,7 +34,7 @@ const ONE_THOUGHT_MS: u64 = 120_000;
 const A_MOMENT_MS: u64 = 10_000;
 
 /// How often a running turn's chat is looked at.
-// 1 s: this lane 12-26, small beside the 45 s it times, and nothing is read until someone waits; guess, not measured
+// 1 s: this lane 12-26, small beside the 30 s it times, and nothing is read until someone waits; guess, not measured
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Added to a message the busy turn hasn't read when a side turn takes it.

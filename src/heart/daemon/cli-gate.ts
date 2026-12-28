@@ -1,4 +1,5 @@
 import { emitNervesEvent } from "../../nerves/runtime"
+import { mayHoldVaultSecret } from "./cli-arg-redaction"
 import { messageSenderError, usage } from "./cli-parse"
 import { CLI_COMMANDS, type CliCommandDeclaration } from "./cli-manifest"
 
@@ -30,7 +31,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--payload", "--persist", "--port", "--pr", "--prefix", "--print", "--priority", "--process", "--profile", "--provider",
   "--public-field", "--public-url", "--question", "--reason", "--replay-output", "--repo-path", "--report",
   "--report-title", "--request-id", "--require-sense", "--reserve-mb", "--role", "--root", "--rotate-missing-mail-keys",
-  "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--server", "--server-url", "--session", "--setup-token",
+  "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--secret-stdin", "--server", "--server-url", "--session", "--setup-token",
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--tenant", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
@@ -145,10 +146,17 @@ function refuse(name: string, code: GateRefusal, message: string): GateResult {
   return { kind: "refuse", code, message };
 }
 
-function refuseFlag(name: string, flag: string, known: string[]): GateResult {
-  const suggestion = nearestFlag(flag, known);
-  const fix = suggestion ? `use ${suggestion}` : `drop ${flag}; \`ouro ${name} --help\` lists its flags`;
-  return refuse(name, "unknown-flag", `Unknown flag ${flag} for "ouro ${name}". Fix: ${fix}.`);
+function refuseFlag(name: string, flag: string, known: string[], hide = false): GateResult {
+  // The value may be a secret typed after a misspelt flag, so the refusal leaves it out.
+  const [bare, ...value] = flag.split("=");
+  const shown = value.length ? `${bare}=…` : flag;
+  const suggestion = nearestFlag(bare!, known);
+  if (hide) {
+    const safeFix = suggestion ? `use ${suggestion}` : `\`ouro ${name} --help\` lists its flags`;
+    return refuse(name, "unknown-flag", `Unknown flag for "ouro ${name}", not shown here in case it holds a secret. Fix: ${safeFix}.`);
+  }
+  const fix = suggestion ? `use ${suggestion}` : `drop ${shown}; \`ouro ${name} --help\` lists its flags`;
+  return refuse(name, "unknown-flag", `Unknown flag ${shown} for "ouro ${name}". Fix: ${fix}.`);
 }
 
 /**
@@ -198,8 +206,15 @@ export function gateCommandArgs(args: string[]): GateResult {
 
   for (const token of declaration.v2 ? [] : rest) {
     if (!token.startsWith("--")) continue;
+    if (token.startsWith("--secret-stdin=") || (token === "--secret-stdin" && name !== "vault item set")) {
+      return refuse(name, "unknown-flag", "Use --secret-stdin only with ouro vault item set. Pipe the value instead of passing it as an argument.");
+    }
     if (known.includes(token) || (others && whyFlag(token))) continue;
-    return refuseFlag(name, token, known);
+    // A read takes no secret, so it names the flag unless one on the line looks like a secret's. A word after a
+    // group, as in `vault itme set`, is a misspelt command that may well write.
+    const group = CLI_COMMANDS.some((command) => command.name.startsWith(`${name} `));
+    const reads = declaration.readOnly && !(group && commandWords(rest).length > 0);
+    return refuseFlag(name, token, known, mayHoldVaultSecret(reads ? rest : args));
   }
 
   if (others) {

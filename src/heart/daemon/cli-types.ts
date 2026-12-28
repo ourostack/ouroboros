@@ -68,7 +68,7 @@ export type OuroCliCommand =
   | { kind: "vault.shared-login"; agent?: string; item?: string }
   | { kind: "vault.provider-credential"; agent?: string; saveFrom?: string }
   | { kind: "vault.a2a-key"; agent?: string; did?: string; saveFrom?: string }
-  | { kind: "vault.item.set"; agent?: string; item: string; template?: VaultItemTemplate; secretFields?: string[]; publicFields?: string[]; note?: string; compatibilityAlias?: VaultItemCompatibilityAlias }
+  | { kind: "vault.item.set"; agent?: string; item: string; template?: VaultItemTemplate; secretFields?: string[]; secretStdin?: boolean; publicFields?: string[]; note?: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "vault.item.status"; agent?: string; item: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "vault.item.list"; agent?: string; prefix?: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "dns.workflow"; action: DnsWorkflowAction; agent?: string; bindingPath: string; outputPath?: string; backupPath?: string; yes?: boolean }

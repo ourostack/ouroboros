@@ -218,7 +218,7 @@ mod sys {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn build_ruleset(plan: &RulesetPlan) -> Result<OwnedFd, SandboxError> {
+    fn build_ruleset(plan: &RulesetPlan, granted: &ResolvedPaths) -> Result<OwnedFd, SandboxError> {
         let attr = RulesetAttr {
             handled_access_fs: plan.handled_fs,
         };
@@ -243,6 +243,22 @@ mod sys {
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         for (path, rights) in &plan.rules {
             let parent = open_path(path)?;
+            if granted.read.contains(path) {
+                // The folder opened must be the one that was checked.
+                let opened = std::fs::read_link(format!(
+                    "/proc/self/fd/{}",
+                    std::os::fd::AsRawFd::as_raw_fd(&parent)
+                ))
+                .map_err(|e| {
+                    SandboxError::Spawn(format!("cannot read /proc to check a folder: {e}"))
+                })?;
+                if opened != *path {
+                    return Err(SandboxError::InvalidSpec(format!(
+                        "allowlist path {} changed while the command was starting, so nothing ran. Fix: run it again",
+                        path.display()
+                    )));
+                }
+            }
             let beneath = PathBeneath {
                 allowed_access: if path.is_dir() {
                     *rights
@@ -287,7 +303,7 @@ mod sys {
                 .iter_mut()
                 .for_each(|rule| rule.1 &= !(MAKE_SYM | MAKE_FIFO));
         }
-        let ruleset = build_ruleset(&plan)?;
+        let ruleset = build_ruleset(&plan, &resolved)?;
 
         let deny_net = spec.network == NetworkScope::Deny;
         let filter = match arch_values() {

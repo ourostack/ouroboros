@@ -362,7 +362,7 @@ export function selectVersionsToPrune(
  */
 export function pruneOldVersions(
   retain: number = DEFAULT_RETAIN_VERSIONS,
-  deps: Pick<OuroVersionManagerDeps, "homeDir" | "readdirSync" | "readlinkSync" | "rmSync"> & { waiting?: string; preserve?: string[] } = {},
+  deps: Pick<OuroVersionManagerDeps, "homeDir" | "readdirSync" | "readlinkSync" | "rmSync"> & { waiting?: string; preserve?: string[]; releasePrevious?: boolean } = {},
 ): { kept: string[]; deleted: string[]; failed: Array<{ version: string; error: string }> } {
   const cliHome = getOuroCliHome(deps.homeDir)
   /* v8 ignore start -- dep defaults: tests always inject @preserve */
@@ -385,6 +385,8 @@ export function pruneOldVersions(
     try { return path.basename(readlinkSync(path.join(cliHome, "CurrentVersion"))) } catch { return null }
   })()
   const previous = (() => {
+    // Without an installed current version, the previous one may be the only way back.
+    if (deps.releasePrevious && current && installed.includes(current)) return null
     try { return path.basename(readlinkSync(path.join(cliHome, "previous"))) } catch { return null }
   })()
 

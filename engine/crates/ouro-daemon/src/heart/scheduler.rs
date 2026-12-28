@@ -24,6 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::heart::copies::turn_of;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
@@ -122,7 +123,11 @@ pub(crate) fn still_scheduled(arc: &ArcStore, key: &str) -> ouro_arc::Result<Opt
     let id = |kind: &str| Some(key.strip_prefix(kind)?.rsplit_once(':')?.0);
     if let Some(id) = id("scheduled:") {
         let task = arc.get_scheduled_task(id)?;
-        return Ok(Some(task.is_some_and(|t| t.body.enabled)));
+        // A paused watch still owns the interrupted occurrence. Leave it for resume rather
+        // than replaying its partly finished turn independently of the scheduler.
+        return Ok(Some(task.is_some_and(|t| {
+            t.body.enabled || t.body.status == ouro_arc::TASK_PAUSED
+        })));
     }
     let Some(id) = id("habit:") else {
         return Ok(None);
@@ -805,7 +810,22 @@ impl BackgroundScheduler {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
         let last = self.swept_at_ms.load(Ordering::SeqCst);
-        if last != 0 && now_ms.saturating_sub(last) < EVERY_MS {
+        let hourly = last == 0 || now_ms.saturating_sub(last) >= EVERY_MS;
+        // Look up the release hourly. A server that was busy or still cold can switch on
+        // a later idle tick, without another network lookup or blocking a turn.
+        if self.daemon.mcp_tools().update_due(hourly)
+            && (hourly || self.daemon.active_turns(None).is_empty())
+        {
+            let daemon = Arc::clone(&self.daemon);
+            std::thread::spawn(move || {
+                let root = daemon.bundle().root();
+                let turn = turn_of(daemon.copies(), root, "mcp-updates");
+                daemon
+                    .mcp_tools()
+                    .check_updates(hourly, turn, || daemon.active_turns(None).is_empty());
+            });
+        }
+        if !hourly {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);

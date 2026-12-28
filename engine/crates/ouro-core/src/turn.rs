@@ -708,6 +708,22 @@ fn event(deps: &TurnDeps, cfg: &TurnConfig, name: &str, level: Level) -> Telemet
         .attr("lane", cfg.lane.as_str())
 }
 
+// Pair overlapping turns without putting a session identifier in the diagnostic store.
+fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> i64 {
+    let mut bytes = [0; 8];
+    crate::OsRng.fill(&mut bytes);
+    let id = i64::from_ne_bytes(bytes);
+    deps.telemetry
+        .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
+    id
+}
+
+fn end_turn_trace(deps: &TurnDeps, cfg: &TurnConfig, id: i64, failed: bool) {
+    let level = if failed { Level::Warn } else { Level::Info };
+    deps.telemetry
+        .emit(event(deps, cfg, "turn_end", level).attr("turn_id", id));
+}
+
 /// Emits a `hook_run` event for each hook in `out`, tagged with the turn's session and lane.
 fn record_hooks(deps: &TurnDeps, cfg: &TurnConfig, out: &HookOutcome) {
     for run in &out.runs {
@@ -861,8 +877,7 @@ pub fn run_turn_observed(
     user: Message,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    deps.telemetry
-        .emit(event(deps, cfg, "turn_start", Level::Info));
+    let trace = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
     history.push(user);
     let mut usage = Usage::default();
@@ -877,10 +892,9 @@ pub fn run_turn_observed(
         ownership_fence: None,
         suspended_successor_generation: None,
     };
-    let outcome = drive(deps, cfg, history, &mut usage, &mut dctx)?;
-    deps.telemetry
-        .emit(event(deps, cfg, "turn_end", Level::Info));
-    Ok(outcome)
+    let outcome = drive(deps, cfg, history, &mut usage, &mut dctx);
+    end_turn_trace(deps, cfg, trace, outcome.is_err());
+    outcome
 }
 
 /// Resumes a turn suspended on a digest-bound approval. Verification and session/history
@@ -939,7 +953,8 @@ pub fn resume_turn_durable(
     observer: TurnObserver<'_>,
     commit_history: Option<OnHistoryCommit<'_>>,
 ) -> ResumeReport {
-    resume_turn_durable_with_liveness(
+    let trace = begin_turn_trace(deps, cfg);
+    let report = resume_turn_durable_with_liveness(
         deps,
         cfg,
         history,
@@ -947,7 +962,9 @@ pub fn resume_turn_durable(
         observer,
         commit_history,
         &is_os_pid_alive,
-    )
+    );
+    end_turn_trace(deps, cfg, trace, report.result.is_err());
+    report
 }
 
 /// Same as [`resume_turn_durable`], with an injectable OS PID liveness predicate for

@@ -151,6 +151,57 @@ fn calls(dir: &Path) -> String {
 }
 
 #[test]
+fn mcp_updates_needs_an_explicit_choice_for_an_exact_first_party_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        json!({
+            "active":{"command":"npx","args":["--yes","@ouro.bot/friends@0.1.0-alpha.57"]},
+            "friends":{"command":"npx","args":["-y","@external/friends@1.0.0"]},
+            "other":{"command":"npx","args":["-y","@ouro.bot/unknown@1.0.0"]},
+            "range":{"command":"npx","args":["-y","@ouro.bot/friends@^1.0.0"]},
+            "wrapped":{"command":"node","args":["-y","@ouro.bot/friends@1.0.0"]},
+            "argument":{"command":"npx","args":["-y","example","@ouro.bot/friends@1.0.0"]},
+            "disabled":{"disabled":true,"command":"npx","args":["-y","@ouro.bot/friends@1.0.0"]},
+            "remote":{"url":"https://example.invalid/mcp"},
+        }),
+    );
+    let file = root.join("agent.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(cli(&root, &["mcp", "updates", "active"]).exit, EXIT_USAGE);
+    assert_eq!(
+        cli(&root, &["mcp", "updates", "active", "--mode", "yes"]).exit,
+        EXIT_USAGE
+    );
+    for name in [
+        "friends", "other", "range", "wrapped", "argument", "disabled", "remote", "missing",
+    ] {
+        let err = refused(
+            &root,
+            EXIT_ERROR,
+            &["mcp", "updates", name, "--mode", "auto"],
+        );
+        assert_eq!(err["code"], "mcp_updates_failed");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    for mode in ["auto", "pinned"] {
+        let out = cli(
+            &root,
+            &["mcp", "updates", "active", "--mode", mode, "--json"],
+        );
+        assert_eq!(out.exit, EXIT_DONE, "{}", out.stderr);
+        let response: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(response["data"]["mode"], mode);
+        let mut wanted: Value = serde_json::from_str(&before).unwrap();
+        wanted["mcpServers"]["active"]["autoUpdate"] = json!(mode == "auto");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(),
+            wanted
+        );
+    }
+}
+
+#[test]
 fn lists_each_server_with_its_tools_and_their_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let mut guarded = server(dir.path(), "");

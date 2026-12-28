@@ -455,6 +455,9 @@ impl Host for Here<'_> {
 /// What `up` says of the minder of the agent at `bundle`, after writing its job when it is missing.
 /// `up` asks only for an agent kept where agents live, never a throwaway or synthetic one.
 pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
+    if !crate::startup::valid_name(agent) {
+        return " No startup jobs: use an agent name with letters, digits, spaces, dots, dashes or underscores.".into();
+    }
     let (Some(home), Ok(exe)) = (crate::user_home_dir(), std::env::current_exe()) else {
         return String::new();
     };
@@ -507,31 +510,32 @@ pub(crate) fn keep(
             let at = args.iter().position(|a| a == "--bundle")?;
             args.get(at + 1).map(PathBuf::from)
         });
+        let exists = plist.try_exists().map_err(|e| io(&plist, e))?;
+        if exists
+            && (theirs.is_none()
+                || !same
+                    .as_ref()
+                    .is_some_and(|a| a.get(1).is_some_and(|arg| arg == "mind")))
+        {
+            return Err(format!("{} is not a minder job", plist.display()));
+        }
         not_anothers(&label, theirs, bundle)?;
         if same.is_some_and(|same| json!(same) == args) && service.loaded(run) {
             return Ok(None);
         }
         let job = json!({"Label": label, "ProgramArguments": args, "StartInterval": 60,
             "RunAtLoad": true, "StandardOutPath": log, "StandardErrorPath": log});
-        let source = bundle.join("state/minder-job.json");
-        std::fs::create_dir_all(plist.parent().unwrap_or(home)).map_err(|e| io(&plist, e))?;
-        std::fs::write(&source, job.to_string()).map_err(|e| io(&source, e))?;
-        let converted = run(
-            "plutil",
-            &["-convert", "xml1", "-o", &path, &source.to_string_lossy()],
-        );
-        let _ = std::fs::remove_file(&source);
-        converted?;
+        crate::startup::write_job(&plist, &job.to_string(), Some(run), exists)?;
         service.reload(run, Duration::from_millis(200))?;
         return Ok(Some(format!("{said} ({label})")));
     }
-    let name = format!("ouro-v2-minder-{agent}");
+    let name = format!("ouro-v2-minder-{}", crate::startup::unit_agent(agent));
     let units = home.join(".config/systemd/user");
     // systemd stops all a job started when the job ends, and `mind` may have started the daemon.
     let service = format!(
         "[Unit]\nDescription=Restarts {agent}'s ouro-v2 daemon when it freezes\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=\"{}\" mind --bundle \"{}\"\n",
-        exe.display(),
-        bundle.display()
+        crate::startup::unit_path(exe)?,
+        crate::startup::unit_path(bundle)?
     );
     let timer = format!(
         "[Unit]\nDescription=Looks at {agent}'s ouro-v2 daemon every minute\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\n\n[Install]\nWantedBy=timers.target\n"
@@ -540,25 +544,45 @@ pub(crate) fn keep(
         (format!("{name}.service"), service),
         (format!("{name}.timer"), timer),
     ];
-    let theirs = std::fs::read_to_string(units.join(format!("{name}.service"))).ok();
-    let theirs = theirs.and_then(|text| {
-        let (_, rest) = text.split_once(" mind --bundle \"")?;
-        rest.split_once("\"\n").map(|(path, _)| path.into())
-    });
-    not_anothers(&format!("{name}.timer"), theirs, bundle)?;
+    for (file, _) in &files {
+        crate::startup::check_available(run, file, &units.join(file))?;
+    }
+    let service = units.join(&files[0].0);
+    let exists = service.try_exists().map_err(|e| io(&service, e))?;
+    if exists {
+        let text = std::fs::read_to_string(&service).map_err(|e| e.to_string())?;
+        let theirs = text
+            .split_once(" mind --bundle \"")
+            .and_then(|(_, rest)| rest.strip_suffix("\"\n"))
+            .ok_or_else(|| format!("{} is not a minder job", service.display()))?;
+        if theirs != crate::startup::unit_path(bundle)? {
+            not_anothers(&format!("{name}.timer"), Some(theirs.into()), bundle)?;
+        }
+    }
+    let timer_file = units.join(&files[1].0);
+    if timer_file.try_exists().map_err(|e| e.to_string())?
+        && std::fs::read_to_string(&timer_file).map_err(|e| e.to_string())? != files[1].1
+    {
+        return Err(format!("{} has different settings", timer_file.display()));
+    }
     let written = |(file, text): &(String, String)| {
         std::fs::read_to_string(units.join(file)).is_ok_and(|now| now == *text)
     };
     let timer = format!("{name}.timer");
-    if files.iter().all(written) && run("systemctl", &["--user", "is-enabled", &timer]).is_ok() {
+    if files.iter().all(written)
+        && run("systemctl", &["--user", "is-enabled", &timer]).is_ok()
+        && run("systemctl", &["--user", "is-active", &timer]).is_ok()
+    {
         return Ok(None);
     }
-    std::fs::create_dir_all(&units).map_err(|e| io(&units, e))?;
-    for (file, text) in &files {
+    for (file, text) in files.iter().filter(|f| !written(f)) {
         let path = units.join(file);
-        std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+        crate::startup::write_job(&path, text, None, exists && path == service)?;
     }
     run("systemctl", &["--user", "daemon-reload"])?;
+    for (file, _) in &files {
+        crate::startup::check_unit(run, file, &units.join(file))?;
+    }
     run("systemctl", &["--user", "enable", "--now", &timer])?;
     Ok(Some(format!("{said} ({timer})")))
 }
@@ -1127,7 +1151,8 @@ mod tests {
         let (real, copy) = (bundle("real"), bundle("copy"));
         let exe = Path::new("/opt/ouro/ouro-v2");
         let on_mac = mac(&home);
-        let on_linux = |_: &str, _: &[&str]| -> Result<String, String> { Ok(String::new()) };
+        let on_linux =
+            |_: &str, args: &[&str]| -> Result<String, String> { Ok(fragment(&home, args)) };
         let hosts: [(Runner<'_>, bool, &str); 2] = [
             (
                 &on_mac,
@@ -1189,6 +1214,49 @@ mod tests {
         plist.with_extension("loaded")
     }
 
+    fn fragment(home: &Path, args: &[&str]) -> String {
+        if let ["--user", "show", "--property=FragmentPath", "--value", name] = args {
+            let path = home.join(".config/systemd/user").join(name);
+            if path.exists() {
+                return path.display().to_string();
+            }
+        }
+        String::new()
+    }
+
+    #[test]
+    fn a_minder_never_shadows_a_service_from_another_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let bundle = home.join("me.ouro");
+        std::fs::create_dir_all(bundle.join("state")).unwrap();
+        for unit in ["ouro-v2-minder-me.service", "ouro-v2-minder-me.timer"] {
+            let run = |_: &str, args: &[&str]| {
+                Ok(if args.last() == Some(&unit) {
+                    format!("/etc/systemd/user/{unit}")
+                } else {
+                    String::new()
+                })
+            };
+            let why =
+                keep(&run, home, "me", &bundle, Path::new("/opt/ouro-v2"), false).unwrap_err();
+            assert!(why.contains(unit), "{why}");
+            assert!(!home.join(".config/systemd/user").exists());
+        }
+        let offline = |_: &str, _: &[&str]| Err("no user manager".to_string());
+        let why = keep(
+            &offline,
+            home,
+            "me",
+            &bundle,
+            Path::new("/opt/ouro-v2"),
+            false,
+        )
+        .unwrap_err();
+        assert!(why.contains("no user manager"), "{why}");
+        assert!(!home.join(".config/systemd/user").exists());
+    }
+
     #[test]
     fn up_writes_the_minders_job_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1216,7 +1284,7 @@ mod tests {
             let enabled = systemd.borrow().iter().any(|c| c.contains("enable --now"));
             match args {
                 [_, "is-enabled", _] if !enabled => Err("disabled".into()),
-                _ => Ok(String::new()),
+                _ => Ok(fragment(&home, args)),
             }
         };
         let first = keep(&run, &home, "me", &bundle, exe, false).unwrap();

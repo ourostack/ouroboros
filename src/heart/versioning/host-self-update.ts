@@ -74,7 +74,7 @@ export function renderHostSelfUpdateConfig(config: HostSelfUpdateConfig | null):
     `  install: ${config.lean ? "lean (no optional dependencies)" : "full"}, at the lowest CPU and I/O priority`,
     `  waits while MemAvailable is below ${config.minMemAvailableMb} MB`,
     `  keeps ${config.reserveMb} MB free beyond the new version and its 64 MiB headroom`,
-    `  keeps ${config.keepVersions ?? DEFAULT_SELF_UPDATE_KEEP_VERSIONS} versions, current and previous first; when an install would not fit, first removes all but current and previous`,
+    `  keeps ${config.keepVersions ?? DEFAULT_SELF_UPDATE_KEEP_VERSIONS} versions; when space is tight, removes spare versions first, then the previous one if needed; keeps the current version for rollback`,
   ].join("\n")
 }
 

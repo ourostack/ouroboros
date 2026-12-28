@@ -102,6 +102,11 @@ pub trait SenseHandler: Send + Sync + 'static {
         Err(RpcError::new(code::UNSUPPORTED, "cannot recover a send"))
     }
 
+    /// Look up an existing send, without sending anything (including an unstarted tail).
+    fn outbound_receipt(&self, _params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::UNSUPPORTED, "cannot check a send"))
+    }
+
     fn typing(&self, _params: TypingParams) {}
 
     fn reaction(&self, _params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
@@ -757,6 +762,7 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
             to_value(shared.handler.outbound(p))
         }
         method::RECOVER_OUTBOUND => to_value(shared.handler.recover_outbound(parse(params)?)),
+        method::OUTBOUND_RECEIPT => to_value(shared.handler.outbound_receipt(parse(params)?)),
         method::REACTION => {
             let p: ReactionParams = parse(params)?;
             if !shared.config.capabilities.reactions {

@@ -7,7 +7,7 @@
 //! `<turn_context>` blocks, tool calls, tool results, thinking and summaries are left out, and the
 //! result goes through the secret redactor. It is orientation, not a gate: nothing is held back.
 
-use crate::outbound_record::TakenSends;
+use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
@@ -335,11 +335,28 @@ fn harness_wrote(text: &str) -> bool {
 /// Why a message is left out of a guest's request.
 pub(crate) const NOT_FOR_GUESTS: &str = "from a turn of higher trust";
 
-/// `history` as a turn of trust `viewer` is sent it. Each turn's own steps stay with it, and a
-/// guest's turn gets what was said in the chat by those above it. A turn whose trust isn't on
-/// record counts as above it. From `start` on, the messages are the running turn's. Each message
-/// keeps its place; one with nothing left is marked removed, in this copy only.
+/// `history` as a turn of trust `viewer` is sent it: [`left_in`], without the name of any other
+/// chat for a guest.
 pub(crate) fn heard_by<'h>(
+    viewer: Trust,
+    room: Option<&ReplyTo>,
+    history: &'h [Message],
+    start: usize,
+    sends: &TakenSends,
+) -> Cow<'h, [Message]> {
+    let mut heard = left_in(viewer, room, history, start, sends);
+    if viewer.is_guest() {
+        hide_sessions(&mut heard, room);
+    }
+    heard
+}
+
+/// What of `history` a turn of trust `viewer` may hear, borrowed when that is all of it. Each
+/// turn's own steps stay with it, and a guest's turn gets what was said in the chat by those above
+/// it. A turn whose trust isn't on record counts as above it. From `start` on, the messages are
+/// the running turn's. Each message keeps its place; one with nothing left is marked removed, in
+/// this copy only.
+pub(crate) fn left_in<'h>(
     viewer: Trust,
     room: Option<&ReplyTo>,
     history: &'h [Message],
@@ -685,7 +702,7 @@ fn one_line(text: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::outbound_record::send_id;
+    use crate::outbound_record::{live_guidance, note_text, send_id};
     use ouro_mind::prompt::attach_turn_context;
     use serde_json::json;
 
@@ -973,9 +990,9 @@ mod tests {
             [
                 "and pears?",
                 "[harness: now] NEWS",
-                "[from your own session x] NOTE",
+                "[from your own session elsewhere] NOTE",
                 "[you sent this to this chat via the app at now] HELD",
-                "[from your session y, for this chat; HANDED",
+                "[from your session elsewhere, for this chat; HANDED",
                 "[You are answering beside yourself. BRIEF",
                 "[Sam has waited 40 s for your reply; WAITED",
             ]
@@ -1069,6 +1086,63 @@ mod tests {
         let exchange = exchange(&history);
         assert_eq!(exchange.matches("HELD").count(), 1, "{exchange}");
         assert!(exchange.contains(&format!("\n- {line}")), "{exchange}");
+    }
+
+    #[test]
+    fn a_guests_turn_never_sees_the_name_of_another_chat() {
+        const AT: u64 = 1_766_241_000_000;
+        // One line from each writer, about session `from`. The first notes had no time.
+        let lines = |from: &str| {
+            let handed = ouro_sense_host::relay::Handed {
+                from,
+                text: "THREE",
+                in_reply_to: None,
+                key: "k",
+            };
+            [
+                note_text(from, AT, "ONE [at noon]"),
+                live_guidance("the Control API", Some(from), AT, "TWO"),
+                handed.framed(),
+                format!("[from your own session {from}] FOUR, at 2026-12-20T14:30:00Z]"),
+            ]
+        };
+        let sam = lines("imessage:Sam at +15550100");
+        // This chat's own side turn, and words that only look like a name.
+        let ours = live_guidance("send_message", Some("chat:orchard#side"), AT, "FIVE");
+        let plain = live_guidance("send_message", None, AT, "Back from lunch at one");
+        for trust in ["Friend (saved)", "Family (saved)"] {
+            let mut history = turn(trust, "Apples?", None);
+            // Read by the running turn, with the send's receipt on another message.
+            let read = sam.iter().chain([&ours]).map(ContentBlock::text);
+            history[2].content.extend(read);
+            history[3].read_notes = vec![send_id("key", &sam[1])];
+            // Left while no turn ran.
+            history.push(Message::user_text(&sam[0]).with_id("note:x:1"));
+            for line in [&sam[1], &ours, &plain] {
+                history.push(Message::assistant_text(line).with_proactive_outbound());
+            }
+            let (kept, sent) = heard(Trust::Friend, &history);
+            assert!(!sent.contains("+15550100"), "{sent}");
+            let elsewhere = lines("elsewhere");
+            // Only what was said in the chat is left of a turn above the guest's.
+            let left = if trust.starts_with("Friend") { 4 } else { 2 };
+            for line in elsewhere[..left].iter().chain([&ours, &plain]) {
+                assert!(sent.contains(&format!("{line:?}")), "{line}: {sent}");
+            }
+            let taken = TakenSends::of(&kept);
+            assert!(taken.holds(&elsewhere[1]), "its receipt follows the line");
+            for viewer in [Trust::Own, Trust::Family] {
+                assert_eq!(heard(viewer, &history).0, history);
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_can_type_a_line_that_looks_like_the_harnesss() {
+        // The place a time would start is inside the `é`.
+        let typed = "[from your own session éaaaaaaaaaaaaaaaaaaaaaaa] hi";
+        let (_, sent) = heard(Trust::Friend, &turn("Friend (saved)", typed, None));
+        assert!(sent.contains("] hi"), "{sent}");
     }
 
     #[test]

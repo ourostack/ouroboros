@@ -13,8 +13,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
-    report_at,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
+    report_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -68,12 +68,26 @@ fn git(dir: &Path, args: &[&str]) {
 /// remembers what each was asked.
 struct Model {
     machine: &'static str,
-    asked: Mutex<Vec<String>>,
+    asked: Mutex<Vec<ModelCall>>,
+    trace_turns: std::sync::OnceLock<ArcStore>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+}
+
+struct ModelCall {
+    last: Option<ouro_core::Message>,
+    turn: Option<(String, u32)>,
+}
+
+impl ModelCall {
+    fn is_owed_replay(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|(key, _)| key.starts_with(ouro_arc::OWED_REPLAY_PREFIX))
+    }
 }
 
 impl ModelExecutor for Model {
@@ -82,8 +96,21 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let asked = request.messages.last().map(|m| format!("{:?}", m.content));
-        self.asked.lock().unwrap().push(asked.unwrap_or_default());
+        // The daemon marks the opening message. Read its attempt now, not after a possible retry.
+        let turn = self.trace_turns.get().map(|store| {
+            let key = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| m.id.as_deref()?.strip_prefix("turn:"))
+                .unwrap();
+            let attempt = store.turn_attempt(key).unwrap().unwrap();
+            (attempt.inbound_key, attempt.attempts)
+        });
+        self.asked.lock().unwrap().push(ModelCall {
+            last: request.messages.last().cloned(),
+            turn,
+        });
         if self.refused.load(SeqCst) {
             let why = "HTTP 401".into();
             return Err(ModelError::SignInRefused {
@@ -295,6 +322,7 @@ impl World {
         let model = Arc::new(Model {
             machine,
             asked: Mutex::default(),
+            trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
             refused: AtomicBool::new(false),
@@ -486,12 +514,42 @@ impl World {
 }
 
 impl Copy {
-    fn asked(&self, what: &str) -> usize {
+    fn shown_in_context(&self, what: &str) -> usize {
+        let calls = self.model.asked.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|call| call.last.as_ref())
+            .filter_map(ouro_mind::prompt::turn_context_of)
+            .filter(|context| context.contains(what))
+            .count()
+    }
+
+    fn requests_with(&self, matches: impl Fn(&ouro_core::ContentBlock) -> bool) -> usize {
         let asked = self.model.asked.lock().unwrap();
-        // A later prompt may quote the reply, which repeats the question.
+        // The harness's turn context can quote an earlier answer, including its reply header.
+        asked
+            .iter()
+            // An owed turn quotes the question. It has its own key and is checked separately.
+            .filter(|call| !call.is_owed_replay())
+            .filter_map(|call| call.last.as_ref())
+            .filter(|m| {
+                let skip = usize::from(ouro_mind::prompt::turn_context_of(m).is_some());
+                m.content.iter().skip(skip).any(|block| {
+                    !matches!(block, ouro_core::ContentBlock::Text { text, .. }
+                        if text.starts_with(ouro_mind::now::NEWS_PREFIX))
+                        && matches(block)
+                })
+            })
+            .count()
+    }
+
+    fn asked(&self, what: &str) -> usize {
         let reply = format!("synthetic reply: {what}");
-        let asks = asked.iter().map(|a| a.replace(&reply, ""));
-        asks.filter(|a| a.contains(what)).count()
+        self.requests_with(|block| match block {
+            ouro_core::ContentBlock::Text { text, .. } => text.replace(&reply, "").contains(what),
+            ouro_core::ContentBlock::ToolResult { content, .. } => content.contains(what),
+            _ => false,
+        })
     }
 
     /// A reminder made on this copy.
@@ -537,6 +595,22 @@ fn copies_started_together_run_each_habit_and_task_once() {
     }
     w.pass(74 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
+}
+
+#[test]
+fn one_live_copy_is_first_to_do_what_all_of_them_share() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let turn = |copy: &Copy| copy.copies.turn("mcp-updates");
+    let first = |copy: &Copy| turn(copy) == Turn::First;
+    assert_eq!((turn(&a), turn(&b)), (Turn::Unsure, Turn::Unsure));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    assert_ne!(first(&a), first(&b));
+    assert!([turn(&a), turn(&b)].contains(&Turn::Later));
+    let (gone, left) = if first(&a) { (a, b) } else { (b, a) };
+    drop(gone);
+    w.pass(5 * MINUTE, &[&left]);
+    assert!(first(&left), "the other may still come back");
 }
 
 #[test]
@@ -634,9 +708,13 @@ fn refused_in_a_run(w: &World, a: &Copy, b: &Copy) {
 }
 
 fn bins(copy: &Copy) -> Option<ouro_arc::TurnStatus> {
+    Some(bins_turn(copy)?.status)
+}
+
+fn bins_turn(copy: &Copy) -> Option<ouro_arc::TurnAttempt> {
     let turns = copy.store.recent_turns(0, 50).unwrap();
     let turn = turns.iter().find(|t| t.key.starts_with("scheduled:bins"))?;
-    Some(copy.store.turn_attempt(&turn.key).unwrap()?.status)
+    copy.store.turn_attempt(&turn.key).unwrap()
 }
 
 #[test]
@@ -693,9 +771,16 @@ fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy(
     });
     assert!(ticking.errors.is_empty(), "{:?}", ticking.errors);
     assert_eq!(ticking.skipped_session_busy, 1, "it gave way");
+    // Its own asks don't tell: each refused minute adds one, and a reload gives it another model.
+    let tries = bins_turn(&a).unwrap().attempts;
     a.model.refused.store(false, SeqCst);
     w.pass(5 * MINUTE, &[&a, &b]);
-    assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
+    assert_eq!(
+        bins_turn(&a).unwrap().attempts,
+        tries,
+        "it isn't started again"
+    );
+    assert_eq!(b.asked("remember bins"), 1);
 }
 
 #[test]
@@ -1264,8 +1349,14 @@ const COPIED: [&str; 6] = [
 
 /// How often each copy was asked to do `id`.
 fn ran(first: &Copy, copy: &Copy, id: &str) -> (usize, usize) {
-    let what = format!("remember {id}\"");
-    (first.asked(&what), copy.asked(&what))
+    let prompt = format!("remember {id}");
+    let runs = |machine: &Copy| {
+        machine.requests_with(|block| {
+            matches!(block, ouro_core::ContentBlock::Text { text, .. }
+                if text.lines().next_back() == Some(prompt.as_str()))
+        })
+    };
+    (runs(first), runs(copy))
 }
 
 #[test]
@@ -1398,13 +1489,16 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
 
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
-    let w = World::new();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let mut w = World::new();
+    // Git dates the note that can't be read, so this clock starts at the real time too.
+    w.clock = Arc::new(ManualClock::new(now));
     std::fs::remove_file(w.root("studio").join("state/copies.key")).unwrap();
     // A remote may refuse commits from any other address than the bundle's own.
     git(&w.root("mini"), &["config", "user.email", "twin@work"]);
     git(&w.root("studio"), &["config", "user.email", "twin@work"]);
     let (a, b) = (w.start("mini"), w.start("studio"));
-    a.remind("bins", T0 + 60 * MINUTE);
+    a.remind("bins", now + 60 * MINUTE);
     a.hear(w.message("one"));
     w.pass(2 * MINUTE, &[&a, &b]);
     let out = Command::new("git")
@@ -1419,13 +1513,19 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     for private in ["15550199", "bins", "imessage", "mini"] {
         assert!(!said.contains(private), "{private}");
     }
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-    let seen = report(&w.root("mini"), now);
+    let seen = report(&w.root("mini"), w.clock.now_ms());
     let seen = seen.as_array().unwrap();
     assert!(
         seen.iter()
             .any(|c| c["machine"] == "studio" && c["unreadable"] == true)
     );
+
+    // A copy that can't be read is still another copy, and so may one be that can't be looked for.
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let turn = |copies, bundle: &Path| turn_of(copies, bundle, "mcp-updates");
+    assert_eq!(turn(Some(&*a.copies), &w.root("mini")), Turn::First);
+    assert_eq!(turn(None, &w.root("mini")), Turn::First);
+    assert_eq!(turn(None, w.dir.path()), Turn::Alone, "not synced");
 }
 
 /// How many notes `machine`'s own repository of them holds.
@@ -1781,6 +1881,8 @@ fn a_recurring_task_cut_off_long_ago_waits_for_its_next_time() {
 fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
+    a.daemon.capture_test_telemetry();
+    b.daemon.capture_test_telemetry();
     w.pass(3 * MINUTE, &[&a, &b]);
     let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
     for times in 1..=2 {
@@ -2434,7 +2536,7 @@ fn teams_emoji_are_native_only_on_the_wire() {
     let chat = reach.teams();
     assert_eq!(chat.len(), 1);
     assert!(chat[0].text.contains("alt=\"🙂\""), "{chat:?}");
-    assert_eq!(a.asked("@name"), 1);
+    assert_eq!(a.shown_in_context("@name"), 1);
 
     let session = "teams:a:1-chat-emoji";
     let history = a.daemon.read_conversation(session).unwrap();
@@ -2451,7 +2553,7 @@ fn teams_emoji_are_native_only_on_the_wire() {
         req.trust = ouro_core::Trust::Family;
         a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
         let seen = a.model.asked.lock().unwrap();
-        let result = seen.last().unwrap();
+        let result = format!("{:?}", seen.last().unwrap().last.as_ref().unwrap().content);
         assert!(
             result.contains(answer) && !result.contains("<img"),
             "{name}: {result}"
@@ -3992,6 +4094,19 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         let as_it_is = (watching.clone(), mini.clone(), json!(false));
         assert_eq!(listed(copy, &kept), as_it_is, "{}", copy.machine);
     }
+    tool_on(&first, "tune_watch", json!({"id":kept, "status":"paused"})).unwrap();
+    w.pass(MINUTE, &up);
+    assert_eq!(
+        listed(&second, &kept),
+        (json!("paused"), mini.clone(), json!(false))
+    );
+    let refused = tool_on(
+        &second,
+        "tune_watch",
+        json!({"id":kept, "status":"watching"}),
+    )
+    .unwrap_err();
+    assert!(refused.contains("Run tune_watch there"), "{refused}");
     let cancel = |copy: &Copy, id: &str| {
         let (daemon, id) = (Arc::clone(&copy.daemon), id.to_string());
         std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &json!({"id": id})))
@@ -4146,11 +4261,19 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
     // It is listed by what it is for.
     let watch = json!({"command": "sleep 600", "wake_on": "exit", "prompt": "The film is cut."});
     let made = tool_on(&first, "shell", watch).unwrap();
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id":made["watch_id"], "status":"paused"}),
+    )
+    .unwrap();
     w.pass(MINUTE, &up);
     let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
     let listed_as = list["scheduled_tasks"].as_array().unwrap().iter();
     let mut listed_as = listed_as.filter(|t| t["id"] == made["watch_id"]);
-    assert_eq!(listed_as.next().unwrap()["title"], "The film is cut.");
+    let task = listed_as.next().unwrap();
+    assert_eq!(task["title"], "The film is cut.");
+    assert_eq!(task["status"], "paused");
     cancelled_on(&w, &up, &second, made["watch_id"].as_str().unwrap()).unwrap();
 
     // An ordinary task has no job to speak of, and its machine is named whether or not a note
@@ -4643,7 +4766,8 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let model = Arc::clone(&second.model);
         second.daemon.run_turn_arc(&req, model).unwrap();
         // As `Debug` writes it.
-        let asked = second.model.asked.lock().unwrap().pop().unwrap();
+        let call = second.model.asked.lock().unwrap().pop().unwrap();
+        let asked = format!("{:?}", call.last.unwrap().content);
         asked.replace("\\\"", "\"")
     };
     let seen = board();
@@ -5229,11 +5353,14 @@ mod only_one_has {
     }
 
     /// The same account, which answers people too.
-    struct Answering(Arc<Mutex<Vec<String>>>);
+    #[derive(Default)]
+    struct Answering {
+        sent: Mutex<Vec<(String, String)>>,
+    }
 
     impl SenseHandler for Answering {
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-            self.0.lock().unwrap().push(p.text);
+            self.sent.lock().unwrap().push((p.idempotency_key, p.text));
             Ok(DeliveryReceipt {
                 external_message_id: "sent".into(),
                 delivered_at: 1,
@@ -5247,13 +5374,9 @@ mod only_one_has {
 
     /// Connects `account` to `home` in its phone's place, until its address is known there.
     fn reached_as(w: &World, home: &mut Copy, account: Arc<dyn SenseHandler>) {
-        let (_, token) = ensure_sense_token(&w.root(home.machine), "imessage").unwrap();
-        let mut config = ClientConfig::new("imessage", &token, Capabilities::default());
-        // The sense hangs up on a daemon quiet for four of these, which a busy runner can be.
-        // 1 s: Claude 12-25, the shortest that leaves it seconds; judgment, not measured.
-        config.heartbeat_override = Some(Duration::from_secs(1));
-        let wire = Arc::new(Wire(home.host.clone()));
-        let sense = SenseClient::start(config, wire, account, Arc::new(NullSink));
+        // Use the host's heartbeat. A faster first address report also makes a busy runner
+        // look disconnected mid-send, turning this handover into an unconfirmed-send replay.
+        let sense = w.connect_as("imessage", home, Capabilities::default(), account);
         std::mem::replace(&mut home.sense, sense).shutdown();
         let reached = || home.host.health("imessage").map(|h| h.addresses);
         while !home.host.is_connected("imessage") || reached().is_none_or(|at| at.is_empty()) {
@@ -5265,6 +5388,14 @@ mod only_one_has {
     #[test]
     fn a_text_only_the_other_machine_has_is_answered_once_and_starts_nothing_when_it_comes() {
         let w = World::new();
+        // Make the hourly prompt quote the threaded answer on the copy that sent it.
+        for machine in ["mini", "studio"] {
+            std::fs::write(
+                w.root(machine).join("habits/pulse.md"),
+                "---\ntitle: Pulse\ninterval: 1h\nmachine: mini\nstatus: active\n---\nTake the pulse.\n",
+            )
+            .unwrap();
+        }
         let folder = w.home("studio").join(".ouro-cli/imsg");
         std::fs::create_dir_all(&folder).unwrap();
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
@@ -5296,8 +5427,12 @@ mod only_one_has {
             }
         });
         let (mut home, other) = (w.start("mini"), w.start("studio"));
-        let sent = Arc::<Mutex<Vec<String>>>::default();
-        reached_as(&w, &mut home, Arc::new(Answering(Arc::clone(&sent))));
+        for copy in [&home, &other] {
+            copy.model.trace_turns.get_or_init(|| copy.store.clone());
+        }
+        let phone = Arc::new(Answering::default());
+        reached_as(&w, &mut home, phone.clone());
+        let sent = &phone.sent;
         // What their Messages bring there by itself, in the person's own chat.
         let comes = |id: &str| {
             let mut text = w.message(id);
@@ -5349,7 +5484,6 @@ mod only_one_has {
             );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
-        assert!(turn_for(&home, "bb:msg:stuck").is_some());
         // Nothing of it stays on the way.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !left_of_calls(&w).is_empty() {
@@ -5358,16 +5492,58 @@ mod only_one_has {
             std::thread::sleep(Duration::from_millis(100));
         }
 
+        let answered_once = |when: &str, ids: &[&str]| {
+            let answers = sent.lock().unwrap().clone();
+            let mut requests = Vec::new();
+            let mut owed = Vec::new();
+            for copy in up {
+                for call in copy.model.asked.lock().unwrap().iter() {
+                    let (key, attempt) = call.turn.as_ref().unwrap();
+                    let request = (
+                        copy.machine,
+                        key.clone(),
+                        *attempt,
+                        call.last.as_ref().unwrap().role,
+                    );
+                    if call.is_owed_replay() {
+                        owed.push(request);
+                    } else if key.starts_with("imessage:") {
+                        requests.push(request);
+                    }
+                }
+            }
+            let evidence = format!("{when}: {answers:?}; inbound: {requests:?}; owed: {owed:?}");
+            assert_eq!((answers.len(), other.sent()), (ids.len(), 0), "{evidence}");
+            assert_eq!(requests.len(), ids.len(), "{evidence}");
+            for (i, id) in ids.iter().enumerate() {
+                let key = format!("imessage:imessage:bb:msg:{id}");
+                let question = format!("question {id}");
+                assert_eq!(answers[i].0, format!("out:{key}:1"), "{evidence}");
+                assert!(answers[i].1.contains(&question), "{evidence}");
+                let turn = home.store.turn_attempt(&key).unwrap().unwrap();
+                assert_eq!(turn.attempts, 1, "{evidence}");
+                assert_eq!(
+                    requests[i],
+                    ("mini", key, 1, ouro_core::Role::User),
+                    "{evidence}"
+                );
+                assert_eq!(home.asked(&question), 1, "{evidence}");
+            }
+            assert!(owed.is_empty(), "{evidence}");
+        };
+        answered_once("after handover", &["here", "stuck"]);
+
         // An hour later it comes by itself.
         w.pass(60 * MINUTE, &up);
         assert!(comes("stuck").duplicate);
-        assert_eq!(home.asked("question stuck"), 1);
-        assert_eq!(home.asked("question here"), 1);
+        answered_once("after late arrival", &["here", "stuck"]);
+        assert!(home.shown_in_context("question stuck") > 0);
         // The photo waits for its own way: as its words alone, it would be lost.
         assert!(!comes("photo").duplicate);
         answered(3);
+        answered_once("after photo", &["here", "stuck", "photo"]);
         let answers = sent.lock().unwrap();
-        let to = |id: &str| answers.iter().filter(|a| a.contains(id)).count();
+        let to = |id: &str| answers.iter().filter(|(_, a)| a.contains(id)).count();
         let each = ["here", "stuck", "photo"].map(|id| to(&format!("question {id}")));
         assert_eq!(each, [1, 1, 1], "{answers:?}");
     }

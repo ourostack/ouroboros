@@ -29,7 +29,7 @@ pub const RELAY_META: &str = "relay";
 const KEY_PREFIX: &str = "relay:";
 
 /// What a turn reads first of a handed message.
-const HEAD: &str = "[from your session ";
+pub const HEAD: &str = "[from your session ";
 
 /// How the id of a task starts that wakes the agent about a message it may have said already: one
 /// held by a reply that may not have arrived, or left out after that. What its session hands to
@@ -37,8 +37,8 @@ const HEAD: &str = "[from your session ";
 pub const IN_DOUBT: &str = "in-doubt-";
 
 /// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
-/// that it wrote nothing after: the host didn't leave that one with it, so saying it too would
-/// tell the person twice. One it did write after waits for it.
+/// that the host didn't leave with it, since the turn wrote nothing after reading it: saying it too
+/// would tell the person twice. One it did write after waits for it.
 pub const SEEN_TO: &str = "What another of your sessions gave you to say here, above, since you \
      last wrote to them is seen to apart from this turn now. Leave it out.";
 
@@ -66,6 +66,10 @@ pub struct Handed<'a> {
 /// What the message sent under `key` is journaled as when it is handed over.
 pub(crate) fn journal_key(key: &str) -> String {
     format!("{KEY_PREFIX}{key}")
+}
+
+pub(crate) fn turn_key(sense_id: &str, transport: &str, key: &str) -> String {
+    format!("{sense_id}:{transport}:{}", journal_key(key))
 }
 
 impl<'a> Handed<'a> {

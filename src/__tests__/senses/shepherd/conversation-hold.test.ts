@@ -55,6 +55,17 @@ describe("ownerConversationHold, around the owner's chat", () => {
     expect(ownerConversationHold(root, "ari", PUSHED, { inFlight: () => false })).toBe("recent-message")
   })
 
+  it("restarts the quiet period for a proactive notice without clearing a question", () => {
+    const sent = ASKED + CONVERSATION_QUIET_MS
+    const notice = event(2, "assistant", sent, "synthetic")
+    const provenance = { ...notice.provenance, outbound: { origin: "proactive", deliveryId: "notice" } }
+    chat([event(1, "user", ASKED), { ...notice, provenance }])
+    const hold = (at: number) => ownerConversationHold(root, "ari", at, { inFlight: () => false })
+    expect(hold(sent + CONVERSATION_QUIET_MS - 1)).toBe("recent-message")
+    expect(hold(sent + CONVERSATION_QUIET_MS)).toBe("unanswered")
+    expect(hold(ASKED + UNANSWERED_HOLD_MS)).toBeNull()
+  })
+
   it("holds while the answer is being written, and for ten quiet minutes after it", () => {
     const file = chat([...earlier(NOTE), event(3, "assistant", NOTE, "synthetic"), event(4, "user", ASKED)])
     expect(ownerConversationHold(root, "ari", ASKED + 5_000, { inFlight: sessionPath => sessionPath === file })).toBe("turn-running")

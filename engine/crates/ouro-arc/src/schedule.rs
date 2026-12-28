@@ -933,7 +933,8 @@ pub struct ScheduledTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session: Option<String>,
     /// `"active"`, `"running"`, `"completed"`, `"cancelled"`, `"failed"`, `"interrupted"`, or
-    /// `"rested"` (a reminder whose turn chose to send nothing).
+    /// `"rested"` (a reminder whose turn chose to send nothing). Watches also use `"watching"`
+    /// and `"paused"`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<String>,

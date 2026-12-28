@@ -204,6 +204,15 @@ describe("ouro connect for an agent on ouro-v2", () => {
     else await expect(run("imessage")).rejects.toMatchObject({ code: "sense-not-working" })
   })
 
+  it("doesn't call a channel ready when doctor can't vouch for what comes in", async () => {
+    const { connect: run } = connect({ senses: [working("teams", { incoming: "quiet", says: "connected; unusually quiet: 21 d since the last incoming message" })] })
+    expect(row(await run(), "Teams")).toMatch(/attached connected; unusually quiet: 21 d/)
+    const { connect: fresh } = connect({ senses: [working("teams", { incoming: "unproven" })] })
+    expect(row(await fresh(), "Teams")).toMatch(/attached last heard 2m ago/)
+    const { connect: usual } = connect({ senses: [working("teams", { incoming: "usual" })] })
+    expect(row(await usual(), "Teams")).toMatch(/ready last heard 2m ago/)
+  })
+
   it("says when a channel is on and doctor doesn't mention it", async () => {
     const answer = v2()
     const here = connect({}, { captureV2Command: (async (args: string[]) =>

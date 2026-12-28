@@ -64,6 +64,11 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || real(a).is_some_and(|a| Some(a) == real(b))
 }
 
+/// On disk v1's label is shared, so only an explicit bundle identifies its owner.
+pub fn plist_runs_agent(label: &str, args: &[String], bundle: &Path) -> bool {
+    (label != V1_LABEL || args.iter().any(|a| a == "--bundle")) && runs_this_agent(args, bundle)
+}
+
 /// Runs a program and answers its output, or why it failed.
 pub type Runner<'a> = &'a dyn Fn(&str, &[&str]) -> Result<String, String>;
 
@@ -92,6 +97,30 @@ pub struct Service {
     pub plist: PathBuf,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum GuiError {
+    #[error("no graphical login for {0}; retry after this user logs in to the Mac's desktop: {1}")]
+    NoLogin(String, String),
+    #[error("could not check {0}: {1}")]
+    CheckFailed(String, String),
+}
+
+/// The user's launchd desktop domain, not a promise that a child can register a GUI app.
+pub fn check_gui(run: Runner<'_>, domain: &str) -> Result<(), GuiError> {
+    run("launchctl", &["print", domain]).map(drop).map_err(|e| {
+        // The second is macOS's answer for a user who has processes here but no desktop.
+        let missing = [
+            "Could not find domain for user gui:",
+            "Domain does not support specified action",
+        ];
+        if missing.iter().any(|said| e.contains(said)) {
+            GuiError::NoLogin(domain.into(), e)
+        } else {
+            GuiError::CheckFailed(domain.into(), e)
+        }
+    })
+}
+
 impl Service {
     /// This user's LaunchAgent `label`, defined by `plist`.
     pub fn new(run: Runner<'_>, label: &str, plist: PathBuf) -> Result<Self, String> {
@@ -112,12 +141,7 @@ impl Service {
 
     /// Whether launchd would load this job again once it is booted out.
     pub fn loadable(&self, run: Runner<'_>) -> Result<(), String> {
-        run("launchctl", &["print", &self.domain]).map_err(|e| {
-            format!(
-                "nobody is logged in to this Mac's desktop, so launchd can't load {}: {e}",
-                self.label
-            )
-        })?;
+        check_gui(run, &self.domain).map_err(|e| format!("can't load {}: {e}", self.label))?;
         let disabled = run("launchctl", &["print-disabled", &self.domain])?;
         let named = format!("\"{}\" => ", self.label);
         let state = disabled.lines().find_map(|l| l.trim().strip_prefix(&named));
@@ -277,9 +301,7 @@ fn defined(
             .ok()
             .and_then(|text| plist_arguments(&text))
             .unwrap_or_default();
-        // v1's label is shared, so there the bundle has to be named.
-        let named = label == own || args.iter().any(|a| a == "--bundle");
-        if named && runs_this_agent(&args, bundle) {
+        if plist_runs_agent(label, &args, bundle) {
             let service = Service::new(run, label, plist)?;
             let loaded = service.loaded(run);
             found.push((service, loaded, args));
@@ -1003,15 +1025,40 @@ mod tests {
         submit(&answering("\t\"bot.ouro.v2.slugger\" => enabled\n")).unwrap();
 
         calls.borrow_mut().clear();
-        let nobody = |program: &str, args: &[&str]| match args {
-            ["print", "gui/501"] => Err("no such domain".into()),
-            _ => mac(&own, &[], &calls)(program, args),
+        let answers = |said: &'static str| {
+            let (own, calls) = (&own, &calls);
+            move |program: &str, args: &[&str]| match args {
+                ["print", "gui/501"] => Err(said.to_string()),
+                _ => mac(own, &[], calls)(program, args),
+            }
         };
-        let e = submit(&nobody).unwrap_err();
-        assert!(e.contains("nobody is logged in"), "{e}");
+        let elsewhere = "Could not print domain: 125: Domain does not support specified action";
+        let nobody = answers("Bad request.\nCould not find domain for user gui: 501");
+        for run in [&answers(elsewhere), &nobody] {
+            let e = submit(run).unwrap_err();
+            assert!(e.contains("no graphical login for gui/501"), "{e}");
+        }
         let service = Service::new(&nobody, "x", "/x.plist".into()).unwrap();
         assert!(service.reload(&nobody, Duration::ZERO).is_err());
         assert!(!calls.borrow().iter().any(|c| c.contains("bootout")));
+    }
+
+    #[test]
+    fn a_denied_desktop_check_is_not_a_missing_login_or_a_launch_failure() {
+        let calls = RefCell::default();
+        let own = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let denied = |program: &str, args: &[&str]| match args {
+            ["print", "gui/501"] => Err("Operation not permitted".into()),
+            _ => mac(&own, &[], &calls)(program, args),
+        };
+        let e = submit(&denied).unwrap_err();
+        assert!(e.contains("could not check gui/501"), "{e}");
+        assert!(e.contains("Operation not permitted"), "{e}");
+        assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+
+        let e = submit(&mac(&own, &["launchctl list", "launchctl submit"], &calls)).unwrap_err();
+        assert!(e.contains("launchctl submit"), "{e}");
+        assert!(!e.contains("login"), "{e}");
     }
 
     #[test]
