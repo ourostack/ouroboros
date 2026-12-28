@@ -18,7 +18,7 @@ import { DEFAULT_DAEMON_SOCKET_PATH, checkDaemonSocketAlive, sendDaemonCommand }
 import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
-import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
+import { activateVersion, bytesFreedWithoutPrevious, cliVersionAtLeast, getCurrentVersion, getMissingPrevious, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
 import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
@@ -288,7 +288,10 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         return null
       }
     },
-    reclaimDisk: (preserve, releasePrevious) => {
+    missingPrevious: () => getMissingPrevious(homeDir),
+    reclaimDisk: (preserve, shortBytes) => {
+      const releasePrevious = shortBytes !== undefined
+      if (releasePrevious && bytesFreedWithoutPrevious(homeDir, preserve) < shortBytes) return
       const pruned = pruneOldVersions(0, { homeDir, preserve, releasePrevious })
       emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "pruned unused versions to make room for an update", meta: { releasePrevious, deleted: pruned.deleted } })
     },

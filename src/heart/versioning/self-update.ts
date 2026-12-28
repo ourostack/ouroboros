@@ -85,8 +85,13 @@ export interface SelfUpdateDeps {
    * install can leave no room for anything else.
    */
   diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
-  /** Keep the current release for rollback. Give up the previous one only if removing spares didn't suffice. */
-  reclaimDisk?: (preserve: string[], releasePrevious: boolean) => void
+  /**
+   * Remove spare versions. With `shortBytes`, how much is still missing after that, remove the previous version too, but
+   * only if that would free as much.
+   */
+  reclaimDisk?: (preserve: string[], shortBytes?: number) => void
+  /** The version `previous` names when it isn't installed any more, and how to remove that link. */
+  missingPrevious?: () => { version: string; forget: () => void } | null
   /**
    * Memory this machine has available and the floor below which an install
    * must not start, or null when unknown or not limited. An install peaks at
@@ -224,6 +229,8 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
 
   const finish = async (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): Promise<SelfUpdateResult> => {
     const { summary, ...rest } = fields
+    const missingPrevious = deps.missingPrevious?.() ?? null
+    const removedPrevious = missingPrevious?.version ?? (outcome === "updated" ? undefined : previous?.removedPrevious)
     const state: SelfUpdateState = {
       schemaVersion: 1,
       lastRunAt: new Date(now).toISOString(),
@@ -231,11 +238,13 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
       currentVersion: deps.getCurrentVersion(),
       failedVersions,
       consecutiveFailures: FAILURE_OUTCOMES.includes(outcome) ? (previous?.consecutiveFailures ?? 0) + 1 : 0,
+      ...(removedPrevious ? { removedPrevious } : {}),
       ...rest,
       detail: rest.detail ?? summary,
     }
     await trackWait(deps, previous, state, summary, now)
     deps.writeState(state)
+    missingPrevious?.forget()
     if (outcome === "updated") deps.pruneAfterUpdate?.(preserve)
     emitNervesEvent({
       level: FAILURE_OUTCOMES.includes(outcome) || state.noticeError ? "warn" : "info",
@@ -444,11 +453,11 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const shortage = (withNpm: boolean): string | null => {
     let space = deps.diskSpace?.(withNpm) ?? null
     if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-      deps.reclaimDisk(preserve, false)
+      deps.reclaimDisk(preserve)
       space = deps.diskSpace!(withNpm)
       // Shared files don't free their blocks until the last link goes. Measure before giving up the older copy.
       if (space && space.freeBytes < space.neededBytes && currentVersion) {
-        deps.reclaimDisk(preserve, true)
+        deps.reclaimDisk(preserve, space.neededBytes - space.freeBytes)
         space = deps.diskSpace!(withNpm)
       }
     }

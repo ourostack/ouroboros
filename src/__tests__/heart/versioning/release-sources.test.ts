@@ -607,6 +607,7 @@ describe("installRelease beside a version with the same dependencies", () => {
     const spare = "0.1.0-alpha.894"
     const dir = (v: string) => path.join(m.cliHome, "versions", v)
     for (const v of [previous, spare]) fs.mkdirSync(dir(v))
+    fs.writeFileSync(path.join(dir(previous), "own"), Buffer.alloc(36 * 1024 ** 2, 1))
     fs.symlinkSync(dir(INSTALLED), path.join(m.cliHome, "CurrentVersion"))
     fs.symlinkSync(dir(previous), path.join(m.cliHome, "previous"))
     writeHostSelfUpdateConfig(m.cliHome, { ...LEAN, keepVersions: 2, reserveMb: 64 })

@@ -106,6 +106,17 @@ it("doesn't go back to a release that failed its checks here", async () => {
   expect(did).toEqual(["ouro-v2 rollback"])
 })
 
+it("goes back by download to a previous version an update removed to make room", async () => {
+  fs.mkdirSync(path.join(home, ".ouro-cli"), { recursive: true })
+  fs.writeFileSync(path.join(home, ".ouro-cli", "update-state.json"), JSON.stringify({ schemaVersion: 1, lastRunAt: "2026-12-24T00:00:00.000Z", outcome: "install-failed", currentVersion: "0.1.0-alpha.2", removedPrevious: "0.1.0-alpha.1", failedVersions: [], consecutiveFailures: 1 }))
+  const installCliVersion = vi.fn(async () => {})
+  const { deps, did } = machine(null, { ...NOTHING_EARLIER, listCliVersions: () => ["0.1.0-alpha.2"], installCliVersion })
+  expect(await runOuroCli(["version"], deps)).toContain("ouro rollback returns to: 0.1.0-alpha.1, which it downloads again: an update removed it to make room")
+  await runOuroCli(["rollback"], deps)
+  expect(installCliVersion).toHaveBeenCalledWith("0.1.0-alpha.1")
+  expect(did).toEqual(["ouro 0.1.0-alpha.1"])
+})
+
 describe("ouro rollback with ouro-v2 here", () => {
   it("takes both programs back, ouro-v2 last, and says how long ouro stays", async () => {
     const { deps, did, exitCodes } = machine({ previous: EARLIER, hold: null })

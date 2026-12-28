@@ -37,6 +37,8 @@ export interface SelfUpdateState {
   noticeWoken?: boolean
   wakeFailures?: number
   noticeError?: string
+  /** The previous version when an update removed it to make room. `ouro rollback` downloads it again. */
+  removedPrevious?: string
   /** Versions that failed their smoke test or health check; never retried. */
   failedVersions: string[]
   consecutiveFailures: number

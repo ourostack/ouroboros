@@ -832,6 +832,62 @@ describe("runSelfUpdate", () => {
     }
   })
 
+  /** A machine with files on disk: a previous version of 1 MiB of its own and 1 MiB shared with the current one. */
+  function onDisk() {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-way-back-"))
+    const cli = path.join(homeDir, ".ouro-cli")
+    const dir = (version: string) => path.join(cli, "versions", version)
+    const [previous, current] = ["0.1.0-alpha.804", "0.1.0-alpha.805"]
+    for (const version of [previous, current]) fs.mkdirSync(dir(version), { recursive: true })
+    fs.writeFileSync(path.join(dir(previous), "own"), Buffer.alloc(1024 ** 2, 1))
+    fs.writeFileSync(path.join(dir(current), "shared"), Buffer.alloc(1024 ** 2, 1))
+    fs.linkSync(path.join(dir(current), "shared"), path.join(dir(previous), "shared"))
+    fs.symlinkSync(dir(current), path.join(cli, "CurrentVersion"))
+    fs.symlinkSync(dir(previous), path.join(cli, "previous"))
+    const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "none.sock") })
+    const m = machine()
+    const hasLink = () => fs.readdirSync(cli).includes("previous")
+    return { homeDir, dir, previous, current, hasLink, m, deps: () => ({ ...local, ...m.deps }) }
+  }
+
+  it("keeps the previous version when removing it would still leave too little room", async () => {
+    const d = onDisk()
+    try {
+      fs.mkdirSync(d.dir("0.1.0-alpha.803"))
+      // The previous version takes 2 MiB, but removing it frees only the 1 MiB it doesn't share.
+      d.m.deps.diskSpace = () => ({ freeBytes: 0, neededBytes: 1.5 * 1024 ** 2 })
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(fs.existsSync(d.dir("0.1.0-alpha.803"))).toBe(false)
+      expect(fs.existsSync(d.dir(d.previous))).toBe(true)
+      expect(d.hasLink()).toBe(true)
+      expect(d.m.state).not.toHaveProperty("removedPrevious")
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves no link to a previous version it removed when the install then fails, and records its name until an update succeeds", async () => {
+    const d = onDisk()
+    try {
+      d.m.deps.diskSpace = () => ({ freeBytes: fs.existsSync(d.dir(d.previous)) ? 0 : 1024 ** 2, neededBytes: 1024 ** 2 })
+      d.m.deps.install = vi.fn(async () => { throw new Error("npm failed") })
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(d.m.deps.install).toHaveBeenCalledOnce()
+      expect(fs.existsSync(d.dir(d.previous))).toBe(false)
+      expect(d.hasLink()).toBe(false)
+      expect(d.m.state?.removedPrevious).toBe(d.previous)
+
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(d.m.state?.removedPrevious).toBe(d.previous)
+
+      d.m.deps.install = vi.fn(async () => "github" as const)
+      expect((await runSelfUpdate(d.deps())).outcome).toBe("updated")
+      expect(d.m.state).not.toHaveProperty("removedPrevious")
+    } finally {
+      fs.rmSync(d.homeDir, { recursive: true, force: true })
+    }
+  })
+
   it("stops before installing while MemAvailable is below the floor, and installs at or above it", async () => {
     const low = machine()
     low.deps.memory = () => ({ availableBytes: 180 * 1024 * 1024, floorBytes: 250 * 1024 * 1024 })
