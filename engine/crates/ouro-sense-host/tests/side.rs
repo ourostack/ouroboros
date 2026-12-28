@@ -5,9 +5,10 @@
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
-use ouro_core::exec::{CancelToken, ManualClock, Trust};
+use ouro_core::exec::{CancelToken, ManualClock, ToolCall, Trust, UnderWay};
+use ouro_core::message::Effect;
 use ouro_sense_host::relay::{Handed, Relayed};
-use ouro_sense_host::runner::{TurnReply, TurnRequest};
+use ouro_sense_host::runner::{Hold, Running, RunningJob, TurnReply, TurnRequest, Wait};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ const SIDE: &str = "chat-dm:c1#side";
 /// number, each once the test lets it.
 struct Chat {
     rig: Rig,
+    runner: Arc<FnRunner>,
     clock: Arc<ManualClock>,
     client: SenseClient,
     rec: Arc<Recorder>,
@@ -60,11 +62,12 @@ impl Chat {
             TurnReply::Text(format!("side: {nth}"))
         });
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-        let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+        let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
         let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
         assert!(client.wait_connected(T));
         Self {
             rig,
+            runner,
             clock,
             client,
             rec,
@@ -90,6 +93,23 @@ impl Chat {
 
     fn nora(&self, key: &str, text: &str) {
         self.send("alice-ext", key, text, Value::Null);
+    }
+
+    /// What the model says from now on when asked whether what runs should wait.
+    fn judge(&self, judge: impl Fn(&Running) -> Wait + Send + Sync + 'static) {
+        *self.runner.judge.lock().unwrap() = Arc::new(judge);
+    }
+
+    /// Waits until the model was asked that `n` times, and answers the last.
+    fn judged(&self, n: usize) -> Running {
+        let judged = || self.runner.judged.lock().unwrap().clone();
+        wait_for("the question", || judged().len() >= n);
+        assert_eq!(judged().len(), n, "{:?}", judged());
+        judged().pop().unwrap()
+    }
+
+    fn held(&self) -> Vec<Hold> {
+        self.runner.held.lock().unwrap().clone()
     }
 
     fn pass(&self, secs: u64) {
@@ -861,11 +881,21 @@ fn ended(rig: &Rig) -> Vec<String> {
 
 /// A chat whose own turns are at a tool until `gate` lets them go, with their handles.
 fn at_a_tool(gate: &Arc<Gate>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
+    at_a_tool_with(gate, Effect::Consequential)
+}
+
+/// The same, at a tool with this `effect`.
+fn at_a_tool_with(gate: &Arc<Gate>, effect: Effect) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
     let turns = Arc::new(Mutex::new(Vec::new()));
     let (gate, held) = (gate.clone(), turns.clone());
     let chat = Chat::new(typing(), false, move |req, _| {
         held.lock().unwrap().push(req.cancel.clone());
-        let _call = req.cancel.in_call();
+        let copy = ToolCall {
+            id: "t1".into(),
+            name: "copy".into(),
+            input: json!({"to": "Album"}),
+        };
+        let _call = req.cancel.in_tool(&copy, effect);
         gate.pass();
         TurnReply::Silent
     });
@@ -1066,6 +1096,8 @@ fn an_ordinary_question_pauses_nothing() {
     gate.wait_reached(1);
     chat.nora("k2", "where's the bus stop?");
     chat.nora("k3", "I can't wait to see them");
+    // The model says so, for each.
+    chat.judged(2);
     assert!(chat.asked().is_empty());
     assert!(!turns.lock().unwrap()[0].is_paused());
     chat.end(&gate);
@@ -1075,6 +1107,7 @@ fn an_ordinary_question_pauses_nothing() {
 fn a_wait_that_is_not_for_me_or_not_from_who_asked_pauses_nothing() {
     let gate = Arc::new(Gate::default());
     let (chat, turns) = at_a_tool(&gate);
+    chat.judge(|_| Wait::Yes);
     let group = json!({"is_group": true});
     let ask = "testagent, copy the photos over";
     chat.send("alice-ext", "k1", ask, group.clone());
@@ -1083,6 +1116,7 @@ fn a_wait_that_is_not_for_me_or_not_from_who_asked_pauses_nothing() {
     for (key, from, text) in [
         ("k2", "bob-ext", "wait"),
         ("k3", "bob-ext", "wait for me"),
+        ("k3b", "bob-ext", "no, you wait for me at the van"),
         ("k4", "alice-ext", "hang on"),
         ("k5", "bob-ext", "testagent, stop"),
     ] {
@@ -1090,6 +1124,7 @@ fn a_wait_that_is_not_for_me_or_not_from_who_asked_pauses_nothing() {
     }
     assert!(chat.asked().is_empty());
     assert!(!turn.is_paused());
+    assert!(chat.runner.judged.lock().unwrap().is_empty());
     // Hers to stop, when it is the agent she tells.
     chat.send("alice-ext", "k6", "testagent, stop", group);
     wait_for("the pause", || turn.is_paused());
@@ -1110,4 +1145,122 @@ fn other_chats_and_their_jobs_carry_on() {
     wait_for("the pause", || turns.lock().unwrap()[1].is_paused());
     assert!(!turns.lock().unwrap()[0].is_paused());
     chat.end(&gate);
+}
+
+const WRONG_FOLDER: &str = "hm, that's last year's folder, I meant the one from the lake";
+
+#[test]
+fn a_long_message_that_means_stop_pauses_it() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool_with(&gate, Effect::Read);
+    chat.judge(|_| Wait::Yes);
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", WRONG_FOLDER);
+    wait_for("the pause", || turns.lock().unwrap()[0].is_paused());
+    let asked = chat.judged(1);
+    assert_eq!(asked.asked.as_deref(), Some("copy the photos over"));
+    assert_eq!(asked.said, [WRONG_FOLDER]);
+    assert_eq!(asked.calls[0].input, json!({"to": "Album"}));
+    let side = chat.side(1);
+    assert!(side.contains("may mean they want you to wait"), "{side}");
+    assert!(wrote(&side).contains(WRONG_FOLDER), "{side}");
+    assert_eq!(chat.held(), [Hold::All]);
+    // Told outright, it no longer has to guess.
+    chat.nora("k3", "stop");
+    assert!(chat.side(2).contains("They told you to wait"));
+    chat.end(&gate);
+}
+
+#[test]
+fn a_message_it_cant_read_either_way_pauses_only_what_cant_be_undone() {
+    let sending = RunningJob {
+        task: "invite everyone".into(),
+        calls: vec![UnderWay {
+            name: "send_mail".into(),
+            input: json!({}),
+            effect: Effect::Consequential,
+        }],
+    };
+    for (effect, jobs, pauses) in [
+        (Effect::Read, vec![], false),
+        (Effect::Write, vec![], false),
+        (Effect::Consequential, vec![], true),
+        (Effect::Read, vec![sending], true),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let (chat, turns) = at_a_tool_with(&gate, effect);
+        *chat.runner.jobs.lock().unwrap() = jobs;
+        chat.judge(|_| Wait::Unsure);
+        chat.nora("k1", "copy the photos over");
+        gate.wait_reached(1);
+        chat.nora("k2", "the lake ones too?");
+        chat.judged(1);
+        if pauses {
+            wait_for("the pause", || !chat.held().is_empty());
+            assert_eq!(chat.held(), [Hold::CannotUndo]);
+        } else {
+            assert!(chat.asked().is_empty());
+        }
+        assert_eq!(turns.lock().unwrap()[0].is_paused(), pauses, "{effect:?}");
+        chat.end(&gate);
+    }
+}
+
+/// The turn read the message itself, or she said to go on: what the model made of it is old news.
+#[test]
+fn an_answer_about_a_message_already_dealt_with_changes_nothing() {
+    for go_on in [false, true] {
+        let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (chat, turns) = at_a_tool(&gate);
+        let answer = thinking.clone();
+        chat.judge(move |_| {
+            answer.pass();
+            Wait::Yes
+        });
+        chat.nora("k1", "copy the photos over");
+        gate.wait_reached(1);
+        chat.nora("k2", WRONG_FOLDER);
+        thinking.wait_reached(1);
+        let turn = turns.lock().unwrap()[0].clone();
+        match go_on {
+            true => chat.nora("k3", "carry on"),
+            false => assert!(turn.take_steering().join("\n").contains(WRONG_FOLDER)),
+        }
+        thinking.release();
+        assert!(chat.asked().is_empty());
+        assert!(!turn.is_paused(), "told to go on: {go_on}");
+        assert!(chat.held().is_empty());
+        chat.end(&gate);
+    }
+}
+
+/// What can't be undone doesn't wait for a slow model, and a clear answer still counts when it
+/// comes.
+#[test]
+fn a_model_that_takes_too_long_counts_as_unsure() {
+    for effect in [Effect::Consequential, Effect::Read] {
+        let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (chat, turns) = at_a_tool_with(&gate, effect);
+        let answer = thinking.clone();
+        chat.judge(move |_| {
+            answer.pass();
+            Wait::Yes
+        });
+        chat.nora("k1", "copy the photos over");
+        gate.wait_reached(1);
+        chat.nora("k2", WRONG_FOLDER);
+        thinking.wait_reached(1);
+        let turn = turns.lock().unwrap()[0].clone();
+        if effect == Effect::Consequential {
+            wait_for("the pause", || turn.is_paused());
+        } else {
+            std::thread::sleep(Duration::from_secs(11));
+            assert!(!turn.is_paused());
+        }
+        thinking.release();
+        wait_for("the pause", || chat.held().contains(&Hold::All));
+        assert!(turn.is_paused());
+        chat.end(&gate);
+    }
 }

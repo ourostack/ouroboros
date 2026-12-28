@@ -13,7 +13,7 @@ use ouro_core::{
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, DaemonTurnRunner, SyntheticModel, TurnRequest};
 use ouro_mind::LaneName;
-use ouro_sense_host::runner::TurnRunner;
+use ouro_sense_host::runner::{Hold, TurnRunner};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -580,14 +580,23 @@ fn only_the_sub_agents_of_the_chat_that_said_wait_are_held() {
         call(&daemon, &model, session, "paused_work", input).to_string()
     };
 
-    assert!(!runner.pause_jobs("chat-3"));
-    assert!(runner.pause_jobs("chat-1"));
+    let running = |session: &str| {
+        let jobs = runner.jobs(session).into_iter();
+        jobs.map(|job| job.task).collect::<Vec<_>>()
+    };
+    assert_eq!(running("chat-1"), ["HOLD: draft the long report"]);
+
+    assert!(!runner.pause_jobs("chat-3", Hold::All));
+    // It does nothing now that can't be undone.
+    assert!(!runner.pause_jobs("chat-1", Hold::CannotUndo));
+    assert!(runner.pause_jobs("chat-1", Hold::All));
+    assert!(running("chat-1").is_empty());
     let elsewhere = work("chat-2", json!({"do": "stop"}));
     assert!(!elsewhere.contains("Stopped"), "{elsewhere}");
     let on = work("chat-1", json!({"do": "carry_on", "job": theirs}));
     assert!(on.contains(&format!("Carrying on: {theirs}")), "{on}");
 
-    assert!(runner.pause_jobs("chat-1"));
+    assert!(runner.pause_jobs("chat-1", Hold::All));
     let off = work("chat-1", json!({"do": "stop"}));
     assert!(off.contains(&format!("Stopped: {theirs}")), "{off}");
     let ended = |session: &str, id: &str| {

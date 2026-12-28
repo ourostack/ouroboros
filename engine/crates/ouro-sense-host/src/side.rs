@@ -12,6 +12,9 @@
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
 //!
+//! A message that is only a word for wait pauses the busy turn at once, and a side turn answers it.
+//! Any other one is put to the model first ([`Host::ask_whether_to_wait`]), while the turn runs on.
+//!
 //! What a side turn took comes in again once it ends, as a message of its own ([`BACK`]), with what
 //! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
 //! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
@@ -19,7 +22,7 @@
 
 use super::*;
 use crate::control::WaitWord;
-use crate::runner::{Beside, SILENT_REPLY};
+use crate::runner::{Beside, Hold, Running, RunningJob, SILENT_REPLY, Wait};
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -37,6 +40,10 @@ const A_MOMENT_MS: u64 = 10_000;
 /// How often a running turn's chat is looked at.
 // 1 s: this lane 12-26, small beside the 30 s it times, and nothing is read until someone waits; guess, not measured
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// How long the model has to say whether a message means wait, before what can't be undone does.
+// 10 s: this lane 12-28, ouroboros#4105, room for a one-word answer yet short beside the harm; guess, not measured
+const DECIDE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Added to a message the busy turn hasn't read when a side turn takes it.
 const TAKEN: &str = "[Your side turn is on this one, because you were busy. What it says to them \
@@ -144,8 +151,10 @@ struct Errand {
     still_ms: u64,
     /// The message it opened with, when that isn't one of `jobs`.
     asked: Option<String>,
-    /// Its control handle, when they told it to wait and it does.
+    /// Its control handle, when they told it to wait and it does, and whether the model only
+    /// took them to mean that.
     paused: Option<CancelToken>,
+    guessed: bool,
     /// How many side turns failed them before this one.
     failed: u32,
 }
@@ -196,6 +205,7 @@ impl Mailbox {
 impl Turn {
     /// Pauses the turn, or lets it go on.
     pub(super) fn hear(&mut self, word: WaitWord) {
+        self.guessed = false;
         let Some(token) = self.open_mailbox().map(|mailbox| &mailbox.token) else {
             return;
         };
@@ -214,7 +224,90 @@ impl Turn {
     }
 }
 
+/// A question to the model whether a message means that what runs for its sender should wait.
+struct Question {
+    token: CancelToken,
+    went_on: u64,
+    /// Its place among the turn's questions.
+    nth: u64,
+}
+
 impl Conv {
+    /// Whether the message `key` still waits to be read, and no side turn has it.
+    fn unread(&mut self, key: &str) -> bool {
+        let waits = |job: &Job| job.key == key && !job.taken();
+        self.queue.iter().any(waits)
+            || (self.turn.open_mailbox())
+                .is_some_and(|mailbox| mailbox.unread().0.any(|job| waits(job)))
+    }
+
+    /// What to ask the model about `job`, with these `jobs` running for the chat. `None` when
+    /// nothing that runs is its sender's to stop, or their turn has read it or is paused.
+    fn question(
+        &mut self,
+        job: &Job,
+        ck: &str,
+        jobs: Vec<RunningJob>,
+    ) -> Option<(Question, Running)> {
+        if !self.turn.same_voice(job, ck) || !self.unread(&job.key) {
+            return None;
+        }
+        let token = self.turn.open_mailbox()?.token.clone();
+        let calls = token.under_way();
+        if token.is_paused() || (calls.is_empty() && jobs.is_empty()) {
+            return None;
+        }
+        self.turn.questions += 1;
+        let theirs = self.unheard.waiting.iter().map(|(_, job)| job);
+        let theirs = theirs.filter(|job| self.turn.same_voice(job, ck));
+        let running = Running {
+            asked: self.turn.opening.said().map(|said| said.text),
+            said: theirs.filter_map(Job::said).map(|said| said.text).collect(),
+            calls,
+            jobs,
+        };
+        let question = Question {
+            went_on: token.went_on(),
+            token,
+            nth: self.turn.questions,
+        };
+        Some((question, running))
+    }
+
+    /// Acts on the `answer` to what was asked about the message `key`, with these `jobs` running
+    /// for the chat now. Whether the turn is paused for it: not once it has read the message, was
+    /// told to go on since, or a later question was answered with no.
+    fn answered(
+        &mut self,
+        asked: &Question,
+        key: &str,
+        answer: Wait,
+        jobs: Vec<RunningJob>,
+    ) -> bool {
+        let same = |mailbox: &Mailbox| mailbox.token.shares_mailbox(&asked.token);
+        if !self.turn.mailbox.as_ref().is_some_and(same) {
+            return false;
+        }
+        if answer == Wait::No {
+            self.turn.ruled_out = self.turn.ruled_out.max(asked.nth);
+            return false;
+        }
+        let running = Running {
+            calls: asked.token.under_way(),
+            jobs,
+            ..Running::default()
+        };
+        let outdated = asked.token.went_on() != asked.went_on
+            || self.turn.ruled_out > asked.nth
+            || !self.unread(key);
+        if outdated || !answer.pauses(&running) {
+            return false;
+        }
+        self.turn.guessed |= !asked.token.is_paused();
+        asked.token.pause();
+        true
+    }
+
     /// Puts first the oldest message from whoever told the turn to wait. False when none waits.
     fn paused_first(&mut self, ck: &str) -> bool {
         let waiting = &mut self.unheard.waiting;
@@ -276,6 +369,7 @@ impl Conv {
             ran_ms: now_ms.saturating_sub(busy.started_ms),
             still_ms: busy.still_ms,
             asked: asked.map(|said| said.text),
+            guessed: self.turn.guessed,
             paused,
             failed: self.unheard.failed,
         })
@@ -343,10 +437,67 @@ impl Host {
         let group = identity::is_group(&p.transport, &p.transport_meta);
         match word {
             WaitWord::Wait if !group => {
-                runner.pause_jobs(&session);
+                runner.pause_jobs(&session, Hold::All);
             }
             WaitWord::GoOn if !group || heard => runner.carry_on_jobs(&session),
             _ => {}
+        }
+    }
+
+    /// Pauses what runs for the sender of `job`, a message their busy turn hasn't read, when the
+    /// model takes it to mean that. When the model can't tell, or takes too long, only what can't
+    /// be undone pauses.
+    pub(super) fn ask_whether_to_wait(&self, job: Job, ck: String) {
+        let host = self.clone();
+        std::thread::spawn(move || {
+            // Outside the lock: a runner may read its store for them.
+            let jobs = host.jobs_of(&job, &ck);
+            let asked = host.on_conv(&ck, |conv| conv.question(&job, &ck, jobs));
+            let Some((question, running)) = asked.flatten() else {
+                return;
+            };
+            let (tell, told) = std::sync::mpsc::channel();
+            let runner = host.inner.runner.clone();
+            std::thread::spawn(move || {
+                let _ = tell.send(runner.should_wait(&running));
+            });
+            let decide = |answer| {
+                let jobs = host.jobs_of(&job, &ck);
+                let paused =
+                    host.on_conv(&ck, |conv| conv.answered(&question, &job.key, answer, jobs));
+                if paused == Some(true) && !host.in_group(&job) {
+                    let which = match answer {
+                        Wait::Unsure => Hold::CannotUndo,
+                        _ => Hold::All,
+                    };
+                    let session = session_of(&ck, &job.params);
+                    host.inner.runner.pause_jobs(&session, which);
+                }
+            };
+            match told.recv_timeout(DECIDE_WITHIN) {
+                Ok(answer) => decide(answer),
+                Err(why) => {
+                    decide(Wait::Unsure);
+                    if why == RecvTimeoutError::Timeout
+                        && let Ok(answer) = told.recv()
+                    {
+                        decide(answer);
+                    }
+                }
+            }
+        });
+    }
+
+    fn in_group(&self, job: &Job) -> bool {
+        identity::is_group(&job.params.transport, &job.params.transport_meta)
+    }
+
+    /// The background jobs that run for the sender of `job`: none in a group, where nothing says
+    /// whose they are.
+    fn jobs_of(&self, job: &Job, ck: &str) -> Vec<RunningJob> {
+        match self.in_group(job) {
+            true => Vec::new(),
+            false => self.inner.runner.jobs(&session_of(ck, &job.params)),
         }
     }
 
@@ -671,8 +822,12 @@ impl Host {
                 true => "A command it was running can't be held on this computer and runs on",
                 false => "A command it was running is frozen where it was",
             };
+            let told = match errand.guessed {
+                true => "What they wrote may mean they want you to wait",
+                false => "They told you to wait",
+            };
             format!(
-                "{BRIEF} They told you to wait, so your turn in this chat, which had run for \
+                "{BRIEF} {told}, so your turn in this chat, which had run for \
                  {ran}, is paused. {command}, any other call under way finishes by itself, and \
                  nothing new starts until `paused_work` lets it carry on or stops it. A command \
                  you left running in the background isn't held, so don't say it is. Use that \

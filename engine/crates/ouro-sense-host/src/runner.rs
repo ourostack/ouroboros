@@ -6,10 +6,10 @@ use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
 use crate::relay::Handed;
 use ouro_core::exec::{
-    CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
+    CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust, UnderWay,
 };
 use ouro_core::hooks::Hooks;
-use ouro_core::message::Message;
+use ouro_core::message::{Effect, Message};
 use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::TelemetrySink;
@@ -262,6 +262,66 @@ pub struct Beside {
     pub paused: Option<CancelToken>,
 }
 
+/// What runs for a person who wrote, for [`TurnRunner::should_wait`].
+#[derive(Debug, Clone, Default)]
+pub struct Running {
+    /// What their turn was asked.
+    pub asked: Option<String>,
+    /// What they wrote that nothing has answered yet, oldest first.
+    pub said: Vec<String>,
+    /// Their turn's own calls.
+    pub calls: Vec<UnderWay>,
+    pub jobs: Vec<RunningJob>,
+}
+
+/// A background job, such as a sub-agent, and what it does now.
+#[derive(Debug, Clone)]
+pub struct RunningJob {
+    pub task: String,
+    pub calls: Vec<UnderWay>,
+}
+
+impl Running {
+    /// Whether it does something now that can't be undone.
+    pub fn cannot_undo(&self) -> bool {
+        let jobs = self.jobs.iter().flat_map(|job| &job.calls);
+        cannot_undo(self.calls.iter().chain(jobs))
+    }
+}
+
+/// Whether one of `calls` can't be undone.
+pub fn cannot_undo<'a>(calls: impl IntoIterator<Item = &'a UnderWay>) -> bool {
+    let mut calls = calls.into_iter();
+    calls.any(|call| call.effect == Effect::Consequential)
+}
+
+/// Whether what runs for a person should wait, going by what they wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    Yes,
+    No,
+    /// Only what can't be undone waits.
+    Unsure,
+}
+
+/// Which background jobs a pause holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    All,
+    /// Those doing something now that can't be undone.
+    CannotUndo,
+}
+
+impl Wait {
+    pub fn pauses(self, running: &Running) -> bool {
+        match self {
+            Wait::Yes => true,
+            Wait::No => false,
+            Wait::Unsure => running.cannot_undo(),
+        }
+    }
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -304,8 +364,16 @@ pub trait TurnRunner: Send + Sync {
     fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
         self.run(req, &mut |_| {})
     }
+    /// The background jobs of `session` that run now.
+    fn jobs(&self, _session: &str) -> Vec<RunningJob> {
+        Vec::new()
+    }
+    /// Whether what a person wrote means that what runs for them should wait. May take a while.
+    fn should_wait(&self, _running: &Running) -> Wait {
+        Wait::No
+    }
     /// Holds the background jobs of `session` where they are. Whether any is held now.
-    fn pause_jobs(&self, _session: &str) -> bool {
+    fn pause_jobs(&self, _session: &str, _which: Hold) -> bool {
         false
     }
     /// Lets the jobs of `session` that [`Self::pause_jobs`] held go on.

@@ -6420,6 +6420,7 @@ fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
     call: ToolCall,
+    effect: Effect,
     /// `Ok(approved)` runs the call; `Err` settles it with that error and runs nothing.
     action: Result<bool, String>,
     /// Context the pre-tool hooks added, delivered with the call's result.
@@ -6442,6 +6443,7 @@ fn preflight(
     if let Some(why) = cut_off_call(&original.input) {
         return Gate::Ready(Prepared {
             call: original.clone(),
+            effect: Effect::default(),
             action: Err(why),
             context: Vec::new(),
         });
@@ -6455,6 +6457,7 @@ fn preflight(
     if let Some(reason) = pre.blocked {
         return Gate::Ready(Prepared {
             call,
+            effect: Effect::default(),
             action: Err(format!("blocked by hook: {reason}")),
             context,
         });
@@ -6470,9 +6473,15 @@ fn preflight(
     };
     Gate::Ready(Prepared {
         call,
+        effect: effect_of(desc),
         action,
         context,
     })
+}
+
+/// What a call to the tool `desc` may do: the worst, when nothing describes it.
+fn effect_of(desc: Option<&ToolDescriptor>) -> Effect {
+    desc.map_or(Effect::Consequential, |desc| desc.effect)
 }
 
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
@@ -6515,7 +6524,7 @@ fn execute_group(
                         .map(|c| c.action_key(&member.call.name, &member.call.input)),
                     ..base.clone()
                 };
-                let under_way = cancel.in_call();
+                let under_way = cancel.in_tool(&member.call, member.effect);
                 cancel.hold_while_paused();
                 if cancel.is_cancelled() {
                     return Ok(None);
@@ -6769,7 +6778,9 @@ fn process_calls(
             } else {
                 Err("denied by the approver".to_string())
             };
+            let desc = descriptors.iter().find(|d| d.name == call.name);
             group.push(Prepared {
+                effect: effect_of(desc),
                 call,
                 action,
                 context: Vec::new(),

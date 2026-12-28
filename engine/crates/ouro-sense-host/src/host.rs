@@ -335,6 +335,11 @@ struct Turn {
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
     notes: ouro_core::SteerNotes,
+    /// Whether it is paused because the model took a message to mean that.
+    guessed: bool,
+    /// How many times the model was asked that, and the last of them it answered with no.
+    questions: u64,
+    ruled_out: u64,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
     /// Who hears each message it reads (see [`Host::said`]).
@@ -401,6 +406,9 @@ impl Turn {
             written_through: 0,
             spoken_through: 0,
             notes: Default::default(),
+            guessed: false,
+            questions: 0,
+            ruled_out: 0,
             opening: job.clone(),
             tell: None,
         }
@@ -2254,6 +2262,7 @@ impl Host {
         let owed = self.owes_a_word(&job, &ck).then(|| (now, job.clone()));
         let word = owed.as_ref().and_then(|(_, job)| self.wait_word(job));
         let params = word.map(|word| (word, job.params.clone()));
+        let unclear = (owed.as_ref().filter(|_| word.is_none())).map(|(_, job)| job.clone());
         let (start, joined, heard) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
@@ -2278,12 +2287,18 @@ impl Host {
         self.emit_steered(&transport, joined);
         let host = self.clone();
         let Some(job) = start else {
+            if let Some(job) = unclear.clone().filter(|_| unread.is_none()) {
+                self.ask_whether_to_wait(job, ck.clone());
+            }
             // It joins once its files are read; if the turn ends first, its own turn uses them.
             if let Some(job) = unread {
                 std::thread::spawn(move || {
                     host.read_files(&job);
                     let joined = (lock(&host.inner.convs).get_mut(&ck)).map_or(0, |c| c.join(&ck));
                     host.emit_steered(&transport, joined);
+                    if let Some(job) = unclear {
+                        host.ask_whether_to_wait(job, ck);
+                    }
                 });
             }
             return;

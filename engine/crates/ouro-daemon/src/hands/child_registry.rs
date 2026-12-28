@@ -26,6 +26,7 @@ use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
 };
 use ouro_sandbox::{ProcInfo, inspect_process};
+use ouro_sense_host::runner::{Hold, RunningJob, cannot_undo};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -354,11 +355,26 @@ impl ChildRegistry {
         stopped.collect()
     }
 
-    /// Holds every child of `session` that runs here. Whether any is held now.
-    pub(crate) fn pause(&self, session: &str) -> bool {
+    /// Holds the children of `session` that run here, all or just `which`. Whether any is held
+    /// now.
+    pub(crate) fn pause(&self, session: &str, which: Hold) -> bool {
         let children = self.lock();
         let running = children.values().filter(|c| c.runs_for(session));
-        running.map(|child| child.cancel.pause()).count() > 0
+        let held = running.filter(|c| which == Hold::All || cannot_undo(&c.cancel.under_way()));
+        held.map(|child| child.cancel.pause()).count() > 0
+    }
+
+    /// The children of `session` that run here and aren't held.
+    pub(crate) fn running(&self, session: &str) -> Vec<RunningJob> {
+        let children = self.lock();
+        let running = children.values().filter(|c| c.runs_for(session));
+        let running = running.filter(|c| !c.cancel.is_paused());
+        running
+            .map(|c| RunningJob {
+                task: c.record["task"].as_str().unwrap_or_default().to_string(),
+                calls: c.cancel.under_way(),
+            })
+            .collect()
     }
 
     /// Holds only child `id` of `session`, or lets it go on.

@@ -1,7 +1,7 @@
 //! Lower-layer execution callbacks. Layers above implement these; layers below consume them,
 //! so no crate imports upward.
 
-use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
+use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -240,6 +240,8 @@ struct TurnSignals {
     waiting: AtomicU64,
     /// How many tool calls are under way.
     calls: AtomicU64,
+    /// Those of them that said what they are, by number.
+    under_way: Mutex<Vec<(u64, UnderWay)>>,
     pause: Mutex<Pause>,
     parent: Option<Arc<TurnSignals>>,
 }
@@ -254,6 +256,16 @@ struct Pause {
     stop_calls: bool,
     /// Nothing they wrote has been read since it was paused.
     unread: bool,
+    /// How often it was told to go on, paused or not.
+    went_on: u64,
+}
+
+/// A tool call that runs now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnderWay {
+    pub name: String,
+    pub input: Value,
+    pub effect: Effect,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -453,6 +465,7 @@ impl CancelToken {
     /// Lets a paused turn go on from where it was held. False when it wasn't paused.
     pub fn carry_on(&self) -> bool {
         let mut pause = self.pause_state();
+        pause.went_on += 1;
         let Some(since) = pause.since.take() else {
             return false;
         };
@@ -460,6 +473,12 @@ impl CancelToken {
         drop(pause);
         self.beat();
         true
+    }
+
+    /// How often the turn was told to go on, so an older reason to pause it can be told from a
+    /// newer one.
+    pub fn went_on(&self) -> u64 {
+        self.pause_state().went_on
     }
 
     /// Ends the commands a paused turn runs, and lets the turn go on without them. False when it
@@ -499,8 +518,27 @@ impl CancelToken {
     pub fn in_call(&self) -> InCall {
         let root = self.0.root();
         root.calls.fetch_add(1, Ordering::SeqCst);
-        root.beat();
-        InCall(self.clone())
+        InCall(self.clone(), root.beat())
+    }
+
+    /// Marks `call`, which has this `effect`, as under way, as [`Self::in_call`] does.
+    pub fn in_tool(&self, call: &ToolCall, effect: Effect) -> InCall {
+        let under_way = self.in_call();
+        lock_calls(self.0.root()).push((
+            under_way.1,
+            UnderWay {
+                name: call.name.clone(),
+                input: call.input.clone(),
+                effect,
+            },
+        ));
+        under_way
+    }
+
+    /// The tool calls under way, oldest first.
+    pub fn under_way(&self) -> Vec<UnderWay> {
+        let calls = lock_calls(self.0.root());
+        calls.iter().map(|(_, call)| call.clone()).collect()
     }
 
     /// Waits while the turn is paused, or until it is cancelled.
@@ -769,13 +807,19 @@ impl Drop for Within {
 /// A turn's wait for something outside it ([`CancelToken::waiting`]).
 pub struct Waits(CancelToken);
 
+fn lock_calls(root: &TurnSignals) -> MutexGuard<'_, Vec<(u64, UnderWay)>> {
+    let calls = root.under_way.lock();
+    calls.unwrap_or_else(PoisonError::into_inner)
+}
+
 /// See [`CancelToken::in_call`].
 #[derive(Debug)]
-pub struct InCall(CancelToken);
+pub struct InCall(CancelToken, u64);
 
 impl Drop for InCall {
     fn drop(&mut self) {
         let root = self.0.0.root();
+        lock_calls(root).retain(|(call, _)| *call != self.1);
         // Under the lock, so a stop meant for this call can't reach the next one.
         let mut pause = self.0.pause_state();
         if root.calls.fetch_sub(1, Ordering::SeqCst) == 1 {

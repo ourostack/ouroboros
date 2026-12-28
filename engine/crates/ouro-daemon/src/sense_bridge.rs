@@ -17,7 +17,7 @@ use crate::hands::outbound_record::{Sent, sent_text};
 use crate::hands::tools::child_registry::ChildRegistry;
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
-use crate::{Daemon, TurnRequest};
+use crate::{Daemon, TurnRequest, wait_check};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
@@ -28,8 +28,8 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, ReplyTo, ResumeReply, TurnReply,
-    TurnRequest as SenseTurnRequest, TurnRunner,
+    ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, Hold, ReplyTo, ResumeReply, Running,
+    RunningJob, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Wait,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 use serde_json::{Value, json};
@@ -389,10 +389,44 @@ impl TurnRunner for DaemonTurnRunner {
         self.answer(turn, &key, req, &mut |_| {})
     }
 
-    fn pause_jobs(&self, session: &str) -> bool {
+    fn jobs(&self, session: &str) -> Vec<RunningJob> {
         let session = self.daemon.canonical_session(session);
         let store = self.daemon.arc_store();
-        store.is_ok_and(|store| ChildRegistry::for_store(&store).pause(&session))
+        store.map_or_else(
+            |_| Vec::new(),
+            |store| ChildRegistry::for_store(&store).running(&session),
+        )
+    }
+
+    fn should_wait(&self, running: &Running) -> Wait {
+        let clock = self.daemon.clock();
+        let began = clock.now_ms();
+        let answer = match self.daemon.inner_model() {
+            Some((model, executor)) => wait_check::ask(executor.as_ref(), &model, running)
+                .map_err(|why| format!("the agent's inner lane failed: {why}")),
+            None => Err("the agent's model is not ready yet".into()),
+        };
+        let now = clock.now_ms();
+        let level = if answer.is_ok() {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        let mut event = TelemetryEvent::new("daemon", "wait_check", level, now)
+            .attr("took_ms", now.saturating_sub(began));
+        if let Err(why) = &answer {
+            event = event.attr("error", why.clone());
+        }
+        let answer = answer.unwrap_or(Wait::Unsure);
+        let sink = self.daemon.telemetry_sink();
+        sink.emit(event.attr("answer", format!("{answer:?}").to_lowercase()));
+        answer
+    }
+
+    fn pause_jobs(&self, session: &str, which: Hold) -> bool {
+        let session = self.daemon.canonical_session(session);
+        let store = self.daemon.arc_store();
+        store.is_ok_and(|store| ChildRegistry::for_store(&store).pause(&session, which))
     }
 
     fn carry_on_jobs(&self, session: &str) {
