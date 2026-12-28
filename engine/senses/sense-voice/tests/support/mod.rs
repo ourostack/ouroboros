@@ -13,6 +13,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+/// An address that refuses connections: no system hands out port 1. A port a test picks and lets
+/// go can be given to another test's server before the first one is done with it.
+pub const NOBODY_LISTENS: &str = "127.0.0.1:1";
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -4,7 +4,8 @@
 //! play exactly as sent, and a barge-in stops playback at once.
 
 use crate::support::{
-    RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
+    NOBODY_LISTENS, RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames,
+    wait_until,
 };
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
@@ -843,8 +844,6 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     // Every port stays held from when it is picked: another test could take one that was let go.
     let tunnel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let ours = tunnel.local_addr().unwrap();
-    // Nothing listens on port 1, and no system hands it out.
-    let dead = SocketAddr::from(([127, 0, 0, 1], 1));
     let reached = start(ours);
     let line = reached.local_addr().unwrap();
     let brings = std::thread::spawn(move || {
@@ -864,12 +863,12 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
         format!("calls get in: http://{ours} reaches this phone line")
     );
 
-    let unreached = start(dead);
+    let unreached = start(NOBODY_LISTENS.parse().unwrap());
     let listen = unreached.local_addr().unwrap();
     let why = unreached.handler().probe().unwrap_err().message;
     assert!(why.contains("this Mac gets no answer there"), "{why}");
     let fix = format!(
-        " Fix: start the tunnel or proxy that brings every path of http://{dead} to {listen}; if the address changed, run `ouro connect voice --agent <agent> --public-url <the new one>`"
+        " Fix: start the tunnel or proxy that brings every path of http://{NOBODY_LISTENS} to {listen}; if the address changed, run `ouro connect voice --agent <agent> --public-url <the new one>`"
     );
     assert!(why.contains(&fix), "{why}");
 
