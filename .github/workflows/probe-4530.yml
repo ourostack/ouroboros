@@ -1,0 +1,34 @@
+name: probe-4530
+on:
+  push:
+    branches: [probe/4530-lock-trial]
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - run: npm run build
+      - run: mkdir -p "$RUNNER_TEMP/old" && npm install --prefix "$RUNNER_TEMP/old" --no-audit --no-fund @ouro.bot/cli@0.1.0-alpha.3317
+      - run: node trial/trial.mjs "$RUNNER_TEMP/old/node_modules/@ouro.bot/cli/dist" dist
+      - if: always()
+        run: |
+          mkdir -p trial-out
+          sudo cp -R "$HOME/AgentBundles" trial-out/bundles || true
+          cp -R "$HOME/.ouro-cli" trial-out/ouro-cli || true
+          sudo chmod -R a+rX trial-out || true
+          tail -c 3000 trial-out/daemon-old.log trial-out/daemon-new.log || true
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trial
+          path: trial-out
+          include-hidden-files: true
+          retention-days: 7
