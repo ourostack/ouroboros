@@ -737,20 +737,66 @@ fn load_pending(
     Ok(pending)
 }
 
+fn queued_for_turn(
+    bundle_root: &Path,
+    session: &str,
+) -> crate::Result<impl DoubleEndedIterator<Item = PendingRecord>> {
+    let pending =
+        load_pending(bundle_root, session).map_err(|detail| crate::DaemonError::History {
+            path: pending_dir(bundle_root, session),
+            detail,
+        })?;
+    Ok(pending.into_iter().map(|(_, record)| record))
+}
+
+/// The drain cannot write while another approval is open. Show a refused
+/// turn's delivered sends before the next turn, not as new guidance in it.
+/// Only the turn's normal generation-checked save can persist this view.
+pub(crate) fn restore_held_sends(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    history: &mut Vec<Message>,
+) -> crate::Result<()> {
+    let refused = |m: &Message| m.removed.as_deref() == Some(crate::resume::REFUSED);
+    if !history
+        .iter()
+        .any(|m| refused(m) && !m.read_notes.is_empty())
+        || arc.list_session_approvals(session)?.is_empty()
+    {
+        return Ok(());
+    }
+    // Insert newest first: each insertion becomes the boundary for the one before it.
+    for record in queued_for_turn(bundle_root, session)?
+        .rev()
+        .filter(|r| !r.note)
+    {
+        let id = record.history_id();
+        if history.iter().any(|m| !refused(m) && holds_note(m, &id)) {
+            continue;
+        }
+        if let Some(owner) = history
+            .iter()
+            .position(|m| refused(m) && holds_note(m, &id))
+            && let Some(at) = (owner + 1..history.len()).find(|&i| {
+                history[i].proactive_outbound || crate::resume::turn_key(&history[i]).is_some()
+            })
+        {
+            history.insert(at, record.message());
+        }
+    }
+    Ok(())
+}
+
 /// A trim must leave a queued delivery's receipt with its own turn until the
 /// drain can settle it. Only pre-ID records can be identified by words alone.
 pub(crate) fn pending_receipts(
     bundle_root: &Path,
     session: &str,
 ) -> crate::Result<impl Fn(&[Message]) -> bool> {
-    let pending =
-        load_pending(bundle_root, session).map_err(|detail| crate::DaemonError::History {
-            path: pending_dir(bundle_root, session),
-            detail,
-        })?;
     let mut ids = HashSet::new();
     let mut legacy = Vec::new();
-    for (_, record) in pending {
+    for record in queued_for_turn(bundle_root, session)? {
         ids.insert(record.history_id());
         if !record.tracks_note_id
             && let Some(words) = record.guidance

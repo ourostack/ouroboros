@@ -5131,6 +5131,17 @@ impl Daemon {
         Ok(self.load_history_with_generation(session)?.messages)
     }
 
+    fn load_turn_history(&self, arc: &ArcStore, session: &str) -> Result<LoadedHistory> {
+        let mut loaded = self.load_history_with_generation(session)?;
+        outbound_record::restore_held_sends(
+            self.bundle().root(),
+            arc,
+            session,
+            &mut loaded.messages,
+        )?;
+        Ok(loaded)
+    }
+
     fn save_history_cas(
         &self,
         session: &str,
@@ -6619,7 +6630,7 @@ impl Daemon {
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
-        let loaded = self.load_history_with_generation(&req.session)?;
+        let loaded = self.load_turn_history(&shared.arc, &req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
         // All callers (including scheduled and sense turns) have claimed this turn
@@ -7457,7 +7468,7 @@ impl Daemon {
         };
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let loaded = match self.load_history_with_generation(&req.session) {
+        let loaded = match self.load_turn_history(&shared.arc, &req.session) {
             Ok(loaded) => loaded,
             Err(err) => return early_err(err),
         };
@@ -9087,6 +9098,94 @@ mod approval_durability_tests {
         assert!(!visible.contains("PRIVATE partial reply"));
     }
 
+    fn queue_delivery(root: &Path, id: &str, text: &str, sent_at_ms: u64) {
+        let queue = root.join("state/outbound-records/chat");
+        std::fs::create_dir_all(&queue).unwrap();
+        let record = json!({
+            "session": "chat", "delivery_id": id, "via": "send_message",
+            "text": text, "sent_at_ms": sent_at_ms, "tracks_note_id": true,
+            "guidance": format!("[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] {text}")
+        });
+        std::fs::write(queue.join(format!("{id}.json")), record.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_refusal_keeps_its_send_before_the_next_approvals_send() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let first = ask_to_ship(&daemon, "chat");
+        queue_delivery(&root, "one", "first delivery", 1_000_000);
+        let crash = ScriptedModel::new(Box::new(|_, _| panic!("after guidance")));
+        assert!(matches!(
+            daemon.decide_approval(&first, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        queue_delivery(&root, "two", "second delivery", 1_000_001);
+        let mut req = TurnRequest::new("chat", "ship v10");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("second".into());
+        let ask = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "second-call",
+                    "deploy",
+                    json!({"release":"v10"}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let card = daemon.run_turn(&req, &ask).unwrap().approval.unwrap();
+        let second = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let refusing = ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let refused = daemon
+            .decide_approval(&first, None, LaneName::Outward, &refusing)
+            .unwrap();
+        assert_eq!(refused.status, "refused");
+        drop(daemon);
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let reply = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("done".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        daemon
+            .decide_approval(&second, None, LaneName::Outward, &reply)
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        for history in [
+            &reply.requests()[0].messages,
+            &daemon.load_history("chat").unwrap(),
+        ] {
+            let visible = history
+                .iter()
+                .filter(|m| m.removed.is_none())
+                .map(Message::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!visible.contains("ship v9"));
+            assert_eq!(visible.matches("first delivery").count(), 1);
+            assert_eq!(visible.matches("second delivery").count(), 1);
+            assert!(
+                visible.find("first delivery").unwrap() < visible.find("second delivery").unwrap()
+            );
+        }
+        assert!(!outbound_record::has_pending_records(&root, "chat").unwrap());
+    }
+
     #[test]
     fn an_intervening_trim_cannot_replay_an_older_send_after_a_newer_one() {
         use ouro_mind::testing::ScriptedModel;
@@ -9097,16 +9196,6 @@ mod approval_durability_tests {
             .unwrap()
             .with_tools(Box::new(DeployOnceTool(Arc::default())));
         let answer = ask_to_ship(&daemon, "chat");
-        let queue = root.join("state/outbound-records/chat");
-        let pending = |id: &str, text: &str, sent_at_ms: u64| {
-            std::fs::create_dir_all(&queue).unwrap();
-            let record = json!({
-                "session": "chat", "delivery_id": id, "via": "send_message",
-                "text": text, "sent_at_ms": sent_at_ms, "tracks_note_id": true,
-                "guidance": format!("[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] {text}")
-            });
-            std::fs::write(queue.join(format!("{id}.json")), record.to_string()).unwrap();
-        };
         let turn = |key: &str| {
             let mut req = TurnRequest::new("chat", "what changed?");
             req.inbound_key = Some(key.into());
@@ -9119,16 +9208,16 @@ mod approval_durability_tests {
                 ModelEvent::Stop(StopReason::EndTurn),
             ])
         }));
-        pending("one", "first delivery", 1_000_000);
+        queue_delivery(&root, "one", "first delivery", 1_000_000);
         daemon.run_turn(&turn("b"), &next).unwrap();
-        pending("two", "second delivery", 1_000_001);
+        queue_delivery(&root, "two", "second delivery", 1_000_001);
         daemon.run_turn(&turn("c"), &next).unwrap();
         // Queue files can outlive their turns' saves while the approval blocks the drain.
-        pending("one", "first delivery", 1_000_000);
-        pending("two", "second delivery", 1_000_001);
+        queue_delivery(&root, "one", "first delivery", 1_000_000);
+        queue_delivery(&root, "two", "second delivery", 1_000_001);
         // An unread delivery also keeps the batch pending on stores that can
         // otherwise settle an entirely recorded batch without writing history.
-        pending("three", "fresh delivery", 1_000_002);
+        queue_delivery(&root, "three", "fresh delivery", 1_000_002);
         // Leave room for the two messages of C, but not B's reply.
         let target = daemon.budget("synthetic-outward").target_tokens();
         daemon.save_measured_prompt_tokens("chat", Some((target * 5 / 2) as u64));
