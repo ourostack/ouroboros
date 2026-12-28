@@ -158,7 +158,7 @@ pub(crate) fn kept(
 ) {
     let agent = &daemon.bundle().agent;
     let offline = agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
-    let Some(data) = out.data.as_mut().filter(|d| d["status"] != "duplicate") else {
+    let Some(data) = out.data.as_mut().filter(|d| may_have_run(&d["status"])) else {
         return;
     };
     if offline {
@@ -176,6 +176,14 @@ pub(crate) fn kept(
             "time the engine on a throwaway agent",
         ));
     }
+}
+
+/// Whether the run may be what reached a model. With any of these it can be an earlier turn's end
+/// that was handed back, so nothing is said of its model.
+fn may_have_run(status: &Value) -> bool {
+    !["duplicate", "refused", "abandoned", "in_progress"]
+        .iter()
+        .any(|handed_back| status == handed_back)
 }
 
 /// Which model took a turn: only a daemon can be on the offline one without being told here.
@@ -225,5 +233,7 @@ mod tests {
         assert_eq!(model_used(false, false), "the live model");
         assert!(model_used(false, true).starts_with("the model its daemon runs on"));
         assert_eq!(model_used(true, false), "the offline model");
+        assert!(may_have_run(&json!("completed")) && may_have_run(&json!("failed")));
+        assert!(!may_have_run(&json!("duplicate")) && !may_have_run(&json!("refused")));
     }
 }
