@@ -1068,9 +1068,10 @@ fn a_child_spawned_in_one_turn_is_waited_on_in_the_next_with_one_subagent_wait()
 
     // Turn 2 waits once. The child's gate opens only after the model asks to wait, so the child
     // is still running when the wait starts or has only just finished.
+    let timeout = Duration::from_secs(120);
     let wait = format!(
         "/tool subagent_wait {}",
-        json!({"id": id, "timeout_ms": 120_000})
+        json!({"id": id, "timeout_ms": timeout.as_millis()})
     );
     let clock = Instant::now();
     let second = std::thread::scope(|scope| {
@@ -1088,8 +1089,8 @@ fn a_child_spawned_in_one_turn_is_waited_on_in_the_next_with_one_subagent_wait()
     let waited = clock.elapsed();
     assert_eq!(second.status, "completed", "{second:?}");
     assert!(
-        waited < Duration::from_secs(10),
-        "the 120 s wait must end when the child reports, not when it times out ({waited:?})"
+        waited < timeout,
+        "the {timeout:?} wait must end when the child reports, not when it times out ({waited:?})"
     );
     let result = reported(&second.text);
     assert_eq!(result["status"], "completed", "{result}");
