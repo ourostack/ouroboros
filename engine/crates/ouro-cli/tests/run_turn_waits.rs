@@ -110,7 +110,11 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
     store.create_scheduled_task(&task).unwrap();
     let ((asked, was_asked), (tell, told)) = (channel(), channel());
     let model = Arc::new(Told(Mutex::new(asked), Mutex::new(told)));
-    let server = ControlServer::start(daemon, model, None, ControlConfig::default()).unwrap();
+    let config = ControlConfig {
+        sense_socket: Some("synthetic.sock".into()),
+        ..ControlConfig::default()
+    };
+    let server = ControlServer::start(daemon, model, None, config).unwrap();
     was_asked.recv_timeout(PATIENCE).unwrap();
     let original = read_descriptor(&root).unwrap();
     let down = cli(&root, "down").output().unwrap();
@@ -150,6 +154,7 @@ fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
     assert_eq!(task.status, "running");
     let data = &reply(&status)["data"];
     assert_eq!(data["status"], "stopping", "{data}");
+    assert_eq!(data["sense_socket"], "synthetic.sock");
     assert_eq!(data["daemon_running"], true);
     assert_eq!(data["ready"], false);
     let (status, body) = during_shutdown.unwrap();

@@ -424,7 +424,6 @@ pub(crate) fn send(
     let client = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
         Reached::Live(_, client) => client,
         Reached::Silent(_, why) => return Err(format!("{target} can't be told yet: {why}")),
-        Reached::Stopping(_) => return Err(format!("{target}'s daemon is stopping")),
         Reached::Gone => return Err(format!("{target}'s daemon isn't running")),
     };
     // The message would wait too, and each run would leave another. The next run after tells it.

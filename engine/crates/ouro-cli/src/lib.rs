@@ -1970,7 +1970,6 @@ pub(crate) enum Reached {
     Live(ouro_daemon::DaemonDescriptor, ControlClient),
     /// It runs but couldn't serve the request, and why.
     Silent(ouro_daemon::DaemonDescriptor, String),
-    Stopping(ouro_daemon::DaemonDescriptor),
     /// None runs.
     Gone,
 }
@@ -1978,20 +1977,29 @@ pub(crate) enum Reached {
 impl Reached {
     /// The daemon of the bundle at `root`, given `wait` to answer.
     pub(crate) fn look(root: &Path, wait: Duration) -> Self {
+        Self::probe(root, wait).unwrap_or_else(|stopping| {
+            let why = format!("the daemon is stopping (pid {})", stopping.pid);
+            Self::Silent(*stopping, why)
+        })
+    }
+
+    /// `status` distinguishes a daemon that explicitly refused new work during shutdown.
+    /// Other callers treat it like any daemon that still runs but can't take their request.
+    fn probe(root: &Path, wait: Duration) -> Result<Self, Box<ouro_daemon::DaemonDescriptor>> {
         let Some(desc) = read_descriptor(root) else {
-            return Self::Gone;
+            return Ok(Self::Gone);
         };
         let client = ControlClient::from_descriptor(&desc);
         match client.clone().with_read_timeout(wait).is_stopping() {
-            Ok(false) => Self::Live(desc, client),
-            Ok(true) => Self::Stopping(desc),
-            Err(_) if !still_runs(&desc) => Self::Gone,
+            Ok(false) => Ok(Self::Live(desc, client)),
+            Ok(true) => Err(Box::new(desc)),
+            Err(_) if !still_runs(&desc) => Ok(Self::Gone),
             Err(why) => {
                 let pid = desc.pid;
-                Self::Silent(
+                Ok(Self::Silent(
                     desc,
                     format!("the daemon is running (pid {pid}) but isn't ready: {why}"),
-                )
+                ))
             }
         }
     }
@@ -2006,7 +2014,6 @@ impl Reached {
     fn available(self) -> Result<Option<Reach>, String> {
         match self {
             Self::Silent(_, why) => Err(why),
-            Self::Stopping(desc) => Err(format!("the daemon is stopping (pid {})", desc.pid)),
             reached => Ok(reached.live()),
         }
     }
@@ -2362,13 +2369,25 @@ fn previous_daemon_exited(root: &Path) -> bool {
     read_descriptor(root).is_some_and(|desc| !ouro_core::turn::is_os_pid_alive(desc.pid))
 }
 
-fn transition_status(agent: String, root: &Path, stopping: bool) -> ExecResult {
-    let state = if stopping { "stopping" } else { "starting" };
+fn transition_status(
+    agent: String,
+    root: &Path,
+    stopping: Option<&ouro_daemon::DaemonDescriptor>,
+) -> ExecResult {
+    let state = if stopping.is_some() {
+        "stopping"
+    } else {
+        "starting"
+    };
     let text = format!("agent {agent}: daemon is {state}");
     let mut out = OutcomeBuilder::done("status", &text);
-    out.data = Some(json!({
-        "agent": agent, "status": state, "ready": false, "daemon_running": stopping,
-    }));
+    let mut data = json!({
+        "agent": agent, "status": state, "ready": false, "daemon_running": stopping.is_some(),
+    });
+    if let Some(sock) = stopping.and_then(|desc| desc.sense_socket.as_ref()) {
+        data["sense_socket"] = json!(sock);
+    }
+    out.data = Some(data);
     out.target = Some(AxRef {
         kind: "agent".into(),
         id: agent,
@@ -2376,7 +2395,7 @@ fn transition_status(agent: String, root: &Path, stopping: bool) -> ExecResult {
     });
     out.next.push(next_step(
         format!("{TOOL_NAME} status {} --json", shortest_name(root)),
-        if stopping {
+        if stopping.is_some() {
             "check whether the daemon has stopped"
         } else {
             "check whether the daemon is ready"
@@ -3753,7 +3772,6 @@ fn restart_in(
         }
         let answer = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
             Reached::Gone => continue,
-            Reached::Stopping(desc) => Err((desc.agent, "its daemon is stopping".into())),
             Reached::Silent(desc, why) => Err((desc.agent, why)),
             Reached::Live(desc, client) => {
                 live_status(&client).map_err(|e| (desc.agent, format!("its daemon said: {e}")))
@@ -4689,7 +4707,7 @@ fn execute_for_bundle(
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
-        return Ok(transition_status(agent, daemon.bundle().root(), false));
+        return Ok(transition_status(agent, daemon.bundle().root(), None));
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -4705,11 +4723,11 @@ fn execute_for_bundle(
             let mut reached = if previous_daemon_exited(root) {
                 Reached::Gone
             } else {
-                Reached::look(root, SOON)
+                match Reached::probe(root, SOON) {
+                    Ok(reached) => reached,
+                    Err(stopping) => return Ok(transition_status(agent, root, Some(&stopping))),
+                }
             };
-            if matches!(reached, Reached::Stopping(_)) {
-                return Ok(transition_status(agent, root, true));
-            }
             let mut answer = None;
             if let Reached::Live(desc, client) = &reached {
                 match live_status(&client.clone().with_read_timeout(SOON)) {
@@ -5503,7 +5521,7 @@ fn execute_for_bundle(
             if told && seen.is_none() {
                 reached = Reached::look(root, SOON);
             }
-            let silent = matches!(reached, Reached::Silent(..) | Reached::Stopping(_));
+            let silent = matches!(reached, Reached::Silent(..));
             let asked = seen.is_some();
             let data = seen.unwrap_or_else(|| daemon.senses_snapshot(None));
             let paused = data["paused"] == json!(true);

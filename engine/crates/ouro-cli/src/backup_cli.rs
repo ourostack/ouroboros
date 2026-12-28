@@ -139,7 +139,7 @@ pub(crate) fn backup(p: &Parsed, daemon: &Daemon, agent: &str) -> Result<ExecRes
     }
 
     let reached = Reached::look(root, ControlClient::DEFAULT_READ_TIMEOUT);
-    let here = if matches!(reached, Reached::Silent(..) | Reached::Stopping(_)) {
+    let here = if matches!(reached, Reached::Silent(..)) {
         Via::Silent
     } else {
         Via::Here
