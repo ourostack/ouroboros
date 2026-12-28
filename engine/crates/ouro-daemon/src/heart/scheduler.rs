@@ -2065,6 +2065,7 @@ impl HabitRunner for LiveHabitRunner {
             history,
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         ) {
@@ -2086,9 +2087,26 @@ impl HabitRunner for LiveHabitRunner {
             }
         };
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
-        let mut news = |history: &[Message]| {
+        let mut opening =
+            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence);
+        opening.turn_clock = Some(ouro_core::TurnClock {
+            shown_ms: now_ms,
+            friend_id: None,
+            approval_id: None,
+        });
+        let mut first = true;
+        let mut news = |history: &[Message], step: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            if !std::mem::take(&mut first) {
+                news.extend(crate::local_time::news_clock(
+                    bundle.root(),
+                    &self.redactor,
+                    self.clock.as_ref(),
+                    step,
+                    !news.is_empty(),
+                ));
+            }
             news.extend(own_jobs.news(history));
             Ok(news)
         };
@@ -2097,13 +2115,7 @@ impl HabitRunner for LiveHabitRunner {
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
         };
-        let outcome = run_turn_observed(
-            &deps,
-            &cfg,
-            &mut history,
-            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
-            observer,
-        );
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, opening, observer);
         own_jobs.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),
@@ -2116,6 +2128,7 @@ impl HabitRunner for LiveHabitRunner {
             &history,
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         )

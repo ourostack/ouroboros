@@ -34,6 +34,7 @@ on:
       - "engine/Dockerfile.v2"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/release_changes.py"
       - "engine/tools/lived-in/**"
       - ".github/workflows/rust-v2-release.yml"
   workflow_dispatch:
@@ -45,6 +46,7 @@ on:
       - "engine/crates/ouro-core/release-binaries.txt"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/release_changes.py"
       - "engine/tools/lived-in/**"
 
 permissions:
@@ -109,6 +111,8 @@ jobs:
         env:
           OURO_V2_VERSION: v2-dryrun
         run: |
+          export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
+          python3 tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
@@ -313,6 +317,9 @@ jobs:
         env:
           OURO_V2_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
+          # What the agent hears after an update. A branch build has no history to read it from.
+          export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
+          python tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
@@ -362,6 +369,9 @@ jobs:
         run: |
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          if [ "$PUBLISH" = true ]; then
+            grep -aqF "\"version\": \"$VERSION\"" "$BIN" || { echo "::error::$BIN carries no change notes"; exit 1; }
+          fi
           # Only the Intel Mac binary built on Apple Silicon is non-native.
           if [[ "$PUBLISH" == true && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
             "./$BIN" --version --json | jq -e \

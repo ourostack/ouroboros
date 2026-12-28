@@ -23,6 +23,7 @@ use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, TurnRequest};
 use ouro_eval::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_eval::harness_evals::{HISTORY_PREFIX_REUSE_REQUIRED, prefix_reuse};
+use ouro_mind::now::NEWS_PREFIX;
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::steer::SteerError;
 use serde_json::{Value, json};
@@ -259,6 +260,10 @@ fn assert_paired(history: &[Message]) {
 /// `messages` as JSON with every cache marker removed: what a prompt cache compares.
 fn unmarked(messages: &[Message]) -> String {
     let mut copy = messages.to_vec();
+    // Saved beside the message for the turn's own clock, and never sent.
+    for message in &mut copy {
+        message.turn_clock = None;
+    }
     for block in copy.iter_mut().flat_map(|m| m.content.iter_mut()) {
         match block {
             ContentBlock::Text { cache_control, .. }
@@ -291,14 +296,16 @@ fn marks(messages: &[Message]) -> Vec<(usize, usize)> {
     out
 }
 
-/// The message's last text block: the sender's own words, after any turn context.
+/// The sender's own words: the last text block after any turn context, but for the harness's news.
 fn last_text(message: &Message) -> &str {
     message
         .content
         .iter()
         .rev()
         .find_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } if !text.starts_with(NEWS_PREFIX) => {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .unwrap_or("")
@@ -676,6 +683,8 @@ fn the_cached_prefix_stays_byte_identical_across_turns_and_cache_usage_adds_up()
     for (k, req) in requests.iter().enumerate() {
         assert_eq!(&req.system, system, "system drifted on call {k}");
         assert_eq!(req.tools, requests[0].tools, "tools drifted on call {k}");
+        let sent_clock = req.messages.iter().any(|m| m.turn_clock.is_some());
+        assert!(!sent_clock, "call {k} sent the saved clock");
     }
     let text = system_text(&requests[0]);
     for turn_specific in [
@@ -847,8 +856,19 @@ fn guidance_steered_mid_turn_arrives_before_the_next_step_and_preempts_the_booki
             ),
         ]
     );
-    assert_eq!(last.content.len(), 3);
-    assert_eq!(last_text(last), GUIDANCE);
+    // The guidance, then the time it came at.
+    let [
+        _,
+        _,
+        ContentBlock::Text { text, .. },
+        ContentBlock::Text { text: clock, .. },
+    ] = last.content.as_slice()
+    else {
+        panic!("{:?}", last.content);
+    };
+    assert_eq!(text, GUIDANCE);
+    assert!(clock.starts_with(NEWS_PREFIX), "{clock}");
+    assert!(clock.contains("time_utc: 2026-12-10T09:00:00Z"), "{clock}");
     assert_eq!(
         report.text,
         format!("Nothing is booked. You said: {GUIDANCE}")

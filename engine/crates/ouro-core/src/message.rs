@@ -483,6 +483,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     id: m.id.clone(),
                     read_notes: Vec::new(),
                     pending_trim: None,
+                    turn_clock: None,
                     wait: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
@@ -610,6 +611,16 @@ pub struct PendingTrim {
     pub trust: crate::Trust,
 }
 
+/// The last clock shown in a conversation turn, including whose time to show after approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnClock {
+    pub shown_ms: u64,
+    pub friend_id: Option<String>,
+    /// Identifies a resumed step even when trimming drops the call that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -625,6 +636,9 @@ pub struct Message {
     /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_trim: Option<PendingTrim>,
+    /// Checkpointed with a clock reading, never sent to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_clock: Option<TurnClock>,
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::waiting::Wait>,
@@ -648,6 +662,7 @@ impl Message {
             id: None,
             read_notes: Vec::new(),
             pending_trim: None,
+            turn_clock: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -661,6 +676,7 @@ impl Message {
             id: None,
             read_notes: Vec::new(),
             pending_trim: None,
+            turn_clock: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -674,6 +690,7 @@ impl Message {
             id: None,
             read_notes: Vec::new(),
             pending_trim: None,
+            turn_clock: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -687,6 +704,7 @@ impl Message {
             id: None,
             read_notes: Vec::new(),
             pending_trim: None,
+            turn_clock: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
