@@ -2067,10 +2067,11 @@ class ScorecardTests(unittest.TestCase):
                 (release / ".ouro-desk.json").write_text("{}")
 
         ctx = li.Context(Path("."))
-        with tempfile.TemporaryDirectory() as kept, mock.patch.object(li, "log"), \
+        with tempfile.TemporaryDirectory(prefix="w", dir="/tmp") as tmp, \
+                mock.patch.dict(os.environ, TMPDIR=tmp), mock.patch.object(li, "log"), \
                 mock.patch.object(li, "DESK_FETCH_SECONDS", 0.05), \
                 mock.patch.object(li.World, "start_daemon", comes_on_the_second_try):
-            self.assertIsNone(li.fetch_desk(ctx, Path(kept)))
+            self.assertIsNone(li.fetch_desk(ctx, Path(tmp) / "kept"))
             self.assertEqual(starts, ["desk-1", "desk-2"])
             for label in ("A", "B"):
                 with li.World(label, ctx) as world:
