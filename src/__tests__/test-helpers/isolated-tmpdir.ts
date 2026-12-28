@@ -12,6 +12,18 @@ import { afterAll } from "vitest"
 const MARKER = "OURO_TEST_ISOLATED_ROOT"
 const RUNNER_TMPDIR_KEY = Symbol.for("ouroboros.test-runner-tmpdir")
 
+// A coverage shard keeps its tests' files in memory: a runner whose disk is busy can hold one small
+// git command for longer than a test's whole time limit (#3660). Other runs still exercise the disk.
+function inMemoryRoot(): string | undefined {
+  if (process.platform !== "linux" || !process.env.COVERAGE_SHARD_LIST) return undefined
+  try {
+    return mkdtempSync("/dev/shm/ov-")
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined
+    throw error
+  }
+}
+
 // A Vitest run launched from inside an isolated test (cross-process tests spawn child
 // runs) shares its parent's private directories: the parent and child meet there.
 if (process.env[MARKER] === undefined) {
@@ -22,7 +34,7 @@ if (process.env[MARKER] === undefined) {
   // dir, so the private root must be short: the real /tmp (/private/tmp on macOS) keeps
   // every path shorter than the default /var/folders/.../T/ root it replaces.
   const shortRoot = existsSync("/tmp") ? realpathSync("/tmp") : runnerTmpdir
-  const isolated = mkdtempSync(join(shortRoot, "ov-"))
+  const isolated = inMemoryRoot() ?? mkdtempSync(join(shortRoot, "ov-"))
   // On macOS new files take their group from the parent directory, and /tmp is group wheel;
   // tests that check private-file ownership expect the process's own group.
   chownSync(isolated, process.getuid!(), process.getgid!())
