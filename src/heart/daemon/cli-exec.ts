@@ -1252,7 +1252,7 @@ function withoutSecret(remote: string): string {
 function clonedFrom(folder: string, remote: string): boolean {
   const plain = (url: string): string => (fs.existsSync(url) ? fs.realpathSync(url) : withoutSecret(url)).trim().replace(/\/+$/, "").replace(/\.git$/, "")
   try {
-    const origin = execFileSync("git", ["config", "--file", path.join(folder, ".git", "config"), "--get", "remote.origin.url"], { stdio: "pipe" })
+    const origin = execFileSync("git", ["config", "-f", path.join(folder, ".git", "config"), "remote.origin.url"], { stdio: "pipe" })
     return plain(String(origin).trim()) === plain(remote)
   } catch {
     return false
@@ -11185,7 +11185,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
     // 5. Clone
     emitNervesEvent({ component: "daemon", event: "daemon.clone_git_clone", message: "cloning agent bundle", meta: { remote: withoutSecret(command.remote), targetPath } })
-    execFileSync("git", ["clone", command.remote, targetPath], { stdio: "pipe" })
+    try {
+      execFileSync("git", ["clone", command.remote, targetPath], { stdio: "pipe" })
+    } catch (error) {
+      // Node's error repeats the whole command, and with it any sign-in in the address.
+      throw new Error((error as Error).message.replaceAll(command.remote, withoutSecret(command.remote)))
+    }
 
     // 6. Create machine identity
     loadOrCreateMachineIdentity()
