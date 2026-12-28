@@ -4,7 +4,7 @@
 use crate::exec::{
     CancelToken, Clock, ModelExecutor, Rng, SpawnError, SubagentHandle, SubagentResult,
     SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext,
-    ToolExecutor, ToolOutcome, Usage,
+    ToolExecutor, ToolOutcome, Trust, Usage,
 };
 use crate::hooks::Hooks;
 use crate::message::{ContentBlock, Effect, Message, ToolDescriptor};
@@ -401,10 +401,10 @@ impl SubagentTools {
     }
 
     /// The read-only tools of the wrapped set: what a child gets when the call names none.
-    fn read_tools(&self) -> Vec<String> {
+    fn read_tools(&self, trust: Trust) -> Vec<String> {
         let mut names: Vec<String> = self
             .inner
-            .descriptors()
+            .descriptors_for(trust)
             .into_iter()
             .filter(|d| d.effect == Effect::Read)
             .map(|d| d.name)
@@ -419,7 +419,7 @@ impl SubagentTools {
             return ToolOutcome::error("`task` is required");
         };
         let allowed = match a.get("allowed_tools") {
-            None | Some(Value::Null) => self.read_tools(),
+            None | Some(Value::Null) => self.read_tools(ctx.trust),
             // Some models fill every field, so a list of blanks names no tools.
             Some(Value::Array(names))
                 if !names.is_empty()
@@ -427,7 +427,7 @@ impl SubagentTools {
                         .iter()
                         .all(|n| n.as_str().is_some_and(|n| n.trim().is_empty())) =>
             {
-                self.read_tools()
+                self.read_tools(ctx.trust)
             }
             Some(Value::Array(names)) => {
                 let Some(names) = names

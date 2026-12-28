@@ -128,6 +128,7 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 ("set_trust", json!(true)),
                 ("onboard", json!(["trustLevel"])),
                 ("misspelled", json!("stranger")),
+                ("invalid_list", json!(["trustLevel", 1])),
                 ("open", json!(false)),
             ] {
                 tools.push(json!({
@@ -1024,6 +1025,17 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         refused("mcp__mock__set_trust", json!({"friendId": "me"})),
         "`mcp__mock__set_trust` needs Family trust, and this turn has Own trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
     );
+    // Only a tool that refuses every call is kept off the agent's own turns.
+    assert_eq!(
+        descriptor(&mcp, "mcp__mock__set_trust").needs,
+        Trust::Family
+    );
+    assert_eq!(descriptor(&mcp, "mcp__mock__onboard").needs, Trust::Own);
+    assert_eq!(
+        descriptor(&mcp, "mcp__mock__invalid_list").needs,
+        Trust::Family
+    );
+    refused("mcp__mock__invalid_list", json!({}));
     let seat = json!({"trustLevel": "family"});
     assert!(
         refused("mcp__mock__onboard", seat.clone())

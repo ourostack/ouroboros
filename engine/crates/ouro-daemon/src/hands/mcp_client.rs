@@ -3012,6 +3012,16 @@ impl McpClientTools {
     }
 }
 
+// A list restricts just the named arguments. An invalid entry makes every call
+// Family-only, as it does in ToolContract::below_family.
+fn minimum_trust(tool: &Tool) -> Trust {
+    match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
+        None | Some(Value::Null | Value::Bool(false)) => Trust::Own,
+        Some(Value::Array(names)) if names.iter().all(Value::is_string) => Trust::Own,
+        _ => Trust::Family,
+    }
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
@@ -3028,7 +3038,8 @@ impl ToolExecutor for McpClientTools {
                         tool_description(&slot.entry.name, tool),
                         normalize_input_schema(&tool.input_schema),
                     )
-                    .with_effect(effect, confirm),
+                    .with_effect(effect, confirm)
+                    .needing(minimum_trust(tool)),
                 );
             }
         }

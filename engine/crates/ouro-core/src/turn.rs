@@ -5932,7 +5932,7 @@ fn drive(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
-        let mut tools = deps.tools.descriptors();
+        let mut tools = deps.tools.descriptors_for(cfg.trust);
         sort_tool_descriptors(&mut tools);
 
         let mut system = cfg.system.clone();

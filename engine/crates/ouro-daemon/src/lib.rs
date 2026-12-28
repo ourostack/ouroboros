@@ -6910,7 +6910,7 @@ impl Daemon {
                 "provider",
             ),
             None => (
-                request_overhead_tokens(&cfg.system, &active_tools.descriptors())
+                request_overhead_tokens(&cfg.system, &active_tools.descriptors_for(cfg.trust))
                     + session_media_estimate_gap(&history)
                     + estimate_tokens(&history)
                     + new_message,

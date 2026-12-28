@@ -24,6 +24,7 @@ pub(super) fn descriptor() -> ToolDescriptor {
         }),
     )
     .with_effect(Effect::Write, false)
+    .needing(Trust::Friend)
 }
 
 impl DaemonTools {

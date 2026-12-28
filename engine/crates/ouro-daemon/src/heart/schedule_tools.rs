@@ -1153,7 +1153,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "run_habit_now",
                 "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",

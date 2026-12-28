@@ -1,5 +1,6 @@
 //! Provider-native message IR. Nothing here borrows an OpenAI chat-completion shape.
 
+use crate::exec::Trust;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -850,6 +851,14 @@ pub struct ToolDescriptor {
     /// count: a delete is idempotent, and "don't delete it" must still stop it.
     #[serde(default)]
     pub takes_repeatable: bool,
+    /// The least trust the tool ever answers. It refuses a turn below this by itself; saying so
+    /// here keeps it off that turn's list, so the agent doesn't reach for it.
+    #[serde(default = "anyone")]
+    pub needs: Trust,
+}
+
+fn anyone() -> Trust {
+    Trust::Stranger
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -882,7 +891,22 @@ impl ToolDescriptor {
             confirm: false,
             defer_loading: false,
             takes_repeatable: false,
+            needs: anyone(),
         }
+    }
+
+    /// Says the tool refuses every turn below `trust`.
+    pub fn needing(mut self, trust: Trust) -> Self {
+        self.needs = trust;
+        self
+    }
+
+    /// Whether a turn with `trust` is shown this tool. One that waits for approval always is: it
+    /// runs with the trust of whoever approves it. Every guest is shown the same tools, so a group
+    /// of them keeps its prompt cache whoever writes.
+    pub fn is_for(&self, trust: Trust) -> bool {
+        (self.effect == Effect::Consequential && self.confirm)
+            || self.needs <= trust.max(Trust::Friend)
     }
 
     /// Lets a call of this tool say it is [`REPEATABLE`].

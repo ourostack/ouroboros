@@ -887,6 +887,12 @@ fn a_later_cut_no_model_answered_reaches_the_next_turn() {
 
 #[test]
 fn an_undated_cut_gives_a_guest_no_invented_times_or_family_lookup() {
+    check_undated_guest_cut(false);
+    // A custom executor may still list the name. The notice must check trust independently.
+    check_undated_guest_cut(true);
+}
+
+fn check_undated_guest_cut(custom: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let mut earlier = earlier_turns(200);
@@ -898,6 +904,13 @@ fn an_undated_cut_gives_a_guest_no_invented_times_or_family_lookup() {
     earlier[2].removed = Some("not in the conversation".into());
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
+    let d = if custom {
+        d.with_tools(Box::new(ouro_mind::testing::RecordingTools::new(&[
+            "peek_session",
+        ])))
+    } else {
+        d
+    };
     let model = Scripted::new(|n, _| match n {
         0 => Err(overflow()),
         _ => reply("I'll ask.", Usage::default()),
@@ -906,8 +919,16 @@ fn an_undated_cut_gives_a_guest_no_invented_times_or_family_lookup() {
     guest.trust = Trust::Friend;
     assert_completed(&d.run_turn(&guest, model.as_ref()).unwrap());
     let calls = model.requests(Call::Loop);
-    assert!(calls[1].tools.iter().any(|t| t.name == "peek_session"));
-    assert_eq!(cut_notice(&calls[1]), format!("{CUT} Turn times unknown."));
+    assert_eq!(calls.len(), 2);
+    for request in &calls {
+        assert_eq!(
+            request.tools.iter().any(|t| t.name == "peek_session"),
+            custom
+        );
+    }
+    let notice = cut_notice(&calls[1]);
+    assert_eq!(notice, format!("{CUT} Turn times unknown."));
+    println!("Friend retry (custom executor: {custom}): {notice}");
 }
 
 #[test]
@@ -1171,6 +1192,37 @@ fn a_sub_agents_screenshots_fit_its_requests_too() {
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 3, "no request was refused");
     assert!(!left_out(&calls[2].messages).is_empty());
+}
+
+#[test]
+fn a_hidden_tool_does_not_push_history_out_of_the_first_request() {
+    struct PrivateTool;
+
+    impl ToolExecutor for PrivateTool {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            let tool = ToolDescriptor::new("private_report", "x".repeat(100_000), json!({}));
+            vec![tool.needing(Trust::Family)]
+        }
+
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            panic!("no tool call expected")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    seed_history(&root, "ledger", &earlier_turns(200));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(PrivateTool));
+    let model = Scripted::new(|_, _| reply("Checked.", Usage::default()));
+    let mut req = turn("ledger", "Which store?", "k1");
+    req.trust = Trust::Own;
+    let report = d.run_turn(&req, model.as_ref()).unwrap();
+    assert_completed(&report);
+    assert_eq!(report.trimmed_messages, 0);
+    let sent = &model.requests(Call::Loop)[0];
+    assert!(!sent.tools.iter().any(|t| t.name == "private_report"));
+    assert!(unmarked(&sent.messages).contains("keep the ledger in SQLite"));
 }
 
 #[test]

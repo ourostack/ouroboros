@@ -1334,6 +1334,13 @@ pub trait ToolExecutor: Send + Sync {
     fn descriptors(&self) -> Vec<ToolDescriptor>;
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome;
 
+    /// The catalog shown to the model. Dispatch still uses the full set and checks each call.
+    fn descriptors_for(&self, trust: Trust) -> Vec<ToolDescriptor> {
+        let mut tools = self.descriptors();
+        tools.retain(|tool| tool.is_for(trust));
+        tools
+    }
+
     /// Runs a call with the turn's [`CancelToken`], so long-running work can stop when the turn
     /// is cancelled. The turn loop always calls this. Executors with nothing to interrupt keep
     /// the default, which runs [`ToolExecutor::execute`]; wrappers forward it to their members.
