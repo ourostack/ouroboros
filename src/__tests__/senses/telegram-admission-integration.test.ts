@@ -196,7 +196,7 @@ describe("Telegram admission integration", () => {
   })
 
   it("keeps unknown content pre-model, sends typed admission effects, then runs it once after owner approval", async () => {
-    const root = createAdmissionAppRoot(); roots.push(root)
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-admission-app-")); roots.push(root)
     let pollOptions!: TelegramLongPollOptions
     let nextMessageId = 100
     const requests: Array<{ method: string; body: Record<string, unknown> }> = []
@@ -910,19 +910,6 @@ describe("a product's Telegram gateway and its host approvals", () => {
     } finally { await f.app.stop() }
   })
 })
-
-function createAdmissionAppRoot(): string {
-  const prefix = "telegram-admission-app-"
-  // Keep actual flushes and SQLite leases on the coverage runner's tmpfs. Ordinary runs still exercise disk storage.
-  if (process.platform === "linux" && process.env.COVERAGE_SHARD_LIST) {
-    try {
-      return fs.mkdtempSync(path.join("/dev/shm", prefix))
-    } catch (error) {
-      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
-    }
-  }
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-}
 
 function callbackDataAdmissionId(requests: Array<{ method: string; body: Record<string, unknown> }>): string {
   const keyboard = (requests[1]!.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard
