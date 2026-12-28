@@ -4,8 +4,8 @@ NEWV=v2-2.0.33; NEWN=0.1.0-alpha.3340; BASEPATH="${BASEPATH:-$PATH}"
 use() { # each copy has its own home, npm folder and programs
   W="$(dirname "$R")/w/$1"; mkdir -p "$W/home"; [ "${SAMEHOME:-}" ] || export HOME="$W/home"
   export NPM_CONFIG_PREFIX="$W/npm" PATH="$W/npm/bin:$HOME/.local/bin:$BASEPATH"
-  [ -e "$W/ok" ] || (cd "$W" && bash "$R/t/setup.sh" "$2" "0.1.0-alpha.${3#0.1.0-alpha.}" && touch ok) 2>&1 | grep -v '^sense-'
-  echo "##### $1: $(ouro-v2 --version) / ouro $(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version")"
+  npmhost open; [ -e "$W/ok" ] || (cd "$W" && bash "$R/t/setup.sh" "$2" "0.1.0-alpha.${3#0.1.0-alpha.}" && touch ok) 2>&1 | grep -v '^sense-'
+  npmhost shut; echo "##### $1: $(ouro-v2 --version) / ouro $(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version")"
 }
 model() { curl -s "http://127.0.0.1:$PORT/models" >/dev/null || { mkdir -p "$R/../w"; perl -MPOSIX -e 'setsid; exec @ARGV' python3 "$R/t/model.py" $PORT "$R/../w/model.jsonl" >"$R/../w/model.out" 2>&1 & sleep 2; }; }
 bundle() { # bundle <agent> [extra python on d]
@@ -30,7 +30,7 @@ keys() { # a keychain of this home's own
     K="$HOME/Library/Keychains/login.keychain-db"; [ -e "$K" ] || { mkdir -p "$HOME/Library/Keychains" "$HOME/Library/Preferences"; security create-keychain -p x "$K"; security default-keychain -s "$K"; security login-keychain -s "$K"; security list-keychains -s "$K"; security set-keychain-settings "$K"; }
     security unlock-keychain -p x "$K"; security default-keychain
   else
-    which gnome-keyring-daemon >/dev/null || sudo apt-get install -qqy gnome-keyring libsecret-tools >/dev/null 2>&1
+    which secret-tool gnome-keyring-daemon >/dev/null || sudo apt-get install -qqy gnome-keyring libsecret-tools >/dev/null 2>&1
     export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" XDG_RUNTIME_DIR="/run/user/$(id -u)"
     pgrep -u "$(id -u)" gnome-keyring-d >/dev/null || echo -n x | HOME="$REAL_HOME" perl -MPOSIX -e 'setsid; exec @ARGV' gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
   fi
@@ -39,3 +39,8 @@ cred() { ouro-v2 auth --provider github-copilot --bundle "$HOME/AgentBundles/$1.
 pidof_() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$HOME/AgentBundles/$1.ouro/state/daemon.json" 2>/dev/null || echo none; }
 alive() { kill -0 "$(pidof_ $1)" 2>/dev/null && echo "daemon $(pidof_ $1) RUNNING" || echo "daemon $(pidof_ $1) GONE"; }
 jobs_() { if [ "$(uname)" = Darwin ]; then launchctl list | grep -i ouro; ls "$HOME/Library/LaunchAgents" 2>/dev/null; else systemctl --user list-units --all --no-legend 2>/dev/null | grep -i ouro; ls "$HOME/.config/systemd/user" 2>/dev/null; fi; true; }
+
+npmhost() { # ouro updates itself from npm at `ouro up`; keep each copy the version under test
+  if [ $1 = shut ]; then grep -q registry.npmjs /etc/hosts || echo "127.0.0.1 registry.npmjs.org" | sudo tee -a /etc/hosts >/dev/null
+  else sudo perl -ni -e 'print unless /registry.npmjs/' /etc/hosts; fi; }
+which_() { echo "STILL $(ouro-v2 --version) / $(ouro --version 2>&1 | tail -1)"; }
