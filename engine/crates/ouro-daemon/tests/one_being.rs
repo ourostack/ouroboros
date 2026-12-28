@@ -4729,10 +4729,10 @@ fn text(words: &str) -> Result<Vec<ContentBlock>, ModelError> {
     Ok(vec![ContentBlock::text(words)])
 }
 
-fn promises(d: &Daemon) -> usize {
+fn promises(d: &Daemon) -> u64 {
     let arc = d.arc_store().unwrap();
     let kinds = ["obligations", "obligations/inner"];
-    let saved = kinds.map(|kind| arc.list_records(kind).unwrap().len());
+    let saved = kinds.map(|kind| arc.count(kind).unwrap());
     saved.iter().sum()
 }
 
