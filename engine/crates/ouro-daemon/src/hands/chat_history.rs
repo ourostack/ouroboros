@@ -11,7 +11,7 @@ use crate::outbound_record::TakenSends;
 use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
-use ouro_core::{ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{ToolExecutor, ToolOutcome, Trust, deed};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -113,7 +113,9 @@ impl ChatHistory {
             .iter()
             .map(|b| match b {
                 ContentBlock::Text { text, .. } => text.clone(),
-                ContentBlock::ToolUse { name, input, .. } => format!("[call {name} {input}]"),
+                ContentBlock::ToolUse { name, input, .. } => {
+                    format!("[call {name} {}]", deed(name, input))
+                }
                 ContentBlock::ToolResult { content, .. } => format!("[result {content}]"),
                 ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
                     "[thinking]".into()
@@ -260,6 +262,18 @@ mod tests {
 
     fn tool(stored: Vec<Message>) -> ChatHistory {
         ChatHistory::new(stored, Arc::new(SecretRedactor::new()), Trust::Own, None)
+    }
+
+    #[test]
+    fn a_sent_message_is_previewed_by_what_it_said() {
+        let send = json!({"as_said": "Kit asked. ".repeat(20), "text": "Dinner is at 7."});
+        let send = ContentBlock::tool_use("s", "send_message", send);
+        let said = tool(vec![Message::assistant(vec![send])]).run(&json!({}));
+        let said = said.unwrap();
+        assert!(
+            said.contains("Dinner is at 7.") && !said.contains("Kit"),
+            "{said}"
+        );
     }
 
     #[test]
