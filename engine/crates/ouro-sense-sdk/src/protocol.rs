@@ -492,6 +492,10 @@ pub struct DeliveryReceipt {
     pub other_message_ids: Vec<String>,
 }
 
+/// A2A receipts name the route in the external id. Keep the text-only outcome there
+/// too so a journal replay returns the same answer, even after the peer upgrades.
+pub const A2A_TEXT_ONLY_PREFIX: &str = "a2a-text-only:";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TypingState {

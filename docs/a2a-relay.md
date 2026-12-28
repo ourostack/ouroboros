@@ -41,6 +41,29 @@ An agent with no address of its own can leave `--public-url` off its sense comma
 
 `ouro-v2 doctor` names the relay and says which peers last talked through it and which directly. It turns red when the relay has failed three times in a row, or doesn't know the agent. The sense's local `GET /health` has the same under `relay` and `routes`.
 
+## Send a picture or file
+
+In a Family turn, use `send_message` with the same `sense` and `conversation_id` as for text:
+
+```json
+{
+  "sense": "a2a",
+  "conversation_id": "did:key:z6Mk...",
+  "text": "Which label is upside down?",
+  "attachments": [{"path": "/full/path/labels.png"}]
+}
+```
+
+The caption is optional. The receiver must list the sender in its peers file. The agent gets the picture in its turn or a local copy of the file it can open. The name, type and contents travel inside the signed, sealed message. The sender's path stays local.
+
+Both routes take up to 10 files totaling 512 KiB. The whole sealed request, including the caption and any board, must fit in 1 MiB. A relay can set a smaller `RELAY_MAX_BODY_BYTES`. If the message is too large, send smaller files or split it across calls.
+
+An older peer gets just the text. The receipt lists no files and says why in `attachment_error`. Send the files alone after the peer updates. With no caption, nothing goes out to a text-only peer.
+
+A direct peer advertises file support on its agent card and confirms how many files it took. A relay receipt means the message is queued. A receiver that takes files adds a second sender credential digest per peer to the relay's list, so a sender can tell whether it can leave files there even while the receiver is offline. The relay can distinguish the two credentials but cannot read the files. Keep all copies sharing an inbox on the same version: the last copy to set the list decides what the relay accepts.
+
+The [relay's 64 KiB sender list](https://github.com/ourostack/friends-relay/blob/main/src/server/http.ts) holds both digests for up to 488 peers. Above that, the receiver lists only the text credentials so it can keep collecting messages. Direct sends still take files.
+
 ## Limits to know
 
 - **A message waits as long as the relay keeps it**, 7 days unless the relay's `RELAY_MESSAGE_TTL_MS` says otherwise. Agents refuse messages older than 7 days.

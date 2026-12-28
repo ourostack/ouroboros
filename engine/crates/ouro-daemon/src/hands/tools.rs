@@ -1316,6 +1316,9 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
+        let text_only = |id: &str| {
+            sense == receipts::PEERS && id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX)
+        };
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
@@ -1328,9 +1331,16 @@ impl DaemonTools {
                     &idempotency_key,
                 )?;
                 Ok(Sent {
+                    said: sent_text(
+                        text,
+                        if text_only(&message_id) {
+                            &[]
+                        } else {
+                            &attachments
+                        },
+                    ),
                     message_id,
                     replayed,
-                    said: sent_text(text, &attachments),
                 })
             })
             .map_err(|error| {
@@ -1359,7 +1369,12 @@ impl DaemonTools {
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
         }
-        if !attachments.is_empty() {
+        if text_only(&sent.message_id) {
+            receipt["attachments"] = json!([]);
+            receipt["attachment_error"] = json!(
+                "Only the text was sent. The peer didn't accept the files. Don't repeat the text. Update the receiving agent before sending the files alone."
+            );
+        } else if !attachments.is_empty() {
             receipt["attachments"] = attachments
                 .iter()
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
@@ -2055,7 +2070,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2066,7 +2081,7 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
                             "type": "array",
-                            "description": "Files to send before the text, each by absolute path (Family trust).",
+                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
                                 "required": ["path"],
