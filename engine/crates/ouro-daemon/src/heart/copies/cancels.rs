@@ -63,24 +63,35 @@ impl Copies {
         all
     }
 
-    /// Cancels here each watch that the other copies' `notes` say was cancelled. The next scan
-    /// stops the job of one this machine keeps.
+    /// Cancels here each watch that the other copies' `notes` say was cancelled. One this machine
+    /// keeps ends as when it is cancelled here, so asking again gives the matched lines no turn has
+    /// had; the next scan stops a job this couldn't.
     pub(super) fn learn_cancels(&self, notes: &[Note]) -> ouro_arc::Result<()> {
         let others = notes.iter().filter(|n| n.machine != self.place.machine);
         let ids: BTreeSet<&String> = others.flat_map(|n| &n.cancels).collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let daemon = self.calls.daemon();
+        let jobs = daemon.as_ref().and_then(|d| d.job_manager().ok());
         for id in ids {
             let _scan = monitors::scanning();
-            let open = monitors::of(&self.store, id).is_some_and(|m| {
-                let task = self.store.get_scheduled_task(id).ok().flatten();
-                task.is_some_and(|t| {
-                    t.body.status != "cancelled"
-                        && (!m.done || monitors::kept_by(&self.store, &t.body, &m).is_some())
-                })
-            });
-            if !open {
+            let Some(monitor) = monitors::of(&self.store, id) else {
+                continue;
+            };
+            let Some(task) = self.store.get_scheduled_task(id)? else {
+                continue;
+            };
+            let runs_here = monitors::kept_by(&self.store, &task.body, &monitor).is_none();
+            if task.body.status == "cancelled" || (monitor.done && runs_here) {
                 continue;
             }
-            self.store.cancel_scheduled_task(id)?;
+            let (was, _) = self.store.cancel_scheduled_task_from(id)?;
+            if let (Some(daemon), Some(jobs), true) = (&daemon, &jobs, runs_here) {
+                let (redactor, now_ms) = (daemon.redactor(), self.clock.now_ms());
+                let root = Some(self.place.bundle.as_path());
+                monitors::end_cancelled(jobs, &redactor, root, &was, now_ms);
+            }
             self.log.emit(
                 TelemetryEvent::new(
                     "copies",

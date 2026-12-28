@@ -1255,11 +1255,21 @@ impl ArcStore {
 
     /// Cancels and disables a scheduled task by id atomically.
     pub fn cancel_scheduled_task(&self, id: &str) -> Result<ScheduledTask> {
+        self.cancel_scheduled_task_from(id).map(|(_, now)| now)
+    }
+
+    /// Cancels as [`Self::cancel_scheduled_task`] does, and returns the task as it was just before
+    /// too: one that was `active` then can no longer be claimed.
+    pub fn cancel_scheduled_task_from(&self, id: &str) -> Result<(ScheduledTask, ScheduledTask)> {
         self.transaction(|tx| cancel_task(tx, id))
     }
 }
 
-pub(crate) fn cancel_task(tx: &crate::store::Tx<'_>, id: &str) -> Result<ScheduledTask> {
+/// Cancels task `id`, and returns it as it was just before and as it is now.
+pub(crate) fn cancel_task(
+    tx: &crate::store::Tx<'_>,
+    id: &str,
+) -> Result<(ScheduledTask, ScheduledTask)> {
     let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
         return Err(ArcError::NotFound {
             kind: KIND_SCHEDULED_TASKS.into(),
@@ -1272,6 +1282,7 @@ pub(crate) fn cancel_task(tx: &crate::store::Tx<'_>, id: &str) -> Result<Schedul
             id: id.into(),
             detail: e.to_string(),
         })?;
+    let was = task.clone();
     task.enabled = false;
     task.status = "cancelled".into();
     task.next_run_ms = None;
@@ -1284,7 +1295,7 @@ pub(crate) fn cancel_task(tx: &crate::store::Tx<'_>, id: &str) -> Result<Schedul
         &serde_json::to_value(&task)?,
     )?;
     tx.note_scheduled_end(id)?;
-    Ok(task)
+    Ok((was, task))
 }
 
 impl ArcStore {
