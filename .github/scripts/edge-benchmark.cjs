@@ -587,7 +587,7 @@ async function idleReadings(count, take) {
 
 /**
  * The idle figures from one build's readings. A process that had exited would make its reading the lowest, and one that
- * is only sometimes there would be left out, so on Linux, where these are compared, either one fails the run.
+ * is only sometimes there would be left out, so either one fails the run.
  */
 function idleMemory(name, readings, platform) {
   const linux = platform === "linux"
@@ -598,7 +598,7 @@ function idleMemory(name, readings, platform) {
     return { processes, rssKb, pssKb, anonKb }
   })
   const counts = idleTakes.map((take) => take.processes)
-  if (linux && new Set(counts).size > 1) throw new Error(`the idle readings of ${name} found different numbers of processes: ${counts.join(", ")}`)
+  if (new Set(counts).size > 1) throw new Error(`the idle readings of ${name} found different numbers of processes: ${counts.join(", ")}`)
   return {
     idleTakes,
     processes: counts[0],
