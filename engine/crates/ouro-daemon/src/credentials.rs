@@ -352,6 +352,49 @@ fn a_retry_takes_no_older_copy_from_the_vault_while_the_keychain_cannot_be_read(
 #[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
+fn a_retry_reads_an_api_key_from_the_vault_and_writes_nothing() {
+    struct ReadOnly(bool);
+    impl KeychainBackend for ReadOnly {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            assert!(self.0, "a keychain that keeps no providers isn't read");
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            panic!("a retry is read-only")
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn backend_name(&self) -> &'static str {
+            "read-only"
+        }
+        fn stores_providers(&self) -> bool {
+            self.0
+        }
+    }
+    for stores_providers in [true, false] {
+        let held = Arc::new(Mutex::new("sk-synthetic-old"));
+        let vault = Arc::clone(&held);
+        let credentials = CredentialManager::new("test", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(ReadOnly(stores_providers)))
+            .with_provider_vault(Arc::new(move |name| {
+                assert_eq!(name, "anthropic");
+                Ok(Some(vault.lock().unwrap().to_string().into()))
+            }));
+        let retry = || {
+            credentials
+                .read_for_retry("anthropic", crate::providers::LOOK_AGAIN)
+                .unwrap()
+        };
+        assert_eq!(retry().secret.as_str(), "sk-synthetic-old");
+        *held.lock().unwrap() = "sk-synthetic-new";
+        assert_eq!(retry().secret.as_str(), "sk-synthetic-new");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
 fn a_working_sign_in_beside_the_refused_one_is_kept() {
     let keychain = Arc::new(MemoryKeychain::new());
     let name = "github-copilot";
@@ -1708,18 +1751,22 @@ impl CredentialManager {
             self.cache_secret(provider, &secret, None);
             return Ok(CredentialSource::Vault);
         }
-        if !replace
-            && ouro_vault::takes_api_key(provider)
-            && let Ok(Some(here)) = self
+        if !replace && ouro_vault::takes_api_key(provider) {
+            let here = self
                 .keychain
                 .get(&self.service_name(), &Self::item_path(provider))
-                .map(|here| here.map(Zeroizing::new))
-            && !here.trim().is_empty()
-            && here.trim() != secret.trim()
-        {
-            return Err(CredentialError::Differs {
-                provider: provider.into(),
-            });
+                .map_err(|detail| CredentialError::Backend {
+                    backend: self.keychain.backend_name(),
+                    detail: format!(
+                        "the key kept here can't be compared with the vault's (`--replace` takes the vault's without comparing): {detail}"
+                    ),
+                })?
+                .map(Zeroizing::new);
+            if here.is_some_and(|here| !here.trim().is_empty() && here.trim() != secret.trim()) {
+                return Err(CredentialError::Differs {
+                    provider: provider.into(),
+                });
+            }
         }
         let secret = self.with_kept_integration(provider, secret);
         self.store(provider, &secret).or_else(|refused| {
