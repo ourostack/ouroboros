@@ -64,6 +64,7 @@ import { defaultIsProcessAlive } from "./startup-tui"
 import { portableGitAsset } from "./portable-git"
 import { readDaemonTombstone } from "./daemon-tombstone"
 import { isV2Bundle, listChoosableAgents } from "./v2-daemon"
+import { askForProvider, ouroHere, V2_PROVIDERS } from "./hatch-prompts"
 
 // ── Default implementations ──
 
@@ -653,9 +654,6 @@ export function defaultListDiscoveredAgents(): string[] {
 // ── Serpent guide (interactive hatch) ──
 
 /* v8 ignore start -- integration: interactive terminal specialist session @preserve */
-/** The providers both the guide's own chat and ouro-v2 can use. The guide can't chat with OpenAI on an API key, and ouro-v2 takes nothing else. */
-const GUIDE_PROVIDERS_FOR_V2: AgentProvider[] = ["anthropic", "minimax", "github-copilot"]
-
 export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string | null> {
   const { runCliSession } = await import("../../senses/cli")
   const { setAgentName, setAgentConfigOverride } = await import("../identity")
@@ -670,14 +668,14 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
     return answer.trim()
   }
 
-  const offered: AgentProvider[] = forV2 ? GUIDE_PROVIDERS_FOR_V2 : ["anthropic", "azure", "minimax", "openai-codex", "github-copilot"]
+  const offered: AgentProvider[] = forV2 ? V2_PROVIDERS : ["anthropic", "azure", "minimax", "openai-codex", "github-copilot"]
   const canUse = (cred: DiscoveredCredential): boolean => !forV2
     || (offered.includes(cred.provider) && (cred.provider === "github-copilot" || (typeof cred.credentials.apiKey === "string" && !cred.credentials.apiKey.startsWith("sk-ant-oat"))))
   const collectCredentials = async (provider: AgentProvider): Promise<HatchCredentialsInput> => {
-    if (forV2 && provider === "anthropic") {
+    if (forV2 && (provider === "anthropic" || provider === "openai-codex")) {
       // An open readline would echo what is typed into the hidden prompt.
       coldRl.close()
-      const apiKey = await defaultPromptSecret("Anthropic API key: ")
+      const apiKey = await defaultPromptSecret(provider === "anthropic" ? "Anthropic API key: " : "OpenAI API key, from platform.openai.com (a ChatGPT plan doesn't include one): ")
       coldRl = openColdRl()
       if (!apiKey.startsWith("sk-ant-oat")) return { apiKey }
       process.stdout.write("that is a Claude sign-in token, which works only for agents on v1. use an API key from console.anthropic.com.\n")
@@ -685,6 +683,8 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
     }
     return collectRuntimeAuthCredentials({ agentName: "SerpentGuide", provider, promptInput: coldPrompt }, {})
   }
+
+  const say = (text: string): void => { process.stdout.write(`${text}\n`) }
 
   let providerRaw: AgentProvider
   let credentials: HatchCredentialsInput = {}
@@ -759,9 +759,8 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
           credentials = credentialOptions[idx].credentials
           providerConfig = credentialOptions[idx].providerConfig
         } else {
-          const pRaw = await coldPrompt(`provider (${offered.join("/")}): `)
-          if (!isAgentProvider(pRaw) || (forV2 && !offered.includes(pRaw))) {
-            process.stdout.write("unknown provider. run `ouro hatch` to try again.\n")
+          const pRaw = await askForProvider(coldPrompt, say, offered)
+          if (!pRaw) {
             coldRl.close()
             return null
           }
@@ -771,9 +770,8 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
         }
       } else {
         process.stdout.write("i need an API key to power our conversation.\n\n")
-        const pRaw = await coldPrompt(`provider (${offered.join("/")}): `)
-        if (!isAgentProvider(pRaw) || (forV2 && !offered.includes(pRaw))) {
-          process.stdout.write("unknown provider. run `ouro hatch` to try again.\n")
+        const pRaw = await askForProvider(coldPrompt, say, offered)
+        if (!pRaw) {
           coldRl.close()
           return null
         }
@@ -900,7 +898,7 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
     }
 
     if (lastAdoptionError) {
-      process.stdout.write(`\nhatch didn't finish: ${lastAdoptionError}\nfix that, then run \`ouro hatch\` again.\n`)
+      process.stdout.write(`\nhatch didn't finish: ${lastAdoptionError}\nfix that, then run \`${ouroHere()} hatch\` again.\n`)
     }
     return null
   } catch (err) {

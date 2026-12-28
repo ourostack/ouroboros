@@ -115,6 +115,24 @@ describe("createOpenAICodexProviderRuntime", () => {
     config.resetConfigCache()
   })
 
+  it("uses OpenAI's own API with an API key, without the summaries an unverified organization is refused", async () => {
+    mockStreamResponsesApi.mockResolvedValue({ content: "hi", toolCalls: [], outputItems: [] })
+    const { createOpenAICodexProviderRuntime } = await import("../../../heart/providers/openai-codex")
+    const runtime = createOpenAICodexProviderRuntime("gpt-5.4", { oauthAccessToken: "", apiKey: " sk-made-up " })
+
+    await runtime.streamTurn({ messages: [], activeTools: [], callbacks: createCallbacks() } as any)
+
+    expect(mockOpenAICtor).toHaveBeenCalledWith({ apiKey: "sk-made-up", baseURL: "https://api.openai.com/v1", maxRetries: 0 })
+    expect(mockStreamResponsesApi.mock.calls[0]![1]).toMatchObject({ model: "gpt-5.4", reasoning: { effort: "medium" } })
+    expect(mockStreamResponsesApi.mock.calls[0]![1].reasoning).not.toHaveProperty("summary")
+  })
+
+  it("keeps using a ChatGPT sign-in when there is an API key beside it", async () => {
+    const { createOpenAICodexProviderRuntime } = await import("../../../heart/providers/openai-codex")
+    createOpenAICodexProviderRuntime("gpt-5.4", { oauthAccessToken: buildToken("acct"), apiKey: "sk-made-up" })
+    expect(mockOpenAICtor).toHaveBeenCalledWith(expect.objectContaining({ baseURL: "https://chatgpt.com/backend-api/codex" }))
+  })
+
   it("ping uses the Codex streaming Responses payload instead of a bare responses.create request", async () => {
     await setupConfig()
     mockStreamResponsesApi.mockResolvedValue({ content: "pong", toolCalls: [], outputItems: [] })
