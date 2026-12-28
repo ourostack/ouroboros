@@ -175,9 +175,8 @@ fn to_say<'a>(
     let (mut red, _) = news(results, &BTreeMap::new());
     red.retain(|(k, _, l)| {
         // Checking the affected sign-ins can't change what happened at boot.
-        let once = l.area == HABITS
-            || l.ends_ms.is_some()
-            || l.problem.as_deref().is_some_and(at_login);
+        let once =
+            l.area == HABITS || l.ends_ms.is_some() || l.problem.as_deref().is_some_and(at_login);
         at.get(k)
             .is_none_or(|&at| !once && actionable(l) && peers::say_again(at, now))
     });
@@ -942,6 +941,38 @@ mod tests {
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         assert_eq!(runs.sent.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_replaced_keychain_and_a_sign_in_that_ends_are_each_told_and_cleared_alone() {
+        let runs = runs();
+        runs.probe.set(true);
+        let look = |lines: Vec<Line>| {
+            let all = vec![(member("slugger"), lines)];
+            let answer = runs.run(None, &all, &all);
+            (answer["new_red"].clone(), answer["cleared"].clone())
+        };
+        let ends = now_ms() + 6 * 24 * 60 * 60_000;
+        let lanes_and_end = || ending(ends).remove(0).1;
+        let login = |ok: bool| {
+            let mut login = line("custody", ok, "the login keychain at the last restart");
+            login.problem = Some(match ok {
+                true => LOGIN_AT_BOOT.into(),
+                false => format!("{LOGIN_AT_BOOT} 1"),
+            });
+            login
+        };
+        let mut both = lanes_and_end();
+        both.push(login(false));
+        assert_eq!(look(both.clone()), (json!(2), json!(0)));
+        age(&runs, 2 * peers::SAY_AGAIN.as_millis() as u64);
+        assert_eq!(look(both), (json!(0), json!(0)));
+        // The sign-in was replaced, and nothing says what the login did.
+        assert_eq!(look(vec![line("lanes", true, "ok")]), (json!(0), json!(1)));
+        // The login kept its keychain, and the next sign-in ends too.
+        let mut kept = lanes_and_end();
+        kept.push(login(true));
+        assert_eq!(look(kept), (json!(1), json!(1)));
     }
 
     #[test]
