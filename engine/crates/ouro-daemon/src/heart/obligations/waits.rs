@@ -26,7 +26,7 @@ const WAIT: &str = r"(?:(?:https://github\.com/[\w-]+/[\w.-]+/(?:pull|issues)/\d
 static SAYS: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwait(?:s|ing) for\b"));
 /// What comes before `waits for` when it isn't waiting.
 static NOT: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?i)(?:\b(?:no longer|not|never|stopped|was|were|been|done|finished)|n['’]t)\s+$")
+    pattern(r"(?i)(?:\b(?:no longer|not|never|stopped|was|were|had been|done|finished)|n['’]t)\s+$")
 });
 /// The whole clause, so that `waits for a/b#12's tests` stays in words.
 static WAITS: LazyLock<Regex> = LazyLock::new(|| {
@@ -40,6 +40,7 @@ static PARTS: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)^(?:https://github\.com/)?(?P<repo>[\w-]+/[\w.-]+?)(?:(?:#|/pull/|/issues/)(?P<n>\d+)|@(?P<sha>[0-9a-f]+))(?: to (?:be )?(?P<what>\w+)(?: in (?P<tag>\S+))?)?$",
     )
 });
+static DAY: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\d{4}-\d\d-\d\d$"));
 /// What a release's tag starts with, before its version.
 static LINE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:(.*?)\d+\.\d|(.*?)\d+$)"));
 
@@ -112,8 +113,19 @@ fn waits(evidence: &str) -> Says {
         let Some(clause) = WAITS.captures(&evidence[at..]) else {
             return Says::Words;
         };
-        for wait in EACH.find_iter(&clause["all"]) {
-            let Some(wait) = Wait::parse(wait.as_str()) else {
+        // `a/b#1 and a/b#2 to merge` waits for both to merge.
+        let mut ending = "";
+        let each: Vec<&str> = EACH.find_iter(&clause["all"]).map(|m| m.as_str()).collect();
+        for wait in each.into_iter().rev() {
+            let whole = match wait.find(' ') {
+                Some(at) => {
+                    ending = &wait[at..];
+                    wait.to_string()
+                }
+                None if DAY.is_match(wait) => wait.to_string(),
+                None => format!("{wait}{ending}"),
+            };
+            let Some(wait) = Wait::parse(&whole) else {
                 return Says::Words;
             };
             these.insert(wait);
@@ -634,6 +646,22 @@ mod tests {
                 "waits for a/tool#3, a/tool#1 and 2026-12-28",
                 left("a/tool#1 to close, 2026-12-28"),
             ),
+            // One ending at the end is for all of them: #6 has merged but isn't released.
+            (
+                "waits for a/tool#6 and a/tool#2 to be released in v*",
+                left("a/tool#6 to be released in v*"),
+            ),
+            (
+                "waits for a/tool#5, 2026-12-27, a/tool#2 to merge",
+                unknown(
+                    "a/tool#5 to merge, which can't be checked: it closed without merging; look \
+                     for what replaced it",
+                ),
+            ),
+            (
+                "waits for a/tool#2 to merge and a/tool#3",
+                over("a/tool#3 closed 10h ago, a/tool#2 merged 2d ago"),
+            ),
             (
                 "waits for a/tool#7 to be released",
                 unknown(
@@ -654,7 +682,9 @@ mod tests {
                 Some(RowWait::Words),
             ),
             ("waits for a/tool@abcdef1", Some(RowWait::Words)),
+            ("has been waiting for a/tool#1", left("a/tool#1 to close")),
             // Nothing here is waiting.
+            ("had been waiting for a/tool#3", None),
             ("no longer waits for a/tool#3", None),
             ("isn't waiting for a/tool#3", None),
             ("a/tool#3 merged on 2026-12-20", None),
