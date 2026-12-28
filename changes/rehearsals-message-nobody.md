@@ -1,2 +1,2 @@
-- A release test's turn can no longer message a real person or agent, by any tool. The agent is told nothing was sent and answers as it would for its owner.
+- A release test's turn can no longer message a real person or agent with his message, mail, app-session or coding tools, or through the `ouro` and `shepherd` commands. The agent is told nothing was sent and answers as it would for its owner.
 - When the agent writes down a rule somebody asked for, it names who said it, so a guest's wish no longer turns into its owner's.
