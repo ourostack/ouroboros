@@ -743,6 +743,9 @@ mod tests {
         let quoted = "[message m1, replying to you: \"Lunch?\" (message a1)]\nBlue, ";
         assert_eq!(owed(&mut req, &format!("{quoted}when is it?")), 1);
         assert_eq!(owed(&mut req, &format!("{quoted}sounds good")), 0);
+        let thread = "[message m2, replying to a thread. Its newest message, 2 h earlier, from you: \"Lunch?\" (message a2). Its first, from them: \"Hungry?\" (message m1)]\nBlue, ";
+        assert_eq!(owed(&mut req, &format!("{thread}when is it?")), 1);
+        assert_eq!(owed(&mut req, &format!("{thread}sounds good")), 0);
     }
 
     #[test]
