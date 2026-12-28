@@ -1505,11 +1505,14 @@ impl DaemonTools {
                     message_id: Some(tap.target.clone()),
                     in_reply_to: None,
                 };
-                let result = if keep_back && host.takes_reactions(sense) {
-                    Err(TAPBACK_UNCONFIRMED.into())
-                } else {
+                let action = tap.action(&dispatch);
+                let result = if !keep_back {
                     // One the chat can't take is refused before anything goes out.
-                    host.react_to_message(&on, tap.name, &tap.action(&dispatch))
+                    host.react_to_message(&on, tap.name, &action)
+                } else if host.refuses_reaction(&on, tap.name, &action) {
+                    Err(NO_REACTIONS.into())
+                } else {
+                    Err(TAPBACK_UNCONFIRMED.into())
                 };
                 if !message && let Err(why) = &result {
                     return Err(format!("Tapback to {}: {why}", tap.target));

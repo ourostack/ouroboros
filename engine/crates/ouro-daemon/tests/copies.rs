@@ -3766,6 +3766,15 @@ fn a_receipt_for_one_chat_never_confirms_another_on_either_copy() {
 }
 
 fn tapback_from(copy: &Copy, input: &Value) -> JoinHandle<ouro_core::ToolOutcome> {
+    tapback_under(copy, input, "same-turn-action")
+}
+
+/// A call whose `action_key` is its own id is one made for another machine.
+fn tapback_under(
+    copy: &Copy,
+    input: &Value,
+    action_key: &str,
+) -> JoinHandle<ouro_core::ToolOutcome> {
     use ouro_core::{ToolCall, ToolExecutor};
     let tools =
         ouro_daemon::DaemonTools::new(copy.daemon.bundle().root().into(), copy.daemon.clock())
@@ -3773,7 +3782,7 @@ fn tapback_from(copy: &Copy, input: &Value) -> JoinHandle<ouro_core::ToolOutcome
             .with_store(Arc::new(copy.store.clone()))
             .with_copies(Arc::new(std::sync::OnceLock::from(copy.copies.clone())));
     let mut ctx = ouro_mind::testing::tool_context();
-    ctx.action_key = Some("same-turn-action".into());
+    ctx.action_key = Some(action_key.into());
     let call = ToolCall {
         id: "call_0".into(),
         name: "send_message".into(),
@@ -4100,6 +4109,40 @@ fn a_takeover_says_when_the_chat_takes_no_tapbacks() {
         assert_eq!(out.text.contains("does not support reactions"), !reactions);
         assert_eq!(out.text.contains("unconfirmed"), reactions);
         assert!(sent.lock().unwrap().is_empty());
+    }
+}
+
+/// A tapback another machine may have made stays unknown when the sense goes away before this one
+/// gets to it. Only a connected sense can say that its chat takes none.
+#[test]
+fn a_tapback_kept_back_stays_unconfirmed_when_its_sense_goes_away() {
+    let w = World::new();
+    let copy = w.start("mini");
+    let input = json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo","keep_tapback_back":true});
+    let kept_back = || {
+        let out = tapback_under(&copy, &input, "call_0").join().unwrap();
+        assert!(out.is_error, "{}", out.content);
+        out.content
+    };
+    let teams = w.teams_on(&copy);
+    let said = kept_back();
+    assert!(said.contains("unconfirmed"), "{said}");
+    teams.sense.shutdown();
+    until_teams_is_gone(&copy);
+    let said = kept_back();
+    assert!(said.contains("unconfirmed"), "{said}");
+    assert_eq!(sent_by(&teams), 0);
+
+    let phone = Phone {
+        sent: Arc::default(),
+        chat: w.chat.clone(),
+        clock: w.clock.clone(),
+        unconfirmed: false,
+    };
+    let _takes_none = w.connect_as("teams", &copy, Capabilities::default(), Arc::new(phone));
+    for _ in 0..2 {
+        let said = kept_back();
+        assert!(said.contains("does not support reactions"), "{said}");
     }
 }
 

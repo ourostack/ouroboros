@@ -666,7 +666,7 @@ fn silent(said: &[Message]) -> bool {
     let nothing = |t: &str| t.trim().is_empty() || ouro_core::is_silent_reply(t);
     let answered = |m: &Message| {
         m.tool_uses().iter().any(|(_, name, input)| match *name {
-            "send_message" => true,
+            "send_message" => ouro_core::waiting::sends_message(input),
             "rest" => !nothing(input["reason"].as_str().unwrap_or_default()),
             _ => false,
         })
@@ -1138,6 +1138,24 @@ mod tests {
     use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn a_reaction_alone_does_not_count_as_an_answer() {
+        let ends_silent = |input: serde_json::Value| {
+            let said: Vec<Message> = serde_json::from_value(json!([
+                {"role": "user", "content": [{"type": "text", "text": "Is it done?"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call_0", "name": "send_message", "input": input}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "NO_REPLY"}]},
+            ]))
+            .unwrap();
+            silent(&said)
+        };
+        assert!(ends_silent(json!({"react": "heart", "react_to": "photo"})));
+        assert!(!ends_silent(
+            json!({"react": "heart", "react_to": "photo", "text": "Done."})
+        ));
+    }
 
     #[test]
     fn reporting_a_problem_says_who_accepted_and_the_board_agrees() {

@@ -1148,13 +1148,6 @@ impl Host {
         open.map(|(chat, _)| chat.clone()).collect()
     }
 
-    /// Whether the sense is connected and can put a reaction on a message.
-    pub fn takes_reactions(&self, sense_id: &str) -> bool {
-        lock(&self.inner.links)
-            .get(sense_id)
-            .is_some_and(|l| l.is_open() && l.capabilities.reactions)
-    }
-
     /// Whether the connected sense declared `action` at its handshake.
     pub fn offers(&self, sense_id: &str, action: ActionName) -> bool {
         lock(&self.inner.links).get(sense_id).is_some_and(|l| {
@@ -5743,6 +5736,16 @@ impl Host {
     /// Never retry an unconfirmed reaction: some transports toggle it on a second call. One the
     /// sense can't take is journaled as cleared, so a later look knows it never went out.
     pub fn react_to_message(&self, to: &ReplyTo, name: &str, action: &str) -> Result<(), String> {
+        self.reaction(to, name, action, true)
+    }
+
+    /// Whether the connected sense says it can't take this reaction. Never sends it: a sense that
+    /// takes reactions, or isn't connected to ask, gives false.
+    pub fn refuses_reaction(&self, to: &ReplyTo, name: &str, action: &str) -> bool {
+        matches!(self.reaction(to, name, action, false), Err(why) if why == NO_REACTIONS)
+    }
+
+    fn reaction(&self, to: &ReplyTo, name: &str, action: &str, send: bool) -> Result<(), String> {
         let target = to
             .message_id
             .as_deref()
@@ -5750,6 +5753,9 @@ impl Host {
             .ok_or("no message id")?;
         self.check_unprompted(&to.sense)?;
         let link = self.link_for(&to.sense).map_err(|e| e.to_string())?;
+        if !send && link.capabilities.reactions {
+            return Err("kept back".into());
+        }
         let key = format!("reaction:{action}");
         let p = ReactionParams {
             meta: SenseLink::blank_meta(),
