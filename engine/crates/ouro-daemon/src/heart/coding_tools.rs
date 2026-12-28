@@ -12,7 +12,9 @@ use crate::heart::monitors::scanning;
 use ouro_core::CancelToken;
 use ouro_core::redact::SecretRedactor;
 use ouro_hands::JobManager;
+use ouro_hands::jobs::JobError;
 use ouro_mind::bundle::CodingTool;
+use ouro_sandbox::SandboxError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -49,6 +51,16 @@ pub(crate) struct Run {
     pub unheard: Option<String>,
     /// Its job is over and `stop` has still to run. The scan runs it if a restart got in between.
     pub to_stop: bool,
+    /// `start` was cut off, so it may run under a name nobody knows.
+    pub cut_off: bool,
+    /// Until when a `start` or `say` that hasn't come back may still be at work, since it can
+    /// outlive the daemon; 0 once it has.
+    pub busy_until_ms: u64,
+}
+
+/// See [`Run::busy_until_ms`]. Twice what a command gets, so it is surely over by then.
+pub(crate) fn busy_until(now_ms: u64) -> u64 {
+    now_ms + 2 * ouro_sandbox::Limits::default().timeout_ms
 }
 
 /// One of the four commands, with the text it gets.
@@ -112,15 +124,20 @@ impl Tools {
         let out = self
             .jobs
             .run_as_owner(command, &run.cwd, &session, env, cancel)
-            .map_err(|e| no(failed(e.to_string())))?;
+            .map_err(|e| Failed {
+                cut_off: matches!(e, JobError::Sandbox(SandboxError::Cleanup(_))),
+                why: failed(e.to_string()),
+            })?;
         if out.exit_code == Some(0) && !out.timed_out && !out.cancelled {
             return Ok(out.stdout);
         }
+        // A shell gives 128 plus the signal for what a signal ended.
+        let killed = out.exit_code.is_none_or(|code| (129..=192).contains(&code));
         let how = match out.exit_code {
             _ if out.timed_out => "it ran out of time".to_string(),
             _ if out.cancelled => "it was cancelled".into(),
-            Some(code) => format!("exit {code}"),
-            None => "it was killed".into(),
+            Some(code) if !killed => format!("exit {code}"),
+            _ => "it was killed".into(),
         };
         let said = [out.stderr.trim(), out.stdout.trim()];
         let said = said.into_iter().find(|s| !s.is_empty());
@@ -130,7 +147,7 @@ impl Tools {
         });
         Err(Failed {
             why,
-            cut_off: out.timed_out || out.cancelled || out.exit_code.is_none(),
+            cut_off: out.timed_out || out.cancelled || killed,
         })
     }
 
@@ -294,7 +311,7 @@ pub(crate) fn look(
                 let stopped = tools.run(&id, &run, Do::Stop, &cancel);
                 let _scanning = scanning();
                 match stopped {
-                    Ok(_) => hand_off::stopped(store, &id).map(|()| false),
+                    Ok(_) => hand_off::stopped(store, &id, now_ms),
                     Err(_) => Ok(true),
                 }
             } else {

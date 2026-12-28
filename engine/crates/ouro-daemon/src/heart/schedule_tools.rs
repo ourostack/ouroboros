@@ -891,7 +891,15 @@ impl ScheduleTools {
         drop(scanning);
         // Only now, or its end would be told as news.
         let tools = self.coding_tools();
-        job = hand_off::stop(&self.store, &held, id, tools.as_ref(), cancel).or(job);
+        job = hand_off::stop(
+            &self.store,
+            &held,
+            self.clock.now_ms(),
+            id,
+            tools.as_ref(),
+            cancel,
+        )
+        .or(job);
         if let Some(hook) = &self.on_arc_write {
             hook();
         }

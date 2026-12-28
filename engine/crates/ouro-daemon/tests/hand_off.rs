@@ -1143,6 +1143,30 @@ fn a_job_cancelled_while_it_is_told_more_is_stopped_after_that() {
 
 #[cfg(unix)]
 #[test]
+fn a_coding_tool_is_told_one_thing_at_a_time() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.shows(&id, &json!({"state": "working"}));
+    kit.set(
+        "say",
+        r#"touch telling; until [ -e go ]; do sleep 0.05; done; echo "$OURO_TEXT" >> "$OURO_JOB.said""#,
+    );
+    let more = |words: &str| json!({"id": id, "say": words});
+    std::thread::scope(|threads| {
+        let first = threads.spawn(|| kit.w.say(&id, "Add tram C"));
+        while !kit.folder.path().join("telling").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more("And D"));
+        std::fs::write(kit.folder.path().join("go"), "").unwrap();
+        assert!(is_error && text.contains("something else"), "{text}");
+        first.join().unwrap();
+    });
+    assert_eq!(kit.read(&id, "said"), "Add tram C\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_coding_tool_that_keeps_showing_its_old_reply_goes_quiet() {
     let kit = Kit::new();
     let id = kit.w.hand_off(&kit.job()).remove(0);

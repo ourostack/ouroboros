@@ -14,7 +14,9 @@
 //! place of a history.
 
 use crate::TurnRequest;
-use crate::heart::coding_tools::{Do, Failed, Held, Run, State, Status, Tools, hold, is_held};
+use crate::heart::coding_tools::{
+    Do, Failed, Held, Run, State, Status, Tools, busy_until, hold, is_held,
+};
 use crate::heart::monitors::{Scan, turn_that_may_hear};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -121,6 +123,9 @@ impl HandOff {
         if self.news.take().is_some_and(|n| n.kind == Kind::Ended) {
             self.done = true;
             self.ended = None;
+            if let Some(tool) = &mut self.tool {
+                tool.unheard = None;
+            }
         }
     }
 
@@ -412,7 +417,10 @@ fn start(
             // A strand's begin when the scan starts it.
             began_ms: tool.as_ref().map_or(0, |_| now_ms.max(1)),
             moved_ms: tool.as_ref().map_or(0, |_| now_ms),
-            tool: tool.clone(),
+            tool: tool.clone().map(|run| Run {
+                busy_until_ms: busy_until(now_ms),
+                ..run
+            }),
             ..HandOff::default()
         };
         briefs.push(task.prompt.clone());
@@ -421,7 +429,7 @@ fn start(
     }
     let held = tool
         .as_ref()
-        .map(|_| ids.iter().map(|id| hold(id)).collect());
+        .map(|_| ids.iter().map(|id| hold(id)).collect::<Vec<_>>());
     let saved = store.transaction(|tx| {
         for (id, task, record) in &rows {
             tx.put_record(KIND_SCHEDULED_TASKS, id, task)?;
@@ -431,9 +439,9 @@ fn start(
     });
     saved.map_err(|e| e.to_string())?;
     let not_started = match (tool.as_ref(), tools, held) {
-        (Some(run), Some(tools), Some(held)) => {
-            start_tool(store, redactor, tools, run, &held, &ids, &briefs, cancel)?
-        }
+        (Some(run), Some(tools), Some(held)) => start_tool(
+            store, redactor, now_ms, tools, run, &held, &ids, &briefs, cancel,
+        )?,
         _ => Vec::new(),
     };
     let back = match &answer_to {
@@ -459,6 +467,7 @@ fn start(
 fn start_tool(
     store: &ArcStore,
     redactor: &SecretRedactor,
+    now_ms: u64,
     tools: &Tools,
     run: &Run,
     _held: &[Held],
@@ -485,9 +494,14 @@ fn start_tool(
     let none = started.iter().all(Result::is_err);
     let mut goes_on = false;
     let mut why = Vec::new();
+    let mut to_stop = Vec::new();
+    // All are saved before any is stopped, which may take minutes.
     for (id, started) in ids.iter().zip(started) {
-        let to_stop = update(store, id, |job, task| {
+        let stop = update(store, id, |job, task| {
             let cancelled = task.status == "cancelled";
+            if let Some(tool) = &mut job.tool {
+                tool.busy_until_ms = 0;
+            }
             match started {
                 Ok(printed) => {
                     let first = printed.lines().map(str::trim).find(|l| !l.is_empty());
@@ -506,7 +520,7 @@ fn start_tool(
                         e.push_str(&maybe_runs(run));
                     }
                     if let Some(tool) = &mut job.tool {
-                        tool.to_stop = failed.cut_off;
+                        (tool.to_stop, tool.cut_off) = (failed.cut_off, failed.cut_off);
                     }
                     why.push(format!("`{id}`: {e}"));
                     if none || cancelled {
@@ -520,12 +534,13 @@ fn start_tool(
             }
             Ok(job.tool.clone().filter(|tool| tool.to_stop))
         })?;
-        if let Some(run) = to_stop {
-            let how = run_stop(store, tools, id, &run, &CancelToken::new());
-            // `stop` may not know one without a name, so what it says of that settles nothing.
-            if let Some(last) = why.last_mut().filter(|_| run.handle.is_some()) {
-                last.push_str(&format!(", and {how}"));
-            }
+        to_stop.extend(stop.map(|run| (id, run, why.len() - 1)));
+    }
+    for (id, run, at) in to_stop {
+        let how = run_stop(store, now_ms, tools, id, &run, &CancelToken::new());
+        // What it says of one that was cut off is in `maybe_runs` already.
+        if !run.cut_off {
+            why[at].push_str(&format!(", and {how}"));
         }
     }
     if none {
@@ -539,8 +554,23 @@ fn start_tool(
 
 /// Runs `stop` for a job that is over and says how that went, after "it". One that was cut off is
 /// run again by the scan.
-fn run_stop(arc: &ArcStore, tools: &Tools, id: &str, run: &Run, cancel: &CancelToken) -> String {
+fn run_stop(
+    arc: &ArcStore,
+    now_ms: u64,
+    tools: &Tools,
+    id: &str,
+    run: &Run,
+    cancel: &CancelToken,
+) -> String {
     let (settled, how) = match tools.run(id, run, Do::Stop, cancel) {
+        Ok(_) if run.cut_off => (
+            true,
+            format!(
+                "may still be running: its `start` was cut off, so `stop` could only go by the \
+                 job's id. Check with `{}` itself",
+                run.name
+            ),
+        ),
         Ok(_) => (true, "is stopped".to_string()),
         Err(e) if e.cut_off => (
             false,
@@ -559,18 +589,20 @@ fn run_stop(arc: &ArcStore, tools: &Tools, id: &str, run: &Run, cancel: &CancelT
     };
     // Unsaved, `stop` runs once more, which does no harm.
     if settled {
-        let _ = stopped(arc, id);
+        let _ = stopped(arc, id, now_ms);
     }
     how
 }
 
-/// `stop` of job `id` has run, and isn't to run again.
-pub(crate) fn stopped(arc: &ArcStore, id: &str) -> Result<(), String> {
+/// `stop` of job `id` has run. Says whether it is to run again, because a `start` or `say` from
+/// before that may still set the tool going.
+pub(crate) fn stopped(arc: &ArcStore, id: &str, now_ms: u64) -> Result<bool, String> {
     update(arc, id, |job, _| {
-        if let Some(tool) = &mut job.tool {
-            tool.to_stop = false;
-        }
-        Ok(())
+        let Some(tool) = &mut job.tool else {
+            return Ok(false);
+        };
+        tool.to_stop &= tool.busy_until_ms > now_ms;
+        Ok(tool.to_stop)
     })
 }
 
@@ -591,9 +623,9 @@ fn end(job: &mut HandOff, task: &mut ScheduledTask, stopped: Option<String>, tex
     task.enabled = false;
 }
 
-/// `text`, after a result that nobody may have heard yet.
-fn after_unheard(job: &mut HandOff, text: String) -> String {
-    match job.tool.as_mut().and_then(|tool| tool.unheard.take()) {
+/// `text` with a result that nobody may have heard yet, kept until they are told.
+fn with_unheard(job: &HandOff, text: String) -> String {
+    match job.tool.as_ref().and_then(|tool| tool.unheard.as_ref()) {
         Some(before) => format!("{text}\n\nBefore it was told more: {before}"),
         None => text,
     }
@@ -643,14 +675,14 @@ pub(crate) fn looked(
                 match status.state {
                     State::Asking | State::Stopped if known => {}
                     State::Asking => {
-                        let asks = after_unheard(job, format!("It asks: {}", status.text));
+                        let asks = with_unheard(job, format!("It asks: {}", status.text));
                         job.tell(Kind::Asks, asks);
                         job.question = Some(status.text);
                     }
                     // What it asked was answered where it works, and its silence is over.
                     State::Working => (job.question, job.news) = (None, None),
                     State::Stopped => {
-                        let text = after_unheard(job, status.text);
+                        let text = with_unheard(job, status.text);
                         end(job, task, status.why, text);
                         return Ok(false);
                     }
@@ -669,12 +701,10 @@ pub(crate) fn looked(
                 last => format!(" The last thing it showed:\n{last}"),
             };
             let minutes = still_ms / 60_000;
-            job.tell(
-                Kind::Quiet,
-                format!(
-                    "It has gone quiet: it shows nothing new for {minutes} minutes. {why}{wrote}"
-                ),
+            let quiet = format!(
+                "It has gone quiet: it shows nothing new for {minutes} minutes. {why}{wrote}"
             );
+            job.tell(Kind::Quiet, with_unheard(job, quiet));
         }
         Ok(true)
     })
@@ -688,7 +718,7 @@ pub(crate) fn cancelled(arc: &ArcStore, id: &str) -> Result<(), String> {
     }
     update(arc, id, |job, task| {
         if let Some(tool) = &mut job.tool {
-            tool.to_stop |= tool.handle.is_some() || task.status == TASK_WATCHING;
+            tool.to_stop |= tool.handle.is_some() || tool.cut_off || task.status == TASK_WATCHING;
         }
         (task.status, task.enabled) = ("cancelled".into(), false);
         Ok(())
@@ -700,6 +730,7 @@ pub(crate) fn cancelled(arc: &ArcStore, id: &str) -> Result<(), String> {
 pub(crate) fn stop(
     arc: &ArcStore,
     held: &Held,
+    now_ms: u64,
     id: &str,
     tools: Option<&Tools>,
     cancel: &CancelToken,
@@ -710,7 +741,7 @@ pub(crate) fn stop(
         _ if run.handle.is_none() && held.was_held => {
             "was still starting, and is stopped as soon as it has".into()
         }
-        Some(tools) => run_stop(arc, tools, id, &run, cancel),
+        Some(tools) => run_stop(arc, now_ms, tools, id, &run, cancel),
         None => "may still be running: it can't be reached from here".into(),
     })
 }
@@ -762,7 +793,13 @@ fn say(
         }
     })?;
     let (tool, news_n) = tool.unzip();
-    let _held = tool.as_ref().map(|_| hold(id));
+    let held = tool.as_ref().map(|_| hold(id));
+    if held.as_ref().is_some_and(|held| held.was_held) {
+        return Err(format!(
+            "Not told: job `{id}` is being told something else, or stopped, right now. Say it once \
+             that is over."
+        ));
+    }
     if let Some(run) = &tool {
         let tools = tools.ok_or("its coding tool can't be reached from here")?;
         // What it has shown by now isn't its reply to this.
@@ -803,10 +840,12 @@ fn say(
             // Saved before it is told, so a restart in between can't leave it working unseen.
             tool.told += 1;
             result = result.or(job.ended.as_ref().map(how_it_ended));
-            let before = [result, tool.unheard.take()];
-            let before: Vec<String> = before.into_iter().flatten().collect();
-            result = (!before.is_empty()).then(|| before.join("\n\n"));
+            result = match (result, tool.unheard.take()) {
+                (Some(new), Some(old)) if !new.contains(&old) => Some(format!("{new}\n\n{old}")),
+                (new, old) => new.or(old),
+            };
             tool.unheard = result.clone();
+            tool.busy_until_ms = busy_until(now_ms);
             (job.moved_ms, job.quiet, job.ended) = (now_ms, false, None);
             (task.status, task.enabled) = (TASK_WATCHING.into(), true);
         } else {
@@ -834,23 +873,23 @@ fn say(
             if kept {
                 (*job, *task) = was;
             } else if let Some(tool) = &mut job.tool {
-                tool.unheard = None;
+                (tool.unheard, tool.busy_until_ms) = (None, 0);
                 tool.to_stop |= task.status == "cancelled" && !clear;
             }
             Ok((task.status == "cancelled", kept))
         })?;
+        let until_now = match result.as_ref().filter(|_| !kept) {
+            Some(result) => format!("\nUntil now: {result}"),
+            None => String::new(),
+        };
         if cancelled && !clear {
-            let how = run_stop(store, tools, id, run, &CancelToken::new());
+            let how = run_stop(store, now_ms, tools, id, run, &CancelToken::new());
             return Err(format!(
-                "Job `{id}` was cancelled while it was told this, and {how}."
+                "Job `{id}` was cancelled while it was told this, and {how}.{until_now}"
             ));
         }
         if let Err(e) = told {
             let why = redactor.redact(&e.why);
-            let until_now = match result.filter(|_| !kept) {
-                Some(result) => format!("\nUntil now: {result}"),
-                None => String::new(),
-            };
             return Err(match e.cut_off {
                 true => format!(
                     "It may have been told or not: {why}. You are woken when it has news. \
@@ -1085,6 +1124,9 @@ pub(crate) fn scan(
             if i != at {
                 rows[i].job.done = true;
                 rows[i].job.ended = None;
+                if let Some(tool) = &mut rows[i].job.tool {
+                    tool.unheard = None;
+                }
             }
         }
         // Together, so no try is told of twice or lost.
@@ -1140,11 +1182,11 @@ fn step(
         if task.status != TASK_WATCHING {
             return Ok(());
         }
-        if run.handle.is_some() {
-            scan.tools.push((row.id.clone(), run.clone()));
+        if is_held(&row.id) || now_ms < run.busy_until_ms {
             return Ok(());
         }
-        if is_held(&row.id) {
+        if run.handle.is_some() {
+            scan.tools.push((row.id.clone(), run.clone()));
             return Ok(());
         }
         let why = format!(
@@ -1153,7 +1195,7 @@ fn step(
             maybe_runs(run)
         );
         if let Some(tool) = &mut job.tool {
-            tool.to_stop = true;
+            (tool.to_stop, tool.cut_off) = (true, true);
         }
         end(job, task, Some(why), String::new());
         let generation = rec.generation;
