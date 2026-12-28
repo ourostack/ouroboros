@@ -19,7 +19,7 @@ two bg ouro-v2 up --foreground --bundle $B2 > ../w/$COPY/up2.log 2>&1 &
 sleep 12; pkill -f t/bb.py; sleep 1; bg python3 t/bb.py 1234 >../w/bb.out 2>&1 & 
 sleep 14; (umask 077; echo right-password > $W2/pw; echo made-up-hook-secret-0123456789abcdef > $W2/hook); mkdir -p $B2/state/senses/imessage-staging
 two bg sense-imessage --sense-socket $B2/state/sense.sock --token-file $B2/state/sense-tokens/imessage.token --listen 127.0.0.1:18799 --server-url $BB --allow-loopback-http --password-file $W2/pw --webhook-secret-file $W2/hook --staging-dir $B2/state/senses/imessage-staging > ../w/$COPY/im2.log 2>&1 & 
-sleep 3; curl -s -X POST "$BB/api/v1/webhook?password=right-password" -H 'Content-Type: application/json' -d '{"url":"http://127.0.0.1:18799/webhook?password=made-up-hook-secret-0123456789abcdef","events":["new-message"]}'; echo
+sleep 3; curl -s -X POST "$BB/api/v1/webhook?password=right-password" -H 'Content-Type: application/json' -d '{"url":"http://127.0.0.1:18799/webhook?secret=made-up-hook-secret-0123456789abcdef","events":["new-message"]}'; echo
 look() { echo "- person's Mac"; T=60 run ouro doctor --agent $A | grep -i ' copies\| imessage\|late\|read_chat\|timed'| cut -c1-700; echo "- agent's Mac"; two run ouro-v2 doctor --bundle $B2 | grep -i ' copies\| imessage\|late\|read_chat\|timed'| cut -c1-900; ps -axo pid,etime,command | grep '[i]msg' | cut -c1-200; git -C $REM for-each-ref --format='%(refname)' | sed 's/[0-9a-f]\{16,\}/…/g' | sort | uniq -c; }
 sleep 60; look; [ "$ONLYFILES" ] || {
 sleep 60; echo "--- two texts leave the person's Mac"; T1=$(python3 t/sent.py MADEUP-L1-$A "made late one"); T2=$(python3 t/sent.py MADEUP-L2-$A "made late two"); T3=$(python3 t/sent.py MADEUP-L3-$A "in time"); echo "sent $T1 $T2 $T3"
