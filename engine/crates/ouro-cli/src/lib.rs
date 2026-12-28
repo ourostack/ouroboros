@@ -5322,7 +5322,7 @@ fn execute_for_bundle(
                     format!(
                         "{} of {} scheduled histories can be shortened: {} bytes in the database and {} bytes in their session files. {} couldn't be read or changed meanwhile, and {} session files still wait for an earlier shortening. Nothing changed.",
                         history.eligible,
-                        history.protected,
+                        history.eligible + history.protected,
                         history.payload_bytes,
                         history.mirror_bytes,
                         history.conflicts,
