@@ -6222,6 +6222,8 @@ fn drive(
                     if spoke_to(w, &calls, &results) {
                         wait.wrote(now);
                         wrote = true;
+                    } else if let Some(at) = deps.cancel.early_word_at() {
+                        wait.last_word_ms = wait.last_word_ms.max(Some(at));
                     }
                     results.extend(w.line(now, wait, wrote).map(ContentBlock::text));
                 }
@@ -6781,6 +6783,14 @@ fn process_calls(
                 }
             }
         } else {
+            // It was written before the turn could know that they had been told as much.
+            if deps.cancel.early_word_at().is_some()
+                && (cfg.waiting.as_ref()).is_some_and(|w| w.may_only_say_so(&calls[i], calls))
+            {
+                results.push(skip(&calls[i], crate::waiting::SAID_EARLY));
+                i += 1;
+                continue;
+            }
             let tool = descriptors.iter().find(|d| d.name == calls[i].name);
             let yielding = tool.filter(|d| {
                 d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()

@@ -71,6 +71,7 @@ pub use jobs::{
     JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, MonitorEnd, MonitorWake,
     NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
+pub use journals::EARLY_WORD;
 pub use journals::{
     ApprovalStop, AttemptOutcome, ForwardedReminder, InboundEvent, InboundOutcome, RecentTurn,
     ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn, SENT_ELSEWHERE,

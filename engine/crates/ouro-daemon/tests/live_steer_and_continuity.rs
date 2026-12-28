@@ -1251,6 +1251,49 @@ fn a_side_turn_is_briefed_at_its_own_trust() {
     }
 }
 
+/// The line someone gets while a slow turn has their message: one small call beside it, with the
+/// chat so far and no tools. One that fails leaves nothing to send.
+#[test]
+fn an_early_word_is_written_beside_a_turn_whose_first_call_is_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Gate::default());
+    let slow = Arc::clone(&gate);
+    let model = Arc::new(ScriptedModel::new(Box::new(move |req, _| {
+        let heard = req.messages.last().map(own_words).unwrap_or_default();
+        if !req.tools.is_empty() {
+            slow.pass();
+            return Ok(says("Copied."));
+        }
+        if heard.contains("and the videos?") {
+            return Err(ouro_core::ModelError::Unavailable("no".into()));
+        }
+        Ok(says(" Copying the photos over now. "))
+    })));
+    let trip = TripTools {
+        gate: Arc::default(),
+        ran: Mutex::default(),
+    };
+    let daemon = Daemon::open(bundle(dir.path()))
+        .unwrap()
+        .with_tools(Box::new(trip));
+    let runner = DaemonTurnRunner::new(Arc::new(daemon), model.clone(), LaneName::Outward);
+    let ask = |text| from_sam(SAM_SESSION, Some("friend-sam"), text);
+    std::thread::scope(|scope| {
+        let busy = scope.spawn(|| runner.run(&ask("copy the photos over"), &mut |_| {}));
+        gate.wait_reached(1);
+        let word = runner.early_word(&ask("copy the photos over"));
+        assert_eq!(word.as_deref(), Some("Copying the photos over now."));
+        let asked = model.requests().pop().unwrap();
+        assert_eq!(asked.effort, Some(ouro_core::Effort::Low));
+        let heard = asked.messages.last().map(own_words).unwrap_or_default();
+        assert!(heard.contains("copy the photos over"), "{heard}");
+        assert!(!asked.system.is_empty());
+        assert_eq!(runner.early_word(&ask("and the videos?")), None);
+        gate.release();
+        assert!(matches!(busy.join().unwrap(), TurnReply::Text(text) if text == "Copied."));
+    });
+}
+
 /// Sam's chat, busy with a lookup when he asks for a booking, which its side turn makes before it
 /// takes `then`. The chat's own turns book whatever they are asked to, unless they are told of a
 /// booking.

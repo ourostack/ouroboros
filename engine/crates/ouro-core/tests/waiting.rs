@@ -9,16 +9,25 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, Wait, Waiting};
+use ouro_core::waiting::{NOT_SENT, SAID_EARLY, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+
+/// An early word to them, or a note from another session, and when.
+#[derive(Clone, Copy)]
+enum Early {
+    Word(u64),
+    Note(u64),
+}
 
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying.
 struct Steps {
     clock: Arc<ManualClock>,
     /// When they send each message that joins the turn, during the step after it.
     heard: Mutex<VecDeque<u64>>,
+    /// What reaches the turn unasked, during the step after it.
+    early: Mutex<Option<Early>>,
     steps: Mutex<VecDeque<(u64, Vec<ModelEvent>)>>,
 }
 
@@ -30,6 +39,17 @@ impl ModelExecutor for Steps {
         let mut heard = self.heard.lock().unwrap();
         while let Some(sent) = heard.pop_front_if(|sent| *sent <= at) {
             turn.steer_said("and this", Vec::new(), sent);
+        }
+        let mut early = self.early.lock().unwrap();
+        match early.take_if(|early| matches!(early, Early::Word(t) | Early::Note(t) if *t <= at)) {
+            Some(Early::Word(sent)) => {
+                let words = "[you sent: Checking the van times.]";
+                turn.early_word(words, Some("send:word:1"), sent);
+            }
+            Some(Early::Note(_)) => {
+                turn.steer_note("the build finished", Some("n1"), false);
+            }
+            None => {}
         }
         Ok(Box::new(events.into_iter().map(Ok)))
     }
@@ -47,6 +67,7 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("rest", "end the turn", json!({})),
         ]
     }
 
@@ -88,10 +109,25 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    run_with(waiting, streaming, steps, heard, None)
+}
+
+/// [`run_hearing`], while `early` reaches the turn.
+fn run_with(
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+    early: Option<Early>,
+) -> (Vec<Message>, Vec<String>) {
+    let rests = steps.iter().flat_map(|(_, events)| events).any(|event| {
+        matches!(event, ModelEvent::Block(ContentBlock::ToolUse { name, .. }) if name == "rest")
+    });
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
         heard: Mutex::new(heard.iter().copied().collect()),
+        early: Mutex::new(early),
         steps: Mutex::new(steps.into()),
     };
     let tools = Tools::default();
@@ -116,6 +152,7 @@ fn run_hearing(
     };
     let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
     cfg.waiting = waiting;
+    cfg.rest_enabled = rests;
     let mut history = Vec::new();
     let out = if streaming {
         run_turn_streaming(
@@ -411,4 +448,74 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
     let handed = handed(&history);
     assert!(handed[1].starts_with("[harness: cut off]"), "{handed:?}");
     assert_eq!(handed[2..], ["is at 4.", NOT_SENT, "NO_REPLY"]);
+}
+
+/// A first call that took minutes wrote "on it" without knowing that they had been told as much.
+/// Its other work runs, and so does a send that says more or that it rests after.
+#[test]
+fn a_line_written_before_it_knew_of_the_early_word_is_handed_back() {
+    let sends = |more: Value| {
+        let mut send = word("w1", false);
+        for (key, value) in more.as_object().unwrap() {
+            send.2[key] = value.clone();
+        }
+        let steps = vec![
+            (180_000, calls("", &[send, shell("s1")])),
+            (190_000, calls("", &[word("w2", false)])),
+            (200_000, says("NO_REPLY")),
+        ];
+        run_with(
+            Some(ari(false)),
+            false,
+            steps,
+            &[],
+            Some(Early::Word(8_000)),
+        )
+    };
+    let (history, ran) = sends(json!({}));
+    assert_eq!(ran, ["s1", "w2"]);
+    let results = history.iter().flat_map(|m| &m.content);
+    let skipped = results.filter(|block| format!("{block:?}").contains(&SAID_EARLY[..40]));
+    assert_eq!(skipped.count(), 1);
+    assert_eq!(
+        lines(&history)[0],
+        "[Ari has waited 3 min for your reply; you last wrote to them 2 min ago.]"
+    );
+    let told = |m: &Message| m.role == Role::User && m.text().contains("Checking the van times.");
+    assert!(history.iter().any(told));
+
+    for more in [
+        json!({"text": "The van leaves the depot at two. ".repeat(12)}),
+        json!({"attachments": ["van.pdf"]}),
+    ] {
+        assert_eq!(sends(more).1, ["w1", "s1", "w2"]);
+    }
+}
+
+/// Another session's note keeps a turn from resting until it is read. An early word doesn't.
+#[test]
+fn a_turn_that_answers_and_rests_isnt_kept_going_by_the_early_word() {
+    let rests = |id: &'static str| calls("", &[word("w1", false), (id, "rest", json!({}))]);
+    let steps = vec![(180_000, rests("r1"))];
+    let (_, ran) = run_with(
+        Some(ari(false)),
+        false,
+        steps,
+        &[],
+        Some(Early::Word(8_000)),
+    );
+    assert_eq!(ran, ["w1", "r1"]);
+
+    let steps = vec![
+        (180_000, rests("r1")),
+        (190_000, calls("", &[("r2", "rest", json!({}))])),
+    ];
+    let (_, ran) = run_with(
+        Some(ari(false)),
+        false,
+        steps,
+        &[],
+        Some(Early::Note(8_000)),
+    );
+    assert_eq!(ran, ["w1", "r2"]);
 }

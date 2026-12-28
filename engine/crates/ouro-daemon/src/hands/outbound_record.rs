@@ -35,7 +35,7 @@ use crate::{
     SessionLocks, load_session_history_authoritative, lock_for_session, sanitize,
     session_history_path, write_session_history_raw,
 };
-use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
+use ouro_arc::{ArcStore, EARLY_WORD, Moment, OutboundHistoryCommit};
 use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, deed, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
@@ -338,16 +338,15 @@ impl OutboundRecorder {
                         self.record(target, idempotency_key, &delivered.said, current_session);
                     // Only a turn holding the conversation defers the record; a turn waiting on
                     // an approval runs nothing, so the steer finds none.
+                    let id = send_id(idempotency_key, &guidance);
+                    let id = Some(id.as_str());
                     steered = record == SessionRecord::Deferred
-                        && host
-                            .steer_active_note(
-                                transport,
-                                conversation_id,
-                                &guidance,
-                                Some(&send_id(idempotency_key, &guidance)),
-                                false,
-                            )
-                            .is_ok();
+                        && if idempotency_key.starts_with(EARLY_WORD) {
+                            host.early_word_went(transport, conversation_id, &guidance, id)
+                        } else {
+                            host.steer_active_note(transport, conversation_id, &guidance, id, false)
+                                .is_ok()
+                        };
                     record
                 }
             }

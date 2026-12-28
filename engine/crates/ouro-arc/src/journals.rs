@@ -286,6 +286,10 @@ pub struct SideEffectAttempt<'a> {
 /// The action of a message another of the agent's machines sent for this one.
 pub const SENT_ELSEWHERE: &str = "sent_elsewhere";
 
+/// How the key of an early word starts: a line that says the agent is on a message, sent while
+/// the turn that has it works, so no answer to it. The message's own key follows.
+pub const EARLY_WORD: &str = "word:";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideEffectRecord {
     pub idempotency_key: String,
@@ -730,14 +734,46 @@ impl ArcStore {
     /// When this machine last sent something to `conversation_id`, of what it sent since
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
+        self.last_sent_of(conversation_id, since_ms, true)
+    }
+
+    /// The same, of all but the early words ([`EARLY_WORD`]).
+    pub fn last_told(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
+        self.last_sent_of(conversation_id, since_ms, false)
+    }
+
+    /// Whether anything but an early word is on its way to `conversation_id`, tried at or after
+    /// `since_ms` and not known yet to have arrived or failed.
+    pub fn is_sending(&self, conversation_id: &str, since_ms: u64) -> Result<bool> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM side_effect_journal j
+                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                 WHERE j.attempted_at_ms >= ?1 AND j.status = 'attempted'
+                 AND json_extract(p.payload, '$.conversation_id') = ?2
+                 AND substr(j.idempotency_key, 1, length(?3)) <> ?3)",
+                params![since, conversation_id, EARLY_WORD],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    fn last_sent_of(
+        &self,
+        conversation_id: &str,
+        since_ms: u64,
+        early_words: bool,
+    ) -> Result<Option<u64>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let last: Option<i64> = tx.conn().query_row(
                 "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
                  JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                  WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
-                 AND json_extract(p.payload, '$.conversation_id') = ?2",
-                params![since, conversation_id],
+                 AND json_extract(p.payload, '$.conversation_id') = ?2
+                 AND (?3 OR substr(j.idempotency_key, 1, length(?4)) <> ?4)",
+                params![since, conversation_id, early_words, EARLY_WORD],
                 |r| r.get(0),
             )?;
             Ok(last.and_then(|ms| u64::try_from(ms).ok()))
