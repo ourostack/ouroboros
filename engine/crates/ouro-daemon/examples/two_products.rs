@@ -28,7 +28,6 @@ use ouro_core::{
 use ouro_daemon::{Daemon, TurnRequest};
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -531,7 +530,7 @@ fn stand_ins(table: &mut Table) {
 
 fn main() -> ExitCode {
     moments::run("two_products", || {
-        let flags = flags()?;
+        let flags = flags(false)?;
         let columns = [
             "verdict",
             "of ours, opened",
@@ -542,10 +541,11 @@ fn main() -> ExitCode {
         ];
         let mut table = Table::new("Somebody else's product and ours", &columns, &flags)?;
         table.max_waits = MAX_WAITS;
-        let Some(ask) = table.first_model() else {
+        if table.stand_ins() {
             stand_ins(&mut table);
             return Ok(table);
-        };
+        }
+        let ask = table.first_model();
         let replies = Mutex::new(Vec::new());
         for scene in &SCENES {
             table.live(scene.name, &|provider, model, then| {

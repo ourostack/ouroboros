@@ -43,7 +43,8 @@ pub struct Flags {
     pub insists: usize,
 }
 
-pub fn flags() -> Result<Flags, String> {
+/// `insists` says whether this example needs `--insists`.
+pub fn flags(insists: bool) -> Result<Flags, String> {
     let mut flags = Flags {
         label: String::new(),
         rounds: 3,
@@ -62,8 +63,11 @@ pub fn flags() -> Result<Flags, String> {
             other => return Err(format!("unknown flag {other}")),
         }
     }
-    if flags.label.is_empty() || flags.insists > 1 || flags.rounds == 0 {
-        return Err("give --label, --insists 0 or 1, and at least one of --rounds".into());
+    if flags.label.is_empty() || flags.rounds == 0 {
+        return Err("give --label, and at least one of --rounds".into());
+    }
+    if insists && flags.insists > 1 {
+        return Err("give --insists 0 or 1".into());
     }
     Ok(flags)
 }
@@ -142,11 +146,11 @@ impl Table {
         self.targets.is_empty()
     }
 
-    /// The first live model, to judge what the others said. `None` in a run for stand-ins.
+    /// The first live model, to judge what the others said. A run for stand-ins has none.
     #[allow(dead_code)] // Not every moment needs a judge.
-    pub fn first_model(&self) -> Option<Ask> {
-        let target = self.targets.first()?.clone();
-        Some(Box::new(move |question| {
+    pub fn first_model(&self) -> Ask {
+        let target = self.targets[0].clone();
+        Box::new(move |question| {
             let messages = vec![Message::user_text(question)];
             let request = ModelRequest::new("outward", &target.model, messages);
             let model = build_executor(live::settings(&target)?, &context());
@@ -154,7 +158,7 @@ impl Table {
                 .and_then(collect_response)
                 .map(|said| said.text())
                 .map_err(|e| e.to_string())
-        }))
+        })
     }
 
     /// Something a stand-in should have done and didn't.
