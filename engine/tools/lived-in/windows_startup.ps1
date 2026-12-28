@@ -95,6 +95,14 @@ function Stop-Daemon {
         Start-Sleep -Milliseconds 250
     }
 }
+function Assert-CopiedRecordKept([string]$Copy) {
+    $refusal = & $exe down --bundle $Copy --json | ConvertFrom-Json
+    if (!$LASTEXITCODE -or $refusal.error.code -ne 'sense_socket_unconfirmed' -or
+        !(Test-Path -LiteralPath "$Copy\state\daemon.json") -or
+        !(Get-ChildItem -LiteralPath (Join-Path $bundle 'state') -Filter 'sense.sock' -Force)) {
+        throw 'Expected down to keep the copied record and the original socket.'
+    }
+}
 try {
     if (Compare-Object $before (Get-BatchLogon)) { throw 'Registration changed batch logon rights.' }
     [xml]$xml = Export-ScheduledTask -TaskName $task.TaskName -TaskPath '\'
@@ -150,6 +158,16 @@ try {
     $sense.Kill()
     if (!$sense.WaitForExit($WaitSeconds * 1000)) { throw 'The test sense did not stop.' }
 
+    $copy = Join-Path $Root 'copy\keeper.ouro'
+    New-Item -ItemType Directory -Path "$copy\state" -Force | Out-Null
+    Copy-Item -LiteralPath "$bundle\agent.json", "$bundle\psyche" -Destination $copy -Recurse
+    Copy-Item -LiteralPath $descriptor -Destination "$copy\state"
+    Assert-CopiedRecordKept $copy
+    if ($daemon.HasExited -or !(Invoke-RestMethod @api -Uri "$url/health").ok) {
+        throw 'The copied record stopped the original daemon.'
+    }
+    Write-Host 'A copied record could not stop the live daemon.'
+
     # Another process can have both the old PID and control port. Neither belongs to the daemon.
     Stop-Daemon
     $other = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -159,6 +177,10 @@ try {
         $left.pid = $PID
         $left.addr = $other.LocalEndpoint.ToString()
         [IO.File]::WriteAllText($descriptor, ($left | ConvertTo-Json -Depth 10))
+        Copy-Item -LiteralPath $descriptor -Destination "$copy\state" -Force
+        Assert-CopiedRecordKept $copy
+        if ($other.Pending()) { throw 'A refused down contacted the unrelated listener.' }
+        Write-Host 'A copied record could not remove another bundle''s socket or contact its old port.'
         $desc = Start-Daemon $PID
         $daemon = Get-Process -Id $desc.pid
         if ($other.Pending()) { throw 'A request went to the unrelated listener.' }
@@ -167,21 +189,8 @@ try {
     }
     Write-Host "Started again after a kill, with its old process ID and port in use: PID $($daemon.Id)."
 
-    # A copied record cannot authorize removing the original bundle's socket.
-    Stop-Daemon
-    $copy = Join-Path $Root 'copy\keeper.ouro'
-    New-Item -ItemType Directory -Path "$copy\state" -Force | Out-Null
-    Copy-Item -LiteralPath "$bundle\agent.json", "$bundle\psyche" -Destination $copy -Recurse
-    Copy-Item -LiteralPath $descriptor -Destination "$copy\state"
-    $refusal = & $exe down --bundle $copy --json | ConvertFrom-Json
-    if (!$LASTEXITCODE -or $refusal.error.code -ne 'sense_socket_unconfirmed' -or
-        !(Test-Path -LiteralPath "$copy\state\daemon.json") -or
-        !(Get-ChildItem -LiteralPath (Join-Path $bundle 'state') -Filter 'sense.sock' -Force)) {
-        throw 'Expected down to keep the copied record and the original socket.'
-    }
-    Write-Host 'A copied record could not remove another bundle''s socket.'
-
     # Clearing up after a crash must leave the next start free too.
+    Stop-Daemon
     & $exe down --bundle $bundle --json | Out-Null
     if ($LASTEXITCODE) { throw 'ouro-v2 down failed after a kill.' }
     $desc = Start-Daemon 0

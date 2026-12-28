@@ -865,7 +865,11 @@ pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
         let recorded = desc.agent == daemon.bundle().agent.name
             && desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
             && desc.sense_socket_id.as_deref() == Some(found.id_text().as_str());
-        if !found.af_unix_socket || !recorded || !desc.windows_process_gone() {
+        if !found.af_unix_socket
+            || !recorded
+            || (desc.windows_process.is_some() && !desc.belongs_to_bundle(daemon.bundle().root()))
+            || !desc.windows_process_gone()
+        {
             return false;
         }
         match uds_windows::UnixStream::connect(path) {
