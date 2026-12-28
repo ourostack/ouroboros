@@ -34,7 +34,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseEnvelope(raw: string): ContainerBootstrapEnvelope {
-  const value = JSON.parse(raw) as unknown
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    // The parser's own error quotes the file, which holds credentials.
+    throw new Error("container credential bootstrap envelope is not valid JSON")
+  }
   if (!isRecord(value) || value.schemaVersion !== 1 || !Array.isArray(value.credentials)) {
     throw new Error("container credential bootstrap envelope is invalid")
   }

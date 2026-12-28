@@ -612,17 +612,19 @@ describe("provider credentials vault store", () => {
     emitTestEvent("provider credential invalid payload")
     mockCredentialStore.items.set(providerCredentialItemName("minimax"), {
       username: "minimax",
-      password: "{not-json",
+      password: "sk-made-up-key",
       createdAt: "2026-04-13T00:00:00.000Z",
     })
 
     const result = await refreshProviderCredentialPool("slugger")
 
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       ok: false,
       reason: "unavailable",
       poolPath: "vault:slugger:providers/*",
+      error: "vault item providers/minimax is not valid JSON",
     })
+    expect(JSON.stringify(mockEmitNervesEvent.mock.calls)).not.toContain("sk-made")
   })
 
   it("rejects invalid provider credential payload shapes", async () => {
