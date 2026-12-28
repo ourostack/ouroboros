@@ -120,6 +120,15 @@ fn world() -> World {
 }
 
 impl World {
+    /// The tools a turn at `trust` is shown.
+    fn offered(&self, trust: Trust) -> Vec<ToolDescriptor> {
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "hello");
+        turn.trust = trust;
+        let offered = Offered::default();
+        self.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    }
+
     /// What `tool` answers in a turn of `session` at `trust`, and whether it was an error.
     fn call(&self, session: &str, trust: Trust, tool: &str, input: Value) -> (String, bool) {
         let mut turn = TurnRequest::new(session, &format!("/tool {tool} {input}"));
@@ -214,11 +223,8 @@ impl ModelExecutor for Offered {
 #[test]
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
-    let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
-        .unwrap();
-    let mut tools = offered.0.into_inner().unwrap();
+    // Every tool there is: a guest's turn could call one it isn't shown.
+    let mut tools = w.offered(Trust::Family);
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, BTreeSet::new());
@@ -237,6 +243,33 @@ fn a_guest_turn_answers_from_its_own_chat() {
     }
     assert!(asked > 100, "only {asked} questions");
     assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_turn_is_shown_only_tools_that_can_answer_it() {
+    let w = world();
+    let all = w.offered(Trust::Family);
+    // What a tool says when no turn at this trust may use it.
+    let refusals = ["needs Family trust", "a guest's turn can't use it"];
+    for trust in [Trust::Friend, Trust::Own] {
+        let shown = w.offered(trust);
+        for tool in all.iter().filter(|tool| !tool.confirm) {
+            let (said, _) = w.call(
+                &format!("ask:{}", trust.as_str()),
+                trust,
+                &tool.name,
+                json!({}),
+            );
+            let refused = refusals.iter().any(|r| said.contains(r));
+            let is_shown = shown.iter().any(|t| t.name == tool.name);
+            assert_eq!(is_shown, !refused, "{} at {trust:?}: {said}", tool.name);
+        }
+        // The owner may approve this one, so a guest can still ask for it.
+        assert!(shown.iter().any(|tool| tool.name == "send_money"));
+    }
+    // Every guest is shown the same list, so a group of them keeps its prompt cache.
+    let names = |trust| -> Vec<String> { w.offered(trust).into_iter().map(|t| t.name).collect() };
+    assert_eq!(names(Trust::Acquaintance), names(Trust::Friend));
 }
 
 #[test]

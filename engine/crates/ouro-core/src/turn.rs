@@ -5932,6 +5932,7 @@ fn drive(
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         let mut tools = deps.tools.descriptors();
+        tools.retain(|tool| tool.is_for(cfg.trust));
         sort_tool_descriptors(&mut tools);
 
         let mut system = cfg.system.clone();

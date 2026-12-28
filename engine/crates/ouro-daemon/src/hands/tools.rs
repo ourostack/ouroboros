@@ -22,7 +22,7 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
-use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
+use crate::heart::copies::{Copies, For, SessionMachine, is_home, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
@@ -437,7 +437,7 @@ impl DaemonTools {
                 return here(found?, None);
             }
             let names: Vec<String> = others.iter().map(|o| o.name.clone()).collect();
-            others.retain(|o| o.machine == on || o.name.eq_ignore_ascii_case(on));
+            others.retain(|o| is_home(on, &o.machine, &o.name));
             if others.is_empty() {
                 return Err(format!(
                     "none of your other machines is called `{on}`; they are: {}",
@@ -1985,7 +1985,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Own),
             ToolDescriptor::new(
                 "arc_query",
                 "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
@@ -2005,7 +2006,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Own),
             ToolDescriptor::new(
                 "sense_status",
                 "The daemon's live state as JSON: senses and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, the model lanes, the friction backlog, and `state/ouro.db` size and row counts. Secrets are redacted.",
@@ -2088,7 +2090,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A running turn reads it before its next step; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
@@ -2102,7 +2105,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "set_time_zone",
                 "Set where someone is in time, so every session shows their local time and schedules in their time. Set it as soon as you can tell, from when they write, their locale or what they say (\"off to bed\", \"just landed in Tokyo\"); don't wait to be told. Your own judgement holds until they or their device say otherwise. Returns their local time now.",
@@ -2127,7 +2131,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "mail_sender",
                 "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, recent ones still waiting included; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
@@ -2141,7 +2146,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "peek_session",
                 "Read what happened in a session, newest first, and whether a turn runs there now. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (naming its chat rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
@@ -2156,7 +2162,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
             super::shared_login::descriptor(),
         ]
     }

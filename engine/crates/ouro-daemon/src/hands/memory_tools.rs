@@ -18,7 +18,9 @@ use ouro_arc::{
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -911,7 +913,8 @@ impl ToolExecutor for MemoryTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Own),
             ToolDescriptor::new(
                 "track_promise",
                 "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. One nothing is keeping is on every turn's now board. `close` needs the true `outcome`; unless `kept`, a `note` says why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
@@ -934,7 +937,8 @@ impl ToolExecutor for MemoryTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Own),
         ]
     }
 
