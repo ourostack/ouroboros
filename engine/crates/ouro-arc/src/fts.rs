@@ -1375,7 +1375,8 @@ fn from_word_start(snip: &str, body: &str) -> String {
         let cut = snip.strip_prefix("...")?;
         let start = body.find(cut.strip_suffix("...").unwrap_or(cut))?;
         let word = body[..start]
-            .rsplit(char::is_whitespace)
+            // Chinese and Japanese put no spaces between words, so a word there could be a page.
+            .rsplit(|c: char| !c.is_ascii_graphic())
             .next()
             .unwrap_or_default();
         Some(format!("...{word}{cut}"))
@@ -1780,6 +1781,28 @@ mod tests {
             "...and he read it"
         );
         assert_eq!(from_word_start("note: see...", body), "note: see...");
+        assert_eq!(from_word_start("...晚餐", "我们今天一起吃晚餐"), "...晚餐");
+
+        let (_dir, store) = temp_store();
+        let words: Vec<String> = (0..60).map(|n| format!("word{n}")).collect();
+        let link = "https://plans.example/s/q7Zt0VbX3nLr";
+        // A match near the start gets a snippet from the first word.
+        let lead = "Sam sent the plan to everyone who asked for it on Friday and it is at";
+        let content = format!("{lead} {link} {}", words.join(" "));
+        let body = json!({"id": "o1", "content": content, "status": "pending"});
+        store.put_record(KIND_OBLIGATIONS, "o1", &body).unwrap();
+        store.sync_memory_index(None, 1).unwrap();
+        let mut cut_there = 0;
+        for word in &words {
+            let hits = store.recall_memory(Some(word), &options(&[], 5), &|_| true);
+            let snippet = hits.unwrap()[0].snippet.clone();
+            assert!(
+                snippet.contains(link) || !snippet.contains("/q7Zt0VbX3nLr"),
+                "{snippet}"
+            );
+            cut_there += usize::from(snippet.starts_with("...https://"));
+        }
+        assert!(cut_there > 0, "no search was cut inside the link");
     }
 
     #[test]

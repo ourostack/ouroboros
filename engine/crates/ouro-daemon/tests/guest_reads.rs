@@ -373,13 +373,13 @@ fn a_guest_sees_and_cancels_only_the_tasks_its_own_chat_scheduled() {
     let task = |title: &str| json!({"title": title, "prompt": "Say hello.", "in_minutes": 60});
     let (made, _) = w.call("chat:robin", Trust::Friend, "schedule_task", task(PRIVATE));
     let made: Value = serde_json::from_str(&made).unwrap();
+    let id = json!({"id": made["task"]["id"].as_str().unwrap()});
     for trust in GUESTS {
-        for input in [json!({}), json!({"id": made["id"]})] {
+        for input in [json!({}), id.clone()] {
             let (said, _) = w.call(SAM, trust, "list_scheduled_tasks", input);
             assert!(!said.contains(PRIVATE), "{said}");
         }
-        let id = json!({"id": made["id"]});
-        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id);
+        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id.clone());
         assert!(failed && !said.contains(PRIVATE), "{said}");
     }
     w.call(SAM, Trust::Friend, "schedule_task", task("Sam's own"));
@@ -401,7 +401,7 @@ fn another_session_lists_a_task_without_its_link_key_and_reads_it_whole_by_id() 
     let task = json!({"title": "Plan", "prompt": format!("Update {link}"), "in_minutes": 60});
     let (made, _) = w.call("cli", Trust::Own, "schedule_task", task);
     let made: Value = serde_json::from_str(&made).unwrap();
-    let id = json!({"id": made["id"]});
+    let id = json!({"id": made["task"]["id"].as_str().unwrap()});
 
     let (mine, _) = w.call("cli", Trust::Own, "list_scheduled_tasks", json!({}));
     assert!(mine.contains(link), "{mine}");
