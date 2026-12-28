@@ -482,9 +482,15 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   "run-turn": {
     category: "Agents",
-    description: "Send an ouro-v2 agent one message from a script. --from and --why are unverified and grant no access",
+    description: "Send an ouro-v2 agent one message from a script; the turn uses its live model and is kept in its record, so time the engine with ouro time-turns. --from and --why are unverified and grant no access",
     usage: "ouro run-turn --message <text> [--from <name>] [--why <reason>] [--agent <name>] [--session <id>] [--inbound-key <key>] [--json]",
     example: "ouro run-turn --message hello",
+  },
+  "time-turns": {
+    category: "System",
+    description: "Time how fast the engine answers, on a throwaway agent with the offline model; no real agent is messaged",
+    usage: "ouro time-turns [--count <n>] [--json]",
+    example: "ouro time-turns --count 100",
   },
   friction: {
     category: "Agents",
