@@ -1291,9 +1291,9 @@ fn a_message_no_turn_has_read_yet_is_not_settled_by_the_next_answer() {
         });
         say(&sense, "m2", READ[0], NOON);
         until("no answer", &root, || !read_by(&root, "sent-1").is_empty());
-        let (read, left, retry_read) = match steps {
-            0 => (json!(["m2"]), vec!["m1"], json!(["m1"])),
-            _ => (json!(["m1", "m2"]), vec![], json!([])),
+        let (read, left) = match steps {
+            0 => (json!(["m2"]), vec!["m1"]),
+            _ => (json!(["m1", "m2"]), vec![]),
         };
         assert_eq!(read_by(&root, "sent-1"), [read], "after {steps} steps");
         assert_eq!(owed(&events_of(&root), true), left, "after {steps} steps");
@@ -1301,8 +1301,9 @@ fn a_message_no_turn_has_read_yet_is_not_settled_by_the_next_answer() {
             clock.advance(MIN);
             !read_by(&root, "sent-2").is_empty()
         });
+        // The retry tells friends again of the message it answers, so its answer lists it.
         let retried = read_by(&root, "sent-2");
-        assert_eq!(retried, [retry_read], "after {steps} steps");
+        assert_eq!(retried, [json!(["m1"])], "after {steps} steps");
         assert_eq!(owed(&events_of(&root), true), [""; 0]);
         assert!(host.wait_idle(PATIENCE));
         sense.shutdown();
@@ -1353,7 +1354,7 @@ fn a_turn_that_goes_on_settles_an_owed_message_only_when_it_is_shown_it() {
         assert_eq!(shown, another);
         let (read, left) = match another {
             false => (json!(["m1"]), vec!["m3"]),
-            true => (json!(["m3"]), vec![]),
+            true => (json!(["m3", "m1"]), vec![]),
         };
         assert_eq!(answer().unwrap()["read"], read, "another turn: {another}");
         assert_eq!(owed(&events_of(&root), true), left);
