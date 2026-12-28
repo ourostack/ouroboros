@@ -647,6 +647,37 @@ fn low_trust_cannot_approve() {
 }
 
 #[test]
+fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(|_, _| {
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: "cp1".into(),
+            digest: "dig1".into(),
+            summary: "Pay Robin".into(),
+            min_trust: Trust::Own,
+            expires_at_ms: u64::MAX,
+        })
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let bob = |key: &str, text: &str| inbound("chat-dm", "c1", "bob-ext", key, text);
+    for (n, (key, text, said)) in [
+        ("f1", "pay Robin", "Family trust or higher"),
+        ("f2", "1", "higher trust"),
+        ("f3", "2", "approved=false"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.send_inbound(&bob(key, text)).unwrap();
+        wait_for(said, || rec.texts().len() == n + 1);
+        assert!(rec.texts()[n].contains(said), "{:?}", rec.texts());
+        assert!(rig.host.wait_idle(T));
+    }
+    client.shutdown();
+}
+
+#[test]
 fn streams_always_finish_even_when_the_turn_fails() {
     let rig = rig_with(
         FnRunner::new(|req, on_delta| {

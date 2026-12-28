@@ -4770,7 +4770,14 @@ impl Host {
         if !id_matches || !digest_matches {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
         }
-        if ctx.sender.effective < pending.prompt.min_trust {
+        // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
+        let needed = match (&pending.origin, decision) {
+            (Some(asker), Decision::Denied) => {
+                (pending.prompt.min_trust).min(asker.trust.max(Trust::Friend))
+            }
+            _ => pending.prompt.min_trust,
+        };
+        if ctx.sender.effective < needed {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
         }
         let approved = Approved {
