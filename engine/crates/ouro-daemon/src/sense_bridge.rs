@@ -509,14 +509,20 @@ impl TurnRunner for DaemonTurnRunner {
     }
 
     fn refusal_settled(&self, session: &str) {
-        let session = self.daemon.canonical_session(session);
+        let session = self.daemon.canonical_session(session).into_owned();
         let lock = self.daemon.session_lock(&session);
-        // The runner and host have dropped their locks. A competing approval
-        // can return without draining, so take our own turn at the boundary.
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.daemon.drain_outbound_records(&session);
+        if let Ok(_guard) = lock.try_lock() {
+            return self.daemon.drain_outbound_records(&session);
+        }
+        // Another turn has the chat, and can keep it for as long as its model's sign-in is
+        // refused. It need not drain, so this still takes its own turn, but no one waits for it.
+        let daemon = Arc::clone(&self.daemon);
+        std::thread::spawn(move || {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            daemon.drain_outbound_records(&session);
+        });
     }
 
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {

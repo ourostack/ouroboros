@@ -342,22 +342,29 @@ fn a_busy_lock_owner_need_not_drain_for_the_refusal_callback() {
     assert!(!send(&world.daemon));
     let runner =
         DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward);
-    let (started, ready) = std::sync::mpsc::channel();
-    let (done, finished) = std::sync::mpsc::channel();
+    let (done, returned) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        started.send(()).unwrap();
         runner.refusal_settled(CHAT);
         done.send(()).unwrap();
     });
-    ready.recv_timeout(WAIT).unwrap();
-    let returned_early = finished
-        .recv_timeout(std::time::Duration::from_millis(100))
-        .is_ok();
-    drop(guard);
-    if !returned_early {
-        finished.recv_timeout(WAIT).unwrap();
-    }
+    // The turn that has the chat can keep it without limit, and the worker has other chats.
+    returned.recv_timeout(WAIT).unwrap();
     worker.join().unwrap();
+    let records = world.root.join("state/outbound-records");
+    let waiting = || {
+        let chats = std::fs::read_dir(&records).unwrap().flatten();
+        let files = chats.flat_map(|chat| std::fs::read_dir(chat.path()).unwrap().flatten());
+        files
+            .filter(|f| f.path().extension() == Some("json".as_ref()))
+            .count()
+    };
+    assert_eq!(waiting(), 1);
+    drop(guard);
+    let give_up = std::time::Instant::now() + WAIT;
+    while waiting() > 0 {
+        assert!(std::time::Instant::now() < give_up, "never recorded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     check_refused_send(&world);
 }
 
