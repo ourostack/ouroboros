@@ -10,7 +10,7 @@ Start at the [repository README](../README.md) or visit [ouroboros.bot](https://
 |---|---|
 | [`architecture/rust-v2-architecture.md`](architecture/rust-v2-architecture.md) | Personal-agent & coding-harness capability matrix (Ouroboros Rust v2 vs OpenClaw, GHCP, Pi), unhobbling, `mcpServers` + `vault?:`, trust tiers, habits/autonomy, `ouro-v2 db compact`, native companions, and `ouro-eval`/`ouro-sim` verification |
 | [`architecture/unhobbling-audit.md`](architecture/unhobbling-audit.md) | H1–H4 harness unhobbling & prompt audit with verified before/after metrics |
-| [`engine/README.md`](../engine/README.md) | 22-crate Rust v2 workspace layout, verified resource budgets, `ouro-v2` CLI commands, `ouro-sim`, `ouro-eval`, and release packaging |
+| [`engine/README.md`](../engine/README.md) | Rust v2 workspace layout, verified resource budgets, `ouro-v2` CLI commands, `ouro-sim`, `ouro-eval`, and release packaging |
 | [`rfc/0001-ouroboros-v2-rust-engine.md`](rfc/0001-ouroboros-v2-rust-engine.md) | Accepted architecture RFC: acyclic crate DAG, Sense Protocol v1, SQLite WAL `ouro-arc`, OS sandboxing, MCP `2025-11-25`, ACP, sub-agents, and cutover criteria |
 | [`migrations/v1-to-v2-cutover.md`](migrations/v1-to-v2-cutover.md) | Step-by-step runbook for migrating v1 `.ouro` bundles, `arc/` stores, senses (`sense-ahp`, `sense-teams`, `sense-mail`), and extracted verticals to v2 with lossless rollback |
 | [`plugins/README.md`](../plugins/README.md) | Pinned Agent Plugins 1.0 catalog (`plugins/marketplace.json`), SHA-256 tree pinning policy, and extracted vertical packages |
