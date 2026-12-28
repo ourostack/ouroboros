@@ -86,7 +86,7 @@ pub(crate) fn carried_by(sense: &str, bundle: &Path) -> Option<Vec<&'static str>
             vec!["a relay between agents, which sees only sealed messages"]
         }
         "events" => {
-            vec!["the relay in the agent's settings, which hears of outside events and of no chat"]
+            vec!["the relay, if the agent's settings name one, which hears of outside events and of no chat"]
         }
         "a2a" | "ahp" | "cli" | "mcp" => Vec::new(),
         _ => return None,
@@ -131,7 +131,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
     });
     json!({
         "a_stranger": "Anyone may find an address and write to it, but a stranger's message starts no turn: the harness stops it before any model runs. It is kept, and the owner can be told of it.",
-        "without_anyone": "The agent's own schedules and watches also start turns: one can wake it at a time, when a command ends, or when an outside event it asked for arrives, such as activity on GitHub.",
+        "without_anyone": "The agent's own schedules and watches also start turns: one can wake it at a time, when a command ends, or when an outside event it asked for arrives, such as activity on GitHub. The harness wakes it too, when something it runs on needs looking at.",
         "each_way_in": "`let_in` and `most_trust` on each of `senses.entries`",
         "can_do": serde_json::Map::from_iter(can_do),
         "still_a_risk": "Text from outside can reach a turn someone else started: quotes and forwards, attachments, web pages, tool servers' answers, mail and other agents. It can try to give orders, and no check catches every such try; what a turn can then do is held to `can_do` for whoever started it.",
@@ -246,11 +246,12 @@ fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
 
 /// Where git pushes to for `remote`, a name or an address, with git's own rewriting applied.
 fn push_url(bundle: &Path, remote: &str) -> Option<String> {
-    if remote.contains(['/', ':']) {
-        return Some(remote.into());
-    }
     let mut git = git_in(bundle);
-    git.args(["remote", "get-url", "--push", remote]);
+    match remote.contains(['/', ':']) {
+        // Despite its name it asks no other machine.
+        true => git.args(["ls-remote", "--get-url", remote]),
+        false => git.args(["remote", "get-url", "--push", remote]),
+    };
     let url = run_until(git, None, GIT_ANSWERS_IN, &AtomicBool::new(false)).ok()?;
     Some(url.trim().to_string()).filter(|url| !url.is_empty())
 }
