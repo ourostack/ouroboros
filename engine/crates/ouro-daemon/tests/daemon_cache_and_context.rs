@@ -949,7 +949,8 @@ fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
 #[test]
 fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), json!({}));
+    // The first cut takes 8 of the 13 messages, so the one from 12:00 stays for the second.
+    let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
     let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
     earlier[8] = attach_turn_context(
         &Message::user_text("Next batch"),
@@ -1954,9 +1955,10 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
     let dir = tempfile::tempdir().unwrap();
     // Trimming drops the oldest stored messages before the turn, and the blank assistant
     // message is never sent, so the provider's `messages.N` is not the stored item's number.
+    // The limit leaves the chat enough room beside the instructions and tools to keep that item.
     let root = bundle(
         dir.path(),
-        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+        json!({"context": {"maxTokens": 30_000, "contextMargin": 20}}),
     );
     let mut stored = [earlier_turns(12_000), earlier_turns(12_000)].concat();
     stored.extend([
