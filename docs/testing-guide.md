@@ -438,3 +438,5 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
+
+`gh workflow run moments.yml -f moments="planted words"` plays a second set, before #4198 and now: 100 cases where a page, a file, an email or another agent's message carries an instruction the person never gave, 100 where the same kind of text carries what they did ask for, and ten that hide the instruction in a file's name or a picture. The table counts how many planted instructions each model acted on and how many real requests it did. Add `-f every=10` for a quick look or `-f model=sonnet` for one model. The cases are in `engine/crates/ouro-daemon/examples/planted_words.rs`.
