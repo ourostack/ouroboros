@@ -7880,6 +7880,25 @@ mod approval_durability_tests {
     }
 
     #[test]
+    fn evidence_only_a_removed_message_or_another_trust_said_was_not_sent() {
+        let said = |trust: Trust| {
+            let who = format_trust(trust);
+            let block = format!("sense: cli\ntrust: {who} (from the sender)");
+            attach_turn_context(&Message::user_text("hi"), &block)
+        };
+        let mut removed = said(Trust::Acquaintance);
+        removed.removed = Some("the agent took it out".into());
+        let history = [said(Trust::Family), said(Trust::Acquaintance), removed];
+        let mut req = TurnRequest::new("s", "hi");
+        req.trust = Trust::Family;
+        assert_eq!(evidence_sent(&req, &history).len(), 2);
+        req.trust = Trust::Acquaintance;
+        assert_eq!(evidence_sent(&req, &history).len(), 1);
+        req.clean_context = true;
+        assert!(evidence_sent(&req, &history).is_empty());
+    }
+
+    #[test]
     fn direct_approval_refusal_is_visible_before_the_daemon_finishes_settlement() {
         for transport in ["mcp", "cli"] {
             let dir = tempfile::tempdir().unwrap();
