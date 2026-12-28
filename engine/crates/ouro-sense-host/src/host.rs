@@ -1267,16 +1267,23 @@ impl Host {
         handed: &Handed<'_>,
         trust: Trust,
     ) -> Result<Relayed, String> {
-        self.check_unprompted(sense_id)?;
+        let unread = |e| format!("could not read the hand-off journal: {e}");
+        let handed_before = self.was_handed(sense_id, handed.key).map_err(unread)?;
+        self.check_unprompted(sense_id).map_err(|why| {
+            if handed_before {
+                why
+            } else {
+                self.refused_before_attempt(handed.key, &why)
+            }
+        })?;
+        if handed_before {
+            return Ok(Relayed::AlreadyHanded);
+        }
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
         let key = relay::turn_key(sense_id, &transport, handed.key);
-        let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
-        if self.was_handed(sense_id, handed.key).map_err(unread)? {
-            return Ok(Relayed::AlreadyHanded);
-        }
         // Sent before a turn started here: the caller's send says so.
         if store.get_side_effect(handed.key).map_err(unread)?.is_some()
             || !lock(&self.inner.convs).contains_key(&ck)
@@ -5391,22 +5398,7 @@ impl Host {
         if idempotency_key.trim().is_empty() {
             return Err("idempotency_key must not be empty".into());
         }
-        let refused = |why: String| {
-            let reason = failure_detail(&self.inner.config.redactor, &why);
-            if let Err(e) =
-                self.inner
-                    .store
-                    .record_failed_send(idempotency_key, None, &reason, self.now())
-            {
-                self.alert(
-                    "outbound_refusal_not_saved",
-                    idempotency_key,
-                    &e.to_string(),
-                );
-                return format!("{reason}. Could not save the outcome: {e}");
-            }
-            reason
-        };
+        let refused = |why: String| self.refused_before_attempt(idempotency_key, &why);
         self.check_unprompted(sense_id).map_err(refused)?;
         let transport = self.unprompted_transport(sense_id);
         // A send tried before keeps the address it was journaled with, so its key still matches.
@@ -5588,6 +5580,20 @@ impl Host {
                 Err(format!("delivery unconfirmed: {e}"))
             }
         }
+    }
+
+    /// A send stopped before the local write, relay or handoff could begin.
+    pub fn refused_before_attempt(&self, key: &str, why: &str) -> String {
+        let reason = failure_detail(&self.inner.config.redactor, why);
+        if let Err(error) = self
+            .inner
+            .store
+            .record_failed_send(key, None, &reason, self.now())
+        {
+            self.alert("outbound_refusal_not_saved", key, &error.to_string());
+            return format!("{reason}. Could not save the outcome: {error}");
+        }
+        reason
     }
 
     /// Refuses an outbound action while the host or the sense is paused.

@@ -3695,6 +3695,14 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     let again = sending_to(&second, "a:chat", "ready", "call-2");
     let said = until_sent(&w, &up, again).unwrap_err();
     assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    assert!(
+        first
+            .store
+            .flight_events(&ouro_arc::day_from_ms(w.clock.now_ms()))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
     hangs.store(false, SeqCst);
 }
 
@@ -3884,6 +3892,25 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     let up = [&first, &third, &fourth];
     w.pass(MINUTE, &up);
     assert_eq!(third.copies.senses_elsewhere()["teams"], ["pro"]);
+    let now = w.clock.now_ms();
+    third.store.set_flag("paused", true, now).unwrap();
+    let paused = sending(&third, "ready", "call-1")
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        !paused.never_sent && paused.why.contains("paused"),
+        "{paused:?}"
+    );
+    assert!(
+        third
+            .store
+            .flight_events(&ouro_arc::day_from_ms(now))
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "side_effect.failed")
+    );
+    third.store.set_flag("paused", false, now).unwrap();
     // While it can't see what was left, it neither sends this nor says that nobody did.
     let (remote, away) = (
         w.dir.path().join("remote.git"),
@@ -4112,6 +4139,34 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
         return Err(text.into());
     }
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+}
+
+#[cfg(unix)]
+#[test]
+fn send_message_records_one_failure_before_handoff_when_paused_or_offline_everywhere() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    let store = &second.store;
+    store.set_flag("paused:imessage", true, now).unwrap();
+    for (sense, why) in [("imessage", "paused"), ("teams", "isn't connected")] {
+        let input = json!({"sense":sense, "conversation_id":"room", "text":"ready"});
+        let error = tool_on(&second, "send_message", input).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let events = store.flight_events(&ouro_arc::day_from_ms(now)).unwrap();
+        let mut failed = events.iter().filter(|e| {
+            e["event"] == "side_effect.failed"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains(why))
+        });
+        let key = failed.next().expect("missing refusal")["idempotency_key"]
+            .as_str()
+            .unwrap();
+        assert!(failed.next().is_none());
+        assert!(store.get_side_effect(key).unwrap().is_none());
+    }
 }
 
 #[cfg(unix)]
