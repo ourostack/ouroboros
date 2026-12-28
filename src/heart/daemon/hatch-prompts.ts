@@ -49,6 +49,22 @@ export async function askForProvider(
   }
 }
 
+/** Asks until `problem` finds nothing wrong with the answer; null when the person leaves with q. */
+export async function askUntil(
+  ask: (question: string) => Promise<string>,
+  say: (text: string) => void,
+  question: string,
+  problem: (answer: string) => string | null,
+): Promise<string | null> {
+  while (true) {
+    const answer = (await ask(question)).trim()
+    if (["q", "quit", "cancel"].includes(answer.toLowerCase())) return null
+    const wrong = problem(answer)
+    if (!wrong) return answer
+    say(`${wrong} Try again, or type q to leave.`)
+  }
+}
+
 export interface OuroCommandLookup {
   homeDir?: string
   searchPath?: string
@@ -57,14 +73,18 @@ export interface OuroCommandLookup {
 
 /**
  * How to run `ouro` in the terminal the person is in. A first `npx ouro.bot` adds ouro to the shell's profile, which only
- * new terminals read, so until then its commands need the whole path.
+ * new terminals read, so until then its commands need the whole path. That install adds nothing on Windows.
  */
 export function ouroHere(lookup: OuroCommandLookup = {}): string {
   const { homeDir = os.homedir(), searchPath = process.env.PATH ?? "", platform = process.platform } = lookup
-  const file = platform === "win32" ? "ouro.cmd" : "ouro"
-  const installed = path.join(homeDir, ".ouro-cli", "bin", file)
+  if (platform === "win32") return "ouro"
   // npx and npm put node_modules/.bin on the PATH of what they run, and the person's own terminal doesn't have it.
   const dirs = searchPath.split(path.delimiter).filter((dir) => dir && !/[\\/]node_modules[\\/]\.bin[\\/]?$/.test(dir))
-  if (!fs.existsSync(installed) || dirs.some((dir) => fs.existsSync(path.join(dir, file)))) return "ouro"
-  return platform === "win32" ? `"${installed}"` : "~/.ouro-cli/bin/ouro"
+  const installed = fs.existsSync(path.join(homeDir, ".ouro-cli", "bin", "ouro"))
+  return installed && !dirs.some((dir) => fs.existsSync(path.join(dir, "ouro"))) ? "~/.ouro-cli/bin/ouro" : "ouro"
+}
+
+/** `text` with the `ouro` commands it suggests given as `ouro` runs here. */
+export function commandsHere(text: string, ouro: string): string {
+  return text.replace(/(^|[`\s(])ouro (?=(?:auth|chat|connect|doctor|hatch|logs|repair|restart|status|stop|up|update|vault) ?)/gm, (_whole, before: string) => `${before}${ouro} `)
 }

@@ -42,18 +42,19 @@ export function anyAgentIn(bundlesRoot: string): boolean {
 /**
  * The agents a person can pick for a command: the ones v1 can run, and every enabled ouro-v2 agent, which needs no vault,
  * sync or v1 sense. The v1 daemon starts from listHomeBundleAgents, which leaves those ouro-v2 agents out. One with no AI
- * behind it is left out too, so a person who only tried ouro-v2 is still offered a first agent; naming it still works.
+ * behind it gives way to those that have one, as it does in ouro-v2; `--agent` still reaches it.
  */
 export function listChoosableAgents(options: AgentDiscoveryOptions & { bundlesRoot: string }): string[] {
-  return listAllBundleAgents(options)
+  const names = listAllBundleAgents(options)
     .filter((row) => row.enabled && !isLibraryKind(row.kind))
     .filter((row) => row.managementBlockedReason === undefined || runsOnOuroV2(path.join(options.bundlesRoot, `${row.name}.ouro`)))
-    .filter((row) => !hasNoModel(path.join(options.bundlesRoot, `${row.name}.ouro`)))
     .map((row) => row.name)
+  const real = names.filter((name) => !hasNoModel(path.join(options.bundlesRoot, `${name}.ouro`)))
+  return real.length > 0 ? real : names
 }
 
 /** Whether an agent answers from ouro-v2's built-in stand-in, as the one `ouro-v2 up --synthetic` makes does. */
-function hasNoModel(bundleRoot: string): boolean {
+export function hasNoModel(bundleRoot: string): boolean {
   const { outward, humanFacing } = readJsonObject(path.join(bundleRoot, "agent.json")) as Record<string, { provider?: unknown } | undefined>
   return (outward ?? humanFacing)?.provider === "synthetic"
 }
