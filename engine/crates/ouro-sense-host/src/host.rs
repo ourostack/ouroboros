@@ -243,10 +243,20 @@ fn is_heading(line: &str) -> bool {
             .any(|start| line.starts_with(start))
 }
 
-/// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
-/// what the person wrote.
+/// How the note that an answer may not have arrived starts.
+const LOST_REPLY: &str = "[Ouro: your earlier reply here may not have fully arrived";
+
+/// The message ids in the headings (`Host::heading`) of a turn's text, and what the person wrote:
+/// its other lines, without the host's own notes.
 pub fn split_headings(text: &str) -> (Vec<String>, String) {
-    let heading = |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line);
+    let note = |line: &str| {
+        line.ends_with(']')
+            && ["[Sent ", LOST_REPLY]
+                .iter()
+                .any(|start| line.starts_with(start))
+    };
+    let heading =
+        |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line) || note(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
     let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
@@ -5845,7 +5855,7 @@ impl Host {
             "If it still matters, say it again."
         };
         let note = format!(
-            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
+            "{LOST_REPLY} ({reason}). They may have \
              seen part of it or none. It began: \"{start}\". {next}]"
         );
         lock(&self.inner.undelivered)
