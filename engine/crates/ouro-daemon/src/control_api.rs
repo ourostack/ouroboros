@@ -104,6 +104,14 @@ impl DaemonDescriptor {
     }
 
     #[cfg(windows)]
+    pub fn may_contact(&self, root: &Path) -> bool {
+        // A custom socket could be anywhere. Legacy records lack the identity needed
+        // to rule out a running daemon before asking it, even when its socket moved.
+        self.windows_process.is_none()
+            || (self.belongs_to_bundle(root) && !self.windows_process_gone())
+    }
+
+    #[cfg(windows)]
     pub fn belongs_to_bundle(&self, root: &Path) -> bool {
         if let Some(id) = self
             .windows_process
@@ -113,9 +121,13 @@ impl DaemonDescriptor {
             return ouro_sandbox::windows_file(root).is_ok_and(|file| file.id_text() == *id);
         }
         // Older daemons recorded the socket path but no directory identity.
-        self.sense_socket
-            .as_deref()
-            .is_none_or(|socket| Path::new(socket) == crate::default_sense_socket_path(root))
+        self.sense_socket.as_deref().is_none_or(|socket| {
+            Path::new(socket).strip_prefix(root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+        })
     }
 
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
