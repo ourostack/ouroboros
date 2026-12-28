@@ -2570,7 +2570,7 @@ fn a_refused_sign_in_shows_in_teams_health_on_its_own_copy_until_the_wait_is_ans
         let sense = TeamsSense::start(
             cfg,
             &token,
-            Arc::new(Wire(copy.host.clone())),
+            Arc::new(Wire(copy.host.clone(), None)),
             Arc::new(StaticKeySet::new(vec![])),
             Arc::new(StaticToken("bot-token".into())),
             Arc::new(NullSink),
