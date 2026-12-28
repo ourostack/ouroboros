@@ -3004,14 +3004,17 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
 const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
 
 /// A stopping daemon removes its record just before it closes its sense socket, so `up` straight
-/// after `down` can find the socket still in use.
+/// after `down` can find the socket still in use. Windows takes over nothing at the path, so there
+/// a socket still closing reads as a file that already exists.
 fn bind_once_closed(
     bind: impl Fn() -> std::io::Result<SenseSocketServer>,
 ) -> std::io::Result<SenseSocketServer> {
+    use std::io::ErrorKind::{AddrInUse, AlreadyExists};
+    let closing = |kind| kind == AddrInUse || (cfg!(windows) && kind == AlreadyExists);
     let give_up = Instant::now() + SOCKET_CLOSES_WITHIN;
     loop {
         match bind() {
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < give_up => {
+            Err(e) if closing(e.kind()) && Instant::now() < give_up => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             bound => return bound,

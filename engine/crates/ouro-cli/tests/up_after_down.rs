@@ -29,6 +29,7 @@ impl Agent {
             .args(["--json", "--bundle"])
             .arg(&self.root)
             .env("HOME", home)
+            .env("USERPROFILE", home)
             .env_remove("OURO_AGENT_HOME")
             .stdin(Stdio::null())
             .output()
@@ -41,23 +42,27 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        if let Some(desc) = ouro_daemon::read_descriptor(&self.root) {
-            let _ = Command::new("kill")
-                .args(["-9", &desc.pid.to_string()])
-                .status();
-        }
+        let _ = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["down", "--json", "--bundle"])
+            .arg(&self.root)
+            .output();
     }
 }
 
-/// `down` returns once the daemon's record is gone, which is just before its socket closes.
+/// `down` returns once the daemon's record is gone, which is just before its socket is.
 #[test]
 fn up_waits_for_a_stopping_daemon_to_close_its_socket() {
     let agent = Agent::new();
     let sock = ouro_daemon::default_sense_socket_path(&agent.root);
+    #[cfg(unix)]
     let closing = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    // Windows refuses whatever is at the path, so a plain file stands in for the socket.
+    #[cfg(windows)]
+    let closing = std::fs::File::create(&sock).unwrap();
     let old = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
         drop(closing);
+        let _ = std::fs::remove_file(&sock);
     });
     let up = agent.cli(&["up", "--synthetic"]);
     assert_eq!(up["data"]["already_running"], false, "{up}");
