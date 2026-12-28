@@ -2519,7 +2519,9 @@ impl Host {
                         let _ = store.fail_turn(&steer.key, why, 0);
                     }
                     // The person stopped it as it came to wait ([`Self::stop_waiting`]).
-                    Some(TurnStatus::Completed) if stopped => self.end_stopped(&steer.key),
+                    Some(TurnStatus::Completed) if stopped => {
+                        self.end_stopped(&steer.key);
+                    }
                     _ => {}
                 }
             }
@@ -7209,12 +7211,13 @@ impl Host {
         // One that is only now coming to wait ends as it finishes.
         if let Some(key) = named
             .as_ref()
-            .filter(|_| !stop.running && stop.queued.is_empty())
+            .filter(|key| !stop.running && stop.queued.iter().all(|job| job.key != **key))
         {
             waited = self.stop_waiting(key);
             if !waited {
                 // Its replay may have started since the first look.
-                stop = stop_in_chat();
+                let first = std::mem::replace(&mut stop, stop_in_chat());
+                stop.queued.extend(first.queued);
             }
         }
         for job in &stop.queued {
