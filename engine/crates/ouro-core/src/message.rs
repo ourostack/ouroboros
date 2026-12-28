@@ -483,6 +483,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     content,
                     id: m.id.clone(),
                     read_notes: Vec::new(),
+                    group_all_family: None,
                     pending_trim: None,
                     wait: None,
                     proactive_outbound: m.proactive_outbound,
@@ -623,6 +624,10 @@ pub struct Message {
     /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
+    /// The audience verified at a group turn's opening, for approval resume across restarts.
+    /// Absent on direct chats and older messages. Never sent to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_all_family: Option<bool>,
     /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_trim: Option<PendingTrim>,
@@ -648,6 +653,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            group_all_family: None,
             pending_trim: None,
             wait: None,
             proactive_outbound: false,
@@ -661,6 +667,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            group_all_family: None,
             pending_trim: None,
             wait: None,
             proactive_outbound: false,
@@ -674,6 +681,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            group_all_family: None,
             pending_trim: None,
             wait: None,
             proactive_outbound: false,
@@ -687,6 +695,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            group_all_family: None,
             pending_trim: None,
             wait: None,
             proactive_outbound: false,

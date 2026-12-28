@@ -382,18 +382,41 @@ pub(crate) fn left_in<'h>(
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
         if of.is_none_or(|trust| trust > viewer) {
-            // Even this turn's own opening can predate a change in who is Family.
-            // Keep its tool steps, but project its opening like any other turn's.
-            let through = if attempts.contains(&from) {
-                from + 1
+            // A retry still needs the address and tool steps of its own attempt,
+            // but even its opening can predate a change in who is Family.
+            if attempts.contains(&from)
+                && let Some(context) = turn_context_of(&history[from]).and_then(routing)
+            {
+                heard.to_mut()[from].content[0] = ContentBlock::text(context);
             } else {
-                end
-            };
-            keep_said(&mut heard.to_mut()[from..through], room, sends);
+                keep_said(&mut heard.to_mut()[from..end], room, sends);
+            }
         }
         from = end;
     }
     heard
+}
+
+/// Only the opening header, through the trust line. Later evidence can mention
+/// other chats and must never supply the address of this one.
+fn routing(block: &str) -> Option<String> {
+    let (header, trust) = block.split_once("\ntrust: ")?;
+    let keys = [
+        "time_utc:",
+        "sense:",
+        "reply_to:",
+        "message_id:",
+        "sender:",
+        "chat:",
+        "participants:",
+    ];
+    let kept = header
+        .lines()
+        .filter(|l| keys.iter().any(|key| l.starts_with(key)));
+    let trust = format!("trust: {}", trust.lines().next()?);
+    ouro_mind::prompt::render_turn_context(
+        &kept.chain([trust.as_str()]).collect::<Vec<_>>().join("\n"),
+    )
 }
 
 /// A turn's opening evidence, cut to when it was, who wrote and their trust.
@@ -911,6 +934,7 @@ mod tests {
                 ],
                 id: None,
                 read_notes: Vec::new(),
+                group_all_family: None,
                 pending_trim: None,
                 wait: None,
                 proactive_outbound: false,
@@ -927,6 +951,7 @@ mod tests {
                 }],
                 id: None,
                 read_notes: Vec::new(),
+                group_all_family: None,
                 pending_trim: None,
                 wait: None,
                 proactive_outbound: false,

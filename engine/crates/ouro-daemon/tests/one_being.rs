@@ -4722,6 +4722,24 @@ fn a_limit_about_an_agent_reaches_its_family_chat_and_other_family_turns() {
 }
 
 #[test]
+fn a_limit_keeps_the_agent_and_person_who_share_a_first_name_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    know_peer(&root, "family");
+    let agent = json!({"id": "friend-assistant", "name": "Pat Assistant", "kind": "agent", "trustLevel": "family"});
+    write(&root, "friends/friend-assistant.json", &agent.to_string());
+    let human = limit("friend-peer", "friend-owner", "no calls", None);
+    let mut other = limit("friend-peer", "friend-assistant", "no calls", None);
+    other["id"] = json!("i-2");
+    impressions(&root, "a", json!([human, other]));
+    let d = Daemon::open(&root).unwrap();
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, "hi")[0]);
+    assert!(seen.contains("About Biscuit, Pat said"), "{seen}");
+    assert!(seen.contains("About Biscuit, Pat Assistant"), "{seen}");
+    assert_eq!(seen.matches("no calls").count(), 2, "{seen}");
+}
+
+#[test]
 fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

@@ -5923,6 +5923,7 @@ fn drive(
         let mut req_messages = history.clone();
         for message in &mut req_messages {
             message.read_notes.clear();
+            message.group_all_family = None;
             message.pending_trim = None;
             message.wait = None;
         }

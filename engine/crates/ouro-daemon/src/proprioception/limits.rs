@@ -25,9 +25,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Limit {
-    /// The first name of whom it is about.
+    /// Whom it is about.
     pub about: String,
-    /// The first name of who said it, when that is someone else.
+    /// Who said it, when that is someone else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub said_by: Option<String>,
     pub text: String,
@@ -61,10 +61,18 @@ pub(super) fn own(
         let friend = friends
             .iter()
             .find(|f| Some(f.id.as_str()) == id.as_str())?;
-        if matches!(audience, Audience::PeerBoard) && is_agent(friend) {
-            return None;
+        let name = first(friend)?;
+        if is_agent(friend) {
+            if matches!(audience, Audience::PeerBoard) {
+                return None;
+            }
+            if friends.iter().any(|other| {
+                other.id != friend.id && other.name.split_whitespace().next() == Some(name.as_str())
+            }) {
+                return Some(format!("{} (agent, friend_id: {})", friend.name, friend.id));
+            }
         }
-        first(friend)
+        Some(name)
     };
     let files = std::fs::read_dir(bundle_root.join("friends/_impressions"));
     let kept: Vec<Value> = files

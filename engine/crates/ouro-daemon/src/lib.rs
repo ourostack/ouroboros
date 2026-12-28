@@ -6943,7 +6943,8 @@ impl Daemon {
             .as_ref()
             .and_then(|desk| desk.changed(history.iter().chain([&user_message]), &self.redactor));
         push_line(&mut evidence, &changed.unwrap_or_default());
-        let user_message = resume::mark(user_message, key);
+        let mut user_message = resume::mark(user_message, key);
+        user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {
             // The prompt never reaches the model, and is not kept.
@@ -7547,16 +7548,21 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
-        // The turn goes on under the board it started with. The approval itself may
-        // carry no roster, so check the saved opening before replaying earlier turns.
+        // The approver's chat and the session's latest board can have different
+        // readers. Only the saved opening can establish a group's original audience.
+        let opening = history.get(opened);
+        let audience = opening.and_then(|m| m.group_all_family);
+        let group = audience.is_some()
+            || req.group.is_some()
+            || opening.is_some_and(recent_exchange::opened_in_group);
         let view = proprioception::now_board::View {
-            whole: self.steering.whole(&req.session),
+            whole: if group {
+                req.trust == Trust::Family && audience == Some(true)
+            } else {
+                self.steering.whole(&req.session)
+            },
             ..self.view(req, &shared.arc, &req.session)
         };
-        let group = req.group.is_some()
-            || history
-                .get(opened)
-                .is_some_and(recent_exchange::opened_in_group);
         let history_trust = if group {
             view.history_trust(req.trust)
         } else {
