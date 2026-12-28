@@ -813,6 +813,66 @@ describe("session events", () => {
     expect(describeCurrentSessionTiming(events, Date.parse("2026-04-09T11:00:00Z"))).toContain("i last replied 40m ago; 1 unanswered inbound message")
   })
 
+  describe("answers saved as tool calls", () => {
+    const question = { role: "user", content: "Can you check the departure time?" }
+    const replyAt = "2026-04-09T10:20:00.000Z"
+    const call = (name: string, args = "{}") => ({
+      role: "assistant", content: null, time: { recordedAt: replyAt },
+      toolCalls: [{ id: "final", type: "function", function: { name, arguments: args } }],
+    })
+    const settle = call("settle", '{"answer":"10:02"}')
+    const result = (content: string, toolCallId = "final") => ({ role: "tool", toolCallId, content })
+    const delivered = result("(delivered)")
+    async function timing(...events: object[]) {
+      const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
+      return deriveSessionChronology(parseSessionEnvelope({ version: 2, projection: {}, events: [question, ...events] })!.events)
+    }
+
+    it.each([
+      "(delivered)",
+      "(delivered; check-back check-back-123 filed for 2026-04-10T10:00:00Z)",
+      "direct reply delivered. resume the unresolved obligation now and keep working until you can finish or clearly report that you are blocked.",
+    ])("records the time of a confirmed answer: %s", async (ack) => {
+      expect(await timing(settle, result(ack), question)).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
+    })
+
+    it.each([
+      ["refused", [settle, result("rejected: settle must be the only tool call.")]],
+      ["missing", [settle]],
+      ["wrong id", [settle, result("(delivered)", "other")]],
+      ["conflicting id", [settle, { ...delivered, relations: { toolCallId: "other" } }]],
+      ["interrupted by a system event", [settle, { role: "system", content: "new turn" }, delivered]],
+      ["reused id", [settle, result("rejected"), settle]],
+      ["another turn", [settle, call("lookup"), delivered]],
+      ["private", [settle, result("(settled)")]],
+      ["unconfirmed", [settle, result("(reply prepared; delivery unconfirmed)")]],
+      ["empty", [call("settle", '{"answer":" "}'), delivered]],
+      ["malformed", [call("settle", "{"), delivered]],
+      ["progress", [call("speak", '{"message":"Checking"}'), result("(spoken)")]],
+      ["private rest", [call("rest"), result("(resting)")]],
+      ["refused silence", [call("observe"), result("rejected")]],
+      ["outbound notice", [{ ...settle, provenance: { outbound: { origin: "reminder", deliveryId: "r" } } }, delivered]],
+    ] as const)("leaves the sender waiting: %s", async (_reason, events) => {
+      expect(await timing(...events)).toMatchObject({ lastReplyAt: null, unansweredInboundCount: 1 })
+    })
+
+    it("handles a deliberate silence without inventing a reply or losing another request", async () => {
+      const silence = [call("observe"), result("(silenced)")]
+      expect(await timing(...silence)).toMatchObject({ lastReplyAt: null, lastOutboundAt: null, unansweredInboundCount: 0 })
+      expect(await timing(settle, result("rejected"), question, ...silence, ...silence, question)).toMatchObject({
+        lastReplyAt: null, unansweredInboundCount: 2,
+      })
+    })
+
+    it("does not use one transport confirmation to clear another request in the same chat", async () => {
+      const prepared = result("(reply prepared; delivery unconfirmed)")
+      const confirmed = { ...question, provenance: { inbound: { messageId: "second", answered: true } } }
+      expect(await timing(settle, prepared, confirmed, settle, prepared)).toMatchObject({
+        lastReplyAt: replyAt, unansweredInboundCount: 1,
+      })
+    })
+  })
+
   it("describes current session timing with reply cadence and unanswered inbound count", async () => {
     const { describeCurrentSessionTiming } = await import("../../heart/session-events")
 

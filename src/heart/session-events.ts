@@ -7,6 +7,7 @@ import type { ApprovalSuspensionCheckpoint } from "./tool-approval"
 import { emitNervesEvent } from "../nerves/runtime"
 import {
   extractStructuredOutputsFromEvents,
+  extractVisibleTextFromAssistantToolCalls,
   type StructuredOutput,
 } from "./structured-output"
 import { imageIdentity, leaveOldImages, leaveOldImagesBeforeSave } from "./saved-images"
@@ -77,8 +78,8 @@ export interface SessionEventProvenance {
   sourceMessageIndex: number | null
   /** Present on a message recorded after the agent sent it from outside this conversation's turn. */
   outbound?: SessionEventOutbound
-  /** Present on a friend's message whose transport gave it an id (an iMessage GUID). */
-  inbound?: { messageId: string }
+  /** A transport id, and for A2A, whether the journal confirmed the answer after the turn returned. */
+  inbound?: { messageId: string; answered?: true }
 }
 
 /**
@@ -1371,32 +1372,61 @@ export function extractEventText(event: SessionEvent): string {
   return contentText(event.content)
 }
 
+export const DIRECT_REPLY_DELIVERED = "direct reply delivered. resume the unresolved obligation now and keep working until you can finish or clearly report that you are blocked."
+
+function terminalResponse(event: SessionEvent, result: SessionEvent | undefined, inbound: SessionEvent | undefined): "reply" | "silent" | "transport" | null {
+  const [call] = event.toolCalls
+  // Terminal calls run alone. Call ids can recur on later turns, so only their own next result counts.
+  if (event.toolCalls.length !== 1 || !call || call.type !== "function" || !call.id.trim()
+    || result?.role !== "tool" || result.toolCallId !== call.id
+    || (result.relations.toolCallId !== null && result.relations.toolCallId !== call.id)
+    || typeof result.content !== "string") return null
+  if (call.function.name === "observe" && result.content === "(silenced)") return "silent"
+  if (call.function.name !== "settle" || !extractVisibleTextFromAssistantToolCalls(event.toolCalls)) return null
+  const ack = result.content
+  if (ack === DIRECT_REPLY_DELIVERED || /^\(delivered(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "reply"
+  if (inbound?.provenance.inbound?.answered && /^\(reply prepared; delivery unconfirmed(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "transport"
+  return null
+}
+
 export function deriveSessionChronology(events: SessionEvent[]): SessionChronology {
   events = selectEffectiveSessionEvents(events)
   let lastInboundAt: string | null = null
   let lastOutboundAt: string | null = null
   let lastReplyAt: string | null = null
   let lastActivityAt: string | null = null
-  let lastReplySequence = -1
+  let unansweredInboundCount = 0
+  let currentInbound: SessionEvent | undefined
 
-  for (const event of events) {
+  for (const [index, event] of events.entries()) {
     if (event.role === "system") continue
     const at = bestEventTimestamp(event)
     lastActivityAt = at
     if (event.role === "user") {
       lastInboundAt = at
+      currentInbound = event
+      unansweredInboundCount++
     }
-    if (event.role === "assistant") {
-      // A notice restarts the quiet period without answering a waiting sender.
+    if (event.role !== "assistant") continue
+    // A notice restarts the quiet period without answering a waiting sender.
+    if (event.provenance.outbound) {
       lastOutboundAt = at
-      if (event.provenance.outbound || event.toolCalls.length > 0) continue
-      if (!contentText(event.content).trim() && event.attachments.length === 0) continue
-      lastReplyAt = at
-      lastReplySequence = event.sequence
+      continue
     }
+    const response = event.toolCalls.length ? terminalResponse(event, events[index + 1], currentInbound) : null
+    if (response === "silent") {
+      // Silence handles this message only. It cannot answer an earlier request.
+      if (currentInbound) unansweredInboundCount--
+      currentInbound = undefined
+      continue
+    }
+    lastOutboundAt = at
+    if (event.toolCalls.length ? !response : !contentText(event.content).trim() && event.attachments.length === 0) continue
+    lastReplyAt = at
+    // A2A confirms one request, even if another in the same chat lost its connection.
+    unansweredInboundCount = response === "transport" ? unansweredInboundCount - 1 : 0
+    currentInbound = undefined
   }
-
-  const unansweredInboundCount = events.filter((event) => event.role === "user" && event.sequence > lastReplySequence).length
 
   return {
     lastInboundAt,
@@ -1498,7 +1528,7 @@ function normalizeSessionEvent(event: Record<string, unknown>, index: number, re
       ...(isSessionEventOutbound(provenance?.outbound)
         ? { outbound: { origin: provenance.outbound.origin, deliveryId: provenance.outbound.deliveryId } }
         : {}),
-      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId } } : {}),
+      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId, ...(inbound?.answered === true ? { answered: true as const } : {}) } } : {}),
     },
   }
 }
