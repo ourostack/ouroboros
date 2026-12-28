@@ -52,6 +52,11 @@ pub struct Skill {
 }
 
 impl Skill {
+    /// Its name and when it is for, as an agent is told of it.
+    pub fn prompt_line(&self) -> String {
+        format!("- {}: {}", self.name, self.description.trim())
+    }
+
     /// Parse a `SKILL.md` document. Errors are plain reasons.
     pub fn parse(text: &str, source: Source) -> Result<Skill, String> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -314,7 +319,8 @@ impl SkillRegistry {
             "Your skills, each with when it is for. When a task you're given, or the next step of your work, fits one, load it with load_skill, if you have that tool, and follow it before you go on. Plain chat and quick answers need none.",
         );
         for skill in self.list() {
-            text.push_str(&format!("\n- {}: {}", skill.name, skill.description.trim()));
+            text.push('\n');
+            text.push_str(&skill.prompt_line());
         }
         text
     }

@@ -669,21 +669,68 @@ struct BundleVersion {
     extensions: Arc<BundleExtensions>,
     /// `list_skills` and `load_skill` over `extensions`, built when a turn first needs them.
     skill_tools: OnceLock<Arc<SkillTools>>,
-    /// The agent's instructions, then its skills. The same on every turn until a skill changes,
-    /// so it stays in the cached prefix.
-    instructions: OnceLock<String>,
+    prompt: Arc<SkillsPrompt>,
     next: OnceLock<Box<BundleVersion>>,
 }
+
+/// The skills an agent's instructions list, and those instructions with the list once a turn has
+/// used them. Bundle versions share it until a skill is edited or goes, so it stays in the cached
+/// prefix. Skills that join later, as Desk's do when its download outlasts the start, don't change
+/// it: each conversation is told of those once ([`BundleVersion::late_skills`]).
+struct SkillsPrompt {
+    extensions: Arc<BundleExtensions>,
+    instructions: OnceLock<String>,
+}
+
+/// Says that skills came after a conversation's instructions were written. The turn-context
+/// contract has a later block replace this one, so it says that these stay.
+const LATE_SKILLS: &str = "These skills joined after your instructions were written. You have them on later turns too; load one with load_skill, like those your instructions list:";
 
 impl BundleVersion {
     fn new(bundle: Bundle, extensions: Arc<BundleExtensions>) -> Self {
         Self {
             bundle,
+            prompt: Arc::new(SkillsPrompt {
+                extensions: Arc::clone(&extensions),
+                instructions: OnceLock::new(),
+            }),
             extensions,
             skill_tools: OnceLock::new(),
-            instructions: OnceLock::new(),
             next: OnceLock::new(),
         }
+    }
+
+    /// Keeps the skills list of `before` in the instructions if a turn was already sent it and
+    /// each skill `before` had is still here with the same description.
+    fn keeping_prompt_of(mut self, before: &BundleVersion) -> Self {
+        let now = &self.extensions.skills;
+        let same = |had: &ouro_hands::skills::Skill| {
+            now.get(&had.name)
+                .is_some_and(|skill| skill.prompt_line() == had.prompt_line())
+        };
+        if before.prompt.instructions.get().is_some() && before.extensions.skills.list().all(same) {
+            self.prompt = Arc::clone(&before.prompt);
+        }
+        self
+    }
+
+    /// The lines for skills the instructions don't list and no block of `told` names, under
+    /// [`LATE_SKILLS`]. Empty when there are none. One whose block was trimmed is told again.
+    fn late_skills(&self, told: &[&str]) -> String {
+        let listed = &self.prompt.extensions.skills;
+        let late = self.extensions.skills.list();
+        let late = late.filter(|skill| listed.get(&skill.name).is_none());
+        let late: Vec<String> = late
+            .map(|skill| neutralize_turn_context_tags(&skill.prompt_line()).into_owned())
+            .filter(|line| {
+                let whole = format!("\n{line}\n");
+                !told.iter().any(|block| block.contains(&whole))
+            })
+            .collect();
+        if late.is_empty() {
+            return String::new();
+        }
+        format!("{LATE_SKILLS}\n{}", late.join("\n"))
     }
 
     fn latest(&self) -> &BundleVersion {
@@ -703,12 +750,8 @@ impl BundleVersion {
 
     /// `instructions`, then what the agent's skills are and when each is for.
     fn instructions(&self, instructions: &str) -> &str {
-        self.instructions.get_or_init(|| {
-            [instructions, &self.extensions.skills.for_prompt()]
-                .join("\n\n")
-                .trim_end()
-                .into()
-        })
+        let prompt = &self.prompt;
+        (prompt.instructions).get_or_init(|| with_skills(instructions, &prompt.extensions.skills))
     }
 
     /// `tools`, telling of the newest version's skills and plugins.
@@ -727,6 +770,11 @@ impl BundleVersion {
             clock: Arc::clone(clock),
         })
     }
+}
+
+fn with_skills(instructions: &str, skills: &ouro_hands::skills::SkillRegistry) -> String {
+    let told = [instructions, &skills.for_prompt()].join("\n\n");
+    told.trim_end().into()
 }
 
 /// The daemon's tools, with `list_skills`, `load_skill` and the plugins in `sense_status` answered
@@ -5317,7 +5365,8 @@ impl Daemon {
                 Arc::clone(&latest.extensions)
             }
         };
-        let version = BundleVersion::new(watcher.bundle().clone(), extensions);
+        let version =
+            BundleVersion::new(watcher.bundle().clone(), extensions).keeping_prompt_of(latest);
         let configured = version.bundle.agent.clone();
         // Only this method appends, under the watcher's lock, so `latest` has no successor yet.
         let _ = latest.next.set(Box::new(version));
@@ -6012,7 +6061,8 @@ impl Daemon {
             .map(|f| (format!("psyche/{}", f.name), f.content.len()))
             .collect();
         sections.push(("instructions".into(), self.instructions.len()));
-        sections.push(("skills".into(), self.extensions().skills.for_prompt().len()));
+        let listed = &self.versions.latest().prompt.extensions.skills;
+        sections.push(("skills".into(), listed.for_prompt().len()));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -6021,10 +6071,13 @@ impl Daemon {
     }
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
-    /// evidence on it, so the turn's `evidence` goes in an uncached second system block.
+    /// evidence on it, so the turn's `evidence` goes in an uncached second system block. Its
+    /// conversation is new, so its instructions list every skill there is now.
     fn subagent_turn_config(&self, req: &TurnRequest, model: &str, evidence: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
+        let now = with_skills(&self.instructions, &self.extensions().skills);
         let mut input = self.prompt_input(&cfg);
+        input.static_instructions = &now;
         input.volatile_context = Some(evidence);
         cfg.system = ouro_mind::assemble(&input).system;
         cfg
@@ -6611,6 +6664,18 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
+        // a clean one gets no history, so what only they left out has to be said again.
+        let mine = format!("trust: {} (", format_trust(req.trust));
+        let told: Vec<&str> = history
+            .iter()
+            .filter(|_| !req.clean_context)
+            .filter_map(turn_context_of)
+            .filter(|block| {
+                !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
+            })
+            .collect();
+        let late_skills = self.versions.latest().late_skills(&told);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -6618,17 +6683,6 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
-            // a clean one gets no history, so what only they left out has to be said again.
-            let mine = format!("trust: {} (", format_trust(req.trust));
-            let told: Vec<&str> = history
-                .iter()
-                .filter(|_| !req.clean_context)
-                .filter_map(turn_context_of)
-                .filter(|block| {
-                    !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
-                })
-                .collect();
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -6823,6 +6877,9 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
+        if !private_notice {
+            push_line(&mut evidence, &late_skills);
+        }
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
