@@ -68,6 +68,30 @@ fn a_person_the_other_copy_calls_an_agent_without_a_key_is_still_joined() {
     assert_eq!(read(&[a, b]).unwrap()["name"], "Pat");
 }
 
+/// A followed key change stays followed whichever copy has it. Two answers for one old key are
+/// never settled by which line comes first.
+#[test]
+fn key_changes_are_kept_unless_the_copies_disagree() {
+    let both_orders = |older: Value, newer: Value| {
+        let [mut a, mut b] = copies();
+        a["retiredDids"] = older;
+        b["retiredDids"] = newer;
+        let read = |rows: &[Value]| read(rows).map(|pat| pat["retiredDids"].clone());
+        let one_way = read(&[a.clone(), b.clone()]);
+        assert_eq!(read(&[b, a]), one_way);
+        one_way
+    };
+    let kept = json!({"did:key:old": "did:key:new"});
+    assert_eq!(both_orders(kept.clone(), Value::Null), Ok(kept.clone()));
+    assert_eq!(both_orders(kept.clone(), kept.clone()), Ok(kept.clone()));
+    assert_eq!(
+        both_orders(kept.clone(), json!({"did:key:older": "did:key:old"})),
+        Ok(json!({"did:key:old": "did:key:new", "did:key:older": "did:key:old"}))
+    );
+    let other = json!({"did:key:old": "did:key:other"});
+    assert!(both_orders(kept, other).is_err());
+}
+
 #[test]
 fn different_notes_under_one_key_are_both_kept() {
     let [mut a, mut b] = copies();

@@ -356,10 +356,13 @@ fn join(text: &str, id: &str) -> Result<Value, String> {
         .collect()
     });
     // A key change either copy followed stays followed, or the peer's older messages lose their owner.
-    let retired: Map<String, Value> = (rows.iter())
-        .filter_map(|row| row.record.get("retiredDids")?.as_object().cloned())
-        .flatten()
-        .collect();
+    let mut retired = Map::new();
+    let changes = (rows.iter()).filter_map(|row| row.record.get("retiredDids")?.as_object());
+    for (old, new) in changes.flatten() {
+        if retired.entry(old).or_insert_with(|| new.clone()) != new {
+            return Err("the two copies disagree about which key replaced an old one".into());
+        }
+    }
     // What has no rule comes from the record written last.
     let latest = rows.iter().max_by_key(|r| r.text("updatedAt", ""));
     let last = |key: &str| latest.and_then(|r| r.record.get(key));
