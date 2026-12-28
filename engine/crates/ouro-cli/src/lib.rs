@@ -937,7 +937,7 @@ const COMMANDS: &[Command] = &[
                 "limit",
                 1,
                 ouro_arc::MAX_MEMORY_LIMIT as u64,
-                "Most promises to show, 1 to 25 (default: 25)",
+                "Most promises to show, 1 to 30 (default: 30)",
             ),
         ],
         refusals: &[
