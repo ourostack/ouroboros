@@ -6,13 +6,13 @@ use super::{
     Startup, Status, parse_entries,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
+use crate::friends_living::FRIENDS_PACKAGE as FRIENDS;
 use crate::heart::copies::Turn;
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-const FRIENDS: &str = "@ouro.bot/friends";
 const REGISTRY: &str = "https://registry.npmjs.org";
 
 pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
@@ -25,7 +25,7 @@ pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
 
 // Only the package argument of this known invocation, never a server name, scope prefix,
 // argument to another program, version range, or npm option.
-fn version(entry: &McpServerEntry) -> Option<Version> {
+pub(super) fn version(entry: &McpServerEntry) -> Option<Version> {
     let McpEntryTransport::Stdio { command, args, .. } = &entry.transport else {
         return None;
     };
@@ -151,7 +151,9 @@ impl Package {
 
 // Friends through alpha.58 reports a constant 0.1.0 in initialize. For that handshake the
 // evidence is the exact npx invocation that connected, never the current file or latest tag.
-fn running(client: &Client, launch: &Version) -> Option<Version> {
+// A server of another name, such as a proxy or a fork, says its own version and not that of the
+// friends behind it.
+pub(super) fn running(client: &Client, launch: &Version) -> Option<Version> {
     let info = client.server_info();
     if info["name"] != "friends-mcp-server" {
         return None;
