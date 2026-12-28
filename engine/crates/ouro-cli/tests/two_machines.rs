@@ -432,6 +432,9 @@ fn a_clone_says_when_it_compared_nothing_and_a_running_daemon_takes_up_sync() {
     agent["sync"]["enabled"] = json!(false);
     std::fs::write(&path, agent.to_string()).unwrap();
     v2(&["up"]);
+    // An earlier clone turned sync on, and stopped before the daemon took it up.
+    agent["sync"]["enabled"] = json!(true);
+    std::fs::write(&path, agent.to_string()).unwrap();
     let (code, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
     assert_eq!(said["data"]["compared"], true, "{said}");
     assert_eq!(code, Some(3), "{said}");
@@ -487,6 +490,12 @@ fn a_clone_that_cannot_be_an_agent_here_keeps_nothing_and_changes_nothing() {
     assert_eq!(said["error"]["code"], "folder_taken", "{said}");
     let fix = said["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("--agent <another name>"), "{fix}");
+    assert!(!fix.contains("sign-in"), "{fix}");
+    let (_, said) = clone_to(&home, &["https://me:s3cret@127.0.0.1:1/ada.git"]);
+    assert_eq!(said["error"]["code"], "folder_taken", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("with the sign-in put back"), "{fix}");
+    assert!(!said.to_string().contains("s3cret"), "{said}");
     let mine = std::fs::read_to_string(taken.join("agent.json")).unwrap();
     assert_eq!(mine, r#"{"mine": true}"#);
 }
