@@ -1,0 +1,1 @@
+A reminder handed to a busy chat now waits for that chat to send it, even after a restart. If delivery can't be confirmed, the reminder shows as undelivered instead of running again and risking a duplicate.

@@ -3530,6 +3530,174 @@ fn until_sent<T>(w: &World, up: &[&Copy], send: JoinHandle<T>) -> T {
 }
 
 #[test]
+fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "chat did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = json!({"sense":"teams","conversation_id":"a:chat","text":"Time to stretch."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    second.remind_in(Some(("teams", "a:chat")), "stretch", w.clock.now_ms());
+    let making = first.copies.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let over = done.clone();
+    let worker = std::thread::spawn(move || {
+        while !over.load(SeqCst) {
+            making.make_calls();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    // Stop the sender's notes immediately after the hand-off. The holding machine must
+    // still leave the occurrence alone after the usual takeover window.
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while second
+        .store
+        .latest_habit_receipt("stretch")
+        .unwrap()
+        .is_none()
+    {
+        assert!(std::time::Instant::now() < until, "no hand-off");
+        w.pass(15 * SECOND, &up);
+    }
+    done.store(true, SeqCst);
+    worker.join().unwrap();
+    first.copies.beat();
+    first.copies.take_in_tasks().unwrap();
+    assert!(first.store.get_scheduled_task("stretch").unwrap().is_some());
+    w.pass(6 * MINUTE, &[&first]);
+    let pending = second
+        .store
+        .latest_habit_receipt("stretch")
+        .unwrap()
+        .unwrap();
+    hangs.store(false, SeqCst);
+    assert_eq!(pending.outcome, "handed");
+    assert_eq!(total(&up, "remember stretch"), 1);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    w.pass(3 * MINUTE, &up);
+    let receipts = second.store.list_habit_receipts(Some("stretch")).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "completed");
+    assert_eq!(total(&up, "remember stretch"), 1);
+    let sent = teams.sent.lock().unwrap();
+    assert_eq!(
+        sent.iter()
+            .filter(|s| s.contains("Time to stretch."))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
+    let (w, first, second, _teams) = teams_on_the_first();
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    let due = w.clock.now_ms();
+    second.remind_in(Some(("teams", "a:chat")), "early", due);
+    let run = format!("scheduled:early:{due}");
+    second
+        .store
+        .forward_reminder(&run, "mini", "early-send", Some(due + 3 * MINUTE))
+        .unwrap();
+    w.pass(2 * MINUTE, &up);
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("early")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "running"
+    );
+    let send = ouro_arc::SideEffectAttempt {
+        idempotency_key: "early-send",
+        action: ouro_sense_sdk::method::OUTBOUND,
+        digest: "synthetic",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    first
+        .store
+        .begin_side_effect(&send, w.clock.now_ms())
+        .unwrap();
+    first
+        .store
+        .record_receipt(
+            "early-send",
+            &json!({"external_message_id":"synthetic"}),
+            w.clock.now_ms(),
+        )
+        .unwrap();
+    w.pass(2 * MINUTE, &up);
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("early")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "completed"
+    );
+    assert_eq!(total(&up, "remember early"), 0);
+}
+
+#[test]
+fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash() {
+    let (w, first, second, _teams) = teams_on_the_first();
+    w.pass(5 * MINUTE, &[&first, &second]);
+    let due = w.clock.now_ms();
+    for id in ["withdrawn", "interrupted"] {
+        second.remind_in(Some(("teams", "a:chat")), id, due);
+        let run = format!("scheduled:{id}:{due}");
+        let key = format!("{id}-send");
+        second
+            .store
+            .forward_reminder(&run, "mini", &key, Some(due + 3 * MINUTE))
+            .unwrap();
+        if id == "interrupted" {
+            // The old receiver recorded the request and stopped before dispatch.
+            first
+                .store
+                .expect_forwarded_reminder(&run, "studio", &key)
+                .unwrap();
+        }
+    }
+    // Neither request can start now, and only the second left a record.
+    w.clock.advance(5 * MINUTE);
+    let mut failures = Vec::new();
+    for _ in 0..12 {
+        w.clock.advance(30 * SECOND);
+        second.copies.beat();
+        first.copies.beat();
+        failures.extend(second.scheduler.tick().errors);
+    }
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    for id in ["withdrawn", "interrupted"] {
+        assert!(failures.iter().any(|why| why.contains(id)));
+        assert_eq!(
+            second
+                .store
+                .get_scheduled_task(id)
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "failed"
+        );
+        assert_eq!(total(&[&first, &second], &format!("remember {id}")), 0);
+    }
+}
+
+#[test]
 fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     let (w, first, second, teams) = teams_on_the_first();
     let on = second.copies.senses_elsewhere();
