@@ -5850,12 +5850,17 @@ impl Host {
         };
         let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
         if let Some(to) = self.address(sense_id, &p, &session) {
-            let since = self.now().saturating_sub(OWED_WINDOW_MS);
-            let read = self.inner.store.read_by_answer(turn, answered, since);
-            let read = read.unwrap_or_default();
+            let read = self.read_by(turn, answered);
             let group = self.group_in(&p);
             self.told_arrived(&to, group.as_ref(), &params.text, receipt, read.as_deref());
         }
+    }
+
+    /// The messages that `turn`, answering `answered`, had read, when its chat has had others.
+    pub(crate) fn read_by(&self, turn: &str, answered: &str) -> Option<Vec<String>> {
+        let since = self.now().saturating_sub(OWED_WINDOW_MS);
+        let read = self.inner.store.read_by_answer(turn, answered, since);
+        read.unwrap_or_default()
     }
 
     /// Tells the runner that `text`, a turn's own words, reached `to` with `receipt`, and which
