@@ -12,13 +12,16 @@ use std::time::{Duration, Instant};
 
 // 10 s: tooling drain 2026-12-27, match the usual catch-up cadence; derived.
 const PERIOD: Duration = Duration::from_secs(10);
+// 5 s: Slugger 2026-12-27, allow headroom over the 2.48 s sample on a busy Mac (#3791); derived.
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 // 60 s: tooling drain 2026-12-27, require two increases within #3791's minute to filter a burst; guess.
 const RETRY_WINDOW_MS: u64 = 60_000;
 
-// Allow a missed sample, but don't reuse evidence across sleep or a stalled observer.
+// Samples start a period apart. The next good one after a miss can also
+// take its full budget before we see its counters.
 pub(crate) fn fresh(at: u64, now: u64) -> bool {
     now.checked_sub(at)
-        .is_some_and(|age| Duration::from_millis(age) <= PERIOD * 2)
+        .is_some_and(|age| Duration::from_millis(age) <= PERIOD * 2 + SAMPLE_TIMEOUT)
 }
 
 #[derive(Default)]
@@ -34,6 +37,7 @@ struct Flow {
 struct Watch {
     flows: HashMap<String, Flow>,
     checked: Option<u64>,
+    missed: bool,
     // Traffic on connections that were already working alongside a stalled one
     // cannot establish its recovery, even when the stalled connection disappears.
     unrelated: HashSet<String>,
@@ -41,13 +45,24 @@ struct Watch {
 
 impl Watch {
     fn observe(&mut self, csv: Option<&str>, now: u64) -> &'static str {
+        let current = self.checked.is_some_and(|at| fresh(at, now));
         let Some(mut flows) = csv.and_then(push_flows) else {
-            self.flows.clear();
-            self.checked = None;
+            if current && !self.missed {
+                self.missed = true;
+                // Keep a live warning and the baseline, but a missed read
+                // can't prove the Mac is still receiving.
+                if self.flows.values().any(|flow| flow.retrying) {
+                    return "retrying";
+                }
+            } else {
+                self.flows.clear();
+                self.checked = None;
+            }
             return "unavailable";
         };
+        self.missed = false;
         let mut receiving = false;
-        if self.checked.is_some_and(|at| fresh(at, now)) {
+        if current {
             for (key, flow) in &mut flows {
                 let Some(prev) = self.flows.get(key) else {
                     continue;
@@ -139,10 +154,12 @@ pub(crate) fn monitor(shutdown: &ShutdownSignal, health: &SendHealth) {
     let mut watch = Watch::default();
     health.record_push(now_ms(), "unavailable");
     loop {
+        let started = Instant::now();
         let csv = sample(shutdown);
         let now = now_ms();
-        health.record_push(now, watch.observe(csv.as_deref(), now));
-        if shutdown.wait(PERIOD) {
+        let state = watch.observe(csv.as_deref(), now);
+        health.record_push(watch.checked.unwrap_or(now), state);
+        if shutdown.wait(PERIOD.saturating_sub(started.elapsed())) {
             break;
         }
     }
@@ -162,8 +179,7 @@ fn sample(shutdown: &ShutdownSignal) -> Option<String> {
         "-J",
         "state,bytes_in,re-tx",
     ]);
-    // 2 s: tooling drain 2026-12-27, keep a slow sample well inside the polling period; guess.
-    capture(&mut cmd, shutdown, Duration::from_secs(2))
+    capture(&mut cmd, shutdown, SAMPLE_TIMEOUT)
 }
 
 fn capture(cmd: &mut Command, shutdown: &ShutdownSignal, budget: Duration) -> Option<String> {
@@ -216,6 +232,32 @@ mod tests {
         format!(
             "{HEADER}12:30:00,tcp4 192.0.2.1:{port}<->192.0.2.2:5223,Established,{received},{retries},\n"
         )
+    }
+
+    #[test]
+    fn a_missed_sample_between_retries_on_a_busy_mac_preserves_the_warning() {
+        // macOS 27.3.1 has no time column. Each apsd has its own counters.
+        let counters = |retries: u64, other: u64| {
+            format!(
+                ",state,bytes_in,re-tx,\n\
+                 apsd.10,,100,{retries},\n\
+                 tcp4 192.0.2.1:1000<->192.0.2.2:5223,Established,100,{retries},\n\
+                 apsd.20,,{other},0,\n\
+                 tcp4 192.0.2.1:1001<->192.0.2.3:5223,Established,{other},0,\n"
+            )
+        };
+        let mut watch = Watch::default();
+        assert_eq!(watch.observe(Some(&counters(0, 1)), 0), "quiet");
+        assert_eq!(watch.observe(Some(&counters(8, 2)), 10_000), "receiving");
+        watch.observe(None, 25_000);
+        // A timeout followed by a 2.48 s read, as long as the reporter's slowest sample.
+        assert_eq!(watch.observe(Some(&counters(16, 3)), 32_480), "retrying");
+        assert_eq!(watch.observe(None, 45_000), "retrying");
+        assert_eq!(watch.observe(None, 50_000), "unavailable");
+        assert_eq!(watch.observe(Some(&counters(24, 4)), 51_000), "quiet");
+        assert_eq!(watch.observe(Some(&counters(32, 5)), 61_000), "receiving");
+        watch.observe(None, 71_000);
+        assert_eq!(watch.observe(Some(&counters(40, 6)), 120_000), "quiet");
     }
 
     #[test]
@@ -287,14 +329,14 @@ mod tests {
                 assert_eq!(state, "retrying");
             }
         }
+        assert_eq!(watch.observe(None, 30_000), "retrying");
         for input in [
-            None,
             Some("unknown format"),
             Some(HEADER),
             Some("time,,state,bytes_in,re-tx,\n00:01,tcp4 l:5223<->r:80,Established,10,3,"),
             Some("time,,state,bytes_in,re-tx,\n00:01,tcp4 l:10<->r:5223,Established,?,3,"),
         ] {
-            assert_eq!(watch.observe(input, 30_000), "unavailable");
+            assert_eq!(watch.observe(input, 40_000), "unavailable");
         }
         assert_eq!(watch.observe(Some(&sample(1001, 0, 10)), 40_000), "quiet");
     }
@@ -328,6 +370,7 @@ mod tests {
         assert_eq!(watch.observe(Some(&csv), 0), "connecting");
         assert_eq!(watch.observe(Some(&csv), 10_000), "connecting");
         assert_eq!(watch.observe(Some(&csv), 20_000), "retrying");
-        assert_eq!(watch.observe(None, 30_000), "unavailable");
+        assert_eq!(watch.observe(None, 30_000), "retrying");
+        assert_eq!(watch.observe(None, 40_000), "unavailable");
     }
 }
