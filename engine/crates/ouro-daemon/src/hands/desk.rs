@@ -854,6 +854,10 @@ mod tests {
         let (daemon, _bundle) = open(json!({"name": "a", "desk": false, "plugins": named}));
         let had = daemon.extensions();
         assert!(had.skills.get("listen").is_some());
+        assert_eq!(
+            daemon.status().unwrap()["plugins"],
+            json!(["people-skills"])
+        );
         assert_eq!(had.skills.get("mine").unwrap().description, "my own");
         let problems = had.plugin_problems();
         assert_eq!(problems.len(), 2);

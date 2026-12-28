@@ -3560,6 +3560,7 @@ impl Daemon {
             "credential_waits": self.credentials.credential_waits(self.clock.now_ms()),
             "skills_count": self.extensions().skill_names().len(),
             "plugins_count": self.extensions().plugins.len(),
+            "plugins": self.extensions().plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             "pending_approvals": pending_approvals,
             "running_jobs": running_jobs,
             "snapshot_dirty": snapshot_dirty,
