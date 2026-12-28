@@ -20,6 +20,7 @@ const LINK: &str = "approve this: https://x/2fa";
 
 fn handed<'a>(text: &'a str, key: &'a str) -> Handed<'a> {
     Handed {
+        asked_by: None,
         from: FROM,
         text,
         in_reply_to: None,

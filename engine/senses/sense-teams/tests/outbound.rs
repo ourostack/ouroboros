@@ -111,6 +111,7 @@ fn attachment(handle: &str, name: Option<&str>, mime: &str, bytes: u64) -> Attac
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

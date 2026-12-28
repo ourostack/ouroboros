@@ -479,6 +479,7 @@ fn stuck_on(rig: &Rig, transport: &str, key: &str, at_ms: u64) {
 fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_idempotency: bool) {
     use sha2::{Digest, Sha256};
     let payload = serde_json::to_value(OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

@@ -201,6 +201,7 @@ impl DaemonTurnRunner {
         turn.reply_to = req.reply_to.clone();
         turn.clean_context = req.clean_context;
         turn.inbound_key = req.inbound_key.clone();
+        turn.asked_by = req.sender.asked_by.clone();
         turn
     }
 
@@ -492,14 +493,9 @@ impl TurnRunner for DaemonTurnRunner {
     ) -> Result<(), String> {
         let recorder = self.daemon.outbound_recorder("send_message");
         let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
-            let (message_id, replayed) = host.send_proactive_with_receipt(
-                sense,
-                conversation_id,
-                handed.in_reply_to,
-                handed.text,
-                &[],
-                handed.key,
-            )?;
+            let to = handed.to(sense, conversation_id);
+            let (message_id, replayed) =
+                host.send_proactive_to(&to, handed.text, &[], handed.key)?;
             Ok(Sent {
                 message_id,
                 replayed,

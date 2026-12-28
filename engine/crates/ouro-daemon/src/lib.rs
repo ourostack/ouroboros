@@ -88,7 +88,7 @@ pub use ouro_sense_host::runner::REFUSAL_REPLY;
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_host::runner::refusal_notice;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use proprioception::steering::Steering;
+use proprioception::steering::{Asker, Steering};
 use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -392,6 +392,10 @@ pub struct TurnRequest {
     /// read, and never one that needs an approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<bool>,
+    /// Whose ask the message passes on, when another agent sent it and says so. `trust` is
+    /// already no more than theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<ouro_sense_sdk::AskedBy>,
 }
 
 impl TurnRequest {
@@ -418,6 +422,7 @@ impl TurnRequest {
             reply_to: None,
             clean_context: false,
             beside: None,
+            asked_by: None,
         }
     }
 }
@@ -6630,6 +6635,7 @@ impl Daemon {
             self.steering.note_ran(&req.session, tools);
         };
         note_ran(&history);
+        self.steering.note_asker(&req.session, Some(Asker::of(req)));
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
@@ -7100,6 +7106,8 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
+        // `req` names who approved, so a message this sends says only the asker's trust.
+        self.steering.note_asker(&req.session, None);
         // Whoever approved the call, the turn is still the asker's and sees what they may.
         let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
         let req = &TurnRequest {

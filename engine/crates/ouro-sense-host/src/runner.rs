@@ -346,10 +346,8 @@ pub trait TurnRunner: Send + Sync {
         conversation_id: &str,
         handed: &Handed<'_>,
     ) -> Result<(), String> {
-        host.send_proactive_with_attachments(
-            sense,
-            conversation_id,
-            handed.in_reply_to,
+        host.send_proactive_to(
+            &handed.to(sense, conversation_id),
             handed.text,
             &[],
             handed.key,
