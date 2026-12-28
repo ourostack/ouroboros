@@ -154,7 +154,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
@@ -172,14 +172,17 @@ jobs:
         # gh workflow run rust-v2.yml --ref <branch>
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
-        # process is slow, they take 25 to 29 minutes, so they get two jobs of their own there. The
-        # tests named `copies::a_...` take half that time. Linux runs everything in one job, with no part.
+        # process is slow, they take longest. On Windows that is 25 to 29 minutes, so they get two jobs of
+        # their own there, and the tests named `copies::a_...` take half that time. Linux and macOS run
+        # everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
         part: ['', daemon-copies, daemon, rest]
         exclude:
           - { os: ubuntu-latest, part: daemon-copies }
           - { os: ubuntu-latest, part: daemon }
           - { os: ubuntu-latest, part: rest }
-          - { os: macos-latest, part: '' }
+          - { os: macos-latest, part: daemon-copies }
+          - { os: macos-latest, part: daemon }
+          - { os: macos-latest, part: rest }
           - { os: windows-latest, part: '' }
         # What each part tests.
         include:
@@ -214,6 +217,12 @@ jobs:
         if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
+      # default of 3 at once. 24 at once was no faster than 12 (28 Dec, #3074).
+      - name: Run 12 tests at once
+        if: matrix.os == 'macos-latest'
+        run: echo RUST_TEST_THREADS=12 >> "$GITHUB_ENV"
+
       # Tests of what an agent on Linux sees of a phone's photos and videos skip without it.
       - name: Install ffmpeg
         if: matrix.os == 'ubuntu-latest'
@@ -222,14 +231,14 @@ jobs:
       - name: Test
         run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
 
+      - name: Start a daemon after its login keychain was set aside
+        if: matrix.os == 'macos-latest'
+        run: cargo test -p ouro-daemon --locked sign_ins -- --ignored
+
       # It replaces the runner's own login keychain, so it goes last.
       - name: Set the login keychain aside, as macOS can at a restart
-        if: matrix.os == 'macos-latest' && matrix.part == 'rest'
+        if: matrix.os == 'macos-latest'
         run: cargo test -p ouro-vault --locked -- --ignored
-
-      - name: Start a daemon after its login keychain was set aside
-        if: matrix.os == 'macos-latest' && matrix.part == 'daemon'
-        run: cargo test -p ouro-daemon --locked sign_ins -- --ignored
 
       - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest'
