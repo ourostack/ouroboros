@@ -185,6 +185,8 @@ Every inbound turn and tool call is governed by a host-owned trust lattice for p
 
 ### Where the shell and file tools reach
 
+The sandboxed shell column below describes macOS and Linux. On native Windows, `Own` and `Friend` require [per-copy setup](../../engine/README.md#windows-shell-below-family-trust). They can run foreground commands from the bundle root without access to bundle contents, including `state/tmp`, or the network. The file tool rules still apply.
+
 | Turn | Shell | File tools and attachments |
 |---|---|---|
 | `Family` (the owner and their family) | Runs unsandboxed, like the owner's own terminal: every file, the keychain, the network | Any file; paths may start with `~/` |
@@ -195,7 +197,7 @@ What is the owner's is whatever in the bundle decides trust, runs as code, or is
 
 A guest's list names what is shared (`SHARED` in `ouro-hands/src/fs.rs`), never what is private: an agent makes folders the engine has never heard of, so a new one starts hidden. A friend's recurring work goes through `schedule_task`, which runs at the trust of the turn that made it. The sandbox only ever allows, so the shell of the agent's own work also can't create a new entry at the top of the bundle; its file tools can. In an editor's session (`serve-acp`) the repository's own folders by those names are ordinary folders.
 
-Trust below Friend has no shell. There is nothing to configure: trust decides. Apple's bash puts heredocs in `/var/tmp` whatever `TMPDIR` says, so on macOS the sandbox also opens its `sh-thd-<number>` files there. On macOS, Family turns and the agent's own work get Ouro's `timeout` first on `PATH` because it stops its command when the call ends. A guest's shell can only run the system's `timeout`, where available, because the guest profile bars Perl. Each shell result's `sandbox` field says which mode ran. A sandboxed command that failed also gets `if_blocked`: what limits it (`by`, `why`) and the `fix`, since a refusal reads differently in every program. An unsandboxed command gets the daemon's own environment, so give the daemon's LaunchAgent or service a `PATH` with the tools it should find. A `shell` block left in `agent.json` from an older version does nothing, and `ouro-v2 doctor` says to remove it (`agent_json_key_unread`).
+Trust below Friend has no shell. Apple's bash puts heredocs in `/var/tmp` whatever `TMPDIR` says, so on macOS the sandbox also opens its `sh-thd-<number>` files there. On macOS, Family turns and the agent's own work get Ouro's `timeout` first on `PATH` because it stops its command when the call ends. A guest's shell can only run the system's `timeout`, where available, because the guest profile bars Perl. Each shell result's `sandbox` field says which mode ran. A sandboxed command that failed also gets `if_blocked`: what limits it (`by`, `why`) and the `fix`, since a refusal reads differently in every program. An unsandboxed command gets the daemon's own environment, so give the daemon's LaunchAgent or service a `PATH` with the tools it should find. A `shell` block left in `agent.json` from an older version does nothing, and `ouro-v2 doctor` says to remove it (`agent_json_key_unread`).
 
 ## Habits, Autonomy & Database Hygiene (`ouro-v2 db compact`)
 
