@@ -993,6 +993,15 @@ impl ScheduleTools {
                 ctx.session_id
             ));
         }
+        // Habit files are read before a turn, so what this turn wrote in one isn't known yet.
+        if let Some(root) = &self.bundle_root {
+            let read = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            if read.inserted + read.updated > 0
+                && let Some(hook) = &self.on_arc_write
+            {
+                hook();
+            }
+        }
         // A habit runs with the trust it declares (Family by default) and its summary comes back
         // to this turn, so a turn may only trigger one that runs with no more trust than it has.
         if let Some(rec) = self
