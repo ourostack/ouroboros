@@ -4,16 +4,49 @@ import hashlib
 import http.client
 import http.server
 import json
+import platform
 import shutil
 import socket
 import struct
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
 import zlib
 from contextlib import ExitStack
 from pathlib import Path
+
+
+def released_peer(root):
+    """Use a release from before file delivery, with its own HTTP cap and relay sender list."""
+    # GitHub release v2-2.0.18, checked against its SHA256SUMS.txt before pinning.
+    digests = {
+        "x86_64": "a645b68daafcd1ff0782ee6b66c7fab3c66e3d2fde34a4a99d8601b23f14aee8",
+        "aarch64": "77f7ca63575cee83c35392ba40541fdc8d471e1f9e052c108d5048c4b1359598",
+    }
+    arch = platform.machine()
+    if arch not in digests:
+        raise RuntimeError(f"No pinned v2-2.0.18 Linux release for {arch}")
+    stem = f"ouro-v2-v2-2.0.18-{arch}-unknown-linux-gnu"
+    archive = root / f"{stem}.tar.gz"
+    url = f"https://github.com/ourostack/ouroboros/releases/download/v2-2.0.18/{archive.name}"
+    subprocess.run(["curl", "--disable", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                    "--retry", "3", "-o", archive, url], check=True, timeout=120)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digests[arch]:
+        raise AssertionError("v2-2.0.18 archive does not match the pinned release checksum")
+    dest = root / "released"
+    dest.mkdir()
+    with tarfile.open(archive, "r:gz") as package:
+        for name in ("ouro-v2", "sense-a2a"):
+            member = package.getmember(f"{stem}/{name}")
+            if not member.isfile():
+                raise AssertionError(f"{name} is not a regular release file")
+            path = dest / name
+            with package.extractfile(member) as source, path.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            path.chmod(0o700)
+    return dest
 
 
 def picture():
@@ -95,13 +128,16 @@ class Agent:
         self.sense.parent.mkdir(parents=True)
         for binary in ("ouro-v2", "sense-a2a"):
             shutil.copy(installed / binary, self.home / "bin")
+            version = subprocess.check_output([self.home / "bin" / binary, "--version"], cwd=self.home,
+                                              env={"HOME": str(self.home), "PATH": ""}, text=True, timeout=10)
+            print(f"A2A installed pair: {self.name}: {version.strip()}")
         self.key = ["--identity-id", name, "--plaintext-key-dir", self.home / "keys"]
         result = subprocess.check_output([self.sense, "identity", "--json", *self.key], cwd=self.home,
                                          env={"HOME": str(self.home), "PATH": ""}, timeout=10)
         self.did = json.loads(result)["did"]
         self.peers = self.home / "peers.json"
 
-    def start(self, stack, relay, peer, address, legacy=False):
+    def start(self, stack, relay, peer, address):
         bundle = self.state.parent
         (bundle / "psyche").mkdir(parents=True)
         (bundle / "psyche/SOUL.md").write_text("I answer.")
@@ -119,9 +155,6 @@ class Agent:
             return token.exists() and (self.state / "daemon.json").exists()
 
         wait_for("daemon and sense token", started)
-        if legacy:
-            # No state directory discovery: advertise the pre-files card and text credential only.
-            token = Path(shutil.copy(token, self.home / "legacy.token"))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.addr = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -175,6 +208,7 @@ def check_file_delivery(test, installed, root):
     digest = hashlib.sha256(image).hexdigest()
     for legacy in (False, True):
         with tempfile.TemporaryDirectory(dir=root) as tmp, ExitStack() as stack:
+            receiving_install = released_peer(Path(tmp)) if legacy else installed
             server = stack.enter_context(http.server.HTTPServer(("127.0.0.1", 0), Relay))
             server.inbox, server.allowed = {}, {}
             server.submissions = 0
@@ -183,8 +217,9 @@ def check_file_delivery(test, installed, root):
             stack.callback(thread.join)
             stack.callback(server.shutdown)
             relay = f"http://127.0.0.1:{server.server_port}"
-            alice, bob = (Agent(Path(tmp), installed, name) for name in ("alice", "bob"))
-            bob.start(stack, relay, alice, relay + "/reply", legacy)
+            alice = Agent(Path(tmp), installed, "alice")
+            bob = Agent(Path(tmp), receiving_install, "bob")
+            bob.start(stack, relay, alice, relay + "/reply")
             alice.start(stack, relay, bob, f"http://{bob.addr}/")
             wait_for("receiver's relay credentials", lambda: bob.did in server.allowed)
             test.assertEqual(len(server.allowed[bob.did]), 1 if legacy else 2)
@@ -207,7 +242,7 @@ def check_file_delivery(test, installed, root):
                     test.assertEqual(receipt["attachments"][0]["sha256"], digest)
                     test.assertEqual((bob.state / "session-media" / digest).read_bytes(), image)
                 print(f"A2A installed pair: {route}, 380 KiB PNG: " +
-                      ("text-only peer got the caption and sender saw the warning" if legacy else "turn image matches"))
+                      ("v2-2.0.18 got the caption and sender saw the warning" if legacy else "turn image matches"))
                 wait_for("relay acknowledgment", lambda: not server.inbox.get(bob.did))
                 expected = 1 if route == "direct" else 2
                 wait_for("receiver intake", lambda: len(list((bob.home / "seen").glob("*.json"))) == expected)
