@@ -245,6 +245,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
         channel, sessionKey: "dialog", capabilities, claimPending, signal: controller.signal,
         pendingDir: channel === "cli" ? path.join(agentRoot, "state", "pending", "cli") : pendingDir,
         friendResolver: { resolve: async () => ({ friend, channel: capabilities }) },
+        friendStore: makeStore(friend),
         sessionLoader: { loadOrCreate: async () => ({ ...makeSession(), sessionPath: path.join(agentRoot, "dialog.json") }) },
         runAgent: throwBeforeModel ? async () => { throw new Error("before request") } : runAgent,
         runAgentOptions: {

@@ -956,6 +956,16 @@ describe("start-of-turn packet", () => {
       expect(rendered).toContain("Sync warning")
       expect(rendered).toContain("prior sync push failed: network timeout")
     })
+
+    it("keeps the warning's first line, and what follows it, when a long earlier request fills the packet", () => {
+      const packet = buildStartOfTurnPacket(makeView({ tempo: "standard" }))
+      packet.arcResume = `last ask: ${"pasted log line ".repeat(400)}`
+      packet.syncFailure = `git fetch failed: refused\n${"remote: more detail\n".repeat(400)}`
+      const rendered = renderStartOfTurnPacket(packet)
+      expect(rendered).toContain("**Sync warning:** git fetch failed: refused")
+      expect(rendered).not.toContain("remote: more detail")
+      expect(rendered).toContain("last ask: pasted log line")
+    })
   })
 
   describe("buildCapabilitiesSection", () => {

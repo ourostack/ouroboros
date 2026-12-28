@@ -322,9 +322,13 @@ export function renderStartOfTurnPacket(
     // Skip continuity sections — they are protected.
     if (section.label === "resume" || section.label === "arc" || section.label === "recoverySentinel" || section.label === "friendContact" || section.label === "sessionTiming") continue
 
-    // Remove this section entirely
-    const idx = sections.findIndex((s) => s.label === section.label)
-    sections.splice(idx, 1)
+    // In a CLI turn this may be the only word that the bundle isn't being backed up, so keep its first line.
+    if (section.label === "syncFailure") {
+      section.content = section.content.split("\n", 1)[0]
+    } else {
+      const idx = sections.findIndex((s) => s.label === section.label)
+      sections.splice(idx, 1)
+    }
     rendered = formatSections(sections, resumePriorWork)
     tokens = estimateTokens(rendered)
   }
