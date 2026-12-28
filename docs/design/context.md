@@ -3,7 +3,7 @@
 **Rule:** when a conversation outgrows the model's window, drop the oldest messages. Nothing is summarized.
 
 - The limit is `context.maxTokens` in `agent.json`, defaulting to the model's context window.
-- The size is what the provider measured for the session's last request (its whole prompt, cached part included) plus the new message, as v1 measures it. Before a session has a measure, the size is estimated.
+- The size is what the provider measured for the session's last request (its whole prompt, cached part included) plus the new message, as v1 measures it. If there is no measurement at this turn's trust level, the daemon estimates the size using the tools this turn can see.
 - Past it, the oldest messages are dropped until the conversation measures `maxTokens × (1 − contextMargin/100)` (`contextMargin` defaults to 20). The margin means trimming happens now and then, not on every message, so the cached prompt stays put between trims.
 - A tool call is always dropped together with its result, and nothing past the target goes: the kept history may start at the agent's own message, which providers take (the daily provider contract check sends them that shape). The message being answered is never dropped.
 - Each cut is one line in the daemon's log: `context_trimmed` with the measure, the target, and how many messages there were and how many went (`context_overflow_retry` when the provider asked for it).
