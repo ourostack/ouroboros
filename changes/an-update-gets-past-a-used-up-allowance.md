@@ -1,0 +1,1 @@
+`ouro-v2` keeps updating itself when other programs on your internet address have used up the 60 requests an hour GitHub allows without a sign-in. It then finds the newest release in GitHub's public tag list, so there is nothing to set up. If an automatic update still can't find or install a release, it says it will try again within the hour.

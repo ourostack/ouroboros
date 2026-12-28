@@ -1417,34 +1417,95 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
-/// The newest published `v2-*` release. GitHub lists releases newest first, so the first page
-/// holds the newest v2 release whenever it holds any; when v1's more frequent releases fill
-/// that page, the newest `v2-*` tag is found by name and its release read, stepping down past
-/// a tag whose release isn't published yet.
+const NO_RELEASES: &str = "no published `v2-*` GitHub Releases found";
+
+/// The newest published `v2-*` release. GitHub's API lists releases newest first, so its first page
+/// holds the newest v2 release whenever it holds any. When v1's more frequent releases fill that
+/// page, or the API won't answer, the repository's own tag list finds it.
 fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
-    let api = format!("https://api.github.com/repos/{repo}");
-    let listed = transport.get_json(&format!("{api}/releases?per_page=50"))?;
-    if let Ok(release) = select_release(&listed, None) {
-        return Ok(release);
+    let page = format!("https://api.github.com/repos/{repo}/releases?per_page=50");
+    match transport.get_json(&page) {
+        Ok(listed) => {
+            select_release(&listed, None).or_else(|_| newest_tagged_release(transport, repo))
+        }
+        Err(refused) => newest_tagged_release(transport, repo)
+            .map_err(|e| format!("{refused}; its tag list didn't help either: {e}")),
     }
-    let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
+}
+
+/// The release GitHub's API has for `tag`, or the one its files show when the API won't answer.
+fn release_for(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+    tag: &str,
+) -> Result<ReleaseMeta, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    match transport.get_json(&url) {
+        Ok(json) => select_release(&json, Some(tag)),
+        Err(refused) => match tagged_release(transport, repo, tag) {
+            Ok(Some(release)) => Ok(release),
+            Ok(None) => Err(refused),
+            Err(e) => Err(format!("{refused}; its files didn't help either: {e}")),
+        },
+    }
+}
+
+/// The newest `v2-*` tag with a published release, from the list every `git fetch` reads. GitHub
+/// gives anyone 60 API requests an hour per internet address, shared by every program behind it;
+/// this list and release files are outside that count and need no sign-in.
+fn newest_tagged_release(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+) -> Result<ReleaseMeta, String> {
+    let url = format!("https://github.com/{repo}.git/info/refs?service=git-upload-pack");
+    let refs = transport.get_bytes(&url, MAX_API_BYTES)?;
+    let refs = String::from_utf8_lossy(&refs);
     let mut tags: Vec<(ParsedVersion, &str)> = refs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
+        .lines()
+        .filter_map(|line| line.split_once(" refs/tags/"))
+        .map(|(_, tag)| tag)
         .filter(|tag| validate_tag(tag).is_ok())
         .filter_map(|tag| Some((parse_version(tag)?, tag)))
         .collect();
-    tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    tags.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, tag) in tags {
-        if let Ok(json) = transport.get_json(&format!("{api}/releases/tags/{tag}"))
-            && let Ok(release) = select_release(&json, Some(tag))
-        {
+        if let Some(release) = tagged_release(transport, repo, tag)? {
             return Ok(release);
         }
     }
-    Err("no published `v2-*` GitHub Releases found".into())
+    Err(NO_RELEASES.into())
+}
+
+/// `tag`'s release, by the addresses GitHub gives its files. `None` when it has no published
+/// checksums, so a tag without a release is passed over; any other failure ends the look.
+fn tagged_release(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<ReleaseMeta>, String> {
+    let file = |name: String| ReleaseAsset {
+        download_url: format!("https://github.com/{repo}/releases/download/{tag}/{name}"),
+        name,
+    };
+    let checksums = file(CHECKSUMS_ASSET_NAME.into());
+    let sums = match transport.get_bytes(&checksums.download_url, MAX_CHECKSUMS_BYTES) {
+        Ok(sums) => String::from_utf8(sums)
+            .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid UTF-8"))?,
+        Err(e) if e.contains(": status code 404") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Every published file has a line there, so a target the release lacks is still noticed.
+    let mut assets: Vec<ReleaseAsset> = sums
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(|name| file(name.trim_start_matches('*').trim_start_matches("./").into()))
+        .collect();
+    assets.push(checksums);
+    Ok(Some(ReleaseMeta {
+        tag_name: tag.into(),
+        prerelease: parse_version(tag).is_some_and(|v| !v.prerelease.is_empty()),
+        assets,
+    }))
 }
 
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
@@ -1489,13 +1550,7 @@ pub fn run_update(
     let current_version = current.as_deref().unwrap_or("unverified");
 
     let release = match &opts.requested_version {
-        Some(tag) => select_release(
-            &transport.get_json(&format!(
-                "https://api.github.com/repos/{}/releases/tags/{tag}",
-                opts.repo
-            ))?,
-            Some(tag),
-        )?,
+        Some(tag) => release_for(transport, &opts.repo, tag)?,
         None => latest_release(transport, &opts.repo)?,
     };
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
@@ -1860,6 +1915,100 @@ mod tests {
         );
     }
 
+    /// What GitHub serves outside its API: every tag in git's own list, and the files of the one
+    /// published release.
+    fn tagged_files(tags: &[&str], published: &str, archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        let sha = "1".repeat(40);
+        let mut refs = format!(
+            "001e# service=git-upload-pack\n00000159{sha} HEAD\0multi_ack agent=git/github\n"
+        );
+        for tag in tags {
+            refs += &format!("0041{sha} refs/tags/{tag}\n0044{sha} refs/tags/{tag}^{{}}\n");
+        }
+        refs += &format!("0041{sha} refs/tags/v0.1.0-alpha.2437\n0000");
+        let site = format!("https://github.com/{DEFAULT_REPO}");
+        let files = format!("{site}/releases/download/{published}");
+        let name = current_target().unwrap().archive_name(published);
+        let sums = format!("{}  {name}\n", sha256_hex(archive));
+        BTreeMap::from([
+            (
+                format!("{site}.git/info/refs?service=git-upload-pack"),
+                refs.into_bytes(),
+            ),
+            (format!("{files}/{CHECKSUMS_ASSET_NAME}"), sums.into_bytes()),
+            (format!("{files}/{name}"), archive.to_vec()),
+        ])
+    }
+
+    /// The API refuses every request, as it does once this internet address has used its 60 an
+    /// hour, and a missing file is a 404 unless `down`.
+    struct Refusing {
+        files: BTreeMap<String, Vec<u8>>,
+        down: bool,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ReleaseTransport for Refusing {
+        fn get_json(&self, url: &str) -> Result<Value, String> {
+            Err(format!("HTTP 403 for `{url}`"))
+        }
+
+        fn get_bytes(&self, url: &str, _: usize) -> Result<Vec<u8>, String> {
+            self.asked.borrow_mut().push(url.into());
+            let status = if self.down { 503 } else { 404 };
+            self.files
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("download failed for `{url}`: {url}: status code {status}"))
+        }
+    }
+
+    #[test]
+    fn a_release_is_found_and_installed_while_the_api_refuses() {
+        let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(target.main_binary_name());
+        let tag = "v2-2.0.10";
+        let new = release_bytes(tag);
+        let archive = build_mock_archive(target, tag, &[("ouro-v2", &new)]);
+        // 2.0.11 is tagged with no published release.
+        let tags = ["v2-2.0.9", "v2-2.0.11", tag, "v2-dryrun"];
+        let mut github = Refusing {
+            files: tagged_files(&tags, tag, &archive),
+            down: false,
+            asked: Default::default(),
+        };
+        let mut opts = UpdateOptions {
+            current_version: "v2-2.0.9".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(dir.path().to_path_buf()),
+            target,
+        };
+        for asked_for in [None, Some(tag.to_string())] {
+            std::fs::write(&bin, release_bytes("v2-2.0.9")).unwrap();
+            opts.requested_version = asked_for;
+            run_update(&opts, &github).unwrap();
+            assert_eq!(std::fs::read(&bin).unwrap(), new);
+        }
+
+        // A tag nobody released keeps GitHub's own answer.
+        opts.requested_version = Some("v2-2.0.11".into());
+        let err = run_update(&opts, &github).unwrap_err();
+        assert!(err.starts_with("HTTP 403 for"), "{err}");
+        assert!(!err.contains("either"), "{err}");
+
+        // A network that fails isn't a missing release: it ends the look at the first file.
+        github.down = true;
+        github.asked.borrow_mut().clear();
+        opts.requested_version = None;
+        let err = run_update(&opts, &github).unwrap_err();
+        assert!(err.starts_with("HTTP 403 for"), "{err}");
+        assert!(err.ends_with("status code 503"), "{err}");
+        assert_eq!(github.asked.borrow().len(), 2);
+    }
+
     /// v1 publishes far more often than v2, so the newest releases page can hold no v2 release;
     /// update still finds the newest published one, by its tag.
     #[test]
@@ -1874,30 +2023,9 @@ mod tests {
             format!("{api}/releases?per_page=50"),
             json!([{"tag_name": "v0.1.0-alpha.2437", "assets": []}]),
         );
-        // alpha.8 is tagged but its release isn't published yet: no release for it.
-        json_map.insert(
-            format!("{api}/git/matching-refs/tags/v2-"),
-            json!([
-                {"ref": "refs/tags/v2-alpha.6"},
-                {"ref": "refs/tags/v2-alpha.8"},
-                {"ref": "refs/tags/v2-alpha.7"}
-            ]),
-        );
-        json_map.insert(
-            format!("{api}/releases/tags/{tag}"),
-            json!({"tag_name": tag, "prerelease": true, "assets": [
-                {"name": asset_name, "browser_download_url": "https://example.invalid/a"},
-                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
-            ]}),
-        );
-        let mut bytes_map = BTreeMap::new();
-        bytes_map.insert(
-            sums_url,
-            format!("{}  {asset_name}\n", "0".repeat(64)).into_bytes(),
-        );
         let transport = MockTransport {
             json_map,
-            bytes_map,
+            bytes_map: tagged_files(&["v2-alpha.6", "v2-alpha.8", tag], tag, b""),
         };
         let UpdateResult::Check(rep) = run_update(
             &UpdateOptions {
