@@ -112,15 +112,20 @@ impl World {
     }
 
     fn tool(&self, trust: Trust, tool: &str, input: &Value) -> (String, bool) {
+        self.tool_in("cli", trust, tool, input)
+    }
+
+    /// Two turns of one session never run at once.
+    fn tool_in(&self, session: &str, trust: Trust, tool: &str, input: &Value) -> (String, bool) {
         self.clock.advance(1_000);
-        let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
         req.trust = trust;
         self.daemon
             .run_turn_arc(&req, Arc::new(SyntheticModel))
             .unwrap();
-        let path = self.root.join("state/sessions/cli.history.json");
+        let path = format!("state/sessions/{session}.history.json");
         let history: Vec<Value> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(self.root.join(path)).unwrap()).unwrap();
         let blocks = history.iter().rev().flat_map(|m| {
             let blocks = m["content"].as_array().cloned();
             blocks.unwrap_or_default()
@@ -1151,13 +1156,13 @@ fn a_coding_tool_is_told_one_thing_at_a_time() {
         "say",
         r#"touch telling; until [ -e go ]; do sleep 0.05; done; echo "$OURO_TEXT" >> "$OURO_JOB.said""#,
     );
-    let more = |words: &str| json!({"id": id, "say": words});
+    let more = json!({"id": id, "say": "And D"});
     std::thread::scope(|threads| {
         let first = threads.spawn(|| kit.w.say(&id, "Add tram C"));
         while !kit.folder.path().join("telling").exists() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more("And D"));
+        let (text, is_error) = kit.w.tool_in("desk", Trust::Family, "hand_off", &more);
         std::fs::write(kit.folder.path().join("go"), "").unwrap();
         assert!(is_error && text.contains("something else"), "{text}");
         first.join().unwrap();

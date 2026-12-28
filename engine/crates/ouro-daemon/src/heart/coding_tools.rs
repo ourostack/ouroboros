@@ -255,8 +255,8 @@ pub(crate) struct Held {
 }
 
 pub(crate) fn hold(id: &str) -> Held {
-    let was_held = is_held(id);
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let was_held = held.iter().any(|h| h == id);
     held.push(id.into());
     Held {
         id: id.into(),
