@@ -249,11 +249,11 @@ impl Repo<'_> {
 
     fn moved_head(&self, before: &str) -> Result<Option<String>, String> {
         let branch = format!("refs/heads/{}", self.to.branch);
-        let now = self.git(&["rev-parse", "--verify", &branch])?;
+        let now = self.git(&["rev-parse", "--revs-only", &branch])?;
         if now == before {
             return Ok(None);
         }
-        if before.is_empty() || self.count(&format!("{now}..{before}"))? != 0 {
+        if before.is_empty() || now.is_empty() || self.count(&format!("{now}..{before}"))? != 0 {
             return Err(
                 "the bundle's branch changed history during sync; check `git status`".into(),
             );
@@ -442,7 +442,16 @@ impl Repo<'_> {
     /// Commits again, from the files, when a commit moved the branch from `before` meanwhile.
     /// Fails with `why` when none did, or no try is left.
     fn start_over(&self, before: &str, again: &mut u8, why: String) -> Result<Vec<String>, String> {
-        let moved = self.unheld(|| {
+        if !self.catch_up(before)? || *again == 0 {
+            return Err(why);
+        }
+        *again -= 1;
+        self.commit(again)
+    }
+
+    /// Whether commits moved the branch from `before`. If so, the index takes what they changed.
+    fn catch_up(&self, before: &str) -> Result<bool, String> {
+        self.unheld(|| {
             let Some(now) = self.moved_head(before)? else {
                 return Ok(false);
             };
@@ -454,12 +463,7 @@ impl Repo<'_> {
             self.ready()?;
             self.git(&reset)?;
             Ok(true)
-        })?;
-        if !moved || *again == 0 {
-            return Err(why);
-        }
-        *again -= 1;
-        self.commit(again)
+        })
     }
 
     /// The merge of two commits, made beside the files, and every path the two sides clash on.
@@ -595,19 +599,15 @@ impl Repo<'_> {
         // Nothing was changed: git never ran, or it says so. Something here, as the running daemon
         // does all day, wrote or committed after sync's commit. What it wrote is the next one's.
         let refused = !started.get() || UNTOUCHED.iter().any(|said| why.contains(said));
-        if refused && self.stopped.load(Ordering::SeqCst) {
-            // No git step runs any more. A marker left here would have the next daemon take
-            // edits made meanwhile for half a merge.
-            let head = format!(".git/refs/heads/{}", self.to.branch);
-            if fs::read_to_string(self.root.join(head)).is_ok_and(|at| at.trim() == ours) {
-                self.clear()?;
-            }
+        if refused {
+            // First, so that nothing below can leave it: the next pass would take edits made
+            // meanwhile for half a merge.
+            self.clear()?;
+            self.catch_up(ours)?;
+        } else if let Some(now) = self.moved_head(ours)? {
+            self.recover(ours, &to, &now, theirs)?;
+        } else {
             return Err(why);
-        }
-        match self.moved_head(ours)? {
-            Some(now) => self.recover(ours, &to, &now, theirs, refused)?,
-            None if refused => self.clear()?,
-            None => return Err(why),
         }
         if *again == 0 {
             return Err(why);
@@ -621,19 +621,11 @@ impl Repo<'_> {
     }
 
     /// Restore a known checkout even on the last try. Anything we cannot account
-    /// for must stay out of the next pass's `git add`, including partial checkouts. One that git
-    /// `refused` left every file alone, so edits there are nobody's but their writer's.
-    fn recover(
-        &self,
-        old: &str,
-        target: &str,
-        local: &str,
-        theirs: &str,
-        refused: bool,
-    ) -> Result<(), String> {
+    /// for must stay out of the next pass's `git add`, including partial checkouts.
+    fn recover(&self, old: &str, target: &str, local: &str, theirs: &str) -> Result<(), String> {
         let tree = |rev: &str| self.git(&["rev-parse", &format!("{rev}^{{tree}}")]);
         let index = self.staged_tree()?;
-        if index == tree(target)? && !refused {
+        if index == tree(target)? {
             // The writer's separate index may make its files look like edits.
             if !self
                 .list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?
@@ -660,9 +652,6 @@ impl Repo<'_> {
             return Err("the staged files changed during sync; check `git status`".into());
         }
         self.still_at(local)?;
-        if refused {
-            return self.clear();
-        }
         self.settled()
     }
 
@@ -1753,19 +1742,19 @@ exec git "$@"
             if !with_git(
                 "cat-file --batch-check=%(objectsize)",
                 &format!(
-                    "test ! -e state/writer || exit 0\n({WRITER})\necho staged > note.md; git add note.md"
+                    "test ! -e state/writer || exit 0\n({WRITER})\ndd if=/dev/zero of=big.bin bs=1 count=0 seek={}; git add big.bin",
+                    FILE_LIMIT + 1
                 ),
             ) {
                 return;
             }
             let w = World::new();
-            let remote = w.sh("git -C remote.git rev-parse main");
             w.sh("echo local > twin.ouro/diary.md");
-            assert!(!w.sync());
-            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
             assert!(w.sync(), "{:?}", w.line());
-            assert_eq!(w.sh("git -C remote.git show main:note.md"), "staged");
-            assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
+            assert_eq!(
+                w.sh("git -C remote.git ls-tree --name-only main big.bin desk.md diary.md"),
+                "desk.md\ndiary.md"
+            );
         }
 
         #[test]
@@ -1918,6 +1907,14 @@ exec git "$@"
 
         /// The index is held as sync reaches `step`. `before` runs ahead of another step.
         fn waits_at(step: &str, before: (&str, &str), commits: bool) {
+            waits_in(step, before, commits, || {
+                let w = World::new();
+                w.diverge();
+                w
+            });
+        }
+
+        fn waits_in(step: &str, before: (&str, &str), commits: bool, world: fn() -> World) {
             let commits = if commits { "yes" } else { "" };
             let action = format!(
                 r#"case " $* " in *" {} "*) test -e state/before || {{ touch state/before; ({}); }} ;; esac
@@ -1925,17 +1922,17 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
 }} ;; esac"#,
                 before.0, before.1
             );
-            if !with_git("-C", &action) {
+            // Any step sync takes in the bundle, and none of this test's own.
+            if !with_git(r#"-C /"*"/twin.ouro"#, &action) {
                 return;
             }
-            let w = World::new();
-            w.diverge();
+            let w = world();
             assert!(w.sync(), "{:?}", w.line());
             w.sh("test -e twin.ouro/state/once");
             assert!(last(&w.bundle()).get("problem").is_none());
             assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
             assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
-            if before.1 == WRITER {
+            if w.bundle().join("state/writer").exists() {
                 assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
             }
             if !commits.is_empty() {
@@ -1948,6 +1945,8 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         const NOTHING: (&str, &str) = ("nothing", "true");
         /// Moves the branch as sync's own commit is about to.
         const MOVED: (&str, &str) = ("update-ref refs/heads/main", WRITER);
+        /// Moves the branch as the merge is about to start, so that git changes no file.
+        const REFUSED: (&str, &str) = ("--diff-filter=a", WRITER);
         /// Stages a repository of its own, which sync takes out again.
         const INNER: (&str, &str) = (
             "ls-files -z -m -o --exclude-standard",
@@ -1995,8 +1994,45 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         }
 
         #[test]
-        fn a_held_index_does_not_stop_recovery_from_a_moved_branch() {
-            waits_at("read-tree -m", ("--diff-filter=a", WRITER), false);
+        fn a_held_index_does_not_stop_sync_after_a_refused_merge() {
+            waits_at("reset --quiet", REFUSED, false);
+        }
+
+        #[test]
+        fn a_commit_made_while_a_refused_merge_waits_reaches_the_remote_too() {
+            waits_at("reset --quiet", REFUSED, true);
+        }
+
+        #[test]
+        fn a_held_index_does_not_stop_recovery_of_the_index() {
+            waits_in("read-tree -m -i", NOTHING, false, || {
+                while_checking_out("desk.md")
+            });
+        }
+
+        #[test]
+        fn a_held_index_does_not_stop_recovery_of_the_files() {
+            waits_in("read-tree -m -u", NOTHING, false, || {
+                while_checking_out("desk.md")
+            });
+        }
+
+        #[test]
+        fn a_lock_that_stays_after_a_refused_merge_leaves_no_half_merge_behind() {
+            let action = format!(
+                "test ! -e state/writer || exit 0\n({WRITER})\necho edit > note.md; touch .git/index.lock"
+            );
+            if !with_git("--diff-filter=a", &action) {
+                return;
+            }
+            let w = World::new();
+            w.diverge();
+            assert!(!w.sync());
+            assert!(w.line().1.contains("index.lock"), "{:?}", w.line());
+            w.sh("rm twin.ouro/.git/index.lock");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:note.md"), "edit");
+            assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
         }
 
         #[test]
