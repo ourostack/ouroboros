@@ -5,27 +5,30 @@ on:
 permissions:
   contents: read
 jobs:
-  linux:
-    name: ${{ matrix.scenario }} on ${{ matrix.version }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  mac:
+    name: update from ${{ matrix.version }} after ${{ matrix.hours }} h
+    runs-on: macos-latest
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { scenario: photo never, version: v2-2.0.20 }
-          - { scenario: photo never, version: v2-2.0.25 }
-          - { scenario: friends, version: v2-2.0.21 }
-          - { scenario: friends, version: v2-2.0.25 }
+          - { version: v2-2.0.22, hours: 25, minutes: 66 }
+          - { version: v2-2.0.23, hours: 25, minutes: 66 }
+          - { version: v2-2.0.22, hours: 2, minutes: 5 }
+          - { version: v2-2.0.23, hours: 2, minutes: 5 }
     steps:
       - uses: actions/checkout@v4
       - name: Download the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p /tmp/rel && cd /tmp/rel
-          gh release download ${{ matrix.version }} -R ourostack/ouroboros -p '*x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS.txt
-          sha256sum -c --ignore-missing SHA256SUMS.txt
+          mkdir -p ~/ouro && cd ~/ouro
+          gh release download ${{ matrix.version }} -R ourostack/ouroboros -p '*aarch64-apple-darwin.tar.gz' -p SHA256SUMS.txt
+          shasum -a 256 -c --ignore-missing SHA256SUMS.txt
           tar xzf *.tar.gz --strip-components=1
+          ls -la
           ./ouro-v2 --version
-      - run: python3 probe/harness.py /tmp/rel ${{ matrix.scenario }}
+          # The update job is launchd's, so it doesn't get this step's environment.
+          launchctl setenv GITHUB_TOKEN "$GH_TOKEN"
+      - run: python3 probe/harness.py ~/ouro update ${{ matrix.hours }} ${{ matrix.minutes }}

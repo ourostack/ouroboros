@@ -201,14 +201,14 @@ class BlueBubbles:
 
 
 class Agent:
-    def __init__(self, name="twin", friends=None, bundle=None, senses=True):
-        self.home = pathlib.Path(tempfile.mkdtemp(prefix="see-", dir="/tmp"))
+    def __init__(self, name="twin", friends=None, bundle=None, senses=True, home=None, update=False):
+        self.home = home or pathlib.Path(tempfile.mkdtemp(prefix="see-", dir="/tmp"))
         self.root = self.home / "AgentBundles" / f"{name}.ouro"
         self.model, self.bb = Model(), BlueBubbles()
         self.env = {k: v for k, v in os.environ.items() if not re.search("TOKEN|OURO|GITHUB_", k)}
         self.env |= {"HOME": str(self.home), "TZ": "UTC", "PATH": f"{BIN}:{os.environ['PATH']}"}
         lane = {"provider": "github-copilot", "model": "gpt-5.5"}
-        agent = {"name": name, "outward": lane, "inner": lane, "autoUpdate": False,
+        agent = {"name": name, "outward": lane, "inner": lane, "autoUpdate": update,
                  "senses": {"cli": {"enabled": True}, "imessage": {"enabled": senses}}}
         if friends:
             agent["mcpServers"] = {"friends": {"command": "npx", "autoUpdate": False, "sampling": True, "args": [
@@ -680,13 +680,106 @@ def friends():
 
 # --- #3998, #4359, #4009: timing of ordinary start and stop is in the runs, not here ---------------
 
+# --- #4071: an agent that is never idle, on a real Mac's launchd ----------------------------------
+
+def update(hours, minutes):
+    """The installed build updates itself while two turns are always running. `hours` is how long
+    the release has been waiting already; `minutes` how long to watch."""
+    home = pathlib.Path.home()
+    a = Agent(senses=False, home=home, update=True)
+    kept = home / ".ouro-cli/auto-update.json"
+    kept.parent.mkdir(exist_ok=True)
+    kept.write_text(json.dumps({"candidate": "v2-2.0.24", "seen_ms": int((time.time() - hours * 3600) * 1000), "failed": None}))
+    ended = threading.Event()
+    asked, finals = {}, {}
+
+    def script(name):
+        def step(n):
+            def play(body):
+                asked.setdefault(name, []).append(n)
+                ended.wait(20)
+                if ended.is_set():
+                    finals[name] = finals.get(name, 0) + 1
+                    return {"text": f"{name} is finished."}
+                return {"tool": "glob", "args": {"pattern": f"*.none{n}"}}
+            return play
+        return [step(n) for n in range(1000)]
+
+    for name in ("long1", "long2"):
+        a.model.scripts[name] = script(name)
+    label = "bot.ouro.v2.twin"
+    plist = home / f"Library/LaunchAgents/{label}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    args = [BIN / "ouro-v2", "up", "--foreground", "--bundle", a.root, "--credential-file", a.cred]
+    plist.write_text('<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key>'
+                     f"<string>{label}</string><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>"
+                     f"<key>StandardOutPath</key><string>{home}/daemon.log</string><key>StandardErrorPath</key><string>{home}/daemon.log</string>"
+                     "<key>ProgramArguments</key><array>" + "".join(f"<string>{x}</string>" for x in args) + "</array></dict></plist>")
+
+    def installed():
+        return subprocess.run([BIN / "ouro-v2", "--version"], capture_output=True, text=True).stdout.strip().splitlines()[0]
+
+    def status():
+        try:
+            return json.loads(a.ouro("status", "--json", limit=30))
+        except (ValueError, subprocess.TimeoutExpired):
+            return {}
+
+    def commit(s):
+        return (re.search(r'"commit":\s*"(\w+)"', json.dumps(s)) or [None, None])[1]
+
+    def update_line():
+        return [l for l in a.ouro("doctor").splitlines() if re.match(r"\W*update\b", l.strip())]
+
+    def job_log():
+        f = a.root / "state/auto-update.log"
+        return f.read_text() if f.exists() else ""
+
+    try:
+        before = installed()
+        subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", plist], check=True)
+        until("the daemon", lambda: commit(status()), 90)
+        was = commit(status())
+        log("status:", json.dumps(status())[:1500])
+        said = {}
+        for name in ("long1", "long2"):
+            threading.Thread(target=lambda n=name: said.update({n: a.ask(f"DO:{n}", n, limit=7200)[-800:]}), daemon=True).start()
+        until("both turns", lambda: len(asked) == 2, 60)
+        log("update --at-lull:", a.ouro("update", "--at-lull")[:600])
+        end, seen, moved = time.time() + minutes * 60, None, None
+        while time.time() < end:
+            now = (installed(), commit(status()), update_line(), kept.read_text() if kept.exists() else None)
+            if now != seen:
+                log("installed, running, doctor's update line, kept:", *now)
+                seen = now
+            if now[0] != before and now[1] not in (None, was) and not moved:
+                moved = round(time.time() - T0)
+                log("the new release runs; watching three more minutes")
+                end = time.time() + 180
+            time.sleep(15)
+        turns_before_end = {k: len(v) for k, v in asked.items()}
+        after = {k: v[-1] for k, v in asked.items()}
+        ended.set()
+        until("both turns to finish", lambda: len(finals) == 2, 60)
+        time.sleep(10)
+        result("4071", f"two turns always running, the release has waited {hours} h", before=before, after=installed(),
+               moved_after_s=moved, asked=turns_before_end, last_step=after, asked_twice={k: sorted({n for n in v if v.count(n) > 1}) for k, v in asked.items()},
+               finished=finals, client_saw=said, update_line=update_line(), job_log=job_log()[-2500:])
+        log("doctor:", a.ouro("doctor")[:5000])
+    finally:
+        subprocess.run(["launchctl", "remove", "bot.ouro.v2.auto-update"])
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"])
+        a.tail(40)
+
+
 if __name__ == "__main__":
     print("VERSION", subprocess.run([BIN / "ouro-v2", "--version"], capture_output=True, text=True).stdout.strip(), "from", BIN, flush=True)
     failed = 0
-    for name in [n for n in sys.argv[2:] if n != "never"]:
+    for name in [n for n in sys.argv[2:] if n != "never" and not n.isdigit()]:
         print(f"\n===== {name}", flush=True)
         try:
-            {"lesson": lesson, "card": card, "handed": handed, "photo": photo, "drop": drop, "friends": friends}[name]()
+            {"lesson": lesson, "card": card, "handed": handed, "photo": photo, "drop": drop, "friends": friends,
+             "update": lambda: update(*map(int, sys.argv[3:5]))}[name]()
         except Exception:
             traceback.print_exc()
             failed = 1
