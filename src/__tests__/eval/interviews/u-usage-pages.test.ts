@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 type Guide = { parts: string[] }
 type Pages = {
   readGuide: (index: string, resolve: (from: string, spec: string) => string | null) => Guide
-  writeGuide: (guide: Guide, to: { out: string; shipped: (file: string) => string; resolve: (from: string, spec: string) => string | null; gives: (from: string, name: string) => boolean }) => number
+  writeGuide: (guide: Guide, to: { out: string; shipped: (file: string) => string; resolve: (from: string, spec: string) => string | null; gives: (from: string, name: string) => boolean }) => { pages: number; cut: { page: string; words: string }[] }
 }
 const BUILD = path.resolve(__dirname, "../../../../deploy/eval/u/build/usage-pages.mjs")
 
@@ -17,7 +17,7 @@ const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(at(fil
 // `@/` is the kit's folder, as an app that added the parts has it.
 const resolve = (from: string, spec: string) => {
   const target = spec.startsWith("@/") ? at(spec.slice(2)) : spec.startsWith(".") ? path.resolve(path.dirname(from), spec) : null
-  return target && fs.existsSync(`${target}.tsx`) ? `${target}.tsx` : null
+  return [target, `${target}.tsx`].find((file) => file && fs.existsSync(file) && fs.statSync(file).isFile()) ?? null
 }
 
 beforeEach(() => {
@@ -48,11 +48,32 @@ async function pack(gives: (from: string, name: string) => boolean) {
 describe("the usage pages in an evaluation kit", () => {
   it("ships every page beside its source, importing the kit's parts from @kit/ui and leaving the app's own imports", async () => {
     const { guide, report, read } = await pack(() => true)
-    expect(report).toBe(3)
+    expect(report).toEqual({ pages: 3, cut: [] })
     expect(guide.parts).toEqual([at("ui/dialog/confirm.tsx"), at("ui/toast/toaster.tsx"), at("lib/toast.tsx")])
     expect(read("src/ui/dialog/confirm.usage.md")).toBe("import { Confirm, type Tone as T } from \"@kit/ui\";\nimport { Link } from \"router\";\nimport { Mine } from \"@/ui/mine\";\n")
     expect(read("src/ui/toast/toaster.usage.md")).toContain("Sends come from `@kit/ui`. another kit's `default` is `plain`, and `npx shadcn@latest` adds it.")
     expect(read("src/lib/toast.usage.md")).toBe("import { toast } from '@kit/ui';\n")
+  })
+
+  it("reads a path written from the app's root as the kit's part, in code and in words", async () => {
+    write("lib/toast.usage.md", "import { toast } from '@/lib/toast';\n// vite.config.ts, with import { Confirm } from \"./src/ui/dialog/confirm.tsx\":\nThen use `toast` from `lib/toast`, not `src/main.tsx`.\n")
+    const { read } = await pack(() => true)
+    expect(read("src/lib/toast.usage.md")).toBe("import { toast } from '@kit/ui';\n// vite.config.ts, with import { Confirm } from \"@kit/ui\":\nThen use `toast` from `@kit/ui`, not `src/main.tsx`.\n")
+    await expect(pack((_from, name) => name !== "Confirm")).rejects.toThrow("../lib/toast.usage.md (no Confirm in the package)")
+  })
+
+  it("ends a paragraph before advice about a file the package doesn't ship, and reports the words", async () => {
+    write("lib/toast-check.mjs", "")
+    write("lib/toast.usage.md", "import { toast } from '@/lib/toast';\n\nSends a toast. The checker, `toast-check.mjs`, runs with `node src/lib/toast-check.mjs check`. It also fails in CI.\n\nProps:\n")
+    const { report, read } = await pack(() => true)
+    expect(read("src/lib/toast.usage.md")).toBe("import { toast } from '@kit/ui';\n\nSends a toast.\n\nProps:\n")
+    expect(report.cut).toEqual([{ page: "toast.usage.md", words: "The checker, `toast-check.mjs`, runs with `node src/lib/toast-check.mjs check`. It also fails in CI." }])
+  })
+
+  it("never lets a comparison with another kit read as one with this kit", async () => {
+    write("lib/toast.usage.md", "import { toast } from '@/lib/toast';\nUnlike shadcn's, it needs a title. Add it with `npx shadcn@latest add x`.\n")
+    const { read } = await pack(() => true)
+    expect(read("src/lib/toast.usage.md")).toContain("Unlike another kit's, it needs a title. Add it with `npx shadcn@latest add x`.")
   })
 
   it("lists the pages by job in the package's README.md, at their paths in the project, without the advice on adding parts", async () => {
