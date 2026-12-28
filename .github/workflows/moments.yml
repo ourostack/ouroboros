@@ -186,7 +186,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Chosen 2026-12-28 by slugger-mini-ouroboros-4121: two at once stayed inside the rate limit for a fifth of the cases; a full run lost 74 turns to it, and the table names each one.
+      # Chosen 2026-12-28 by slugger-mini-ouroboros-4121: two at once stayed inside the rate limit for a fifth of the cases; a full run lost 74 turns to it, and the log names each one.
       max-parallel: 2
       matrix:
         include:
