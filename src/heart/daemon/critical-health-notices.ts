@@ -27,7 +27,7 @@ const DETAIL_CHARS = 300
 
 interface Incident {
   since: string
-  /** The last critical check seen before the agent was told. */
+  /** The last critical check seen. */
   lastCriticalAt: string
   toldAt?: string
   /** Since when it has not been critical, while the incident waits to be called over. */
@@ -166,6 +166,14 @@ export class CriticalHealthNotices {
     for (const result of results) {
       if (!isOwnCritical(result) || namedAgent(result.name)) continue
       const copies = [...this.states.values()].flatMap((state) => state.incidents[result.name] ?? [])
+      // An agent back from another machine can bring a copy of an incident that ended while it was away.
+      const newestSince = copies.map((incident) => incident.since).sort().at(-1) ?? ""
+      for (const state of this.states.values()) {
+        const incident = state.incidents[result.name]
+        if (!incident || incident.lastCriticalAt >= newestSince) continue
+        delete state.incidents[result.name]
+        copies.splice(copies.indexOf(incident), 1)
+      }
       const told = copies.find((incident) => incident.toldAt)
       const known = told ? { since: told.since, lastCriticalAt: new Date(this.now()).toISOString() } : copies[0]
       if (!known) continue
@@ -247,11 +255,10 @@ export class CriticalHealthNotices {
       if (!isOwnCritical(result)) continue
       const incident = state.incidents[result.name] ??= { since: nowIso, lastCriticalAt: nowIso }
       delete incident.clearSince
-      if (incident.toldAt) continue
       // Time nobody watched, such as while the machine slept, doesn't count towards telling the agent.
-      if (nowMs - Date.parse(incident.lastCriticalAt) > OWNER_OUTAGE_SIGHTING_GAP_MS) incident.since = nowIso
+      if (!incident.toldAt && nowMs - Date.parse(incident.lastCriticalAt) > OWNER_OUTAGE_SIGHTING_GAP_MS) incident.since = nowIso
       incident.lastCriticalAt = nowIso
-      if (nowMs - Date.parse(incident.since) < OWNER_OUTAGE_THRESHOLD_MS || !isTold(result.name)) continue
+      if (incident.toldAt || nowMs - Date.parse(incident.since) < OWNER_OUTAGE_THRESHOLD_MS || !isTold(result.name)) continue
       tell(result.name, incident, "start", nowIso, startNote(result.name, incident, result.message, nowMs))
       incident.toldAt = nowIso
     }
