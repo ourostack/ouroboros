@@ -1,6 +1,6 @@
 //! A daemon that runs but doesn't answer is never taken for a stopped one.
 
-use ouro_cli::run;
+use ouro_cli::{run, run_printing};
 use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
@@ -133,4 +133,29 @@ fn backup_does_not_say_none_was_running() {
     let (exit, v, _) = ask(&["backup"]);
     assert_eq!(exit, 0, "{v}");
     assert!(v.to_string().contains("running but didn't answer"), "{v}");
+}
+
+#[test]
+fn a_refusal_is_printed_before_it_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("slow-daemon-test.ouro");
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let desc = json!({"pid": std::process::id(), "addr": silent.local_addr().unwrap().to_string(),
+        "token": "t", "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+    for refused in [["sessions", "some-id"], ["obligations", "--all"]] {
+        let bundle = ["--bundle", root.to_str().unwrap()];
+        let args = [refused, bundle].concat().into_iter().map(String::from);
+        let args: Vec<String> = args.collect();
+        let mut printed = false;
+        run_printing(&args, &mut Cursor::new(Vec::new()), None, |out| {
+            assert_eq!(out.exit, 2, "{out:?}");
+            assert!(silent.accept().is_err(), "the daemon was asked first");
+            printed = true;
+        });
+        assert!(printed);
+        assert!(silent.accept().is_ok(), "the daemon was told: {refused:?}");
+    }
 }

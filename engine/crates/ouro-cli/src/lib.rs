@@ -1426,7 +1426,11 @@ fn any_flag_takes_value(name: &str) -> bool {
         .any(|f| f.name == name && f.takes_value)
 }
 
-fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
+/// What the usage ledger calls every word that isn't a command, so what was typed never lands there.
+const UNKNOWN_COMMAND: &str = "unknown-command";
+
+/// The command `args` ask for, or the refusal and the name the usage ledger counts it under.
+fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> {
     let mut json = false;
     let mut help_flag = false;
     let mut version_flag = false;
@@ -1504,14 +1508,25 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             }
             None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
         };
-        return Err(Usage {
+        let refused = Usage {
             thing: bad.clone(),
             problem: format!("unknown command `{bad}`"),
             fix,
             valid: valid_cmds,
-        });
+        };
+        return Err((refused, UNKNOWN_COMMAND));
     };
+    parse_command(command, consumed, &words, raw_flags, json).map_err(|u| (u, command.name))
+}
 
+/// The rest of [`parse`], once `command` is known to be the first `consumed` of `words`.
+fn parse_command(
+    command: &Command,
+    consumed: usize,
+    words: &[&str],
+    raw_flags: Vec<(String, Option<String>)>,
+    json: bool,
+) -> std::result::Result<Parsed, Usage> {
     let invoked_as = words[..consumed].join(" ");
     let mut given = words[consumed..].iter().copied();
     let mut args = BTreeMap::new();
@@ -1540,7 +1555,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
                 fix: format!(
                     "run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)"
                 ),
-                valid: valid_cmds,
+                valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
             });
         }
         let problem = if command.args.is_empty() {
@@ -6321,6 +6336,17 @@ pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
 /// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
 /// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
 pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
+    run_printing(args, stdin, stdout, |_| ())
+}
+
+/// Like [`run_with`], giving the answer to `print` before the command is counted, so a slow
+/// daemon doesn't hold the answer back.
+pub fn run_printing(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+    print: impl FnOnce(&Output),
+) -> Output {
     ouro_core::build::set_commit(env!("OURO_BUILD_COMMIT"));
     ouro_daemon::installation::record(concat!(
         "\x1eouro-v2-build:",
@@ -6332,13 +6358,23 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
-        Err(mut u) => {
-            if let Some(who) = agent_for_follow_ups(&only_names_agent(args)) {
+        Err((mut u, command)) => {
+            let mut refused = only_names_agent(args);
+            refused.command = command.into();
+            if let Some(who) = agent_for_follow_ups(&refused) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }
-            return usage_output(u, json_mode);
+            let out = usage_output(u, json_mode);
+            print(&out);
+            // It never got as far as looking for its agent.
+            if about_default_agent(command, args) {
+                let _ = resolve_bundle_dir(&refused);
+            }
+            record_cli_use(&refused, out.exit);
+            return out;
         }
     };
+    let mut counted = true;
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -6362,14 +6398,11 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
             // Only the daemon that answered can count this use. A stale address
             // must not delay a startup report or receive a write.
-            if parsed.command == "status"
-                && !outcome
+            counted = parsed.command != "status"
+                || outcome
                     .data
                     .as_ref()
-                    .is_some_and(|d| d["daemon_addr"].is_string())
-            {
-                return render_outcome(&outcome, text, parsed.json);
-            }
+                    .is_some_and(|d| d["daemon_addr"].is_string());
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -6379,8 +6412,26 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             usage_output(u, parsed.json)
         }
     };
-    record_cli_use(&parsed, out.exit);
+    print(&out);
+    if counted {
+        record_cli_use(&parsed, out.exit);
+    }
     out
+}
+
+/// Whether a refused `command` that names no agent was about the default one: not when it takes
+/// no agent, nor when it tried to name one, as `--agnt ada` or `doctor --all` does.
+fn about_default_agent(command: &str, args: &[String]) -> bool {
+    let takes_agent = COMMANDS
+        .iter()
+        .find(|c| c.name == command)
+        .is_none_or(|c| c.name == "help" || c.flags.iter().any(|f| f.name == AGENT.name));
+    let tried_to_name = args.iter().filter_map(|a| a.strip_prefix("--")).any(|a| {
+        let flag = a.split_once('=').map_or(a, |(name, _)| name);
+        did_you_mean(flag, &["agent", "bundle"]).is_some()
+            || (command == "doctor" && matches!(flag, "all" | "tell"))
+    });
+    takes_agent && !tried_to_name
 }
 
 /// What is known of a command that didn't parse: the agent it names.
@@ -6537,7 +6588,9 @@ pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
 /// writes the database itself.
 fn record_cli_use(p: &Parsed, exit: i32) {
-    if p.command == "help" || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR) {
+    if (p.command == "help" && exit == EXIT_DONE)
+        || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR)
+    {
         return;
     }
     if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {
