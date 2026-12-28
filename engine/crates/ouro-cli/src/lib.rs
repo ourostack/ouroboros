@@ -2633,7 +2633,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         // Before any turn runs, so a stop leaves none of their commands behind.
         ouro_daemon::watch_for_stop();
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
-        let mut server = match ControlServer::start(
+        let server = match ControlServer::start(
             Arc::clone(&daemon),
             model,
             sense_host.as_ref().map(|h| (**h).clone()),
@@ -2679,14 +2679,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             std::thread::sleep(Duration::from_millis(50));
             ouro_daemon::stop_if_told(|| {
                 drop(daemon.flush_snapshots_now());
+                let (daemon, senses) = (Arc::clone(&daemon), sense_host.clone());
                 // A turn cut off here goes on in the next daemon, so another copy must not take it.
-                let idle = || daemon.active_turns(sense_host.as_deref()).is_empty();
+                let idle = move || daemon.active_turns(senses.as_deref()).is_empty();
                 if idle() {
-                    // Nothing may start once the others hear that this one stopped.
-                    server.shutdown();
-                    if idle() {
-                        say_goodbye(beating.take());
-                    }
+                    let (close, beating) = (server.closer(), beating.take());
+                    in_the_time_left(move || {
+                        // Nothing may start once the others hear that this one stopped.
+                        close();
+                        match idle() {
+                            true => drop(beating),
+                            false => std::mem::forget(beating),
+                        }
+                    });
                 }
             });
             let _ = daemon.flush_snapshots_if_due();
@@ -3239,27 +3244,25 @@ fn after(sentence: &str) -> String {
     format!("{stop}{sentence}")
 }
 
-/// Tells the agent's copies on other machines that this one stops, for as long as whoever stops it
-/// is likely to wait.
-fn say_goodbye(beating: Option<ouro_daemon::heart::copies::Beating>) {
-    /// 10 s: Claude 12-28, launchd kills a job 20 s after it asks it to stop, and a note takes a
-    /// second or two to push; a guess.
-    const GOODBYE: Duration = Duration::from_secs(10);
-    let Some(beating) = beating else {
-        return;
-    };
-    let (said, heard) = std::sync::mpsc::channel();
+/// Does what a daemon ended by a signal still can, for as long as whoever ends it is likely to
+/// wait. A run that began just now can hold the scheduler up for longer than that.
+fn in_the_time_left(last: impl FnOnce() + Send + 'static) {
+    /// 10 s: Claude 12-28, half of [`startup::ENDS_WITHIN_S`], and telling the other machines
+    /// takes a second or two; a guess.
+    const LAST: Duration = Duration::from_secs(10);
+    let (did, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        drop(beating);
-        let _ = said.send(());
+        last();
+        let _ = did.send(());
     });
-    let _ = heard.recv_timeout(GOODBYE);
+    let _ = done.recv_timeout(LAST);
 }
 
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
+    let ran = read_descriptor(root);
     let systemd_unit = match startup::stop(agent, root) {
         Ok(unit) => unit,
         Err(problem) => {
@@ -3288,7 +3291,6 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             return refused(Box::new(failure("down", "stop_failed", problem, fix)));
         }
     };
-    // launchd ends the daemon with a signal, which leaves its descriptor in place.
     let by_service = answered && (launch_agent.is_some() || systemd_unit.is_some());
     let stays = if let Some(unit) = &systemd_unit {
         format!(
@@ -3303,7 +3305,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     } else {
         String::new()
     };
-    let Some(desc) = read_descriptor(root) else {
+    // One that its service ended has taken its record away, unless it was cut off.
+    let Some(desc) = read_descriptor(root).or(ran.filter(|_| by_service)) else {
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
