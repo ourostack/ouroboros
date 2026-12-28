@@ -87,6 +87,62 @@ function syntheticBundle(): { bundle: string; desk: string; remote: string } {
 }
 
 describe("the built-in Desk", () => {
+  it.skipIf(process.platform === "win32")("files only the public report through the pinned Desk and finds the issue from another bundle", () => {
+    const home = temp("friction-gh-")
+    const adapter = fs.readFileSync(path.resolve(__dirname, "../../../engine/crates/ouro-daemon/src/hands/friction_issue.mjs"), "utf8")
+    // The only program on the child PATH is a fake gh. Its entire issue store is this test's temporary folder.
+    fs.writeFileSync(path.join(home, "gh"), `#!${process.execPath}
+      const fs = require("node:fs")
+      const args = process.argv.slice(2)
+      const file = process.env.HOME + "/issue"
+      const route = args.find(arg => arg.startsWith("repos/"))
+      const say = value => process.stdout.write(JSON.stringify(value))
+      const base = "repos/ourostack/shepherd"
+      if (args[0] === "--version") process.stdout.write("gh version 2.80.0")
+      else if (args[0] === "auth" && args[1] === "status") process.stdout.write("Logged in to github.com account kit (fixture)")
+      else if (args[0] === "auth" && args[1] === "token") process.stdout.write("fixture")
+      else if (args.includes("graphql")) {
+        const duplicateOf = {number:22, state:"OPEN", repository:{nameWithOwner:"ourostack/desk"}, url:"https://github.com/ourostack/desk/issues/22"}
+        say({data:{search:{nodes:fs.existsSync(file + "-redirect") ? [{duplicateOf}] : []}}})
+      }
+      else if (args.some(arg => arg.startsWith("search/issues?"))) say({items:[]})
+      else if (route === "repos/ourostack/desk/issues/22/comments") fs.writeFileSync(file + "-wrong-queue", fs.readFileSync(0))
+      else if (route === base) say({permissions:{push:true}})
+      else if (route.startsWith(base + "/issues?")) say(fs.existsSync(file) ? [JSON.parse(fs.readFileSync(file))] : [])
+      else if (route === base + "/issues" && args.includes("POST")) {
+        const issue = {...JSON.parse(fs.readFileSync(0)), number:17, html_url:"https://github.com/ourostack/shepherd/issues/17"}
+        fs.writeFileSync(file, JSON.stringify(issue), {flag:"wx"})
+        say(issue)
+      } else if (route === base + "/issues/17/comments" && args.includes("POST")) {
+        fs.writeFileSync(file + "-comment", fs.readFileSync(0))
+        say({})
+      } else if (route === base + "/issues/17") say({state:"open"})
+      else if (route.startsWith(base + "/issues/17/comments?")) {
+        say([[{body:"\\u0060\\u0060\\u0060\\n<!-- ouro-claim: example -->\\n\\u0060\\u0060\\u0060"}],
+          [{body:"<!-- ouro-claim: shepherd-worker -->", created_at:new Date().toISOString()}]])
+      } else process.exitCode = 1
+    `, { mode: 0o755 })
+    const run = (input: Record<string, string>) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", adapter], {
+      cwd: bundledDeskDir(), env: { HOME: home, PATH: home }, encoding: "utf8",
+      input: JSON.stringify(input),
+    }))
+    const file = (body: string) => run({ product: "shepherd", title: "Review queue stalls", body })
+    expect(file("See /home/kit/private")).toMatchObject({ result: "not_filed" })
+    expect(run({ product: "shepherd", title: "Already linked", body: "No repeat", previous: "https://example.org/wrong" })).toMatchObject({ result: "not_filed" })
+    expect(fs.readdirSync(home)).toEqual(["gh"])
+    const first = file("Pending reviews disappear after a restart.")
+    expect(first).toMatchObject({ result: "filed", url: "https://github.com/ourostack/shepherd/issues/17" })
+    expect(run({ check: first.url })).toMatchObject({ claim: "claimed", claimed_by: "shepherd-worker" })
+    expect(JSON.parse(fs.readFileSync(path.join(home, "issue"), "utf8"))).toMatchObject({
+      title: "Review queue stalls", body: expect.stringMatching(/^Pending reviews disappear after a restart\.\n\n<!-- desk-tool-issue: [a-f0-9]+ -->\n$/),
+    })
+    expect(file("Also happens when a worker exits.")).toMatchObject({ result: "known", url: first.url })
+    expect(JSON.parse(fs.readFileSync(path.join(home, "issue-comment"), "utf8")).body).toContain("Also happens when a worker exits.")
+    fs.writeFileSync(path.join(home, "issue-redirect"), "")
+    expect(run({ product: "shepherd", title: "Worker disappears", body: "Worker exits on reload." })).toMatchObject({ result: "not_filed" })
+    expect(fs.existsSync(path.join(home, "issue-wrong-queue"))).toBe(false)
+  })
+
   it("keeps the bundle and remote for a late Git write even when the worker fails", async () => {
     const { bundle, remote } = syntheticBundle()
     const home = temp("home-")
