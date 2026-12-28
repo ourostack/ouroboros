@@ -1812,8 +1812,8 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         c["alive"] == true
             && w["bot"] == *bot
             && w["unread"] != true
-            && w["points_at"].is_string()
-            && w["points_at"] != own["points_at"]
+            && (w["verdict"]["kind"] == "invalid"
+                || w["points_at"].is_string() && w["points_at"] != own["points_at"])
     };
     if let Some(other) = words.iter().copied().find(differs) {
         let other = name(other);
@@ -4857,6 +4857,18 @@ for line in sys.stdin:
             said.says,
             "studio (here) and mini read different addresses for the bot, so nobody can tell which \
              copy holds it"
+        );
+        // A third copy that read something that is no Teams address counts too.
+        let mut invalid = all.clone();
+        invalid[2]["alive"] = json!(true);
+        invalid[2]["teams"] =
+            json!({"bot": "b1", "offers": "a-attic", "verdict": {"kind": "invalid"}});
+        let said = line(invalid).unwrap();
+        assert!(
+            !said.ok
+                && said
+                    .says
+                    .starts_with("studio (here) and attic read different")
         );
         // A read that failed, a copy not heard from and another bot's copy say nothing about it.
         for (field, value) in [("unread", json!(true)), ("bot", json!("b2"))] {
