@@ -124,7 +124,8 @@ describe("scripts/release-drop-bump.cjs", { timeout: 30_000 }, () => {
       "src/thing.ts",
     ])
     expect(result.output).toContain("changes/feature-thing.md")
-    expect(result.output).toContain("git push --force-with-lease")
+    expect(result.output).toContain("gh ouro-pr")
+    expect(result.output).not.toContain("--force")
     // One commit on main, named after the branch's own work, so neither the preflight nor a rebase merge sees a bump.
     expectOneCommitOn(work, "origin/main")
     expect(git(work, "log", "-1", "--format=%s").trim()).toBe("mine")
@@ -205,7 +206,9 @@ describe("scripts/release-drop-bump.cjs", { timeout: 30_000 }, () => {
 
   it("refuses main and a dirty working tree", () => {
     const { work } = makeRepos()
-    expect(run(work, ["node", "scripts/release-drop-bump.cjs"], true).output).toContain("refusing to run on main")
+    const refusal = run(work, ["node", "scripts/release-drop-bump.cjs"], true).output
+    expect(refusal).toContain("refusing to run on main")
+    expect(refusal).toContain("unpublished branch")
     git(work, "checkout", "-q", "-b", "dirty")
     write(work, "src/x.ts", "x\n")
     expect(run(work, ["node", "scripts/release-drop-bump.cjs"], true).output).toContain("commit or stash")
@@ -233,7 +236,8 @@ describe("scripts/release-drop-bump.cjs", { timeout: 30_000 }, () => {
     git(work, "add", "-A")
     git(work, "commit", "-q", "--no-edit")
     const again = run(work, ["node", "scripts/release-drop-bump.cjs"])
-    expect(again.output).toContain("git push --force-with-lease")
+    expect(again.output).toContain("gh ouro-pr")
+    expect(again.output).not.toContain("--force")
     expectOneCommitOn(work, "origin/main")
     expect(read(work, "src/thing.ts")).toBe("export const thing = 3\n")
     expect(read(work, "changes/feature-thing.md")).toContain("Mine, the first line.")

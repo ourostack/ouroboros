@@ -13,9 +13,7 @@ Do not create new `codex/<agent>` branches.
 
 ## Merge Strategy
 
-- Merge to `main` through pull requests.
-- Use merge commits, not squash or rebase, unless project policy explicitly changes.
-- Do not push directly to `main`.
+Publish a reviewed, tested branch with `gh ouro-pr`. The [protected queue](https://github.com/ourostack/ouroboros/rules/28263131) rebases the commits and runs required checks on the combined changes. Don't push directly to `main` or update a PR just because it's behind.
 
 ## Task-Doc Truth
 
@@ -29,35 +27,50 @@ Planner/doer/merger should read `AGENTS.md` to discover that location rather tha
 
 ## Conflict Resolution
 
-When main has moved since the feature branch split:
+**A follow-up can settle a conflict between tips only if the queue can replay the earlier commits.** Don't merge `main` into the branch. The queue can skip the merge commit that holds the resolution, even when GitHub says `MERGEABLE` ([#2681](https://github.com/ourostack/ouroboros/issues/2681)).
 
-1. Read your own doing doc to understand your branch’s intent.
-2. Use git history and diffs to understand what landed on `main`.
-3. Optionally read other local task docs only if they materially clarify a conflict.
-4. Resolve conflicts by preserving both intents whenever possible.
+For a PR from this repository targeting `main`, confirm the [queue still rebases](https://github.com/ourostack/ouroboros/rules/28263131). Start on the clean PR branch. Fetch both branches and record their full commit IDs. Compare the PR head with your own last push and confirm your local branch contains it. If the branch is shared, another writer pushed or ownership or authority to update it is uncertain, [prepare a replacement](#replacement) without changing their branch.
 
-Primary git inputs:
+### Normal push
+
+Check `git replay -h` for `--linearize` and `--ref-action` ([Git 2.56](https://github.com/git/git/blob/v2.56.0/Documentation/RelNotes/2.56.0.adoc)). If either is missing, use a [replacement](#replacement). An unsupported command proves nothing about replay. Stop on other errors, including missing history or refs.
+
+Run these separately. `merge-tree` checks the tips; `replay` tries the individual commits. Keep `--ref-action=print`: without it `git replay` can move branches. Never apply its output.
 
 ```bash
-git fetch origin main
-git log origin/main --not HEAD --oneline
-git diff --name-only HEAD...origin/main
+git merge-tree --write-tree origin/main HEAD
+echo "Tip exit: $?"
+git replay --ref-action=print --linearize --onto=origin/main origin/main..HEAD
+echo "Replay exit: $?"
 ```
 
-Do not rely on repo-local task-doc globbing. That old model is gone.
+1. **Replay succeeds, but the tips conflict.** Preserve both intents in a new commit on the PR branch. For example, if both sides picked the same default and a later PR commit changed it again, keep `main`'s default and move the PR's override to the caller. Run both checks again.
+2. **Both exit 0.** Compare the tree from `merge-tree` with the new commit in replay's `update <ref> <new> <old>` line: `git diff --exit-code <tree> <new>`. If there's no replay result or the trees differ, use a [replacement](#replacement). Only after an empty diff and the [publication checks](#before-publishing), push the follow-up with `git push origin HEAD:refs/heads/<PR-branch>`. If refused, don't force it.
+3. **Replay conflicts (exit 1).** A normal push retains the commit where replay stopped. The queue won't reach a later fix. Use a [replacement](#replacement) unless the following exception applies.
+
+### Authorized rewrite on the same PR
+
+**A force push with a lease rewrites history.** [#2677](https://github.com/ourostack/ouroboros/pull/2677) kept its number this way. That is neither a normal push nor permission to repeat it.
+
+Check the repository rules already on `main` and the [Desk `git-hygiene` rule](https://github.com/ourostack/desk/blob/main/plugins/desk/skills/git-hygiene/SKILL.md) in effect for this session. Both must allow this specific rewrite. Obtain explicit operator permission for this push if required. A pending change to either rule cannot authorize itself. Never rewrite `main`, a release branch or a shared branch.
+
+Only the exclusive writer of this PR branch can use this route. Before rebasing, match your own last push receipt to the live PR head, the newest `update by push` in `git reflog show --format='%H %gs' refs/remotes/origin/<PR-branch>` and an entry in `git reflog show --format='%H' refs/heads/<PR-branch>`. Worktrees share the remote log. A login, a fetch or that log alone [can't identify the writer](https://github.com/ourostack/ouroboros/issues/4394#issuecomment-8139239869). If any evidence or permission is missing, use a [replacement](#replacement).
+
+If a merge holds a resolution, preserve it with the [replacement procedure](#replacement) instead. Otherwise keep a local copy of the original tip. Rebase onto the latest `origin/main`, resolve the conflicts and review the net diff against both intents. After the [publication checks](#before-publishing), use `git push --force-with-lease=refs/heads/<PR-branch>:<full-sha-you-last-pushed> origin HEAD:refs/heads/<PR-branch>`. The lease checks only the remote tip. If rejected, never refresh the expected SHA to retry. Use a replacement.
+
+### Replacement
+
+Leave the original branch intact. Review the latest remote head, including other writers' changes, and preserve any local work separately. Follow the [shared recovery steps](https://github.com/ourostack/.github/blob/main/agents/prs-merge-within-30-minutes.md#a-rebase-queue-removed-a-mergeable-pr): `git switch --no-track -c <new-branch> <reviewed-main-sha>`, then `git merge --squash <reviewed-PR-head-sha>`. Resolve conflicts, include any outstanding local changes, check `git diff --cached` against both intents and commit once. Coordinate with the original writers before publishing. After the [publication checks](#before-publishing), publish with `gh ouro-pr --base main` and link the original. Don't close a PR someone still uses.
+
+### Before publishing
+
+Review the net change against the latest target, get an independent read and rerun the applicable tests and release checks. Fetch again and compare `git ls-remote origin refs/heads/main refs/heads/<PR-branch>` with both recorded IDs. If the target moved, repeat the checks against it. If the PR moved, preserve the new work and [prepare a replacement](#replacement). Respect existing waits.
 
 ## PR Workflow
 
-After the branch is synced and tests pass:
-
-1. push the feature branch
-2. create a PR
-3. wait for CI
-4. self-repair fixable CI failures
-5. merge to `main`
-6. clean up the feature branch
-
 PR descriptions should summarize the actual shipped change, not just paste work-unit names.
+
+A push restarts checks and can cost the PR its queue position. Verify `gh pr view <number> --json headRefOid` matches the commit you pushed. Check `gh pr checks <number>` and `gh ouro-pr status <number>` for failures, auto-merge, queue entry or a named wait. If nothing is set and no wait stands, run `gh ouro-pr merge <number>`. Confirm queue admission and the final merge on the same PR before reporting an in-place recovery.
 
 ## CI Failure Handling
 
@@ -77,14 +90,7 @@ Escalate only when:
 
 ## Post-Merge Cleanup
 
-After merge:
-
-```bash
-git checkout main
-git pull origin main
-git branch -d <branch>
-git push origin --delete <branch>
-```
+Verify the PR merged and no later work or dependent PR needs its branch. Leave remote cleanup to the repository. Remove only your own unused local branches after verifying their changes landed.
 
 ## Source Of Truth
 

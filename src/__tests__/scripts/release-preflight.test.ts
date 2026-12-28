@@ -664,8 +664,8 @@ describe("release-preflight", () => {
 
     expect(result.ok).toBe(false)
     expect(result.errors[0]).toContain("package.json's version moved from 0.1.0-alpha.406 to 0.1.0-alpha.407")
-    expect(result.errors[0]).toContain("npm run release:drop-bump")
-    expect(result.errors[0]).toContain("git push --force-with-lease")
+    expect(result.errors[0]).toMatch(/new branch.*npm run release:drop-bump/)
+    expect(result.errors[0]).not.toContain("--force")
   })
 
   it("fails a branch with a commit that changes the version even when a later commit puts it back, since a rebase merge keeps both", () => {
@@ -684,9 +684,8 @@ describe("release-preflight", () => {
     const said = result.errors.join("\n")
     expect(said).toContain("aaaaaaaaaaaa (Release 0.1.0-alpha.408) changes package.json's version from 0.1.0-alpha.407 to 0.1.0-alpha.408")
     expect(said).toContain("bbbbbbbbbbbb (drop the bump)")
-    // drop-bump itself rebuilds the branch as one commit, so the hint is the same two steps as everywhere else.
-    expect(said).toContain("npm run release:drop-bump")
-    expect(said).toContain("git push --force-with-lease")
+    expect(said).toMatch(/new branch.*npm run release:drop-bump/)
+    expect(said).not.toContain("--force")
   })
 
   it("fails a branch that removes changes/README.md, which every release needs", () => {
