@@ -74,6 +74,8 @@ describe("commands ouro-v2 does", () => {
     [["backup", "verify", "a b.db"], "backup verify"],
     [["backup", "--keep", "14"], "backup"],
     [["restart", "--json"], "restart"],
+    [["undo-later", "cp a b", "--what", "a new model", "--minutes", "10"], "undo-later"],
+    [["undo-later", "keep", "2"], "undo-later keep"],
     [["cancel", "--session", "cli"], "cancel"],
     [["senses", "--pause"], "senses"],
     [["approvals", "--json"], "approvals"],
@@ -105,6 +107,16 @@ describe("commands ouro-v2 does", () => {
     const { deps, run } = cli(bundlesRoot)
     await run(...args)
     expect(deps.runV2Command).toHaveBeenCalledWith("sessions", ["sessions", "--json", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
+  })
+
+  it.each([
+    ["before the command", ["--agent", "slugger", "undo-later", "keep", "2"]],
+    ["between its words", ["undo-later", "--agent", "slugger", "keep", "2"]],
+  ])("confirms a change on the agent named %s", async (_where, args) => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args)
+    expect(deps.runV2Command.mock.calls).toEqual([["undo-later keep", ["undo-later", "keep", "2", "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
   })
 
   it.each([
