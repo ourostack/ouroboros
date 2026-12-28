@@ -6,4 +6,5 @@ mod fts;
 mod migration;
 mod online_backup;
 mod runtime;
+mod search_pile;
 mod store;
