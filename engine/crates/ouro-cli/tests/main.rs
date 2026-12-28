@@ -25,3 +25,5 @@ mod slow_daemon;
 mod stop_ends_commands;
 mod time_turns;
 mod two_machines;
+#[cfg(unix)]
+mod up_after_down;
