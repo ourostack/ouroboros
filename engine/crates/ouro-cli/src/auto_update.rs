@@ -729,24 +729,9 @@ fn manual_line(installed: Option<&str>) -> Line {
     }
 }
 
-fn enabled_line(job: UpdateJob, pending: Option<String>) -> Line {
-    let why = match job {
-        UpdateJob::Unsupported => {
-            return Line::green(
-                "update",
-                format!(
-                    "updates only by hand here, since automatic updates run under macOS launchd: run `{TOOL_NAME} update`"
-                ),
-            );
-        }
-        UpdateJob::Loaded => {
-            return Line::green(
-                "update",
-                pending.unwrap_or_else(|| {
-                    "automatic updates are on; this copy's loaded LaunchAgent matches this install".into()
-                }),
-            );
-        }
+fn job_problem(job: UpdateJob) -> Option<&'static str> {
+    Some(match job {
+        UpdateJob::Unsupported | UpdateJob::Loaded => return None,
         UpdateJob::Missing => {
             "this copy can't start its update job because it has no LaunchAgent plist"
         }
@@ -755,6 +740,18 @@ fn enabled_line(job: UpdateJob, pending: Option<String>) -> Line {
         UpdateJob::Drift => "the loaded LaunchAgent doesn't match its plist",
         UpdateJob::Mismatch => "the LaunchAgent doesn't start this copy from this install",
         UpdateJob::Unreadable => "doctor couldn't verify this copy's LaunchAgent",
+    })
+}
+
+fn enabled_line(job: UpdateJob, pending: Option<String>) -> Line {
+    let Some(why) = job_problem(job) else {
+        return Line::green(
+            "update",
+            pending.unwrap_or_else(|| {
+                "automatic updates are on; this copy's loaded LaunchAgent matches this install"
+                    .into()
+            }),
+        );
     };
     let next = pending.unwrap_or_else(|| format!("run `{TOOL_NAME} update` by hand"));
     Line {
@@ -773,7 +770,12 @@ pub(crate) fn line(
     hold: Option<&Hold>,
 ) -> Line {
     if on && job == UpdateJob::Unsupported {
-        return enabled_line(job, None);
+        return Line::green(
+            "update",
+            format!(
+                "updates only by hand here, since automatic updates run under macOS launchd: run `{TOOL_NAME} update`"
+            ),
+        );
     }
     if let Some(hold) = hold.filter(|_| on) {
         let mut line = enabled_line(job, None);
@@ -795,7 +797,7 @@ pub(crate) fn line(
             || (!failed.rolled_back && installed == Some(failed.tag.as_str())))
     {
         let when = ouro_arc::format_iso8601_utc(failed.at_ms);
-        let (says, fix) = if failed.rolled_back {
+        let (mut says, fix) = if failed.rolled_back {
             (
                 format!(
                     "the automatic update to {} failed at {when} ({}), so {} was put back",
@@ -825,11 +827,16 @@ pub(crate) fn line(
                 format!("run {}", recovery(failed)),
             )
         };
-        let next = waiting(installed, state).map_or_else(String::new, |next| format!(". {next}"));
+        if on && let Some(why) = job_problem(job) {
+            says.push_str(&format!("; {why}"));
+        }
+        if let Some(next) = waiting(installed, state) {
+            says.push_str(&format!(". {next}"));
+        }
         return Line {
             area: "update".into(),
             ok: false,
-            says: says + &next,
+            says,
             fix: Some(fix),
             actor: Some("agent-runnable".into()),
             problem: Some(format!("{} failed", failed.tag)),
@@ -2251,7 +2258,8 @@ mod tests {
         assert!(!manual.ok && manual.says == red.says);
         assert!(manual.fix.unwrap().contains("`autoUpdate` is off"));
         let missing = line(true, UpdateJob::Missing, Some(OLD), &state, None);
-        assert!(!missing.ok && missing.says == red.says);
+        assert!(!missing.ok && missing.says.starts_with(&red.says));
+        assert!(missing.says.contains("no LaunchAgent plist"));
         assert!(missing.fix.unwrap().contains("`ouro-v2 update --check`"));
         // Once another build is installed, the line is about that one.
         assert!(line(true, UpdateJob::Loaded, Some("v2-alpha.49"), &state, None).ok);
@@ -2329,7 +2337,7 @@ mod tests {
                 self.0.save(s)
             }
         }
-        let broken = Broken(World::new(false));
+        let mut broken = Broken(World::new(false));
         let Done::Stuck { why, .. } = run(&broken) else {
             panic!("an unverified rollback is stuck")
         };
@@ -2346,6 +2354,19 @@ mod tests {
                 && fix.contains("ouro-v2 restart --agent slugger"),
             "{fix}"
         );
+
+        broken.0.release = Some(NEWER);
+        *broken.0.turns.borrow_mut() = vec![1];
+        assert!(matches!(run(&broken), Done::Waiting(_)));
+        let missing = line(true, UpdateJob::Missing, Some(NEW), &broken.state(), None);
+        assert!(!missing.ok && missing.says.contains("v2-alpha.48 failed"));
+        assert!(missing.says.contains("v2-alpha.49 has waited to install"));
+        assert!(
+            missing.says.contains("no LaunchAgent plist"),
+            "{}",
+            missing.says
+        );
+        assert_eq!(missing.fix.as_deref(), Some(fix.as_str()));
     }
 
     /// Real launchd, under a label of the test's own: both runs find no job, both ask for one.
