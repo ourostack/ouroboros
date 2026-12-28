@@ -15,6 +15,9 @@ def psi():
         except Exception: pass
     return o
 
+SYS=('MemFree','Cached','Active(file)','Inactive(file)','Mapped','AnonPages','Slab','SUnreclaim','PageTables','Percpu','Unevictable')
+def sysmem():
+    d=dict(l.split(':') for l in open('/proc/meminfo')); return {k:int(d[k].split()[0])>>10 for k in SYS if k in d}
 def avail(): return next(int(l.split()[1]) for l in open('/proc/meminfo') if l.startswith('MemAvailable'))>>10
 def kills(): return next(int(l.split()[1]) for l in open('/proc/vmstat') if l.startswith('oom_kill '))
 # Ten seconds before the job, holds memory until as much is available as the KVM's log shows before its job.
@@ -47,14 +50,14 @@ def stat(f,k):
     for l in open(f):
         if l.startswith(k+' '): return int(l.split()[1])
 while True:
-    row={}
+    row={}; mem={}
     for p in filter(str.isdigit,os.listdir('/proc')):
         try:
             c=open(f'/proc/{p}/cmdline').read().split('\0')
             if not c[0].endswith('node') or '/t/job.cjs' in c: continue
             s=open(f'/proc/{p}/status').read(); r=int(re.search(r'VmRSS:\s+(\d+)',s)[1])//1024; pp=re.search(r'PPid:\s+(\d+)',s)[1]
             a=[x for x in c[1:] if x and not x.startswith('--max')]; n=' '.join(os.path.basename(x) if '/' in x else x[:24] for x in a[:3])
-            row[p]=(n,r,pp)
+            row[p]=(n,r,pp); mem[p]=[int(re.search(k+r':\s+(\d+)',s)[1])>>10 for k in ('RssAnon','RssFile')]
         except Exception: pass
     m='/sys/fs/cgroup/memory.'
-    procs.write(json.dumps({'vm':vm(),'psi':psi(),'avail':avail(),'kills':kills(),'t':round(time.time(),1),'p':row,'cur':int(open(m+'current').read())>>20,'anon':stat(m+'stat','anon')>>20,'file':stat(m+'stat','file')>>20,'refault':stat(m+'stat','workingset_refault_file')})+'\n'); procs.flush(); time.sleep(.5)
+    procs.write(json.dumps({'mem':mem,'sys':sysmem(),'vm':vm(),'psi':psi(),'avail':avail(),'kills':kills(),'t':round(time.time(),1),'p':row,'cur':int(open(m+'current').read())>>20,'anon':stat(m+'stat','anon')>>20,'file':stat(m+'stat','file')>>20,'refault':stat(m+'stat','workingset_refault_file')})+'\n'); procs.flush(); time.sleep(.5)

@@ -24,7 +24,7 @@ jobs:
           V=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/lima-vm/lima/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
           curl -fsSL "https://github.com/lima-vm/lima/releases/download/$V/lima-${V#v}-Linux-x86_64.tar.gz" | sudo tar xz -C /usr/local
           limactl start --tty=false --name=small --cpus=4 --memory=1 --disk=14 --mount-none template:docker-rootful || { tail -40 ~/.lima/small/serial*.log; exit 1; }
-          limactl shell --workdir / small sh -c 'free -m; uname -r; sudo swapoff -a; cat /proc/sys/vm/swappiness'
+          limactl shell --workdir / small sh -c 'free -m; uname -r; grep -m1 model.name /proc/cpuinfo; cat /proc/meminfo; sudo swapoff -a; cat /proc/sys/vm/swappiness'
       - name: Build the versions
         working-directory: small-machine
         run: |
@@ -37,3 +37,9 @@ jobs:
       - name: Show the runs
         if: always()
         run: cd small-machine; for f in g*.txt; do echo "::group::$f"; cat $f; echo "::endgroup::"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: round-${{ matrix.round }}
+          path: small-machine/out-*
+          include-hidden-files: true
