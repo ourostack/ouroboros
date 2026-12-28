@@ -304,12 +304,11 @@ fn a_restarted_daemon_can_find_a_warning_and_pair_a_real_turn_with_arc_query() {
     let mut request =
         TurnRequest::new("second", &format!("/tool arc_query {}", json!({"sql":sql})));
     request.trust = ouro_core::Trust::Own;
-    let result = reopened.run_turn(&request, &SyntheticModel).unwrap();
-    let text = result
-        .text
-        .strip_prefix("synthetic: tool result: ")
-        .unwrap();
-    let found: serde_json::Value = serde_json::from_str(text).unwrap();
+    reopened.run_turn(&request, &SyntheticModel).unwrap();
+    let (text, is_error) = crate::capabilities::last_tool_result_from_sessions(&root);
+    assert!(!is_error, "{text}");
+    let found: serde_json::Value =
+        serde_json::from_str(ouro_core::outside::unmarked(&text)).unwrap();
     assert_eq!(
         found["rows"],
         json!([{"kind":"startup_warning","started":"turn_start","ended":"turn_end"}])
