@@ -821,7 +821,7 @@ export interface BuildSystemOptions {
   hardDisableTools?: boolean;
   /** When true, the observe tool is available in 1:1 reaction/feedback turns. */
   isReactionSignal?: boolean;
-  pendingMessages?: Array<{ from: string; content: string }>;
+  pendingMessages?: Array<{ from: string; content: string; advisory?: boolean }>;
   /** Rendered start-of-turn packet for continuity-aware prompt. */
   startOfTurnPacket?: string;
   /** Safe provider/model/readiness view for this machine. */
@@ -937,19 +937,26 @@ function liveWorldStateSection(options?: BuildSystemOptions): string {
   })
 }
 
+const PENDING_MESSAGES_HEADING = "## pending messages"
+const FRESH_WORK_LABEL = "these are fresh work items that arrived for me this turn. if one needs action, i take the next concrete step before i rest or call the queue clear."
+
 /** What tells the agent that the messages under it are for it to act on, wherever they are placed. */
-export const PENDING_MESSAGES_INTRO = [
-  "## pending messages",
-  "these are fresh work items that arrived for me this turn. if one needs action, i take the next concrete step before i rest or call the queue clear.",
-].join("\n")
+export const PENDING_MESSAGES_INTRO = `${PENDING_MESSAGES_HEADING}\n${FRESH_WORK_LABEL}`
+
+/** How the prompt shows one message. Further lines are indented, so it can't pose as a second one from someone else. */
+export function pendingMessageLine(msg: { from: string; content: string }): string {
+  return `- from ${msg.from}: ${msg.content.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/gu, "\n  ")}`
+}
 
 function pendingMessagesSection(options?: BuildSystemOptions): string {
   const pending = options?.pendingMessages
   if (!pending || pending.length === 0) return ""
-  const lines = [PENDING_MESSAGES_INTRO]
-  for (const msg of pending) {
-    // Further lines are indented, so a message can't pose as a second one from someone else.
-    lines.push(`- from ${msg.from}: ${msg.content.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/gu, "\n  ")}`)
+  const lines = [PENDING_MESSAGES_HEADING]
+  for (const msg of pending) if (msg.advisory) lines.push(pendingMessageLine(msg))
+  const work = pending.filter((msg) => !msg.advisory)
+  if (work.length > 0) {
+    lines.push(FRESH_WORK_LABEL)
+    for (const msg of work) lines.push(pendingMessageLine(msg))
   }
   return lines.join("\n")
 }
