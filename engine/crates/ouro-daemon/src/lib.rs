@@ -701,6 +701,55 @@ impl BundleVersion {
         Arc::clone(tools)
     }
 
+    fn discovery(&self, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
+        let agent = &self.bundle.agent;
+        let mut catalog = ouro_hands::toolset::Hidden::new(tools, agent.front_tools.as_deref())
+            .with_skills(self.skill_tools());
+        for (name, job, needs) in [
+            (
+                "mail",
+                "Send and receive email in the agent's mailbox.",
+                "the mail service token and who the agent may write to",
+            ),
+            (
+                "telegram",
+                "Chat through a Telegram bot.",
+                "a bot token from @BotFather",
+            ),
+            (
+                "teams",
+                "Chat on Microsoft Teams.",
+                "a bot app ID, tenant ID, client secret and public HTTPS endpoint",
+            ),
+            (
+                "imessage",
+                "Exchange iMessage texts with Messages on a Mac.",
+                "BlueBubbles with its Private API enabled and its password",
+            ),
+            (
+                "a2a",
+                "Exchange messages with other agents.",
+                "a public HTTPS address for access from another machine",
+            ),
+            (
+                "voice",
+                "Make and receive phone calls.",
+                "a Twilio number, account SID and token, an OpenAI key and a public HTTPS address",
+            ),
+        ] {
+            let enabled = |id: &str| agent.senses.get(id).is_some_and(|s| s.enabled);
+            let configured = enabled(name) || (name == "imessage" && enabled("bluebubbles"));
+            let setup = (!configured).then(|| {
+                format!(
+                    "On a Mac, run `ouro connect {name} --agent {}`. You'll need {needs}.",
+                    agent.name
+                )
+            });
+            catalog.connector(name, job, setup.as_deref());
+        }
+        Arc::new(catalog)
+    }
+
     /// `instructions`, then what the agent's skills are and when each is for.
     fn instructions(&self, instructions: &str) -> &str {
         self.instructions.get_or_init(|| {
@@ -1880,8 +1929,9 @@ fn request_overhead_tokens(system: &[SystemBlock], tools: &[ouro_core::ToolDescr
         .map(|s| s.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let visible: Vec<_> = tools.iter().filter(|t| !t.defer_loading).collect();
     estimate_tokens(&[Message::user_text(system_text)])
-        + serde_json::to_string(tools).map_or(0, |s| s.len().div_ceil(4))
+        + serde_json::to_string(&visible).map_or(0, |s| s.len().div_ceil(4))
 }
 
 /// `messages` without provider prompt-cache marks. Saved history carries none: each request
@@ -3059,7 +3109,7 @@ impl Daemon {
         }
     }
 
-    /// Returns the sorted tool descriptors available to turns in this daemon.
+    /// The base tools a child can be given, without turn-local tools like rest and find_tools.
     pub fn tool_descriptors(&self) -> Result<Vec<ouro_core::ToolDescriptor>> {
         let mut descs = self.ensure_state()?.base_tools.descriptors();
         sort_tool_descriptors(&mut descs);
@@ -6725,7 +6775,7 @@ impl Daemon {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
         } else {
-            self.with_experiments(
+            self.turn_tools(
                 shared,
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
@@ -7187,11 +7237,8 @@ impl Daemon {
         with_subagents(base, spawner)
     }
 
-    /// The daemon's tools, answering `list_skills` and `load_skill` from the newest bundle
-    /// version when its skills changed after the tools were built.
-    /// `tools` with the arms of the bundle's experiments `session` gets
-    /// ([`experiments::ExperimentTools`]); `tools` itself when the bundle runs none.
-    fn with_experiments(
+    /// Search only the tools left after narrowing and applying this session's experiments.
+    fn turn_tools(
         &self,
         shared: &SharedState,
         session: &str,
@@ -7210,15 +7257,17 @@ impl Daemon {
             );
         }
         let picks = experiments::picks(declared, session, &shared.arc, self.clock.now_ms());
-        if picks.is_empty() {
-            return tools;
-        }
-        Arc::new(experiments::ExperimentTools {
-            inner: tools,
-            picks,
-            sink: Arc::clone(&self.sink),
-            clock: Arc::clone(&self.clock),
-        })
+        let tools: Arc<dyn ToolExecutor> = if picks.is_empty() {
+            tools
+        } else {
+            Arc::new(experiments::ExperimentTools {
+                inner: tools,
+                picks,
+                sink: Arc::clone(&self.sink),
+                clock: Arc::clone(&self.clock),
+            })
+        };
+        self.versions.latest().discovery(tools)
     }
 
     fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
@@ -7396,7 +7445,7 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
-        let active_tools = self.with_experiments(
+        let active_tools = self.turn_tools(
             shared,
             &req.session,
             Arc::new(CompositeTools::new(vec![

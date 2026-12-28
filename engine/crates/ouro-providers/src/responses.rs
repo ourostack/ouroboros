@@ -116,10 +116,9 @@ pub(crate) fn run(
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
-        resp.body,
-        ResponsesDecoder::default(),
-        cancel.clone(),
+    Ok(crate::discovery::restore(
+        request,
+        DecodedStream::boxed(resp.body, ResponsesDecoder::default(), cancel.clone()),
     ))
 }
 
@@ -132,7 +131,7 @@ pub(crate) fn build_body_with_limit(
     effort: Option<&str>,
     max_output_tokens_limit: Option<u32>,
 ) -> Result<Value, ModelError> {
-    let req = &req.sendable();
+    let req = &crate::discovery::portable(req);
     let mut input = Vec::new();
     for m in &req.messages {
         match m.role {
@@ -257,12 +256,18 @@ pub(crate) fn build_body_with_limit(
             req.tools
                 .iter()
                 .map(|t| {
-                    json!({
+                    let mut definition = json!({
                         "type": "function",
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.input_schema,
-                    })
+                    });
+                    // Responses otherwise makes nested objects strict and closes the
+                    // wrapper's input to every field of the actual tool.
+                    if t.name == "use_tool" {
+                        definition["strict"] = json!(false);
+                    }
+                    definition
                 })
                 .collect(),
         );

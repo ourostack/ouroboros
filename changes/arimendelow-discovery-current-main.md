@@ -1,0 +1,1 @@
+Ouro v2 now shows the everyday tools first. Use `find_tools` to find another tool, a skill, instructions or what a connector needs. Choose the starting tools with `frontTools` in `agent.json`. `ouro-v2 ax usage` counts searches and the tools used afterward. The memory search tool is now `look_up`; update calls to use that name.

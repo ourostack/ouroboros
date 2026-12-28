@@ -1037,7 +1037,11 @@ fn turn_preserves_cache_breakpoints_populates_volatile_context_and_propagates_la
     assert!(first.contains("trust: Family"), "{first}");
 
     // Breakpoint 2: tool descriptors are deterministically sorted.
-    let tool_names: Vec<&str> = seen[0].tools.iter().map(|t| t.name.as_str()).collect();
+    let tool_names: Vec<_> = seen[0]
+        .tools
+        .iter()
+        .map(|t| (t.defer_loading, t.name.as_str()))
+        .collect();
     let mut sorted = tool_names.clone();
     sorted.sort();
     assert_eq!(tool_names, sorted);

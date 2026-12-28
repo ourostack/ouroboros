@@ -13,6 +13,29 @@ fn provider(t: &Arc<FakeTransport>) -> OpenAiResponsesProvider {
 }
 
 #[test]
+fn a_tool_still_works_when_its_search_is_no_longer_in_the_chat() {
+    let t = Arc::new(FakeTransport::new());
+    let sse = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"q\",\"name\":\"use_tool\",\"arguments\":\"{\\\"name\\\":\\\"queue\\\",\\\"input\\\":{\\\"fields\\\":[\\\"time\\\",\\\"state\\\"]}}\"}}\n\n\
+        data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+    t.push(FakeResponse::sse(sse));
+    let mut r = req("gpt-5");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Search", json!({"type":"object"})),
+        ToolDescriptor::new("queue", "Progress", json!({"type":"object"})).deferred(),
+    ];
+    let decoded = events(&provider(&t), &r);
+    assert!(decoded.contains(&ModelEvent::Block(ContentBlock::tool_use(
+        "q",
+        "queue",
+        json!({"fields":["time","state"]})
+    ))));
+    let b = body(&t, 0);
+    assert_eq!(b["tools"][1]["name"], "use_tool");
+    assert_eq!(b["tools"][1]["strict"], false);
+    assert!(!b.to_string().contains("Progress"));
+}
+
+#[test]
 fn streams_text_reasoning_and_function_call() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM).chunked(31));
