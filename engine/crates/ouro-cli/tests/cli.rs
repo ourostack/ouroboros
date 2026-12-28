@@ -2540,7 +2540,12 @@ fn the_undo_runs_with_the_daemon_dead() {
         ),
         (
             "systemctl",
-            "case \"$*\" in *is-enabled*) exit 1;; esac".into(),
+            "unit=\"$HOME/.config/systemd/user/$5\"\n\
+             case \"$*\" in\n\
+             *is-enabled*) exit 1;;\n\
+             *FragmentPath*) [ ! -f \"$unit\" ] || echo \"$unit\";;\n\
+             esac"
+                .into(),
         ),
     ] {
         let rel = format!("bin/{name}");
