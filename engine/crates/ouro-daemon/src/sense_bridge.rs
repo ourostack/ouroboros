@@ -843,7 +843,8 @@ fn made_file(path: &Path) -> Option<Made> {
 /// the path (Unix's `bind` takes a stale socket over itself), and only when all of these hold:
 /// the file is an AF_UNIX socket; this bundle's `state/daemon.json` reads cleanly, names this
 /// agent, and records exactly this path and this file's id; Windows reports that daemon's
-/// process gone (not running, and not unknown); nothing answers on the socket. The delete goes
+/// process gone (not running, and not unknown; another process with its id since doesn't count as
+/// it); nothing answers on the socket. The delete goes
 /// through a handle that still shows that socket's id. Anything else, an error included, leaves
 /// the file where it is.
 pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
@@ -858,7 +859,9 @@ pub fn clear_dead_sense_socket(daemon: &Daemon, path: &Path) -> bool {
         let recorded = desc.agent == daemon.bundle().agent.name
             && desc.sense_socket.as_deref() == Some(&*path.to_string_lossy())
             && desc.sense_socket_id.as_deref() == Some(found.id_text().as_str());
-        let gone = ouro_sandbox::windows_process(desc.pid) == ouro_sandbox::WindowsProcess::Gone;
+        // After a reboot another process often has the dead daemon's id.
+        let gone = ouro_sandbox::windows_process_from(desc.pid, desc.started_at_ms)
+            == ouro_sandbox::WindowsProcess::Gone;
         if !found.af_unix_socket || !recorded || !gone {
             return false;
         }

@@ -14,8 +14,8 @@ name: rust-v2-release
 #   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
 #   publishes a GitHub Release. `release` needs every build, so a failing gate stops it.
 # - A manual run on another branch does all of that except publish.
-# - Pull requests touching release packaging, Dockerfile.v2 or the lived-in gate: runs a
-#   lightweight Linux packaging + lived-in gate + Dockerfile.v2 dry-run without publishing.
+# - Pull requests touching release packaging, Dockerfile.v2 or the lived-in gate: run a
+#   Linux packaging + lived-in gate + Dockerfile.v2 dry-run and the Windows startup check.
 
 on:
   push:
@@ -34,9 +34,15 @@ on:
       - "engine/Dockerfile.v2"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/Register-OuroStartup.ps1"
       - "engine/tools/lived-in/**"
       - ".github/workflows/rust-v2-release.yml"
   workflow_dispatch:
+    inputs:
+      windows_startup_only:
+        description: Check unattended Windows startup only, without signing, packaging or publishing
+        type: boolean
+        default: false
   pull_request:
     paths:
       - ".github/workflows/rust-v2-release.yml"
@@ -45,13 +51,14 @@ on:
       - "engine/crates/ouro-core/release-binaries.txt"
       - "engine/.dockerignore"
       - "engine/tools/package-release.py"
+      - "engine/tools/Register-OuroStartup.ps1"
       - "engine/tools/lived-in/**"
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-v2-release-${{ github.ref }}
+  group: rust-v2-release-${{ github.ref }}${{ inputs.windows_startup_only && '-windows-startup' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -200,8 +207,33 @@ jobs:
           echo "User: $USER_CFG"
           test "$USER_CFG" = "65532" -o "$USER_CFG" = "nonroot"
 
+  windows-startup:
+    name: Windows startup dry-run
+    if: github.event_name == 'pull_request' || inputs.windows_startup_only
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-release-x86_64-pc-windows-msvc-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+      - name: Build the Windows daemon and loopback sense
+        working-directory: engine
+        env:
+          OURO_V2_VERSION: v2-dryrun
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin ouro-v2 --bin sense-ahp
+      - name: Verify unattended Windows startup
+        run: python engine/tools/lived-in/windows_startup.py engine/target/x86_64-pc-windows-msvc/release
+
   resolve-version:
     name: resolve release version
+    if: ${{ !inputs.windows_startup_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -385,6 +417,10 @@ jobs:
               file "$F" | grep -q 'x86_64'
             done
           fi
+
+      - name: Verify unattended Windows startup
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: python engine/tools/lived-in/windows_startup.py engine/target/${{ matrix.target }}/release
 
       # The release gate: a synthetic week in an agent's life against the exact binaries
       # about to be packaged. A failure fails this build, so `release` never publishes.

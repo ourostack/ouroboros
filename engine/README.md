@@ -177,6 +177,40 @@ On a Mac, `ouro-v2 doctor --json` warns when the agent's LaunchAgent isn't loade
 
 When a turn is cancelled or a command runs out of time on macOS or Linux, the command's process group gets a quarter of a second to clean up before it is killed. Workers that still hold the command's output open after it ends get the same. A command in a container is stopped at once. If the system refuses to stop the group, `shell` answers `sandbox_cleanup_failed`.
 
+### Start a Windows copy before anyone signs in
+
+Windows Task Scheduler can start `ouro-v2 up --foreground` at boot, with nobody signed in. This starts the daemon. Start external senses separately. If the sandbox is unavailable, the shell stays closed at the default trust.
+
+**1. Check the account and files.** Use a native Windows x64 install and fixed local paths. Have the machine owner provision a dedicated standard local account with **Log on as a batch job** and a non-expiring password. Task Scheduler keeps the password. The registration script does not change account rights or file permissions.
+
+The account needs read access to the install and the lane's provider file, and write access to its bundle. Keep the provider file outside the bundle. Limit both to the account, Administrators and SYSTEM. Don't rely on a desktop keychain, EFS-encrypted files or mapped drives.
+
+**2. Register it and try it.** Stop anything else that runs this bundle. In elevated PowerShell, run [Register-OuroStartup.ps1](tools/Register-OuroStartup.ps1) from the `engine` folder of the source your release was built from. The last line starts the daemon now.
+
+```powershell
+$exe = 'C:\Program Files\Ouro\ouro-v2.exe'
+$bundle = 'C:\Ouro\keeper.ouro'
+$password = Read-Host 'Password for the local Keeper account' -AsSecureString
+$task = .\tools\Register-OuroStartup.ps1 -Account Keeper -Password $password -Executable $exe `
+    -Bundle $bundle -CredentialFile 'C:\Ouro\provider.json'
+Start-ScheduledTask -InputObject $task
+```
+
+**3. Check the copy.** Look for `data.daemon_running` and `data.ready`, both `true`. A running task alone isn't enough. The first start can take a minute while Windows sets the account up.
+
+```powershell
+Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
+& $exe status --bundle $bundle --json
+```
+
+**If it doesn't start:** check `LastTaskResult`. `267011` means the task has never run. Windows can accept a task even when the account can't log on as a batch job. Have the machine owner check that policy and the account's file access. Run `& $exe up --check --bundle $bundle --credential-file 'C:\Ouro\provider.json'` as the task account before retrying. Don't print `state\daemon.json`: it holds the control token.
+
+**If it crashes:** it stays down until the next boot, or until you run `Start-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`.
+
+**To stop it:** run `& $exe down --bundle $bundle` as administrator. To stop it starting at boot too, run `Disable-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`. To retire it or change its paths, stop it and run `Unregister-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`. The files stay, and so do the account and its batch right.
+
+**Check a real restart once on each machine.** The operations owner must restart it, leave everyone signed out and use a remote shell to confirm a new daemon since boot, the expected account in Session 0, both checks in step 3 and a provider reply. The [Windows release check](tools/lived-in/README.md#windows-startup) tests registration and starts the action on demand under the runner account. It cannot prove a real boot.
+
 ### Where a provider credential lives (`ouro-v2`)
 
 `ouro-v2` reads a lane's provider credential from the OS keychain, or takes one given at `up` with `--credential-stdin` or `--credential-file`. When the keychain has lost the GitHub Copilot credential, it opens the agent's vault itself, with the unlock this machine has saved, and puts the credential back in the keychain ([how](../docs/auth-and-providers.md#github-copilot-on-v2-when-the-keychain-loses-it)). It runs no `ouro` for this. `ouro-v2 auth` replaces a credential and tells the running daemon, so the next turn uses it without a restart; `--from-vault` takes the Copilot one the vault holds now ([how](../docs/auth-and-providers.md#replacing-a-v2-agents-credential-while-it-runs)). It can't read other providers' credentials from the vault yet ([#3017](https://github.com/ourostack/ouroboros/issues/3017)), so a machine whose keychain loses one of those can't run that lane until someone puts it back. `ouro-v2 doctor --probe` has a red `custody` line for each lane provider whose credential v2 can't read from a vault, and says which case it is: the vault holds a copy v2 can't read yet, the vault has no `providers/<provider>` item, agent.json names no vault, or the vault couldn't be asked or its answer read, with the reason. To find out, doctor opens the vault itself and looks for the item, without showing its value. It does that only for the bundle at `~/AgentBundles/<agent>.ouro`, and only that bundle's findings name `ouro` commands. All the asks in one probe share 30 s. A copy found in the vault proves only that backup, not a copy on this machine, and doctor can't bring a lost credential back, because it reads no value.
