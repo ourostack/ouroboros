@@ -439,6 +439,16 @@ describe("runSelfUpdate", () => {
       const result = await runSelfUpdate(m.deps)
       expect(result.outcome).toBe("deferred")
       expect(fs.readdirSync(versions).sort()).toEqual([live, recorded, linked, waiting])
+
+      m.deps.memory = () => null
+      vi.mocked(m.deps.smokeTest).mockResolvedValue({ ok: false, timedOutAfterMs: 60_000 })
+      for (const next of ["0.1.0-alpha.806", "0.1.0-alpha.807"]) {
+        fs.mkdirSync(path.join(versions, next))
+        vi.mocked(m.deps.lookupLatest).mockResolvedValueOnce(lookup(next))
+        expect((await runSelfUpdate(m.deps)).outcome).toBe("check-timed-out")
+        expect(fs.readdirSync(versions).sort()).toEqual([live, recorded, linked, next])
+      }
+      expect(m.state?.failedVersions).toEqual([])
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true })
     }
