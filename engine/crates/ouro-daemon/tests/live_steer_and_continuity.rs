@@ -175,7 +175,7 @@ impl ToolExecutor for TripTools {
     }
 }
 
-/// What the sender wrote in `message`: its text without the harness's turn-context block.
+/// Echo the wait and the sender's words, not the harness's context or news.
 fn own_words(message: &Message) -> String {
     message
         .content
@@ -186,6 +186,7 @@ fn own_words(message: &Message) -> String {
             }
             _ => None,
         })
+        .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -553,6 +554,12 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
         "you have not written to them yet this turn.]\njust compare prices, don't book"
     );
     assert_eq!(w.model.call_count(), 2);
+    let step = w.model.requests()[1].messages.last().unwrap().text();
+    assert_eq!(
+        step.matches("local_time: Sam Rivera's time zone isn't known yet")
+            .count(),
+        1
+    );
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
     assert!(engine_saw(&w.daemon, "turn_steered"));
     assert!(engine_saw(&w.daemon, "tool_calls_preempted"));
