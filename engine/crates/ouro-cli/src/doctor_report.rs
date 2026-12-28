@@ -100,7 +100,8 @@ pub(super) fn report_with(
         return data;
     }
     let status = crate::live_status_for(daemon.bundle().root());
-    let mut data = daemon.doctor();
+    let restarting = crate::auto_update::restarting_now();
+    let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
@@ -288,7 +289,7 @@ pub(super) fn report_with(
     data["build"] = crate::doctor_build::report(
         status.as_ref(),
         probe.then_some(github),
-        crate::auto_update::restarting_now().as_ref(),
+        restarting.as_ref(),
     );
     // As `--agent` takes it; agent.json may call the agent something else.
     let root = daemon.bundle().root();
@@ -341,6 +342,15 @@ pub(super) fn report_with(
         }
     }
     data
+}
+
+/// The bundle's own findings.
+fn bundle_report(
+    daemon: &Daemon,
+    _status: Option<&Value>,
+    _restarting: Option<&crate::auto_update::Restarting>,
+) -> Value {
+    daemon.doctor()
 }
 
 const DATABASE_LOCK_LOST: &str = "database_lock_lost";
@@ -3012,6 +3022,70 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_the_running_daemon_has_is_not_red_while_an_update_waits_to_restart_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        std::fs::create_dir(&root).unwrap();
+        let config = json!({"name": "ada", "desk": false, "plugins": ["people-skills", "wit"]});
+        std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+        // The installed release pins a Desk commit this machine has no plugins from yet.
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let installed = Daemon::open(&root).unwrap().with_desk(Some(home));
+        let update = crate::auto_update::Restarting {
+            tag: "v2-2.0.24".into(),
+            commit: "new".into(),
+            from: "old".into(),
+            at_ms: 1,
+            pid: 42,
+        };
+        let status = |engine: &str, plugins: Value| {
+            json!({
+                "engine": {"commit": engine},
+                "installed_engine": {"commit": "new"},
+                "plugins": plugins,
+            })
+        };
+        // The plugins doctor calls red, and whether its check of them passed.
+        let red = |status: Option<&Value>, update| {
+            let data = bundle_report(&installed, status, update);
+            let found = data["diagnostics"].as_array().unwrap().iter();
+            let found = found.filter(|d| d["code"] == "plugin_not_loaded");
+            let said: Vec<_> = found.map(|d| d["message"].to_string()).collect();
+            let names = ["people-skills", "wit"].into_iter();
+            let names: Vec<_> = names
+                .filter(|n| said.iter().any(|s| s.contains(&format!("`{n}`"))))
+                .collect();
+            let checks = data["checks"].as_array().unwrap();
+            let check = checks
+                .iter()
+                .find(|c| c["check"] == "plugins_and_skills_valid");
+            assert_eq!(check.unwrap()["ok"], names.is_empty(), "{data}");
+            let listed = data["plugin_diagnostics"].as_array().unwrap();
+            assert_eq!(listed.len(), names.len(), "{data}");
+            names
+        };
+        let both = json!(["people-skills", "wit"]);
+        let none: [&str; 0] = [];
+
+        assert_eq!(red(Some(&status("old", both.clone())), Some(&update)), none);
+        // One the running daemon lacks is missing now.
+        let one = status("old", json!(["people-skills"]));
+        assert_eq!(red(Some(&one), Some(&update)), ["wit"]);
+        // So is every one with no update under way, after its restart, with no daemon running, or
+        // when the daemon is too old to say what it has.
+        let named = ["people-skills", "wit"];
+        assert_eq!(red(Some(&status("old", both.clone())), None), named);
+        assert_eq!(red(Some(&status("new", json!([]))), Some(&update)), named);
+        assert_eq!(red(None, Some(&update)), named);
+        assert_eq!(red(Some(&status("old", Value::Null)), Some(&update)), named);
+        // Someone installed another build since the job did.
+        let mut other = status("old", both);
+        other["installed_engine"]["commit"] = json!("other");
+        assert_eq!(red(Some(&other), Some(&update)), named);
+    }
 
     fn slugger_vault() -> ouro_mind::VaultCoordinates {
         ouro_mind::VaultCoordinates {
