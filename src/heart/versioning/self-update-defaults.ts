@@ -281,12 +281,13 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         const currentBytes = !versionDir ? 0
           : withNpm ? directoryBytes(versionDir)
             : directoryBytes(path.join(versionDir, "node_modules", "@ouro.bot", "cli"), "node_modules")
-        const reserveBytes = (readHostSelfUpdateConfig(cliHome)?.reserveMb ?? 0) * 1024 * 1024
+        const config = readHostSelfUpdateConfig(cliHome)
+        const reserveBytes = (config?.reserveMb ?? 0) * 1024 * 1024
         // Another version is about the size of this one; without one to measure, assume a full install.
         const keptBytes = (currentBytes || 256 * 1024 * 1024) + INSTALL_HEADROOM_BYTES + reserveBytes
         return {
           freeBytes: stats.bavail * stats.bsize,
-          neededBytes: withNpm ? Math.max(keptBytes, currentBytes * NPM_PEAK) : keptBytes,
+          neededBytes: withNpm && config?.lean ? Math.max(keptBytes, currentBytes * LEAN_NPM_PEAK) : keptBytes,
           // alpha.3254 downloads as 9.9 MiB and unpacks to 29.7.
           downloadBytes: currentBytes / 2,
         }
@@ -332,10 +333,11 @@ function whichCommand(command: string): string | null {
 /** Room left after an install, for logs, sessions and the next update's download. */
 const INSTALL_HEADROOM_BYTES = 64 * 1024 * 1024
 /**
- * What npm has on disk at its fullest, with its downloads, as a multiple of the installed version: 305 to 319 MB for a
- * 92 MB one, and an install with 280 MB free ran out (Ouroboros agent, from the #4427 run, 2026-12-28; sure for that size).
+ * What npm has on disk at its fullest on a lean machine, where its downloads go in staging too, as a multiple of the
+ * installed version: 305 to 319 MB for a 92 MB one, and an install with 280 MB free ran out (Ouroboros agent, from
+ * the #4427 run, 2026-12-28; sure for that size). Not measured on other machines, which use npm's own cache.
  */
-const NPM_PEAK = 3.5
+const LEAN_NPM_PEAK = 3.5
 
 /** Disk used by a directory tree (allocated blocks, symlinks not followed), leaving out directories named `except`. */
 function directoryBytes(dir: string, except?: string): number {

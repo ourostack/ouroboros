@@ -903,7 +903,9 @@ describe("runSelfUpdate", () => {
       fs.mkdirSync(own, { recursive: true })
       fs.writeFileSync(path.join(own, "own"), Buffer.alloc(40 * 1024 ** 2, 1))
       const { diskSpace } = createDefaultSelfUpdateDeps({ homeDir: d.homeDir, socketPath: path.join(d.homeDir, "none.sock") })
-      // With npm, a 92 MB version took 305 to 319 MB, and 280 MB was too little (#4427).
+      expect(diskSpace!(true)!.neededBytes).toBeLessThan(108 * 1024 ** 2)
+      fs.writeFileSync(path.join(d.homeDir, ".ouro-cli", "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 0, minMemAvailableMb: 250 }))
+      // With npm on a lean machine, a 92 MB version took 305 to 319 MB, and 280 MB was too little (#4427).
       expect(diskSpace!(true)!.neededBytes).toBeGreaterThan(41 * (305 / 92) * 1024 ** 2)
       expect(diskSpace!(false)!.neededBytes).toBeLessThan(106 * 1024 ** 2)
       expect(diskSpace!(false)!.downloadBytes).toBeLessThan(21 * 1024 ** 2)
