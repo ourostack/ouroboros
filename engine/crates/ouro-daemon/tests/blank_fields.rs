@@ -20,6 +20,12 @@ fn calls() -> Vec<(&'static str, Value)> {
         ("list_scheduled_tasks", json!({})),
         ("list_skills", json!({})),
         (
+            "hand_off",
+            json!({"job": "Compare tram A and tram B", "done_when": "one is picked"}),
+        ),
+        ("hand_off", json!({"id": "handoff-gone", "say": "Go on"})),
+        ("hand_off", json!({"ask": "Which tram?"})),
+        (
             "mail_sender",
             json!({"sender": "pat@example.com", "decision": "let_in"}),
         ),
