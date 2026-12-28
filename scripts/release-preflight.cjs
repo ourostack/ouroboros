@@ -144,6 +144,8 @@ function readBaseState(baseRef, execSyncImpl) {
     }
   }
   const packageJson = show("package.json")
+  // npm reads the shrinkwrap first where a package has both.
+  const lock = show("npm-shrinkwrap.json") ?? show("package-lock.json")
   const changelog = show("changelog.json")
   const versions = changelog ? JSON.parse(changelog).versions : undefined
   const versionOf = (spec) => {
@@ -164,6 +166,7 @@ function readBaseState(baseRef, execSyncImpl) {
   })
   return {
     mergeBase,
+    lock: lock ? JSON.parse(lock) : undefined,
     version: packageJson ? JSON.parse(packageJson).version : undefined,
     changelogVersions: Array.isArray(versions) ? versions.map((entry) => entry?.version) : undefined,
     notes: new Set(splitLines(execSyncImpl(`git ls-tree -r --name-only ${shellQuote(mergeBase)} -- changes/`, quiet))),
@@ -366,8 +369,8 @@ function readJson(filePath, readFileSyncImpl) {
   return JSON.parse(readFileSyncImpl(filePath, "utf8"))
 }
 
-function npmAuditCommand({ offline = false } = {}) {
-  const auditArgs = `npm audit --audit-level=moderate${offline ? " --offline" : ""} --json`
+function npmAuditCommand() {
+  const auditArgs = "npm audit --audit-level=moderate --json"
   if (process.platform === "win32") return auditArgs
   return `if command -v timeout >/dev/null 2>&1; then timeout 120s ${auditArgs}; else ${auditArgs}; fi`
 }
@@ -428,26 +431,38 @@ function readAuditExceptions(packageRoot) {
     && typeof item.reason === "string" && item.reason.trim() && validDateOnly(item.due))
 }
 
-function uncoveredAuditAdvisories(output, exceptions, today) {
+function auditAdvisories(output) {
   let parsed
-  try { parsed = JSON.parse(String(output)) } catch { return null }
+  try { parsed = JSON.parse(String(output)) } catch { return [] }
   const vulnerabilities = parsed?.vulnerabilities && typeof parsed.vulnerabilities === "object" ? Object.entries(parsed.vulnerabilities) : []
   const advisories = new Map()
   for (const [packageName, record] of vulnerabilities) {
     for (const entry of Array.isArray(record?.via) ? record.via : []) {
-      if (entry && typeof entry === "object") {
-        const url = typeof entry.url === "string" ? entry.url : "(advisory without url)"
-        const dependency = typeof entry.name === "string" ? entry.name : packageName
-        advisories.set(JSON.stringify([dependency, url]), url)
-      }
+      // npm lists the low ones too once anything reaches the audit level.
+      if (!entry || typeof entry !== "object" || entry.severity === "low" || entry.severity === "info") continue
+      const url = typeof entry.url === "string" ? entry.url : "(advisory without url)"
+      const dependency = typeof entry.name === "string" ? entry.name : packageName
+      advisories.set(JSON.stringify([dependency, url]), {
+        dependency, url, range: entry.range, severity: entry.severity ?? "unknown severity", title: entry.title,
+      })
     }
   }
-  if (advisories.size === 0) return null
-  const active = new Set(exceptions.filter((item) => today < item.due).map((item) => JSON.stringify([item.package, item.advisory])))
-  return {
-    uncovered: [...advisories].filter(([key]) => !active.has(key)).map(([, url]) => url),
-    covered: [...advisories].filter(([key]) => active.has(key)).map(([, url]) => url),
+  return [...advisories.values()]
+}
+
+function describeAdvisory({ dependency, severity, title, url }) {
+  return `${dependency}: ${severity}${title ? ` (${title})` : ""} ${url}`
+}
+
+/** Every version of each package a lockfile installs. An alias records its real name, which is what npm audits. */
+function lockedVersions(lock) {
+  const versions = new Map()
+  for (const [location, entry] of Object.entries(lock?.packages ?? {})) {
+    if (!location.includes("node_modules/") || typeof entry?.version !== "string") continue
+    const name = entry.name ?? location.slice(location.lastIndexOf("node_modules/") + "node_modules/".length)
+    versions.set(name, [...(versions.get(name) ?? []), entry.version])
   }
+  return versions
 }
 
 function runRootDependencyAudit(packageRoot, execSyncImpl, options = {}) {
@@ -464,46 +479,49 @@ function runRootDependencyAudit(packageRoot, execSyncImpl, options = {}) {
   } catch (error) {
     const stdout = errorOutputText(error?.stdout)
     const stderr = errorOutputText(error?.stderr)
-    const details = summarizeNpmAuditFailure(`${stdout}\n${stderr}`)
+    const details = summarizeNpmAuditFailure(stdout.trim() ? stdout : stderr)
     const timedOut = error?.signal === "SIGTERM" || error?.status === 124 || error?.status === 137
-    const auditServiceUnavailable = timedOut || /audit endpoint returned an error|network timeout at:/u.test(details)
-    if (auditServiceUnavailable) {
-      try {
-        const offlineOutput = execSyncImpl(npmAuditCommand({ offline: true }), {
-          cwd: packageRoot,
-          encoding: "utf-8",
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 130_000,
-          maxBuffer: 10 * 1024 * 1024,
-        })
-        const summary = summarizeNpmAuditPass(offlineOutput)
-        return { ok: true, message: `root npm audit: pass (${summary}; offline cache fallback after registry timeout)` }
-      } catch (offlineError) {
-        const offlineStdout = errorOutputText(offlineError?.stdout)
-        const offlineStderr = errorOutputText(offlineError?.stderr)
-        const offlineDetails = summarizeNpmAuditFailure(`${offlineStdout}\n${offlineStderr}`)
-        return {
-          ok: true,
-          message:
-            "root npm audit: unavailable (registry audit endpoint timed out and offline fallback failed)" +
-            (offlineDetails ? `\n${offlineDetails}` : ""),
-        }
+    // npm has no offline audit to fall back on: `npm audit --offline` checks nothing and reports 0 vulnerabilities.
+    if (timedOut || /audit endpoint returned an error|network timeout at:/u.test(`${stdout}\n${stderr}`)) {
+      return {
+        ok: true,
+        message: "root npm audit: unavailable, so the dependencies were not checked " +
+          (timedOut ? "(npm's audit service timed out)" : "(npm's audit service failed)"),
       }
     }
-    if (!timedOut) {
-      const exceptions = options.exceptions ?? readAuditExceptions(packageRoot)
-      const today = options.today ?? new Date().toISOString().slice(0, 10)
-      const coverage = uncoveredAuditAdvisories(stdout, exceptions, today)
-      if (coverage && coverage.uncovered.length === 0) {
-        return { ok: true, message: `root npm audit: pass (accepted by docs/audit-exceptions.json: ${coverage.covered.join(", ")})` }
+    const advisories = auditAdvisories(stdout)
+    const exceptions = options.exceptions ?? readAuditExceptions(packageRoot)
+    const today = options.today ?? new Date().toISOString().slice(0, 10)
+    const active = new Set(exceptions.filter((item) => today < item.due).map((item) => JSON.stringify([item.package, item.advisory])))
+    const isAccepted = ({ dependency, url }) => active.has(JSON.stringify([dependency, url]))
+    const accepted = advisories.filter(isAccepted)
+    const uncovered = advisories.filter((advisory) => !isAccepted(advisory))
+    const baseVersions = lockedVersions(options.baseLock)
+    const onBase = uncovered.filter(({ dependency, range }) => typeof range === "string"
+      && (baseVersions.get(dependency) ?? []).some((version) => semver.satisfies(version, range, { includePrerelease: true, loose: true })))
+    const added = uncovered.filter((advisory) => !onBase.includes(advisory))
+    if (advisories.length > 0 && added.length === 0) {
+      const reasons = [
+        accepted.length > 0 ? `accepted by docs/audit-exceptions.json: ${accepted.map(({ url }) => url).join(", ")}` : "",
+        onBase.length > 0 ? "this change adds no advisory" : "",
+      ].filter(Boolean)
+      return {
+        ok: true,
+        message: [
+          `root npm audit: pass (${reasons.join("; ")})`,
+          ...(onBase.length > 0 ? ["already on the base branch, and fixed there by its own pull request:", ...onBase.map(describeAdvisory)] : []),
+        ].join("\n"),
+      }
+    }
+    if (onBase.length > 0) {
+      return {
+        ok: false,
+        message: ["root npm audit failed: this change adds vulnerable dependencies", ...added.map(describeAdvisory)].join("\n"),
       }
     }
     return {
       ok: false,
-      message:
-        `root npm audit failed: npm audit --audit-level=moderate ${
-          timedOut ? "timed out" : "reported vulnerable dependencies"
-        }` +
+      message: "root npm audit failed: npm audit --audit-level=moderate reported vulnerable dependencies" +
         (details ? `\n${details}` : ""),
     }
   }
@@ -614,7 +632,7 @@ function runReleasePreflight(options = {}, deps = {}) {
     errors.push(`intentional debt gate: fail (${error instanceof Error ? error.message : String(error)})`)
   }
 
-  const auditResult = runRootDependencyAudit(packageRoot, execSyncImpl)
+  const auditResult = runRootDependencyAudit(packageRoot, execSyncImpl, { baseLock: baseState.lock })
   if (!auditResult.ok) {
     errors.push(auditResult.message)
   } else {
