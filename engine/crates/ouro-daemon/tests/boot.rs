@@ -662,8 +662,13 @@ fn two_calls_waiting_in_one_session_are_answered_in_either_order() {
         });
         for (done, i) in order.into_iter().enumerate() {
             let (req, answer) = &asks[i];
-            let report = d.resume(req, answer, &SyntheticModel).unwrap();
+            let model = Heard(Mutex::new(String::new()));
+            let report = d.resume(req, answer, &model).unwrap();
             assert_eq!(report.status, "completed", "{order:?}");
+            // It goes on knowing whether the other call still waits.
+            let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
+            let last = heard.last().unwrap().to_string();
+            assert_eq!(last.contains("Waiting for approval"), done == 0, "{last}");
             assert_eq!(ran.load(Ordering::SeqCst), done + 1, "{order:?}");
         }
     }

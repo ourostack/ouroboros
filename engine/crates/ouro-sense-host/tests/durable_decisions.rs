@@ -3505,7 +3505,7 @@ impl FlakyApprovalCardSense {
 
 impl SenseHandler for FlakyApprovalCardSense {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains("Reply 1 to Approve") {
+        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains(" to Approve\n") {
             return Err(RpcError::new(
                 -1,
                 "simulated outbound card delivery failure",
@@ -3524,6 +3524,33 @@ impl SenseHandler for FlakyApprovalCardSense {
         ActionResult::ok(&r.request_id, json!({"done": true}))
     }
     fn cancel_action(&self, _id: &str) {}
+}
+
+#[test]
+fn a_word_never_answers_the_older_card_while_a_newer_ones_delivery_is_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let sense = FlakyApprovalCardSense::new(false);
+    let client = connect_custom(&rig.host, "chat", "tok-chat", text_caps(), sense.clone());
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        sense.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    sense.fail_cards.store(true, Ordering::SeqCst);
+    said("m2", "/ask publish");
+    // The person may have seen the second card, so the word could mean either.
+    let which = said("m3", "approve");
+    assert!(
+        which.contains("- Run `deploy`: reply 1") && which.contains("- Run `publish`: reply 3"),
+        "{which}"
+    );
+    let early = said("m4", "3");
+    assert!(early.contains("hasn't been delivered yet"), "{early}");
+    assert_eq!(said("m5", "1"), "cp-deploy approved=true");
+    stop(rig, client);
 }
 
 #[test]
