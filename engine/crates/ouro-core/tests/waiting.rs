@@ -250,17 +250,18 @@ fn each_batch_says_where_a_lone_threaded_message_is_answered() {
             (10_000, calls("", &[shell("s1")])),
             (20_000, calls("", &[word("w1", false)])),
             (40_000, calls("", &[shell("s2")])),
-            (50_000, says("NO_REPLY")),
+            (50_000, calls("", &[shell("s3")])),
+            (60_000, says("NO_REPLY")),
         ];
         let (history, _) = run_hearing(Some(waiting), false, steps, heard);
         let lines = lines(&history);
         let told = lines.iter().map(|l| l.contains("in_reply_to \"m-7\""));
         told.collect::<Vec<_>>()
     };
-    assert_eq!(told(Some("m-7"), &[]), [true, true, true]);
-    assert_eq!(told(None, &[]), [false, false, false]);
-    // One that joins may be from the main chat, so the thread is no longer the answer's place.
-    assert_eq!(told(Some("m-7"), &[30_000]), [true, true, false]);
+    assert_eq!(told(Some("m-7"), &[]), [true; 4]);
+    assert_eq!(told(None, &[]), [false; 4]);
+    // One that joins, after the third batch here, may be from the main chat, so the thread is no longer the answer's place.
+    assert_eq!(told(Some("m-7"), &[30_000]), [true, true, true, false]);
 }
 
 #[test]
