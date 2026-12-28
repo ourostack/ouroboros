@@ -64,9 +64,9 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_WAKE_ATTEMPTS: u32 = 3;
 /// Matching lines a wake carries: the latest.
 const MAX_MATCHED: usize = 20;
-/// Lines of earlier runs a watch still knows when it is printed again: the latest. The author of
-/// this limit guessed it in December 2026, to keep the record, which is rewritten at each match,
-/// near 20 KB. A repeat past it counts as a wake, as every repeat did before.
+/// Lines of earlier runs a watch still knows when they're printed again: the latest. A repeat past
+/// these counts as a wake, as every repeat did before.
+// 1000: agent slugger-mini 2026-12-27, keeps the record near 20 KB, it's saved at each match; guess
 const MAX_TO_REPEAT: usize = 1_000;
 /// How much of the job's output a wake carries.
 const TAIL_BYTES: usize = 1_500;
