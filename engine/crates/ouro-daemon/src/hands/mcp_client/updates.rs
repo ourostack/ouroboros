@@ -493,7 +493,7 @@ impl McpClientTools {
 
     /// How long a server may take to start. Only tests set `registry`, and theirs may take longer:
     /// what they check is which release runs, however busy the machine is.
-    pub(super) fn start_limit(&self) -> Duration {
+    pub(crate) fn start_limit(&self) -> Duration {
         match self.registry.get() {
             // 2 min: Copilot 2026-12-28, a busy GitHub Mac took over 15 s to start a small Python script; guess, not measured
             Some(_) => self.timeout.max(Duration::from_secs(120)),

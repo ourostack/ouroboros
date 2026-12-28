@@ -1361,6 +1361,8 @@ enum ResumeCrash {
     None,
     /// Crash on entry to `runner.resume`, before `ouro_core` touches the checkpoint or runs the tool.
     BeforeTool,
+    /// Not a crash: the daemon stops before the answer is used, and puts it back for the next one.
+    DefersBeforeTool,
     /// Crash inside `model.complete` during the post-tool `drive(...)`, after the tool ran,
     /// `ApprovalStage::Executed` was persisted in SQLite, and `on_step_complete` saved history.
     DuringPostToolModel,
@@ -1585,6 +1587,9 @@ impl TurnRunner for DiskCoreRunner {
         self.resumes.fetch_add(1, Ordering::SeqCst);
         if self.crash == ResumeCrash::BeforeTool && !self.crashed.swap(true, Ordering::SeqCst) {
             panic!("simulated daemon crash before tool execution");
+        }
+        if self.crash == ResumeCrash::DefersBeforeTool {
+            return TurnReply::Deferred;
         }
         let answer = ApprovalAnswer {
             checkpoint_id: decision.checkpoint_id.clone(),
@@ -2122,6 +2127,38 @@ fn a_crash_during_post_tool_model_call_recovers_from_executed_checkpoint_without
     assert_nothing_dropped(&rec);
     assert_eq!(keys(&rec), vec![format!("out:{}:1", turn_key("m2"))]);
     assert_eq!(turn(&second, "m2"), (TurnStatus::Completed, 2));
+    stop(second, client);
+}
+
+#[test]
+fn an_answer_put_back_as_the_daemon_stops_is_applied_by_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let start = |crash| {
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let sessions = dir.path().join("sessions");
+        let runner = DiskCoreRunner::new(store, sessions, tool.clone(), clock.clone(), crash);
+        let rig = host_on(dir.path(), &clock, runner);
+        let (client, rec) = connected(&rig);
+        (rig, client, rec)
+    };
+    let (first, client, rec) = start(ResumeCrash::DefersBeforeTool);
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert_eq!(turn(&first, "m2"), (TurnStatus::Pending, 0));
+    stop(first, client);
+
+    let (second, client, rec) = start(ResumeCrash::None);
+    wait_for("the answer that was put back", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.texts(), vec!["Shipped: deployed v7, run 1"]);
     stop(second, client);
 }
 
