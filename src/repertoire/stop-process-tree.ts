@@ -90,6 +90,21 @@ export function endWithUs(group: number): () => void {
   }
 }
 
+/** Whether `row` is a running process in the group `group` or below those in `found`, and not in `found` yet. */
+function isNew(row: ProcessRow, group: number | undefined, found: Set<number>): boolean {
+  return !row.ended && !found.has(row.pid) && (row.group === group || found.has(row.parent) || found.has(row.group))
+}
+
+/** What `stopProcessTree(root)` would stop, by the same rule. */
+export function processTree(root: number, rows: ProcessRow[]): Set<number> {
+  const found = new Set([root])
+  for (let fresh = rows; fresh.length > 0;) {
+    fresh = rows.filter((row) => isNew(row, root, found))
+    for (const { pid } of fresh) found.add(pid)
+  }
+  return found
+}
+
 /** Pauses `known`, the process group `group` and everything below them, looking until nothing is new. */
 function pause(group: number | undefined, known: number[], list: () => ProcessRow[]): { found: Set<number>; listed: boolean } {
   const found = new Set(known)
@@ -99,7 +114,7 @@ function pause(group: number | undefined, known: number[], list: () => ProcessRo
     for (let grew = true; grew;) {
       grew = false
       for (const row of list()) {
-        if (row.ended || found.has(row.pid) || !(row.group === group || found.has(row.parent) || found.has(row.group))) continue
+        if (!isNew(row, group, found)) continue
         found.add(row.pid)
         grew = true
         refusal(row.pid, "SIGSTOP")

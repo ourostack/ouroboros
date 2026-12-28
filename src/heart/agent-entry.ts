@@ -13,6 +13,7 @@ const agentName = parsedAgentName
 import { configureCliRuntimeLogger } from "../nerves/cli-logging"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { PrivateRuntimeWorkerController } from "../senses/private-runtime-worker"
+import { endHabitCommands, endHabitCommandsOnTerm } from "../repertoire/habit-commands"
 import type { AgentProvider } from "./identity"
 
 configureCliRuntimeLogger("self")
@@ -92,10 +93,10 @@ function forwardOrBufferRuntimeMessage(message: unknown): void {
 
 if (!ipcState.installed) {
   process.on("message", forwardOrBufferRuntimeMessage)
-  /* v8 ignore next 3 -- child-process disconnect exits the live worker; default worker listener covers this behavior in process-listener tests @preserve */
   process.on("disconnect", () => {
-    process.exit(0)
+    void endHabitCommands().finally(() => process.exit(0))
   })
+  endHabitCommandsOnTerm()
   ipcState.installed = true
 }
 

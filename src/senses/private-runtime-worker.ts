@@ -24,6 +24,7 @@ import {
 import { readHabitSessionSummary } from "../heart/habits/habit-session-summary"
 import { FileFriendStore } from "@ouro.bot/friends"
 import type { UsageData } from "../mind/context"
+import { stopLeftHabitCommands } from "../repertoire/habit-commands"
 import type { HabitSessionToolContext } from "../repertoire/tools-base"
 import {
   isRsvpHabitName,
@@ -701,6 +702,7 @@ export function createPrivateRuntimeWorker(
                   },
                   habitSession: {
                     runId: currentHabitRun.runId,
+                    habitName: currentHabitRun.habit.name,
                     sessionPath: currentHabitRun.paths.sessionPath,
                     pendingDir: currentHabitRun.paths.pendingDir,
                     permissionEnvelope: currentHabitRun.permissionEnvelope,
@@ -713,6 +715,7 @@ export function createPrivateRuntimeWorker(
                 }
                 : {}),
             }
+            if (currentHabitRun) await stopLeftHabitCommands(getAgentName(), currentHabitRun.habit.name, stopped)
             turnResult = await runTurn(turnOptions)
           }
         } catch (error) {

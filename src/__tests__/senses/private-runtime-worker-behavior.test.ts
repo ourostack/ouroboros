@@ -67,6 +67,9 @@ vi.mock("../../nerves/runtime", () => ({
   emitNervesEvent: (...args: any[]) => mockEmitNervesEvent(...args),
 }))
 
+const stopLeftHabitCommands = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => undefined))
+vi.mock("../../repertoire/habit-commands", () => ({ stopLeftHabitCommands }))
+
 vi.mock("../../heart/identity", () => ({
   getAgentName: (...args: any[]) => mockGetAgentName(...args),
   getAgentRoot: (...args: any[]) => mockGetAgentRoot(...args),
@@ -396,6 +399,17 @@ describe("private-runtime-worker", () => {
 
     await worker.handleMessage({ type: "await" })
     expect(runTurn).toHaveBeenCalledWith({ reason: "await", taskId: undefined, habitName: undefined, awaitName: undefined })
+  })
+
+  it("starts a habit only once what its last run left has been stopped", async () => {
+    const runTurn = vi.fn().mockResolvedValue(undefined)
+    const worker = createPrivateRuntimeWorker(runTurn)
+    stopLeftHabitCommands.mockRejectedValueOnce(new Error("could not stop it"))
+    await worker.handleMessage({ type: "habit", habitName: "daily" })
+    expect(stopLeftHabitCommands).toHaveBeenLastCalledWith("slugger", "daily", undefined)
+    expect(runTurn).not.toHaveBeenCalled()
+    await worker.handleMessage({ type: "habit", habitName: "daily" })
+    expect(runTurn).toHaveBeenCalledOnce()
   })
 
   it("handles habit messages with custom habitName", async () => {

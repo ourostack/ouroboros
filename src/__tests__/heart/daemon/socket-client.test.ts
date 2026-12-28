@@ -31,6 +31,28 @@ describe("daemon socket client", () => {
     expect(DEFAULT_DAEMON_COMMAND_TIMEOUT_MS - PRIVATE_RUNTIME_DISPATCH_ACK_TIMEOUT_MS).toBeGreaterThanOrEqual(2 * 60_000)
   })
 
+  it("spares the habit's command that runs this ouro before it tells the daemon to stop, and only then", async () => {
+    const order: string[] = []
+    vi.doMock("net", () => ({
+      createConnection: () => {
+        order.push("connect")
+        const connection = Object.assign(new EventEmitter(), { write: vi.fn(), end: vi.fn(), destroy: vi.fn() })
+        queueMicrotask(() => connection.emit("error", new Error("no daemon")))
+        return connection
+      },
+    }))
+    vi.doMock("../../../repertoire/habit-commands", () => ({ keepHabitCommandAroundUs: () => order.push("keep") }))
+    try {
+      const { sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
+      await expect(sendDaemonCommand("/tmp/daemon.sock", { kind: "daemon.status" })).rejects.toThrow("no daemon")
+      await expect(sendDaemonCommand("/tmp/daemon.sock", { kind: "daemon.stop" })).rejects.toThrow("no daemon")
+      expect(order).toEqual(["connect", "keep", "connect"])
+    } finally {
+      vi.doUnmock("net")
+      vi.doUnmock("../../../repertoire/habit-commands")
+    }
+  })
+
   it("returns null for the legacy wake alias when the daemon socket does not exist", async () => {
     const createConnection = vi.fn()
 

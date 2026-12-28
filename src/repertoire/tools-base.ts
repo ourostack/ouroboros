@@ -103,6 +103,7 @@ export interface VoiceCallControl {
 
 export interface HabitSessionToolContext {
   runId?: string;
+  habitName?: string;
   sessionPath?: string;
   pendingDir?: string;
   permissionEnvelope: HabitPermissionEnvelope;
