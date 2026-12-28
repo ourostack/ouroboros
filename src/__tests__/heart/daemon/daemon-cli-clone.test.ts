@@ -470,7 +470,7 @@ describe("ouro clone execution", () => {
     expect(written.sync.remote).toBe("origin")
   })
 
-  it("git clone command failure propagates error", async () => {
+  it("a failing git clone says why, without the token in the address", async () => {
     const { runOuroCli, createDefaultOuroCliDeps } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps()
     deps.writeStdout = vi.fn()
@@ -481,14 +481,15 @@ describe("ouro clone execution", () => {
       if (cmd === "git" && args[0] === "--version") return Buffer.from("git version 2.40.0")
       if (cmd === "git" && args[0] === "ls-remote") return Buffer.from("")
       if (cmd === "git" && args[0] === "clone") {
-        throw new Error("fatal: could not create work tree")
+        throw new Error(`Command failed: git ${args.join(" ")}\nfatal: could not create work tree`)
       }
       return Buffer.from("")
     })
 
-    await expect(
-      runOuroCli(["clone", "https://github.com/user/agent.ouro.git"], deps),
-    ).rejects.toThrow("could not create work tree")
+    const said = await runOuroCli(["clone", "https://me:s3cret@github.com/user/agent.ouro.git"], deps).catch((error: Error) => error.message)
+    expect(said).toContain("clone https://github.com/user/agent.ouro.git")
+    expect(said).toContain("could not create work tree")
+    expect(said).not.toContain("s3cret")
   })
 
   it("clone uses getAgentBundlesRoot() when deps.bundlesRoot is not set", async () => {
