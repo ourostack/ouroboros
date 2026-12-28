@@ -12,7 +12,7 @@
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::*;
-use ouro_core::policy::{PolicyEngine, StandingGrant};
+use ouro_core::policy::{MemoryApprovalStore, PolicyEngine, StandingGrant};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::turn::*;
