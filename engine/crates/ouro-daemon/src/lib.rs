@@ -5848,6 +5848,15 @@ impl Daemon {
         self.observe(req, told);
     }
 
+    /// Notes that the turn `req` read the messages `ids` of its room, so what the agent next writes
+    /// there says so.
+    pub(crate) fn note_read(&self, req: &TurnRequest, ids: &[String]) {
+        if let Some(room) = friends_living::room_of(req) {
+            let arc = self.arc_store().ok();
+            self.unsettled.mark_read(arc.as_ref(), &room, ids);
+        }
+    }
+
     /// The messages turn `key` had read when it wrote `said`: without a time, those it opened with.
     pub(crate) fn read_by(&self, key: &str, said: &ouro_sense_host::host::Said) -> Vec<String> {
         let by = said.at_ms.unwrap_or_default();
@@ -7052,6 +7061,9 @@ impl Daemon {
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
+        if let Some(host) = self.sense_host() {
+            host.turn_saved(key);
+        }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
             .saved(self.clock.now_ms());
@@ -7703,6 +7715,9 @@ impl Daemon {
                 };
             }
         };
+        if let Some((host, key)) = &answering {
+            host.turn_saved(key);
+        }
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();

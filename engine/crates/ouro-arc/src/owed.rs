@@ -116,14 +116,34 @@ WHERE i.idempotency_key = ?2 OR i.idempotency_key IN (
   AND substr(name, -length(?1) - 1) = char(10) || ?1)
 ORDER BY i.seq";
 
-/// The ids of the newest `?3` messages in chat `?2` of transport `?1` whose turn is over. One
-/// abandoned before it ever ran read nothing. Without a platform id, one goes by its key.
+/// The ids of the newest `?3` messages in chat `?2` of transport `?1` that are over and that a turn
+/// here read: their own, or the one they joined or waited with. A turn read them once it saved a
+/// step, or finished without failing. None read a stranger's held message, and one a side turn
+/// handed back is read by its `back:` turn, which has the same id. Without a platform id, one goes
+/// by its key.
 const OVER_SQL: &str = "\
 SELECT coalesce(nullif(trim(json_extract(i.payload, '$.params.transport_meta.message_id')), ''),
                 i.idempotency_key)
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2
-AND (t.status = 'completed' OR (t.status = 'abandoned' AND t.attempts > 0))
+AND t.status IN ('completed', 'abandoned')
+AND NOT EXISTS (SELECT 1 FROM side_effect_journal
+                WHERE idempotency_key = 'stranger:' || i.idempotency_key)
+AND NOT EXISTS (SELECT 1 FROM turn_attempts WHERE inbound_key = 'back:' || i.idempotency_key)
+AND EXISTS (
+  SELECT 1 FROM turn_attempts r JOIN inbound_journal ri ON ri.idempotency_key = r.inbound_key
+  WHERE (r.inbound_key = i.idempotency_key OR r.inbound_key IN (
+    -- `joined:` and `waited:` are as long as each other.
+    SELECT substr(name, length('joined:' || i.idempotency_key) + 2) FROM control_flags
+    WHERE (name > 'joined:' || i.idempotency_key || char(10)
+           AND name < 'joined:' || i.idempotency_key || char(11))
+    OR (name > 'waited:' || i.idempotency_key || char(10)
+        AND name < 'waited:' || i.idempotency_key || char(11))))
+  AND r.attempts > 0
+  AND (json_extract(ri.payload, '$.stepped') IS NOT NULL
+       OR (r.status = 'completed' AND r.last_error IS NULL
+           AND NOT EXISTS (SELECT 1 FROM control_flags
+                           WHERE name = 'turn-refused:' || r.inbound_key AND value = 1))))
 ORDER BY i.seq DESC LIMIT ?3";
 
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
@@ -356,7 +376,8 @@ impl ArcStore {
         })
     }
 
-    /// The ids of a chat's messages whose turns are over, oldest first, the newest `most` of them.
+    /// The ids of a chat's messages that are over and that a turn here read, oldest first, the
+    /// newest `most` of them.
     pub fn read_in_chat(
         &self,
         transport: &str,
@@ -374,8 +395,9 @@ impl ArcStore {
     }
 
     /// The ids of the messages friends was told of in `room` that nothing it took from the agent
-    /// since says it has read. `None` before [`Self::keep_friends_unsettled`] first ran for it.
-    pub fn friends_unsettled(&self, room: &str) -> Result<Option<Vec<String>>> {
+    /// since says it has read, each with whether the agent has. `None` before
+    /// [`Self::keep_friends_unsettled`] first ran for it.
+    pub fn friends_unsettled(&self, room: &str) -> Result<Option<Vec<(String, bool)>>> {
         self.read_transaction(|tx| {
             let sql = "SELECT body FROM runtime_blobs WHERE key = ?1";
             let key = [format!("{FRIENDS_UNSETTLED}{room}")];
@@ -385,7 +407,7 @@ impl ArcStore {
     }
 
     /// Keeps `ids` as what [`Self::friends_unsettled`] gives for `room`.
-    pub fn keep_friends_unsettled(&self, room: &str, ids: &[String]) -> Result<()> {
+    pub fn keep_friends_unsettled(&self, room: &str, ids: &[(String, bool)]) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
@@ -462,30 +484,69 @@ mod tests {
     }
 
     #[test]
-    fn what_a_chat_read_is_what_its_turns_that_ran_and_are_over_took() {
+    fn what_a_chat_read_is_what_a_turn_that_finished_or_saved_a_step_took() {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         for (key, chat) in [
+            ("waited", "c1"),
             ("answered", "c1"),
-            ("failed", "c1"),
+            ("joined", "c1"),
+            ("failed-late", "c1"),
+            ("failed-at-once", "c1"),
+            ("invalid-at-once", "c1"),
+            ("stranger", "c1"),
+            ("answered-elsewhere", "c1"),
+            ("handed-back", "c1"),
+            ("back:handed-back", "c1"),
             ("never-ran", "c1"),
-            ("elsewhere", "c2"),
+            ("other-chat", "c2"),
             ("waits", "c1"),
         ] {
-            hear(&store, key, chat, json!(format!("id-{key}")));
+            let id = key.strip_prefix("back:").unwrap_or(key);
+            hear(&store, key, chat, json!(format!("id-{id}")));
         }
-        for key in ["answered", "failed", "elsewhere"] {
+        let waited = store.wait_together("answered", &["waited"], 1).unwrap();
+        assert_eq!(waited, ["waited"]);
+        store.join_turn("answered", "joined", 1).unwrap();
+        for key in [
+            "answered",
+            "failed-late",
+            "failed-at-once",
+            "invalid-at-once",
+            "stranger",
+            "handed-back",
+            "other-chat",
+        ] {
             store.begin_turn(key, 1, 1).unwrap();
         }
-        for key in ["answered", "elsewhere"] {
+        store.note_turn_step("failed-late").unwrap();
+        for key in ["failed-late", "failed-at-once"] {
+            let over = store.fail_turn(key, "it broke", 0).unwrap();
+            assert_eq!(over, crate::TurnStatus::Abandoned);
+        }
+        store.note_turn_error("invalid-at-once", "no").unwrap();
+        store.hold_stranger("stranger", &json!({}), 1).unwrap();
+        for key in [
+            "answered",
+            "joined",
+            "invalid-at-once",
+            "stranger",
+            "answered-elsewhere",
+            "handed-back",
+            "other-chat",
+        ] {
             store.complete_turn(key).unwrap();
         }
-        let over = store.fail_turn("failed", "it broke", 1).unwrap();
-        assert_eq!(over, crate::TurnStatus::Abandoned);
         store.begin_turn("never-ran", 0, 1).unwrap();
         let read = |most| store.read_in_chat("chat", "c1", most).unwrap();
-        assert_eq!(read(9), ["id-answered", "id-failed"]);
-        assert_eq!(read(1), ["id-failed"]);
+        let mut over = vec!["id-waited", "id-answered", "id-joined", "id-failed-late"];
+        assert_eq!(read(99), over);
+        assert_eq!(read(1), ["id-failed-late"]);
+        store.begin_turn("back:handed-back", 1, 1).unwrap();
+        assert_eq!(read(99), over);
+        store.complete_turn("back:handed-back").unwrap();
+        over.push("id-handed-back");
+        assert_eq!(read(99), over);
     }
 
     #[test]
@@ -493,16 +554,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         assert_eq!(store.friends_unsettled("sam").unwrap(), None);
-        store.keep_friends_unsettled("sam", &["m1".into()]).unwrap();
+        let one = |id: &str| vec![(id.to_string(), true)];
+        store.keep_friends_unsettled("sam", &one("m1")).unwrap();
         store.keep_friends_unsettled("sam", &[]).unwrap();
-        store.keep_friends_unsettled("jo", &["m2".into()]).unwrap();
+        store.keep_friends_unsettled("jo", &one("m2")).unwrap();
         assert_eq!(store.friends_unsettled("sam").unwrap(), Some(vec![]));
         let jo = store.friends_unsettled("jo").unwrap();
-        assert_eq!(jo, Some(vec!["m2".to_string()]));
+        assert_eq!(jo, Some(one("m2")));
     }
 
     fn hear(store: &ArcStore, key: &str, chat: &str, id: serde_json::Value) {
-        let payload = json!({"params": {"conversation_id": chat,
+        let payload = json!({"message": "hi", "params": {"conversation_id": chat,
             "transport_meta": {"message_id": id}}});
         let event = InboundEvent {
             transport: "chat",

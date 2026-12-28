@@ -1233,8 +1233,8 @@ fn friends_hears_that_a_turn_had_read_what_it_opened_with_and_what_joined_it() {
     }
 }
 
-/// A message whose turn failed is in the chat the next turn reads, so what that one writes settles
-/// it, even in another process.
+/// The next turn is shown a message whose turn failed for good, as owed, so what that one writes
+/// settles it, even in another process.
 #[test]
 #[cfg(unix)]
 fn a_message_a_failed_turn_left_is_settled_by_the_next_answer() {
@@ -1251,17 +1251,97 @@ fn a_message_a_failed_turn_left_is_settled_by_the_next_answer() {
     sense.shutdown();
     host.shutdown();
 
-    let answers = Script::new(vec![vec![sends("sam", ANSWER)]], Ok("NO_REPLY"));
-    answers.let_on(usize::MAX);
+    let answers = FailsOnce::new(usize::MAX, vec![vec![sends("sam", ANSWER)]]);
+    let brain = Arc::clone(&answers) as Arc<dyn ModelExecutor>;
     let alive = Arc::new(Stuck(None));
-    let (host, sense, ..) = chatting(&root, alive, answers, NOON + MIN);
+    let (host, sense, ..) = chatting(&root, alive, brain, NOON + MIN);
     say(&sense, "m2", READ[0], NOON + MIN);
     until("no answer", &root, || !read_by(&root, "sent-1").is_empty());
     assert!(host.wait_idle(PATIENCE));
+    let shown = answers.asked.lock().unwrap()[0].clone();
+    assert!(shown.contains("> note it"), "{shown}");
     assert_eq!(read_by(&root, "sent-1"), [json!(["m1", "m2"])]);
     assert_eq!(owed(&events_of(&root), true), [""; 0]);
     sense.shutdown();
     host.shutdown();
+}
+
+/// A turn waiting for its retry left its message in the chat only if it had saved a step. Without
+/// one, the next turn never sees that message, so what it writes doesn't settle it.
+#[test]
+#[cfg(unix)]
+fn a_message_no_turn_has_read_yet_is_not_settled_by_the_next_answer() {
+    for steps in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let _heard = listened_on(&root, "0.1.0-alpha.66");
+        let mut turns = vec![vec![("note", json!({}))]; steps];
+        turns.extend([
+            vec![sends("sam", ANSWER)],
+            vec![("rest", json!({"reason": "seen", "react": "heart"}))],
+            vec![sends("sam", "and this")],
+        ]);
+        let brain = FailsOnce::new(steps, turns);
+        let (host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+        say(&sense, "m1", "note it", NOON);
+        let store = ArcStore::open_bundle(&root).unwrap();
+        until("never failed", &root, || {
+            let turn = store.turn_attempt(CHAT).unwrap();
+            turn.is_some_and(|turn| turn.last_error.is_some())
+        });
+        say(&sense, "m2", READ[0], NOON);
+        until("no answer", &root, || !read_by(&root, "sent-1").is_empty());
+        let (read, left, retry_read) = match steps {
+            0 => (json!(["m2"]), vec!["m1"], json!(["m1"])),
+            _ => (json!(["m1", "m2"]), vec![], json!([])),
+        };
+        assert_eq!(read_by(&root, "sent-1"), [read], "after {steps} steps");
+        assert_eq!(owed(&events_of(&root), true), left, "after {steps} steps");
+        until("never tried again", &root, || {
+            clock.advance(MIN);
+            !read_by(&root, "sent-2").is_empty()
+        });
+        let retried = read_by(&root, "sent-2");
+        assert_eq!(retried, [retry_read], "after {steps} steps");
+        assert_eq!(owed(&events_of(&root), true), [""; 0]);
+        assert!(host.wait_idle(PATIENCE));
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
+/// A [`Script`] whose request `at` fails, as when the provider is down, and is asked again later.
+struct FailsOnce {
+    at: usize,
+    script: Arc<Script>,
+    /// What each request held.
+    asked: Mutex<Vec<String>>,
+}
+
+impl FailsOnce {
+    fn new(at: usize, steps: Vec<Vec<(&'static str, Value)>>) -> Arc<Self> {
+        let script = Script::new(steps, Ok("NO_REPLY"));
+        script.let_on(usize::MAX);
+        Arc::new(Self {
+            at,
+            script,
+            asked: Mutex::default(),
+        })
+    }
+}
+
+impl ModelExecutor for FailsOnce {
+    fn complete(&self, req: &ModelRequest, stop: &CancelToken) -> Result<ModelStream, ModelError> {
+        let nth = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(serde_json::to_string(&req.messages).unwrap());
+            asked.len() - 1
+        };
+        if nth == self.at {
+            return Err(ModelError::Unavailable("busy".into()));
+        }
+        self.script.complete(req, stop)
+    }
 }
 
 /// friends heard what a turn sent only once the turn was over (ouroboros#3695).

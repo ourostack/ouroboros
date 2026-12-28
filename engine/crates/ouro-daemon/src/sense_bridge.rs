@@ -281,6 +281,7 @@ impl DaemonTurnRunner {
                             last_read = said.message_id;
                             so_far.read_since = true;
                         }
+                        Told::Saved(ids) => self.daemon.note_read(turn, &ids),
                         Told::Wrote {
                             said,
                             earlier,

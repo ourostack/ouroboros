@@ -351,6 +351,8 @@ struct Turn {
     opening: Job,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
+    /// The ids of the owed messages it is shown.
+    shown: Vec<String>,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -378,6 +380,9 @@ pub struct Opened {
 pub enum Told {
     /// The turn read one more message.
     Read(Said),
+    /// The turn saved its history, with these messages in it, by id: those it answers and those it
+    /// is shown as owed.
+    Saved(Vec<String>),
     /// The turn wrote to the chat it answers.
     Wrote {
         said: Said,
@@ -426,6 +431,7 @@ impl Turn {
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
+            shown: Vec::new(),
         }
     }
 
@@ -1479,7 +1485,18 @@ impl Host {
         for key in read.into_iter().flatten() {
             let _ = self.inner.store.join_turn(turn_key, &key, self.now());
         }
-        self.on_turn(turn_key, Turn::tell_read);
+        let shown = self.on_turn(turn_key, |turn| {
+            turn.tell_read();
+            turn.tell.is_some().then(|| turn.shown.clone())
+        });
+        let Some(mut ids) = shown.flatten() else {
+            return;
+        };
+        let read = self.inner.store.read_by_turn(turn_key, i64::MAX as u64);
+        ids.extend(read.unwrap_or_default());
+        self.on_turn(turn_key, |turn| {
+            (turn.tell.as_ref()).map(|tell| tell.send(Told::Saved(ids)))
+        });
     }
 
     /// The messages the turn answering `turn_key` opened with, and then each one it reads while
@@ -2754,6 +2771,7 @@ impl Host {
                 return true;
             }
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
+            self.note_shown(&ck, &owed);
             let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
@@ -2926,6 +2944,7 @@ impl Host {
         text.insert_str(0, &self.take_notes(&ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
+            self.note_shown(&ck, &owed);
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
@@ -3458,6 +3477,10 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        // A replay's brief quoted the same ones, with the newest, which is `asked` here.
+        if !owed::is_owed_replay(&ctx.job.key) {
+            self.note_shown(&ck, &earlier);
+        }
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,

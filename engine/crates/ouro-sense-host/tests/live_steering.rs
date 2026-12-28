@@ -1757,8 +1757,10 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     assert_eq!(opened, [one("m1", "one"), one("m2", "two")]);
     say("m3", "three");
     rig.host.turn_saved(turn);
-    let early = reads.try_recv().is_err();
-    assert!(early, "the turn hasn't read it yet");
+    let first = reads.try_recv().unwrap();
+    let first_two = matches!(&first, Told::Saved(ids) if ids == &["m1", "m2"]);
+    assert!(first_two, "the turn hasn't read m3 yet: {first:?}");
+    assert!(reads.try_recv().is_err());
     gate.release();
     gate.wait_reached(2);
     rig.host.turn_saved(turn);
@@ -1776,16 +1778,22 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     );
     rig.host.all_said(turn);
     assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "not told yet");
+    let mut saved = Vec::new();
     let heard: Vec<_> = (reads.iter())
-        .map(|told| match told {
-            Told::Read(read) => said(&read),
-            Told::Wrote { said, .. } => (said.message_id.unwrap_or_default(), said.text),
+        .filter_map(|told| match told {
+            Told::Read(read) => Some(said(&read)),
+            Told::Saved(ids) => {
+                saved.push(ids);
+                None
+            }
+            Told::Wrote { said, .. } => Some((said.message_id.unwrap_or_default(), said.text)),
         })
         .collect();
     assert_eq!(
         heard,
         [one("m3", "three"), one("a1", "wrote"), one("", "wrote")]
     );
+    assert_eq!(saved, [["m1", "m2", "m3"], ["m1", "m2", "m3"]]);
     assert_eq!(told.recv(), Err(RecvError), "all told");
     gate.release();
     assert!(rig.host.wait_idle(T));
