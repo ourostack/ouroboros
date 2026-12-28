@@ -229,11 +229,10 @@ case "$1" in
 start | say)
   if works; then echo "it is still working; say it when it stops" >&2; exit 1; fi
   mkdir -p "$dir" && cd "$dir" || exit 1
-  echo x >> turns
   printf '%s' "$OURO_TEXT" > in
   rm -f code
   tmux new-session -d -s "$OURO_JOB" -c "$OLDPWD" \
-    "kit --session $OURO_JOB < '$dir/in' > '$dir/out' 2> '$dir/log'; echo \$? > '$dir/code'"
+    "echo x >> '$dir/turns'; kit --session $OURO_JOB < '$dir/in' > '$dir/out' 2> '$dir/log'; echo \$? > '$dir/code'"
   ;;
 status)
   cd "$dir" || exit 1
@@ -253,7 +252,7 @@ esac
 - `start` gets the whole brief in `OURO_TEXT`. Pass that on in a file, as above: inside a `tmux` command line it would be run as shell code. The tool is ended with the command unless it runs somewhere that lasts, such as `tmux` or the tool's own service. If the first line `start` prints is a name for the session, the other three get it as `OURO_HANDLE`; without one they get the job's id there.
 - `status` prints `{"state": "working", "text": "..."}` until the tool has replied to what it was told last. `stopped` then puts the reply in `text`, and a `why` when it stopped early. `asking` puts a question there, if your tool can tell one from a result; otherwise the agent reads it in the reply. `turn` is anything that changes with each reply, so the same words twice are told twice.
 - `status` runs about every 10 seconds. The job counts as moving when it prints something new, and any other key may be in there for that.
-- `say` gets an answer, or more to do after a reply, in `OURO_TEXT`. `stop` ends the session. It runs when the job is cancelled, which is also how the agent closes one that is finished.
+- `say` gets an answer, or more to do after a reply, in `OURO_TEXT`. `stop` ends the session. It runs when the job is cancelled, which is also how the agent closes one that is finished, and when `start` was cut off. It may run twice, so let it succeed when nothing is left to stop.
 
 With `tries`, all copies start in the same `cwd`, so for work on code have `start` give each a worktree named after `OURO_JOB`. The agent is woken as it is for its own jobs, and `list_scheduled_tasks` shows the last thing each tool showed. No sandbox confines these commands, so only a turn with Family trust can use them.
 

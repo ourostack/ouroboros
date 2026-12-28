@@ -879,10 +879,11 @@ impl ScheduleTools {
                 });
             }
         }
-        let was_over = task.body.status == "completed";
+        let held = coding_tools::hold(id);
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let scanning = monitors::scanning();
+        hand_off::cancelled(&self.store, id)?;
         let task = self
             .store
             .cancel_scheduled_task(id)
@@ -890,7 +891,7 @@ impl ScheduleTools {
         drop(scanning);
         // Only now, or its end would be told as news.
         let tools = self.coding_tools();
-        job = hand_off::stop(&self.store, id, was_over, tools.as_ref(), cancel).or(job);
+        job = hand_off::stop(&self.store, &held, id, tools.as_ref(), cancel).or(job);
         if let Some(hook) = &self.on_arc_write {
             hook();
         }

@@ -44,6 +44,11 @@ pub(crate) struct Run {
     pub reply: Option<Value>,
     /// How many things it has been told since it started.
     pub told: u32,
+    /// A result nobody had heard when it was told more, until that is known to have come back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unheard: Option<String>,
+    /// Its job is over and `stop` has still to run. The scan runs it if a restart got in between.
+    pub to_stop: bool,
 }
 
 /// One of the four commands, with the text it gets.
@@ -95,7 +100,12 @@ impl Tools {
             Do::Stop => ("stop", &tool.stop, None),
         };
         let mut env = vec![("OURO_JOB".to_string(), id.to_string())];
-        env.extend(run.handle.clone().map(|h| ("OURO_HANDLE".into(), h)));
+        let handle = match what {
+            // `start` was cut off before it could name it.
+            Do::Stop => Some(run.handle.clone().unwrap_or_else(|| id.into())),
+            _ => run.handle.clone(),
+        };
+        env.extend(handle.map(|h| ("OURO_HANDLE".into(), h)));
         env.extend(text.map(|t| ("OURO_TEXT".into(), t.to_string())));
         let failed = |why: String| format!("`{which}` of coding tool `{}` failed: {why}", run.name);
         let session = format!("scheduled:{id}");
@@ -216,8 +226,43 @@ fn looks<T>(with: impl FnOnce(&mut HashMap<String, Look>) -> T) -> T {
     with(looks.get_or_insert_default())
 }
 
-/// Runs `status` for each of `jobs` whose time it is, each on its own thread, so a slow one holds
-/// nothing up.
+/// The jobs whose `start`, `say` or `stop` runs in this process, once for each command.
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps the scan off a job while a command of it runs, since what `status` shows meanwhile may be
+/// from before that.
+pub(crate) struct Held {
+    id: String,
+    /// Another command of it was running already.
+    pub was_held: bool,
+}
+
+pub(crate) fn hold(id: &str) -> Held {
+    let was_held = is_held(id);
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.push(id.into());
+    Held {
+        id: id.into(),
+        was_held,
+    }
+}
+
+pub(crate) fn is_held(id: &str) -> bool {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.iter().any(|h| h == id)
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = held.iter().position(|h| *h == self.id) {
+            held.swap_remove(at);
+        }
+    }
+}
+
+/// Runs `status`, or the `stop` that is still to run, for each of `jobs` whose time it is, each on
+/// its own thread, so a slow one holds nothing up.
 pub(crate) fn look(
     daemon: &Daemon,
     tools: &Tools,
@@ -226,6 +271,9 @@ pub(crate) fn look(
     quiet_after_ms: u64,
 ) {
     for (id, run) in jobs {
+        if is_held(&id) {
+            continue;
+        }
         let since_ms = looks(|looks| {
             let look = looks.entry(id.clone()).or_insert(Look {
                 busy: false,
@@ -241,10 +289,17 @@ pub(crate) fn look(
         let Some(since_ms) = since_ms else { continue };
         let (tools, redactor) = (tools.clone(), daemon.redactor());
         std::thread::spawn(move || {
-            let found = tools.status(&id, &run, &redactor, &CancelToken::new());
-            let goes_on = {
+            let (store, cancel) = (tools.jobs.store(), CancelToken::new());
+            let goes_on = if run.to_stop {
+                let stopped = tools.run(&id, &run, Do::Stop, &cancel);
                 let _scanning = scanning();
-                let store = tools.jobs.store();
+                match stopped {
+                    Ok(_) => hand_off::stopped(store, &id).map(|()| false),
+                    Err(_) => Ok(true),
+                }
+            } else {
+                let found = tools.status(&id, &run, &redactor, &cancel);
+                let _scanning = scanning();
                 hand_off::looked(store, &id, &run, found, now_ms, since_ms, quiet_after_ms)
             };
             looks(|looks| match goes_on {

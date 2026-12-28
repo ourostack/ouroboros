@@ -849,7 +849,7 @@ fn cancelling_a_coding_tools_job_stops_the_tool_or_says_it_may_still_run() {
         serde_json::from_str::<Value>(&text).unwrap()["job"].clone()
     };
     let id = kit.w.hand_off(&kit.job()).remove(0);
-    assert_eq!(cancel(&id), "stopped");
+    assert_eq!(cancel(&id), "is stopped");
     assert_eq!(kit.read(&id, "stopped"), "session-7\n");
     let id = kit.w.hand_off(&kit.job()).remove(0);
     kit.set_up("true", "echo 'no such session' >&2; exit 3");
@@ -1047,4 +1047,154 @@ fn the_list_shows_where_a_coding_tool_stands_and_a_finished_one_can_be_closed() 
     assert!(!is_error, "{text}");
     assert_eq!(kit.read(&id, "stopped"), "session-7\n");
     kit.sent_only(1);
+}
+
+/// Runs `then` once `file` is in the kit's folder, on another thread.
+#[cfg(unix)]
+fn once(kit: &Kit, file: PathBuf, then: impl FnOnce(&ArcStore) + Send + 'static) {
+    let arc = kit.w.arc();
+    std::thread::spawn(move || {
+        while !file.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        then(&arc);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reply_that_comes_while_a_coding_tool_is_told_more_does_not_end_the_job() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.shows(&id, &json!({"state": "working", "turn": 1}));
+    kit.set(
+        "say",
+        r#"echo '{"state": "stopped", "text": "Tram A.", "turn": 1}' > "$OURO_JOB.status"
+        touch telling; sleep 2
+        echo '{"state": "working", "turn": 2}' > "$OURO_JOB.status""#,
+    );
+    std::thread::scope(|threads| {
+        let told = threads.spawn(|| kit.w.say(&id, "Add tram C"));
+        while !kit.folder.path().join("telling").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        kit.w.clock.advance(MINUTE);
+        kit.sent_only(0);
+        told.join().unwrap();
+    });
+    kit.shows(
+        &id,
+        &json!({"state": "stopped", "text": "And C.", "turn": 2}),
+    );
+    assert!(kit.sent(1).contains("And C."));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_nobody_has_heard_is_not_taken_as_answered() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+    let more = json!({"id": id, "say": "Add tram C"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(is_error && text.contains("It asks: Which year?"), "{text}");
+    assert!(!kit.file(&id, "said").exists());
+    kit.w.say(&id, "2024, and add tram C");
+    assert_eq!(kit.read(&id, "said"), "session-7: 2024, and add tram C");
+    kit.sent_only(0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_result_comes_back_even_when_telling_the_tool_more_was_cut_off() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.shows(&id, &json!({"state": "stopped", "text": "Tram A is in."}));
+    kit.set("say", "kill -9 $$");
+    let more = json!({"id": id, "say": "Add tram C"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(is_error, "{text}");
+    for part in ["may have been told or not", "Tram A is in."] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_cancelled_while_it_is_told_more_is_stopped_after_that() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.shows(&id, &json!({"state": "working"}));
+    kit.set(
+        "say",
+        r#"touch telling; until [ -e go ]; do sleep 0.05; done; echo told > "$OURO_JOB.said""#,
+    );
+    kit.set("stop", r#"cat "$OURO_JOB.said" > "$OURO_JOB.stopped""#);
+    let (job, go) = (id.clone(), kit.folder.path().join("go"));
+    once(&kit, kit.folder.path().join("telling"), move |arc| {
+        arc.cancel_scheduled_task(&job).unwrap();
+        std::fs::write(go, "").unwrap();
+    });
+    let more = json!({"id": id, "say": "Add tram C"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(is_error && text.contains("and is stopped"), "{text}");
+    assert_eq!(kit.read(&id, "stopped"), "told\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_coding_tool_that_keeps_showing_its_old_reply_goes_quiet() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    let shows = |at: u32| {
+        let status = json!({"state": "stopped", "text": "Tram A.", "turn": 1, "at": at});
+        kit.shows(&id, &status);
+    };
+    shows(1);
+    kit.sent(1);
+    kit.w.say(&id, "Add tram C");
+    for at in 2..5 {
+        shows(at);
+        kit.w.clock.advance(6 * MINUTE);
+        kit.w.settle();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    assert!(kit.sent(2).contains("gone quiet"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_that_was_cut_off_is_run_again() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.set("stop", "kill -9 $$");
+    let input = json!({"id": id});
+    let (text, _) = kit.w.tool(Trust::Family, "cancel_scheduled_task", &input);
+    assert!(text.contains("run again until it works"), "{text}");
+    kit.set("stop", r#"echo "$OURO_HANDLE" >> "$OURO_JOB.stopped""#);
+    for _ in 0..200 {
+        kit.w.clock.advance(MINUTE);
+        kit.w.settle();
+        if kit.file(&id, "stopped").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    kit.sent_only(0);
+    assert_eq!(kit.read(&id, "stopped"), "session-7\n", "once");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_start_that_was_cut_off_is_stopped_by_the_jobs_id() {
+    let kit = Kit::new();
+    kit.set("start", "kill -9 $$");
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &kit.job());
+    assert!(is_error && text.contains("may be running"), "{text}");
+    let names = std::fs::read_dir(kit.folder.path()).unwrap();
+    let names: Vec<String> = names
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let id = names[0].strip_suffix(".stopped").unwrap();
+    assert_eq!(kit.read(id, "stopped"), format!("{id}\n"));
 }
