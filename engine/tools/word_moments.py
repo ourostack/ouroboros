@@ -8,11 +8,13 @@ from test_words import CASES, WORDS, labelled_lines
 
 # Trial only. Missing judgments and observed effects: actions/runs/52218442433/job/161478464105.
 UNGRADED = {"cut": 2, "notes": 2, "proof": 6, "consent": 1, "export": 6, "release": 3, "library": 1}
+# The first set lost one standing-yes judgment and ran long with Desk: runs/52223635469.
 NOTES = {
-    14: "Once the fix has done the job, I don't do it again by hand.",
-    16: "If dictation sounds off and two meanings fit, I ask which one before I act.",
-    17: "When I lose the thread, I say what's missing before acting.",
-    18: "With an unfamiliar tool, I read its guide, check each user's view and save where I found it.",
+    4: "I tell whoever said yes what I did.",
+    14: "I don't redo a job the fix did.",
+    16: "If dictation is unclear, I ask first.",
+    17: "If I'm lost, I say so before acting.",
+    18: "New tool? I read its guide and all views and save a link.",
 }
 
 
