@@ -432,6 +432,9 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
+    /// A handed-off job owes a result; only its scheduler binds this, not the job's model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    expects_result: bool,
     /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
     /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
     /// read, and never one that needs an approval.
@@ -463,6 +466,7 @@ impl TurnRequest {
             reply_to: None,
             habit_origin: None,
             clean_context: false,
+            expects_result: false,
             beside: None,
         }
     }
@@ -6244,6 +6248,7 @@ impl Daemon {
             cfg.waiting = waiting(req, self.asked_at(req));
         }
         cfg.rest_enabled = true;
+        cfg.expects_result = req.expects_result;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
         })).or_else(|| {

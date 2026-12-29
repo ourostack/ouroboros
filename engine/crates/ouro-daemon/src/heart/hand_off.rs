@@ -526,6 +526,8 @@ fn last_text(history: &[Message]) -> String {
 /// How a turn of a handed-off job went, kept before its task is settled so a restart between the
 /// two loses nothing.
 pub(crate) struct Went<'a> {
+    /// The occurrence whose history belongs to this result, including after a restart.
+    pub key: &'a str,
     /// What it wrote, `None` when that is only in its history.
     pub text: Option<&'a str>,
     /// Why it stopped, `None` when it finished.
@@ -541,8 +543,9 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         .session_history_generation(&session)
         .map_err(|e| e.to_string())?;
     let history = saved_history(arc, &session);
-    let text = went.text.filter(|t| !t.trim().is_empty());
-    let text = text.map_or_else(|| last_text(&history), Into::into);
+    let turn = crate::resume::span(&history, went.key)
+        .map(|(_, start, end)| &history[start..end])
+        .unwrap_or_default();
     update(arc, id, |job, _| {
         job.seen = seen;
         if went.again {
@@ -570,9 +573,29 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
-        job.ended = Some(Ended { stopped, text });
+        job.ended = Some(ending(turn, went.text, stopped));
         Ok(())
     })
+}
+
+/// Only a terminal reply is a result. Earlier words are progress, quoted only with a stop reason.
+fn ending(history: &[Message], text: Option<&str>, stopped: Option<String>) -> Ended {
+    let reply = text
+        .map(str::to_string)
+        .or_else(|| ouro_core::turn::finished_reply(history));
+    let stopped = stopped.or_else(|| {
+        reply
+            .as_ref()
+            .is_none_or(|t| t.trim().is_empty())
+            .then(|| "its turn ended without a final reply, so it gave no result".into())
+    });
+    let text = match stopped {
+        None => reply.unwrap_or_default(),
+        Some(_) => reply
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| last_text(history)),
+    };
+    Ended { stopped, text }
 }
 
 /// A job as one pass of the scan reads and changes it.
@@ -794,10 +817,18 @@ fn step(
         }
         status if job.ended.is_none() => {
             // A build that doesn't keep how it went ran it.
-            job.ended = Some(Ended {
-                stopped: (status == "failed").then(|| "its turn failed".into()),
-                text: last_text(&saved_history(arc, &session)),
-            });
+            let history = saved_history(arc, &session);
+            let at = crate::resume::opened(&history);
+            let current = history.get(at).and_then(crate::resume::turn_key);
+            let current = current
+                .and_then(|key| key.rsplit_once(':')?.1.parse::<u64>().ok())
+                .is_some_and(|due| due >= job.began_ms);
+            let turn = if current { &history[at..] } else { &[] };
+            job.ended = Some(ending(
+                turn,
+                None,
+                (status == "failed").then(|| "its turn failed".into()),
+            ));
         }
         _ => {}
     }

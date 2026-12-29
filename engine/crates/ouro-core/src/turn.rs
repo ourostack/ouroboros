@@ -103,6 +103,8 @@ pub struct TurnConfig {
     pub chat: Option<serde_json::Value>,
     /// Only a host providing the built-in terminal action opts in to silent completion.
     pub rest_enabled: bool,
+    /// The host needs a final result, even after tools ran. A deliberate rest still ends the turn.
+    pub expects_result: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
 }
@@ -163,6 +165,7 @@ impl TurnConfig {
             waiting: None,
             chat: None,
             rest_enabled: false,
+            expects_result: false,
             cause: None,
         }
     }
@@ -695,6 +698,8 @@ impl ResumeReport {
 pub enum TurnError {
     #[error(transparent)]
     Model(#[from] ModelError),
+    #[error("the model gave no result (it stopped with {0:?})")]
+    NoResult(StopReason),
     #[error(transparent)]
     Approval(#[from] ApprovalError),
     #[error("the model refused the turn, but approval settlement was not confirmed; do not retry")]
@@ -6097,13 +6102,20 @@ fn drive(
             let blank =
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
             let answers_a_chat = can_rest && cfg.chat.is_some();
-            if blank && (!ran_tool || answers_a_chat) && !empty_retried && steps_left {
+            if blank
+                && (!ran_tool || answers_a_chat || cfg.expects_result)
+                && !empty_retried
+                && steps_left
+            {
                 empty_retried = true;
                 deps.telemetry.emit(
                     event(deps, cfg, "empty_end_turn_retry", Level::Warn)
                         .attr("step", breaker.steps()),
                 );
                 continue;
+            }
+            if blank && cfg.expects_result {
+                return Err(TurnError::NoResult(stop));
             }
             // Only `rest` ends a chat's turn quietly. This fails instead, so it is recovered.
             if blank && answers_a_chat {

@@ -328,7 +328,11 @@ fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
             Ok(match n {
                 0 => progress_with_a_side_effect(),
                 1 if marker => say(ouro_core::SILENT_REPLY),
-                1 => call("rest", "rest", json!({"reason": "The comparison is already filed."})),
+                1 => call(
+                    "rest",
+                    "rest",
+                    json!({"reason": "The comparison is already filed."}),
+                ),
                 _ => panic!("a deliberate rest must not be retried"),
             })
         }));
@@ -588,6 +592,69 @@ fn a_handed_off_job_survives_a_restart() {
     let sent = w.sent();
     assert_eq!(sent.len(), 1, "{sent:#?}");
     assert!(sent[0].contains("Tram B, after all."));
+}
+
+#[test]
+fn a_new_stretch_without_a_reply_does_not_report_the_previous_stretchs_answer() {
+    let w = world(model(|_, _| Ok(say("The old comparison is complete."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.say(&id, "Compare tram C too.");
+    std::fs::write(
+        w.root.join("hooks.json"),
+        r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+    )
+    .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("It stopped early"), "{}", sent[1]);
+    assert!(!sent[1].contains("It finished"), "{}", sent[1]);
+    assert!(!sent[1].contains("The old comparison"), "{}", sent[1]);
+}
+
+#[test]
+fn recovery_of_an_older_blank_completion_does_not_promote_progress_to_a_result() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let w = world(model(move |_, _| {
+        Ok(if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            progress_with_a_side_effect()
+        } else {
+            say("")
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle_accepting("the model gave no result");
+    let arc = w.arc();
+    // An older build settled the task without keeping its terminal outcome.
+    let rec = arc.get_scheduled_task(&id).unwrap().unwrap();
+    let mut task = rec.body;
+    task.status = "completed".into();
+    arc.cas_update(
+        ouro_arc::KIND_SCHEDULED_TASKS,
+        &id,
+        rec.generation,
+        &serde_json::to_value(task).unwrap(),
+    )
+    .unwrap();
+    let rec = arc.get_record(ouro_arc::KIND_HAND_OFFS, &id).unwrap().unwrap();
+    let mut body = rec.body;
+    body.as_object_mut().unwrap().remove("ended");
+    body["done"] = json!(false);
+    arc.cas_update(ouro_arc::KIND_HAND_OFFS, &id, rec.generation, &body)
+        .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("no result"), "{}", sent[1]);
+    assert!(!sent[1].contains("It finished"), "{}", sent[1]);
+    assert!(
+        sent[1].contains("The last thing it wrote:\nTram A is done; B is next."),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(follow_ups(&w), 1);
 }
 
 #[test]
