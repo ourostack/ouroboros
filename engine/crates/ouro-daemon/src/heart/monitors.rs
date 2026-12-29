@@ -1151,6 +1151,10 @@ pub(crate) fn watched(
             restart: redactor.redact_value(&restart(t, &monitor)),
         })
     })
+    .map(|w| Watched {
+        what: ouro_core::redact::hide_link_keys(&w.what),
+        ..w
+    })
     .collect()
 }
 

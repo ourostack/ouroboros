@@ -88,7 +88,10 @@ fn omission_prompt(sense: &str, chat: &str, lines: &[&Omission<'_>], trust: Trus
             for reply in omission.got {
                 let number = numbers.entry(reply).or_insert_with(|| {
                     let n = replies.len() + 1;
-                    replies.push(format!("Reply {n}:\n{}", quoted(reply)));
+                    replies.push(format!(
+                        "Reply {n}:\n{}",
+                        quoted(&ouro_core::redact::hide_link_keys(reply))
+                    ));
                     n
                 });
                 since.push(number.to_string());
@@ -531,7 +534,7 @@ impl TurnRunner for DaemonTurnRunner {
         let mut turn = self.turn(req);
         let chat = self.daemon.canonical_session(&beside.chat);
         let now = self.daemon.clock().now_ms();
-        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now);
+        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now, false);
         let tool = last_tool(&self.daemon, &chat, turn.trust)
             .map(|tool| format!("That turn's last tool call: {tool}.\n"));
         turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
@@ -718,7 +721,7 @@ impl TurnRunner for DaemonTurnRunner {
             got => format!(
                 "That turn read it, but its words aren't in what you have sent there since:\n\n{}",
                 got.iter()
-                    .map(|text| quoted(text))
+                    .map(|text| quoted(&ouro_core::redact::hide_link_keys(text)))
                     .collect::<Vec<_>>()
                     .join("\n\n")
             ),

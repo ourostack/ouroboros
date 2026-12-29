@@ -134,6 +134,7 @@ impl View<'_> {
             .map(|t| {
                 let asked = running.iter().flatten().find(|r| {
                     session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
+                        && !ouro_sense_host::relay::is_relay(&r.payload["params"]["transport_meta"])
                 });
                 let ext = asked
                     .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
@@ -374,6 +375,11 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
+        // The board is for a session that may not be the one they came from.
+        for t in &mut tasks {
+            t.title = ouro_core::redact::hide_link_keys(&t.title);
+            t.prompt = ouro_core::redact::hide_link_keys(&t.prompt);
+        }
         let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
@@ -661,7 +667,7 @@ impl View<'_> {
                 if (self.whole || theirs) && (soon || unkept.is_some()) {
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
-                        title: title(&r.body).unwrap_or(&r.id).to_string(),
+                        title: ouro_core::redact::hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
                         day: at.map(day_from_ms),
                         overdue: at.is_some_and(|at| at < now_ms),
@@ -677,7 +683,8 @@ impl View<'_> {
 
     /// What the other sessions said and decided since this one last looked, for its running turn.
     pub(crate) fn news(&self, now_ms: u64) -> Option<String> {
-        self.said(now_ms, false).0.render_news()
+        let news = self.said(now_ms, false).0.render_news()?;
+        Some(ouro_core::redact::hide_link_keys(&news))
     }
 
     /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
@@ -730,13 +737,13 @@ impl View<'_> {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
                     since: labels.since(&m, now_ms),
-                    text: m.text,
+                    text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if whole {
                 board.rested.push(Rested {
                     chat: labels.session(&m.session),
-                    reason: m.text,
+                    reason: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if new {
@@ -884,17 +891,19 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     })
 }
 
-/// A received message in full or a preview of a running prompt.
+/// A received message in full or a preview of a running prompt, its links' keys hidden first, so a
+/// cut can't leave part of one.
 fn asked_text(payload: &Value) -> Option<String> {
     let blocks = payload["params"]["content_blocks"].as_array();
     let text = match blocks {
-        Some(blocks) => blocks
-            .iter()
-            .filter(|b| b["kind"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => ouro_mind::now::prompt_preview(payload["message"].as_str()?),
+        Some(blocks) => {
+            let texts = blocks.iter().filter(|b| b["kind"] == "text");
+            let texts: Vec<_> = texts.filter_map(|b| b["text"].as_str()).collect();
+            ouro_core::redact::hide_link_keys(&texts.join(" "))
+        }
+        None => ouro_mind::now::prompt_preview(&ouro_core::redact::hide_link_keys(
+            payload["message"].as_str()?,
+        )),
     };
     (!text.trim().is_empty()).then_some(text)
 }
