@@ -402,8 +402,7 @@ fn doctor_gives_the_remote_s_own_words_for_a_note_it_refuses_until_it_takes_one(
         wait_for("the refusal in doctor", Duration::from_secs(150), || {
             let (line, since) = copies(a);
             let says = line["says"].as_str().unwrap();
-            says.contains(words)
-                .then(|| (line.clone(), since.unwrap()))
+            says.contains(words).then(|| (line.clone(), since.unwrap()))
         })
     };
     let logged = |a: &Machine, what: &str| {
