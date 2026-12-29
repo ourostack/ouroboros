@@ -353,7 +353,7 @@ pub fn tell_red(
     let mut next = seen.clone();
     let mut receipts = BTreeMap::new();
     let mut new_keys = Vec::new();
-    for gap in gaps {
+    for gap in &gaps {
         let key = problem("events", gap["problem"].as_str(), "");
         let shared = format!("{agent} {key}");
         let legacy = format!("events: {}", crate::senses::events::MISSED_EVENTS);
