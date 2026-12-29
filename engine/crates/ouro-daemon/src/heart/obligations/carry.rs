@@ -1823,7 +1823,11 @@ mod tests {
         let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
             Arc::new(w.daemon),
             Arc::new(crate::SyntheticModel),
-            Default::default(),
+            crate::heart::scheduler::SchedulerConfig {
+                // #4112 review, 2026-12-29: isolate this claim release, not subsequent rounds.
+                max_runs_per_tick: 1,
+                ..Default::default()
+            },
         );
         let held = scheduler.tick();
         assert!(held.tasks_ran.is_empty(), "{:?}", held.tasks_ran);

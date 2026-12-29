@@ -32,4 +32,4 @@ jobs:
           cargo test -p ouro-daemon --locked --lib heart::copies::malformed_promise_carry_does_not_discard_the_peers_other_work -- --exact --nocapture
           cargo test -p ouro-daemon --locked --test ouro-daemon personal_continuity:: -- --test-threads=4
           cargo test -p ouro-daemon --locked --test ouro-daemon copies::two_copies_start_one_follow_up -- --nocapture
-          cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings
+          cargo clippy -p ouro-arc -p ouro-daemon --all-targets --locked -- -D warnings
