@@ -335,7 +335,7 @@ fn windows_shell_guest_temporary_storage_is_private() {
         let read = run(&make_shell(), &alice, r#"type "%TEMP%\private.txt""#);
         assert_eq!(read["exit_code"], 0, "{read}");
         assert_eq!(read["stdout"].as_str().unwrap().trim(), "alice-only");
-        let list = run(&shell, &alice, r#"dir /b "%TEMP%\*""#);
+        let list = run(&shell, &alice, r#"for %F in ("%TEMP%\*") do @echo %~nxF"#);
         assert_eq!(list["exit_code"], 0, "{list}");
         assert!(list["stdout"].as_str().unwrap().contains("private.txt"));
         let file = alice_temp.join("private.txt");
@@ -350,6 +350,15 @@ fn windows_shell_guest_temporary_storage_is_private() {
             let stdout = denied["stdout"].as_str().unwrap();
             assert!(!stdout.contains("alice-only") && !stdout.contains("private.txt"));
         }
+        let list_denied = run(
+            &shell,
+            &bob,
+            &format!(r#"for %F in ("{}\*") do @echo %~nxF"#, alice_temp.display()),
+        );
+        assert!(
+            list_denied["stdout"].as_str().unwrap().trim().is_empty(),
+            "{list_denied}"
+        );
         let unchanged = run(&shell, &alice, r#"type "%TEMP%\private.txt""#);
         assert_eq!(unchanged["stdout"].as_str().unwrap().trim(), "alice-only");
         let bob_write = run(&shell, &bob, r#"echo bob-only>"%TEMP%\private.txt""#);
