@@ -28,7 +28,7 @@ pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient};
+use ouro_sense_sdk::{Capabilities, ClientConfig, HealthPublisher, HealthStatus, SenseClient};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -201,9 +201,12 @@ impl IMessageSense {
         let catch_up = {
             let mut catch_up = CatchUp::new(webhook);
             let shutdown = Arc::clone(&shutdown);
+            let health = HealthPublisher::new();
+            health.attach(&client);
             std::thread::spawn(move || {
                 while !shutdown.wait(cfg.catch_up_every) {
                     catch_up.pass();
+                    health.publish(|| catch_up.problem());
                 }
             })
         };

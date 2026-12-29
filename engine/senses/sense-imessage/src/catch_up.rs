@@ -11,7 +11,7 @@
 
 use crate::webhook::Webhook;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
-use ouro_sense_sdk::{OffsetFile, now_ms};
+use ouro_sense_sdk::{OffsetFile, RpcError, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -39,7 +39,7 @@ pub struct CatchUp {
     /// has finished writing it.
     noted: HashSet<u64>,
     handled: HashSet<u64>,
-    failing: bool,
+    problem: Option<String>,
 }
 
 impl CatchUp {
@@ -51,18 +51,22 @@ impl CatchUp {
             place: None,
             noted: HashSet::new(),
             handled: HashSet::new(),
-            failing: false,
+            problem: None,
         }
     }
 
     pub fn pass(&mut self) {
         let outcome = self.try_pass();
         if let Err(error) = &outcome
-            && !self.failing
+            && self.problem.is_none()
         {
             self.log("catch_up_failed", Level::Warn, "error", json!(error));
         }
-        self.failing = outcome.is_err();
+        self.problem = outcome.err();
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.problem.clone()
     }
 
     fn try_pass(&mut self) -> Result<(), String> {
@@ -77,13 +81,13 @@ impl CatchUp {
             self.webhook
                 .api
                 .message_window(from, place.next_row - 1)
-                .map_err(|e| e.message)?
+                .map_err(Self::api_problem)?
         };
         rows.extend(
             self.webhook
                 .api
                 .messages_from(place.next_row)
-                .map_err(|e| e.message)?,
+                .map_err(Self::api_problem)?,
         );
         self.handled.retain(|id| *id >= from);
         let mut refused = false;
@@ -127,7 +131,16 @@ impl CatchUp {
         };
         let place = Place { next_row, ..place };
         if self.place.as_ref() != Some(&place) {
-            self.file.save(&place).map_err(|e| e.to_string())?;
+            self.file.save(&place).map_err(|error| {
+                self.log(
+                    "catch_up_failed",
+                    Level::Error,
+                    "error",
+                    json!(error.to_string()),
+                );
+                "iMessage catch-up could not save its place; check the sense-imessage log"
+                    .to_string()
+            })?;
             self.place = Some(place);
         }
         Ok(())
@@ -136,7 +149,7 @@ impl CatchUp {
     /// Where the last run stopped. The first run starts after the newest message, and so does a
     /// run that finds the Messages database started over.
     fn start(&self) -> Result<Place, String> {
-        let newest = self.webhook.api.newest_row().map_err(|e| e.message)?;
+        let newest = self.webhook.api.newest_row().map_err(Self::api_problem)?;
         let after_newest = newest.map_or(0, |id| id + 1);
         let saved = self.file.load().unwrap_or_else(|e| {
             self.log(
@@ -154,7 +167,20 @@ impl CatchUp {
         if newest.is_none_or(|id| id < place.next_row.saturating_sub(LOOK_BACK)) {
             place.next_row = after_newest;
         }
+
         Ok(place)
+    }
+
+    fn api_problem(error: RpcError) -> String {
+        let problem = if error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
+            "BlueBubbles cannot be reached"
+        } else {
+            "BlueBubbles could not return its messages"
+        };
+        format!(
+            "{problem}: {}; check BlueBubbles, then run `ouro doctor` again",
+            error.message
+        )
     }
 
     fn log(&self, name: &str, level: Level, key: &str, value: Value) {

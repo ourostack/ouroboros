@@ -6,7 +6,7 @@
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    ClientError, InboundAck, InboundParams, Limits, MemorySink, NullSink, method,
+    ClientError, Frame, InboundAck, InboundParams, Limits, MemorySink, NullSink, method,
 };
 use sense_imessage::{
     BlueBubblesApi, BlueBubblesConfig, CatchUp, IMessageConfig, IMessageSense, InboundSink,
@@ -698,6 +698,87 @@ fn bluebubbles_being_down_is_logged_once_per_outage() {
     rig.catch_up.pass();
     rig.catch_up.pass();
     assert_eq!(rig.logged("catch_up_failed"), 1);
+}
+
+#[test]
+fn sense_reports_bluebubbles_down_and_recovers_when_it_returns() {
+    fn serve(server: tiny_http::Server) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                if let Some(mut req) = server.recv_timeout(Duration::from_millis(10)).unwrap() {
+                    let mut body = String::new();
+                    req.as_reader().read_to_string(&mut body).unwrap();
+                    let ask: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let reply = json!({"status": 200, "data": [], "metadata": {
+                        "offset": 0, "count": 0, "total": 0, "limit": ask["limit"]
+                    }});
+                    let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+                }
+            }
+        });
+        (stop, thread)
+    }
+
+    fn health(host: &MockHost, status: &str) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let frame = host
+                .recv_method(method::HEALTH, left)
+                .expect("health heartbeat");
+            if let Frame::Notification { params, .. } = frame
+                && params["status"] == status
+            {
+                return params;
+            }
+        }
+    }
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let (stop, thread) = serve(server);
+    let limits = Limits {
+        heartbeat_interval_ms: 50,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new("tok", limits, true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "bb-pass",
+        "s",
+        dir.path().to_path_buf(),
+    );
+    cfg.catch_up_every = Duration::from_millis(50);
+    let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(5)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !dir.path().join("catch-up.json").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "catch-up did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
+    let down = health(&host, "error");
+    let detail = down["detail"].as_str().unwrap();
+    assert!(detail.contains("BlueBubbles cannot be reached"), "{detail}");
+    assert!(detail.contains("ouro doctor"), "{detail}");
+    assert!(!detail.contains("bb-pass"), "{detail}");
+
+    let (stop, thread) = serve(tiny_http::Server::http(addr).unwrap());
+    let recovered = health(&host, "running");
+    assert!(recovered["detail"].is_null());
+    assert_eq!(sense.send_health().snapshot().consecutive_send_failures, 0);
+    sense.stop();
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
 }
 
 #[test]
