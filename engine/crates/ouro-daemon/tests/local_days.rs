@@ -134,10 +134,12 @@ impl Home {
             }
         }
         let model = Recording(Mutex::new(Vec::new()));
+        self.clock.advance(1);
         let mut turn = TurnRequest::new("cli:context", "What time is it?");
         turn.trust = trust;
         turn.friend_id = friend_id.map(str::to_string);
-        self.daemon.run_turn(&turn, &model).unwrap();
+        let report = self.daemon.run_turn(&turn, &model).unwrap();
+        assert_eq!(report.status, "completed", "{report:?}");
         let requests = model.0.lock().unwrap();
         let seen = requests.last().unwrap();
         let context = seen
