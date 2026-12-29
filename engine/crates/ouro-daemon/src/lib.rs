@@ -6863,7 +6863,7 @@ impl Daemon {
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
         let (cancel, mut listing) = self.open_mailbox(req, &req.message, mailbox);
-        if cancel.is_cancelled() {
+        if cancel.has_given_way() {
             return Ok(self.render(key, TurnOutcome::Cancelled, 0));
         }
         let inner_model =
@@ -6968,7 +6968,7 @@ impl Daemon {
         preparation.next(Phase::SessionStartHooks);
         let injected = ouro_core::turn::session_start(&opening, &cfg);
         preparation.next(Phase::DeskContext);
-        if cancel.is_cancelled() {
+        if cancel.has_given_way() {
             return Ok(self.render(key, TurnOutcome::Cancelled, 0));
         }
         if !private_notice {
@@ -6993,7 +6993,7 @@ impl Daemon {
         preparation.next(Phase::TurnStartHooks);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         preparation.next(Phase::Context);
-        if started.cancelled || cancel.is_cancelled() {
+        if started.cancelled || cancel.has_given_way() {
             return Ok(self.render(key, TurnOutcome::Cancelled, 0));
         }
         if let Some(reason) = started.blocked {

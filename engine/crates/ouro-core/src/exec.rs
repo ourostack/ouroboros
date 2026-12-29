@@ -634,6 +634,7 @@ impl CancelToken {
     }
 
     /// Atomically admits work, or refuses it when a newer message took precedence in preparation.
+    /// Ordinary cancellation still lets the engine checkpoint its prepared context.
     pub fn begin_work(&self) -> bool {
         match self
             .0
@@ -641,9 +642,14 @@ impl CancelToken {
             .work_state
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
         {
-            Ok(_) | Err(1) => !self.is_cancelled(),
+            Ok(_) | Err(1) => true,
             Err(_) => false,
         }
+    }
+
+    /// A newer message superseded this preparation, rather than ordinarily cancelling its turn.
+    pub fn has_given_way(&self) -> bool {
+        self.0.root().work_state.load(Ordering::SeqCst) == 2
     }
 
     /// Gives way only before work is admitted. A model or tool already under way is left alone.

@@ -1101,11 +1101,20 @@ fn preparing_work_gives_way_atomically_but_admitted_work_does_not() {
     assert!(before.give_way_before_work());
     assert!(!before.begin_work());
     assert!(before.is_cancelled());
+    assert!(before.has_given_way());
 
     let after = CancelToken::new();
     assert!(after.begin_work());
     assert!(!after.give_way_before_work());
     assert!(!after.is_cancelled());
+    assert!(!after.has_given_way());
+
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    assert!(!stopped.has_given_way());
+    assert!(stopped.begin_work());
+    assert!(stopped.is_cancelled());
+    assert!(!stopped.give_way_before_work());
 
     let race = CancelToken::new();
     let barrier = std::sync::Barrier::new(2);
@@ -1118,6 +1127,7 @@ fn preparing_work_gives_way_atomically_but_admitted_work_does_not() {
         let gave_way = race.give_way_before_work();
         assert_ne!(starts.join().unwrap(), gave_way);
         assert_eq!(race.is_cancelled(), gave_way);
+        assert_eq!(race.has_given_way(), gave_way);
     });
 }
 

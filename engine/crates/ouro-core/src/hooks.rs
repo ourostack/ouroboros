@@ -644,7 +644,8 @@ impl Hooks {
         self.dispatch(event, Some((session_id, trust)), subject, input, None)
     }
 
-    /// Startup hooks stop with their preparing turn; a replacement runs its own hooks afresh.
+    /// Startup hooks stop when their preparation gives way to a newer message.
+    /// Ordinary cancellation remains the turn engine's; a replacement runs its own hooks afresh.
     pub fn run_in_session_cancellable(
         &self,
         session_id: &str,
@@ -678,7 +679,7 @@ impl Hooks {
             .iter()
             .filter(|e| e.spec.event == event && e.matcher.matches(subject));
         for entry in matching {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
+            if cancel.is_some_and(CancelToken::has_given_way) {
                 outcome.cancelled = true;
                 return outcome;
             }
@@ -696,7 +697,7 @@ impl Hooks {
                         .and_then(|done| done.verdict(event))
                 }
             };
-            if cancel.is_some_and(CancelToken::is_cancelled) {
+            if cancel.is_some_and(CancelToken::has_given_way) {
                 outcome.cancelled = true;
                 return outcome;
             }
@@ -1106,7 +1107,7 @@ fn run_command(
     timeout_ms: u64,
     cancel: Option<&CancelToken>,
 ) -> Result<Finished, Failure> {
-    if cancel.is_some_and(CancelToken::is_cancelled) {
+    if cancel.is_some_and(CancelToken::has_given_way) {
         return Err(Failure::failed("hook cancelled"));
     }
     let mut cmd = Command::new(entry.program(command));
@@ -1137,7 +1138,7 @@ fn run_command(
     let mut early = None;
     let mut pause = Duration::from_millis(1);
     let status = loop {
-        if cancel.is_some_and(CancelToken::is_cancelled) {
+        if cancel.is_some_and(CancelToken::has_given_way) {
             stop_process_group(&mut child);
             return Err(Failure::failed("hook cancelled"));
         }
@@ -1171,7 +1172,7 @@ fn run_command(
     let out = match early {
         Some(read) => read,
         None => loop {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
+            if cancel.is_some_and(CancelToken::has_given_way) {
                 kill_group(child.id());
                 return Err(Failure::failed("hook cancelled"));
             }
