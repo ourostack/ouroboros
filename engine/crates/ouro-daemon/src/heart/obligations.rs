@@ -12,8 +12,9 @@
 
 use crate::heart::hand_off;
 use ouro_arc::{
-    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
-    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
+    ArcStore, Calendar, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
+    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due, record_due_ms,
+    record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -51,6 +52,56 @@ pub(crate) fn step_refs(brief: &str) -> impl Iterator<Item = &str> {
 /// time. `None` when it has neither.
 pub fn due_ms(due: Option<u64>, changed_ms: Option<u64>) -> Option<u64> {
     due.or_else(|| changed_ms.map(|t| t.saturating_add(DEFAULT_DUE_MS)))
+}
+
+/// Date-only deadlines expire at the following midnight; timestamps, including midnight ones,
+/// remain instants. Reading an old promise never rewrites its precision.
+pub(crate) struct Deadline {
+    pub at_ms: u64,
+    pub day: String,
+    pub date_only: bool,
+}
+
+impl Deadline {
+    pub fn overdue(&self, now_ms: u64) -> bool {
+        if self.date_only {
+            now_ms >= self.at_ms
+        } else {
+            now_ms > self.at_ms
+        }
+    }
+}
+
+pub(crate) fn deadline(body: &Value, owner_calendar: &Calendar) -> Option<Deadline> {
+    let explicit = body["dueZone"]
+        .as_str()
+        .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
+        .map(Calendar::new);
+    let calendar = explicit.as_ref().unwrap_or(owner_calendar);
+    let raw = record_due(body).and_then(Value::as_str).map(str::trim);
+    // Words after a date, as in `2026-06-09 EOD`, give no time of day.
+    if let Some((day, after)) = raw.and_then(|raw| raw.split_at_checked(10))
+        && !after.contains(|c: char| c.is_ascii_digit())
+        && let Some(last_ms) = calendar.end(day)
+    {
+        return Some(Deadline {
+            at_ms: last_ms.saturating_add(1),
+            day: day.to_string(),
+            date_only: true,
+        });
+    }
+    let instant = raw
+        .and_then(|raw| parse_iso8601_utc_ms(raw).ok())
+        .or_else(|| record_due_ms(body));
+    let at_ms = due_ms(
+        instant,
+        record_time_ms(body).filter(|_| body["status"] != ASKED),
+    )?;
+    Some(Deadline {
+        at_ms,
+        day: calendar.day(at_ms),
+        date_only: false,
+    })
 }
 
 /// How a promise can end. The outcome is stored as the record's `status`.
@@ -652,5 +703,39 @@ mod tests {
         assert_eq!(due_ms(Some(5), Some(1)), Some(5));
         assert_eq!(due_ms(None, Some(1)), Some(1 + DEFAULT_DUE_MS));
         assert_eq!(due_ms(None, None), None);
+    }
+
+    #[test]
+    fn a_stored_date_is_a_day_whatever_words_follow_it_and_always_has_a_deadline() {
+        let calendar = Calendar::new(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
+        let read = |raw: &str| deadline(&json!({"dueAt": raw, "status": "pending"}), &calendar);
+        let midnight = parse_iso8601_utc_ms("2026-06-10T07:00:00Z").unwrap();
+        for raw in ["2026-06-09", "2026-06-09 EOD"] {
+            let due = read(raw).unwrap();
+            assert_eq!((due.day.as_str(), due.at_ms), ("2026-06-09", midnight));
+        }
+        // The calendar has no day after this one.
+        assert!(!read("9999-12-31").unwrap().overdue(midnight));
+    }
+
+    #[test]
+    fn accepted_exact_spellings_and_numeric_milliseconds_keep_their_instant() {
+        let calendar = Calendar::new(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
+        for (raw, utc) in [
+            ("2026-06-09T18:00Z", "2026-06-09T18:00:00Z"),
+            ("2026-06-10T02:00+09:00", "2026-06-09T17:00:00Z"),
+            ("2026-06-09T18:00-07:00", "2026-06-10T01:00:00Z"),
+            ("2026-06-09T18:00:00.789Z", "2026-06-09T18:00:00.789Z"),
+        ] {
+            let at = parse_iso8601_utc_ms(utc).unwrap();
+            for value in [json!(raw), json!(at)] {
+                let due = deadline(&json!({"dueAt":value,"status":"pending"}), &calendar).unwrap();
+                assert_eq!(due.at_ms, at, "{raw}");
+                assert_eq!(due.day, calendar.day(at));
+                assert!(!due.date_only);
+                assert!(!due.overdue(at));
+                assert!(due.overdue(at + 1));
+            }
+        }
     }
 }

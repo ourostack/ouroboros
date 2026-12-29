@@ -10,11 +10,11 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
-    unfinished_ask, unkept,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, deadline, keeper, rows, steps_left,
+    title, unfinished_ask, unkept,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    ArcError, ArcStore, Calendar, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
@@ -86,6 +86,14 @@ fn parse_when(key: &str, raw: &str, end_of_day: bool) -> Result<u64, String> {
     } else {
         ms
     })
+}
+
+fn format_when(ms: u64) -> String {
+    let stamp = format_iso8601_utc(ms);
+    match ms % 1_000 {
+        0 => stamp,
+        fraction => format!("{}.{fraction:03}Z", stamp.trim_end_matches('Z')),
+    }
 }
 
 /// `due` in `tz` as UTC milliseconds. A date alone is due at the end of that day there; a time that
@@ -255,7 +263,7 @@ impl MemoryTools {
             .collect()
     }
 
-    fn hit_json(&self, hit: &MemoryHit) -> Value {
+    fn hit_json(&self, hit: &MemoryHit) -> Result<Value, String> {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
@@ -279,10 +287,28 @@ impl MemoryTools {
         if let Some(due) = &hit.due {
             obj.insert("due".into(), json!(due));
         }
+        if PROMISE_KINDS.contains(&hit.kind.as_str()) {
+            // A promise deleted since the search has nothing more to say.
+            let record = self
+                .store
+                .get_record(&hit.kind, &hit.id)
+                .map_err(|e| e.to_string())?;
+            let calendar = crate::local_time::owner_calendar(&self.bundle_root);
+            if let Some(due) = record.and_then(|record| deadline(&record.body, &calendar)) {
+                obj.entry("due")
+                    .or_insert_with(|| json!(format_when(due.at_ms)));
+                obj.insert("due_day".into(), json!(due.day));
+                obj.insert("due_at_ms".into(), json!(due.at_ms));
+                obj.insert(
+                    "overdue".into(),
+                    json!(hit.open == Some(true) && due.overdue(self.clock.now_ms())),
+                );
+            }
+        }
         if !hit.friend_ids.is_empty() {
             obj.insert("friend_ids".into(), json!(hit.friend_ids));
         }
-        Value::Object(obj)
+        Ok(Value::Object(obj))
     }
 
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -366,7 +392,11 @@ impl MemoryTools {
         payload.insert("hit_count".into(), json!(hits.len()));
         payload.insert(
             "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
+            Value::Array(
+                hits.iter()
+                    .map(|h| self.hit_json(h))
+                    .collect::<Result<_, _>>()?,
+            ),
         );
         if hits.is_empty() {
             payload.insert(
@@ -417,7 +447,7 @@ impl MemoryTools {
             return Err("`steps` go with `words`, what the person asked for".into());
         }
         let now_ms = self.clock.now_ms();
-        let now = format_iso8601_utc(now_ms);
+        let now = format_when(now_ms);
         let zone = optional_str(input, "time_zone")?
             .map(|name| {
                 crate::local_time::zone_named(Some(&self.bundle_root), name).map_err(|e| {
@@ -428,9 +458,28 @@ impl MemoryTools {
                 })
             })
             .transpose()?;
-        let due = match optional_str(input, "due")? {
+        let due = optional_str(input, "due")?;
+        // `20261221` is a date too, but only this form is kept as one.
+        let compact = due
+            .filter(|raw| {
+                zone.is_some() && raw.len() == 8 && raw.bytes().all(|b| b.is_ascii_digit())
+            })
+            .and_then(|raw| raw.parse::<jiff::civil::Date>().ok())
+            .map(|day| day.to_string());
+        let due = match compact.as_deref().or(due) {
+            Some(raw) if raw.len() == 10 && raw.parse::<jiff::civil::Date>().is_ok() => {
+                let calendar = zone
+                    .as_ref()
+                    .map(|(tz, _)| Calendar::new(tz.clone()))
+                    .unwrap_or_else(|| crate::local_time::owner_calendar(&self.bundle_root));
+                calendar
+                    .end(raw)
+                    .and_then(|at| at.checked_add(1))
+                    .ok_or_else(|| "`due` is outside the supported calendar".to_string())?;
+                Some(raw.to_string())
+            }
             Some(raw) => Some(match &zone {
-                Some((tz, _)) => format_iso8601_utc(due_in_zone(tz, raw, now_ms)?),
+                Some((tz, _)) => format_when(due_in_zone(tz, raw, now_ms)?),
                 None => {
                     parse_when("due", raw, false)
                         .map_err(|e| format!("{e}; for a local time, add `time_zone`"))?;
@@ -438,8 +487,8 @@ impl MemoryTools {
                 }
             }),
             None if words.is_some() => None,
-            None => Some(format_iso8601_utc(
-                now_ms + crate::heart::obligations::DEFAULT_DUE_MS,
+            None => Some(format_when(
+                now_ms.saturating_add(crate::heart::obligations::DEFAULT_DUE_MS),
             )),
         };
         let status = words.map_or("pending", |_| ASKED);
@@ -501,9 +550,18 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
-        if let (Some((tz, whose)), Some(due)) = (&zone, &due) {
-            let due_ms = parse_when("due", due, false)?;
-            payload["due_local"] = json!(crate::local_time::local_label(tz, due_ms, whose));
+        if let Some(due) = deadline(&body, &crate::local_time::owner_calendar(&self.bundle_root)) {
+            payload["due_day"] = json!(due.day);
+            payload["due_at_ms"] = json!(due.at_ms);
+            if due.date_only {
+                let zone = zone
+                    .as_ref()
+                    .map(|(_, whose)| format!(" ({whose})"))
+                    .unwrap_or_default();
+                payload["due_local"] = json!(format!("by the end of {}{zone}", due.day));
+            } else if let Some((tz, whose)) = &zone {
+                payload["due_local"] = json!(crate::local_time::local_label(tz, due.at_ms, whose));
+            }
         }
         self.card_updates(&mut payload, &body);
         Ok(self.redacted_json(&payload))
@@ -767,8 +825,10 @@ impl MemoryTools {
             };
             json!({"by": by, "state": state, "how": how})
         });
+        let calendar = crate::local_time::owner_calendar(&self.bundle_root);
         Ok(Some(json!({
             "id": record.id,
+            "due_day": deadline(&body, &calendar).map(|due| due.day),
             "lane": if kind == KIND_OBLIGATIONS_INNER { "inner" } else { "outward" },
             "kind": kind,
             "cite": cite_tag(kind, &record.id, status, open, 0),
@@ -1098,7 +1158,7 @@ impl ToolExecutor for MemoryTools {
                         "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. With a card in `kept_by`, use its exact Steps row ids, e.g. [\"book-boat\", \"tell-sam\"]; otherwise a few words each. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
-                        "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`). With `time_zone`, their local time: `2026-12-21T12:00`, or `12:00` or `9am` (next occurrence). A date alone is then the end of that day."},
+                        "due": {"type": "string", "description": "For `open`: an ISO date means the whole day in the owner's calendar, or `time_zone` if given. A UTC date-time remains an exact instant (default 14 elapsed days from now; none with `words`). With `time_zone`, also accepts local `2026-12-21T12:00`, `12:00` or `9am` (next occurrence)."},
                         "time_zone": {"type": "string", "description": "For `open`: read `due` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time. The reply gives the deadline back in it as `due_local`."},
                         "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
