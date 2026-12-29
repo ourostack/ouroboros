@@ -880,9 +880,19 @@ impl ScheduleTools {
                 hook();
             }
         }
+        let restarts;
         let note = if restart {
             monitors::stop_old_job(jobs, &watch);
-            "The command starts again by itself from the top, with the script as it is now, usually within seconds. You need no other turn or call. If the old copy printed matching lines you haven't had, they wake you first, after any wake turn running now, and the command starts after that, unless they use the last wake. The id, expiry, wakes used and prompt stay the same."
+            let when = if self.store.flag("paused").unwrap_or(false) {
+                "once you are unpaused; until then the old copy is stopped and nothing watches"
+            } else {
+                "usually within seconds"
+            };
+            restarts = format!(
+                "The command starts again by itself from the top, with the script as it is then, {when}. You need no other turn or call. If the old copy printed matching lines you haven't had, the latest {} wake you first, after any wake turn running now, and the command starts after that, unless they use the last wake. The id, expiry, wakes used and prompt stay the same.",
+                monitors::MAX_MATCHED
+            );
+            restarts.as_str()
         } else if pause {
             monitors::stop_paused_job(jobs, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
@@ -1378,7 +1388,7 @@ impl ToolExecutor for ScheduleTools {
                     "required": ["id", "status"],
                     "properties": {
                         "id": {"type": "string", "description": "Watch id, not the job id."},
-                        "status": {"type": "string", "enum": ["restart", "paused", "watching"], "description": "`restart` stops the watch's command and runs the same command again from the top, so it loads a changed script; lines already printed aren't lost. `paused` holds the watch; `watching` resumes it."}
+                        "status": {"type": "string", "enum": ["restart", "paused", "watching"], "description": "`restart` stops the watch's command and runs the same command again from the top, so it loads a changed script. Matching lines the old copy printed that haven't woken you still do, the latest 20 of them. `paused` holds the watch; `watching` resumes it."}
                     }
                 }),
             )
