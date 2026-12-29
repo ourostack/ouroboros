@@ -2670,8 +2670,8 @@ async function runCountedTurn(
             callbacks.onError(new Error("context trimmed, retrying..."), "transient");
             return callProviderTurn()
           }
-          // A 400 for spent credit is not a malformed request: correcting history cannot fix it.
-          if (isRejectedRequest(error) && !rejectedRequestRetried && providerRuntime.classifyError(error as Error) !== "usage-limit") {
+          // A 400 for spent credit, a refused key or a busy provider is not a malformed request: correcting history cannot fix it.
+          if (isRejectedRequest(error) && !rejectedRequestRetried && providerRuntime.classifyError(error as Error) === "unknown") {
             // Never leave the agent unable to answer: correct what the runtime sent, tell the agent why, and let it carry on.
             rejectedRequestRetried = true;
             replayedReasoningDropped = true;
