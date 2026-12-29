@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 #[path = "build_source.rs"]
 mod source;
 
+#[path = "release_priority.rs"]
+pub(crate) mod priority;
+
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 pub(crate) const NOT_INSTALLED: &str = "not_installed";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
@@ -586,7 +589,13 @@ impl HttpsReleaseTransport {
         }
         let path = url.strip_prefix(extract_url_origin(url)?)?;
         let suffix = path.strip_prefix(&format!("/repos/{DEFAULT_REPO}"))?;
-        if suffix != "/git/matching-refs/tags/v2-" {
+        if let Some(range) = suffix.strip_prefix("/compare/") {
+            let (from, to) = range.split_once("...")?;
+            if from.len() != 40 || !from.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            validate_tag(to).ok()?;
+        } else if suffix != "/git/matching-refs/tags/v2-" {
             validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
         let mut gh = Command::new("gh");
@@ -601,7 +610,7 @@ impl HttpsReleaseTransport {
         Self::gh_json(gh, Duration::from_secs(10))
     }
 
-    fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
+    pub(super) fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
         let mut child = gh
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1601,14 +1610,24 @@ pub fn run_update(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
 ) -> Result<UpdateResult, String> {
-    run_update_beside(opts, transport, default_install_dir().ok().as_deref())
+    run_update_beside(opts, transport, default_install_dir().ok().as_deref(), None)
 }
 
-/// [`run_update`], with the folder the running program is in.
+/// An automatic install cannot borrow an earlier candidate's permission to interrupt turns.
+pub(crate) fn run_update_for_candidate(
+    opts: &UpdateOptions,
+    transport: &dyn ReleaseTransport,
+    candidate: Option<&str>,
+) -> Result<UpdateResult, String> {
+    run_update_beside(opts, transport, default_install_dir().ok().as_deref(), candidate)
+}
+
+/// [`run_update`], with the folder the running program is in and the only release it may install, if that is settled.
 fn run_update_beside(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
     beside: Option<&Path>,
+    candidate: Option<&str>,
 ) -> Result<UpdateResult, String> {
     validate_repo(&opts.repo)?;
     if let Some(tag) = &opts.requested_version {
@@ -1658,6 +1677,7 @@ fn run_update_beside(
             Err(problem) => {
                 // A first install has a release at hand already: the one this program came in.
                 if let Some(dir) = &install_dir
+                    && candidate.is_none()
                     && current_version == NOT_INSTALLED
                     && !opts.check_only
                     && opts.repo == DEFAULT_REPO
@@ -1670,6 +1690,11 @@ fn run_update_beside(
             }
         },
     };
+    if candidate.is_some_and(|tag| tag != release.tag_name) {
+        return Err(
+            "the waiting release changed; its priority will be checked on the next run".into(),
+        );
+    }
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
 
     let sums_bytes = transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES)?;
@@ -1934,7 +1959,7 @@ mod tests {
             install_dir: Some(bin.clone()),
             target,
         };
-        let run = |opts: &UpdateOptions| run_update_beside(opts, &refusing, Some(&unpacked));
+        let run = |opts: &UpdateOptions| run_update_beside(opts, &refusing, Some(&unpacked), None);
 
         // Neither a chosen version, another repository nor a check gets what is at hand.
         opts.requested_version = Some("v2-alpha.8".into());
@@ -2222,6 +2247,10 @@ mod tests {
         };
         assert_eq!(rep.latest_version, "v2-2.0.23");
         assert!(rep.update_available);
+
+        let moved = run_update_for_candidate(&check, &transport, Some("v2-2.0.20")).unwrap_err();
+        assert!(moved.contains("waiting release changed"), "{moved}");
+        assert!(run_update_for_candidate(&check, &transport, Some("v2-2.0.23")).is_ok());
 
         // A release that can't be read now isn't one that isn't there.
         let err = run_update(&check, &Offline(&transport, "tags/v2-2.0.23")).unwrap_err();
