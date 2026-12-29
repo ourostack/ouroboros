@@ -84,7 +84,7 @@ def trial(case, third):
     a.model.reply = quiet
     try:
         a.start().start_sense()
-        log(case, "first:", a.text("m1", ROBIN, f"{FIRST} DO:turn"))
+        until("the first text", lambda: a.text("m1", ROBIN, f"{FIRST} DO:turn")[0][0] == 200)
         until("the turn", began.is_set)
         log(case, "second:", a.text("m2", ROBIN, SECOND))
         time.sleep(1)
@@ -111,15 +111,18 @@ def trial(case, third):
         time.sleep(35)
         a.stop()
         kept = records(a)
-        rooms = {r[k] for r in kept for k in ("room",) if isinstance(r.get(k), str)}
-        rooms |= {r["id"] for r in kept if "observations" in r or r.get("kind") == "room" or "platform" in r}
-        rooms |= {CHAT}
+        heads = {v for r in kept for v in (r.get("id"), r.get("room")) if isinstance(v, str) and "imessage" in v.lower()}
         seen = {}
-        for room in sorted(rooms):
+        for room in sorted(heads | {CHAT, f"imessage:{CHAT}"}):
             got = ask_friends(a, [("perceive", {"room": room, "self": "twin"})])[0]
-            words = json.dumps(got, ensure_ascii=False)
-            seen[room] = words[:1500] if "wed" in words else words[:200]
-        body = json.dumps(seen, ensure_ascii=False)
+            words = got["result"]["content"][0]["text"] if got and "result" in got else json.dumps(got)
+            try:
+                said = json.loads(words)
+            except ValueError:
+                said = {"text": words}
+            if said.get("status") != "not_found":
+                now = said.get("now") or said
+                seen[room] = {"owed": now.get("owed") if isinstance(now, dict) else None, "says": words[:2500]}
         result("3981", case, third_question_read_at_steps=read_third, friends_heard_before_the_restart=len(heard_before),
                turn_went_on=bool(went_on), sent=[s["text"] for s in a.bb.sent],
                friends_was_told=[r for r in kept][:12], friends_says=seen)
