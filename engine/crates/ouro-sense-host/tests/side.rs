@@ -500,6 +500,8 @@ fn takes_what_is_unread(second: Value) {
     let asked = chat.side(1);
     assert!(asked.contains("start nothing"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    // Its end starts the clock again for whatever has come by then.
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
 
     chat.pass(1);
     chat.send("alice-ext", "k2", "and turn the porch light on", second);
