@@ -580,7 +580,7 @@ export interface InboundTurnInput {
     channel?: Channel,
     signal?: AbortSignal,
     options?: RunAgentOptions,
-  ) => Promise<{ usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification }>
+  ) => Promise<{ usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; askingAgainWontHelp?: boolean }>
   /** Process-local failover state for this session. Channel owns this, pipeline reads/writes it. */
   failoverState?: FailoverState
   /** Set by the pipeline during failover switch — signals that a provider switch occurred this turn. */
@@ -814,8 +814,12 @@ export function startPostTurnSync(agentRoot: string, config: SyncConfig): void {
  * Such turns used to end in silence: the owner saw no reply, prodded, and later got
  * the late answer followed by a greeting to a prod (D-004); the step-budget stop was the
  * observed cause (D-007). The engine still refuses to answer without evidence.
+ * Spent credit and a refused key don't pass by asking again, so nobody is told to.
  */
-export function erroredTurnReply(errorMessage: string | undefined): string {
+export function erroredTurnReply(errorMessage: string | undefined, askingAgainWontHelp = false): string {
+  if (askingAgainWontHelp) {
+    return "I can't answer right now: the service I think with isn't accepting my requests. Asking again won't help until that's fixed."
+  }
   return /iteration limit exhausted/u.test(errorMessage ?? "")
     ? "I got stuck in the middle of that job and couldn't finish it. Tell me to continue and I'll pick up from where I stopped."
     : "I couldn't finish that one: something went wrong before I had an answer. Ask me again and I'll retry."
@@ -1735,7 +1739,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     } : {}),
     ...(input.switchedProvider ? { switchedProvider: input.switchedProvider } : {}),
     // Every chat sense answers an errored turn. The inner channel stays silent, and the CLI keeps showing its operator the raw error.
-    ...(result.outcome === "errored" && input.channel !== "inner" && input.channel !== "cli" ? { failoverMessage: erroredTurnReply(result.error?.message) } : {}),
+    ...(result.outcome === "errored" && input.channel !== "inner" && input.channel !== "cli" ? { failoverMessage: erroredTurnReply(result.error?.message, result.askingAgainWontHelp) } : {}),
   }
   } catch (error) {
     turnThrew = true
