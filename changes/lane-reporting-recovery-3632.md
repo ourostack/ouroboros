@@ -1,0 +1,1 @@
+Recover the vault-backup reporting change on current main, retaining existing Doctor warnings and unknown-expiry reporting. Backup checks distinguish a readable credential from a verified, refused or inconclusive provider result; they never replace the saved copy.

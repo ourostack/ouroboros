@@ -1,0 +1,58 @@
+name: Doctor reporting synthetic proof
+
+on:
+  push:
+    branches:
+      - lane/reporting-recovery-3632
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run release:preflight
+      - run: npm run check:cards
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm test -- src/__tests__/docs/auth-and-providers.contract.test.ts
+  reporting:
+    runs-on: ubuntu-latest
+    # 30 min: reporting continuation 2026-12-29, reuses rust-v2's hosted build allowance; not measured for this focused lane.
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: doctor-reporting-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Test reporting with isolated stand-ins and fake providers
+        run: |
+          cargo test -p ouro-cli --lib --locked doctor_custody::tests -- --nocapture
+          cargo test -p ouro-cli --lib --locked doctor_tell::tests
+          cargo test -p ouro-cli --lib --locked missing_default_keychain -- --nocapture
+          cargo test -p ouro-cli --lib --locked auth_check_reports_a_lookup_not_a_provider_verification -- --nocapture
+      - name: Format
+        if: always()
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
