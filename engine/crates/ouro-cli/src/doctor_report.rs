@@ -34,9 +34,11 @@ pub(crate) fn report_in(home: Option<&Path>, daemon: &Daemon, agent: &str, probe
         daemon,
         agent,
         probe,
-        Daemon::model_offer_diagnostics,
-        |d| d.probe_lane_models(&|_, _| true),
-        &daemon.sign_in_context(),
+        ProviderChecks {
+            offers: Daemon::model_offer_diagnostics,
+            ask_models: |d: &Daemon| d.probe_lane_models(&|_, _| true),
+            sign_ins: &daemon.sign_in_context(),
+        },
         &crate::doctor_build::gh_api,
     )
 }
@@ -73,16 +75,29 @@ fn add_updates(
     }
 }
 
+pub(super) struct ProviderChecks<'a, Offers, AskModels> {
+    pub offers: Offers,
+    pub ask_models: AskModels,
+    pub sign_ins: &'a ouro_providers::BuildContext,
+}
+
 pub(super) fn report_with(
     home: Option<&Path>,
     daemon: &Daemon,
     agent: &str,
     probe: bool,
-    offers: impl FnOnce(&Daemon) -> Vec<Diagnostic>,
-    ask_models: impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
-    sign_ins: &ouro_providers::BuildContext,
+    providers: ProviderChecks<
+        '_,
+        impl FnOnce(&Daemon) -> Vec<Diagnostic>,
+        impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
+    >,
     github: crate::doctor_build::Github<'_>,
 ) -> Value {
+    let ProviderChecks {
+        offers,
+        ask_models,
+        sign_ins,
+    } = providers;
     let database = database_lock(daemon.bundle().root());
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});

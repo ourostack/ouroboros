@@ -7436,30 +7436,32 @@ mod tests {
                 daemon,
                 agent,
                 probe,
-                |d| {
-                    ouro_daemon::model_offer_diagnostics(
-                        &ouro_core::ouro_cli::agent_word(d.bundle().root()),
-                        &d.bundle().agent,
-                        d.credentials(),
-                        transport.clone(),
-                        clock.clone(),
-                    )
-                },
-                |d| {
-                    ouro_daemon::providers::probe_lane_models(
-                        &d.bundle().agent,
-                        &|_, _| true,
-                        d.credentials(),
-                        transport.clone(),
-                        clock.clone(),
-                        Arc::new(RecordingSleeper::advancing(clock.clone())),
-                        &d.redactor(),
-                    )
-                },
-                &ouro_providers::BuildContext {
-                    transport: transport.clone(),
-                    clock: clock.clone(),
-                    sink: Arc::new(ouro_core::telemetry::NullSink),
+                doctor_report::ProviderChecks {
+                    offers: |d: &Daemon| {
+                        ouro_daemon::model_offer_diagnostics(
+                            &ouro_core::ouro_cli::agent_word(d.bundle().root()),
+                            &d.bundle().agent,
+                            d.credentials(),
+                            transport.clone(),
+                            clock.clone(),
+                        )
+                    },
+                    ask_models: |d: &Daemon| {
+                        ouro_daemon::providers::probe_lane_models(
+                            &d.bundle().agent,
+                            &|_, _| true,
+                            d.credentials(),
+                            transport.clone(),
+                            clock.clone(),
+                            Arc::new(RecordingSleeper::advancing(clock.clone())),
+                            &d.redactor(),
+                        )
+                    },
+                    sign_ins: &ouro_providers::BuildContext {
+                        transport: transport.clone(),
+                        clock: clock.clone(),
+                        sink: Arc::new(ouro_core::telemetry::NullSink),
+                    },
                 },
                 &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
             );
@@ -7599,9 +7601,11 @@ mod tests {
                         &daemon,
                         "undated",
                         probe,
-                        |_| Vec::new(),
-                        |_| Vec::new(),
-                        &ctx,
+                        doctor_report::ProviderChecks {
+                            offers: |_: &Daemon| Vec::new(),
+                            ask_models: |_: &Daemon| Vec::new(),
+                            sign_ins: &ctx,
+                        },
                         &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
                     );
                     assert_eq!(
