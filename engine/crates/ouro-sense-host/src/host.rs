@@ -205,7 +205,8 @@ struct Job {
     bound_approval: IngressApprovalContext,
     /// What it did about the questions open in its chat; `waited` holds its line.
     ask: Option<asks::AskReading>,
-    /// The machine that took it in, when it was another one and came with its database.
+    /// The machine that took it in, when it was another one and came with its database, or this
+    /// one for an old line it was handed.
     came_from: Option<String>,
     /// Whether another copy of the agent may be on it by now, so it is asked about before it starts.
     ask_again: bool,
