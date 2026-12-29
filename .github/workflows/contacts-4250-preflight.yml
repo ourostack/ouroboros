@@ -18,12 +18,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 1ab16129ac58828f0be9773bf73fc1dfb57dc9dc
+          ref: b059be5e57d1948463f5a83fe99c4524da7c347e
           fetch-depth: 0
           persist-credentials: false
       - name: Record the exact source
         run: |
-          test "$(git rev-parse HEAD)" = 1ab16129ac58828f0be9773bf73fc1dfb57dc9dc
+          test "$(git rev-parse HEAD)" = b059be5e57d1948463f5a83fe99c4524da7c347e
           git rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@v6
         with:
@@ -41,3 +41,87 @@ jobs:
       - name: Type check
         if: success() || failure()
         run: npx tsc --noEmit
+
+  contacts:
+    runs-on: ubuntu-latest
+    # Contact continuation, 2026-12-29: allow a cold pinned engine build and focused red/green regressions; estimate.
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: b059be5e57d1948463f5a83fe99c4524da7c347e
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record the exact source
+        run: |
+          test "$(git rev-parse HEAD)" = b059be5e57d1948463f5a83fe99c4524da7c347e
+          git rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install pinned Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Read the normal Linux cargo cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Pinned format
+        run: cargo fmt --all --check
+      - name: All-target clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Synthetic group, direct, trust, names, ambiguity, retries and slow contacts
+        run: |
+          set -o pipefail
+          cargo test -p ouro-sense-host --locked contacts:: 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Synthetic contact databases, including unnamed and shared cards
+        run: |
+          set -o pipefail
+          cargo test -p ouro-daemon --locked --lib hands::contacts:: 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Synthetic lookup on another machine
+        run: |
+          set -o pipefail
+          cargo test -p ouro-daemon --locked --test main a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Preserve group retry trust context
+        run: |
+          set -o pipefail
+          cargo test -p ouro-daemon --locked --test main a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Preserve group approval behavior
+        run: |
+          set -o pipefail
+          cargo test -p ouro-daemon --locked --test main guest_reads:: 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the regression tests for the baseline proof
+        run: cp crates/ouro-sense-host/tests/contacts.rs "$RUNNER_TEMP/contacts-regressions.rs"
+      - name: Check out the corrected-format baseline separately
+        uses: actions/checkout@v6
+        with:
+          ref: 1ab16129ac58828f0be9773bf73fc1dfb57dc9dc
+          path: baseline
+          persist-credentials: false
+      - name: The new regressions must fail the old behavior
+        working-directory: baseline/engine
+        run: |
+          set -o pipefail
+          cp "$RUNNER_TEMP/contacts-regressions.rs" crates/ouro-sense-host/tests/contacts.rs
+          set +e
+          cargo test -p ouro-sense-host --locked contacts:: > "$RUNNER_TEMP/contacts-baseline.log" 2>&1
+          result=$?
+          set -e
+          cat "$RUNNER_TEMP/contacts-baseline.log" >> "$GITHUB_STEP_SUMMARY"
+          test "$result" -ne 0
+          grep -F 'test result: FAILED.' "$RUNNER_TEMP/contacts-baseline.log"
+          for name in \
+            an_unnamed_card_still_identifies_a_friend_without_a_saved_name_label \
+            an_unnamed_card_still_reports_ambiguous_friend_records \
+            a_known_senders_slow_card_saves_its_addresses_without_another_message \
+            a_record_created_during_a_turn_gets_its_card_addresses_without_another_message
+          do
+            grep -F "contacts::$name ... FAILED" "$RUNNER_TEMP/contacts-baseline.log"
+          done

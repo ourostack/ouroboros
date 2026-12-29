@@ -5,7 +5,7 @@ use ouro_core::exec::Trust;
 use ouro_sense_host::config::TransportBinding;
 use ouro_sense_host::contacts::{Card, Contacts, SavedContacts};
 use ouro_sense_host::friends::{
-    FriendDirectory, FriendRecord, StaticFriends, reachable_address, same_address,
+    BundleFriends, FriendDirectory, FriendRecord, StaticFriends, reachable_address, same_address,
 };
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::client::SenseClient;
@@ -182,6 +182,37 @@ fn a_saved_name_gives_nobody_trust() {
 }
 
 #[test]
+fn an_unnamed_card_still_identifies_a_friend_without_a_saved_name_label() {
+    let contacts = directory(T, |_| Ok(vec![card("", &[PHONE, EMAIL])]));
+    contacts.look_up(PHONE, &[], 0);
+    assert_eq!(contacts.lookup("imessage", PHONE).unwrap().id, "kit");
+    assert!(contacts.saved_as("imessage", PHONE).is_none());
+}
+
+#[test]
+fn an_unnamed_card_still_reports_ambiguous_friend_records() {
+    let sam = friend("sam", Trust::Family, "imessage-handle", OTHER);
+    let (rig, book) = rig_with_cards(vec![kit(), sam], vec![card("", &[PHONE, EMAIL, OTHER])]);
+    let (client, rec) = connected(&rig, text_caps());
+
+    client.send_inbound(&in_group(PHONE, "unnamed")).unwrap();
+    let why = held(&rig, "unnamed");
+    assert!(
+        why.contains("that card fits more than one friend record, kit (friend_id: kit) and sam (friend_id: sam), so nothing was merged"),
+        "{why}"
+    );
+    assert!(
+        !why.contains("They are") && !why.contains("saved as"),
+        "{why}"
+    );
+    assert!(!why.contains(". ;"), "{why}");
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty());
+    assert!(book.linked.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn two_possible_matches_merge_nothing() {
     let sam = friend("sam", Trust::Family, "imessage-handle", "+15550100003");
     let cards = vec![card("Kit", &[PHONE, EMAIL, "+15550100003"])];
@@ -290,6 +321,93 @@ fn a_failed_address_link_is_tried_again() {
     });
     contacts.look_up(PHONE, &[], 2);
     assert_eq!(book.linked.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_known_senders_slow_card_saves_its_addresses_without_another_message() {
+    let ready = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let reading = Arc::clone(&ready);
+    let contacts = SavedContacts::new(Arc::new(StaticFriends(vec![kit()])));
+    let book = Arc::new(Book {
+        read: Box::new(move |_| {
+            let (ready, changed) = &*reading;
+            let mut ready = ready.lock().unwrap();
+            while !*ready {
+                ready = changed.wait(ready).unwrap();
+            }
+            Ok(vec![card("Kit", &[PHONE, EMAIL])])
+        }),
+        asked: Mutex::default(),
+        linked: Mutex::default(),
+        fail_link: Mutex::default(),
+    });
+    contacts.read_from(book.clone(), T);
+    contacts.look_up(EMAIL, &[], 0);
+    assert!(book.linked.lock().unwrap().is_empty());
+    *ready.0.lock().unwrap() = true;
+    ready.1.notify_all();
+    wait_for("the completed card to save its number", || {
+        *book.linked.lock().unwrap() == [("kit".to_string(), PHONE.to_string())]
+    });
+}
+
+#[test]
+fn a_record_created_during_a_turn_gets_its_card_addresses_without_another_message() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("staging")).unwrap();
+    let friends = dir.path().join("friends");
+    std::fs::create_dir_all(&friends).unwrap();
+    let pat = json!({
+        "id": "pat", "name": "Pat", "trustLevel": "family", "kind": "human",
+        "externalIds": [{"provider": "imessage-handle", "externalId": OTHER},
+                        {"provider": "local", "externalId": "pat"}],
+    });
+    std::fs::write(friends.join("pat.json"), pat.to_string()).unwrap();
+    let runner = FnRunner::new(move |_, _| {
+        let kit = json!({
+            "id": "kit", "name": "Kit", "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage-handle", "externalId": PHONE}],
+        });
+        std::fs::write(friends.join("kit.json"), kit.to_string()).unwrap();
+        TurnReply::Text("Kit's record was created".into())
+    });
+    let mut cfg = config(dir.path());
+    cfg.senses[0].transports.push(TransportBinding {
+        transport: "imessage".into(),
+        trust_ceiling: Trust::Family,
+    });
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+    let host = ouro_sense_host::host::Host::new(ouro_sense_host::host::HostParts {
+        config: cfg,
+        store: store.clone(),
+        friends: Arc::new(BundleFriends::new(dir.path())),
+        runner,
+        clock: Arc::new(ouro_core::exec::SystemClock),
+        telemetry: sink.clone(),
+    });
+    let rig = Rig {
+        dir,
+        host,
+        store,
+        sink,
+    };
+    let book = Arc::new(Book {
+        read: Box::new(|_| Ok(vec![card("Kit", &[PHONE, EMAIL])])),
+        asked: Mutex::default(),
+        linked: Mutex::default(),
+        fail_link: Mutex::default(),
+    });
+    rig.host.set_contacts(book.clone(), T);
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&in_group(OTHER, "create-kit")).unwrap();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    wait_for("the new record's email to be saved", || {
+        *book.linked.lock().unwrap() == [("kit".to_string(), EMAIL.to_string())]
+    });
+    assert_eq!(book.asked.lock().unwrap().len(), 1);
+    client.shutdown();
 }
 
 #[test]
