@@ -1,0 +1,1 @@
+Phone calls now carry their own context. When the phone line doesn't confirm who's calling, your agent treats the call as a new conversation, doesn't greet the caller as someone it knows, and asks them to text for anything personal. Calls your agent places work as before.

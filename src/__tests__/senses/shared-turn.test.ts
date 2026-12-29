@@ -1828,6 +1828,21 @@ describe("runSenseTurn", () => {
     })
   })
 
+  it("runs the turn with the person the sense settled on, looking nobody up", async () => {
+    const caps = { ...makeMcpCapabilities(), channel: "voice" } as ChannelCapabilities
+    mockGetChannelCapabilities.mockReturnValueOnce(caps)
+    const person = { ...makeFriend(), id: "voice-caller-CA1", trustLevel: "stranger" } as ReturnType<typeof makeFriend>
+    const { FriendResolver } = await import("@ouro.bot/friends")
+    vi.mocked(FriendResolver).mockClear()
+    const { runSenseTurn } = await import("../../senses/shared-turn")
+    await runSenseTurn({
+      agentName: "test-agent", channel: "voice", sessionKey: "call", friendId: person.id, person, userMessage: "hello",
+    })
+    expect(FriendResolver).not.toHaveBeenCalled()
+    const input = mockHandleInboundTurn.mock.calls.at(-1)![0]
+    await expect(input.friendResolver.resolve()).resolves.toEqual({ friend: person, channel: caps })
+  })
+
   it("uses explicit A2A identity without a tenant id", async () => {
     const caps = { ...makeMcpCapabilities(), channel: "a2a", senseType: "open" } as ChannelCapabilities
     mockGetChannelCapabilities.mockReturnValueOnce(caps)

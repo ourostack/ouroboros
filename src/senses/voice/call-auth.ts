@@ -299,4 +299,9 @@ export class RecentIds {
     }
     return true
   }
+
+  has(id: string): boolean {
+    const expiresAtMs = this.seen.get(id)
+    return expiresAtMs !== undefined && (this.options.now ?? Date.now)() <= expiresAtMs
+  }
 }
