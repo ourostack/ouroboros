@@ -402,6 +402,7 @@ describe("ouro CLI parsing", () => {
       kind: "auth.run",
     })
     expect(() => parseOuroCommand(["auth", "--agent", "slugger", "--provider", "not-real"])).toThrow("Unknown provider not-real")
+    expect(() => parseOuroCommand(["auth", "--provider", "not-real"])).toThrow("openai-compatible-gemini")
     expect(() => parseOuroCommand(["auth", "nosuch"])).toThrow("Unknown argument `nosuch`")
     expect(() => parseOuroCommand(["auth", "--agent", "slugger", "nosuch"])).toThrow("ouro auth --help")
     expect(() => parseOuroCommand(["auth", "verify", "nosuch"])).toThrow("Unknown argument `nosuch`")
