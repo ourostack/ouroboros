@@ -107,6 +107,10 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
             scan.errors.push(format!("job watch `{}`: {e}", rec.id));
         }
     }
+    if !daemon.is_paused() {
+        let quiet = daemon.bundle().agent.scheduler.detached_turn_idle_minutes;
+        super::hand_off::scan(arc, now_ms, quiet.saturating_mul(60_000), &mut scan)?;
+    }
     Ok(scan)
 }
 
@@ -584,7 +588,7 @@ fn running_turns() -> MutexGuard<'static, HashMap<(PathBuf, String), u64>> {
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn turn_key(arc: &ArcStore, session: &str) -> (PathBuf, String) {
+pub(super) fn turn_key(arc: &ArcStore, session: &str) -> (PathBuf, String) {
     let db = std::fs::canonicalize(arc.path()).unwrap_or_else(|_| arc.path().to_path_buf());
     (db, session.to_string())
 }
@@ -841,7 +845,8 @@ pub(crate) fn live_on_board(
         return false;
     }
     let Some(m) = watch else {
-        return task.status != TASK_WATCHING;
+        // A handed-off job watches while it waits for an answer or for a coding tool.
+        return task.status != TASK_WATCHING || super::hand_off::is_of_one(&task.id);
     };
     if let Some(wake) = &m.wake {
         return wake.reason != "expired";

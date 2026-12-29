@@ -42,7 +42,7 @@ fn write_file(root: &Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
+pub(crate) fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
     let root = dir.join(format!("{name}.ouro"));
     let mut cfg = json!({
         "name": name,
@@ -76,7 +76,7 @@ fn write_pulse_habit(root: &Path) {
     );
 }
 
-fn ms(iso: &str) -> u64 {
+pub(crate) fn ms(iso: &str) -> u64 {
     parse_iso8601_utc_ms(iso).unwrap()
 }
 
@@ -87,17 +87,19 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-type Reply = Result<Vec<ModelEvent>, ModelError>;
-type Script = Box<dyn Fn(usize, &ModelRequest) -> Reply + Send + Sync>;
+pub(crate) type Reply = Result<Vec<ModelEvent>, ModelError>;
+pub(crate) type Script = Box<dyn Fn(usize, &ModelRequest) -> Reply + Send + Sync>;
 
 /// Answers its `n`th request with `script(n, request)` and keeps every request it is sent.
-struct ScriptedModel {
+pub(crate) struct ScriptedModel {
     script: Script,
     requests: Mutex<Vec<ModelRequest>>,
 }
 
 impl ScriptedModel {
-    fn new(script: impl Fn(usize, &ModelRequest) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+    pub(crate) fn new(
+        script: impl Fn(usize, &ModelRequest) -> Reply + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             script: Box::new(script),
             requests: Mutex::new(Vec::new()),
@@ -108,7 +110,7 @@ impl ScriptedModel {
         Self::new(move |_, _| Ok(say(text)))
     }
 
-    fn requests(&self) -> Vec<ModelRequest> {
+    pub(crate) fn requests(&self) -> Vec<ModelRequest> {
         self.requests.lock().unwrap().clone()
     }
 
@@ -121,7 +123,7 @@ impl ScriptedModel {
     }
 
     /// The newest user message of each request.
-    fn prompts(&self) -> Vec<String> {
+    pub(crate) fn prompts(&self) -> Vec<String> {
         self.requests()
             .iter()
             .map(|r| {
@@ -160,7 +162,7 @@ fn usage() -> ModelEvent {
     })
 }
 
-fn say(text: &str) -> Vec<ModelEvent> {
+pub(crate) fn say(text: &str) -> Vec<ModelEvent> {
     vec![
         ModelEvent::TextDelta(text.into()),
         usage(),
@@ -168,7 +170,7 @@ fn say(text: &str) -> Vec<ModelEvent> {
     ]
 }
 
-fn call(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
+pub(crate) fn call(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
     vec![
         ModelEvent::Block(ContentBlock::ToolUse {
             id: id.into(),
@@ -275,14 +277,14 @@ impl SenseHandler for CaptureHandler {
 }
 
 /// An in-process `teams` sense attached to a daemon, keeping what it is asked to send.
-struct TeamsSense {
+pub(crate) struct TeamsSense {
     host: Host,
     client: SenseClient,
     handler: Arc<CaptureHandler>,
 }
 
 impl TeamsSense {
-    fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
+    pub(crate) fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
         let host = build_sense_host(
             Arc::clone(daemon),
             Arc::new(SyntheticModel),
@@ -307,11 +309,11 @@ impl TeamsSense {
         }
     }
 
-    fn sent(&self) -> Vec<OutboundParams> {
+    pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
     }
 
-    fn close(self, daemon: &Daemon) {
+    pub(crate) fn close(self, daemon: &Daemon) {
         daemon.detach_sense_host();
         self.client.shutdown();
         self.host.shutdown();

@@ -1080,14 +1080,15 @@ fn a_hand_off_the_turn_never_read_is_said_only_by_the_same_message() {
 /// but before the worker can settle the lost receipt. Let reconnect recovery run first.
 #[derive(Default)]
 struct LostReceipt {
-    sender: OnceLock<std::thread::ThreadId>,
+    sending: OnceLock<()>,
     settlement: Hold,
     time: ManualClock,
 }
 
 impl Clock for LostReceipt {
     fn now_ms(&self) -> u64 {
-        if self.sender.get() == Some(&std::thread::current().id()) {
+        // The chat's worker sends what its turns leave to the host.
+        if self.sending.get().is_some() && std::thread::current().name() == Some("ouro-chat") {
             self.settlement.arrive_and_wait();
         }
         self.time.now_ms()
@@ -1111,16 +1112,10 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
                     time: ManualClock::new(SystemClock.now_ms()),
                     ..LostReceipt::default()
                 });
-                let worker = Arc::new(OnceLock::new());
-                let turn = worker.clone();
-                let then: Then = Box::new(move |_, _| {
-                    turn.set(std::thread::current().id()).unwrap();
-                    TurnReply::Silent
-                });
-                let chat = Chat::on(clock.clone(), true, then);
+                let chat = Chat::on(clock.clone(), true, Box::new(|_, _| TurnReply::Silent));
                 let rig = chat.rig.clone();
                 *chat.rec.during.lock().unwrap() = Some(Box::new(move || {
-                    clock.sender.set(*worker.get().unwrap()).unwrap();
+                    clock.sending.set(()).unwrap();
                     let again = connect(&rig.host, "chat", "tok-chat", text_caps());
                     assert!(again.0.wait_connected(T));
                     // The handshake alone doesn't mean the old link has closed.

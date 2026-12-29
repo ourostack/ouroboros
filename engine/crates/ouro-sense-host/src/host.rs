@@ -27,8 +27,8 @@ use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, TurnReply, TurnRequest,
-    TurnRunner, is_already_claimed_approval_reply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
+    TurnRequest, TurnRunner, is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
@@ -81,6 +81,9 @@ pub use owed::{
 #[path = "side.rs"]
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
+
+#[path = "watch.rs"]
+mod watch;
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -216,6 +219,9 @@ fn spoken(mime: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The thread that runs one chat's turns, one after the other.
+const CHAT_WORKER: &str = "ouro-chat";
 
 /// The `transport_meta` key a burst's opening message keeps the id of its newest one under.
 const NEWEST_META: &str = "newest_message_id";
@@ -376,6 +382,12 @@ struct Turn {
     tell: Option<Sender<Told>>,
     /// A normal omission is grouped only after this job has finished judging it.
     left_out: Option<LeftOut>,
+    /// It died, and its next attempt runs as soon as it is over (see [`Conv::go_on`]).
+    goes_on: bool,
+    /// It carries on one that died, and its model loop hasn't started yet.
+    carries_on: bool,
+    /// Someone talked over it while no model loop ran. Only a turn that carries on heeds it.
+    talked_over: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -437,6 +449,9 @@ impl Turn {
             absorbed: Vec::new(),
             written_through: 0,
             spoken_through: 0,
+            goes_on: false,
+            carries_on: false,
+            talked_over: false,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -570,6 +585,12 @@ impl Conv {
     /// in what arrived while it was starting. Returns how many joined.
     fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
         self.turn.session_id = session_id.to_string();
+        let talked_over = std::mem::take(&mut self.turn.talked_over);
+        if std::mem::take(&mut self.turn.carries_on) && talked_over {
+            // With no mailbox, what waits runs next as its own turns.
+            token.cancel();
+            return 0;
+        }
         self.turn.mailbox = Some(Mailbox {
             token,
             steers: Vec::new(),
@@ -618,10 +639,30 @@ impl Conv {
         }
     }
 
+    /// Puts the turn, which died, back at the front of the queue with all it took in behind it,
+    /// so that it goes on before anything newer and reads the waiting messages as it does.
+    fn go_on(&mut self) {
+        let own = Some(self.turn.key.clone());
+        // As after a restart, it gathers again what its saved steps hold, so as not to read that
+        // twice.
+        for job in self.turn.absorbed.iter_mut().filter(|job| job.saved) {
+            job.burst = own.clone();
+        }
+        self.give_back(|_, _| false);
+        let mut again = self.turn.opening.clone();
+        again.burst = own;
+        self.queue.push_front(again);
+    }
+
     /// Cancels the running turn and closes its mailbox, so it can neither take more guidance
-    /// nor deliver what is queued. `None` when no model loop is running to cancel.
+    /// nor deliver what is queued. One that died is cancelled as it carries on. `None` when there
+    /// is nothing to cancel.
     fn barge(&mut self) -> Option<Unseen> {
-        self.turn.open_mailbox()?.token.cancel();
+        let Some(mailbox) = self.turn.open_mailbox() else {
+            self.turn.talked_over = true;
+            return (self.turn.goes_on || self.turn.carries_on).then(Unseen::default);
+        };
+        mailbox.token.cancel();
         Some(self.close())
     }
 
@@ -2468,7 +2509,10 @@ impl Host {
             }
             return;
         };
-        std::thread::spawn(move || host.drain(&ck, job));
+        let worker = std::thread::Builder::new().name(CHAT_WORKER.into());
+        worker
+            .spawn(move || host.drain(&ck, job))
+            .unwrap_or_else(|why| std::panic::resume_unwind(Box::new(why)));
     }
 
     /// One worker per conversation: FIFO, so a conversation never has two turns in flight.
@@ -2497,7 +2541,9 @@ impl Host {
             for steer in absorbed {
                 self.release(&steer.key);
             }
-            if !job.is_handed() {
+            // `finish_turn` lets go of a handed message. A turn that died goes on under the same
+            // key, still at work.
+            if !job.is_handed() && following.as_ref().is_none_or(|job| job.key != key) {
                 self.release(&key);
             }
             next = following;
@@ -2640,6 +2686,11 @@ impl Host {
             };
             // Closed already unless the turn's runner panicked.
             let unseen = conv.close();
+            let goes_on = conv.turn.goes_on;
+            let talked_over = conv.turn.talked_over;
+            if goes_on {
+                conv.go_on();
+            }
             // Keep omitted hand-offs active until the wake is durable, so reconnect can't
             // reclaim them. Even a final hand-off that was said or deferred ends the batch.
             if let Some(line) = conv.turn.left_out.take() {
@@ -2653,7 +2704,7 @@ impl Host {
                 } else {
                     conv.left_out.push(line);
                 }
-            } else if conv.turn.opening.is_handed() {
+            } else if conv.turn.opening.is_handed() && !goes_on {
                 release = Some(conv.turn.key.clone());
             }
             if !conv.queue.front().is_some_and(Job::is_handed) {
@@ -2670,7 +2721,11 @@ impl Host {
             };
             conv.unheard.retain(still);
             match &following {
-                Some(job) => conv.turn = Turn::new(job, ck, now),
+                Some(job) => {
+                    conv.turn = Turn::new(job, ck, now);
+                    conv.turn.carries_on = goes_on;
+                    conv.turn.talked_over = goes_on && talked_over;
+                }
                 None => {
                     convs.remove(ck);
                 }
@@ -2821,6 +2876,7 @@ impl Host {
             recovery_failed: false,
             refusal_settled: false,
             wrote: false,
+            stalled: false,
             preface: None,
         };
         let store = &self.inner.store;
@@ -3159,7 +3215,8 @@ impl Host {
         if direct {
             self.typing(link, &job.params, TypingState::Start);
         }
-        let reply = self.renewing(
+        let key = job.key.clone();
+        let ran = self.renewing(
             self.typing_renewal(),
             || {
                 // Keep the lock through the notification so a renewal cannot follow a stop.
@@ -3169,28 +3226,38 @@ impl Host {
                 }
             },
             || {
-                self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
-                    // Once a barge-in cancels the turn, nothing more of it is shown.
-                    if !cancel.is_cancelled() {
-                        self.on_delta(ctx, &mut stream, d, (!direct).then_some(&typing));
-                    }
-                })
+                self.watched(
+                    &cancel,
+                    move |runner, show| runner.run_inbound(&req, &key, show),
+                    |d| {
+                        // Once a barge-in cancels the turn, nothing more of it is shown.
+                        if !cancel.is_cancelled() {
+                            self.on_delta(ctx, &mut stream, d, (!direct).then_some(&typing));
+                        }
+                    },
+                )
             },
         );
+        let died = ran.as_ref().err().copied();
+        ctx.stalled = died.is_some();
+        let reply = ran.unwrap_or_else(stood_still);
         self.close_mailbox(ck, &reply, &cancel, None);
+        let barged_in = cancel.is_cancelled();
+        if let Some(still) = died {
+            self.leave_behind(&job.key, ctx.attempt, session_id, &cancel, still);
+        }
         self.note_writing(job, false, false);
         if *lock(&typing) {
             self.typing(link, &job.params, TypingState::Stop);
         }
-        let reply = if cancel.is_cancelled()
-            && !matches!(reply, TurnReply::Refused { .. } | TurnReply::Deferred)
-        {
-            // A barge-in retracts the unfinished speech; rest keeps any visible progress.
-            stream.buffer.clear();
-            TurnReply::Silent
-        } else {
-            reply
-        };
+        let reply =
+            if barged_in && !matches!(reply, TurnReply::Refused { .. } | TurnReply::Deferred) {
+                // A barge-in retracts the unfinished speech; rest keeps any visible progress.
+                stream.buffer.clear();
+                TurnReply::Silent
+            } else {
+                reply
+            };
         self.finish_reply(ctx, ck, reply, Some(stream))
     }
 
@@ -3616,7 +3683,9 @@ impl Host {
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
         if matches!(status, Some(Ok(TurnStatus::Pending))) {
-            self.book_replay(ctx.job, ctx.attempt);
+            if !(ctx.stalled && self.goes_on_at_once(ctx.job)) {
+                self.book_replay(ctx.job, ctx.attempt);
+            }
             // A turn says it failed once: a replay that fails again stays quiet.
             if self.told_earlier(&ctx.job.key, ctx.attempt) {
                 return finished;
@@ -4079,6 +4148,18 @@ impl Host {
         })
     }
 
+    /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
+    /// recover first. Says whether it does, which it can't while an answer it sent is in doubt.
+    fn goes_on_at_once(&self, job: &Job) -> bool {
+        if self.has_unresolved_approval_outbound(&job.key) || self.answered(&job.key) {
+            return false;
+        }
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let mut convs = lock(&self.inner.convs);
+        let conv = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key);
+        conv.map(|conv| conv.turn.goes_on = true).is_some()
+    }
+
     /// Books the turn to be replayed once the wait after this attempt is over.
     fn book_replay(&self, job: &Job, attempt: u32) {
         let Some(wait_ms) = self.inner.config.outage_replay.wait_after(attempt) else {
@@ -4325,19 +4406,31 @@ impl Host {
                 .map_err(|e| e.to_string())
         });
         self.open_mailbox(ck, &approved.session_id, &cancel);
-        let resumed = self.inner.runner.resume_with_disposition(
-            &approved.session_id,
-            &ApprovalDecision {
-                checkpoint_id: approved.checkpoint_id.clone(),
-                digest: approved.digest.clone(),
-                approved: approved.approved,
-                actor_trust: approved.actor_trust,
-                sender: Some(ctx.sender.clone()),
-                group: self.group_of(ctx.job),
-                reply_to: self.reply_to(ctx.job, &approved.session_id),
-            },
+        let decision = ApprovalDecision {
+            checkpoint_id: approved.checkpoint_id.clone(),
+            digest: approved.digest.clone(),
+            approved: approved.approved,
+            actor_trust: approved.actor_trust,
+            sender: Some(ctx.sender.clone()),
+            group: self.group_of(ctx.job),
+            reply_to: self.reply_to(ctx.job, &approved.session_id),
+        };
+        let (session, token) = (approved.session_id.clone(), cancel.clone());
+        let ran = self.watched(
             &cancel,
+            move |runner, _| runner.resume_with_disposition(&session, &decision, &token),
+            |_| {},
         );
+        let died = ran.as_ref().err().copied();
+        ctx.stalled = died.is_some();
+        // Whether the answer was used up is read from the store below.
+        let resumed = ran.unwrap_or_else(|still| ResumeReply {
+            reply: stood_still(still),
+            disposition: None,
+            checkpoint_retired: false,
+            checkpoint_unknown: false,
+            checkpoint_already_claimed: false,
+        });
         if matches!(resumed.reply, TurnReply::RefusalUnconfirmed)
             || (!resumed.checkpoint_retired && matches!(resumed.reply, TurnReply::Refused { .. }))
         {
@@ -4363,6 +4456,20 @@ impl Host {
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
+        let cancel = match died {
+            None => cancel,
+            Some(still) => {
+                // What was cancelled is the attempt left behind. This one's reply goes by
+                // whether the person had stopped it.
+                let left = CancelToken::new();
+                if cancel.is_cancelled() {
+                    left.cancel();
+                }
+                let session = &approved.session_id;
+                self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
+                left
+            }
+        };
         let reconcilable = resumed.is_reconcilable();
         // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
         // transaction so a concurrent retirement cannot be torn across two reads.
@@ -7466,6 +7573,18 @@ impl Host {
     }
 }
 
+/// How a turn that died after standing `still` ended.
+fn stood_still(still: Duration) -> TurnReply {
+    TurnReply::Failed {
+        retryable: true,
+        outage: false,
+        detail: format!(
+            "the turn stood still for {} seconds with no command, helper, model request or wait under way in it",
+            still.as_secs()
+        ),
+    }
+}
+
 /// A cancelled turn's reply is dropped: the person talked over it.
 fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
     if cancel.is_cancelled() && !matches!(reply, TurnReply::Refused { .. }) {
@@ -7497,6 +7616,8 @@ struct Ctx<'a> {
     recovery_failed: bool,
     /// Set when the turn answered with `send_message` ([`TurnReply::Sent`]).
     wrote: bool,
+    /// Whether its last run died ([`Host::watched`]).
+    stalled: bool,
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,

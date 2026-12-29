@@ -30,6 +30,7 @@ pub mod synthetic;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
+use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -65,9 +66,9 @@ use ouro_core::turn::{
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext,
-    ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
+    Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
+    ToolContext, ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
     estimate_tokens, offered_tools, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
@@ -100,7 +101,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 pub use control_api::{
     ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
@@ -176,6 +177,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Keep a note of where to look, not of how it works. \
     That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
+    Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
     When something is late, broken, stuck or getting out of hand, or you slipped up yourself, first change what should have noticed it, picked it up or got it right without you, before you list fixes or push it through by hand, or tell another agent to. \
@@ -849,6 +851,10 @@ impl ToolExecutor for LiveSkills {
         }
         let out = self.tools.execute_cancellable(call, ctx, cancel);
         self.with_plugins(&call.name, ctx, out)
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
     }
 }
 
@@ -4927,6 +4933,21 @@ impl Daemon {
         lock_for_session(&self.session_locks, &self.canonical_session(session))
     }
 
+    /// Takes `lock` if it is free and still `session`'s, or gives it a moment. A turn left behind
+    /// holds its lock for good ([`Self::leave_turn_behind`]), so nothing may block on one.
+    fn take_session<'l>(&self, lock: &'l Mutex<()>, session: &str) -> Option<MutexGuard<'l, ()>> {
+        let taken = match lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if taken.is_none() {
+            // 20 ms: this lane 12-28, ouroboros#3801, too short to notice in a chat; a guess.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        taken.filter(|_| std::ptr::eq(lock, Arc::as_ptr(&self.session_lock(session))))
+    }
+
     /// The canonical id of `session`. Listings once gave a hashed stand-in's file name as the
     /// id (`teams_x-1a2b3c4d` for `teams:x`). That name opens the same history, so it resolves
     /// here to the id its turns lock, record approvals and drain sends under.
@@ -4958,6 +4979,33 @@ impl Daemon {
             Ok(shared) => recorder.with_store(Arc::clone(&shared.arc)),
             Err(error) => recorder.with_store_error(error.to_string()),
         }
+    }
+
+    /// Shuts a turn that died out of `session`: nothing it may still save lands, and the next
+    /// turn doesn't wait for the lock it holds.
+    pub(crate) fn leave_turn_behind(&self, session: &str) {
+        let session = self.canonical_session(session);
+        // Saves only what is there: every save by the old turn expects the generation before it.
+        // It loses to a step the old turn saves meanwhile, which then counts as its last.
+        let shut_out = || {
+            let saved = self.load_history_with_generation(&session)?;
+            self.save_history_cas(&session, &saved.messages, saved.generation)
+        };
+        let shut = shut_out().or_else(|_| shut_out()).or_else(|_| shut_out());
+        if let Err(error) = shut {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "stalled_turn_not_shut_out",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", &*session)
+                .attr("error", error.to_string()),
+            );
+        }
+        let mut locks = (self.session_locks.lock()).unwrap_or_else(PoisonError::into_inner);
+        locks.remove(&*session);
     }
 
     /// Leaves what `turn` said and did for the next turn on `session`, as its save was refused.
@@ -6249,8 +6297,15 @@ impl Daemon {
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
         }
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let waits = cancel.alive_while(Alive::WaitingFor("the chat's other turn"));
+        let mut session_lock = self.session_lock(&req.session);
+        let _guard = loop {
+            if let Some(guard) = self.take_session(&session_lock, &req.session) {
+                break guard;
+            }
+            session_lock = self.session_lock(&req.session);
+        };
+        drop(waits);
         let key = req.inbound_key.clone().unwrap_or_else(|| {
             format!(
                 "sense:{}:{}",
@@ -6399,9 +6454,16 @@ impl Daemon {
         };
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
-        let session_lock = self.session_lock(&req.session);
-        let _guard =
-            held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut session_lock = self.session_lock(&req.session);
+        let _guard = match held {
+            Some(guard) => guard,
+            None => loop {
+                if let Some(guard) = self.take_session(&session_lock, &req.session) {
+                    break guard;
+                }
+                session_lock = self.session_lock(&req.session);
+            },
+        };
         // The turn it waited behind may have answered it, when it said the same.
         if arc.joined_turn(&key)?.is_some() {
             let end = self.turn_end(req)?;
@@ -6706,6 +6768,12 @@ impl Daemon {
             {
                 let Some(host) = self.sense_host() else {
                     return Ok(report(key, "in_progress", ""));
+                };
+                let _waits = match &mailbox {
+                    TurnMailbox::Caller(cancel) => {
+                        Some(cancel.alive_while(Alive::WaitingFor("word of what became of a text")))
+                    }
+                    TurnMailbox::Own { .. } => None,
                 };
                 if !host.wait_for_imessage_recovery(&send, &self.stopping)? {
                     return Ok(report(key, "in_progress", ""));
@@ -7095,6 +7163,7 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
+        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7115,6 +7184,7 @@ impl Daemon {
             let mut news = waiting(history)?;
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
+            news.extend(handed_off.news(history));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
             Ok(news)
@@ -7128,6 +7198,10 @@ impl Daemon {
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        // Another attempt has this turn now, and settles whatever is left of it.
+        if cancel.is_abandoned() {
+            return Ok(report(key, "cancelled", ""));
+        }
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
@@ -7135,6 +7209,7 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -7494,6 +7569,13 @@ impl Daemon {
         if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
         }
+        // Until it has the model and the chat to itself.
+        let on_hold = match &mailbox {
+            TurnMailbox::Caller(cancel) => {
+                Some(cancel.alive_while(Alive::WaitingFor("its model and its chat")))
+            }
+            TurnMailbox::Own { .. } => None,
+        };
         // Before the answer is used up: the tool it allows runs only when the turn can go on. A
         // turn its caller already stopped only records the answer, and asks no model.
         let already_stopped =
@@ -7519,8 +7601,14 @@ impl Daemon {
             Ok(shared) => shared,
             Err(err) => return early_err(err),
         };
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut session_lock = self.session_lock(&req.session);
+        let _guard = loop {
+            if let Some(guard) = self.take_session(&session_lock, &req.session) {
+                break guard;
+            }
+            session_lock = self.session_lock(&req.session);
+        };
+        drop(on_hold);
         let loaded = match self.load_history_with_generation(&req.session) {
             Ok(loaded) => loaded,
             Err(err) => return early_err(err),
@@ -7713,6 +7801,7 @@ impl Daemon {
             }
         };
         let desk = Desk::seen_by(&view, self.clock.now_ms());
+        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7737,6 +7826,7 @@ impl Daemon {
                     .into_iter()
                     .flatten(),
             );
+            news.extend(handed_off.news(history));
             Ok(news)
         };
         let answering = self
@@ -7808,6 +7898,7 @@ impl Daemon {
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
+        handed_off.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

@@ -3990,7 +3990,7 @@ mod tests {
             token.beat();
         }
         // A call that may say nothing for an hour is not stopped at 15 minutes.
-        let hour = token.within(Duration::from_secs(3600));
+        let hour = token.within(Duration::from_secs(3600), ouro_core::Alive::Command);
         pass_minutes(&clock, &server, 50);
         assert!(!token.is_cancelled());
         token.beat();

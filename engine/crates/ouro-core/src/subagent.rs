@@ -2,7 +2,7 @@
 //! terminal result for every child, so none can look like it is running forever.
 
 use crate::exec::{
-    CancelToken, Clock, ModelExecutor, Rng, SpawnError, SubagentHandle, SubagentResult,
+    Alive, CancelToken, Clock, ModelExecutor, Rng, SpawnError, SubagentHandle, SubagentResult,
     SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext,
     ToolExecutor, ToolOutcome, Trust, Usage, offered_tools,
 };
@@ -63,6 +63,13 @@ impl ToolExecutor for NarrowedTools {
             ));
         }
         self.inner.execute_cancellable(call, ctx, cancel)
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        if !self.allowed.iter().any(|allowed| allowed == tool) {
+            return None;
+        }
+        self.inner.why_missing(tool)
     }
 }
 
@@ -479,7 +486,7 @@ impl SubagentTools {
             .unwrap_or(DEFAULT_SUBAGENT_WAIT_MS)
             .clamp(1, MAX_SUBAGENT_WAIT_MS);
         let limit = Duration::from_millis(wait_ms);
-        let _within = cancel.within(limit);
+        let _within = cancel.within(limit, Alive::Helper);
         let deadline = Instant::now() + limit;
         let mut beats = 0;
         loop {
@@ -570,6 +577,10 @@ impl ToolExecutor for SubagentTools {
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.inner.why_missing(tool)
     }
 
     fn execute_cancellable(

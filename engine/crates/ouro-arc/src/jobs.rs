@@ -307,7 +307,11 @@ impl ArcStore {
 /// Kind of the generic records that hold job monitors, each kept under the id of the scheduled
 /// task it wakes.
 pub const KIND_JOB_MONITORS: &str = "job_monitors";
-/// Status of a scheduled task that waits for its job monitor to fire. Only `active` tasks are
+/// Kind of the generic records that hold the jobs handed off with `hand_off`, each kept under the id
+/// of the scheduled task that runs it.
+pub const KIND_HAND_OFFS: &str = "hand_offs";
+/// Status of a scheduled task that waits for its job monitor to fire, or of a handed-off job that
+/// waits to be started or answered. Only `active` tasks are
 /// claimed, so a daemon that doesn't know monitors leaves it alone.
 pub const TASK_WATCHING: &str = "watching";
 /// A watch held by request, including any wake already in the queue.
