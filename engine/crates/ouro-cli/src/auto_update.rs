@@ -1171,7 +1171,10 @@ impl Host for Mac {
                 *self.marked.borrow_mut() = marked;
                 Ok(None)
             }
-            updater::UpdateResult::Check(_) => Ok(None),
+            // Only a first install unpacks the release beside it, and this one is installed.
+            updater::UpdateResult::Check(_) | updater::UpdateResult::InstalledUnpacked(_) => {
+                Ok(None)
+            }
         }
     }
 
