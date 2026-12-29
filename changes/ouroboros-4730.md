@@ -1,0 +1,1 @@
+- Bundle sync no longer loses a file that is saved at the moment it takes in the remote's version of it. The saved copy is kept in `state/bundle-sync-kept` and `ouro-v2 doctor` says so. Before, that worked only for a file edited in place, and the daemon saves by renaming a new file over the old one.
