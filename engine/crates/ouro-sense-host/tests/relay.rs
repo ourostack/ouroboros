@@ -262,6 +262,7 @@ impl Chat {
             hold: self.hold,
             asked,
             runner,
+            wrote: self.wrote,
         }
     }
 
