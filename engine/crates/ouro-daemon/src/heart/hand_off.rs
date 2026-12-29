@@ -15,7 +15,7 @@ use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_WATCHING,
 };
-use ouro_core::redact::SecretRedactor;
+use ouro_core::redact::{SecretRedactor, hide_link_keys};
 use ouro_core::{
     ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
@@ -767,7 +767,9 @@ fn step(
                 let wrote = last_text(&saved_history(arc, &session));
                 let wrote = match wrote.trim() {
                     "" => String::new(),
-                    wrote => format!(" The last thing it wrote:\n{wrote}"),
+                    // It wrote this for itself. What it asks or ends with is for the chat, links and
+                    // all.
+                    wrote => format!(" The last thing it wrote:\n{}", hide_link_keys(wrote)),
                 };
                 job.tell(
                     Kind::Quiet,

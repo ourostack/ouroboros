@@ -555,11 +555,13 @@ const PEER_BOARDS_SQL: &str = "SELECT json_extract(payload, '$.params.sender_ext
          WHERE heard.transport = 'a2a'
            AND json_extract(heard.payload, '$.params.sender_external_id')
              = json_extract(inbound_journal.payload, '$.params.sender_external_id')
-           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1)
+           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1
+           AND json_type(heard.payload, '$.params.transport_meta.relay') IS NULL)
     FROM inbound_journal
     WHERE transport = 'a2a'
       AND json_type(payload, '$.params.transport_meta.board') = 'object'
       AND json_extract(payload, '$.params.transport_meta.peer') = 1
+      AND json_type(payload, '$.params.transport_meta.relay') IS NULL
       AND peer IS NOT NULL
     GROUP BY peer";
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
@@ -611,5 +613,27 @@ mod tests {
             })
             .unwrap();
         assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_line_handed_to_a_peers_chat_is_not_its_last_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let board = serde_json::json!({"peer": true, "board": {"n": 1}});
+        let relay = serde_json::json!({"from": "cli", "trust": "family"});
+        let handed = serde_json::json!({"peer": true, "board": {"n": 2}, "relay": relay});
+        for (key, at_ms, meta) in [("a2a:p:1", 1_000, board), ("a2a:p:2", 9_000, handed)] {
+            let payload = serde_json::json!({"params": {"transport": "a2a",
+                "conversation_id": "p", "sender_external_id": "p", "transport_meta": meta}});
+            let event = crate::InboundEvent {
+                idempotency_key: key,
+                transport: "a2a",
+                payload: &payload,
+            };
+            store.record_inbound(&event, at_ms).unwrap();
+        }
+        let boards = store.peer_boards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!((boards[0].at_ms, boards[0].heard_ms), (1_000, 1_000));
     }
 }

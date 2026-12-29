@@ -16,6 +16,8 @@ use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
+/// Made up: it opens nothing.
+const LINK: &str = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
 
 struct World {
     teams: Option<TeamsSense>,
@@ -294,6 +296,67 @@ fn one_that_goes_quiet_wakes_it() {
     let quiet = "no step finished for 16 minutes";
     assert!(sent.iter().any(|t| t.contains(quiet)), "{sent:#?}");
     assert!(sent.iter().any(|t| t.contains("Here at last.")));
+}
+
+#[test]
+fn a_jobs_question_shows_other_sessions_no_links_key() {
+    let ask = format!("May I send Sam {LINK}?");
+    let asks = ask.clone();
+    let w = world(model(move |_, request| {
+        Ok(if has_result(request) {
+            say("Waiting.")
+        } else {
+            call("ask", "hand_off", json!({"ask": asks}))
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert!(w.sent()[0].contains(&ask), "{:#?}", w.sent());
+    let (own, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
+    assert!(own.contains(&ask), "{own}");
+    // Another session reads the list as the asker of a job nobody in it made.
+    let mut task = w.arc().get_scheduled_task(&id).unwrap().unwrap().body;
+    task.created_by_session = Some("cli:other".into());
+    let body = serde_json::to_value(&task).unwrap();
+    let arc = w.arc();
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &id, &body)
+        .unwrap();
+    let (other, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
+    let listed: Value = serde_json::from_str(&other).unwrap();
+    let tasks = listed["scheduled_tasks"].as_array().unwrap();
+    let job = tasks.iter().find(|t| t["id"] == json!(id)).unwrap();
+    let shown = "May I send Sam https://plans.example/s/[REDACTED:link-key]?";
+    assert_eq!(job["asks"], shown, "{other}");
+    assert!(listed["hidden"].is_string(), "{other}");
+}
+
+#[test]
+fn a_quiet_jobs_own_notes_show_no_links_key_and_its_result_does() {
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let w = world(model(move |_, request| {
+        if !has_result(request) {
+            let mut step = call("look", "list_scheduled_tasks", json!({}));
+            let note = say(&format!("Found {LINK} so far.")).remove(0);
+            step.insert(0, note);
+            return Ok(step);
+        }
+        let (daemon, clock) = seen.get().unwrap();
+        for minutes in [1, 16] {
+            clock.advance(minutes * MINUTE);
+            scan(daemon, clock.now_ms());
+        }
+        Ok(say(&format!("The plan: {LINK}")))
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    let quiet = sent.iter().find(|t| t.contains("gone quiet")).unwrap();
+    let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
+    assert!(quiet.contains(shown) && !quiet.contains(LINK), "{quiet}");
+    let result = format!("The plan: {LINK}");
+    assert!(sent.iter().any(|t| t.contains(&result)), "{sent:#?}");
 }
 
 #[test]

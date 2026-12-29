@@ -221,6 +221,7 @@ impl ScheduleTools {
         let brief = |text: &str| self.brief(text, own);
         let (title, prompt) = (brief(&task.title), brief(&task.prompt));
         let last = self.store.latest_habit_receipt(&task.id).ok().flatten();
+        let asks = hand_off::of(&self.store, &task.id).and_then(|job| job.question);
         said(json!({
             "id": task.id,
             "prompt": (prompt != title).then_some(prompt),
@@ -234,7 +235,7 @@ impl ScheduleTools {
             "target_sense": task.target_sense,
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
-            "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+            "asks": asks.map(|asked| if own { asked } else { hide_link_keys(&asked) }),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -1180,7 +1181,8 @@ impl ScheduleTools {
             "summary": outcome.summary,
             "receipt": outcome.receipt,
         });
-        Ok(self.scrub(&payload))
+        // The habit ran in a session of its own.
+        Ok(hide_link_keys(&self.scrub(&payload)))
     }
 }
 
