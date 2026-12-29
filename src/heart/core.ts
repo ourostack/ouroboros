@@ -11,7 +11,7 @@ import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, approvalPolicyForToolName, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
-import { shellCommandOnlyReads } from "../repertoire/guardrails";
+import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
@@ -4043,9 +4043,9 @@ async function runCountedTurn(
           const changesState = toolRiskProfile?.mutates !== "none" || (dispatchedDefinition?.ax !== undefined && dispatchedDefinition.ax.effect !== "read")
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
           // Only the profile counts here: a mail read's card says "write" because the read is logged, and it is still a lookup.
-          // Every shell command has a changing profile; one that plainly only reads is a lookup too.
-          const bringsChange = toolRiskProfile?.mutates !== "none" && !(tc.name === "shell" && shellCommandOnlyReads(String(args.command)))
-          if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange, answerSaysItFailed(tc.name, toolResult))) lastProgressIteration = providerIterations
+          // Every shell command and most MCP tools have a changing profile; one that says or shows it only looks is a lookup too.
+          const bringsChange = toolRiskProfile?.mutates !== "none" && !dispatchedDefinition?.looksUp && !(tc.name === "shell" && shellCommandLooksUp(String(args.command)))
+          if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange, answerSaysItFailed(tc.name, toolResult), toolResult)) lastProgressIteration = providerIterations
           // A refused report comes back as text with an error code; only one that was filed or saved ends the tries.
           if (success && stepReportIteration !== null && tc.name === "report_failure" && !FAILURE_CODE.test(toolResult)) wrapUpReportTries = WRAP_UP_REPORT_TRIES
           const modelResult = withBudgetNote(invoked === false ? neverRan(fittedResult) : fittedResult, isLastCall(tc), candidateToolNames)

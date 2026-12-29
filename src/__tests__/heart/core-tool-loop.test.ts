@@ -2559,6 +2559,63 @@ describe("runAgent tool loop guard", () => {
       expect(step).toBeLessThan(most)
     })
 
+    const FAKE_NOW = (n: number) => new Date(Date.UTC(2027, 0, 1, 0, 0, n)).toISOString()
+    const agentTask = (n: number, said: string, reply: string) => JSON.stringify({
+      kind: "task", id: `task-${n}`, contextId: "ctx", status: { state: "TASK_STATE_COMPLETED", timestamp: FAKE_NOW(n) },
+      history: [
+        { role: "ROLE_USER", messageId: `ask-${n}`, parts: [{ kind: "text", text: said }] },
+        { role: "ROLE_AGENT", messageId: `reply-${n}`, parts: [{ kind: "text", text: reply }] },
+      ],
+    }, null, 2)
+    const LOOKUP_LIMIT = 70
+    const keepCalling = async (name: string, args: (n: number) => Record<string, string>, answer: (n: number, args: Record<string, string>) => string, most: number, extra: Record<string, unknown> = {}) => {
+      const { runAgent } = await import("../../heart/core")
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      let step = 0
+      mockCreate.mockImplementation((request: any) => (request.tools ?? []).length === 1 || step >= most ? settleCall("nothing new") : makeStream([makeChunk(undefined, [{ index: 0, id: `k${++step}`, function: { name, arguments: JSON.stringify(args(step)) } }])]))
+      let calls = 0
+      const execTool = vi.fn(async (_name: string, given: Record<string, string>) => answer(++calls, given))
+      const known = resolveToolDefinition(name)?.tool
+      await runAgent([{ role: "user", content: "go" }], makeCallbacks(), "cli", undefined, { ...(known ? { tools: [known] } : {}), execTool, toolContext: { signin: async () => undefined }, ...extra } as any)
+      return calls
+    }
+
+    it.each([
+      ["rewording a message to another agent that has nothing new to say", "a2a_send_message", (n: number) => ({ friend_id: "robin", message: `any news? (${n})` }), (n: number, args: Record<string, string>) => agentTask(n, args.message!, "still working on it"), 20],
+      ["rewording what it tells a coding session", "coding_send_input", (n: number) => ({ sessionId: "coding-1", input: `keep going ${n}` }), () => "input sent to coding-1", 20],
+      ["looking at the same checks behind a new comment", "shell", (n: number) => ({ command: `gh pr checks 12 # look ${n}` }), () => "build pending", 20],
+      ["looking at the same checks behind a new heading", "shell", (n: number) => ({ command: `echo "look ${n}"; gh pr checks 12 | tail -3` }), (n: number) => `look ${n}\nbuild pending`, LOOKUP_LIMIT],
+      ["looking for a run that isn't there", "shell", (n: number) => ({ command: `gh run list --branch b${n} --json name --jq '.[] | .name'` }), () => "", LOOKUP_LIMIT],
+      ["looking at the same terminals", "shepherd_overview", () => ({}), (n: number) => JSON.stringify({ host: "cmux", terminalCount: 1, sessions: [{ id: "surface:1", currentScreen: { at: FAKE_NOW(n), text: "idle", truncated: false } }] }), 20],
+    ] as const)("ends a turn that keeps %s", async (_what, name, args, answer, most) => {
+      const calls = await keepCalling(name, args, answer, 100)
+      expect(calls).toBeGreaterThan(1)
+      expect(calls).toBeLessThan(most)
+    })
+
+    it.each([
+      ["a plugin's tool that says it only reads", { server: "guests", source: "plugin", pluginId: "guests", tools: [{ name: "guest_lookup", annotations: { readOnlyHint: true } }] }, "mcp__guests__guest_lookup"],
+      ["the agent's own server's tool that doesn't say", { server: "guests", source: "builtin", tools: [{ name: "search_guests" }] }, "guests_search_guests"],
+    ] as const)("ends a turn that keeps searching for what isn't there through %s", async (_what, group, name) => {
+      const { makeMcpView, shutdownMcpFixtures } = await import("../repertoire/mcp-fixture")
+      const view = makeMcpView([{ ...group, tools: group.tools.map((tool) => ({ description: "Guests", inputSchema: { type: "object", properties: { query: { type: "string" } } }, ...tool })) } as any])
+      try {
+        const calls = await keepCalling(name, (n) => ({ query: `word ${n}` }), () => "no guests", 100, { mcpManager: view })
+        expect(calls).toBeGreaterThan(20)
+        expect(calls).toBeLessThan(LOOKUP_LIMIT)
+      } finally {
+        await shutdownMcpFixtures()
+      }
+    })
+
+    it.each([
+      ["an exchange with another agent that keeps answering something new", "a2a_send_message", (n: number) => ({ friend_id: "robin", message: `and table ${n}?` }), (n: number, args: Record<string, string>) => agentTask(n, args.message!, `table ${n} seats ${n + 2}`)],
+      ["real changes that all answer the same", "shell", (n: number) => ({ command: `gh issue close ${n}` }), () => "closed"],
+      ["checks that keep moving along", "shell", () => ({ command: "date; gh pr checks 12" }), (n: number) => `Fri Jan  1 00:00:${n} UTC 2027\n${n} of 90 passed`],
+    ] as const)("lets a turn run on through %s", async (_what, name, args, answer) => {
+      expect(await keepCalling(name, args, answer, 90)).toBe(90)
+    })
+
     it("delivers a sole settle at the budget boundary instead of treating it as exhausted", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
