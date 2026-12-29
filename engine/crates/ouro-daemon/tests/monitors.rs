@@ -1808,6 +1808,57 @@ fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
     }
 }
 
+#[test]
+fn cancelling_a_restarted_watch_keeps_what_an_earlier_run_printed_apart() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "echo A closed; while [ ! -f go ]; do sleep 0.1; done; echo B closed; sleep 60",
+        json!({"wake_on": "line", "match": "closed$", "max_wakes": 5}),
+    ) else {
+        return;
+    };
+    w.wait_output(&id, "A closed");
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    lose_job(&w, &id);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    // The repeat is in a wake still queued, and the news hasn't been read.
+    w.wait_output(&id, "A closed");
+    w.clock.advance(1_000);
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        [id.as_str()]
+    );
+    assert_eq!(w.record(&id).wake.unwrap().repeats, ["A closed"]);
+    w.touch("go");
+    w.wait_output(&id, "B closed");
+
+    let cancel = |trust| {
+        w.call_as(trust, "cancel_scheduled_task", json!({"id": id}))
+            .0
+    };
+    let withheld = cancel(Trust::Friend);
+    let said = withheld["unsent_lines"].as_str().unwrap();
+    assert!(said.starts_with("2 matched"), "{said}");
+    let (listed, _) = w.call_as(Trust::Friend, "list_scheduled_tasks", json!({"id": id}));
+    assert!(
+        listed["scheduled_tasks"][0]["watch"].is_object(),
+        "{listed}"
+    );
+    for shown in [withheld, listed] {
+        let shown = shown.to_string();
+        assert!(
+            !shown.contains("A closed\"") && !shown.contains("B closed\""),
+            "{shown}"
+        );
+    }
+    // Asked again, it gives the same.
+    for _ in 0..2 {
+        let answer = cancel(Trust::Own);
+        assert_eq!(answer["unsent_lines"], json!(["B closed"]), "{answer}");
+        assert_eq!(answer["unsent_repeats"], json!(["A closed"]), "{answer}");
+    }
+}
+
 /// "It failed again" is news. Only as many as earlier runs printed count as repeats.
 #[test]
 fn a_line_one_run_prints_twice_wakes_twice_before_and_after_a_relaunch() {
