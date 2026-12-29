@@ -476,6 +476,21 @@ describe("vault unlock local stores", () => {
     expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync })).toThrow("Blocked by the sandbox this command runs in")
   })
 
+  it("reports a timed-out keychain read or removal rather than treating the vault secret as missing", () => {
+    emitTestEvent("vault unlock keychain read timeout")
+    const spawnSync = vi.fn(() => ({
+      status: null, stdout: "", stderr: "",
+      error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }),
+    })) as VaultUnlockDeps["spawnSync"]
+    expect(() => clearVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
+      .toThrow("failed to clear vault unlock secret from macOS Keychain: the keychain did not respond")
+    expect(spawnSync).toHaveBeenCalledWith("security", expect.arrayContaining(["delete-generic-password"]), { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
+    expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
+      .toThrow("the keychain did not respond; it may be locked")
+    // Answer once, so the next test's keychain gets the long wait again.
+    readVaultUnlockSecret(config, { platform: "darwin", spawnSync: vi.fn((command: string) => ok(command === "osascript" ? "open" : "secret")) as VaultUnlockDeps["spawnSync"] })
+  })
+
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {
     emitTestEvent("vault unlock no agent repair guidance")
     const namelessConfig = { email: config.email, serverUrl: config.serverUrl }
@@ -515,7 +530,7 @@ describe("vault unlock local stores", () => {
     expect(storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: spawn as VaultUnlockDeps["spawnSync"] }))
       .toMatchObject({ kind: "macos-keychain" })
     // The secret goes in on standard input; a command line is readable by every process.
-    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/) })
+    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/), timeout: 30_000, killSignal: "SIGKILL" })
 
     const failedWrite = vi.fn(() => fail("access denied"))
     expect(() => storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: failedWrite as VaultUnlockDeps["spawnSync"] }))
@@ -1213,6 +1228,24 @@ describe("sealed-file vault unlock store", () => {
     expect(() => readVaultUnlockSecret(config, deps)).toThrow(/sealed on another machine \(or this machine's identity changed\)/)
     fs.writeFileSync(store.location, JSON.stringify({ schemaVersion: 1, source: "toString", iv: "", tag: "", ciphertext: "" }))
     expect(() => readVaultUnlockSecret(config, deps)).toThrow(/sealed on another machine \(or this machine's toString changed\)/)
+  })
+
+  it("answers from a sealed copy without asking for a locked keychain's password, and asks when the copy is no use", () => {
+    emitTestEvent("vault unlock sealed copy beside a locked keychain")
+    const homeDir = tempHome()
+    const identity = (value: string): VaultUnlockDeps["readMachineIdentity"] => (source) => (source === "io-platform-uuid" ? value : null)
+    storeVaultUnlockSecret(config, "sealed-unlock-material", { store: "sealed-file", homeDir, platform: "darwin", readMachineIdentity: identity("6F1C-UUID") })
+    const asked: string[] = []
+    const spawnSync = ((command: string) => {
+      asked.push(command)
+      return command === "osascript" ? ok("locked\n") : fail("security: User interaction is not allowed.")
+    }) as unknown as VaultUnlockDeps["spawnSync"]
+    const deps: VaultUnlockDeps = { homeDir, platform: "darwin", spawnSync }
+    expect(readVaultUnlockSecret(config, { ...deps, readMachineIdentity: identity("6F1C-UUID") })).toMatchObject({ secret: "sealed-unlock-material", store: { kind: "sealed-file" } })
+    expect(asked).toEqual(["osascript"])
+    asked.length = 0
+    expect(() => readVaultUnlockSecret(config, { ...deps, readMachineIdentity: identity("another") })).toThrow(/sealed on another machine/)
+    expect(asked).toEqual(["security"])
   })
 
   it("has nothing to read before a secret is sealed", () => {
