@@ -601,6 +601,102 @@ fn a_rejected_listing_does_not_trigger_a_completion_token_refresh() {
     assert_eq!(t.request_count(), 2, "one exchange and one listing");
 }
 
+#[derive(Default)]
+struct Attempts(std::sync::Mutex<Vec<ouro_core::ModelCall>>);
+
+impl ouro_core::ModelCallLog for Attempts {
+    fn now_ms(&self) -> u64 {
+        1
+    }
+    fn record(&self, call: ouro_core::ModelCall, ended_ms: Option<u64>) {
+        if ended_ms.is_some() {
+            self.0.lock().unwrap().push(call);
+        }
+    }
+    fn acted(&self) {}
+}
+
+#[test]
+fn interrupted_messages_keep_each_attempts_usage_when_the_reply_continues() {
+    let wire = Arc::new(FakeTransport::new());
+    wire.push(FakeResponse::sse(concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"first\",\"usage\":{\"input_tokens\":7}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"One \"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\" \"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: [DONE]\n\n"
+    ))).push(FakeResponse::sse(concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"second\",\"usage\":{\"input_tokens\":11}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"two\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: [DONE]\n\n"
+    )));
+    let provider = ouro_providers::AnthropicProvider::new(
+        ouro_providers::AnthropicConfig::new("synthetic"),
+        wire,
+    );
+    let clock = Arc::new(ManualClock::new(0));
+    let retry = RetryingExecutor::new(
+        Arc::new(provider),
+        RetryPolicy::default(),
+        clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::advancing(clock)),
+        Arc::new(NullSink),
+    );
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let reply = cancel
+        .call_model(&retry, &req("claude-test"), Some("test"))
+        .and_then(ouro_core::collect_response)
+        .unwrap();
+    assert_eq!(reply.text(), "One two");
+    let calls = attempts.0.lock().unwrap();
+    let counts: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            let usage = call.usage.unwrap();
+            (
+                call.response_id.as_deref(),
+                usage.input_tokens,
+                usage.output_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(counts, [(Some("first"), 7, 1), (Some("second"), 11, 2)]);
+}
+
+#[test]
+fn a_plain_json_refusal_still_reports_the_answering_model_and_usage() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::json(200, &json!({
+        "id":"response", "model":"served", "choices":[{"finish_reason":"content_filter"}],
+        "usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens":3}
+    })));
+    let provider = ouro_providers::OpenAiCompatibleProvider::new(
+        ouro_providers::OpenAiCompatConfig::openai("synthetic"),
+        t,
+    );
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let result = provider
+        .complete(&req("asked"), &cancel)
+        .and_then(ouro_core::collect_response);
+    assert!(matches!(result, Err(ModelError::Refused(_))));
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].response_id.as_deref(), Some("response"));
+    assert_eq!(calls[0].actual_model.as_deref(), Some("served"));
+    let usage = calls[0].usage.unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.output_tokens
+        ),
+        (20, 80, 3)
+    );
+}
+
 #[test]
 fn github_token_exchange_retries_once_on_401() {
     let t = Arc::new(FakeTransport::new());
@@ -629,8 +725,21 @@ fn github_token_exchange_retries_once_on_401() {
         t.clone(),
         clock,
     );
-    let ev = events(&p, &req("gpt-4.1"));
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let ev = p
+        .complete(&req("gpt-4.1"), &cancel)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     assert_eq!(text_of(&ev), "via chat");
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only the rejected and successful completions"
+    );
+    assert_ne!(calls[0].id, calls[1].id);
     assert_eq!(
         t.last_request().unwrap().header("authorization"),
         Some("Bearer tid=fresh")
@@ -945,10 +1054,18 @@ fn a_token_github_does_not_exchange_is_used_as_it_is() {
     t.push(FakeResponse::json(404, &json!({"message": "Not Found"})));
     let cfg = CopilotConfig::auto("github_pat_made_up");
     let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(1_000)));
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
     for _ in 0..2 {
-        p.web_search("made up", 3).unwrap();
+        p.web_search_in_turn("made up", 3, &cancel, "search")
+            .unwrap();
     }
     assert_eq!(t.requests().len(), 3, "one exchange, two searches");
+    assert_eq!(
+        attempts.0.lock().unwrap().len(),
+        2,
+        "only the searches count"
+    );
 
     // A 404 from the model call is still about the model.
     let t = Arc::new(FakeTransport::new());
@@ -1252,11 +1369,23 @@ fn web_search_moves_to_the_next_model_when_one_is_retired() {
         400,
         &json!({"error": {"code": "model_not_supported", "message": "The requested model is not supported"}}),
     ));
-    t.push(FakeResponse::json(
-        200,
-        &search_body("[{\"title\":\"T\",\"url\":\"https://t.example/\",\"snippet\":\"s\"}]"),
-    ));
-    let hits = p.web_search("q", 5).unwrap();
+    let mut answer =
+        search_body("[{\"title\":\"T\",\"url\":\"https://t.example/\",\"snippet\":\"s\"}]");
+    answer["model"] = json!("served");
+    answer["usage"] = json!({"input_tokens":100,"output_tokens":8});
+    t.push(FakeResponse::json(200, &answer));
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let hits = p.web_search_in_turn("q", 5, &cancel, "second").unwrap();
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].requested_model.as_deref(),
+        Some(calls[0].model.as_str())
+    );
+    assert_eq!(calls[2].account.as_deref(), Some("second"));
+    assert_eq!(calls[2].actual_model.as_deref(), Some("served"));
+    assert_eq!(calls[2].usage.unwrap().input_tokens, 100);
     assert_eq!(hits[0].url, "https://t.example/");
     let models: Vec<String> = t
         .requests()
@@ -1323,8 +1452,13 @@ fn web_search_re_exchanges_a_refused_github_token_once() {
         t.clone(),
         clock,
     );
-    let hits = p.web_search("q", 5).unwrap();
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let hits = p.web_search_in_turn("q", 5, &cancel, "search").unwrap();
     assert_eq!(hits.len(), 1);
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "the refused search and its retry");
+    assert_ne!(calls[0].id, calls[1].id);
     assert_eq!(
         t.last_request().unwrap().header("authorization"),
         Some("Bearer tid=fresh")

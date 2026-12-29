@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct LaneSampler {
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     model: String,
+    accounting: Option<Box<dyn Fn() -> Option<Arc<crate::TurnCalls>> + Send + Sync>>,
 }
 
 impl LaneSampler {
@@ -24,7 +25,16 @@ impl LaneSampler {
         Self {
             lanes,
             model: model.into(),
+            accounting: None,
         }
+    }
+
+    pub(crate) fn with_accounting(
+        mut self,
+        start: impl Fn() -> Option<Arc<crate::TurnCalls>> + Send + Sync + 'static,
+    ) -> Self {
+        self.accounting = Some(Box::new(start));
+        self
     }
 }
 
@@ -98,10 +108,18 @@ impl ClientHandler for LaneSampler {
             .ok_or_else(|| {
                 RpcError::new(-1, "the agent's model is not ready yet; ask again shortly")
             })?;
-        let response = executor
-            .complete(&request, &CancelToken::new())
+        let calls = self.accounting.as_ref().and_then(|start| start());
+        let mut cancel = CancelToken::new();
+        if let Some(log) = &calls {
+            cancel = cancel.with_model_calls(log.clone());
+        }
+        let response = cancel
+            .call_model(executor.as_ref(), &request, None)
             .and_then(ouro_core::collect_response)
             .map_err(|e| RpcError::new(-1, format!("the agent's inner lane failed: {e}")))?;
+        if let Some(log) = calls {
+            log.replied(&response.text());
+        }
         let stop = match &response.stop {
             StopReason::EndTurn => "endTurn",
             StopReason::ToolUse => "toolUse",
@@ -170,7 +188,24 @@ mod tests {
     #[test]
     fn the_answer_comes_from_the_inner_lane_once_the_model_is_attached() {
         let lanes = Arc::new(Mutex::new(None));
-        let sampler = LaneSampler::new(Arc::clone(&lanes), "inner-model");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ouro_arc::ArcStore::open_bundle(dir.path()).unwrap());
+        let saved = store.clone();
+        let sampler =
+            LaneSampler::new(Arc::clone(&lanes), "inner-model").with_accounting(move || {
+                Some(Arc::new(crate::TurnCalls {
+                    store: saved.clone(),
+                    clock: Arc::new(ouro_core::SystemClock),
+                    redactor: Arc::new(ouro_core::redact::SecretRedactor::new()),
+                    sink: Arc::new(ouro_core::telemetry::NullSink),
+                    session: "mcp:sampling".into(),
+                    turn: "sample-1".into(),
+                    requested_model: "inner-model".into(),
+                    account: None,
+                    scheduled: Vec::new(),
+                    inline: Mutex::default(),
+                }))
+            });
         assert!(sampler.supports_sampling());
         assert!(
             sampler.create_message(&ask(0.2)).is_err(),
@@ -190,6 +225,14 @@ mod tests {
         *lanes.lock().unwrap() =
             Some(LaneExecutorRegistry::new(Arc::new(Refuses)).with_inner(Arc::new(SyntheticModel)));
         let reply = sampler.create_message(&ask(0.2)).unwrap();
+        let rows = store
+            .query_readonly(
+                "SELECT turn_id, output_tokens FROM model_calls",
+                Default::default(),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(rows, [json!({"turn_id":"sample-1","output_tokens":1})]);
         assert_eq!(reply["role"], "assistant");
         assert_eq!(reply["model"], "inner-model");
         assert_eq!(reply["stopReason"], "endTurn");

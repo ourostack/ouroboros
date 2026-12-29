@@ -685,9 +685,19 @@ impl CopilotProvider {
         query: &str,
         max_results: usize,
     ) -> Result<Vec<CopilotSearchHit>, ModelError> {
+        self.web_search_in_turn(query, max_results, &CancelToken::new(), "github-copilot")
+    }
+
+    pub fn web_search_in_turn(
+        &self,
+        query: &str,
+        max_results: usize,
+        cancel: &CancelToken,
+        account: &str,
+    ) -> Result<Vec<CopilotSearchHit>, ModelError> {
         let mut skipped: Vec<String> = Vec::new();
         for model in COPILOT_SEARCH_MODELS {
-            match self.web_search_with_model(model, query, max_results) {
+            match self.web_search_with_model(model, query, max_results, cancel, account) {
                 Ok(hits) => return Ok(hits),
                 Err(err) if is_model_unavailable(&err) => skipped.push(format!("{model}: {err}")),
                 Err(err) => return Err(err),
@@ -704,6 +714,8 @@ impl CopilotProvider {
         model: &str,
         query: &str,
         max_results: usize,
+        cancel: &CancelToken,
+        account: &str,
     ) -> Result<Vec<CopilotSearchHit>, ModelError> {
         let body = serde_json::json!({
             "model": model,
@@ -722,7 +734,8 @@ impl CopilotProvider {
                 base_headers(&self.config, bearer),
                 &body,
             );
-            send_checked(self.transport.as_ref(), req)
+            let call = cancel.dispatch_model(model, Some(COPILOT_SEARCH_MODELS[0]), Some(account));
+            send_checked(self.transport.as_ref(), req).map(|response| (response, call))
         };
         let ask = |session: ResolvedSession| match session {
             ResolvedSession::Direct { bearer, base_url }
@@ -733,7 +746,7 @@ impl CopilotProvider {
                 Ok(resp)
             }
         };
-        let resp = match ask(self.resolve_session_internal(false)?) {
+        let (resp, call) = match ask(self.resolve_session_internal(false)?) {
             Err(err)
                 if is_auth_rejected(&err)
                     && matches!(self.config.auth, CopilotAuth::GitHubToken { .. }) =>
@@ -746,6 +759,11 @@ impl CopilotProvider {
         let value: Value = serde_json::from_str(&text).map_err(|e| {
             ModelError::Invalid(format!("Copilot search returned invalid JSON: {e}"))
         })?;
+        call.report().response(
+            value["id"].as_str(),
+            value["model"].as_str(),
+            responses::ResponsesDecoder::usage(&value["usage"]),
+        );
         Ok(parse_copilot_search(&value, max_results))
     }
 }

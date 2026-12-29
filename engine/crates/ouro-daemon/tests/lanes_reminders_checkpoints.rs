@@ -638,6 +638,88 @@ fn a_reminder_answered_only_in_prose_is_retried_then_reported_undelivered() {
 
 #[test]
 fn a_handed_reminder_lost_before_the_first_checkpoint_is_not_saved_by_a_reaction() {
+    recover_handed_reminder(false);
+}
+
+#[test]
+fn a_relay_confirmed_after_a_crash_counts_as_an_action_on_the_original_wake() {
+    recover_handed_reminder(true);
+}
+
+fn record_wake_call(store: &ouro_arc::ArcStore, id: &str, run: &str) {
+    store
+        .record_model_call(
+            run,
+            &format!("scheduled:{id}"),
+            "synthetic",
+            &ouro_core::ModelCall {
+                id: "before-send".into(),
+                started_ms: 1_000,
+                model: "synthetic".into(),
+                requested_model: None,
+                response_id: None,
+                actual_model: None,
+                account: None,
+                usage: Some(Usage {
+                    output_tokens: 7,
+                    ..Default::default()
+                }),
+            },
+            Some(1_000),
+            &[ouro_arc::ModelWake {
+                habit_id: id.into(),
+                wake_number: 1,
+                wake_ms: 1_000,
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn only_the_current_claim_can_credit_a_relay_to_a_resumed_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "resumed-agent", json!({}));
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store
+        .create_scheduled_task(&reminder("moved", 2_000))
+        .unwrap();
+    store
+        .claim_due_scheduled_task(2_000, "current", false, &[])
+        .unwrap()
+        .unwrap();
+    let sender = "scheduled:moved:1000";
+    record_wake_call(&store, "moved", sender);
+    let mut receipt = ouro_arc::HabitReceipt::new(
+        "relay",
+        "moved",
+        "scheduled_task",
+        2_000,
+        "handed",
+        1,
+        "waiting",
+        true,
+    );
+    store.record_scheduled_receipt(sender, &receipt).unwrap();
+    receipt.outcome = "completed".into();
+    let finish = |claim| {
+        store
+            .finish_handed_reminder(claim, &receipt, Some("scheduled:moved:2000"))
+            .unwrap()
+    };
+    let outcomes = || {
+        store
+            .query_readonly("SELECT outcome FROM monitor_usage", Default::default())
+            .unwrap()
+            .rows
+    };
+    assert!(!finish("stale"));
+    assert_eq!(outcomes(), [json!({"outcome":null})]);
+    assert!(finish("current"));
+    assert_eq!(outcomes(), [json!({"outcome":"acted"})]);
+    assert!(!finish("current"));
+}
+
+fn recover_handed_reminder(confirmed: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "lost-agent", json!({}));
     let clock = Arc::new(ManualClock::new(1_000));
@@ -662,6 +744,16 @@ fn a_handed_reminder_lost_before_the_first_checkpoint_is_not_saved_by_a_reaction
         )
         .unwrap();
     store.begin_turn(run, 3, 1_000).unwrap();
+    record_wake_call(&store, "lost", run);
+    let usage = || {
+        store
+            .query_readonly(
+                "SELECT calls, output_tokens, outcome FROM monitor_usage WHERE habit_id = 'lost'",
+                Default::default(),
+            )
+            .unwrap()
+            .rows
+    };
     let relay = "teams:teams:relay:send";
     store
         .record_inbound_for_reminder(
@@ -703,6 +795,26 @@ fn a_handed_reminder_lost_before_the_first_checkpoint_is_not_saved_by_a_reaction
     let task = || store.get_scheduled_task("lost").unwrap().unwrap().body;
     assert_eq!(task().status, "running");
     assert!(store.cut_off_turns("scheduled:lost").unwrap().is_empty());
+    assert_eq!(
+        usage(),
+        [json!({"calls":1,"output_tokens":7,"outcome":null})]
+    );
+    if confirmed {
+        store.confirm_relay(relay, clock.now_ms()).unwrap();
+        let settled = scheduler.tick();
+        assert!(
+            settled.tasks_ran.is_empty() && settled.errors.is_empty(),
+            "{settled:?}"
+        );
+        assert_eq!(task().status, "completed");
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(model.count(), 0);
+        assert_eq!(
+            usage(),
+            [json!({"calls":1,"output_tokens":7,"outcome":"acted"})]
+        );
+        return;
+    }
     store.fail_turn(relay, "the sense gave up", 0).unwrap();
     let failed = scheduler.tick();
     assert!(
@@ -710,6 +822,10 @@ fn a_handed_reminder_lost_before_the_first_checkpoint_is_not_saved_by_a_reaction
         "{failed:?}"
     );
     assert_eq!(task().status, "failed");
+    assert_eq!(
+        usage(),
+        [json!({"calls":1,"output_tokens":7,"outcome":null})]
+    );
     assert_eq!(
         store.latest_habit_receipt("lost").unwrap().unwrap().outcome,
         "undelivered"
@@ -744,6 +860,8 @@ fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
         )
         .unwrap();
     store.begin_turn(run, 3, 1_000).unwrap();
+    record_wake_call(&store, "two", run);
+    store.note_model_call_outcome(run, false).unwrap();
     for key in ["intro", "stretch"] {
         store
             .record_inbound_for_reminder(
@@ -769,6 +887,14 @@ fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
     store.complete_turn("stretch").unwrap();
     assert!(scheduler.tick().tasks_ran.is_empty());
     assert_eq!(task().status, "failed");
+    let usage = store
+        .query_readonly("SELECT outcome FROM monitor_usage", Default::default())
+        .unwrap();
+    assert_eq!(
+        usage.rows,
+        [json!({"outcome":"acted"})],
+        "one line did arrive"
+    );
     assert!(store.cut_off_turns("scheduled:two").unwrap().is_empty());
     assert_eq!(model.count(), 0);
 }

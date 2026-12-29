@@ -754,7 +754,12 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn tune_watch(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_friend("tune_watch")?;
         let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
         let pause = match text(input, "status") {
@@ -834,13 +839,17 @@ impl ScheduleTools {
             .map_err(|e| {
                 format!("Watch `{id}` wasn't changed: {e}. Check list_scheduled_tasks and retry.")
             })?;
+            cancel.acted();
             if let Some(hook) = &self.on_arc_write {
                 hook();
             }
         }
         let note = if pause {
-            monitors::stop_paused_job(jobs, &watch)
+            let stopped = monitors::stop_paused_job(jobs, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
+            if paused && stopped {
+                cancel.acted();
+            }
             "No wakes until you set status `watching`. The expiry stays the same."
         } else if paused && self.clock.now_ms() >= watch.expires_at_ms {
             "The watch expired while paused. The scheduler will settle it without restarting its command."
@@ -1369,7 +1378,7 @@ impl ToolExecutor for ScheduleTools {
         let result = match call.name.as_str() {
             "schedule_task" => self.schedule_task(&call.input, ctx),
             "list_scheduled_tasks" => self.list_scheduled_tasks(call, ctx, cancel),
-            "tune_watch" => self.tune_watch(&call.input, ctx),
+            "tune_watch" => self.tune_watch(&call.input, ctx, cancel),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "declare_machine_lost" => match (ctx.trust, text(&call.input, "machine")) {
                 (Trust::Family, Some(machine)) => super::copies::loss::declare(
