@@ -28,7 +28,7 @@ use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
-use crate::recent_exchange::recent_exchange;
+use crate::recent_exchange::recent_exchange_elsewhere;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
     TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
@@ -1405,12 +1405,11 @@ impl BackgroundScheduler {
                 || claimed.task.created_by_session.as_ref() == Some(chat)
         });
         let recent = shown.map(|chat| {
-            let mut recent = recent_exchange(
+            let mut recent = recent_exchange_elsewhere(
                 &self.daemon,
                 &chat,
                 resolve_task_trust(&claimed.task),
                 now_ms,
-                true,
             );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
             let host = self.daemon.sense_host();

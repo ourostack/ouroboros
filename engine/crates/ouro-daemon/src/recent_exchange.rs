@@ -58,26 +58,25 @@ struct Said {
 /// The recent exchange in the chat whose turns run in `session` (`{sense}:{conversation_id}`),
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
-/// `elsewhere` is for a turn that runs outside the chat: the keys in its links are hidden.
-pub fn recent_exchange(
+pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
+    exchange(daemon, session, viewer, now_ms, str::to_string)
+}
+
+/// [`recent_exchange`] for a turn that runs outside the chat: the keys in its links are hidden.
+pub fn recent_exchange_elsewhere(
     daemon: &Daemon,
     session: &str,
     viewer: Trust,
     now_ms: u64,
-    elsewhere: bool,
 ) -> String {
-    let shown: fn(&str) -> String = match elsewhere {
-        true => ouro_core::redact::hide_link_keys,
-        false => str::to_string,
-    };
-    let mut text = exchange(daemon, session, viewer, now_ms, shown);
-    if elsewhere && viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
+    let hide = ouro_core::redact::hide_link_keys;
+    let mut text = exchange(daemon, session, viewer, now_ms, hide);
+    if viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
         text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
     }
     text
 }
 
-/// `shown` is what the viewer reads of each message, before a long one is cut.
 fn exchange(
     daemon: &Daemon,
     session: &str,
