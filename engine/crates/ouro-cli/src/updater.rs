@@ -2120,9 +2120,10 @@ mod tests {
                 assert_ne!(mode & 0o111, 0, "{name} must be executable");
             }
         }
+        assert!(bin.join(".test-database-compatibility").is_dir());
         assert_eq!(
             std::fs::read_dir(&bin).unwrap().count(),
-            done.installed_binaries.len()
+            done.installed_binaries.len() + 1
         );
         // An install that is there already isn't a first one.
         assert!(run(&opts).is_err());
