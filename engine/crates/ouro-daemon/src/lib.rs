@@ -1726,6 +1726,13 @@ fn prepare_media_compacted_history<'a>(
     Cow::Owned(saved)
 }
 
+/// The estimated tokens of `messages` in a request, which leaves hidden ones out.
+fn estimate_shown<'m>(messages: impl IntoIterator<Item = &'m Message>) -> usize {
+    let shown = messages.into_iter().filter(|m| m.removed.is_none());
+    let shown: Vec<_> = shown.cloned().collect();
+    estimate_tokens(&shown) + session_media_estimate_gap(&shown)
+}
+
 /// The tokens context estimates miss for saved image handles: core counts an inline image as
 /// [`INLINE_MEDIA_ESTIMATE_BYTES`] but a handle as a short URL, and each is sent inline.
 fn session_media_estimate_gap(history: &[Message]) -> usize {
@@ -2335,9 +2342,7 @@ impl<'a> TrimmingExecutor<'a> {
         }
         // A turn that goes on after others left it out had it back for itself alone.
         let back = history.get(state.dropped..).unwrap_or_default();
-        let back = back.iter().filter(|m| m.left_out && m.removed.is_none());
-        let back: Vec<_> = back.cloned().collect();
-        let back = estimate_tokens(&back) + session_media_estimate_gap(&back);
+        let back = estimate_shown(back.iter().filter(|m| m.left_out));
         let back = u64::try_from(back).unwrap_or(u64::MAX);
         Measured::Tokens(measured.saturating_sub(back).max(1))
     }
@@ -7368,12 +7373,7 @@ impl Daemon {
         // What an earlier trim left out stays out, and the last measure doesn't count it.
         let marked = resume::left_out(&history);
         let out = marked.min(keep);
-        let back: Vec<_> = history[out..marked]
-            .iter()
-            .filter(|m| m.left_out)
-            .cloned()
-            .collect();
-        let back = estimate_tokens(&back) + session_media_estimate_gap(&back);
+        let back = estimate_shown(history[out..marked].iter().filter(|m| m.left_out));
         let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
             Some(prompt) => (
                 usize::try_from(prompt)
@@ -7386,8 +7386,7 @@ impl Daemon {
                 request_overhead_tokens(
                     &cfg.system,
                     &offered_tools(active_tools.as_ref(), cfg.trust),
-                ) + session_media_estimate_gap(&history[out..])
-                    + estimate_tokens(&history[out..])
+                ) + estimate_shown(&history[out..])
                     + new_message,
                 "estimate",
             ),
@@ -8291,9 +8290,8 @@ impl Daemon {
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;
         if let Some(result) = refused {
-            if looped.cut() {
-                self.save_measured_prompt_tokens(&req.session, Measured::Outdated);
-            }
+            // The turn measured the chat with itself in it when it paused.
+            self.save_measured_prompt_tokens(&req.session, Measured::Outdated);
             return DaemonResumeOutcome {
                 disposition,
                 checkpoint_retired,
