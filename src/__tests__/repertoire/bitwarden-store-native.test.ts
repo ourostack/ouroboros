@@ -153,6 +153,8 @@ describe("BitwardenCredentialStore native reads", () => {
     const live = reader.items.getMockImplementation()!
     reader.items.mockImplementation(async () => synced ??= await live())
     reader.invalidate.mockImplementation(() => { synced = null })
+    const save = reader.saveLogin.getMockImplementation() as unknown as (...args: unknown[]) => Promise<string>
+    reader.saveLogin.mockImplementation((async (...args: unknown[]) => { synced = null; return save(...args) }) as never)
     const credentials = store(reader)
     await credentials.getRawSecret("runtime/config", "password")
     vault[1] = { ...vault[1]!, login: { password: "saved elsewhere" } }
@@ -161,9 +163,33 @@ describe("BitwardenCredentialStore native reads", () => {
     await expect(credentials.getRawSecret("runtime/config", "password")).resolves.toBe("saved elsewhere + mine")
     await credentials.store("new/item", { password: "mine", combine: () => "unused" })
     await expect(credentials.getRawSecret("new/item", "password")).resolves.toBe("mine")
+
+    const refuseOnce = () => reader.saveLogin.mockImplementationOnce(async () => {
+      vault[1] = { ...vault[1]!, login: { password: "changed again" } }
+      throw new Error("vault update failed: HTTP 400 The client copy of this cipher is out of date.")
+    })
+    refuseOnce()
+    await credentials.store("runtime/config", { password: "mine", combine: (held) => `${held} + mine` })
+    await expect(credentials.getRawSecret("runtime/config", "password")).resolves.toBe("changed again + mine")
+    refuseOnce()
+    await expect(credentials.store("runtime/config", { password: "mine" })).rejects.toThrow("out of date")
+
     const writes = reader.saveLogin.mock.calls.length
     await expect(credentials.store("runtime/config", { password: "mine", combine: () => { throw new Error("can't combine") } })).rejects.toThrow("can't combine")
     expect(reader.saveLogin).toHaveBeenCalledTimes(writes)
+  })
+
+  it("syncs bw before it combines, so it sees what another machine saved", async () => {
+    const saved = { id: "bw-1", name: "runtime/config", login: { username: "", password: "saved elsewhere + mine" }, notes: null }
+    bwItems = [{ ...saved, login: { password: "saved elsewhere" } }]
+    const combine = vi.fn((held: string) => { bwItems = [saved]; return `${held} + mine` })
+    await store(null).store("runtime/config", { password: "mine", combine })
+
+    expect(combine).toHaveBeenCalledWith("saved elsewhere")
+    const commands = bwCalls.map((args) => args[0])
+    // Opening the session syncs once; the write syncs again.
+    expect(commands.filter((command) => command === "sync")).toHaveLength(2)
+    expect(commands.lastIndexOf("sync")).toBeLessThan(commands.indexOf("edit"))
   })
 
   it("refuses a native write that did not read back as written", async () => {
