@@ -620,7 +620,10 @@ mod tests {
             let record = store.get_record(KIND_OBLIGATIONS, ask).unwrap().unwrap();
             assert_eq!(record.body["status"], "kept");
             assert_eq!(record.body["told"], format!("synthetic-delivery-{ask}"));
-            assert_eq!(record.body["steps"][0]["done"], format!("seed-receipt-{ask}"));
+            assert_eq!(
+                record.body["steps"][0]["done"],
+                format!("seed-receipt-{ask}")
+            );
             assert_eq!(
                 record.body["steps"][1]["done"],
                 format!("synthetic-result-{ask}")
