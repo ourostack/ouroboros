@@ -1390,8 +1390,10 @@ fn a_handed_line_an_ordinary_reply_leaves_out_wakes_the_agent() {
 
 fn omitted_lines(chats: &[&str]) -> SenseWorld {
     let busy = chats.len();
-    let model = ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call < busy {
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        Ok(if second_look(req) {
+            says("NO_REPLY")
+        } else if call < busy {
             vec![
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
@@ -1474,7 +1476,8 @@ fn six_omitted_lines_wake_once_even_after_restart() {
     }
     assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
     assert_eq!(w.outbox.sent().len(), 1);
-    assert_eq!(w.model.call_count(), 2);
+    // The step, the reply and the second look before it goes out.
+    assert_eq!(w.model.call_count(), 3);
     plugin.shutdown();
     host.shutdown();
 }

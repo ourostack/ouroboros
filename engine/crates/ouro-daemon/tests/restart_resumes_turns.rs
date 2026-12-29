@@ -1095,6 +1095,9 @@ impl Script {
 
 impl ModelExecutor for Script {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if let Some(end) = nothing_more(req) {
+            return Ok(end);
+        }
         let told = serde_json::to_string(&req.messages).unwrap();
         let owed = told.rsplit("owed by you: [").next().unwrap();
         let owed = owed.split(']').next().unwrap().replace('\\', "");

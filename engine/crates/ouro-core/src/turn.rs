@@ -6206,6 +6206,9 @@ fn drive_steps(
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
         }
+        if can_rest {
+            keep_put_off_rest(history, &mut message);
+        }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
@@ -6574,6 +6577,22 @@ fn put_off_rest(history: &[Message]) -> Option<serde_json::Value> {
     let asked = history[..look].last()?.tool_uses();
     let (.., input) = asked.into_iter().find(|(_, name, _)| *name == "rest")?;
     Some(input.clone())
+}
+
+/// Lets a bare `rest` in `message`, which answers a second look, still do what the `rest` that look
+/// put off would have done, such as react.
+fn keep_put_off_rest(history: &[Message], message: &mut Message) {
+    let bare = message.content.iter_mut().find_map(|b| match b {
+        ContentBlock::ToolUse { name, input, .. } if name == "rest" && only_ends(input) => {
+            Some(input)
+        }
+        _ => None,
+    });
+    if let Some(input) = bare
+        && let Some(first) = put_off_rest(history).filter(|first| !only_ends(first))
+    {
+        *input = first;
+    }
 }
 
 /// The whole reply: the one `held`, then what a second look added. A model that writes its reply

@@ -708,6 +708,26 @@ fn a_heart_goes_out_when_the_second_look_fails() {
     assert_eq!((name, &input["react"]), ("rest", &json!("heart")));
 }
 
+#[test]
+fn a_heart_goes_out_when_the_second_look_ends_with_a_bare_rest() {
+    let heart = json!({"reason": "answered", "react": "heart", "react_to": "m1"});
+    let react = || Ok(calls("", &[("r1", "rest", heart.clone())]));
+    let bare = || Ok(calls("", &[rest("r2")]));
+    let endings = [
+        vec![bare()],
+        vec![Ok(says("NO_REPLY"))],
+        vec![Ok(calls("", &[word("more", false)])), bare()],
+    ];
+    for ending in endings {
+        let steps = std::iter::once(react()).chain(ending).collect();
+        let (text, history, ran, _) = Look::new(steps).run();
+        assert_eq!(text, ouro_core::SILENT_REPLY);
+        assert!(!ran.contains(&"r1".to_string()), "{ran:?}");
+        let (_, name, input) = history[history.len() - 2].tool_uses()[0];
+        assert_eq!((name, input), ("rest", &heart));
+    }
+}
+
 /// Their next message can share a message with the hand-back, in a group too.
 #[test]
 fn an_answer_to_what_they_said_after_a_hand_back_is_not_lost() {
