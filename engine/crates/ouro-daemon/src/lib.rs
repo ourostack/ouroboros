@@ -6250,14 +6250,11 @@ impl Daemon {
         let (model_name, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
-        let shared = {
-            let shared = self.ensure_state()?;
-            if let Some(ref m) = child_model {
-                self.adopt_turn_executor(req.lane, m);
-            }
-            preparation.next(Phase::SessionLock);
-            shared
-        };
+        let shared = self.ensure_state()?;
+        preparation.next(Phase::SessionAdmission);
+        if let Some(ref m) = child_model {
+            self.adopt_turn_executor(req.lane, m);
+        }
         let session_lock = self.session_lock(&req.session);
         let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let key = req.inbound_key.clone().unwrap_or_else(|| {
@@ -6415,9 +6412,9 @@ impl Daemon {
                 );
             }
         };
+        preparation.next(Phase::SessionAdmission);
         // Another process may have recorded it first.
-        arc.set_turn_owner(&key, &owner)
-            .inspect(|_| preparation.next(Phase::SessionLock))?;
+        arc.set_turn_owner(&key, &owner)?;
         let session_lock = self.session_lock(&req.session);
         let _guard =
             held.unwrap_or_else(|| session_lock.lock().unwrap_or_else(PoisonError::into_inner));
@@ -6634,7 +6631,7 @@ impl Daemon {
         let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
-        preparation.next(Phase::SessionLock);
+        preparation.next(Phase::SessionAdmission);
         let session_lock = self.session_lock(&req.session);
         let Ok(guard) = session_lock.try_lock() else {
             return Ok(None);
