@@ -230,6 +230,8 @@ fn status_does_not_mistake_a_foreign_lock_for_a_daemon() {
         .unwrap();
     assert!(!up.status.success());
     assert!(String::from_utf8_lossy(&up.stderr).contains("startup lock"));
+    let left = std::fs::read_to_string(root.join("state/daemon.start-failed.json")).unwrap();
+    assert!(left.contains("startup lock"), "{left}");
     assert!(!ouro_arc::bundle_db_path(&root).exists());
 }
 
@@ -2092,7 +2094,10 @@ mod first_up {
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
               start) : > "$HOME/$3.active"; echo start >> "$HOME/changes"
-                if [ "$3" = ouro-v2-daemon-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
+                if [ -f "$HOME/reason" ]; then
+                  at=$(/bin/date +%s%3N); why=$(/bin/cat "$HOME/reason")
+                  echo "{\"pid\":1,\"at_ms\":$at,\"error\":$why}" > "$B/state/daemon.start-failed.json"
+                elif [ "$3" = ouro-v2-daemon-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
               stop) echo "$3" > "$HOME/stopped";;
               *) exit 1;;
             esac"#,
@@ -2101,7 +2106,7 @@ mod first_up {
                 "loginctl",
                 r#"case "$*" in
               show-user*) if [ -f "$HOME/linger" ]; then echo yes; else echo no; fi;;
-              *enable-linger*) : > "$HOME/linger";;
+              *enable-linger*) /bin/sleep 0.1; : > "$HOME/linger";;
               *) exit 1;;
             esac"#,
             );
@@ -2143,8 +2148,14 @@ mod first_up {
         }
 
         fn cli(&self, verb: &str) -> Value {
+            let out = self.run(verb);
+            assert!(out.status.success(), "{out:?}");
+            serde_json::from_slice(&out.stdout).unwrap()
+        }
+
+        fn run(&self, verb: &str) -> std::process::Output {
             let h = self.home.path();
-            let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
                 .env_clear()
                 .env("HOME", h)
                 .env("PATH", h.join("bin"))
@@ -2156,9 +2167,7 @@ mod first_up {
                 .arg("--json")
                 .stdin(Stdio::null())
                 .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            serde_json::from_slice(&out.stdout).unwrap()
+                .unwrap()
         }
 
         fn changes(&self) -> String {
@@ -2235,6 +2244,22 @@ mod first_up {
         m.cli("up");
         assert!(loaded.exists(), "finished loading the minder");
         assert_eq!(m.changes().lines().filter(|l| *l == "push").count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reason_left_while_systemd_is_still_being_set_up_is_heard() {
+        let m = Machine::new();
+        let reason = json!({"code":"made_up","exit":1,"thing":"up","problem":"made up"});
+        write(m.home.path(), "reason", &reason.to_string());
+        let out = m.run("up");
+        assert!(!out.status.success());
+        let up: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let problem = up["error"]["problem"].as_str().unwrap();
+        assert!(
+            problem.starts_with("the daemon stopped while starting: made up"),
+            "{up}"
+        );
     }
 
     #[cfg(target_os = "linux")]

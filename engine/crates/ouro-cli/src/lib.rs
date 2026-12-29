@@ -2510,6 +2510,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
             .iter()
             .any(|folder| root.parent() == Some(folder.as_path()));
+    // Before `prepare`, which has systemd start the daemon.
+    let asked_ms = early_end::now_ms();
     let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
         startup::prepare(&agent, &root, running.is_some())
     } else {
@@ -2577,7 +2579,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 return refused(Box::new(failure(
                     "up",
                     "control_api_error",
-                    format!("{}: {e}", early_end::NO_LOCK),
+                    early_end::no_lock(&root, &e),
                     format!("check `{TOOL_NAME} status` and that state/ is writable"),
                 )));
             }
@@ -2811,7 +2813,6 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             };
         }
     };
-    let asked_ms = early_end::now_ms();
     // A LaunchAgent has its own arguments, so launchd starts only a daemon nothing else is asked of.
     let by_launchd = if custom || systemd_unit.is_some() {
         Ok(None)
