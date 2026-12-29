@@ -23,6 +23,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 down", "ouro stop --agent ada"],
     ["ouro-v2 status --bundle /b/ada.ouro", "ouro status --agent ada"],
     ["ouro-v2 chat", "ouro chat ada"],
+    ["ouro-v2 clone https://x.example/ada.git --agent ada", "ouro clone https://x.example/ada.git --agent ada"],
     ["ouro-v2 update", "ouro update"],
     ["ouro-v2 update --check", "ouro update --check"],
     ["ouro-v2 connect-messages", "ouro connect-messages"],
@@ -46,6 +47,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     "ouro-v2 auth --provider tavily --credential-stdin",
     "ouro-v2 auth --provider github-copilot --credential-stdin",
     "ouro-v2 rollback",
+    "ouro-v2 clone https://x.example/ada.git --agent <another name>",
     "ouro-v2 restart --bundle",
     "ouro-v2 restart --bundle /b/bo.ouro",
     "ouro-v2 --version",
@@ -89,6 +91,22 @@ describe("what ouro passes on from ouro-v2", () => {
     const said = await passedOn("models", ["models", "--bundle", "/b/ada.ouro"], "printf 'caf\\303'; sleep 0.2; printf '\\251\\nPut it back: ouro-v2 models --use m --bundle /b/ada.ouro'; echo 'say `ouro-v2 restart`' >&2; exit 4")
     expect(said).toMatchObject({ out: "café\nPut it back: ouro models --use m --agent ada", exitCode: 4 })
     expect(said.err).toContain("say `ouro restart --agent ada`\n")
+  })
+
+  it.skipIf(process.platform === "win32")("gives a clone's next steps as commands a new computer's first terminal can run", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "say-ouro-home-"))
+    folders.push(home)
+    fs.mkdirSync(path.join(home, ".ouro-cli", "bin"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".ouro-cli", "bin", "ouro"), "")
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("HOME", home)
+    try {
+      const said = await passedOn("clone", ["clone", "/r/ada.git", "--agent", "ada"], "echo 'run `ouro vault unlock --agent ada` here, then run `ouro-v2 clone /r/ada.git --agent ada` again' >&2; exit 1")
+      expect(said.err).toContain("run `~/.ouro-cli/bin/ouro vault unlock --agent ada` here, then run `~/.ouro-cli/bin/ouro clone /r/ada.git --agent ada` again")
+      expect(said.exitCode).toBe(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   // Its output goes straight to this process's own, so there is nothing for the stand-ins to see.

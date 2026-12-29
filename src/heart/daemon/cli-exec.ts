@@ -1279,7 +1279,7 @@ async function cloneOnV2(agent: string, remote: string, deps: OuroCliDeps): Prom
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)("clone", line)
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it is here but can't start", line.map(shellArg).join(" "))
-  if (exitCode === 2) deps.writeStdout(`${agent} is here, but this ouro-v2 may be too old to finish. Update it with \`ouro-v2 update\`, then run the same \`ouro clone\` again.`)
+  if (exitCode === 2) deps.writeStdout(`${agent} is here, but this ouro-v2 may be too old to finish. Update it with \`ouro-v2 update\`, then run the same \`${ouroCommand(deps)} clone\` again.`)
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
