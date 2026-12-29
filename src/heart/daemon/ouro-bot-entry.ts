@@ -3,6 +3,7 @@
 import { ouroCompileCacheDirectory } from "./compile-cache"
 import { redactCliArgs } from "./cli-arg-redaction"
 import { emitNervesEvent } from "../../nerves/runtime"
+import "../connect-time"
 import { configureDaemonRuntimeLogger } from "./runtime-logging"
 import { runOuroBotWrapper } from "../versioning/ouro-bot-wrapper"
 

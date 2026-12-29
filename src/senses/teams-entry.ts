@@ -5,6 +5,7 @@
 export {}
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import "../heart/connect-time"
 
 // Fail fast if --agent is missing (before any src/ code tries getAgentName())
 const MISSING_AGENT = "missing-agent"

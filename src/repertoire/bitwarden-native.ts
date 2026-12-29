@@ -18,6 +18,7 @@ import * as crypto from "node:crypto"
 import * as http from "node:http"
 import * as https from "node:https"
 import * as os from "node:os"
+import "../heart/connect-time"
 import { emitNervesEvent } from "../nerves/runtime"
 import { sharedVaultLogin } from "./vault-unlock"
 import { deriveMasterKey, deriveMasterPasswordHash, deriveStretchedMasterKey } from "./vault-setup"
@@ -80,13 +81,14 @@ const REQUEST_TIMEOUT_MS = 30_000
 export function nodeVaultRequest(url: string, init: VaultHttpRequest, timeoutMs = REQUEST_TIMEOUT_MS): Promise<VaultHttpResponse> {
   return new Promise((resolve, reject) => {
     const client = url.startsWith("https:") ? https : http
-    const request = client.request(url, { method: init.method, headers: init.headers }, (response) => {
+    const request = client.request(url, { method: init.method, headers: init.headers, timeout: timeoutMs }, (response) => {
       const chunks: Buffer[] = []
       response.on("data", (chunk: Buffer) => chunks.push(chunk))
       response.on("end", () => resolve({ status: Number(response.statusCode), body: Buffer.concat(chunks).toString("utf8") }))
       response.on("error", reject)
     })
-    request.setTimeout(timeoutMs, () => request.destroy(Object.assign(new Error("request timed out"), { name: "TimeoutError" })))
+    // Set as an option because `request.setTimeout` waits for the connection, which Node's agent gives 5 s in all.
+    request.on("timeout", () => request.destroy(Object.assign(new Error("request timed out"), { name: "TimeoutError" })))
     request.on("error", reject)
     request.end(init.body)
   })
@@ -827,10 +829,16 @@ export class NativeVaultReader {
     } catch (error) {
       // Worded so the store's transient-error check retries it.
       if (error instanceof Error && error.name === "TimeoutError") throw new Error(`vault request to ${endpoint} timed out`)
-      const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : ""
-      throw new Error(`vault request to ${endpoint} failed: ${error instanceof Error ? error.message : String(error)}${cause}`)
+      const cause = error instanceof Error && error.cause instanceof Error ? `: ${reasonOf(error.cause)}` : ""
+      throw new Error(`vault request to ${endpoint} failed: ${error instanceof Error ? reasonOf(error) : String(error)}${cause}`)
     }
   }
+}
+
+/** What went wrong. When no address connects, Node leaves the message empty and gives each address its own error. */
+function reasonOf(error: Error): string {
+  if (error.message || !(error instanceof AggregateError)) return error.message
+  return error.errors.map((each: Error) => each.message).join("; ")
 }
 
 function readJson(response: VaultHttpResponse): Json {

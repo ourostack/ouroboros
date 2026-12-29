@@ -105,11 +105,14 @@ describe("BitwardenCredentialStore native reads", () => {
     expect(bwCalls).toEqual([])
   })
 
-  it("retries a transient reader failure", async () => {
+  it.each([
+    "fetch failed: ECONNRESET",
+    "connect ETIMEDOUT 192.0.2.1:443; connect ETIMEDOUT 2001:db8::1:443",
+  ])("retries a transient reader failure: %s", async (reason) => {
     let calls = 0
     const reader = fakeReader(async () => {
       calls += 1
-      if (calls === 1) throw new Error("vault request to /api/sync failed: fetch failed: ECONNRESET")
+      if (calls === 1) throw new Error(`vault request to /api/sync failed: ${reason}`)
       return ITEMS
     })
     await expect(store(reader).getRawSecret("runtime/config", "password")).resolves.toBe("{}")
