@@ -2710,8 +2710,8 @@ impl Host {
             let waits = bound
                 .iter()
                 .any(|b| b.checkpoint_id == answer.checkpoint_id);
-            // Once its reply has reached the chat, the person has heard back.
-            if !waits && !self.answered(&turn) {
+            // Once its reply is known to have reached the chat, the person has heard back.
+            if !waits && !self.reply_landed(&turn) {
                 bound.push(InboundApprovalBinding {
                     checkpoint_id: answer.checkpoint_id,
                     digest: answer.digest,
@@ -7645,6 +7645,17 @@ impl Host {
                 rec.receipt.is_some()
                     || (rec.status != SideEffectStatus::Cleared && self.plain_answer(&key))
             })
+    }
+
+    /// Whether an answer of the turn is confirmed to have reached the person. One still being
+    /// sent isn't, though the turn may be over with it ([`Self::answered`]).
+    fn reply_landed(&self, turn_key: &str) -> bool {
+        (1u32..)
+            .map_while(|n| {
+                let key = answer_key(turn_key, n);
+                self.inner.store.get_side_effect(&key).ok().flatten()
+            })
+            .any(|rec| rec.receipt.is_some())
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair
