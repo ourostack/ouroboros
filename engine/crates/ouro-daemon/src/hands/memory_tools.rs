@@ -468,7 +468,7 @@ impl MemoryTools {
             "promise": bounded_text(promise),
             "due": due,
             "kept_by": kept_by.as_deref().unwrap_or(
-                "nothing yet, so it is on every turn's now board. `link` the card or one-time task doing it, or a reminder that only wakes me to check on it: when that runs the promise stays open, until I `close` it"
+                "nothing yet, so it is on every turn's now board until I `link` the card or one-time task doing it or `close` it. A one-time reminder that only wakes me can be linked too: its run leaves the promise open"
             ),
         });
         Ok(self.redacted_json(&payload))
@@ -610,7 +610,11 @@ impl MemoryTools {
 
     /// Names what keeps an open promise, and closes it at once when that has already told them.
     fn link_promise(&self, input: &Value) -> Result<String, String> {
-        required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
+        required_str(
+            input,
+            "kept_by",
+            "the desk card or one-time task it waits on",
+        )?;
         let kept_by = self.kept_by(input)?.unwrap_or_default();
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
@@ -627,14 +631,19 @@ impl MemoryTools {
             }));
         }
         let mut body = record.body;
+        let instead_of = body["keptBy"].as_str().filter(|old| *old != kept_by);
+        let mut linked = json!({"linked": id, "kept_by": kept_by});
+        if let Some(old) = instead_of {
+            linked["instead_of"] = json!(old);
+        }
         body["keptBy"] = json!(kept_by);
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        let next = unkept(&self.store, &self.bundle_root, &body);
-        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by, "next": next})))
+        linked["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
+        Ok(self.redacted_json(&linked))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -1004,12 +1013,12 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or one-time task doing it, or a reminder that only wakes you, which leaves it open. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, or `close` it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the card or one-time task it waits on, or `close` it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},

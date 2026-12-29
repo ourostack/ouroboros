@@ -1,1 +1,1 @@
-Agents are now told, when they open a promise, that a reminder that only wakes them can be linked to it and won't close it. Before, the reply named only work that does the thing promised, so agents left their reminders unlinked and the promise sat on every turn's board.
+Agents can now see that a one-time reminder which only wakes them can be linked to a promise without keeping it: `track_promise` says so when a promise opens, and so does the list of promises nothing is set to keep. Linking something new to a promise also names what it replaced.

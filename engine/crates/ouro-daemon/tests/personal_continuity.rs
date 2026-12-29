@@ -422,12 +422,15 @@ fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_to
 fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_it() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
-    let task = json!({"id": "task-noon", "title": "Noon", "prompt": "Text Jordan",
-        "schedule": "1h", "enabled": true, "one_shot": true, "status": "active",
-        "last_run_ms": null, "next_run_ms": NOW});
-    h.store
-        .put_record("scheduled_tasks", "task-noon", &task)
-        .unwrap();
+    for (id, at) in [
+        ("task-noon", NOW),
+        ("task-later", NOW + 7 * 24 * 60 * 60 * 1000),
+    ] {
+        let task = json!({"id": id, "title": "Noon", "prompt": "Text Jordan",
+            "schedule": "1h", "enabled": true, "one_shot": true, "status": "active",
+            "last_run_ms": null, "next_run_ms": at});
+        h.store.put_record("scheduled_tasks", id, &task).unwrap();
+    }
     let opened = h.ok(
         "track_promise",
         json!({"action": "open", "friend": "Jordan", "promise": "Text Jordan the flight options"}),
@@ -435,27 +438,32 @@ fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_
     // Said where I decide whether to link it (#4977).
     assert!(
         opened["kept_by"].as_str().unwrap().contains(
-            "a reminder that only wakes me to check on it: when that runs the promise stays open"
+            "A one-time reminder that only wakes me can be linked too: its run leaves the promise open"
         ),
         "{opened}"
     );
     let id = opened["id"].as_str().unwrap();
-    let link = json!({"action": "link", "id": id, "kept_by": "task-noon"});
-    let linked = h.ok("track_promise", link.clone());
+    let link = |by: &str| json!({"action": "link", "id": id, "kept_by": by});
+    assert_eq!(
+        h.ok("track_promise", link("task-later"))["instead_of"],
+        Value::Null
+    );
+    let linked = h.ok("track_promise", link("task-noon"));
+    assert_eq!(linked["instead_of"], "task-later");
     assert_eq!(linked["kept_by"], "task-noon");
     assert_eq!(linked["next"], Value::Null);
 
     let daemon = Daemon::open(&h.root).unwrap().with_clock(h.clock.clone());
     let scheduler = BackgroundScheduler::new(
         Arc::new(daemon),
-        Arc::new(SyntheticModel::new()),
+        Arc::new(SyntheticModel),
         SchedulerConfig::default(),
     );
     assert_eq!(scheduler.tick().tasks_ran, ["task-noon"]);
     // Long enough for the hourly sweep, which closes the promises whose task told them.
     h.clock.advance(2 * 60 * 60 * 1000);
     scheduler.tick();
-    let next = h.ok("track_promise", link)["next"].clone();
+    let next = h.ok("track_promise", link("task-noon"))["next"].clone();
     assert!(
         next.as_str()
             .unwrap()
