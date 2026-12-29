@@ -534,7 +534,7 @@ impl TurnRunner for DaemonTurnRunner {
         let mut turn = self.turn(req);
         let chat = self.daemon.canonical_session(&beside.chat);
         let now = self.daemon.clock().now_ms();
-        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now, false);
+        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now);
         let tool = last_tool(&self.daemon, &chat, turn.trust)
             .map(|tool| format!("That turn's last tool call: {tool}.\n"));
         turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());

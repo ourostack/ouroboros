@@ -14,16 +14,22 @@ use std::sync::LazyLock;
 const BRIEF_CHARS: usize = 120;
 
 /// The start of `text` on one line. Secrets are hidden before it is cut, since half of one isn't
-/// recognized, and so are the keys in links unless this chat wrote it.
-pub fn brief(redactor: &SecretRedactor, text: &str, own: bool) -> String {
-    let clean = match own {
-        true => redactor.redact(text),
-        false => redactor.redact_elsewhere(text),
-    };
+/// recognized. Its links are whole, so `hide_link_keys` must follow for another session; the cut
+/// leaves nothing of a key that it can't recognize.
+pub fn brief(redactor: &SecretRedactor, text: &str) -> String {
+    let clean = redactor.redact(text);
     let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     match ouro_core::redact::cut_before_key(&line, BRIEF_CHARS) {
         whole if whole.len() == line.len() => line,
         start => format!("{start}…"),
+    }
+}
+
+/// [`brief`], with the keys in links hidden unless this chat wrote it.
+pub fn brief_for(redactor: &SecretRedactor, text: &str, own: bool) -> String {
+    match own {
+        true => brief(redactor, text),
+        false => brief(redactor, &redactor.redact_elsewhere(text)),
     }
 }
 
@@ -187,7 +193,7 @@ pub fn add_related(
                 Some(_) => &other.prompt,
                 None => &other.title,
             };
-            let brief = |text: &str| brief(redactor, text, made_here(store, &other, ctx));
+            let brief = |text: &str| brief_for(redactor, text, made_here(store, &other, ctx));
             let mut entry = json!({
                 "id": redactor.redact(&other.id),
                 "shared": redactor.redact(shared),
