@@ -1894,6 +1894,7 @@ impl ArcStore {
         attempt: Option<u32>,
         now_ms: u64,
     ) -> Result<()> {
+        let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Attempted {
@@ -1932,6 +1933,7 @@ impl ArcStore {
     /// A send already reported as unconfirmed turns out to have reached nobody. The same key never
     /// sends it later: the agent decides whether to say it again.
     pub fn refuse_unconfirmed(&self, key: &str, now_ms: u64) -> Result<()> {
+        let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Unknown {
@@ -1982,6 +1984,7 @@ impl ArcStore {
     /// Takes back an attempt at `key` that was journaled and then never made, as if it had not
     /// begun, so the same send can be tried afresh.
     pub fn withdraw_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Attempted {

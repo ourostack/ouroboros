@@ -309,7 +309,7 @@ fn an_unverified_strict_receipt_does_not_block_a_reopened_newer_attempt() {
 }
 
 #[test]
-fn unknown_expiry_leaves_returned_delivery_evidence_recoverable() {
+fn unknown_recovery_keeps_uncertainty_and_returned_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let db = Connection::open(store.path()).unwrap();
@@ -346,4 +346,106 @@ fn unknown_expiry_leaves_returned_delivery_evidence_recoverable() {
     let row = store.get_side_effect("late-receipt").unwrap().unwrap();
     assert_eq!(row.receipt, Some(json!({"id": "late"})));
     assert_eq!(row.attempts, 1);
+}
+
+#[test]
+fn returned_delivery_cannot_be_refused_or_withdrawn() {
+    for operation in ["refuse", "attempt-refuse", "withdraw", "late-refuse"] {
+        for delivered in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let db = Connection::open(store.path()).unwrap();
+            attempted(&store, "guarded");
+            let before = if operation == "late-refuse" {
+                store.quarantine_side_effect("guarded", 2).unwrap();
+                SideEffectStatus::Unknown
+            } else {
+                SideEffectStatus::Attempted
+            };
+            if delivered {
+                block(&db);
+                assert!(
+                    store
+                        .record_receipt("guarded", &json!({"id":"actual"}), 3)
+                        .is_err()
+                );
+            }
+
+            let result = match operation {
+                "refuse" => store.record_refusal("guarded", None, 4),
+                "attempt-refuse" => store.record_attempt_refusal("guarded", 1, 4),
+                "withdraw" => store.withdraw_side_effect("guarded", 4),
+                "late-refuse" => store.refuse_unconfirmed("guarded", 4),
+                _ => unreachable!(),
+            };
+            if delivered {
+                assert!(result.is_err(), "{operation}");
+                assert_eq!(
+                    store.get_side_effect("guarded").unwrap().unwrap().status,
+                    before
+                );
+                db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+                assert_eq!(store.retry_saved_receipts().unwrap(), 1);
+                assert_eq!(
+                    store.get_side_effect("guarded").unwrap().unwrap().receipt,
+                    Some(json!({"id":"actual"}))
+                );
+            } else {
+                result.unwrap();
+                assert!(
+                    store
+                        .get_side_effect("guarded")
+                        .unwrap()
+                        .is_none_or(|row| row.status == SideEffectStatus::Cleared)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn receipt_recovery_reports_the_previous_state_once_without_holding_its_gate() {
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ArcStore::open_bundle(dir.path()).unwrap();
+        attempted(&store, "late");
+        store.quarantine_side_effect("late", 2).unwrap();
+        let original = store.get_side_effect("late").unwrap().unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        block(&db);
+        let receipt = json!({"id":"actual"});
+        assert!(store.record_receipt_for(&original, &receipt, 3).is_err());
+        let mut calls = 0;
+        assert!(store.retry_saved_receipts_with(|_, _| calls += 1).is_err());
+        assert_eq!(calls, 0);
+        db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+        if committed {
+            db.execute("UPDATE side_effect_journal SET status = 'receipt', receipt = ?1 WHERE idempotency_key = 'late'",
+                [receipt.to_string()]).unwrap();
+            drop(store);
+            store = ArcStore::open_bundle(dir.path()).unwrap();
+        }
+        let mut saved = |before: &ouro_arc::SideEffectRecord, was_unknown: bool| {
+            assert_eq!(
+                before.status,
+                if committed {
+                    SideEffectStatus::Receipt
+                } else {
+                    SideEffectStatus::Unknown
+                }
+            );
+            assert!(was_unknown);
+            assert_eq!(before.idempotency_key, "late");
+            assert!(!store.has_saved_receipt("late").unwrap());
+            assert_eq!(
+                store.get_side_effect("late").unwrap().unwrap().receipt,
+                Some(receipt.clone())
+            );
+            calls += 1;
+        };
+        assert_eq!(store.retry_saved_receipts_with(&mut saved).unwrap(), 1);
+        assert_eq!(store.retry_saved_receipts_with(&mut saved).unwrap(), 0);
+        assert_eq!(calls, 1);
+        assert!(!store.record_receipt_for(&original, &receipt, 4).unwrap());
+    }
 }

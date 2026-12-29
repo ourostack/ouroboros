@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedReceipt {
@@ -20,6 +20,8 @@ struct SavedReceipt {
     receipt: Value,
     at_ms: u64,
     strict: bool,
+    #[serde(default)]
+    was_unknown: bool,
 }
 
 #[derive(Clone)]
@@ -50,6 +52,20 @@ pub(crate) fn shared_receipts(path: &std::path::Path) -> Arc<Mutex<ReceiptState>
 }
 
 impl ArcStore {
+    pub(crate) fn receipt_mutation(&self, key: &str) -> Result<MutexGuard<'_, ReceiptState>> {
+        let state = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.has_saved_receipt_in(&state, key)? {
+            return Err(ArcError::Invalid {
+                what: "send settlement",
+                detail: "delivery returned a receipt that still needs saving".into(),
+            });
+        }
+        Ok(state)
+    }
+
     fn receipts_dir(&self) -> PathBuf {
         self.path().with_extension("receipts")
     }
@@ -163,23 +179,26 @@ impl ArcStore {
         now_ms: u64,
         attempt: Option<u32>,
     ) -> Result<()> {
-        self.store_receipt_with_binding(key, receipt, now_ms, attempt, None)
+        self.store_receipt_with_binding(key, receipt, now_ms, attempt, None, false)
+            .map(|_| ())
     }
 
     /// Keeps the identity read before a receipt lookup, even if the journal becomes
-    /// unreadable while the target is answering.
+    /// unreadable while the target is answering. Returns whether this receipt
+    /// recovered an unknown delivery, so its arrival is announced only once.
     pub fn record_receipt_for(
         &self,
         record: &SideEffectRecord,
         receipt: &Value,
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.store_receipt_with_binding(
             &record.idempotency_key,
             receipt,
             now_ms,
             None,
             Some((record.digest.clone(), record.attempts)),
+            record.status == SideEffectStatus::Unknown,
         )
     }
 
@@ -190,13 +209,15 @@ impl ArcStore {
         now_ms: u64,
         attempt: Option<u32>,
         binding: Option<(String, u32)>,
-    ) -> Result<()> {
+        was_unknown: bool,
+    ) -> Result<bool> {
         let mut state = self
             .receipt_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let current = self.get_side_effect(key);
         if let Some(expected) = attempt
-            && let Ok(Some(rec)) = self.get_side_effect(key)
+            && let Ok(Some(rec)) = &current
             && (rec.attempts != expected || rec.status != SideEffectStatus::Attempted)
         {
             return Err(ArcError::Invalid {
@@ -222,16 +243,22 @@ impl ArcStore {
                 receipt: receipt.clone(),
                 at_ms: now_ms,
                 strict: attempt.is_some(),
+                was_unknown: match current {
+                    Ok(Some(rec)) => rec.status == SideEffectStatus::Unknown,
+                    _ => was_unknown,
+                },
             }),
             None => PendingReceipt::Returned(receipt.clone(), now_ms, attempt),
         };
         state.pending.entry(key.into()).or_insert(pending);
         let result = self.flush_receipt(&mut state, key);
+        let recovered = matches!(state.pending.get(key),
+            Some(PendingReceipt::Bound(saved)) if saved.was_unknown);
         if result.is_ok() {
             state.pending.remove(key);
             state.attempts.remove(key);
         }
-        result
+        result.map(|_| recovered)
     }
 
     fn flush_receipt(&self, state: &mut ReceiptState, key: &str) -> Result<()> {
@@ -256,27 +283,32 @@ impl ArcStore {
             match state.pending.get(key) {
                 Some(PendingReceipt::Bound(saved)) => saved.clone(),
                 Some(PendingReceipt::Returned(receipt, at_ms, attempt)) => {
-                    let (digest, number) = if let Some(binding) = state.attempts.get(key) {
-                        binding.clone()
-                    } else {
-                        let rec = self
-                            .get_side_effect(key)?
-                            .ok_or_else(|| ArcError::NotFound {
-                                kind: "side_effect_journal".into(),
-                                id: key.into(),
-                            })?;
-                        if rec.status == SideEffectStatus::Cleared
-                            || attempt.is_some_and(|n| {
-                                n != rec.attempts || rec.status != SideEffectStatus::Attempted
-                            })
-                        {
-                            return Err(ArcError::Invalid {
-                                what: "saved receipt",
-                                detail: "the send is settled or another attempt owns it".into(),
-                            });
-                        }
-                        (rec.digest, rec.attempts)
-                    };
+                    let (digest, number, was_unknown) =
+                        if let Some(binding) = state.attempts.get(key) {
+                            (binding.0.clone(), binding.1, false)
+                        } else {
+                            let rec =
+                                self.get_side_effect(key)?
+                                    .ok_or_else(|| ArcError::NotFound {
+                                        kind: "side_effect_journal".into(),
+                                        id: key.into(),
+                                    })?;
+                            if rec.status == SideEffectStatus::Cleared
+                                || attempt.is_some_and(|n| {
+                                    n != rec.attempts || rec.status != SideEffectStatus::Attempted
+                                })
+                            {
+                                return Err(ArcError::Invalid {
+                                    what: "saved receipt",
+                                    detail: "the send is settled or another attempt owns it".into(),
+                                });
+                            }
+                            (
+                                rec.digest,
+                                rec.attempts,
+                                rec.status == SideEffectStatus::Unknown,
+                            )
+                        };
                     if attempt.is_some_and(|expected| expected != number) {
                         return Err(ArcError::Invalid {
                             what: "attempt receipt",
@@ -290,6 +322,7 @@ impl ArcStore {
                         receipt: receipt.clone(),
                         at_ms: *at_ms,
                         strict: attempt.is_some(),
+                        was_unknown,
                     }
                 }
                 None => {
@@ -315,6 +348,15 @@ impl ArcStore {
     /// Reapply each returned receipt independently. Bad evidence stays visible as an
     /// error and still bars resending its key, without blocking the other receipts.
     pub fn retry_saved_receipts(&self) -> Result<usize> {
+        self.retry_saved_receipts_with(|_, _| {})
+    }
+
+    /// Calls `saved` outside the receipt lock with the previous journal and whether
+    /// this receipt recovered unknown delivery, including a previous commit awaiting cleanup.
+    pub fn retry_saved_receipts_with(
+        &self,
+        mut saved: impl FnMut(&SideEffectRecord, bool),
+    ) -> Result<usize> {
         let mut state = self
             .receipt_gate
             .lock()
@@ -374,17 +416,37 @@ impl ArcStore {
             state.pending.remove(&key);
         }
         let keys: Vec<_> = state.pending.keys().cloned().collect();
+        let mut recovered = Vec::new();
         for key in keys {
+            let before = match self.get_side_effect(&key) {
+                Ok(before) => before,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    continue;
+                }
+            };
+            let was_unknown = before
+                .as_ref()
+                .is_some_and(|record| record.status == SideEffectStatus::Unknown)
+                || matches!(state.pending.get(&key),
+                    Some(PendingReceipt::Bound(saved)) if saved.was_unknown);
             match self.flush_receipt(&mut state, &key) {
                 Ok(()) => {
                     state.pending.remove(&key);
                     state.attempts.remove(&key);
                     count += 1;
+                    if let Some(before) = before {
+                        recovered.push((before, was_unknown));
+                    }
                 }
                 Err(e) => {
                     error.get_or_insert(e);
                 }
             }
+        }
+        drop(state);
+        for (record, was_unknown) in recovered {
+            saved(&record, was_unknown);
         }
         error.map_or(Ok(count), Err)
     }

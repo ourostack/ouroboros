@@ -1103,7 +1103,7 @@ impl Host {
         &self,
         record: &SideEffectRecord,
         receipt: &Value,
-    ) -> ouro_arc::Result<()> {
+    ) -> ouro_arc::Result<bool> {
         self.inner
             .store
             .record_receipt_for(record, receipt, self.now())
@@ -1114,7 +1114,18 @@ impl Host {
     }
 
     fn retry_saved_receipts(&self) -> bool {
-        let waiting = match self.inner.store.retry_saved_receipts() {
+        let waiting = match self
+            .inner
+            .store
+            .retry_saved_receipts_with(|before, was_unknown| {
+                if let Err(error) = self.finish_recovered_receipt(before, was_unknown) {
+                    self.alert(
+                        "outbound_receipt_not_saved",
+                        &before.idempotency_key,
+                        &error.to_string(),
+                    );
+                }
+            }) {
             Ok(_) => {
                 self.inner
                     .receipt_save_failed
@@ -1151,6 +1162,51 @@ impl Host {
             }
         }
         waiting
+    }
+
+    fn finish_recovered_receipt(
+        &self,
+        before: &SideEffectRecord,
+        was_unknown: bool,
+    ) -> ouro_arc::Result<()> {
+        if !was_unknown || before.action != method::OUTBOUND {
+            return Ok(());
+        }
+        let key = &before.idempotency_key;
+        let (record, stored) = self.inner.store.get_side_effect_and_payload(key)?;
+        let invalid = || ouro_arc::ArcError::Invalid {
+            what: "receipt recovery",
+            detail: "the saved outbound receipt and payload no longer match".into(),
+        };
+        let record = record
+            .filter(|record| {
+                record.status == SideEffectStatus::Receipt
+                    && record.digest == before.digest
+                    && record.attempts == before.attempts
+            })
+            .ok_or_else(invalid)?;
+        let stored = stored.ok_or_else(invalid)?;
+        if stored.kind != SideEffectPayloadKind::NonApproval {
+            return Ok(());
+        }
+        if !ct_eq_bytes(
+            record.digest.as_bytes(),
+            digest_of(&stored.payload).as_bytes(),
+        ) {
+            return Err(invalid());
+        }
+        let params: OutboundParams = serde_json::from_value(stored.payload)?;
+        if params.idempotency_key != *key {
+            return Err(invalid());
+        }
+        if params.transport == "imessage" && params.composed_ui.is_none() {
+            self.answer_arrived(
+                "imessage",
+                &params,
+                record.receipt.as_ref().ok_or_else(invalid)?,
+            );
+        }
+        Ok(())
     }
 
     /// Opens again the approvals still open in the store.
@@ -6951,8 +7007,8 @@ impl Host {
             }
             match link.imessage_receipt(&params, left) {
                 Ok(receipt) => {
-                    self.record_returned_receipt_for(&record, &receipt)?;
-                    if params.composed_ui.is_none() {
+                    let recovered = self.record_returned_receipt_for(&record, &receipt)?;
+                    if recovered && params.composed_ui.is_none() {
                         self.answer_arrived("imessage", &params, &receipt);
                     }
                     changed = true;
