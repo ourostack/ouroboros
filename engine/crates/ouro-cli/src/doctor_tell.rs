@@ -1297,9 +1297,16 @@ mod tests {
                 .unwrap()
                 .with_clock(clock.clone());
             let gap = |at| {
-                daemon.arc_store().unwrap().put_record("event_relay", "cursor",
-                    &json!({"at_ms":clock.now_ms(),"gap":{"missed":3,"at_ms":at,"since_ms":at}}))
-                    .unwrap();
+                let store = daemon.arc_store().unwrap();
+                let body = json!({"at_ms":clock.now_ms(),
+                    "gap":{"missed":3,"at_ms":at,"since_ms":at}});
+                match store.get_record("event_relay", "cursor").unwrap() {
+                    Some(record) => {
+                        store.cas_update("event_relay", "cursor", record.generation, &body)
+                    }
+                    None => store.put_record("event_relay", "cursor", &body),
+                }
+                .unwrap();
             };
             let read = || {
                 let data = json!({"events":events::doctor(&daemon), "lanes":{}});

@@ -266,8 +266,11 @@ pub fn write_doctor_said(
     if let Some(at) = modified {
         file.as_file().set_modified(at)?;
     }
-    file.persist(doctor_said(root))
-        .map_err(|error| error.error)?;
+    let (_file, path) = file.keep().map_err(|error| error.error)?;
+    let mut path = tempfile::TempPath::try_from_path(path)?;
+    // Rust's rename supports open Windows readers; tempfile's MoveFileExW does not.
+    std::fs::rename(&path, doctor_said(root))?;
+    path.disable_cleanup(true);
     Ok(())
 }
 
