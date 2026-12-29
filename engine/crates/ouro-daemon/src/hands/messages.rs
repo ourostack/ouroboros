@@ -1399,7 +1399,12 @@ mod tests {
         watch.body["status"] = json!("cancelled");
         let store = &tools.store;
         store
-            .put_record(KIND_SCHEDULED_TASKS, &watch.id, &watch.body)
+            .cas_update(
+                KIND_SCHEDULED_TASKS,
+                &watch.id,
+                watch.generation,
+                &watch.body,
+            )
             .unwrap();
         assert!(ask().contains("You'll be told"));
         assert_eq!(tasks().len(), 2, "the cancelled one tells nobody");
