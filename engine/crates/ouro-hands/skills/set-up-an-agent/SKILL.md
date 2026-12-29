@@ -30,9 +30,10 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
    computer for it, say that they need one, and stop there.
    - A Mac: they can talk to it on Telegram, so they never need a terminal.
    - Linux or Windows: it works, and they talk to it in a terminal there.
-   - After the computer restarts, the agent starts again by itself: on Linux
-     with the computer, on a Mac or Windows once they sign in. Tell them that
-     before they choose.
+   - After the computer restarts, the agent starts again by itself once they
+     sign in. On a Linux computer nobody signs in to, somebody has to unlock
+     its keyring first, every time. Tell them that before they choose, and
+     pass on anything `hatch` says about starting after a restart.
 5. An account for one model. Say it early and plainly: the agent thinks with a
    model, and that costs money. Any one of these does:
    - Anthropic: an API key from platform.claude.com. A Claude subscription

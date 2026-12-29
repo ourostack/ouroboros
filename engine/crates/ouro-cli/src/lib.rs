@@ -2549,6 +2549,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             "sense_socket": desc.sense_socket,
             "already_running": true,
             "systemd_unit": systemd_unit,
+            "startup": startup_message.trim(),
             "first_backup": backup,
         }));
         out.next = vec![
@@ -2907,6 +2908,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 "already_running": false,
                 "launch_agent": launch_agent,
                 "systemd_unit": systemd_unit,
+                "startup": startup_message.trim(),
                 "first_backup": backup,
             }));
             out.next = vec![

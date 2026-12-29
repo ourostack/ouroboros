@@ -210,7 +210,9 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
             format!("{fix}; then run `{again}`, which carries on from there"),
         )
     };
-    if let Some((problem, fix)) = went_wrong((hands.start)(open(&root)?)) {
+    let started = (hands.start)(open(&root)?);
+    let again_later = starts_again(&started);
+    if let Some((problem, fix)) = went_wrong(started) {
         return Err(half(format!("it didn't start: {problem}"), &fix));
     }
     let mut bot = None;
@@ -278,7 +280,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         false => "",
     };
     let summary = format!(
-        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older} Delete {file}: it holds secrets.",
+        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older}{again_later} Delete {file}: it holds secrets.",
         hands.computer
     );
     let mut out = done(&answers, &root, &summary);
@@ -296,7 +298,9 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
 /// An agent whose setup got to the end is only seen to be running: what it is by now is its own.
 fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<ExecResult, Stop> {
     let agent = &answers.agent;
-    if let Some((problem, fix)) = went_wrong((hands.start)(open(root)?)) {
+    let started = (hands.start)(open(root)?);
+    let again_later = starts_again(&started);
+    if let Some((problem, fix)) = went_wrong(started) {
         return Err(stop(
             "hatch_unfinished",
             format!("{agent} is set up, and didn't start: {problem}"),
@@ -304,7 +308,7 @@ fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<
         ));
     }
     let summary = format!(
-        "{agent} was already set up here for {}, and it is running. Nothing in it was changed.",
+        "{agent} was already set up here for {}, and it is running. Nothing in it was changed.{again_later}",
         answers.person
     );
     let mut out = done(answers, root, &summary);
@@ -358,6 +362,18 @@ fn went_wrong(step: ExecResult) -> Option<(String, String)> {
     let error = outcome.error?;
     let fix = error.fix.unwrap_or_else(|| "clear what it names".into());
     Some((error.problem, fix))
+}
+
+/// What `up` said about starting the agent again after a restart: how it will, or why that isn't
+/// sure. Nothing when that was set up before.
+fn starts_again(step: &ExecResult) -> String {
+    let ExecResult::Outcome { outcome, .. } = step else {
+        return String::new();
+    };
+    match outcome.data.as_ref().and_then(|d| d["startup"].as_str()) {
+        Some(said) if !said.is_empty() => format!(" {said}"),
+        _ => String::new(),
+    }
 }
 
 /// The text of a file, in UTF-8 or as PowerShell's `>` and `Set-Content -Encoding UTF8` save it.
