@@ -1,7 +1,7 @@
 //! Personal continuity while awake: exact friend resolution, promise tracking and episodic
 //! recall, end to end through the memory tools, the friend context and daemon turns.
 
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
+use ouro_arc::{ArcStore, Calendar, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
@@ -660,8 +660,12 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         n.set(n.get() + 1);
         let id = format!("ep-{}", n.get());
         let timestamp = if when.len() == 10 {
-            // The same day from Honolulu to Auckland, wherever the test runs.
-            format!("{when}T10:30:00Z")
+            // That day's start in the zone memory goes by here, this machine's.
+            let day = Calendar::new(jiff::tz::TimeZone::system());
+            let at_ms = i64::try_from(day.start(when).unwrap()).unwrap();
+            jiff::Timestamp::from_millisecond(at_ms)
+                .unwrap()
+                .to_string()
         } else {
             when.to_string()
         };
