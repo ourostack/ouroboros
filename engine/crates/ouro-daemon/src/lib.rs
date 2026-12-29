@@ -7908,13 +7908,13 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        // What this turn has said in the steps the chat kept, an earlier try's included.
+        let words = |key: &String| resume::said(&history, key, turn_start);
+        let kept_words = RefCell::new(original_key.as_ref().map(words).unwrap_or_default());
         // History persistence during approval resume is fatal and serialized with SQLite
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
-        // What this turn has said in the steps the chat kept, an earlier try's included.
-        let words = |key: &String| resume::said(&history, key, turn_start);
-        let kept_words = RefCell::new(original_key.as_ref().map(words).unwrap_or_default());
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut said = String::new();
             if let Some(key) = &original_key {
