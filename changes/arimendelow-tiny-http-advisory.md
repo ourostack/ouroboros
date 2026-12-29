@@ -1,0 +1,1 @@
+- Ouro's local web listeners, such as the ones that receive iMessage and Telegram messages, now refuse a request whose headers hide a line break. Before, a value like that could have added headers to a reply.
