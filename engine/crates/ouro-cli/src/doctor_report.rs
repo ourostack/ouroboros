@@ -1487,25 +1487,41 @@ fn copies_line(data: &Value) -> Line {
         ),
         (of::COPIES_TOO_FEW, None) => {
             let alive = health.live.join(", ");
-            let others: Vec<String> = known
+            let (stopped, unheard): (Vec<&Value>, Vec<&Value>) = known
                 .iter()
                 .filter(|c| c["here"] != true && c["unreadable"] != true)
-                .map(|c| text(&c["name"]))
-                .collect();
-            if others.is_empty() {
+                .partition(|c| c["stopped"] == true);
+            let names = |of: &[&Value]| of.iter().map(|c| text(&c["name"])).collect::<Vec<_>>();
+            if stopped.is_empty() && unheard.is_empty() {
                 (
                     format!("{says}. Only this copy has ever been heard from, so if {alive} goes down, the agent goes dark"),
                     add.to_string(),
                     "human-choice",
                 )
             } else {
+                let mut steps = Vec::new();
+                if !stopped.is_empty() {
+                    steps.push(format!(
+                        "start the {} on {} with `ouro-v2 up` there",
+                        if stopped.len() == 1 { "copy" } else { "copies" },
+                        and_list(&names(&stopped))
+                    ));
+                }
+                // A daemon that runs on a busy machine or behind a slow remote is unheard too.
+                if !unheard.is_empty() {
+                    let who = and_list(&names(&unheard));
+                    steps.push(format!(
+                        "{who} may be running with a late note: run `ouro-v2 doctor` again in a few minutes. If {who} {} still quiet, run `ouro-v2 doctor` there: it says whether the daemon runs and what to do",
+                        if unheard.len() == 1 { "is" } else { "are" }
+                    ));
+                }
                 (
-                    format!("{says}. Only {alive} is alive, so if it goes down, the agent goes dark"),
-                    format!(
-                        "start the {} on {} with `ouro-v2 up` there; if that machine is gone, {add}",
-                        if others.len() == 1 { "copy" } else { "copies" },
-                        and_list(&others)
-                    ),
+                    if unheard.is_empty() {
+                        format!("{says}. Only {alive} is alive, so if it goes down, the agent goes dark")
+                    } else {
+                        format!("{says}. Only {alive} is known to be alive. If no other copy is, the agent goes dark when it goes down")
+                    },
+                    format!("{}. If a machine is gone, {add}", steps.join(". ")),
                     "agent-runnable",
                 )
             }
@@ -2706,7 +2722,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["here"] != true && c["stopped"] != true && c["alive"] != true);
+        .filter(|c| c["here"] != true && c["stopped"] != true && c["alive"] != true)
+        // The `copies` line has it, and a note this late is no reason to stop its copy.
+        .filter(|c| !crate::copy_inventory::only_late(c));
     for copy in remote
         .chain(data["silent_copies"].as_array().into_iter().flatten())
         .filter(|c| !crate::copy_inventory::told_of(data, c))
@@ -4514,6 +4532,81 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_late_note_a_stop_and_a_failed_note_each_get_their_own_advice() {
+        // What every line says and advises, but for how to add a machine, which has `up` in it.
+        let said = |other: Value, own_fault: Option<&str>| {
+            let mut d = data();
+            d["running"] = json!(true);
+            d["answers"] = json!(true);
+            d["copies"] = json!([
+                {"machine": "m-mini", "name": "mini", "host": "h1", "here": true, "alive": true,
+                    "stopped": false, "seen_s_ago": 5},
+                other,
+            ]);
+            d["copy_starts"] = json!([{"machine": "m-studio", "name": "studio", "build": "b",
+                "silent": false, "stopped": other["stopped"]}]);
+            if let Some(why) = own_fault {
+                d["local_copies"] = json!([{"here": true, "running": true, "note_problem": why,
+                    "failed_since_ms": 1_797_760_800_000_u64}]);
+            }
+            let line = copies_line(&d);
+            let about: Vec<_> = lines(&d)
+                .into_iter()
+                .filter(|l| ["quiet copy", "copy start"].contains(&l.area.as_str()))
+                .collect();
+            let fix = line.fix.unwrap_or_default();
+            let fix = fix
+                .split(". If a machine is gone")
+                .next()
+                .unwrap()
+                .to_string();
+            (line.ok, line.says, fix, about.len())
+        };
+        let studio = |stopped: bool, ago_s: u64, alive: bool| {
+            json!({"machine": "m-studio", "name": "studio", "host": "h2", "here": false,
+                "alive": alive, "stopped": stopped, "seen_s_ago": ago_s, "last_seen_ms": 1_000})
+        };
+
+        // Late, as on 29 December 2026 when its daemon had run for five hours (#4626).
+        let (ok, says, fix, about) = said(studio(false, 5 * 60, false), None);
+        assert!(
+            !ok && says.contains("studio: last heard from 5 min ago"),
+            "{says}"
+        );
+        assert!(
+            fix.contains("studio may be running with a late note"),
+            "{fix}"
+        );
+        assert!(
+            !fix.contains("ouro-v2 up") && !fix.contains("ouro-v2 down"),
+            "{fix}"
+        );
+        assert_eq!(about, 0, "no other line tells anyone to stop it");
+        // The next note clears it.
+        let (ok, _, fix, about) = said(studio(false, 5, true), None);
+        assert!(ok && fix.is_empty() && about == 0, "{fix}");
+        // Quiet for hours, it is named so it can be found and stopped, and still not started blind.
+        let (_, _, fix, about) = said(studio(false, 3 * 3_600, false), None);
+        assert!(!fix.contains("ouro-v2 up"), "{fix}");
+        assert_eq!(about, 1);
+
+        // It said it stopped.
+        let (ok, says, fix, about) = said(studio(true, 5 * 60, false), None);
+        assert!(!ok && says.contains("studio: stopped 5 min ago"), "{says}");
+        assert_eq!(fix, "start the copy on studio with `ouro-v2 up` there");
+        assert_eq!(about, 0);
+
+        // This copy's own note failed: git's words, whatever the other copy does.
+        let refused = Some("can't publish its note: remote: not that ref");
+        let (ok, says, fix, _) = said(studio(false, 5, true), refused);
+        assert!(!ok && says.contains("remote: not that ref"), "{says}");
+        assert!(
+            fix.contains("refs/ouro/copies/*") && !fix.contains("ouro-v2 up"),
+            "{fix}"
+        );
+    }
+
+    #[test]
     fn the_copies_line_is_green_only_for_two_live_copies_on_two_machines() {
         let mut d = data();
         let here = json!({"name": "mini", "host": "h1", "here": true, "alive": true,
@@ -4568,17 +4661,16 @@ for line in sys.stdin:
             line
         };
 
-        // The other live copy has gone quiet: start it, or add one elsewhere.
+        // The other live copy has gone quiet: start only the one that said it stopped.
         let mut quiet = d["copies"].clone();
         quiet[1]["alive"] = json!(false);
         let line = red(quiet);
         assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
-        assert!(
-            line.says
-                .ends_with("Only mini is alive, so if it goes down, the agent goes dark")
-        );
+        assert!(line.says.contains("Only mini is known to be alive"));
         let fix = line.fix.unwrap();
-        assert!(fix.starts_with("start the copies on studio, attic and shed with `ouro-v2 up`"));
+        assert!(fix.starts_with(
+            "start the copy on attic with `ouro-v2 up` there. studio and shed may be running"
+        ));
         assert_eq!(line.actor.as_deref(), Some("agent-runnable"));
 
         // Never another copy: which machine gets one is a person's call.

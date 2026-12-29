@@ -1,0 +1,1 @@
+When another copy's note is only late, as on a busy machine, `ouro-v2 doctor` no longer tells you to start or stop that copy. It says the copy may be running, to look again in a few minutes, and to run doctor there if it stays quiet. A copy that said it stopped still gets the advice to start it.
