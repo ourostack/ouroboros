@@ -8,7 +8,7 @@
 
 use crate::hands::{outbound_record::keep_sends_of_hidden, tools};
 use crate::{Delivered, TurnRequest, deliveries};
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, SessionHistoryTail};
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
@@ -27,11 +27,15 @@ pub(crate) const REFUSED: &str = "model refused the turn";
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
-pub(crate) fn needs_projection(store: &ArcStore, ids: &[String]) -> ouro_arc::Result<bool> {
-    if ids.iter().any(|id| id.starts_with(NOTE_MARK)) {
+pub(crate) fn needs_projection(
+    store: &ArcStore,
+    tail: &SessionHistoryTail,
+) -> ouro_arc::Result<bool> {
+    if tail.ids.iter().any(|id| id.starts_with(NOTE_MARK)) {
         return Ok(true);
     }
-    let keys: Vec<_> = ids.iter().filter_map(|id| id.strip_prefix(MARK)).collect();
+    let opened = tail.ids.iter().filter_map(|id| id.strip_prefix(MARK));
+    let keys: Vec<_> = opened.chain(tail.cut_from.as_deref()).collect();
     Ok(!store.refused_keys(&keys)?.is_empty())
 }
 
@@ -48,11 +52,11 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 /// unrelated turns in the same session, so each opening starts a new span. What another session
 /// sent the chat meanwhile stays, even when only a hidden turn's steps hold it.
 pub(crate) fn hide_refused(store: &ArcStore, history: &mut Vec<Message>) -> ouro_arc::Result<()> {
-    let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
+    let keys: Vec<_> = history.iter().filter_map(turn_from_here).collect();
     let refused = store.refused_keys(&keys)?;
     let mut hidden = false;
     for message in history.iter_mut() {
-        if let Some(key) = turn_key(message) {
+        if let Some(key) = turn_from_here(message) {
             hidden = refused.contains(key);
         }
         let suppress = match message.id.as_deref() {
@@ -71,13 +75,18 @@ pub(crate) fn turn_key(message: &Message) -> Option<&str> {
     message.id.as_deref()?.strip_prefix(MARK)
 }
 
+/// The turn whose messages start here: its opening, or what a trim left of it.
+pub(crate) fn turn_from_here(message: &Message) -> Option<&str> {
+    turn_key(message).or(message.cut_from.as_deref())
+}
+
 /// The pending file can be gone by the next attempt. Recover only the IDs
 /// checkpointed with this turn, even if another turn ran between attempts.
 pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_core::CancelToken) {
     let mut own = false;
     for message in history {
-        if let Some(opening) = turn_key(message) {
-            own = opening == key;
+        if let Some(turn) = turn_from_here(message) {
+            own = turn == key;
         }
         if own {
             for id in &message.read_notes {
