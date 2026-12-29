@@ -23,7 +23,9 @@ use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
-use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
+use crate::hands::outbound_record::{
+    OutboundRecorder, Sent, SessionRecord, delivered_conversation, note_read, sent_text,
+};
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
@@ -66,7 +68,7 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Destination, Host};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
@@ -1275,6 +1277,15 @@ impl DaemonTools {
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let saved_step = made_here && ctx.subagent_depth == 0 && !ctx.approved;
+        if saved_step && to.thread_id.is_some() {
+            let store = self
+                .store
+                .as_ref()
+                .ok_or_else(|| harness_gap("the store is not open"))?;
+            bind_send_call(store, &ctx.session_id, call_id, input, &idempotency_key)
+                .map_err(|e| format!("could not save the threaded call before sending: {e}"))?;
+        }
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
@@ -1307,8 +1318,8 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
-        if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
-            bind_imessage_call(
+        if sense == IMESSAGE_SENSE && saved_step {
+            bind_send_call(
                 host.store(),
                 &ctx.session_id,
                 call_id,
@@ -1333,13 +1344,7 @@ impl DaemonTools {
             && !host
                 .was_handed(sense, &idempotency_key)
                 .map_err(|e| e.to_string())?
-            && let Some((message_id, ago_ms)) = host.sent_already(
-                sense,
-                conversation_id,
-                to.in_reply_to,
-                goes,
-                &idempotency_key,
-            )
+            && let Some((message_id, ago_ms)) = host.sent_already_to(to, goes, &idempotency_key)
         {
             let call = (ctx.session_id.clone(), sent_content(&to, text));
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -1355,8 +1360,8 @@ impl DaemonTools {
             }
         }
         // One voice per chat: a message from any other session goes out through the turn running
-        // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
-        if attachments.is_empty() {
+        // there (see `Host::relay`). A hand-off carries neither files nor a thread address.
+        if attachments.is_empty() && to.thread_id.is_none() {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
@@ -1397,14 +1402,8 @@ impl DaemonTools {
                             format!("could not save the iMessage turn before sending: {e}")
                         })?;
                 }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
-                    conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
+                let (message_id, replayed) =
+                    host.send_proactive_to(to, goes, &attachments, &idempotency_key)?;
                 Ok(Sent {
                     said: sent_text(
                         text,
@@ -1441,6 +1440,7 @@ impl DaemonTools {
         if let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt) {
             receipt["delivered_at"] = first["delivered_at"].clone();
         }
+        describe_thread(&mut receipt, to.thread_id);
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
         }
@@ -2163,7 +2163,7 @@ impl ToolExecutor for DaemonTools {
                     "properties": {
                         AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
-                        "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
+                        "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). You can copy a session id from the board or peek_session, including its #thread. If the sense can't send to threads, the receipt says it went to the main chat."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
@@ -2470,14 +2470,6 @@ impl BundleExtensions {
 /// What `in_reply_to` does and when to use it, for every tool that sends into a chat.
 const IN_REPLY_TO: &str = "Id of a message to answer in its reply thread (iMessage, Telegram and Teams chats; other senses ignore it). Answer where they wrote. A message headed `[message <id>, replying to ...]` was written in a thread: give its own id, the one right after `[message`, so that topic stays there. Any other was written in the main chat: leave this out, since its id would start a new thread under it. When two threads wait on you, or a thread and the main chat, send each its own message about its own topic.";
 
-/// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
-/// answers inline, if `in_reply_to` names one.
-pub(crate) struct Destination<'a> {
-    pub(crate) sense: &'a str,
-    pub(crate) conversation_id: &'a str,
-    pub(crate) in_reply_to: Option<&'a str>,
-}
-
 /// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
 fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> String {
     // The now board splits the key at its colons to find the session.
@@ -2489,11 +2481,18 @@ fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> Stri
 
 /// What a `send_message` sends besides its files, as its idempotency key digests it.
 fn sent_content(to: &Destination<'_>, text: &str) -> String {
+    let thread = to
+        .thread_id
+        .map(|id| format!("\0thread_id\0{id}"))
+        .unwrap_or_default();
     let reply = to
         .in_reply_to
         .map(|id| format!("\0in_reply_to\0{id}"))
         .unwrap_or_default();
-    format!("{}\0{}\0{text}{reply}", to.sense, to.conversation_id)
+    format!(
+        "{}\0{}\0{text}{reply}{thread}",
+        to.sense, to.conversation_id
+    )
 }
 
 /// A file of a message, as the same key digests it.
@@ -2563,7 +2562,7 @@ pub(crate) fn send_binding(
     format!("{:x}", Sha256::digest(identity.as_bytes()))
 }
 
-fn bind_imessage_call(
+fn bind_send_call(
     store: &ArcStore,
     session: &str,
     id: &str,
@@ -2597,7 +2596,7 @@ fn bind_imessage_call(
     store.bind_send(&send_binding(session, turn, step, id, input), key)
 }
 
-/// The result of a call that went out before the turn was cut off. A saved iMessage
+/// The result of a call that went out before the turn was cut off. A saved iMessage or threaded
 /// step must have its own binding; never guess by re-reading the original file.
 pub(crate) fn sent_receipt(
     store: &ArcStore,
@@ -2609,16 +2608,6 @@ pub(crate) fn sent_receipt(
 ) -> ouro_arc::Result<Option<String>> {
     let Ok(to) = destination(input) else {
         return Ok(None);
-    };
-    // A session-prefixed target is valid tool input, but the sense bridge compares
-    // actual chat IDs to decide whether another final reply is needed.
-    let delivered = |receipt: Value| {
-        if to.sense == IMESSAGE_SENSE {
-            let target = json!({"sense":to.sense,"conversation_id":to.conversation_id});
-            said_receipt(&target, &receipt)
-        } else {
-            said_receipt(input, &receipt)
-        }
     };
     if let Some(step) = step
         && to.sense == IMESSAGE_SENSE
@@ -2641,18 +2630,26 @@ pub(crate) fn sent_receipt(
         {
             return Ok(None);
         }
-        return Ok(record.receipt.map(delivered));
+        return Ok(record
+            .receipt
+            .map(|r| said_receipt(to, &r, Some(&sent.payload))));
     }
-    let Some(key) = sent_key(session_id, call_id, input) else {
+    let key = match step {
+        Some(step) if to.thread_id.is_some() => {
+            store.bound_send(&send_binding(session_id, turn, step, call_id, input))?
+        }
+        _ => sent_key(session_id, call_id, input),
+    };
+    let Some(key) = key else {
         return Ok(None);
     };
-    let row = store.get_side_effect(&key)?;
+    let (row, sent) = store.get_side_effect_and_payload(&key)?;
     Ok(row.and_then(|row| {
         let receipt = row.receipt?;
         // Another copy's says whether it delivered the message or handed it to a turn.
         Some(match row.action == ouro_arc::SENT_ELSEWHERE {
             true => replayed_elsewhere(receipt),
-            false => delivered(receipt),
+            false => said_receipt(to, &receipt, sent.as_ref().map(|s| &s.payload)),
         })
     }))
 }
@@ -2697,7 +2694,7 @@ pub(crate) fn is_same_message(
         && record.digest == format!("{digest:x}")
         && payload["idempotency_key"] == record.idempotency_key
         && payload["transport"] == address.0
-        && payload.get("thread_id").is_none_or(Value::is_null)
+        && payload["thread_id"] == json!(to.thread_id)
         && payload.get("composed_ui").is_none_or(Value::is_null)
         && [to.conversation_id, &address.1, given]
             .iter()
@@ -2737,23 +2734,49 @@ fn report_text_only(receipt: &mut Value) -> bool {
     true
 }
 
-/// What a `send_message` with `input` says when it went out before, with `receipt`.
-pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
-    // Another machine gave it to a turn there to say, so it may not have been sent.
-    if receipt["handed"] == true {
-        let to = |key: &str| input[key].as_str().unwrap_or_default();
-        return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
+/// Use the session the host journaled, even if a reconnect changed its capabilities.
+fn describe_thread(out: &mut Value, requested: Option<&str>) {
+    let Some(thread) = requested else { return };
+    let Some((transport, chat)) = out["session"].as_str().and_then(|id| id.split_once(':')) else {
+        return;
+    };
+    // Keep the requested DID in `conversation_id` for retries after a key change.
+    // `session` names the peer and thread the host actually reached.
+    let (_, actual) = ouro_arc::split_thread(transport, chat);
+    if let Some(id) = actual {
+        out["thread_id"] = json!(id);
+    } else {
+        out["thread_fallback"] = json!(format!(
+            "This sense can't send to thread `{thread}`. The message went to the main chat."
+        ));
     }
-    let mut result = json!({
+}
+
+/// What a `send_message` says when it went out before, locally or on another copy.
+pub(crate) fn said_receipt(
+    to: Destination<'_>,
+    receipt: &Value,
+    payload: Option<&Value>,
+) -> String {
+    if receipt["handed"] == true {
+        return handed_over(to.sense, to.conversation_id, ALREADY_HANDED);
+    }
+    let mut out = json!({
         "delivered": true,
-        "sense": input["sense"],
-        "conversation_id": input["conversation_id"],
+        "sense": to.sense,
+        "conversation_id": to.conversation_id,
         "message_id": receipt["external_message_id"],
         "delivered_at": receipt["delivered_at"],
         "replayed": true,
     });
-    report_text_only(&mut result);
-    result.to_string()
+    if let Some((transport, chat, thread)) = payload.and_then(delivered_conversation) {
+        out["session"] = json!(ouro_arc::chat_session(transport, chat, thread));
+    } else if let Some(session) = receipt["session"].as_str() {
+        out["session"] = json!(session);
+    }
+    describe_thread(&mut out, to.thread_id);
+    report_text_only(&mut out);
+    out.to_string()
 }
 
 pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
@@ -2764,18 +2787,22 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .ok_or_else(|| "`sense` (non-empty string) is required".to_string())?;
     let conversation_id = input["conversation_id"]
         .as_str()
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
-    // A session is named `<sense>:<conversation_id>` wherever an agent sees it (peek_session,
-    // the now board, a friend's handle), so a session id passed here means its conversation.
-    // No sense's own conversation ids start with its name, so the prefix is never theirs.
-    let conversation_id = conversation_id
+    // Only a session name gives `#` a meaning. A native chat id is opaque.
+    let (conversation_id, thread_id) = conversation_id
         .strip_prefix(sense)
         .and_then(|rest| rest.strip_prefix(':'))
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|rest| !rest.is_empty())
-        .unwrap_or(conversation_id);
+        .map_or((conversation_id, None), |chat| {
+            ouro_arc::split_thread(sense, chat)
+        });
+    let conversation_id = conversation_id.trim_end();
+    if conversation_id.is_empty() || thread_id.is_some_and(|t| t.trim().is_empty()) {
+        return Err("Use a session id from `peek_session` or the bare conversation id.".into());
+    }
     let in_reply_to = match &input["in_reply_to"] {
         Value::Null => None,
         // Some models fill every field, so a blank one names no message.
@@ -2792,6 +2819,7 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
     Ok(Destination {
         sense,
         conversation_id,
+        thread_id,
         in_reply_to,
     })
 }

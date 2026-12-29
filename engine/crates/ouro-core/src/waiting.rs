@@ -83,14 +83,18 @@ impl Wait {
 impl Waiting {
     /// Whether `call` is a message to them.
     pub fn reaches_them(&self, call: &ToolCall) -> bool {
-        let arg = |key: &str| call.input[key].as_str().map(str::trim);
         call.name == "send_message"
-            && arg("sense") == Some(self.sense.as_str())
-            && arg("conversation_id").is_some_and(|id| {
+            && call.input["sense"].as_str().map(str::trim) == Some(self.sense.as_str())
+            && call.input["conversation_id"].as_str().is_some_and(|id| {
                 // `send_message` also takes the session id, `<sense>:<conversation>`.
-                let bare = id.strip_prefix(&self.sense);
-                id == self.conversation_id
-                    || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
+                let id = id.trim_start();
+                let bare = id
+                    .strip_prefix(&self.sense)
+                    .and_then(|b| b.strip_prefix(':'));
+                match bare {
+                    Some(chat) if chat.contains('#') => chat == self.conversation_id,
+                    _ => bare.unwrap_or(id).trim_end() == self.conversation_id,
+                }
             })
     }
 
@@ -171,6 +175,13 @@ mod tests {
             input: json!({"sense": sense, "conversation_id": conv, "text": "on it"}),
         };
         assert!(ari().reaches_them(&send(" teams ", " chat-1 ")));
+        let topic = Waiting {
+            sense: "a2a".into(),
+            conversation_id: "did:key:p#topic ".into(),
+            ..ari()
+        };
+        assert!(topic.reaches_them(&send("a2a", "a2a:did:key:p#topic ")));
+        assert!(!topic.reaches_them(&send("a2a", "a2a:did:key:p#topic")));
         assert!(!ari().reaches_them(&send("teams", "chat-2")));
         assert!(!ari().reaches_them(&send("telegram", "chat-1")));
         let mut shell = send("teams", "chat-1");
