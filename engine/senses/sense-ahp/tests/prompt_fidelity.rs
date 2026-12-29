@@ -187,6 +187,8 @@ impl Rig {
         policy.extra_staging_roots.push(state.join("senses"));
         configure(&mut policy);
         let mut config = HostConfig::new("testagent", policy.clone());
+        // No test here sends a burst, and the 3 s wait for one left `T` only 2 s for the turn.
+        config.settle_ms = 0;
         config.senses = vec![SenseBinding::new(
             SENSE_ID,
             TOKEN,
