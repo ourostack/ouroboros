@@ -1187,6 +1187,8 @@ export class BitwardenCredentialStore implements CredentialStore {
       if (shouldUseStructuredItemLookup(domain)) {
         this.structuredItemCache = null
       }
+      // bw reads its own copy of the vault, which misses what another machine saved since its last sync.
+      if (data.combine) await this.execBw(["sync"], session)
       const existing = await this.findItemByDomain(domain, session)
       const password = passwordToSave(data, existing)
       const item = {
@@ -1306,7 +1308,7 @@ export class BitwardenCredentialStore implements CredentialStore {
    * vault goes through bw instead (no native client, or one that does not support this vault).
    */
   private async storeNatively(domain: string, data: CredentialWrite): Promise<boolean> {
-    return this.withNativeClient(async (client) => {
+    const write = async (client: NonNullable<BitwardenCredentialStore["nativeReader"]>): Promise<true> => {
       client.invalidate()
       const existing = (await client.items()).find((item) => item.name === domain)
       const password = passwordToSave(data, existing)
@@ -1317,6 +1319,15 @@ export class BitwardenCredentialStore implements CredentialStore {
       const saved = (await client.items()).find((item) => item.name === domain) ?? null
       this.assertStoredCredentialMatches(domain, { ...data, password }, saved)
       return true
+    }
+    return this.withNativeClient(async (client) => {
+      try {
+        return await write(client)
+      } catch (error) {
+        // The item changed between the read and the save, so the server refused it. Combine with what it holds now.
+        if (!data.combine || !/out of date/i.test(String(error))) throw error
+        return write(client)
+      }
     }, false)
   }
 
