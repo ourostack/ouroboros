@@ -15,7 +15,10 @@ use ouro_arc::{
     ArcStore, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask, TASK_WATCHING,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{ContentBlock, Message, OsRng, Role, ToolContext, Trust, random_hex};
+use ouro_core::{
+    ContentBlock, Message, OsRng, Role, ToolContext, Trust, deed, random_hex, telling_arg,
+};
+use ouro_hands::alarms::brief;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -469,6 +472,40 @@ fn last_text(history: &[Message]) -> String {
         .unwrap_or_default()
 }
 
+/// What a job whose saved history is `history` is doing now, for the chat that waits for it.
+fn doing(history: &[Message], redactor: &SecretRedactor) -> String {
+    let last = history.iter().rposition(|m| m.role == Role::Assistant);
+    let (step, after) = last.map_or((&[][..], &[][..]), |at| history[at..].split_at(1));
+    let answered = |id: &str| {
+        let mut blocks = after.iter().flat_map(|m| &m.content);
+        blocks
+            .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
+    };
+    let calls = step.iter().flat_map(Message::tool_uses);
+    let open: Vec<String> = calls
+        .filter(|(id, ..)| !answered(id))
+        .map(|(_, name, input)| {
+            let arg = brief(redactor, &telling_arg(&deed(name, input)));
+            let name = redactor.redact(name);
+            match arg.is_empty() {
+                true => format!("`{name}`"),
+                false => format!("`{name}`: {arg}"),
+            }
+        })
+        .collect();
+    match &open[..] {
+        // A turn that goes on after an approval saves its calls only with their results.
+        [] => "It shows no call under way, so it is most likely waiting for the model.".into(),
+        [call] => format!("It is in one call, which has no result yet:\n- {call}"),
+        // The results of a step are saved together, once its last call has ended.
+        calls => format!(
+            "Its last step made these calls, and none shows a result yet. This can't tell which \
+             of them is running:\n- {}",
+            calls.join("\n- ")
+        ),
+    }
+}
+
 /// How a turn of a handed-off job went, kept before its task is settled so a restart between the
 /// two loses nothing.
 pub(crate) struct Went<'a> {
@@ -549,6 +586,7 @@ impl Row {
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
 pub(crate) fn scan(
     arc: &ArcStore,
+    redactor: &SecretRedactor,
     now_ms: u64,
     quiet_after_ms: u64,
     scan: &mut Scan,
@@ -586,7 +624,7 @@ pub(crate) fn scan(
         if row.job.done {
             continue;
         }
-        if let Err(e) = step(arc, row, now_ms, quiet_after_ms, scan) {
+        if let Err(e) = step(arc, redactor, row, now_ms, quiet_after_ms, scan) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -641,7 +679,7 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, now_ms, quiet_after_ms, scan);
+        return self::scan(arc, redactor, now_ms, quiet_after_ms, scan);
     }
     for row in &mut rows {
         if let Err(e) = wake(arc, row, now_ms, scan) {
@@ -669,6 +707,7 @@ fn how_it_ended(ended: &Ended) -> String {
 /// Moves one job on by what its task and its history show now, and keeps that.
 fn step(
     arc: &ArcStore,
+    redactor: &SecretRedactor,
     row: &mut Row,
     now_ms: u64,
     quiet_after_ms: u64,
@@ -706,14 +745,17 @@ fn step(
             if still && !job.quiet && job.question.is_none() {
                 job.quiet = true;
                 let minutes = now_ms.saturating_sub(since) / 60_000;
+                let history = saved_history(arc, &session);
+                // Until its turn saves a step, the history is of the turn before it.
+                let saved_since = job.moved_ms >= task.claimed_at_ms.unwrap_or_default();
                 let why = job.stuck.as_ref().map_or_else(
-                    || "It may be in one long step, or stuck.".to_string(),
+                    || doing(if saved_since { &history } else { &[] }, redactor),
                     |why| format!("Its last try failed ({why}), and it will be tried again."),
                 );
-                let wrote = last_text(&saved_history(arc, &session));
+                let wrote = last_text(&history);
                 let wrote = match wrote.trim() {
                     "" => String::new(),
-                    wrote => format!(" The last thing it wrote:\n{wrote}"),
+                    wrote => format!("\nThe last thing it wrote:\n{wrote}"),
                 };
                 job.tell(
                     Kind::Quiet,

@@ -296,8 +296,9 @@ fn one_that_goes_quiet_wakes_it() {
     assert!(sent.iter().any(|t| t.contains("Here at last.")));
 }
 
-/// What the asker is told of a job that goes quiet with `history` as its saved history.
-fn told_of_quiet(history: &[Message]) -> String {
+/// What the asker is told of a job that goes quiet with `history` as its saved history, by its own
+/// turn or by `an_earlier` one.
+fn told_of_quiet(history: &[Message], an_earlier: bool) -> String {
     let w = world(model(|_, _| Ok(say("Not run here."))));
     let id = w.hand_off(&comparison()).remove(0);
     let scan = || {
@@ -308,13 +309,22 @@ fn told_of_quiet(history: &[Message]) -> String {
     };
     scan();
     let arc = w.arc();
-    let claimed = arc.claim_due_scheduled_task(w.clock.now_ms(), "test", true, &[]);
-    assert_eq!(claimed.unwrap().unwrap().task.id, id);
+    let claim = || {
+        let claimed = arc.claim_due_scheduled_task(w.clock.now_ms(), "test", true, &[]);
+        assert_eq!(claimed.unwrap().unwrap().task.id, id);
+    };
+    if !an_earlier {
+        claim();
+    }
     let saved = serde_json::to_string(history).unwrap();
     let session = format!("scheduled:{id}");
     let put = arc.put_session_history_blob_cas(&session, &saved, 0);
     assert!(put.unwrap().is_some());
     scan();
+    if an_earlier {
+        w.clock.advance(1_000);
+        claim();
+    }
     w.clock.advance(16 * MINUTE);
     let wake = scan().remove(0);
     arc.get_scheduled_task(&wake).unwrap().unwrap().body.prompt
@@ -326,15 +336,18 @@ fn shell(id: &str, command: &str) -> ContentBlock {
 
 #[test]
 fn a_quiet_one_names_the_call_it_is_in() {
-    let told = told_of_quiet(&[
-        Message::user_text("Compare the trams."),
-        Message::assistant(vec![shell("a", "ls fares")]),
-        Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
-        Message::assistant(vec![
-            ContentBlock::text("Restarting it properly."),
-            shell("b", "sleep 591; grep -c done batch.log"),
-        ]),
-    ]);
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![shell("a", "ls fares")]),
+            Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
+            Message::assistant(vec![
+                ContentBlock::text("Restarting it properly."),
+                shell("b", "sleep 591; grep -c done batch.log"),
+            ]),
+        ],
+        false,
+    );
     assert!(
         told.contains("`shell`: sleep 591; grep -c done batch.log"),
         "{told}"
@@ -348,15 +361,22 @@ fn a_quiet_one_names_the_call_it_is_in() {
 fn a_quiet_one_lists_its_open_calls_short_and_without_secrets() {
     let secret = format!("ghp_{}", "a1B2".repeat(9));
     let long = format!("curl -H 'Authorization: {secret}' {}", "x".repeat(400));
-    let told = told_of_quiet(&[
-        Message::user_text("Compare the trams."),
-        Message::assistant(vec![
-            shell("a", "sleep 60"),
-            shell("b", &long),
-            ContentBlock::tool_use("c", "read_file", json!({"limit": 9, "path": "fares/b.csv"})),
-        ]),
-        Message::user(vec![ContentBlock::tool_result("a", "", false)]),
-    ]);
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![
+                shell("a", "sleep 60"),
+                shell("b", &long),
+                ContentBlock::tool_use(
+                    "c",
+                    "read_file",
+                    json!({"limit": 9, "path": "fares/b.csv"}),
+                ),
+            ]),
+            Message::user(vec![ContentBlock::tool_result("a", "", false)]),
+        ],
+        false,
+    );
     assert!(told.contains("`shell`: curl"), "{told}");
     assert!(told.contains("`read_file`: fares/b.csv"), "{told}");
     assert!(told.contains("can't tell which"), "{told}");
@@ -367,13 +387,27 @@ fn a_quiet_one_lists_its_open_calls_short_and_without_secrets() {
 
 #[test]
 fn a_quiet_one_with_no_open_call_waits_for_the_model() {
-    let told = told_of_quiet(&[
-        Message::user_text("Compare the trams."),
-        Message::assistant(vec![shell("a", "ls fares")]),
-        Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
-    ]);
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![shell("a", "ls fares")]),
+            Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
+        ],
+        false,
+    );
     assert!(told.contains("waiting for the model"), "{told}");
     assert!(!told.contains("ls fares"), "{told}");
+}
+
+#[test]
+fn a_call_of_a_turn_that_died_is_not_what_the_next_one_is_in() {
+    let died = [
+        Message::user_text("Compare the trams."),
+        Message::assistant(vec![shell("a", "sleep 591")]),
+    ];
+    let told = told_of_quiet(&died, true);
+    assert!(told.contains("waiting for the model"), "{told}");
+    assert!(!told.contains("sleep 591"), "{told}");
 }
 
 #[test]
