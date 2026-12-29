@@ -101,7 +101,7 @@ impl ToolExecutor for Shop {
             "List the features built in Nora's shop.",
             json!({"type":"object","properties":{}}),
         ));
-        tools.push(
+        let mut build = serde_json::to_value(
             ToolDescriptor::new(
                 "build_features",
                 "Build one or more working features in Nora's shop.",
@@ -110,7 +110,12 @@ impl ToolExecutor for Shop {
                 }}),
             )
             .with_effect(Effect::Write, false),
-        );
+        )
+        .unwrap();
+        // This in-memory builder is instant, so chat turns may keep it. Older
+        // engines ignore in_chat; the serialized form keeps one fixture on both.
+        build["in_chat"] = json!(true);
+        tools.push(serde_json::from_value(build).unwrap());
         tools
     }
 
@@ -156,8 +161,9 @@ impl ModelExecutor for Handoff {
             let saw_ask = req
                 .messages
                 .iter()
-                .filter_map(turn_context_of)
-                .any(|board| board.contains(&quote));
+                .rev()
+                .find_map(turn_context_of)
+                .is_some_and(|board| board.contains(&quote));
             let shop = req.tools.iter().any(|t| t.name == "build_features");
             if !saw_ask || !shop {
                 return Err(ModelError::Invalid(format!(
@@ -516,7 +522,7 @@ fn receive(
         ));
     }
     if !reader.checked.load(Ordering::SeqCst) {
-        return Err("the synthetic recipient turn never saw the saved ask".into());
+        return Err("the synthetic recipient did not pass the saved-ask and shop checks".into());
     }
     let attempt = host
         .store()
