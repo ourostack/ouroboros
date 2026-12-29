@@ -3,6 +3,7 @@
 //! `maxTokens` and stops `contextMargin` percent under the chat's room.
 
 use ouro_core::{ContentBlock, Message, Role};
+use ouro_mind::bundle::ContextSettings;
 use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs, estimate_sent_tokens, trim_report};
 use ouro_mind::{ContextBudget, TrimReport, trim_messages};
 use serde_json::json;
@@ -382,18 +383,68 @@ fn a_long_current_turn_leaves_the_newest_of_the_older_messages() {
         (165_000, 23)
     );
 
-    // Refused as too long: 120,000 tokens of older chat, and 60,000 of the turn's own work.
-    let worked = [vec![words(2_000); 60], vec![words(10_000); 6]].concat();
-    let refused = budget.after_refusal();
-    let report = trim_report(&worked, &worked, &refused, refused.refused_tokens(), 60, 60);
-    assert!((1..60).contains(&report.messages_dropped), "{report:?}");
-    let left = 20_000 + estimate_sent_tokens(&worked[report.messages_dropped..]);
-    assert!(left < 120_000, "well under the window: {left}");
-
     // A turn that fills the window alone leaves no room for anything older.
+    let refused = budget.after_refusal();
     let filled = [vec![words(2_000); 5], vec![words(200_000)]].concat();
-    let report = trim_report(&filled, &filled, &refused, refused.refused_tokens(), 5, 5);
+    let report = trim_report(
+        &filled,
+        &filled,
+        &refused,
+        refused.refused_tokens(None),
+        5,
+        5,
+    );
     assert_eq!(report.messages_dropped, 5);
+}
+
+/// A provider refuses a request that is a little over the window. Older messages stay beside the
+/// current turn, whatever part of the chat that is, and a turn that goes on after an approval keeps
+/// the output it got before.
+#[test]
+fn a_request_refused_as_a_little_too_long_loses_a_little() {
+    let words = |tokens: usize| Message::user_text("four".repeat(tokens));
+    let refused = ContextBudget::new(200_000, 50)
+        .with_fixed(20_000)
+        .after_refusal();
+    let measured = refused.refused_tokens(Some(201_000));
+    assert_eq!(measured, 201_000);
+    for own in [40, 50, 60] {
+        let older = 100 - own;
+        let chat = vec![words(1_810); 100];
+        let report = trim_report(&chat, &chat, &refused, measured, older, older);
+        let kept = older - report.messages_dropped;
+        assert!(kept > 5, "{own}% is the current turn: {report:?}");
+        let sent = 20_000 + estimate_sent_tokens(&chat[report.messages_dropped..]);
+        assert!(sent < 175_000, "clearly shorter: {sent}");
+    }
+
+    let mut resumed = vec![words(2_000); 60];
+    resumed.push(words(500));
+    resumed.extend(call("shed", "list_files", &"four".repeat(60_000)));
+    let own_before = resumed.len();
+    resumed.push(words(500));
+    let report = trim_report(&resumed, &resumed, &refused, measured, 60, own_before);
+    assert!(
+        (1..60).contains(&report.messages_dropped),
+        "older messages stay: {report:?}"
+    );
+    assert_eq!(report.outputs_dropped, 0, "and so does the turn's output");
+
+    // maxTokens is far below the window, and the turn alone nearly fills the window.
+    let settings = ContextSettings {
+        max_tokens: Some(80_000),
+        ..ContextSettings::default()
+    };
+    let refused = ContextBudget::for_model(200_000, 16_384, &settings)
+        .with_fixed(20_000)
+        .after_refusal();
+    let chat = [vec![words(1_000); 19], vec![words(166_000)]].concat();
+    for known in [Some(205_000), None] {
+        let measured = refused.refused_tokens(known);
+        let report = trim_report(&chat, &chat, &refused, measured, 19, 19);
+        let sent = 20_000 + estimate_sent_tokens(&chat[report.messages_dropped..]);
+        assert!(sent < 190_000, "it fits the window now: {sent}");
+    }
 }
 
 /// A message taken out of the chat is in no request, so its leaving makes no room.

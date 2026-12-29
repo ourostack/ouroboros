@@ -225,9 +225,15 @@ fn a_fixed_part_over_max_tokens_leaves_the_chat_some_room() {
     );
     let full = budget.clone().with_fixed(210_000);
     assert!(
-        full.refused_tokens() > full.trims_past(),
+        full.refused_tokens(None) > full.trims_past(),
         "a refused request is still cut"
     );
+    let whole = ContextBudget::for_model(200_000, 16_000, &ContextSettings::default());
+    assert_eq!(whole.refused_tokens(Some(150_000)), 200_000);
+    assert_eq!(whole.refused_tokens(Some(230_000)), 230_000);
+    for unknown in [None, Some(900)] {
+        assert_eq!(whole.refused_tokens(unknown), 2 * 184_000);
+    }
 }
 
 #[test]

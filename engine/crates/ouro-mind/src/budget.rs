@@ -117,11 +117,18 @@ impl ContextBudget {
         self.fixed_tokens + self.chat_room() * (100 - usize::from(self.context_margin)) / 100
     }
 
-    /// What to take a request for when the provider refused it as too long and said no size, as
-    /// v1 does: its chat fills its room twice. Always past [`Self::trims_past`], so a refused
-    /// request is cut and sent again even when the chat has no room at all.
-    pub fn refused_tokens(&self) -> usize {
-        self.fixed_tokens + (self.chat_room() * 2).max(1)
+    /// What to take a request for when the provider refused it as too long. `known` is its size by
+    /// what the provider counted before: a little too long is cut a little. Without one, or when
+    /// it is under half the window and so can't be right, the chat is taken to fill its room twice,
+    /// as in v1. Always at least the window, and past [`Self::trims_past`], so a refused request is
+    /// cut and sent again even when the chat has no room at all.
+    pub fn refused_tokens(&self, known: Option<usize>) -> usize {
+        // Half the window: Claude 2026-12-29, v1 allows for a request twice as long as it looked;
+        // guess.
+        let size = known
+            .filter(|known| *known >= self.model_window / 2)
+            .unwrap_or(self.fixed_tokens + self.chat_room() * 2);
+        size.max(self.model_window).max(self.trims_past() + 1)
     }
 
     pub fn assess(&self, used_tokens: usize) -> BudgetReport {

@@ -1893,6 +1893,13 @@ struct Measure {
     estimated_tokens: usize,
 }
 
+impl Measure {
+    /// How many of the provider's tokens an estimated one is.
+    fn scale(&self) -> f64 {
+        self.prompt_tokens as f64 / self.estimated_tokens as f64
+    }
+}
+
 /// `history` as a new turn's requests carry it, each message in its place: without the thinking,
 /// which only the turn it belongs to sends.
 fn without_thinking(history: &[Message]) -> Vec<Message> {
@@ -1974,8 +1981,8 @@ impl TurnGuard {
 
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
-/// output), it trims what came before the turn as if the session measured twice the window, old
-/// tool output first and then the oldest messages, and sends the step once more
+/// output), it trims what came before the turn ([`ContextBudget::refused_tokens`]), old tool output
+/// first and then the oldest messages, and sends the step once more
 /// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
 /// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
 /// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
@@ -1990,6 +1997,8 @@ struct TrimmingExecutor<'a> {
     /// some from before `guard.start`: their output goes only when taking all that is older isn't
     /// enough, and their messages never do.
     keep_from: usize,
+    /// The session's measure from before the turn.
+    earlier_measure: Option<Measure>,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
@@ -2119,6 +2128,7 @@ impl<'a> TrimmingExecutor<'a> {
             clock,
             guard,
             keep_from: guard.start,
+            earlier_measure: None,
             viewer,
             state: Mutex::new(TrimState::default()),
         }
@@ -2167,7 +2177,10 @@ impl<'a> TrimmingExecutor<'a> {
     /// The provider's measure of the turn's last request without thinking, if it reported one and
     /// the request held the whole history.
     fn measure(&self) -> Option<Measure> {
-        let state = self.state();
+        Self::latest_measure(&self.state())
+    }
+
+    fn latest_measure(state: &TrimState) -> Option<Measure> {
         let prompt_tokens = state.last_prompt_tokens.load(Ordering::SeqCst);
         (prompt_tokens > 0 && !state.partial).then_some(Measure {
             prompt_tokens,
@@ -2300,11 +2313,17 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
         let whole = self.trimmed(&state, &guarded);
+        let budget = self.budget.after_refusal();
+        let known = Self::latest_measure(&state)
+            .or(self.earlier_measure)
+            .map(|m| {
+                budget.fixed_tokens + (estimate_sent_tokens(&working) as f64 * m.scale()) as usize
+            });
         let trim = trim_report(
             &whole,
             &working,
-            &self.budget.after_refusal(),
-            self.budget.refused_tokens(),
+            &budget,
+            budget.refused_tokens(known),
             self.keep_from.saturating_sub(state.dropped),
             self.guard.start.saturating_sub(state.dropped),
         );
@@ -5667,10 +5686,7 @@ impl Daemon {
         sent: &[Message],
     ) -> (usize, &'static str, ContextBudget) {
         let (scale, by) = match self.saved_measure(&cfg.session_id) {
-            Some(m) => (
-                m.prompt_tokens as f64 / m.estimated_tokens as f64,
-                "provider",
-            ),
+            Some(m) => (m.scale(), "provider"),
             None => (1.0, "estimate"),
         };
         let scaled = |estimate: usize| (estimate as f64 * scale) as usize;
@@ -7008,6 +7024,7 @@ impl Daemon {
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         let mine = own - trim.messages_dropped;
         looped.keep_from = mine;
+        looped.earlier_measure = self.saved_measure(&req.session);
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7581,6 +7598,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.earlier_measure = self.saved_measure(&req.session);
         looped.keep_from = original_key
             .as_deref()
             .and_then(|key| resume::span(&history, key))
