@@ -1151,8 +1151,9 @@ mod tests {
         // Made up: it opens nothing.
         let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
         for before in 1..90 {
-            let shown = gist(&format!("{} {link} by noon, please, {whole}", "a".repeat(before)));
-            assert!(shown.contains(link) || !shown.contains("/s/q"), "{shown}");
+            let text = format!("{} {link} by noon, please, {whole}", "a".repeat(before));
+            let shown = ouro_core::redact::hide_link_keys(&gist(&text));
+            assert!(!shown.contains("/s/q"), "{shown}");
         }
         let board = NowBoard {
             all_family: true,

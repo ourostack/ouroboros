@@ -15,7 +15,7 @@ use ouro_arc::{
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
     parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
-use ouro_core::redact::{LINK_KEY, SecretRedactor, hide_link_keys};
+use ouro_core::redact::{LINK_KEY, SecretRedactor, hide_link_keys, hide_link_keys_in};
 use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
@@ -31,6 +31,9 @@ const MS_PER_MINUTE: u64 = 60_000;
 /// How the agent gets a link that another session put in a task.
 const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the task's `id` shows it whole. Copy a prompt from there.";
+
+const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1173,7 +1176,7 @@ impl ScheduleTools {
             .get()
             .ok_or_else(|| format!("no live model executor is attached to run habit `{id}`"))?;
         let outcome = runner.run_habit_now(id)?;
-        let payload = json!({
+        let mut payload = json!({
             "ran": true,
             "habit_id": outcome.habit_id,
             "status": outcome.status,
@@ -1182,7 +1185,12 @@ impl ScheduleTools {
             "receipt": outcome.receipt,
         });
         // The habit ran in a session of its own.
-        Ok(hide_link_keys(&self.scrub(&payload)))
+        let shown = hide_link_keys_in(&payload);
+        if shown != payload {
+            payload = shown;
+            payload["hidden"] = json!(WHOLE_HABIT);
+        }
+        Ok(self.scrub(&payload))
     }
 }
 

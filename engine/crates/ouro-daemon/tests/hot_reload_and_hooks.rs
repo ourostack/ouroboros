@@ -211,9 +211,7 @@ fn a_habit_written_in_a_turn_can_be_run_in_it() {
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     // A new habit, then the same one with its text changed.
-    // The link is made up: it opens nothing.
-    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
-    for text in ["Tidy the notes.", "Tidy the photos.", link] {
+    for text in ["Tidy the notes.", "Tidy the photos."] {
         let mut req = TurnRequest::new("s", r#"/tool run_habit_now {"id":"tidy"}"#);
         req.trust = Trust::Family;
         let none = CancelToken::new();
@@ -221,9 +219,6 @@ fn a_habit_written_in_a_turn_can_be_run_in_it() {
         let turn = d.run_turn_unjournaled_arc(&req, model.clone(), none);
         let said = turn.unwrap().text;
         assert!(said.contains("completed"), "{said}");
-        // The habit wrote it in a session of its own.
-        let hidden = said.contains("plans.example/s/[REDACTED:link-key]");
-        assert!(!said.contains(link) && hidden == (text == link), "{said}");
         let asked = model.2.lock().unwrap();
         assert!(asked.contains(text), "{asked}");
     }
@@ -620,4 +615,37 @@ fn a_friend_file_nobody_can_read_is_reported_and_stops_no_turn() {
         says.contains("friends/sam.json") && says.contains("git conflict"),
         "{says}"
     );
+}
+
+#[test]
+fn a_habits_result_hides_its_links_key_and_says_where_it_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for (id, body) in [("plan", link), ("tidy", "Tidy up.")] {
+        let habit = format!("---\ncadence: 1h\nstatus: active\n---\n{body}\n");
+        write(&root, &format!("habits/{id}.md"), &habit);
+    }
+    let d = Daemon::open(&root).unwrap();
+    let read = |tool: &str, id: &str| -> serde_json::Value {
+        let mut req = TurnRequest::new("s", &format!(r#"/tool {tool} {{"id":"{id}"}}"#));
+        req.trust = Trust::Family;
+        d.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+        let (text, is_error) = crate::scheduler::last_tool_result_for_session(&root, "s");
+        assert!(!is_error, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let ran = read("run_habit_now", "plan");
+    for said in [&ran["summary"], &ran["receipt"]["summary"]] {
+        let said = said.as_str().unwrap();
+        let hidden = said.contains("plans.example/s/[REDACTED:link-key]");
+        assert!(hidden && !said.contains(link), "{ran}");
+    }
+    let how = ran["hidden"].as_str().unwrap();
+    assert!(how.contains("list_scheduled_tasks"), "{how}");
+    let whole = read("list_scheduled_tasks", "plan");
+    let receipt = &whole["habits"][0]["last_receipt"]["summary"];
+    assert!(receipt.as_str().unwrap().contains(link), "{whole}");
+    assert!(read("run_habit_now", "tidy")["hidden"].is_null());
 }
