@@ -208,7 +208,13 @@ impl ScheduleTools {
         }
     }
 
-    fn brief(&self, text: &str, own: bool) -> String {
+    /// `text` in brief, for a session that may not be the one it came from.
+    fn brief(&self, text: &str) -> String {
+        self.brief_for(text, false)
+    }
+
+    /// [`Self::brief`], with working links when the text is the session's `own`.
+    fn brief_for(&self, text: &str, own: bool) -> String {
         alarms::brief(&self.redactor, text, own)
     }
 
@@ -221,7 +227,7 @@ impl ScheduleTools {
         watch: Option<&JobMonitor>,
         own: bool,
     ) -> Value {
-        let brief = |text: &str| self.brief(text, own);
+        let brief = |text: &str| self.brief_for(text, own);
         let (title, prompt) = (brief(&task.title), brief(&task.prompt));
         let last = self.store.latest_habit_receipt(&task.id).ok().flatten();
         let asks = hand_off::of(&self.store, &task.id).and_then(|job| job.question);
@@ -547,7 +553,7 @@ impl ScheduleTools {
                 if include_completed {
                     scheduled_tasks.push(json!({
                         "id": task.id,
-                        "title": self.brief(&task.title, own),
+                        "title": self.brief_for(&task.title, own),
                         "status": status,
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
@@ -611,7 +617,7 @@ impl ScheduleTools {
         };
         if asked.is_none() {
             for (id, title, watch) in &unknown_here {
-                scheduled_tasks.push(noted(id, &self.brief(title, false), watch));
+                scheduled_tasks.push(noted(id, &self.brief(title), watch));
             }
         }
 
@@ -646,7 +652,7 @@ impl ScheduleTools {
             if asked.is_none() {
                 habits.push(said(json!({
                     "id": rec.id,
-                    "title": self.brief(&title, true),
+                    "title": self.brief_for(&title, true),
                     "status": status,
                     "cadence": cadence,
                     "machine": machine,
@@ -937,12 +943,6 @@ impl ScheduleTools {
             "cancelled": true,
             "task": task,
         });
-        if payload["task"]
-            .to_string()
-            .contains(ouro_core::redact::LINK_KEY)
-        {
-            payload["hidden"] = json!(WHOLE_TASK);
-        }
         if let Some(job) = job {
             payload["job"] = json!(job);
         } else if let Some(copies) = copies {
@@ -951,6 +951,12 @@ impl ScheduleTools {
             if let Some(on) = others.find(|o| task.machine_id.as_ref() == Some(&o.machine)) {
                 payload["machine"] = json!(on.name);
             }
+        }
+        if payload["task"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
+            payload["hidden"] = json!(WHOLE_TASK);
         }
         Ok(self.scrub(&payload))
     }

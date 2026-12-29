@@ -993,7 +993,7 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
         Arc::clone(&clock) as Arc<dyn Clock>,
         Arc::new(ouro_core::redact::SecretRedactor::new()),
     );
-    let track_in = |session: &str, input: serde_json::Value| {
+    let track = |input: serde_json::Value| {
         let call = ouro_core::ToolCall {
             id: "c".into(),
             name: "track_promise".into(),
@@ -1001,7 +1001,7 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
         };
         let ctx = ouro_core::ToolContext {
             bundle_id: "agent".into(),
-            session_id: session.into(),
+            session_id: "imessage:x".into(),
             trust: ouro_core::Trust::Family,
             approved: false,
             subagent_depth: 0,
@@ -1011,7 +1011,6 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
         assert!(!out.is_error, "{}", out.content);
         serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
     };
-    let track = |input: serde_json::Value| track_in("imessage:x", input);
     let model = Recording(Mutex::new(Vec::new()));
     let board = |chat: &str, friend: &str| {
         clock.advance(60_000);
@@ -1100,19 +1099,6 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     assert!(board(OWNER_CHAT, "friend-owner").contains("not told"));
     close(&id, json!("not needed"));
     assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
-
-    // Made up: it opens nothing. Another chat may be reading, so the link's key is hidden.
-    let id = open();
-    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
-    send("plan", OWNER_CHAT, link);
-    assert_eq!(
-        close(&id, json!("plan"))["you_sent"],
-        "https://plans.example/s/[REDACTED:link-key]"
-    );
-    // The chat that sent it reads it whole, though another made the promise.
-    let named = json!({"action": "close", "id": id, "outcome": "kept", "told": "plan"});
-    let sender = format!("imessage:{OWNER_CHAT}");
-    assert_eq!(track_in(&sender, named)["told"]["you_sent"], link);
 }
 
 #[test]

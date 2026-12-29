@@ -667,7 +667,8 @@ impl View<'_> {
 
     /// What the other sessions said and decided since this one last looked, for its running turn.
     pub(crate) fn news(&self, now_ms: u64) -> Option<String> {
-        self.said(now_ms, false).0.render_news()
+        let news = self.said(now_ms, false).0.render_news()?;
+        Some(ouro_core::redact::hide_link_keys(&news))
     }
 
     /// The turn's history is saved, so what [`Self::board`] and [`Self::news`] showed is read.
