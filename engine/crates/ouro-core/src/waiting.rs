@@ -158,7 +158,7 @@ impl Waiting {
             "save it with track_promise in their words"
         };
         Some(format!(
-            "{LOOK_AGAIN}{who} wrote:\n- \"{}\"\n{went} If a question there has no answer yet, {how}. If there is something for you to do or see to that isn't finished, handed off or saved, {keep}. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
+            "{LOOK_AGAIN}{who} wrote:\n- \"{}\"\n{went} If a question there has no answer yet, {how}. If there is something for you to do or see to that isn't finished, handed off or saved, start it with hand_off if it can be done now, or {keep}. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
             theirs.join("\"\n- \"")
         ))
     }

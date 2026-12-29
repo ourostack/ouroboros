@@ -782,6 +782,9 @@ fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
     let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
     let first = w.daemon.run_turn_arc(&req, model).unwrap();
     assert_eq!(first.text, "On it.");
+    let look = newest_prompt(w.model.requests().last().unwrap());
+    let done = "isn't finished, handed off or saved";
+    assert!(look.contains(LOOK_AGAIN) && look.contains(done), "{look}");
     assert!(!ran.exists(), "the chat did the work itself");
     assert!(answered.get().is_none());
     w.settle();

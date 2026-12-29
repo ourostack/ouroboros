@@ -4968,7 +4968,7 @@ fn a_thing_already_saved_is_not_saved_twice() {
     ];
     let (report, seen) = answers(&d, "lovely day! oh, book the boat", steps);
     assert!(
-        seen[2].contains("isn't finished, handed off or saved, save it with track_promise"),
+        seen[2].contains("isn't finished, handed off or saved, start it with hand_off if it can be done now, or save it with track_promise"),
         "{}",
         seen[2]
     );

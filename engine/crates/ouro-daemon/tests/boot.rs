@@ -730,7 +730,9 @@ fn a_chats_turn_holds_no_work_after_an_approval_either() {
         assert_eq!(ran.load(Ordering::SeqCst), n + 1);
         let held = held.lock().unwrap();
         let has = |name: &str| held.iter().any(|t| t == name);
-        assert!(has("wire_money") && has("read_file"), "{sense}: {held:?}");
+        for kept in ["wire_money", "read_file", "set_effort"] {
+            assert!(has(kept), "{sense}: {held:?}");
+        }
         for work in ["shell", "write_file"] {
             assert_eq!(has(work), sense == "mail", "{sense}: {work}");
         }
