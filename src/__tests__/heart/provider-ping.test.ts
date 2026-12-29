@@ -379,6 +379,12 @@ describe("pingProvider", () => {
     }
   })
 
+  it("pings openai-codex with an API key alone", async () => {
+    mockResponsesCreate.mockResolvedValue({})
+    const result = await pingProvider("openai-codex", { apiKey: "sk-made-up" } as Parameters<typeof pingProvider>[1])
+    expect(result.ok).toBe(true)
+  })
+
   it("returns auth-failure for empty credentials (openai-codex)", async () => {
     const result = await pingProvider("openai-codex", {
       model: "gpt-5.4",

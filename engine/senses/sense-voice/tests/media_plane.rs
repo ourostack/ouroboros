@@ -20,10 +20,11 @@ use sense_voice::bridge::{
 use sense_voice::echo::{LAG, TRIP_MARK};
 use sense_voice::http::{Incoming, read_request, write_response};
 use sense_voice::media_stream::websocket_accept;
+use sense_voice::speech::ToPhone;
 use sense_voice::twilio::compute_twilio_signature;
 use sense_voice::{CallControlSink, CallLeg, UnconfiguredCallControl, VoiceConfig, VoiceSense};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -48,9 +49,28 @@ struct HeldHandshake {
     release: Receiver<()>,
 }
 
+/// How the speech model answers one request. Without one it says [`spoken`] at once.
+enum Said {
+    Whole,
+    Outage,
+    NoSound,
+    /// As long as [`spoken`], with nothing in it.
+    Silence,
+    /// Half of [`spoken`], and the rest once the test says so.
+    Halfway(Receiver<()>),
+    /// Half of [`spoken`], then a dropped connection.
+    BrokenOff,
+    /// An outage, once the test says so.
+    LateOutage(Receiver<()>),
+    /// A few samples now and then, for as long as anyone listens.
+    Trickle,
+    /// Sent on to this address.
+    Elsewhere(String),
+}
+
 /// A fake of the clouds the media plane talks to: OpenAI (`/v1/models/...` and the `/v1/realtime`
-/// websocket), an Azure OpenAI resource with the deployments `rt` and `ears`, answering as the real
-/// one did on 2026-12-25, and Twilio's REST API.
+/// websocket), an Azure OpenAI resource with the deployments `rt`, `ears` and `tts`, answering as
+/// the real one did on 2026-12-25 and 2026-12-28, and Twilio's REST API.
 #[derive(Default)]
 struct FakeCloud {
     /// Every frame the sense sent to a Realtime session, in order.
@@ -73,6 +93,9 @@ struct FakeCloud {
     replies: AtomicUsize,
     /// Answer every new Realtime session with 503, as an outage would.
     refuse_sessions: AtomicBool,
+    /// What the speech model was asked to say, in order.
+    speech: Mutex<Vec<Value>>,
+    speech_answers: Mutex<VecDeque<Said>>,
     /// Calls placed through `Calls.json`, which names each `CA-OUT<n>`.
     placed: AtomicUsize,
 }
@@ -102,6 +125,11 @@ impl FakeCloud {
                         STANDARD.encode(format!("{ACCOUNT_SID}:{TWILIO_TOKEN}"))
                     );
                 let path = req.path().to_string();
+                if path == "/openai/v1/audio/speech" {
+                    let asked = serde_json::from_slice(&req.body).unwrap();
+                    self.say(&mut stream, req.header("api-key"), asked);
+                    return;
+                }
                 let status = if path == "/openai/v1/audio/transcriptions" {
                     let asked: Value = serde_json::from_slice(&req.body).unwrap();
                     match (req.header("api-key"), asked["model"].as_str()) {
@@ -215,6 +243,66 @@ impl FakeCloud {
         }
     }
 
+    fn say(&self, stream: &mut TcpStream, key: Option<&str>, asked: Value) {
+        let refusal = match (key, &asked["model"], &asked["voice"], &asked["input"]) {
+            (Some(OPENAI_KEY), model, _, _) if model == "rt" => Some((400, json!({}))),
+            (Some(OPENAI_KEY), model, _, _) if model != "tts" => Some((404, json!({}))),
+            (Some(OPENAI_KEY), _, voice, _) if voice != "cedar" => {
+                Some((400, json!({"error": {"param": "voice"}})))
+            }
+            (Some(OPENAI_KEY), _, _, input) if input == "" => {
+                Some((400, json!({"error": {"param": "input"}})))
+            }
+            (Some(OPENAI_KEY), ..) => None,
+            _ => Some((401, json!({}))),
+        };
+        let answer =
+            |status, body| sense_voice::http::HttpResponse::new(status, "application/json", body);
+        if let Some((status, why)) = refusal {
+            let _ = write_response(stream, &answer(status, why.to_string().into_bytes()));
+            return;
+        }
+        self.speech.lock().unwrap().push(asked);
+        let said = self.speech_answers.lock().unwrap().pop_front();
+        let pcm = spoken();
+        let (now, later) = pcm.split_at(pcm.len() / 2);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", pcm.len());
+        match said {
+            None | Some(Said::Whole) => write_response(stream, &answer(200, pcm)).unwrap(),
+            Some(Said::Outage) => write_response(stream, &answer(503, vec![])).unwrap(),
+            Some(Said::Silence) => {
+                write_response(stream, &answer(200, vec![0; pcm.len()])).unwrap()
+            }
+            Some(Said::NoSound) => write_response(stream, &answer(200, vec![])).unwrap(),
+            Some(Said::BrokenOff) => {
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(now).unwrap();
+            }
+            Some(Said::LateOutage(go_on)) => {
+                go_on.recv_timeout(2 * WAIT).unwrap();
+                let _ = write_response(stream, &answer(503, vec![]));
+            }
+            Some(Said::Trickle) => {
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                while stream.write_all(&[0, 64, 0, 64, 0, 64]).is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Some(Said::Elsewhere(url)) => {
+                let head =
+                    format!("HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(head.as_bytes()).unwrap();
+            }
+            Some(Said::Halfway(go_on)) => {
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(now).unwrap();
+                go_on.recv_timeout(WAIT).unwrap();
+                // A sense that stopped listening may have hung up.
+                let _ = stream.write_all(later);
+            }
+        }
+    }
+
     fn realtime_session(&self, mut ws: WebSocket<PolledStream>) {
         let (tx, rx) = mpsc::channel();
         *self.push.lock().unwrap() = Some(tx);
@@ -324,6 +412,32 @@ fn a_moment_later(frames: &[Vec<u8>]) -> Vec<u8> {
 /// The base64 mu-law the fake model "speaks" for its `n`th reply.
 fn reply_audio(n: usize) -> String {
     STANDARD.encode(vec![n as u8; 160])
+}
+
+/// A tone as a speech model sends it: 24 kHz 16-bit PCM.
+fn pcm_tone(hz: f32, samples: usize) -> Vec<u8> {
+    (0..samples)
+        .flat_map(|i| {
+            let turn = std::f32::consts::TAU * hz * i as f32 / 24_000.0;
+            ((turn.sin() * 10_000.0) as i16).to_le_bytes()
+        })
+        .collect()
+}
+
+/// What the fake speech model says: a fifth of a second.
+fn spoken() -> Vec<u8> {
+    pcm_tone(1_000.0, 4_800)
+}
+
+/// The mu-law bytes the caller was sent.
+fn played(heard: &[Value]) -> usize {
+    of_event(heard, "media")
+        .iter()
+        .map(|m| {
+            let payload = m["media"]["payload"].as_str().unwrap();
+            STANDARD.decode(payload).unwrap().len()
+        })
+        .sum()
 }
 
 /// Twilio's side of a Media Streams call.
@@ -589,6 +703,13 @@ fn credentials_are_checked_against_twilio_and_openai_before_the_sense_takes_call
         "{why}"
     );
 
+    let mut no_speech = bridge_config(addr);
+    no_speech.speech_model = Some("tts-nope".into());
+    assert!(matches!(
+        verify_credentials(&no_speech),
+        Err(CredentialProblem::Rejected(why)) if why.contains("model tts-nope")
+    ));
+
     let mut bad_token = bridge_config(addr);
     bad_token.twilio_auth_token = "wrong".into();
     let Err(CredentialProblem::Rejected(why)) = verify_credentials(&bad_token) else {
@@ -610,13 +731,16 @@ fn credentials_are_checked_against_twilio_and_openai_before_the_sense_takes_call
 }
 
 #[test]
-fn azure_is_checked_by_opening_a_session_and_asking_for_a_transcript() {
+fn azure_is_checked_by_opening_a_session_and_asking_for_a_transcript_and_speech() {
     let (cloud, addr) = FakeCloud::start();
     let mut good = bridge_config(addr);
     good.on_azure(&format!("http://{addr}/"));
     good.realtime_model = "rt".into();
     good.transcription_model = "ears".into();
     assert_eq!(verify_credentials(&good), Ok(()));
+    good.speech_model = Some("tts".into());
+    assert_eq!(verify_credentials(&good), Ok(()));
+    assert!(cloud.speech.lock().unwrap().is_empty(), "it cost nothing");
 
     let rejected = |change: fn(&mut BridgeConfig), says: &str| {
         let mut cfg = good.clone();
@@ -641,6 +765,18 @@ fn azure_is_checked_by_opening_a_session_and_asking_for_a_transcript() {
     rejected(
         |c| c.transcription_model = "ears-nope".into(),
         "`ears-nope`, which is not a deployment",
+    );
+    rejected(
+        |c| c.speech_model = Some("tts-nope".into()),
+        "`tts-nope`, which is not a deployment",
+    );
+    rejected(
+        |c| c.speech_model = Some("rt".into()),
+        "`rt`, which is not a deployment there that can do this",
+    );
+    rejected(
+        |c| c.voice = "nosuch".into(),
+        "`nosuch`, which is not a voice `tts` has",
     );
 
     cloud.refuse_sessions.store(true, Ordering::SeqCst);
@@ -1160,6 +1296,226 @@ fn the_voice_reports_an_extra_word_without_replaying_or_logging_the_line() {
         assert!(!logged.contains(private), "speech leaked into telemetry");
     }
     sense.stop();
+}
+
+#[test]
+fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
+    let (cloud, addr) = FakeCloud::start();
+    let telemetry = Arc::new(MemorySink::default());
+    let mut cfg = bridge_config(addr);
+    cfg.on_azure(&format!("http://{addr}"));
+    cfg.realtime_model = "rt".into();
+    cfg.speech_model = Some("tts".into());
+    let bridge = Arc::new(TwilioRealtimeBridge::new(cfg, Arc::clone(&telemetry) as _));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let mut caller = dial_in(sense.local_addr().unwrap(), "CA-TTS");
+    assert_eq!(inbound_text(&host), "[call connected]");
+    let whole = spoken().len() / 2 / 3;
+    let say = |n: u64, key: &str, line: &str, answers: Vec<Said>| {
+        cloud.speech_answers.lock().unwrap().extend(answers);
+        let reply = outbound(&host, "CA-TTS", key, line);
+        assert!(host.push(method::OUTBOUND, &reply, Some(n)));
+        assert!(recv_response(&host, n, WAIT).is_ok());
+    };
+    let asked = || cloud.speech.lock().unwrap().len();
+    let logged = |name: &str| {
+        let events = telemetry.events();
+        events.into_iter().filter(|e| e.name == name).count()
+    };
+
+    // The speech model gets the words alone, and the caller hears all it says.
+    let question = "Can you tell me which bus goes to the market?";
+    say(1, "bus", question, vec![]);
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:bus")));
+    assert_eq!(
+        *cloud.speech.lock().unwrap(),
+        [json!({"model": "tts", "voice": "cedar", "input": question, "response_format": "pcm"})]
+    );
+    assert_eq!(played(&caller.heard), whole);
+    caller.acknowledge_mark(&host);
+    assert!(wait_until(WAIT, || logged("reply_read") == 1));
+
+    // A caller who talks over it hears no more of it, and it isn't marked as heard.
+    let (go_on, rest) = mpsc::channel();
+    say(2, "stopped", "One moment.", vec![Said::Halfway(rest)]);
+    assert!(caller.hear_until(|h| played(h) > whole));
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "interrupt"}));
+    assert!(caller.hear_until(|h| !of_event(h, "clear").is_empty()));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    go_on.send(()).unwrap();
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "interrupt", "transcript": "Go on."}),
+    );
+    assert_eq!(inbound_text(&host), "Go on.");
+    caller.heard.clear();
+    // A failure before any sound costs the caller nothing but the wait, long enough for a model
+    // that is down to come back.
+    let failed = Instant::now();
+    say(3, "again", "Here's the time.", vec![Said::Outage]);
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:again")));
+    assert!(failed.elapsed() >= Duration::from_secs(1));
+    assert_eq!(played(&caller.heard), whole, "only the new reply played");
+    assert!(!heard_mark(&caller.heard, "resp:stopped"));
+    caller.acknowledge_mark(&host);
+    assert_eq!(asked(), 4);
+
+    // The model that listens can drop without cutting off the one that speaks.
+    caller.heard.clear();
+    let (go_on, rest) = mpsc::channel();
+    say(4, "through", "Nearly there.", vec![Said::Halfway(rest)]);
+    assert!(caller.hear_until(|h| played(h) > 0));
+    cloud.drop_now.store(true, Ordering::SeqCst);
+    assert!(wait_until(WAIT, || logged("model_link_restored") == 1));
+    go_on.send(()).unwrap();
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:through")));
+    assert_eq!(played(&caller.heard), whole);
+    caller.acknowledge_mark(&host);
+
+    // A reply that can't be finished ends there and frees the floor. It never starts over once
+    // the caller has heard some of it, and the Realtime model never says it instead.
+    let before = asked();
+    say(5, "broken", "Half past four.", vec![Said::BrokenOff]);
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:broken")));
+    assert_eq!(asked(), before + 1);
+    caller.acknowledge_mark(&host);
+    say(
+        6,
+        "mute",
+        "Goodbye.",
+        vec![Said::NoSound, Said::Outage, Said::Silence],
+    );
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:mute")));
+    assert_eq!(asked(), before + 4);
+    assert!(wait_until(WAIT, || logged("reply_not_completed") == 2));
+    caller.acknowledge_mark(&host);
+
+    // The key never follows a redirect to another host.
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", elsewhere.local_addr().unwrap());
+    let away = std::iter::repeat_with(|| Said::Elsewhere(url.clone()));
+    say(7, "away", "See you soon.", away.take(3).collect());
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:away")));
+    assert!(elsewhere.accept().is_err());
+    caller.acknowledge_mark(&host);
+
+    // Once the caller talks over a reply, its words aren't sent again.
+    let before = asked();
+    let (go_on, rest) = mpsc::channel();
+    say(
+        8,
+        "dropped",
+        "One more thing.",
+        vec![Said::LateOutage(rest)],
+    );
+    assert!(wait_until(WAIT, || asked() == before + 1));
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    go_on.send(()).unwrap();
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "again", "transcript": "Yes?"}),
+    );
+    assert_eq!(inbound_text(&host), "Yes?");
+
+    // A reply that only trickles in ends too, so the call isn't left silent.
+    say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
+    assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
+    assert_eq!(asked(), before + 2);
+    caller.acknowledge_mark(&host);
+
+    // A longer reply is asked for a sentence at a time, and is one reply to the caller. One that
+    // comes back silent is asked for again, and the caller doesn't sit through the silence.
+    let since = |n: usize| -> Vec<Value> {
+        let asked = cloud.speech.lock().unwrap();
+        asked[n..].iter().map(|a| a["input"].clone()).collect()
+    };
+    caller.heard.clear();
+    let before = asked();
+    let long = "Yes. It leaves at 4.30 today. Bring the blue ticket. Shall I book it?";
+    let answers = vec![Said::Silence, Said::Silence];
+    say(10, "long", long, answers);
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:long")));
+    assert_eq!(
+        since(before),
+        [
+            "Yes.",
+            "Yes.",
+            "Yes.",
+            "It leaves at 4.30 today.",
+            "Bring the blue ticket.",
+            "Shall I book it?"
+        ]
+    );
+    assert_eq!(played(&caller.heard), 4 * whole);
+    caller.acknowledge_mark(&host);
+
+    // A request that gets stuck is given up on in time for another.
+    let before = asked();
+    let (unstick, stuck) = mpsc::channel();
+    say(13, "stuck", "Hold on.", vec![Said::LateOutage(stuck)]);
+    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:stuck")));
+    assert_eq!(since(before), ["Hold on.", "Hold on."]);
+    unstick.send(()).unwrap();
+    caller.acknowledge_mark(&host);
+
+    // It ends where a sentence can't be finished, without skipping to the next.
+    let before = asked();
+    say(11, "part", long, vec![Said::Whole, Said::BrokenOff]);
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:part")));
+    assert_eq!(asked(), before + 2);
+    caller.acknowledge_mark(&host);
+
+    // Talking over one sentence stops the rest from being asked for.
+    caller.heard.clear();
+    let before = asked();
+    let (go_on, rest) = mpsc::channel();
+    say(12, "over", long, vec![Said::Whole, Said::Halfway(rest)]);
+    assert!(caller.hear_until(|h| played(h) > whole));
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "over"}));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    go_on.send(()).unwrap();
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "over", "transcript": "Yes, book it."}),
+    );
+    assert_eq!(inbound_text(&host), "Yes, book it.");
+    say(13, "booked", "Booked.", vec![]);
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:booked")));
+    assert_eq!(since(before)[2..], ["Booked."]);
+
+    assert!(cloud.frames_of("response.create").is_empty());
+    assert!(cloud.frames_of("response.cancel").is_empty());
+    let log = serde_json::to_string(&telemetry.events()).unwrap();
+    for private in ["market", "moment", "Goodbye", OPENAI_KEY] {
+        assert!(!log.contains(private), "{private} leaked into telemetry");
+    }
+    sense.stop();
+}
+
+#[test]
+fn speech_reaches_the_phone_whole_and_without_the_sounds_it_cannot_carry() {
+    let loudness = |mulaw: &[u8]| {
+        let sum: f64 = mulaw
+            .iter()
+            .map(|&b| f64::from(mulaw_to_pcm16(b)).powi(2))
+            .sum();
+        (sum / mulaw.len() as f64).sqrt()
+    };
+    let on_the_phone = |pcm: &[u8], piece: usize| {
+        let mut to_phone = ToPhone::default();
+        let mut mulaw: Vec<u8> = pcm.chunks(piece).flat_map(|p| to_phone.feed(p)).collect();
+        mulaw.extend(to_phone.finish());
+        mulaw
+    };
+    let voice = pcm_tone(1_000.0, 24_000);
+    let heard = on_the_phone(&voice, 4_800);
+    assert_eq!(heard.len(), 8_000);
+    assert!((loudness(&heard) - 7_071.0).abs() < 100.0);
+    assert_eq!(heard, on_the_phone(&voice, 7), "whatever the pieces");
+    // At 8 kHz a 6 kHz hiss would come back as a 2 kHz whistle.
+    assert!(loudness(&on_the_phone(&pcm_tone(6_000.0, 24_000), 4_800)) < 100.0);
 }
 
 #[test]

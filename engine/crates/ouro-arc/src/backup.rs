@@ -144,6 +144,8 @@ impl ArcStore {
         let (dir, name) = dir_and_name(&dest)?;
         let pending =
             Pending::new(dir.join(format!(".{name}{TEMP_MARKER}{}", random_hex(&OsRng, 8))));
+        // Best effort: a frozen writer shouldn't stop the backup.
+        let _ = self.take_in_pause();
         copy_live(self.path(), pending.path())?;
         check_integrity(pending.path())?;
         flush(pending.path())?;

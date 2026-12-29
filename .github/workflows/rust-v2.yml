@@ -32,7 +32,7 @@ defaults:
 jobs:
   changes:
     name: rust-v2 changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -153,7 +153,7 @@ jobs:
     name: rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -257,7 +257,7 @@ jobs:
     name: local install
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -278,7 +278,7 @@ jobs:
     name: rustsec advisories
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -328,7 +328,7 @@ jobs:
     name: rust-v2
     needs: [changes, rust, install, audit]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:

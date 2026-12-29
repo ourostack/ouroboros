@@ -4,7 +4,7 @@
 use ouro_arc::InboundEvent;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
@@ -35,7 +35,10 @@ impl ToolExecutor for SendMoney {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let takes = json!({"type": "object"});
         let tool = ToolDescriptor::new("send_money", "Send money.", takes);
-        vec![tool.with_effect(Effect::Consequential, true)]
+        vec![
+            tool.with_effect(Effect::Consequential, true)
+                .needing(Trust::Family),
+        ]
     }
 
     fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -120,6 +123,15 @@ fn world() -> World {
 }
 
 impl World {
+    /// The tools a turn at `trust` is shown.
+    fn offered(&self, trust: Trust) -> Vec<ToolDescriptor> {
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "hello");
+        turn.trust = trust;
+        let offered = Offered::default();
+        self.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    }
+
     /// What `tool` answers in a turn of `session` at `trust`, and whether it was an error.
     fn call(&self, session: &str, trust: Trust, tool: &str, input: Value) -> (String, bool) {
         let mut turn = TurnRequest::new(session, &format!("/tool {tool} {input}"));
@@ -214,11 +226,8 @@ impl ModelExecutor for Offered {
 #[test]
 fn a_guest_turn_answers_from_its_own_chat() {
     let w = world();
-    let offered = Offered::default();
-    w.daemon
-        .run_turn(&TurnRequest::new(SAM, "hello"), &offered)
-        .unwrap();
-    let mut tools = offered.0.into_inner().unwrap();
+    // Every tool there is: a guest's turn could call one it isn't shown.
+    let mut tools = w.offered(Trust::Family);
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, BTreeSet::new());
@@ -237,6 +246,55 @@ fn a_guest_turn_answers_from_its_own_chat() {
     }
     assert!(asked > 100, "only {asked} questions");
     assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_turn_is_shown_only_tools_that_can_answer_it() {
+    use std::io::Write;
+
+    let w = world();
+    let all = w.offered(Trust::Family);
+    let visible = |tools: &[ToolDescriptor], name: &str| tools.iter().any(|t| t.name == name);
+    assert!(visible(&all, "peek_session"));
+    assert!(visible(&all, "voice_call"));
+    // What a tool says when no turn at this trust may use it.
+    let refusals = ["needs Family trust", "a guest's turn can't use it"];
+    for trust in [Trust::Friend, Trust::Own] {
+        let shown = w.offered(trust);
+        assert!(visible(&shown, "family_request"));
+        assert!(!visible(&shown, "peek_session"));
+        assert!(!visible(&shown, "voice_call"));
+        for tool in all.iter().filter(|tool| !tool.confirm) {
+            let (said, _) = w.call(
+                &format!("ask:{}", trust.as_str()),
+                trust,
+                &tool.name,
+                json!({}),
+            );
+            let refused = refusals.iter().any(|r| said.contains(r));
+            let is_shown = shown.iter().any(|t| t.name == tool.name);
+            assert_eq!(is_shown, !refused, "{} at {trust:?}: {said}", tool.name);
+        }
+        // The owner may approve this one, so a Friend can still ask for it.
+        assert!(visible(&shown, "send_money"));
+        writeln!(
+            std::io::stdout().lock(),
+            "Synthetic {trust:?}: family_request={}, peek_session={}, voice_call={}, send_money (approval)={}",
+            visible(&shown, "family_request"),
+            visible(&shown, "peek_session"),
+            visible(&shown, "voice_call"),
+            visible(&shown, "send_money")
+        )
+        .unwrap();
+    }
+    let acquaintance = w.offered(Trust::Acquaintance);
+    assert!(visible(&acquaintance, "read_file"));
+    assert!(!visible(&acquaintance, "send_money"));
+    assert!(!visible(&acquaintance, "peek_session"));
+    // The public prefix is shared. Only a Friend can ask for approval.
+    let mut friend = w.offered(Trust::Friend);
+    friend.retain(|tool| tool.name != "send_money");
+    assert_eq!(acquaintance, friend);
 }
 
 #[test]
@@ -730,6 +788,28 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let helped = |r: &ModelRequest| !format!("{:?}", r.messages).contains("Pay for");
     assert!(model.requests().iter().any(helped), "{heard}");
     assert!(!heard.contains(PRIVATE), "{heard}");
+    let requests = model.requests();
+    for request in &requests {
+        assert!(!request.tools.iter().any(|t| t.name == "peek_session"));
+    }
+    let receipt = requests
+        .iter()
+        .flat_map(|req| &req.messages)
+        .flat_map(|msg| &msg.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } if tool_use_id == "ask" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    let receipt: Value = serde_json::from_str(receipt).unwrap();
+    let tools = receipt["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|name| name == "read_file"));
+    assert!(!tools.iter().any(|name| name == "peek_session"));
 }
 
 #[test]
@@ -905,6 +985,90 @@ fn in_the_group(
 }
 
 #[test]
+fn an_approval_in_a_restricted_group_keeps_its_call_but_not_earlier_family_steps() {
+    check_group_approval(false);
+}
+
+#[test]
+fn a_family_groups_approval_keeps_its_original_audience_after_a_restart() {
+    check_group_approval(true);
+}
+
+fn check_group_approval(family_only: bool) {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    use ouro_sense_host::runner::ReplyTo;
+    let w = world();
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    let family = in_the_group(&w, Trust::Family, "Is the order in?", note, "It is in.");
+    assert!(family.contains(PRIVATE));
+
+    w.clock.advance(10);
+    let mut turn = TurnRequest::new("chat:orchard-group", "/tool send_money {}");
+    turn.trust = Trust::Family;
+    let trust = if family_only { "family" } else { "friend" };
+    let pat = json!({"id":"pat","name":"Pat","trustLevel":trust});
+    write(&w.root, "friends/pat.json", &pat.to_string());
+    turn.group = Some(GroupChat {
+        name: Some("Orchard".into()),
+        participants: vec![Participant {
+            handle: "pat".into(),
+            friend: Some(("Pat".into(), "pat".into())),
+        }],
+    });
+    turn.reply_to = Some(ReplyTo {
+        sense: "chat".into(),
+        conversation_id: "orchard-group".into(),
+        message_id: Some("thread-17".into()),
+        in_reply_to: Some("thread-17".into()),
+    });
+    let report = w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let card = report.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::Block(ContentBlock::text("Done.")),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let World {
+        _dir,
+        root,
+        clock,
+        daemon,
+    } = w;
+    drop(daemon);
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_clock(clock)
+        .with_extra_tools(Arc::new(SendMoney));
+    daemon
+        .decide_approval(&answer, None, turn.lane, &model)
+        .unwrap();
+    let messages = &model.requests()[0].messages;
+    let sent = serde_json::to_string(messages).unwrap();
+    assert!(messages.iter().all(|m| m.group_all_family.is_none()));
+    assert!(sent.contains("It is in."), "{sent}");
+    assert_eq!(sent.contains(PRIVATE), family_only, "{sent}");
+    for field in [
+        "reply_to:",
+        "message_id: thread-17",
+        "chat: group (Orchard)",
+        "participants: Pat",
+    ] {
+        assert!(sent.contains(field), "{field}: {sent}");
+    }
+    assert!(
+        messages.iter().any(Message::has_tool_use) && sent.contains("sent at family"),
+        "{sent}"
+    );
+}
+
+#[test]
 fn each_turn_in_a_group_keeps_its_own_steps() {
     let w = world();
     let note = Some("desk/_record/diary/2026-12-09.md");
@@ -977,4 +1141,78 @@ fn a_hook_is_told_whose_turn_it_is() {
         assert_eq!(told.len(), 4, "{seen}");
         assert!(told.iter().all(|t| t["trust"] == trust.as_str()), "{seen}");
     }
+}
+
+#[test]
+fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_private() {
+    let w = world();
+    let status = |trust| {
+        let (said, failed) = w.call(SAM, trust, "sense_status", json!({}));
+        assert!(!failed, "{said}");
+        let status: Value = serde_json::from_str(&said).unwrap();
+        (said, status)
+    };
+    let (_, before) = status(Trust::Friend);
+    assert_eq!(before["where_it_goes"]["sync"]["on"], false);
+    assert_eq!(
+        before["where_it_goes"]["model_providers"]["names"],
+        json!(["synthetic"])
+    );
+
+    // Everything below changes while the daemon runs.
+    let mut agent: Value =
+        serde_json::from_slice(&std::fs::read(w.root.join("agent.json")).unwrap()).unwrap();
+    agent["sync"] = json!({"enabled": true});
+    agent["inner"] = json!({"provider": "synthetic", "model": "synthetic-2"});
+    agent["providerFallback"] = json!({"inner": [{"provider": "anthropic", "model": "spare"}]});
+    write(&w.root, "agent.json", &agent.to_string());
+    let remote = "[remote \"origin\"]\n\turl = hub:quillfeather/diary.git\n[url \"git@github.com:\"]\n\tinsteadOf = hub:\n";
+    let made = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&w.root)
+        .status();
+    assert!(made.unwrap().success());
+    let config = std::fs::read_to_string(w.root.join(".git/config")).unwrap();
+    write(&w.root, ".git/config", &(config + remote));
+    let record = json!({
+        "at_ms": 1_799_999_000_000_u64, "pushed": {"at_ms": 1_799_998_000_000_u64},
+        "problem": "can't reach git@github.com:quillfeather/diary.git",
+    });
+    write(&w.root, "state/bundle-sync.json", &record.to_string());
+    write(&w.root, "state/backups/ouro-20270114T000000Z.db", "");
+
+    for trust in GUESTS {
+        let (said, now) = status(trust);
+        let goes = &now["where_it_goes"];
+        assert_eq!(
+            goes["model_providers"]["names"],
+            json!(["anthropic", "synthetic"])
+        );
+        assert_eq!(now["lanes"]["inner"]["model"], "synthetic-2");
+        assert_eq!(goes["sync"]["to"], "GitHub");
+        assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40Z");
+        assert_eq!(goes["sync"]["problem"], "the last try failed");
+        assert_eq!(goes["backups"]["of_chats_on_this_machine"]["count"], 1);
+        assert_eq!(goes["other_machines"]["count"], Value::Null);
+        let root = w.root.to_str().unwrap();
+        for private in ["quillfeather", "diary.git", root, SAM] {
+            assert!(!said.contains(private), "{private}: {said}");
+        }
+        // What it says a turn may do is what the turn may do.
+        let can = &now["who_can_reach_you"]["can_do"][trust.as_str()];
+        let (_, refused) = w.call(SAM, trust, "desk_search", json!({"query": "x"}));
+        assert_eq!(can["read_private_notes_and_other_chats"], json!(!refused));
+        let note = json!({"kind": "notes", "name": "n", "text": "t"});
+        let (_, refused) = w.call(SAM, trust, "desk_record_write", note);
+        assert_eq!(can["use_tools_that_change_or_send_things"], json!(!refused));
+    }
+    let (said, own) = status(Trust::Own);
+    assert!(said.contains("quillfeather"), "{said}");
+    assert_eq!(own["session"]["session_id"], SAM);
+
+    write(&w.root, "state/bundle-sync.json", r#"{"at_ms": 1000}"#);
+    let (_, late) = status(Trust::Friend);
+    let problem = late["where_it_goes"]["sync"]["problem"].as_str().unwrap();
+    assert!(problem.starts_with("it stopped"), "{problem}");
 }

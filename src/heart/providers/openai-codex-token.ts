@@ -249,6 +249,11 @@ export async function refreshOpenAICodexProviderCredentials(
     record = result.record
   }
 
+  // An API key is not a sign-in: there is nothing to refresh, and this machine's own Codex login isn't the agent's.
+  if (recordCredentialString(record, "apiKey") && !recordCredentialString(record, "oauthAccessToken") && !recordCredentialString(record, "refreshToken")) {
+    return { ok: true, refreshed: false, record }
+  }
+
   if (!options.force && isRecordFresh(record, now)) {
     emitNervesEvent({
       component: "engine",

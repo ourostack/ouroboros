@@ -808,13 +808,14 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     assert_eq!(status_json["extensions"]["skills_count"], 4);
     assert_eq!(status_json["mcp_servers"]["configured"], 1);
     assert_eq!(status_json["mcp_servers"]["failed"], 1);
-    assert!(
-        !status_json["mcp_servers"]["diagnostics"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(status_json["database"]["tables"]["habits"], 3);
+    clock.advance(10);
+    d.run_turn(&own("/tool sense_status {}"), &SyntheticModel)
+        .unwrap();
+    let (own_raw, _) = last_tool_result_from_sessions(&root);
+    let own_json: Value = serde_json::from_str(&own_raw).unwrap();
+    let diagnostics = own_json["mcp_servers"]["diagnostics"].as_array();
+    assert!(!diagnostics.unwrap().is_empty());
 
     // 5. report_friction records deduplicated entries in desk/_friction/ and redacts secrets!
     d.redactor()
@@ -904,6 +905,7 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             sense_host: Arc::new(std::sync::Mutex::new(None)),
             skills: Arc::new(d.extensions().skills.clone()),
             mcp_tools: Arc::clone(d.mcp_tools()),
+            event_relay: None,
             runtime_info: ouro_daemon::RuntimeIntrospection::default(),
             session_locks: Default::default(),
             steering: None,

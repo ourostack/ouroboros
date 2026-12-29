@@ -94,8 +94,15 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
-fn receipt_timeout(files: usize) -> Duration {
-    SEND_TIMEOUT * u32::try_from(files.max(1)).unwrap_or(u32::MAX)
+fn receipt_timeout(transport: &str, files: usize) -> Duration {
+    // #4015, 2026-12-27: allow a second send for the caption if an older peer
+    // declines files. One window can expire after a card lookup and two routes.
+    let sends = if transport == "a2a" && files > 0 {
+        2
+    } else {
+        1
+    };
+    SEND_TIMEOUT * u32::try_from(files.max(sends)).unwrap_or(u32::MAX)
 }
 
 /// A reply held while someone on the call is talking is offered again every second for a
@@ -1098,6 +1105,16 @@ impl Host {
         let open = lock(&self.inner.approvals);
         let open = open.iter().filter(|(_, p)| p.prompt.expires_at_ms > now);
         open.map(|(chat, _)| chat.clone()).collect()
+    }
+
+    /// The most trust a message through this sense can run with, whoever sent it. `None` for a
+    /// sense the host wasn't given.
+    pub fn most_trust(&self, sense_id: &str) -> Option<Trust> {
+        let binding = self.inner.config.binding(sense_id)?;
+        let ceilings = binding.transports.iter().map(|t| t.trust_ceiling);
+        ceilings
+            .max()
+            .map(|c| ouro_core::exec::effective_trust(Trust::Family, c))
     }
 
     /// Whether the connected sense declared `action` at its handshake.
@@ -3965,7 +3982,7 @@ impl Host {
             composed_ui: None,
             attachments: Vec::new(),
         };
-        let delivered = self.deliver_params(ctx.link, &params, None);
+        let delivered = self.deliver_params(ctx.link, &params, None, !answering);
         self.emit(
             "failure_notice_to_owner",
             Level::Info,
@@ -4131,6 +4148,13 @@ impl Host {
         if self.inner.notices.set_paused(paused, self.now()).is_err() {
             return false;
         }
+        // A later choice saved beside the database meanwhile stands.
+        let paused = self.inner.notices.is_paused().unwrap_or(paused);
+        let intent = if paused {
+            ControlIntent::Pause
+        } else {
+            ControlIntent::Resume
+        };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             let _ = l.notify(
@@ -5116,14 +5140,16 @@ impl Host {
         approval: Option<ApprovalIdentity>,
     ) -> bool {
         let params = self.outbound_params(ctx, key, kind, stream_id, text, ui);
-        self.deliver_params(ctx.link, &params, approval)
+        self.deliver_params(ctx.link, &params, approval, false)
     }
 
+    /// A pause stops the write when it is `unprompted`.
     fn deliver_params(
         &self,
         link: &SenseLink,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
+        unprompted: bool,
     ) -> bool {
         // A sense that restarted during the turn is on a new connection. It is looked up before
         // the row is journaled, so a reconnect's recovery never sends the same row too.
@@ -5168,6 +5194,9 @@ impl Host {
                     }
                 };
                 if !compatible {
+                    return false;
+                }
+                if unprompted && self.recheck_unprompted(&link.sense_id, key).is_err() {
                     return false;
                 }
                 self.send_and_settle(link, params, approval, None)
@@ -5499,7 +5528,8 @@ impl Host {
         } else {
             method::OUTBOUND
         };
-        link.request_with_on_ok(method, params, receipt_timeout(params.attachments.len()), move |v| {
+        let patience = receipt_timeout(&params.transport, params.attachments.len());
+        link.request_with_on_ok(method, params, patience, move |v| {
             if let Some(attempt) = recovery {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
@@ -5551,7 +5581,7 @@ impl Host {
                 stream_id: None,
                 ..params.clone()
             };
-            return self.deliver_params(link, &whole, None);
+            return self.deliver_params(link, &whole, None, false);
         }
         if says_something {
             self.tell_agent(params, &refusal.message);
@@ -5889,6 +5919,7 @@ impl Host {
                 .map(|_| ())
                 .ok_or_else(|| "previous delivery unconfirmed".into());
         }
+        self.recheck_unprompted(&to.sense, &key)?;
         match link.request(method::REACTION, &p, SEND_TIMEOUT) {
             Ok(receipt) => store
                 .record_receipt(&key, &receipt, self.now())
@@ -5914,6 +5945,39 @@ impl Host {
             return Err(format!("sense `{sense_id}` is paused"));
         }
         Ok(())
+    }
+
+    /// [`Self::check_unprompted`] once more, after `key` was journaled and before it is sent: a
+    /// daemon that froze during that write may have been paused meanwhile. The attempt is then
+    /// taken back, since nothing went out.
+    fn recheck_unprompted(&self, sense_id: &str, key: &str) -> Result<(), String> {
+        self.check_unprompted(sense_id).inspect_err(|_| {
+            if let Err(e) = self.inner.store.withdraw_side_effect(key, self.now()) {
+                self.alert("held_send_not_withdrawn", key, &e.to_string());
+            }
+        })
+    }
+
+    /// Whether replays through `sense_id` wait for a resume. Unreadable counts as paused:
+    /// holding a reply is safe, sending one into a pause is not.
+    pub(super) fn holds_replays(&self, sense_id: &str) -> bool {
+        self.inner.notices.is_paused().unwrap_or(true)
+            || self
+                .inner
+                .store
+                .flag(&sense_pause_flag(sense_id))
+                .unwrap_or(true)
+    }
+
+    /// Whether a pause holds the turn `key`, which nobody just asked for. A held turn waits with
+    /// the booked replays, which a resume lets go.
+    pub(super) fn held_by_pause(&self, key: &str, sense_id: &str) -> bool {
+        let held = self.holds_replays(sense_id);
+        if held {
+            self.inner.replays.book(key, sense_id, self.now());
+            self.start_replay_thread();
+        }
+        held
     }
 
     /// Where a message for `conversation_id` goes: a peer's chat is its DID, so one kept from
@@ -6049,6 +6113,7 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { .. } => {}
         }
+        self.recheck_unprompted(sense_id, idempotency_key)?;
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -6060,7 +6125,7 @@ impl Host {
             ],
         );
         self.inner.runner.sending(sense_id);
-        let patience = receipt_timeout(params.attachments.len());
+        let patience = receipt_timeout(&params.transport, params.attachments.len());
         let result = if imessage {
             link.send_imessage(params, patience)
         } else {
@@ -6505,7 +6570,7 @@ impl Host {
                 continue;
             };
             // Still in flight, or a reconnect's recovery is settling it: look again next tick.
-            let patience = receipt_timeout(params.attachments.len());
+            let patience = receipt_timeout(&params.transport, params.attachments.len());
             let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
@@ -6794,6 +6859,9 @@ impl Host {
             }
         }
         for job in replays {
+            if owed::is_owed_replay(&job.key) && self.held_by_pause(&job.key, &job.sense_id) {
+                continue;
+            }
             self.replay(job);
         }
     }
@@ -7013,6 +7081,13 @@ impl Host {
             let Some(booking) = claimed.get(&t.inbound_key) else {
                 continue;
             };
+            // Paused while the claim was being written.
+            if self.holds_replays(&booking.sense_id) {
+                self.inner
+                    .replays
+                    .book(&t.inbound_key, &booking.sense_id, booking.due_ms);
+                continue;
+            }
             let attempts = t.attempts;
             let Some(job) = self.replay_job(&booking.sense_id, t) else {
                 continue;
@@ -7667,8 +7742,10 @@ mod card_tests {
 
     #[test]
     fn a_message_gets_a_sends_time_for_each_file() {
-        assert_eq!(receipt_timeout(0), SEND_TIMEOUT);
-        assert_eq!(receipt_timeout(12), SEND_TIMEOUT * 12);
+        assert_eq!(receipt_timeout("a2a", 0), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("imessage", 1), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("imessage", 12), SEND_TIMEOUT * 12);
+        assert!(receipt_timeout("a2a", 1) >= SEND_TIMEOUT * 2);
     }
 
     #[test]

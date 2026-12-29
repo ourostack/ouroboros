@@ -101,6 +101,18 @@ describe("openai-codex token refresh", () => {
     expect(upsertCredential).not.toHaveBeenCalled()
   })
 
+  it("has nothing to refresh for an API key, even after a refused turn", async () => {
+    emitTestEvent("openai codex refresh skip api key")
+    const record = makeRecord({ credentials: { apiKey: "sk-made-up" } })
+    const fetchImpl = vi.fn()
+    const homeDir = makeTempDir("codex-api-key")
+
+    const result = await refreshOpenAICodexProviderCredentials("slugger", { record, force: true, homeDir, fetchImpl: fetchImpl as never })
+
+    expect(result).toEqual({ ok: true, refreshed: false, record })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it("skips network refresh for non-expiring opaque Codex access tokens", async () => {
     emitTestEvent("openai codex refresh skip non expiring opaque token")
     const freshRecord = makeRecord({

@@ -1,0 +1,1 @@
+A watch meant to run for weeks no longer ends because its command was lost four times in all. Once the command has run for 30 minutes after being started again, a later loss gets all three tries again. A command that keeps dying soon after it starts still ends the watch, and the agent is told.

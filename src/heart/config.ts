@@ -51,6 +51,8 @@ export interface OpenAICodexProviderConfig {
   oauthAccessToken: string
   refreshToken?: string
   expiresAt?: number
+  /** An OpenAI API key, used when there is no ChatGPT sign-in. */
+  apiKey?: string
 }
 
 export interface GithubCopilotProviderConfig {
@@ -370,6 +372,7 @@ export function getOpenAICodexConfig(): OpenAICodexProviderConfig {
     oauthAccessToken: typeof raw.oauthAccessToken === "string" ? raw.oauthAccessToken : "",
     ...(typeof raw.refreshToken === "string" ? { refreshToken: raw.refreshToken } : {}),
     ...(typeof raw.expiresAt === "number" ? { expiresAt: raw.expiresAt } : {}),
+    ...(typeof raw.apiKey === "string" && raw.apiKey ? { apiKey: raw.apiKey } : {}),
   }
 }
 

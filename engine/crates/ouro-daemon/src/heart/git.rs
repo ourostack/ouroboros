@@ -6,6 +6,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Without a finished try for this long, the bundle's sync has stopped.
+pub const SYNC_STALE_MS: u64 = 60 * 60 * 1000;
+
 /// The address to commit under in the bundle's repository, which `git` runs in. A work remote may
 /// refuse one it doesn't know. With none set for the repository, one the remote already took is
 /// right, from the commits `taken` names: this agent's, or else the last.

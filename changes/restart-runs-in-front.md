@@ -1,0 +1,1 @@
+Restarting an agent on a busy Mac no longer leaves it off for minutes. macOS ran the job that restarts it behind every build, and one restart took nearly 5 minutes; the job now runs ahead of them, as the agent itself does. The hourly update runs that way too, and a restart looks for leftover daemons once instead of four times when there are none.

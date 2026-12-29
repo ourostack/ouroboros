@@ -16,6 +16,7 @@ const OPENAI_CODEX_AUTH_FAILURE_MARKERS = [
   "invalid bearer token",
 ]
 const OPENAI_CODEX_BACKEND_BASE_URL = "https://chatgpt.com/backend-api/codex";
+const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_CODEX_PING_INPUT: ResponseItem[] = [{ role: "user", content: "ping" }];
 const OPENAI_CODEX_PING_CALLBACKS: ChannelCallbacks = {
   onModelStart() {},
@@ -93,26 +94,21 @@ function getChatGPTAccountIdFromToken(token: string): string {
   return accountId.trim();
 }
 
-function createOpenAICodexResponsesParams(input: ResponseItem[], instructions: string, model: string, reasoningEffort: string): Record<string, unknown> {
+function createOpenAICodexResponsesParams(input: ResponseItem[], instructions: string, model: string, reasoningEffort: string, summaries: boolean): Record<string, unknown> {
   return {
     model,
     input,
     instructions,
     tools: [],
-    reasoning: { effort: reasoningEffort, summary: "detailed" },
+    reasoning: { effort: reasoningEffort, ...(summaries ? { summary: "detailed" } : {}) },
     stream: true,
     store: false,
     include: ["reasoning.encrypted_content"],
   };
 }
 
-export function createOpenAICodexProviderRuntime(model: string, codexConfig: OpenAICodexProviderConfig = getOpenAICodexConfig()): ProviderRuntime {
-  emitNervesEvent({
-    component: "engine",
-    event: "engine.provider_init",
-    message: "openai-codex provider init",
-    meta: { provider: "openai-codex" },
-  });
+/** ChatGPT's own backend, on the person's plan. */
+function createChatGPTClient(codexConfig: OpenAICodexProviderConfig): OpenAI {
   if (!codexConfig.oauthAccessToken) {
     throw new Error(
       getOpenAICodexReauthGuidance(
@@ -136,12 +132,7 @@ export function createOpenAICodexProviderRuntime(model: string, codexConfig: Ope
       ),
     );
   }
-  const modelCaps = getModelCapabilities(model);
-  const capabilities = new Set<ProviderCapability>();
-  if (modelCaps.reasoningEffort) capabilities.add("reasoning-effort");
-  if (modelCaps.phase) capabilities.add("phase-annotation");
-
-  const client = new OpenAI({
+  return new OpenAI({
     apiKey: token,
     baseURL: OPENAI_CODEX_BACKEND_BASE_URL,
     defaultHeaders: {
@@ -151,6 +142,26 @@ export function createOpenAICodexProviderRuntime(model: string, codexConfig: Ope
     },
     maxRetries: 0,
   });
+}
+
+export function createOpenAICodexProviderRuntime(model: string, codexConfig: OpenAICodexProviderConfig = getOpenAICodexConfig()): ProviderRuntime {
+  emitNervesEvent({
+    component: "engine",
+    event: "engine.provider_init",
+    message: "openai-codex provider init",
+    meta: { provider: "openai-codex" },
+  });
+  const apiKey = codexConfig.oauthAccessToken ? undefined : codexConfig.apiKey?.trim();
+  // OpenAI refuses reasoning summaries on the API to an organization it hasn't verified, which a new person's isn't.
+  const summaries = !apiKey;
+  const modelCaps = getModelCapabilities(model);
+  const capabilities = new Set<ProviderCapability>();
+  if (modelCaps.reasoningEffort) capabilities.add("reasoning-effort");
+  if (modelCaps.phase) capabilities.add("phase-annotation");
+
+  const client = apiKey
+    ? new OpenAI({ apiKey, baseURL: OPENAI_API_BASE_URL, maxRetries: 0 })
+    : createChatGPTClient(codexConfig);
   let nativeInput: ResponseItem[] | null = null;
   let nativeInstructions = "";
   return {
@@ -175,6 +186,7 @@ export function createOpenAICodexProviderRuntime(model: string, codexConfig: Ope
         nativeInstructions,
         this.model,
         request.reasoningEffort ?? "medium",
+        summaries,
       );
       params.tools = toResponsesTools(request.activeTools);
       if (request.toolChoiceRequired) params.tool_choice = "required";
@@ -196,7 +208,7 @@ export function createOpenAICodexProviderRuntime(model: string, codexConfig: Ope
     async ping(signal?: AbortSignal): Promise<void> {
       await streamResponsesApi(
         this.client as OpenAI,
-        createOpenAICodexResponsesParams(OPENAI_CODEX_PING_INPUT, "", this.model, "medium"),
+        createOpenAICodexResponsesParams(OPENAI_CODEX_PING_INPUT, "", this.model, "medium", summaries),
         OPENAI_CODEX_PING_CALLBACKS,
         signal,
       )

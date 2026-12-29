@@ -11,6 +11,7 @@ use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
     SenseHandler,
 };
+use sense_a2a::{A2AConfig, A2AIdentity, A2ASense, MemorySeenLedger, PeerEndpoint};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -113,19 +114,34 @@ impl World {
     }
 
     fn with_clock(clock: Arc<dyn ouro_core::Clock>) -> World {
+        Self::with_peer(clock, Arc::new(SyntheticModel), None)
+    }
+
+    fn with_peer(
+        clock: Arc<dyn ouro_core::Clock>,
+        model: Arc<dyn ModelExecutor>,
+        peer: Option<&str>,
+    ) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
-        let agent = json!({
+        let mut agent = json!({
             "name": "companion",
             "outward": {"provider": "synthetic", "model": "synthetic-1"},
             "inner": {"provider": "synthetic", "model": "synthetic-1"},
             "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}},
         });
+        if let Some(did) = peer {
+            agent["senses"]["a2a"] = json!({"enabled": true});
+            let friend = json!({
+                "id": "peer", "name": "Peer", "kind": "agent", "trustLevel": "family",
+                "externalIds": [{"provider": "a2a", "externalId": did}],
+            });
+            write(&root, "friends/peer.json", friend.to_string().as_bytes());
+        }
         write(&root, ".gitignore", b"state/\n");
         write(&root, "agent.json", agent.to_string().as_bytes());
         write(&root, "psyche/SOUL.md", b"Helpful, truthful, reversible.");
         let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
-        let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
         let host = build_sense_host(Arc::clone(&daemon), model, LaneName::Outward, vec![]).unwrap();
         daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
@@ -139,6 +155,39 @@ impl World {
             phone,
             turns: AtomicUsize::new(0),
         }
+    }
+
+    fn a2a(&self, me: A2AIdentity, peer: &str, url: Option<String>, takes_files: bool) -> A2ASense {
+        let mut cfg = A2AConfig::new("companion", "127.0.0.1:0", "http://127.0.0.1");
+        cfg.staging_dir = takes_files.then(|| self.root.join("state/senses/a2a-staging"));
+        cfg.peers.insert(
+            peer.into(),
+            PeerEndpoint {
+                peer_did: peer.into(),
+                direct_url: url,
+                name: None,
+            },
+        );
+        let host = self.daemon.sense_host().unwrap();
+        let (_, token) = ensure_sense_token(&self.root, "a2a").unwrap();
+        let connector = move || -> std::io::Result<Connection> {
+            let (plugin_end, host_end) = duplex();
+            let host = host.clone();
+            std::thread::spawn(move || host.serve_connection(host_end));
+            Ok(plugin_end)
+        };
+        let sense = A2ASense::start(
+            cfg,
+            &token,
+            me,
+            Arc::new(MemorySeenLedger::default()),
+            None,
+            Arc::new(connector),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(WAIT));
+        sense
     }
 
     /// Runs a turn in `session`, at `trust`, whose model calls `send_message` with `call`.
@@ -238,6 +287,84 @@ fn tool_results(v: &Value, out: &mut Vec<Outcome>) {
         }
         Value::Array(items) => items.iter().for_each(|x| tool_results(x, out)),
         _ => {}
+    }
+}
+
+#[test]
+fn a2a_send_message_puts_the_picture_in_the_peers_turn_or_reports_text_only() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ouro_core::{ContentBlock, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+
+    for takes_files in [true, false] {
+        let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+        let receiver = Arc::new(ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "quiet",
+                    "rest",
+                    json!({"reason":"read"}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        })));
+        let bob = World::with_peer(
+            Arc::new(ouro_core::SystemClock),
+            receiver.clone(),
+            Some(&a.did),
+        );
+        let alice = World::with_peer(
+            Arc::new(ouro_core::SystemClock),
+            Arc::new(SyntheticModel),
+            Some(&b.did),
+        );
+        let listener = bob.a2a(b.clone(), &a.did, None, takes_files);
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let sender = alice.a2a(a, &b.did, Some(url), true);
+        let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let path = write(&alice.root, "pixel.png", &STANDARD.decode(pixel).unwrap());
+        let call = json!({
+            "sense": "a2a", "conversation_id": b.did, "text": "Look at this pixel.",
+            "attachments": [{"path": path}],
+        });
+        let receipt = alice.send("owner", call).receipt();
+        assert!(bob.daemon.sense_host().unwrap().wait_idle(WAIT));
+        let calls = receiver.requests();
+        let blocks = &calls[0].messages.last().unwrap().content;
+        assert!(blocks.iter().any(
+            |b| matches!(b, ContentBlock::Text { text, .. } if text.contains("Look at this pixel."))
+        ));
+        let images: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Media { handle, .. } => Some(handle.as_str()),
+                _ => None,
+            })
+            .collect();
+        let history = alice
+            .daemon
+            .read_conversation(&format!("a2a:{}", b.did))
+            .unwrap()
+            .to_string();
+        assert!(history.contains("Look at this pixel."));
+        if takes_files {
+            assert_eq!(images, [format!("data:image/png;base64,{pixel}")]);
+            assert_eq!(receipt["attachments"][0]["name"], "pixel.png");
+            assert!(history.contains("[sent attachment: pixel.png]"));
+        } else {
+            assert!(images.is_empty());
+            assert_eq!(receipt["attachments"], json!([]));
+            assert!(
+                receipt["attachment_error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("text")
+            );
+            assert!(!history.contains("[sent attachment:"));
+        }
+        sender.stop();
+        listener.stop();
     }
 }
 

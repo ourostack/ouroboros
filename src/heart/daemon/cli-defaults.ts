@@ -52,7 +52,6 @@ import {
   discoverGithubCopilotBaseUrl,
 } from "../auth/auth-flow"
 import { DEFAULT_PROVIDER_MODELS } from "../provider-models"
-import { isAgentProvider } from "./cli-parse"
 import type { OuroCliDeps, DiscoveredCredential, GuideForV2 } from "./cli-types"
 import { completeEnvDiscoveredCredentials, describeDiscoveredCredentialSource, discoverInstalledAgentCredentials, scanEnvVarCredentials } from "./provider-discovery"
 import {
@@ -63,7 +62,7 @@ import {
 import { defaultIsProcessAlive } from "./startup-tui"
 import { portableGitAsset } from "./portable-git"
 import { readDaemonTombstone } from "./daemon-tombstone"
-import { isV2Bundle, listChoosableAgents } from "./v2-daemon"
+import { isV2Bundle, listChoosableAgents, ouroHere, V2_PROVIDERS } from "./v2-daemon"
 
 // ── Default implementations ──
 
@@ -653,12 +652,10 @@ export function defaultListDiscoveredAgents(): string[] {
 // ── Serpent guide (interactive hatch) ──
 
 /* v8 ignore start -- integration: interactive terminal specialist session @preserve */
-/** The providers both the guide's own chat and ouro-v2 can use. The guide can't chat with OpenAI on an API key, and ouro-v2 takes nothing else. */
-const GUIDE_PROVIDERS_FOR_V2: AgentProvider[] = ["anthropic", "minimax", "github-copilot"]
-
 export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string | null> {
   const { runCliSession } = await import("../../senses/cli")
   const { setAgentName, setAgentConfigOverride } = await import("../identity")
+  const { askForProvider, askUntil } = await import("./hatch-prompts")
   const readlinePromises = await import("readline/promises")
   const crypto = await import("crypto")
 
@@ -670,18 +667,23 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
     return answer.trim()
   }
 
-  const offered: AgentProvider[] = forV2 ? GUIDE_PROVIDERS_FOR_V2 : ["anthropic", "azure", "minimax", "openai-codex", "github-copilot"]
+  const offered: AgentProvider[] = forV2 ? V2_PROVIDERS : ["anthropic", "azure", "minimax", "openai-codex", "github-copilot"]
   const canUse = (cred: DiscoveredCredential): boolean => !forV2
     || (offered.includes(cred.provider) && (cred.provider === "github-copilot" || (typeof cred.credentials.apiKey === "string" && !cred.credentials.apiKey.startsWith("sk-ant-oat"))))
-  const collectCredentials = async (provider: AgentProvider): Promise<HatchCredentialsInput> => {
-    if (forV2 && provider === "anthropic") {
+  const say = (text: string): void => { process.stdout.write(`${text}\n`) }
+  const collectCredentials = async (provider: AgentProvider): Promise<HatchCredentialsInput | null> => {
+    if (forV2 && provider !== "github-copilot") {
+      const question = provider === "anthropic" ? "Anthropic API key: "
+        : provider === "minimax" ? "MiniMax API key: "
+          : "OpenAI API key, from platform.openai.com (a ChatGPT plan doesn't include one): "
       // An open readline would echo what is typed into the hidden prompt.
       coldRl.close()
-      const apiKey = await defaultPromptSecret("Anthropic API key: ")
+      const apiKey = await askUntil(defaultPromptSecret, say, question, (typed) => {
+        if (!typed) return "no key was typed."
+        return typed.startsWith("sk-ant-oat") ? "that is a Claude sign-in token, and this needs an API key from console.anthropic.com." : null
+      })
       coldRl = openColdRl()
-      if (!apiKey.startsWith("sk-ant-oat")) return { apiKey }
-      process.stdout.write("that is a Claude sign-in token, which works only for agents on v1. use an API key from console.anthropic.com.\n")
-      return { apiKey: "" }
+      return apiKey === null ? null : { apiKey }
     }
     return collectRuntimeAuthCredentials({ agentName: "SerpentGuide", provider, promptInput: coldPrompt }, {})
   }
@@ -708,6 +710,8 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
     for (const cred of installedAgentCreds.filter(canUse)) {
       discovered.push({
         ...cred,
+        // ouro-v2 is handed only the key, so a ChatGPT sign-in saved beside it mustn't be what is tried here.
+        ...(forV2 && cred.credentials.apiKey ? { credentials: { apiKey: cred.credentials.apiKey } } : {}),
         providerConfig: { model: defaultModels[cred.provider], ...cred.providerConfig },
       })
     }
@@ -759,27 +763,35 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
           credentials = credentialOptions[idx].credentials
           providerConfig = credentialOptions[idx].providerConfig
         } else {
-          const pRaw = await coldPrompt(`provider (${offered.join("/")}): `)
-          if (!isAgentProvider(pRaw) || (forV2 && !offered.includes(pRaw))) {
-            process.stdout.write("unknown provider. run `ouro hatch` to try again.\n")
+          const pRaw = await askForProvider(coldPrompt, say, offered)
+          if (!pRaw) {
             coldRl.close()
             return null
           }
           providerRaw = pRaw
           providerConfig = { model: defaultModels[providerRaw] }
-          credentials = await collectCredentials(providerRaw)
+          const typed = await collectCredentials(providerRaw)
+          if (!typed) {
+            coldRl.close()
+            return null
+          }
+          credentials = typed
         }
       } else {
         process.stdout.write("i need an API key to power our conversation.\n\n")
-        const pRaw = await coldPrompt(`provider (${offered.join("/")}): `)
-        if (!isAgentProvider(pRaw) || (forV2 && !offered.includes(pRaw))) {
-          process.stdout.write("unknown provider. run `ouro hatch` to try again.\n")
+        const pRaw = await askForProvider(coldPrompt, say, offered)
+        if (!pRaw) {
           coldRl.close()
           return null
         }
         providerRaw = pRaw
         providerConfig = { model: defaultModels[providerRaw] }
-        credentials = await collectCredentials(providerRaw)
+        const typed = await collectCredentials(providerRaw)
+        if (!typed) {
+          coldRl.close()
+          return null
+        }
+        credentials = typed
       }
 
       selectedCredentialPayload = { ...providerConfig, ...credentials } as HatchCredentialsInput
@@ -900,7 +912,7 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
     }
 
     if (lastAdoptionError) {
-      process.stdout.write(`\nhatch didn't finish: ${lastAdoptionError}\nfix that, then run \`ouro hatch\` again.\n`)
+      process.stdout.write(`\nhatch didn't finish: ${lastAdoptionError}\nfix that, then run \`${ouroHere()} hatch\` again.\n`)
     }
     return null
   } catch (err) {

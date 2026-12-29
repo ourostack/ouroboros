@@ -790,10 +790,7 @@ impl ServerBackend for Listener {
             // As friends counts it: what people said since the agent last did. Up to alpha.61 that
             // goes by time, or when it was heard for an event without one; then by what was told.
             let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
-            let events = heard
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap());
-            let mut events: Vec<Value> = events.collect();
+            let mut events = finished_events(&heard);
             let time = |event: &Value| {
                 let at = event["at"].as_str().or(event["heard"].as_str());
                 at.unwrap().to_string()
@@ -856,7 +853,9 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> + use<> {
     let heard = root.join("heard.jsonl");
     move || {
         let heard = std::fs::read_to_string(&heard).unwrap_or_default();
-        let heard = heard.lines().map(|line| {
+        // The server may be halfway through writing the last line.
+        let whole = heard.rfind('\n').map_or("", |end| &heard[..end]);
+        let heard = whole.lines().map(|line| {
             let event: Value = serde_json::from_str(line).unwrap();
             let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
             (part("from"), part("messageId"), part("text"))
@@ -1111,6 +1110,42 @@ fn sends(chat: &str, text: &str) -> (&'static str, Value) {
     ("send_message", to)
 }
 
+/// The events in what was read of `heard.jsonl`, but for a last line still being written.
+fn finished_events(heard: &str) -> Vec<Value> {
+    let whole = heard.rfind('\n').map_or("", |end| &heard[..end]);
+    let events = whole
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    events.collect()
+}
+
+/// A test read half of the line the friends server was writing, and failed on it (ouroboros#4221).
+#[test]
+fn a_line_friends_is_still_writing_is_read_once_it_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened(&root);
+    let mut file = std::fs::File::create(root.join("heard.jsonl")).unwrap();
+    let first = "{\"from\":\"sam\",\"messageId\":\"m1\",\"text\":\"hi\"}\n";
+    file.write_all(first.as_bytes()).unwrap();
+    let second = "{\"from\":\"sam\",\"messageId\":\"m2\",\"text\":\"yes\"}\n";
+    let (half, rest) = second.split_at(second.find("es").unwrap());
+
+    file.write_all(half.as_bytes()).unwrap();
+    assert_eq!(heard().len(), 1);
+    assert_eq!(kept(&root).len(), 1);
+
+    file.write_all(rest.as_bytes()).unwrap();
+    assert_eq!(heard()[1].2, "yes");
+    assert_eq!(kept(&root)[1][1], "yes");
+
+    // A finished line that isn't JSON is a fault to report.
+    file.write_all(b"{\"from\":\"sa\n").unwrap();
+    let read = |read: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    assert!(read(&|| drop(heard())).is_err());
+    assert!(read(&|| drop(kept(&root))).is_err());
+}
+
 /// Every event friends kept, in the order it heard them: who from, its words and when it was sent.
 fn kept(root: &Path) -> Vec<[String; 3]> {
     kept_of(root, |_| true)
@@ -1118,9 +1153,7 @@ fn kept(root: &Path) -> Vec<[String; 3]> {
 
 fn kept_of(root: &Path, which: impl Fn(&Value) -> bool) -> Vec<[String; 3]> {
     let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
-    let events = heard
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap());
+    let events = finished_events(&heard).into_iter();
     let part = |event: &Value, name: &str| event[name].as_str().unwrap_or_default().to_string();
     let events = events.filter(|event| which(event));
     events

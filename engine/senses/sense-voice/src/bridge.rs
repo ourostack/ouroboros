@@ -1,6 +1,7 @@
 //! The live media plane: Twilio Media Streams on the caller's side, OpenAI Realtime on the
-//! model's. The model is the call's ears (transcripts, speech detection) and voice (it reads the
-//! agent's replies aloud); the agent's mind writes every reply.
+//! model's. The model is the call's ears (transcripts, speech detection); the agent's mind writes
+//! every reply. A speech model reads the replies aloud when there is one. Otherwise the Realtime
+//! model does, and it can answer a question it was given to say.
 //!
 //! Each admitted call gets its own Realtime session and a thread that pumps it: caller audio
 //! goes in as `input_audio_buffer.append`, reply audio comes back as G.711 mu-law and goes to the
@@ -14,6 +15,7 @@ use crate::echo::EchoGuard;
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
 use crate::realtime::{Readback, append_audio_frame, session_update, speak_frame};
+use crate::speech::{ToPhone, has_voice, sentences};
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -28,8 +30,8 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::HandshakeError;
 use tungstenite::http::HeaderValue;
@@ -46,6 +48,15 @@ pub const OPENAI_API_BASE: &str = "https://api.openai.com";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often one sentence is asked for before the caller hears any of it. `gpt-4o-mini-tts` answers
+/// a word like "No." with silence about 1 time in 20, so three in a row is about 1 in 8,000. Chosen
+/// by the agent on issue 3862 on 2026-12-28; fairly sure, from 80 answers to two such words.
+const GOES: usize = 3;
+/// How long the speech model may send nothing before it is asked again, or the reply is cut short.
+/// About 1 request in 11 from the phone's Mac took over 1 s to answer and one took 27 s. Requests
+/// the model never saw were as slow, so it is the network, and asking again can get through. Chosen
+/// by the agent on issue 3862 on 2026-12-28; fairly sure, from 456 requests timed that day.
+const SPEECH_WAIT: Duration = Duration::from_secs(4);
 const MAX_MODEL_FRAME: usize = 16 * 1024 * 1024;
 /// 20 ms of 8 kHz mu-law: the frame size Twilio plays.
 const TWILIO_FRAME_BYTES: usize = 160;
@@ -59,6 +70,8 @@ pub struct BridgeConfig {
     pub voice: String,
     pub realtime_model: String,
     pub transcription_model: String,
+    /// Reads the replies aloud. Given text to say rather than a request, it can't answer it.
+    pub speech_model: Option<String>,
     /// `https://api.twilio.com`; a test points it at a local fake.
     pub twilio_api_base: String,
     /// `https://api.openai.com`; `http://` here means a plain `ws://` Realtime socket.
@@ -77,6 +90,7 @@ impl BridgeConfig {
             voice: DEFAULT_VOICE.into(),
             realtime_model: DEFAULT_REALTIME_MODEL.into(),
             transcription_model: DEFAULT_TRANSCRIPTION_MODEL.into(),
+            speech_model: None,
             twilio_api_base: TWILIO_API_BASE.into(),
             openai_api_base: OPENAI_API_BASE.into(),
             azure: false,
@@ -154,7 +168,8 @@ impl std::fmt::Display for CredentialProblem {
 
 /// Checks the Twilio account and auth token, and that the key can use the models, before the
 /// sense says it can take calls. Azure's list of models doesn't say what is deployed, so there it
-/// opens a call's session, and asks for a transcript without giving any audio.
+/// opens a call's session, and asks for a transcript without giving any audio and for speech
+/// without giving any words.
 pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     let twilio = ureq::get(&twilio_url(cfg, ".json"))
         .set("Authorization", &twilio_basic_auth(cfg))
@@ -164,12 +179,15 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
     })?;
     let (header, key) = cfg.auth();
     if !cfg.azure {
-        let model = ureq::get(&cfg.api(&format!("models/{}", cfg.realtime_model)))
-            .set(header, &key)
-            .timeout(REST_TIMEOUT);
-        return check(model.call(), "OpenAI", |status| {
-            cfg.turned_down(&cfg.realtime_model, status)
-        });
+        for model in std::iter::once(&cfg.realtime_model).chain(&cfg.speech_model) {
+            let known = ureq::get(&cfg.api(&format!("models/{model}")))
+                .set(header, &key)
+                .timeout(REST_TIMEOUT);
+            check(known.call(), "OpenAI", |status| {
+                cfg.turned_down(model, status)
+            })?;
+        }
+        return Ok(());
     }
     open_session(cfg)?;
     let transcript = ureq::post(&cfg.api("audio/transcriptions"))
@@ -179,11 +197,52 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
         .send_string(&json!({"model": cfg.transcription_model}).to_string());
     match transcript {
         // Only the audio is missing.
-        Err(ureq::Error::Status(400, _)) => Ok(()),
+        Err(ureq::Error::Status(400, _)) => {}
         other => check(other, "Azure OpenAI", |status| {
             cfg.turned_down(&cfg.transcription_model, status)
+        })?,
+    }
+    let Some(model) = &cfg.speech_model else {
+        return Ok(());
+    };
+    let speech = speech_agent()
+        .post(&cfg.api("audio/speech"))
+        .set(header, &key)
+        .set("Content-Type", "application/json")
+        .timeout(REST_TIMEOUT)
+        .send_string(&json!({"model": model, "voice": cfg.voice, "input": ""}).to_string());
+    match speech {
+        Err(ureq::Error::Status(400, answer)) => match at_fault(answer).as_deref() {
+            // Only the words are missing.
+            Some("input") => Ok(()),
+            Some("voice") => Err(turned_down(
+                "Azure OpenAI",
+                &format!("`{}`, which is not a voice `{model}` has", cfg.voice),
+                400,
+            )),
+            _ => Err(cfg.turned_down(model, 400)),
+        },
+        Ok(answer) if answer.status() >= 300 => Err(cfg.turned_down(model, answer.status())),
+        other => check(other, "Azure OpenAI", |status| {
+            cfg.turned_down(model, status)
         }),
     }
+}
+
+/// Keeps its connection between replies, so the next one starts sooner. It follows no redirect: one
+/// would take Azure's key, which is not in the header `ureq` strips, along to another host.
+fn speech_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(SPEECH_WAIT)
+        .timeout_read(SPEECH_WAIT)
+        .redirects(0)
+        .build()
+}
+
+/// The field a refused request got wrong, when the answer names one.
+fn at_fault(answer: ureq::Response) -> Option<String> {
+    let body: Value = serde_json::from_str(&answer.into_string().ok()?).ok()?;
+    body["error"]["param"].as_str().map(str::to_string)
 }
 
 fn check(
@@ -234,6 +293,13 @@ impl Replies {
     }
 }
 
+/// One reply the speech model reads. A reply sent again under the same id is a new one, so it
+/// never revives the reading a cancel ended.
+struct Reading {
+    id: String,
+    text: String,
+}
+
 struct Leg {
     call_id: String,
     stream_sid: String,
@@ -241,6 +307,8 @@ struct Leg {
     /// Taken when the call ends, which tells the leg's thread to close the model socket.
     to_model: Mutex<Option<Sender<Value>>>,
     replies: Mutex<Replies>,
+    /// The replies the speech model is reading, by the sense's reply id.
+    aloud: Mutex<HashMap<String, Arc<Reading>>>,
     echo: Mutex<EchoGuard>,
     closed: AtomicBool,
 }
@@ -294,6 +362,18 @@ impl Leg {
         }
     }
 
+    /// The replies being read aloud, if `reading` is still one of them.
+    fn while_reading(
+        &self,
+        reading: &Arc<Reading>,
+    ) -> Option<MutexGuard<'_, HashMap<String, Arc<Reading>>>> {
+        let aloud = lock(&self.aloud);
+        let current = aloud
+            .get(&reading.id)
+            .is_some_and(|now| Arc::ptr_eq(now, reading));
+        current.then_some(aloud)
+    }
+
     fn mark(&self, name: &str) {
         let _ = self.send_caller(json!({
             "event": "mark",
@@ -307,6 +387,8 @@ struct Inner {
     cfg: BridgeConfig,
     legs: Mutex<HashMap<String, Arc<Leg>>>,
     telemetry: Arc<dyn TelemetrySink>,
+    /// Keeps the speech model's connection open between replies, so they start sooner.
+    speech: ureq::Agent,
 }
 
 /// The production [`CallControlSink`]: a Twilio Media Streams call bridged to OpenAI Realtime.
@@ -322,6 +404,7 @@ impl TwilioRealtimeBridge {
                 cfg,
                 legs: Mutex::new(HashMap::new()),
                 telemetry,
+                speech: speech_agent(),
             }),
         }
     }
@@ -353,6 +436,7 @@ impl CallControlSink for TwilioRealtimeBridge {
             to_caller: call.to_caller,
             to_model: Mutex::new(Some(to_model)),
             replies: Mutex::new(Replies::default()),
+            aloud: Mutex::new(HashMap::new()),
             echo: Mutex::new(EchoGuard::default()),
             closed: AtomicBool::new(false),
         });
@@ -366,11 +450,22 @@ impl CallControlSink for TwilioRealtimeBridge {
         if let Some(leg) = lock(&self.inner.legs).remove(call_id) {
             leg.closed.store(true, Ordering::SeqCst);
             lock(&leg.to_model).take();
+            lock(&leg.aloud).clear();
         }
     }
 
     fn speak(&self, call_id: &str, response_id: &str, text: &str) -> Result<(), RpcError> {
         let leg = self.leg(call_id)?;
+        if let Some(model) = self.inner.cfg.speech_model.clone() {
+            let reading = Arc::new(Reading {
+                id: response_id.into(),
+                text: text.into(),
+            });
+            lock(&leg.aloud).insert(response_id.into(), Arc::clone(&reading));
+            let inner = Arc::clone(&self.inner);
+            std::thread::spawn(move || read_aloud(&inner, &leg, &model, &reading));
+            return Ok(());
+        }
         {
             let mut replies = lock(&leg.replies);
             replies.cancelled.remove(response_id);
@@ -411,6 +506,7 @@ impl CallControlSink for TwilioRealtimeBridge {
             return Ok(());
         };
         let target = cancel_frame.get("response_id").and_then(Value::as_str);
+        lock(&leg.aloud).retain(|id, _| target.is_some_and(|t| t != id));
         let model_ids: Vec<String> = {
             let mut replies = lock(&leg.replies);
             let ours: Vec<String> = match target {
@@ -512,6 +608,152 @@ impl CallControlSink for TwilioRealtimeBridge {
             &[("Status", "completed")],
             "the hang-up",
         )
+    }
+}
+
+/// Has the speech model read a reply to the caller, unless it is cancelled first, and marks where
+/// it ends. It is asked for a sentence at a time (see [`sentences`]), each once the last has all
+/// arrived, which is well before the caller has heard it. If the model fails before any of a
+/// sentence is heard, it gets up to [`GOES`]. If it still fails, the reply is cut short there,
+/// which frees the floor.
+fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
+    let asked = Instant::now();
+    let mut first_sound = None;
+    let mut outcome = Ok(());
+    for sentence in sentences(&reading.text) {
+        let mut heard = None;
+        let started = Instant::now();
+        let mut hold_off = Duration::ZERO;
+        for _ in 0..GOES {
+            std::thread::sleep(std::mem::take(&mut hold_off));
+            outcome = read_once(
+                inner,
+                leg,
+                model,
+                reading,
+                sentence,
+                &mut heard,
+                &mut hold_off,
+            );
+            if outcome.is_ok() || heard.is_some() || started.elapsed() > REST_TIMEOUT {
+                break;
+            }
+        }
+        first_sound = first_sound.or(heard);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    let Some(mut aloud) = leg.while_reading(reading) else {
+        return;
+    };
+    aloud.remove(&reading.id);
+    let (event, level, mark) = match outcome {
+        Ok(()) => ("reply_read", Level::Info, reading.id.clone()),
+        Err(_) => (
+            "reply_not_completed",
+            Level::Warn,
+            format!("{CUT_SHORT}{}", reading.id),
+        ),
+    };
+    leg.mark(&mark);
+    let waited = first_sound.map(|at: Instant| (at - asked).as_millis() as u64);
+    inner.telemetry.emit(
+        TelemetryEvent::new("sense_voice", event, level, now_ms())
+            .attr("call_id", leg.call_id.as_str())
+            .attr("response_id", reading.id.as_str())
+            .attr("first_sound_ms", waited)
+            .attr("detail", outcome.err()),
+    );
+}
+
+/// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled,
+/// and then nothing is asked if it wasn't yet. If the model is busy or out of reach, `hold_off`
+/// is how long to leave it.
+fn read_once(
+    inner: &Inner,
+    leg: &Leg,
+    model: &str,
+    reading: &Arc<Reading>,
+    sentence: &str,
+    heard: &mut Option<Instant>,
+    hold_off: &mut Duration,
+) -> Result<(), String> {
+    if leg.while_reading(reading).is_none() {
+        return Ok(());
+    }
+    let cfg = &inner.cfg;
+    let (header, key) = cfg.auth();
+    let ask = json!({
+        "model": model,
+        "voice": cfg.voice,
+        "input": sentence,
+        "response_format": "pcm",
+    });
+    let asked = Instant::now();
+    let answer = inner
+        .speech
+        .post(&cfg.api("audio/speech"))
+        .set(header, &key)
+        .set("Content-Type", "application/json")
+        .send_string(&ask.to_string())
+        .map_err(|e| match e {
+            ureq::Error::Status(status, refused) => {
+                if status == 429 || status >= 500 {
+                    let asked_for = refused.header("Retry-After").and_then(|s| s.parse().ok());
+                    *hold_off = Duration::from_secs(asked_for.unwrap_or(1)).min(SPEECH_WAIT);
+                }
+                format!("the speech model answered HTTP {status}")
+            }
+            e => {
+                *hold_off = Duration::from_secs(1);
+                format!("could not reach the speech model: {e}")
+            }
+        })?;
+    if answer.status() >= 300 {
+        return Err(format!(
+            "the speech model answered HTTP {}",
+            answer.status()
+        ));
+    }
+    let mut pcm = answer.into_reader();
+    let mut said = Duration::ZERO;
+    let mut to_phone = ToPhone::default();
+    // Kept back until there is a voice in it: now and then the model answers with silence.
+    let mut unheard = Vec::new();
+    // 100 ms at a time.
+    let mut piece = [0; 4_800];
+    loop {
+        let n = pcm
+            .read(&mut piece)
+            .map_err(|e| format!("the speech model broke off: {e}"))?;
+        // 24,000 samples a second, two bytes each.
+        said += Duration::from_secs(n as u64) / 48_000;
+        // A trickle never trips the read timeout, but the caller hears as little as from a stall.
+        if n > 0 && asked.elapsed() > said + REST_TIMEOUT {
+            return Err("the speech model fell too far behind".into());
+        }
+        let mulaw = match n {
+            0 => to_phone.finish(),
+            n => to_phone.feed(&piece[..n]),
+        };
+        // Held while it plays, so a cancel's `clear` always follows the audio it flushes.
+        let Some(_aloud) = leg.while_reading(reading) else {
+            return Ok(());
+        };
+        let voiced = has_voice(&mulaw);
+        unheard.extend(mulaw);
+        if voiced || heard.is_some() {
+            leg.play(&unheard).map_err(|e| e.message)?;
+            unheard.clear();
+            heard.get_or_insert_with(Instant::now);
+        }
+        if n == 0 {
+            return match heard {
+                Some(_) => Ok(()),
+                None => Err("the speech model sent no voice".into()),
+            };
+        }
     }
 }
 

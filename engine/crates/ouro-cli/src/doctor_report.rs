@@ -3175,6 +3175,17 @@ for line in sys.stdin:
         fs::set_permissions(&npx, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// A daemon that asks the made-up npm on `port`. Its servers get an hour to start, so that a
+    /// busy Mac, where the first start took over 15 seconds, can't end one (#4560).
+    #[cfg(unix)]
+    fn open_with_npm(root: &std::path::Path, port: u16) -> Daemon {
+        let mut daemon = Daemon::open(root).unwrap();
+        let servers = daemon.mcp_tools_mut().unwrap();
+        servers.set_timeout(std::time::Duration::from_secs(3600));
+        servers.registry_on_loopback(port);
+        daemon
+    }
+
     /// A made-up npm on this machine. A Friends release ending in `.62` or `.64` needs a newer
     /// Ouro. With no latest release it answers nothing useful.
     #[cfg(unix)]
@@ -3240,11 +3251,7 @@ for line in sys.stdin:
             let config = json!({"name":"ada","outward":lane,"inner":lane,"desk":false,"mcpServers":{"friends":friends}});
             fs::write(&file, config.to_string()).unwrap();
         };
-        let open = |port: u16| {
-            let daemon = Daemon::open(&root).unwrap();
-            daemon.mcp_tools().registry_on_loopback(port);
-            daemon
-        };
+        let open = |port: u16| open_with_npm(&root, port);
         let answers = |daemon: &Daemon| {
             let call = (daemon.mcp_tools()).call("friends", "release", json!({}));
             call.unwrap().unwrap()
@@ -3389,11 +3396,7 @@ for line in sys.stdin:
         // These starts can't ask npm what the saved release needs.
         let silent = FakeNpm::new("");
         let offline = silent.port();
-        let open = || {
-            let daemon = Daemon::open(&root).unwrap();
-            daemon.mcp_tools().registry_on_loopback(offline);
-            daemon
-        };
+        let open = || open_with_npm(&root, offline);
         let daemon = open();
         let tools = daemon.mcp_tools();
         let report_of = |daemon: &Daemon| {

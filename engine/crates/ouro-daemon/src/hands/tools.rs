@@ -24,7 +24,8 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
-use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
+use crate::hands::self_facts::{self, LanesNow};
+use crate::heart::copies::{Copies, For, SessionMachine, is_home, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
@@ -86,7 +87,7 @@ const ALLOWED_SANDBOX_PROFILES: &[&str] = &["inherit", "workspace", "strict", "d
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeIntrospection {
     pub agent_name: String,
-    pub lanes: Value,
+    pub(crate) lanes: Option<LanesNow>,
     pub configured_senses: BTreeMap<String, bool>,
     pub habit_runner: HabitRunnerSlot,
 }
@@ -177,6 +178,29 @@ fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
         "note": note,
     })
     .to_string()
+}
+
+/// Takes out of `sense_status` what tells a guest of the owner's machines, folders and servers.
+fn without_private_details(status: &mut Value) {
+    let mut drop = |at: &str, keys: &[&str]| {
+        if let Some(Value::Object(part)) = status.pointer_mut(at) {
+            part.retain(|key, _| !keys.contains(&key.as_str()));
+        }
+    };
+    drop("/session", &["session_id"]);
+    drop("/senses", &["socket_path"]);
+    drop("/mcp_servers", &["servers", "diagnostics"]);
+    drop("/database", &["path"]);
+    for entry in status["senses"]["entries"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        entry["connected_on"] = json!(!entry["connected_on"].is_null());
+        if let Some(health) = entry["health"].as_object_mut() {
+            health.remove("detail");
+        }
+    }
 }
 
 fn infer_session_sense(session_id: &str) -> String {
@@ -442,7 +466,7 @@ impl DaemonTools {
                 return here(found?, None);
             }
             let names: Vec<String> = others.iter().map(|o| o.name.clone()).collect();
-            others.retain(|o| o.machine == on || o.name.eq_ignore_ascii_case(on));
+            others.retain(|o| is_home(on, &o.machine, &o.name));
             if others.is_empty() {
                 return Err(format!(
                     "none of your other machines is called `{on}`; they are: {}",
@@ -1355,9 +1379,16 @@ impl DaemonTools {
                     &idempotency_key,
                 )?;
                 Ok(Sent {
+                    said: sent_text(
+                        text,
+                        if text_only(sense, &message_id) {
+                            &[]
+                        } else {
+                            &attachments
+                        },
+                    ),
                     message_id,
                     replayed,
-                    said: sent_text(text, &attachments),
                 })
             })
             .map_err(|error| {
@@ -1386,7 +1417,7 @@ impl DaemonTools {
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
         }
-        if !attachments.is_empty() {
+        if !report_text_only(&mut receipt) && !attachments.is_empty() {
             receipt["attachments"] = attachments
                 .iter()
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
@@ -1703,8 +1734,15 @@ impl DaemonTools {
             } else {
                 "disabled".into()
             };
+            let vouches = host
+                .as_ref()
+                .is_some_and(|h| h.offers(name, ActionName::PersonVouch));
+            let most_trust = host.as_ref().and_then(|h| h.most_trust(name));
             sense_entries.push(json!({
                 "id": name,
+                "let_in": ouro_sense_host::identity::let_in(name, vouches),
+                "most_trust": most_trust.map(Trust::as_str),
+                "carried_by": self_facts::carried_by(name, &self.bundle_root),
                 "enabled": enabled,
                 "connected": connected,
                 "status": status,
@@ -1748,7 +1786,9 @@ impl DaemonTools {
         } else {
             self.runtime_info.agent_name.clone()
         };
-        let payload = json!({
+        let lanes = self.runtime_info.lanes.as_ref();
+        let guest = ctx.trust.is_guest();
+        let mut payload = json!({
             "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
             "agent": agent,
             "session": {
@@ -1757,7 +1797,14 @@ impl DaemonTools {
                 "effective_trust": ctx.trust.as_str(),
                 "subagent_depth": ctx.subagent_depth,
             },
-            "lanes": self.runtime_info.lanes,
+            "lanes": lanes.map(LanesNow::report),
+            "who_can_reach_you": self_facts::who_can_reach(&PolicyEngine::default()),
+            "where_it_goes": self_facts::where_it_goes(
+                &self.bundle_root,
+                lanes,
+                self.clock.now_ms(),
+                guest,
+            ),
             "senses": {
                 "paused": paused,
                 "socket_path": sock_path.display().to_string(),
@@ -1769,6 +1816,9 @@ impl DaemonTools {
             "friction": crate::nerves::friction::Backlog::scan(&self.bundle_root).summary(),
             "database": db_stats,
         });
+        if guest {
+            without_private_details(&mut payload);
+        }
         let scrubbed = self.redactor.redact_value(&payload);
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
@@ -2014,7 +2064,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Own),
             ToolDescriptor::new(
                 "arc_query",
                 "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
@@ -2034,10 +2085,11 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Own),
             ToolDescriptor::new(
                 "sense_status",
-                "The daemon's live state as JSON: senses and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, the model lanes, the friction backlog, and `state/ouro.db` size and row counts. Secrets are redacted.",
+                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; a guest's turn gets no paths or machine names.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -2079,7 +2131,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -2091,7 +2143,7 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
                         "attachments": {
                             "type": "array",
-                            "description": "Files to send before the text, each by absolute path (Family trust).",
+                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
                                 "required": ["path"],
@@ -2118,7 +2170,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             family_request::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
@@ -2135,7 +2188,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "set_time_zone",
                 "Set where someone is in time, so every session shows their local time and schedules in their time. Set it as soon as you can tell, from when they write, their locale or what they say (\"off to bed\", \"just landed in Tokyo\"); don't wait to be told. Your own judgement holds until they or their device say otherwise. Returns their local time now.",
@@ -2160,7 +2214,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "mail_sender",
                 "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, recent ones still waiting included; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
@@ -2174,7 +2229,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "peek_session",
                 "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
@@ -2189,7 +2245,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
             super::shared_login::descriptor(),
         ]
     }
@@ -2290,8 +2347,15 @@ impl BundleExtensions {
             .collect()
     }
 
-    /// The plugins and skills, as `sense_status` shows them.
-    pub fn report(&self) -> Value {
+    /// The plugins and skills, as `sense_status` shows them. A guest gets only how many: their
+    /// problems and notes can name folders on this machine.
+    pub fn report(&self, guest: bool) -> Value {
+        if guest {
+            return json!({
+                "plugins_count": self.plugins.len(),
+                "skills_count": self.skill_names().len(),
+            });
+        }
         let plugins = self.plugins.iter().map(|p| {
             json!({
                 "name": p.name,
@@ -2635,6 +2699,24 @@ pub(crate) fn says_the_same(payload: &Value, to: &Destination<'_>, input: &Value
         && (went == text || marked && written(went) == written(text))
 }
 
+fn text_only(sense: &str, id: &str) -> bool {
+    sense.trim() == receipts::PEERS && id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX)
+}
+
+fn report_text_only(receipt: &mut Value) -> bool {
+    if !text_only(
+        receipt["sense"].as_str().unwrap_or_default(),
+        receipt["message_id"].as_str().unwrap_or_default(),
+    ) {
+        return false;
+    }
+    receipt["attachments"] = json!([]);
+    receipt["attachment_error"] = json!(
+        "Only the text was sent. The peer didn't accept the files. Don't repeat the text. Update the receiving agent before sending the files alone."
+    );
+    true
+}
+
 /// What a `send_message` with `input` says when it went out before, with `receipt`.
 pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
     // Another machine gave it to a turn there to say, so it may not have been sent.
@@ -2642,15 +2724,16 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
         let to = |key: &str| input[key].as_str().unwrap_or_default();
         return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
     }
-    json!({
+    let mut result = json!({
         "delivered": true,
         "sense": input["sense"],
         "conversation_id": input["conversation_id"],
         "message_id": receipt["external_message_id"],
         "delivered_at": receipt["delivered_at"],
         "replayed": true,
-    })
-    .to_string()
+    });
+    report_text_only(&mut result);
+    result.to_string()
 }
 
 pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
@@ -2749,6 +2832,7 @@ pub struct BaseToolsSpec<'a> {
     pub sense_host: Arc<Mutex<Option<Host>>>,
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
+    pub event_relay: Option<crate::senses::events::Relay>,
     pub runtime_info: RuntimeIntrospection,
     /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
     pub session_locks: SessionLocks,
@@ -2919,6 +3003,7 @@ pub fn build_base_tools_with_credentials(
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
+        .with_event_relay(spec.event_relay)
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));

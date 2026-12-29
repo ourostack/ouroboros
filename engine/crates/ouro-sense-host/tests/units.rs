@@ -8,7 +8,7 @@ use ouro_sense_host::friends::{
     BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
 };
 use ouro_sense_host::identity::{
-    BindError, GroupChat, Participant, bind, bind_in_tenant, bind_inbound, group_chat,
+    BindError, GroupChat, Participant, bind, bind_in_tenant, bind_inbound, group_chat, let_in,
 };
 use ouro_sense_host::media::{MediaError, MediaPolicy, validate};
 use ouro_sense_host::notice::{Notice, NoticeOutcome, NoticeRouter};
@@ -341,6 +341,13 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
             Trust::Stranger
         );
     }
+    // What the agent is told of the rule changes with it: a vouch lets colleagues in on Teams.
+    let told = |vouches| let_in("teams", vouches).contains("colleagues");
+    for vouches in [true, false] {
+        let let_in = trust("teams", "teams", "nobody", none(), vouches) != Trust::Stranger;
+        assert_eq!(told(vouches), let_in);
+    }
+    assert!(let_in("events", false).starts_with("nobody"));
 }
 
 #[test]

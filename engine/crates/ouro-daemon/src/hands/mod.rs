@@ -8,5 +8,6 @@ pub mod mcp_client;
 pub mod memory_tools;
 pub mod messages;
 pub mod outbound_record;
+pub(crate) mod self_facts;
 mod shared_login;
 pub mod tools;

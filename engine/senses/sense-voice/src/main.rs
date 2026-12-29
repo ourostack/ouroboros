@@ -1,5 +1,5 @@
 //! `sense-voice`: phone calls over Twilio Media Streams with a Realtime model, on OpenAI or
-//! Azure OpenAI, as the call's ears and voice. Configured by CLI arguments and files only (zero
+//! Azure OpenAI, as the call's ears and a speech model as its voice. Configured by CLI arguments and files only (zero
 //! environment variables).
 //!
 //! With a Twilio account SID, auth token and OpenAI API key that check out, it runs the live
@@ -9,7 +9,8 @@
 //! again.
 
 use ouro_sense_sdk::keychain::keychain_secret;
-use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
+use ouro_sense_sdk::now_ms;
+use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_voice::bridge::{BridgeConfig, CredentialProblem, TwilioRealtimeBridge};
 use sense_voice::{CallControlSink, UnconfiguredCallControl, VoiceConfig, VoiceSense};
@@ -23,13 +24,15 @@ const USAGE: &str = "usage: sense-voice (--sense-socket <path> | --stdio) --toke
 (--keychain <service> | --twilio-auth-token-file <path> [--openai-api-key-file <path>]) \\
 --audio-root-dir <path> [--twilio-account-sid <AC...>] \\
 [--voice <name>] [--realtime-model <model>] [--transcription-model <model>] \\
-[--azure-endpoint <url>]
+[--speech-model <model>] [--azure-endpoint <url>]
 
   --keychain  read the Twilio auth token and the OpenAI API key from this service in the login
               keychain, where `ouro-v2 senses --connect voice` saves them
+  --speech-model  have this text-to-speech model read the replies, such as gpt-4o-mini-tts.
+              Without it the Realtime model does, and it can answer a question it was given to ask
   --azure-endpoint  use this Azure OpenAI resource, such as https://<name>.openai.azure.com,
-              instead of OpenAI: the API key is that resource's, and --realtime-model and
-              --transcription-model name its deployments";
+              instead of OpenAI: the API key is that resource's, and --realtime-model,
+              --transcription-model and --speech-model name its deployments";
 
 /// Where the keychain holds each secret. `ouro-v2 senses --connect voice` saves them under the
 /// same names.
@@ -37,6 +40,9 @@ const TWILIO_ACCOUNT: &str = "senses/voice-twilio";
 const OPENAI_ACCOUNT: &str = "senses/voice-openai";
 /// How long after finding a service out of reach the sense tries it again.
 const TRY_AGAIN: Duration = Duration::from_secs(5);
+
+/// Measured on Azure's `gpt-realtime-mini`: https://github.com/ourostack/ouroboros/issues/3862.
+const NO_SPEECH_MODEL: &str = "the Realtime model reads the replies, and it can answer a question it was given to ask, with made-up facts; deploy gpt-4o-mini-tts and name the deployment in --speech-model";
 
 struct StderrSink;
 
@@ -64,6 +70,7 @@ struct Args {
     voice: Option<String>,
     realtime_model: Option<String>,
     transcription_model: Option<String>,
+    speech_model: Option<String>,
     azure_endpoint: Option<String>,
 }
 
@@ -90,6 +97,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--voice" => a.voice = Some(val("--voice")?),
             "--realtime-model" => a.realtime_model = Some(val("--realtime-model")?),
             "--transcription-model" => a.transcription_model = Some(val("--transcription-model")?),
+            "--speech-model" => a.speech_model = Some(val("--speech-model")?),
             "--azure-endpoint" => a.azure_endpoint = Some(val("--azure-endpoint")?),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -176,14 +184,23 @@ fn media_plane(
     if let Some(m) = &a.transcription_model {
         cfg.transcription_model = m.clone();
     }
+    cfg.speech_model = a.speech_model.clone();
     if let Some(endpoint) = &a.azure_endpoint {
         cfg.on_azure(endpoint);
     }
     match sense_voice::bridge::verify_credentials(&cfg) {
-        Ok(()) => Ok(Arc::new(TwilioRealtimeBridge::new(
-            cfg,
-            Arc::clone(telemetry),
-        ))),
+        Ok(()) => {
+            if cfg.azure && cfg.speech_model.is_none() {
+                telemetry.emit(
+                    TelemetryEvent::new("sense_voice", "no_speech_model", Level::Warn, now_ms())
+                        .attr("detail", NO_SPEECH_MODEL),
+                );
+            }
+            Ok(Arc::new(TwilioRealtimeBridge::new(
+                cfg,
+                Arc::clone(telemetry),
+            )))
+        }
         Err(CredentialProblem::Rejected(reason)) => Ok(unconfigured(reason)),
         Err(CredentialProblem::Unreachable(reason)) => Err(reason),
     }

@@ -146,6 +146,13 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
 
+/// Why a pause or resume wasn't made.
+fn superseded(action: &str) -> DaemonError {
+    DaemonError::ControlApi(format!(
+        "a later choice superseded this {action}; check `ouro-v2 senses --json`"
+    ))
+}
+
 /// How many starts in a row a turn may have without finishing a step. A guess from the first
 /// build of the engine, never measured.
 const MAX_TURN_ATTEMPTS: u32 = 3;
@@ -167,6 +174,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Another agent agreeing is not a check. \
     Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, yours or theirs, look at it as it is now, from the side of everyone who uses it: notes and memory hold what people said, not how it works today. \
     Keep a note of where to look, not of how it works. \
+    That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
@@ -387,6 +395,9 @@ pub struct TurnRequest {
     /// Where `send_message` reaches this conversation mid-turn, rendered into `<turn_context>` as
     /// `reply_to:`.
     pub reply_to: Option<ReplyTo>,
+    /// For the habit's private evidence only. Never bind its requester as this turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    habit_origin: Option<ouro_arc::HabitOrigin>,
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
@@ -419,6 +430,7 @@ impl TurnRequest {
             media: Vec::new(),
             group: None,
             reply_to: None,
+            habit_origin: None,
             clean_context: false,
             beside: None,
         }
@@ -582,18 +594,11 @@ fn delivered_by(
 fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
     send_results(turn)
         .filter(|(_, _, error)| !error)
-        .filter(|(input, content, _)| {
-            serde_json::from_str(content)
-                .ok()
-                .and_then(|receipt| Delivered::from_receipt(input, &receipt))
-                .is_some_and(|sent| sent.is_to(&room.sense, &room.conversation_id))
-        })
-        .map(|(input, ..)| {
-            let text = input["text"].as_str().unwrap_or_default().trim();
-            let files = input["attachments"].as_array().map_or(0, Vec::len);
-            let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
-            said.extend(std::iter::repeat_n("[you sent a file here]", files));
-            said.join("\n")
+        .filter_map(|(input, content, _)| {
+            let receipt = serde_json::from_str(content).ok()?;
+            let sent = Delivered::from_receipt(input, &receipt)?;
+            sent.is_to(&room.sense, &room.conversation_id)
+                .then(|| said_in(input, &receipt))
         })
         .collect()
 }
@@ -648,15 +653,20 @@ fn parts_in(told: &str) -> Option<String> {
 }
 
 /// What a send said, for a guest. A file is only mentioned: its name may be private.
-fn said_in(send: &Value) -> String {
+fn said_in(send: &Value, receipt: &Value) -> String {
     let text = send["text"].as_str().unwrap_or_default().trim();
-    let files = send["attachments"].as_array().map_or(0, Vec::len);
+    let files = receipt["attachments"]
+        .as_array()
+        .or_else(|| send["attachments"].as_array())
+        .map_or(0, Vec::len);
     let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
     said.extend(std::iter::repeat_n("[you sent a file here]", files));
     said.join("\n")
 }
 
 struct SharedState {
+    /// Where a turn's own file writers write; see [`heart::scheduler::writing_for`].
+    files: ouro_hands::Place,
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
@@ -769,11 +779,21 @@ impl LiveSkills {
     }
 
     /// Adds what is known now of the plugins to a tool's answer that tells of them.
-    fn with_plugins(&self, tool: &str, mut out: ouro_core::ToolOutcome) -> ouro_core::ToolOutcome {
+    fn with_plugins(
+        &self,
+        tool: &str,
+        ctx: &ToolContext,
+        mut out: ouro_core::ToolOutcome,
+    ) -> ouro_core::ToolOutcome {
         let (key, value) = match tool {
-            "sense_status" => ("extensions", self.extensions.report()),
+            "sense_status" => ("extensions", self.extensions.report(ctx.trust.is_guest())),
             "list_skills" => match self.extensions.plugin_problems() {
                 none if none.is_empty() => return out,
+                // A problem can name a plugin and where it is kept.
+                hidden if ctx.trust.is_guest() => (
+                    "plugin_problems",
+                    json!(format!("{} found; the owner can see them", hidden.len())),
+                ),
                 problems => ("plugin_problems", json!(problems)),
             },
             _ => return out,
@@ -786,7 +806,7 @@ impl LiveSkills {
     }
 
     fn answer(&self, call: &ouro_core::ToolCall, ctx: &ToolContext) -> ouro_core::ToolOutcome {
-        let out = self.with_plugins(&call.name, self.skills.execute(call, ctx));
+        let out = self.with_plugins(&call.name, ctx, self.skills.execute(call, ctx));
         if call.name == "load_skill" {
             let asked = call.input.get("name").and_then(Value::as_str).unwrap_or("");
             let skill = if self.extensions.skills.get(asked).is_some() {
@@ -815,7 +835,7 @@ impl ToolExecutor for LiveSkills {
         if Self::serves(call) {
             return self.answer(call, ctx);
         }
-        self.with_plugins(&call.name, self.tools.execute(call, ctx))
+        self.with_plugins(&call.name, ctx, self.tools.execute(call, ctx))
     }
 
     fn execute_cancellable(
@@ -828,7 +848,7 @@ impl ToolExecutor for LiveSkills {
             return self.answer(call, ctx);
         }
         let out = self.tools.execute_cancellable(call, ctx, cancel);
-        self.with_plugins(&call.name, out)
+        self.with_plugins(&call.name, ctx, out)
     }
 }
 
@@ -1089,8 +1109,7 @@ pub(crate) fn session_history_path(bundle_root: &Path, session: &str) -> PathBuf
         .join(format!("{}.history.json", sanitize(session)))
 }
 
-/// Where the provider's measure of `session`'s last request is kept: `{"prompt_tokens": n}`,
-/// read by the next turn's trim (docs/design/context.md).
+/// The provider's last measurement and the catalog it included (docs/design/context.md).
 pub(crate) fn session_usage_path(bundle_root: &Path, session: &str) -> PathBuf {
     bundle_root
         .join("state")
@@ -1945,15 +1964,24 @@ fn until_first_output(mut stream: ModelStream) -> std::result::Result<ModelStrea
 /// tells the model only the harness writes `<turn_context>` blocks, so every look-alike tag the
 /// sender adds is made inert ([`neutralize_turn_context_tags`]) before the model sees it or the
 /// session is saved.
-#[derive(Clone, Copy)]
 struct TurnGuard {
-    /// Index of the turn's first message in the loop's history.
+    /// Where new messages start in the loop's history.
     start: usize,
+    /// Openings of this turn's earlier attempts, identified before the request drops their ids.
+    attempts: Vec<usize>,
     /// Whether that message opens with the turn's own evidence, the one block left as it is.
     evidence_first: bool,
 }
 
 impl TurnGuard {
+    fn attempts(history: &[Message], key: &str) -> Vec<usize> {
+        history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (resume::turn_key(m) == Some(key)).then_some(i))
+            .collect()
+    }
+
     /// `history` with look-alike tags defused in the text the user side added from `start` on,
     /// except the turn's evidence. Borrowed when there was nothing to defuse.
     fn apply<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
@@ -2247,7 +2275,14 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room, sends) = &self.viewer;
-        let mut heard = recent_exchange::left_in(*trust, *room, &guarded, self.guard.start, sends);
+        let mut heard = recent_exchange::left_in(
+            *trust,
+            *room,
+            &guarded,
+            self.guard.start,
+            sends,
+            &self.guard.attempts,
+        );
         // A hidden name leaves nothing out, so such a request still measures the history.
         state.partial = matches!(heard, Cow::Owned(_));
         if trust.is_guest() {
@@ -2770,14 +2805,6 @@ impl Daemon {
     }
 
     fn runtime_introspection(&self) -> RuntimeIntrospection {
-        let lane = |l: LaneName| {
-            let lane = self.bundle().agent.lane(l);
-            json!({
-                "provider": lane.provider,
-                "model": lane.model,
-                "complete": lane.is_complete(),
-            })
-        };
         let configured_senses = self
             .bundle()
             .agent
@@ -2787,10 +2814,7 @@ impl Daemon {
             .collect();
         RuntimeIntrospection {
             agent_name: self.bundle().agent.name.clone(),
-            lanes: json!({
-                "outward": lane(LaneName::Outward),
-                "inner": lane(LaneName::Inner),
-            }),
+            lanes: Some(hands::self_facts::LanesNow(Arc::clone(&self.live_lanes))),
             configured_senses,
             habit_runner: self.habit_runner_slot.clone(),
         }
@@ -2828,6 +2852,11 @@ impl Daemon {
             },
             Arc::clone(&self.clock),
         ));
+        let files = ouro_hands::Place::new(
+            &self.workspace_root,
+            self.bundle().root(),
+            Some(Arc::clone(&arc)),
+        );
         let dirty_exporter = Arc::clone(&exporter);
         let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             dirty_exporter.mark_dirty();
@@ -2845,6 +2874,7 @@ impl Daemon {
                 sense_host: Arc::clone(&self.sense_host),
                 skills: Arc::new(extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
+                event_relay: senses::events::Relay::of(self),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),
@@ -2872,9 +2902,11 @@ impl Daemon {
             exporter: Arc::downgrade(&exporter),
             steering: Arc::clone(&self.steering),
             copies: Arc::clone(&self.copies),
+            files: self.custom_tools.is_none().then(|| files.clone()),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
+            files,
             arc,
             jobs,
             exporter,
@@ -3219,6 +3251,7 @@ impl Daemon {
             .ok()
             .flatten()
             .and_then(|arc| arc.flag(PAUSE_CONTROL_FLAG).ok())
+            .or_else(|| ouro_arc::pause_beside_db(self.bundle().root()))
             .unwrap_or(false)
     }
 
@@ -3235,6 +3268,31 @@ impl Daemon {
         let arc = self.arc_store()?;
         arc.set_flag(PAUSE_CONTROL_FLAG, paused, self.clock.now_ms())?;
         Ok(paused)
+    }
+
+    /// [`Self::set_paused`] for a process beside the daemon. When another holds the database, as
+    /// a daemon frozen mid-write does, the choice is saved beside it, where the daemon reads it
+    /// before it sends anything unprompted. A daemon already asked, at `asked_at`, may have made
+    /// the change itself, or a later one, which then stands. Returns whether the agent is now as
+    /// asked.
+    pub fn save_pause(&self, paused: bool, asked_at: Option<u64>) -> Result<bool> {
+        let now = self.clock.now_ms();
+        let saved = match asked_at {
+            None => self.set_paused(paused),
+            Some(at) => self
+                .arc_store()
+                .and_then(|arc| Ok(arc.set_flag_if_newer(PAUSE_CONTROL_FLAG, paused, at)?)),
+        };
+        match saved {
+            Err(DaemonError::Arc(e)) if e.is_busy() => {
+                let at = asked_at.unwrap_or(now);
+                ouro_arc::save_pause_beside_db(self.bundle().root(), paused, at)?;
+            }
+            saved => {
+                saved?;
+            }
+        }
+        Ok(self.is_paused() == paused)
     }
 
     pub fn set_sense_paused(&self, sense_id: &str, paused: bool) -> Result<bool> {
@@ -4356,12 +4414,14 @@ impl Daemon {
                         paused,
                         requested.min(self.clock.now_ms()),
                     )? {
-                        return Err(DaemonError::ControlApi(format!(
-                            "a later choice superseded this {action}; check `ouro-v2 senses --json`"
-                        )));
+                        return Err(superseded(action));
                     }
                 } else {
                     self.set_paused(paused)?;
+                }
+                // A later choice saved beside the database meanwhile still stands.
+                if self.is_paused() != paused {
+                    return Err(superseded(action));
                 }
                 if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
                     h.notify_pause(paused);
@@ -5094,18 +5154,20 @@ impl Daemon {
         session_history_path(self.bundle().root(), session)
     }
 
-    /// The prompt tokens the provider measured for `session`'s last request, if it has one.
-    fn measured_prompt_tokens(&self, session: &str) -> Option<u64> {
+    /// A count for a different or unknown catalog can trim messages the next turn has room for.
+    fn measured_prompt_tokens(&self, session: &str, trust: Trust) -> Option<u64> {
         let text =
             std::fs::read_to_string(session_usage_path(self.bundle().root(), session)).ok()?;
-        serde_json::from_str::<Value>(&text).ok()?["prompt_tokens"]
-            .as_u64()
-            .filter(|n| *n > 0)
+        let saved: Value = serde_json::from_str(&text).ok()?;
+        if saved["catalog_level"] != trust.as_str() {
+            return None;
+        }
+        saved["prompt_tokens"].as_u64().filter(|n| *n > 0)
     }
 
     /// Keeps the provider's measure of the turn's last request for the next turn's trim. A turn
     /// whose provider reported none leaves the earlier measure as it was.
-    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>) {
+    fn save_measured_prompt_tokens(&self, session: &str, trust: Trust, prompt_tokens: Option<u64>) {
         let Some(prompt_tokens) = prompt_tokens else {
             return;
         };
@@ -5113,7 +5175,8 @@ impl Daemon {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&path, json!({"prompt_tokens": prompt_tokens}).to_string()) {
+        let measurement = json!({"prompt_tokens": prompt_tokens, "catalog_level": trust});
+        if let Err(e) = std::fs::write(&path, measurement.to_string()) {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -5650,6 +5713,9 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
+        if let Some(line) = req.habit_evidence(&self.redactor) {
+            lines.push(line);
+        }
         if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
             && !tips.is_empty()
         {
@@ -5810,7 +5876,7 @@ impl Daemon {
         }
         if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
-            let view = self.view(req, arc, &session);
+            let view = self.view(req, arc, &session).for_board(req);
             let now_ms = self.clock.now_ms();
             let limits = proprioception::limits::told(&view, &evidence, now_ms, &self.redactor);
             push_line(&mut evidence, &limits.unwrap_or_default());
@@ -6006,6 +6072,11 @@ impl Daemon {
                    FROM inbound_journal WHERE idempotency_key = ?1";
         let asked = (req.inbound_key.as_deref()).and_then(|key| {
             let arc = self.arc_store().ok()?;
+            let key = if req.beside.is_some() {
+                key.strip_prefix("side:").unwrap_or(key)
+            } else {
+                key
+            };
             arc.find_payload(sql, &[ouro_arc::answers(key)]).ok()?
         });
         let times = asked.as_ref().and_then(Value::as_array).into_iter();
@@ -6054,7 +6125,9 @@ impl Daemon {
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
-        cfg.waiting = waiting(req, self.asked_at(req));
+        if req.reply_to.is_some() {
+            cfg.waiting = waiting(req, self.asked_at(req));
+        }
         cfg.rest_enabled = true;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
@@ -6737,7 +6810,9 @@ impl Daemon {
                 // A file's name, why a part failed and the sending session aren't a guest's.
                 let (from, said) = if req.trust.is_guest() {
                     let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
-                    let said = stored.map(|s| said_in(&s.payload)).unwrap_or_default();
+                    let said = stored
+                        .map(|s| said_in(&s.payload, &Value::Null))
+                        .unwrap_or_default();
                     let parts = (!settled).then(|| parts_in(&send.text)).flatten();
                     (String::new(), parts.unwrap_or_default() + &said)
                 } else {
@@ -6804,10 +6879,11 @@ impl Daemon {
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
+        let history_trust = view.history_trust(req.trust);
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
-            req.trust,
+            history_trust,
             req.reply_to.as_ref(),
         ));
         // A clean turn runs on nothing stored and is saved after it.
@@ -6826,6 +6902,7 @@ impl Daemon {
         };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none());
+        let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -6838,6 +6915,10 @@ impl Daemon {
                     rest.watch(beside_tools(
                         req,
                         self.tools_with_subagents(
+                            self.new_habit_origin(
+                                req,
+                                cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                            ),
                             shared,
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
@@ -6848,7 +6929,6 @@ impl Daemon {
                 ])),
             )
         };
-        let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -6891,7 +6971,8 @@ impl Daemon {
             .as_ref()
             .and_then(|desk| desk.changed(history.iter().chain([&user_message]), &self.redactor));
         push_line(&mut evidence, &changed.unwrap_or_default());
-        let user_message = resume::mark(user_message, key);
+        let mut user_message = resume::mark(user_message, key);
+        user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if let Some(reason) = started.blocked {
             // The prompt never reaches the model, and is not kept.
@@ -6921,9 +7002,9 @@ impl Daemon {
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
-        // the estimate only when the session has no measure yet.
+        // estimate when no measurement applies to this catalog.
         let new_message = estimate_tokens(std::slice::from_ref(&user_message));
-        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
+        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session, cfg.trust) {
             Some(prompt) => (
                 usize::try_from(prompt)
                     .unwrap_or(usize::MAX)
@@ -6941,7 +7022,7 @@ impl Daemon {
             ),
         };
         // Before the trim, which may drop the message that carries it.
-        let unseen = TrimNotice::unseen(&mut history, req.trust);
+        let unseen = TrimNotice::unseen(&mut history, history_trust);
         let trim = trim_messages(&mut history, &budget, measured, own);
         if trim.trimmed() {
             log.emit(
@@ -6959,6 +7040,8 @@ impl Daemon {
                 .attr("messages_dropped", trim.messages_dropped),
             );
         }
+        // Trimming only drops messages from before the turn's own.
+        let mine = own - trim.messages_dropped;
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let looped = TrimmingExecutor::new(
@@ -6969,10 +7052,15 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
+                attempts: if history_trust < req.trust && mine < turn_start {
+                    TurnGuard::attempts(&history, key)
+                } else {
+                    Vec::new()
+                },
                 evidence_first: true,
             },
             (
-                req.trust,
+                history_trust,
                 answers.as_ref(),
                 outbound_record::TakenSends::of(&history),
             ),
@@ -6985,8 +7073,6 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        // Trimming only drops messages from before the turn's own.
-        let mine = own - trim.messages_dropped;
         looped.state().notice = unseen;
         if trim.trimmed() {
             looped
@@ -7095,7 +7181,11 @@ impl Daemon {
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
-            self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+            self.save_measured_prompt_tokens(
+                &req.session,
+                cfg.trust,
+                looped.measured_prompt_tokens(),
+            );
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
@@ -7261,6 +7351,7 @@ impl Daemon {
 
     fn tools_with_subagents(
         &self,
+        origin: Option<ouro_arc::HabitOrigin>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
@@ -7270,6 +7361,7 @@ impl Daemon {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
+        let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let Some(model) = child_model else {
             return base;
         };
@@ -7477,8 +7569,6 @@ impl Daemon {
             trust: req.trust.min(asker.unwrap_or(req.trust)),
             ..req.clone()
         };
-        // The turn goes on under the board it started with; what came since is its news.
-        let mut evidence = self.turn_evidence(req);
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| cp.assistant_message_id.as_deref())
@@ -7488,10 +7578,40 @@ impl Daemon {
                     .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
+        let asked = history.get(opened).and_then(resume::turn_key);
+        let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
+            Ok(origin) => origin,
+            Err(err) => return early_err(err.into()),
+        };
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // The approver's chat and the session's latest board can have different
+        // readers. Only the saved opening can establish a group's original audience.
+        let opening = history.get(opened);
+        let audience = opening.and_then(|m| m.group_all_family);
+        let group = audience.is_some()
+            || req.group.is_some()
+            || opening.is_some_and(recent_exchange::opened_in_group);
+        let view = proprioception::now_board::View {
+            whole: if group {
+                req.trust == Trust::Family && audience == Some(true)
+            } else {
+                self.steering.whole(&req.session)
+            },
+            ..self.view(req, &shared.arc, &req.session)
+        };
+        let history_trust = if group {
+            view.history_trust(req.trust)
+        } else {
+            req.trust
+        };
+        let mut evidence = if history_trust < req.trust {
+            self.volatile_context(req)
+        } else {
+            self.turn_evidence(req)
+        };
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7507,6 +7627,7 @@ impl Daemon {
             Arc::new(CompositeTools::new(vec![
                 rest.clone(),
                 rest.watch(self.tools_with_subagents(
+                    habit_origin,
                     shared,
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
@@ -7535,10 +7656,17 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
+                attempts: if history_trust < req.trust
+                    && let Some(key) = &original_key
+                {
+                    TurnGuard::attempts(&history, key)
+                } else {
+                    Vec::new()
+                },
                 evidence_first: false,
             },
             (
-                req.trust,
+                history_trust,
                 answers.as_ref(),
                 outbound_record::TakenSends::of(&history),
             ),
@@ -7577,10 +7705,6 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        let view = proprioception::now_board::View {
-            whole: self.steering.whole(&req.session),
-            ..self.view(req, &shared.arc, &req.session)
-        };
         // History persistence during approval resume is fatal and serialized with SQLite
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
@@ -7740,7 +7864,7 @@ impl Daemon {
                 };
             }
         };
-        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        self.save_measured_prompt_tokens(&req.session, cfg.trust, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();
         let delivered = delivered_by(
@@ -9562,6 +9686,26 @@ mod waiting_tests {
     }
 
     #[test]
+    fn a_recovered_caption_only_receipt_keeps_the_warning_and_counts_no_files_in_chat() {
+        let input = json!({"sense":"a2a","conversation_id":"chat-1","text":"Hi","attachments":["private.png"]});
+        let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
+        let answer = crate::hands::tools::said_receipt(&input, &receipt);
+        let replay: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(replay["attachments"], json!([]));
+        assert!(
+            replay["attachment_error"]
+                .as_str()
+                .unwrap()
+                .contains("text")
+        );
+        let turn = [
+            Message::assistant(vec![ContentBlock::tool_use("id", "send_message", input)]),
+            Message::user(vec![ContentBlock::tool_result("id", answer, false)]),
+        ];
+        assert_eq!(sent_to(&turn, &dm("a2a").reply_to.unwrap()), ["Hi"]);
+    }
+
+    #[test]
     fn a_one_to_one_chat_turn_shows_who_is_waiting() {
         let w = waiting(&dm("teams"), 7).unwrap();
         assert_eq!(
@@ -9684,6 +9828,11 @@ mod skill_usage_tests {
                 why.contains("`No Such` can't be a plugin's name"),
                 "{answer}"
             );
+            let told = daemon
+                .run_tool_unattended("s1", Trust::Friend, &call)
+                .unwrap();
+            assert!(!told.is_error, "{}", told.content);
+            assert!(!told.content.contains("No Such"), "{}", told.content);
         }
     }
 
@@ -9746,6 +9895,7 @@ mod shared_orientation_tests {
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
             "look at it as it is now, from the side of everyone who uses it",
+            "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
             "first change what should have noticed it, picked it up or got it right without you",
             "That change putting the real case right is the proof",

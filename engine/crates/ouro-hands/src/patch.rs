@@ -104,7 +104,7 @@ enum FileOp {
 #[derive(Debug, Clone)]
 enum StagedContent {
     Present(String),
-    Deleted,
+    Deleted(Option<String>),
 }
 
 pub struct PatchTools {
@@ -149,6 +149,11 @@ impl PatchTools {
                         ));
                     }
                     let content = join_lines(lines, *trailing_newline, "\n");
+                    let previous = match staged.get(&target) {
+                        Some(StagedContent::Deleted(old)) => old.as_deref(),
+                        _ => None,
+                    };
+                    let content = self.place.for_write(&target, content, previous)?;
                     staged.insert(target.clone(), StagedContent::Present(content));
                     let hunks = (*hunk_count).max(1);
                     total_hunks += hunks;
@@ -175,7 +180,8 @@ impl PatchTools {
                             ));
                         }
                     }
-                    staged.insert(target.clone(), StagedContent::Deleted);
+                    let replaced = self.place.is_habit(&target).then_some(existing);
+                    staged.insert(target.clone(), StagedContent::Deleted(replaced));
                     let applied = hunks.len().max(1);
                     total_hunks += applied;
                     summary_files.push(TouchedFile {
@@ -208,12 +214,15 @@ impl PatchTools {
                         ));
                     }
                     let updated = if hunks.is_empty() {
-                        existing
+                        existing.clone()
                     } else {
                         apply_hunks(path, &existing, hunks)?
                     };
+                    // A draft moved in is a new habit, whatever it says about its origin.
+                    let previous = self.place.is_habit(&src).then_some(existing.as_str());
+                    let updated = self.place.for_write(&dst, updated, previous)?;
                     if dst != src {
-                        staged.insert(src.clone(), StagedContent::Deleted);
+                        staged.insert(src.clone(), StagedContent::Deleted(None));
                         staged.insert(dst.clone(), StagedContent::Present(updated));
                         let applied = hunks.len().max(1);
                         total_hunks += applied;
@@ -269,7 +278,7 @@ impl PatchTools {
                             ));
                         }
                     }
-                    StagedContent::Deleted => {
+                    StagedContent::Deleted(_) => {
                         if let Err(e) = plain::remove(path, ctx.trust, false)
                             && e.kind() != std::io::ErrorKind::NotFound
                         {
@@ -317,7 +326,7 @@ impl PatchTools {
         requested: &str,
         trust: Trust,
     ) -> String {
-        if matches!(staged.get(target), Some(StagedContent::Deleted)) {
+        if matches!(staged.get(target), Some(StagedContent::Deleted(_))) {
             " (an earlier operation in this patch deletes or moves it)".into()
         } else {
             same_name_hint(&self.place, trust, requested)
@@ -379,7 +388,7 @@ fn current_state(
     if let Some(state) = staged.get(path) {
         return Ok(match state {
             StagedContent::Present(text) => Some(text.clone()),
-            StagedContent::Deleted => None,
+            StagedContent::Deleted(_) => None,
         });
     }
     match std::fs::metadata(path) {

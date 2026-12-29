@@ -1233,6 +1233,61 @@ impl<'a> SchemaValidator<'a> {
         );
     }
 
+    /// Could an object leave `key` out, or supply null? Other arguments are unknown, so
+    /// a choice can rule this out only if every branch does. Dispatch checks the whole call.
+    fn permits_unset(&mut self, schema: &Value, key: &str, null: bool, depth: usize) -> bool {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return true;
+        }
+        self.steps += 1;
+        if matches!(schema, Value::Bool(false)) {
+            return false;
+        }
+        if null {
+            let rule = schema["properties"]
+                .get(key)
+                .or_else(|| schema.get("additionalProperties"));
+            if let Some(rule) = rule {
+                let mut problems = Vec::new();
+                self.validate(rule, &Value::Null, key, depth + 1, &mut problems);
+                if !problems.is_empty() {
+                    return false;
+                }
+            }
+        } else if schema["required"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == key))
+        {
+            return false;
+        }
+
+        if let Some(target) = schema["$ref"]
+            .as_str()
+            .and_then(|r| resolve_local_ref(self.root, r))
+            && !self.permits_unset(target, key, null, depth + 1)
+        {
+            return false;
+        }
+        if let Some(all) = schema["allOf"].as_array()
+            && !all
+                .iter()
+                .all(|s| self.permits_unset(s, key, null, depth + 1))
+        {
+            return false;
+        }
+        for choice in ["anyOf", "oneOf"] {
+            if let Some(branches) = schema[choice].as_array()
+                && !branches.is_empty()
+                && !branches
+                    .iter()
+                    .any(|s| self.permits_unset(s, key, null, depth + 1))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn validate(
         &mut self,
         schema: &Value,
@@ -2703,6 +2758,23 @@ impl McpClientTools {
         Some(line)
     }
 
+    /// [`Self::boot_line`] for the server that `tool`, a name as the model calls it, belongs to.
+    fn never_started(&self, tool: &str) -> Option<String> {
+        let guard = self.lock_inner();
+        let views = self.views(&guard);
+        let of = |slot: &ServerSlot| format!("mcp__{}__", sanitize_ident(&slot.entry.name));
+        let (slot, view) = guard
+            .slots
+            .iter()
+            .zip(&views)
+            .filter(|(slot, _)| tool.starts_with(&of(slot)))
+            .max_by_key(|(slot, _)| of(slot).len())?;
+        if !slot.tools.is_empty() {
+            return None;
+        }
+        self.boot_line(slot, view)
+    }
+
     /// Configuration and startup diagnostics, then a line for each server that is down or has
     /// been restarted (all redacted).
     fn diagnostics_from(&self, inner: &InnerState, views: &[ServerView]) -> Vec<String> {
@@ -3012,6 +3084,28 @@ impl McpClientTools {
     }
 }
 
+// A restricted argument can be omitted or null unless the schema rules out both.
+fn minimum_trust(tool: &Tool) -> Trust {
+    let names = match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
+        None | Some(Value::Null | Value::Bool(false)) => return Trust::Own,
+        Some(Value::Array(names)) => names,
+        _ => return Trust::Family,
+    };
+    let schema = &tool.input_schema;
+    let mut validator = SchemaValidator::new(schema);
+    for name in names {
+        let Some(key) = name.as_str() else {
+            return Trust::Family;
+        };
+        if !validator.permits_unset(schema, key, false, 0)
+            && !validator.permits_unset(schema, key, true, 0)
+        {
+            return Trust::Family;
+        }
+    }
+    Trust::Own
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
@@ -3029,7 +3123,7 @@ impl ToolExecutor for McpClientTools {
                         normalize_input_schema(&tool.input_schema),
                     )
                     .with_effect(effect, confirm)
-                    .refusing_guests(),
+                    .needing(minimum_trust(tool)),
                 );
             }
         }
@@ -3075,6 +3169,12 @@ impl McpClientTools {
             })
         };
         let Some((route, server, revival)) = found else {
+            if let Some(why) = self.never_started(&call.name) {
+                return self.failure(&format!(
+                    "`{}` did not run, because its MCP server hasn't started. {why}",
+                    call.name
+                ));
+            }
             return ToolOutcome::error(format!("unknown or disconnected MCP tool `{}`", call.name));
         };
         let args = if call.input.is_null() {

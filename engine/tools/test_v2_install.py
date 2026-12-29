@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -201,6 +202,9 @@ class LocalInstall(unittest.TestCase):
         again = json.loads(self.install("--json").stdout)
         self.assertEqual(again["data"]["installed_binaries"], [], "it already holds this commit")
         self.assertIn(f"already has {tip}, 1 commit behind origin/main", again["summary"])
+        if sys.platform == "linux":
+            from installed_a2a import check_file_delivery
+            check_file_delivery(self, self.installed.parent, self.root)
         self.check_failed_installs(previous)
         self.start_daemon()
         for binary, stale in ((sense, False), (previous, True), (sense.with_suffix(".saved"), False)):

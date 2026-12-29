@@ -99,6 +99,37 @@ pub fn bind_inbound(
     Ok(sender)
 }
 
+/// Who [`bind_inbound`] gives a turn to on this sense, in words for the agent. `vouches` when the
+/// connected sense answers `person.vouch`. A change to that rule changes these words too.
+pub fn let_in(sense_id: &str, vouches: bool) -> String {
+    if sense_id == "events" {
+        return "nobody: it takes no messages. An outside event starts a turn only when it matches a watch the agent set".into();
+    }
+    let known = "people the agent has a friend record for, at acquaintance or above";
+    let also = match sense_id {
+        "mail" => {
+            "and, as an acquaintance at most, an address the owner let in through the mail screener. A sender's address can be faked"
+        }
+        "voice" => {
+            "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
+        }
+        "a2a" => {
+            "those not in its peers file as a friend at most; and, as an acquaintance at most, agents in its peers file"
+        }
+        "ahp" => "and, as an acquaintance at most, a program that has this sense's access token",
+        "imessage" | "telegram" | "cli" | "mcp" => "",
+        _ if vouches => {
+            "and, as an acquaintance at most, people this sense says belong, such as colleagues"
+        }
+        "teams" => "",
+        _ => "and, as an acquaintance at most, whoever this sense says it let in",
+    };
+    if also.is_empty() {
+        return format!("only {known}");
+    }
+    format!("{known}, {also}")
+}
+
 /// The A2A sense trusts a sender above Friend only when it vouches that the signer's DID is in
 /// its peers file (`transport_meta.peer`); any other A2A sender runs at Friend at most.
 pub fn cap_unlisted_peer(

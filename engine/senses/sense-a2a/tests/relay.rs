@@ -4,7 +4,9 @@
 use crate::delivery::{endpoint, message};
 use crate::handoff::Bundle;
 use ouro_sense_sdk::testing::MockHost;
-use ouro_sense_sdk::{Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms};
+use ouro_sense_sdk::{
+    AttachmentRef, Frame, HealthStatus, Limits, NullSink, SenseHandler, code, method, now_ms,
+};
 use sense_a2a::crypto::{FriendsKind, format_iso8601_utc_ms, seal_envelope};
 use sense_a2a::handoff::{KeyHandoff, tell_through_relay};
 use sense_a2a::seen::MemorySeenLedger;
@@ -86,6 +88,9 @@ fn serve(
                 .contains(&format!("{:x}", Sha256::digest(bearer)))
             {
                 return no(403, "bad_send_credential");
+            }
+            if body.to_string().len() > 1024 * 1024 {
+                return no(413, "payload_too_large");
             }
             // What the relay itself checks (friends-relay, src/message.ts).
             let data = &body["parts"][0]["data"];
@@ -241,6 +246,282 @@ fn named(who: &A2AIdentity, name: &str) -> PeerEndpoint {
     let mut peer = endpoint(&who.did, None);
     peer.name = Some(name.into());
     peer
+}
+
+fn file(dir: &std::path::Path, name: &str, mime: &str, bytes: &[u8]) -> AttachmentRef {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    AttachmentRef {
+        handle: format!(
+            "attachment:outbound:{}",
+            &format!("{:x}", Sha256::digest(bytes))[..16]
+        ),
+        path: Some(path.to_string_lossy().into_owned()),
+        name: Some(name.into()),
+        mime: mime.into(),
+        bytes: bytes.len() as u64,
+    }
+}
+
+fn picture() -> Vec<u8> {
+    use base64::Engine as _;
+    // One pixel with a tEXt chunk before IEND to reproduce the reported 380 KiB.
+    let mut png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .unwrap();
+    let end = png.split_off(png.len() - 12);
+    png.extend(389040_u32.to_be_bytes());
+    png.extend(b"tEXtNote\0");
+    png.resize(380 * 1024 - 16, b'x');
+    png.extend(0x7439_ba83_u32.to_be_bytes());
+    png.extend(end);
+    png
+}
+
+#[test]
+fn both_routes_carry_a_picture_and_a_file_as_one_sealed_message_even_without_a_caption() {
+    let relay = FakeRelay::start();
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("received");
+    let alice = agent(&a, vec![named(&b, "bob")], Some(relay.join(&a)));
+    let bob = agent_with(&b, vec![named(&a, "alice")], Some(relay.join(&b)), |cfg| {
+        cfg.staging_dir = Some(staging.clone());
+    });
+    until("bob takes files too", || {
+        relay.state.lock().unwrap().boxes[&b.did].senders.len() == 2
+    });
+    let picture = picture();
+    let mut out = message(&b.did, "files");
+    out.text.clear();
+    out.attachments = vec![
+        file(dir.path(), "portrait.png", "image/png", &picture),
+        file(dir.path(), "notes.txt", "text/plain", b"only bob sees this"),
+    ];
+    let receipt = alice.sense.handler().outbound(out.clone()).unwrap();
+    assert_eq!(receipt.external_message_id, "relay:files");
+    let heard = bob.heard();
+    assert_eq!(heard["content_blocks"], json!([]));
+    assert_eq!(heard["transport_meta"]["origin"], "relay");
+    let files = heard["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    for (i, bytes) in [picture.as_slice(), b"only bob sees this"]
+        .iter()
+        .enumerate()
+    {
+        let received: AttachmentRef = serde_json::from_value(files[i].clone()).unwrap();
+        assert!(received.handle.starts_with("attachment:a2a:"));
+        assert_eq!(received.name, out.attachments[i].name);
+        assert_eq!(received.mime, out.attachments[i].mime);
+        let path = std::path::PathBuf::from(received.path.unwrap());
+        assert_eq!(path.parent().unwrap(), staging.canonicalize().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), *bytes);
+    }
+    let seen = relay.state.lock().unwrap().seen.clone();
+    assert!(!seen.contains("portrait.png") && !seen.contains("notes.txt"));
+    assert!(!heard.to_string().contains("only bob sees this"));
+    let url = format!("http://{}/", bob.sense.local_addr().unwrap());
+    alice
+        .sense
+        .handler()
+        .register_peer(endpoint(&b.did, Some(&url)));
+    let mut direct = out.clone();
+    direct.idempotency_key = "again".into();
+    direct.text = "Here they are".into();
+    assert_eq!(
+        alice
+            .sense
+            .handler()
+            .outbound(direct)
+            .unwrap()
+            .external_message_id,
+        "direct:again"
+    );
+    let direct = bob.heard();
+    assert_eq!(direct["transport_meta"]["origin"], "direct");
+    assert_eq!(direct["content_blocks"][0]["text"], "Here they are");
+    assert_eq!(direct["attachments"], heard["attachments"]);
+    assert_eq!(alice.sense.handler().outbound(out).unwrap(), receipt);
+    bob.hears_nothing();
+    alice.sense.stop();
+    bob.sense.stop();
+}
+
+#[test]
+fn older_peers_get_only_the_caption_and_no_file_is_claimed_on_either_route() {
+    let relay = FakeRelay::start();
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    // No staging: the old card and the old relay sender list.
+    let bob = agent(&b, vec![named(&a, "alice")], Some(relay.join(&b)));
+    until("bob takes text", || {
+        relay.state.lock().unwrap().boxes[&b.did].senders.len() == 1
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let photo = file(dir.path(), "photo.png", "image/png", &picture());
+    let url = format!("http://{}/", bob.sense.local_addr().unwrap());
+    for (route, address) in [("direct", Some(url.as_str())), ("relay", None)] {
+        let alice = agent(&a, vec![endpoint(&b.did, address)], Some(relay.join(&a)));
+        let mut out = message(&b.did, route);
+        out.attachments.push(photo.clone());
+        let receipt = alice.sense.handler().outbound(out.clone()).unwrap();
+        assert!(receipt.external_message_id.starts_with("a2a-text-only:"));
+        let heard = bob.heard();
+        assert_eq!(heard["content_blocks"][0]["text"], out.text);
+        assert_eq!(heard["transport_meta"]["origin"], route);
+        assert_eq!(heard["attachments"], json!([]));
+        assert_eq!(
+            alice.sense.handler().outbound(out.clone()).unwrap(),
+            receipt
+        );
+        out.idempotency_key.push_str("-bare");
+        out.text.clear();
+        let refusal = alice.sense.handler().outbound(out).unwrap_err();
+        assert!(refusal.message.contains("Nothing was sent"), "{refusal:?}");
+        bob.hears_nothing();
+        alice.sense.stop();
+    }
+    bob.sense.stop();
+}
+
+#[test]
+fn files_over_the_combined_limit_never_send_even_the_caption() {
+    let relay = FakeRelay::start();
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let bob = agent_with(&b, vec![named(&a, "alice")], Some(relay.join(&b)), |cfg| {
+        cfg.staging_dir = Some(dir.path().join("received"));
+    });
+    let url = format!("http://{}/", bob.sense.local_addr().unwrap());
+    let large = file(dir.path(), "large.txt", "text/plain", &vec![42; 512 * 1024]);
+    let small = file(dir.path(), "small.txt", "text/plain", b"x");
+    for address in [None, Some(url.as_str())] {
+        let alice = agent(&a, vec![endpoint(&b.did, address)], Some(relay.join(&a)));
+        let mut out = message(&b.did, "over");
+        out.attachments = vec![large.clone(), small.clone()];
+        let refusal = alice.sense.handler().outbound(out).unwrap_err();
+        assert_eq!(refusal.code, code::TERMINAL);
+        assert!(refusal.message.contains("512 KiB"), "{refusal:?}");
+        let mut out = message(&b.did, "over-with-text");
+        out.attachments = vec![large.clone()];
+        out.text = "x".repeat(100 * 1024);
+        let refusal = alice.sense.handler().outbound(out).unwrap_err();
+        assert_eq!(refusal.code, code::TERMINAL);
+        assert!(refusal.message.contains("1 MiB"), "{refusal:?}");
+        bob.hears_nothing();
+        assert!(relay.state.lock().unwrap().seen.is_empty());
+        alice.sense.stop();
+    }
+    bob.sense.stop();
+}
+
+#[test]
+fn only_a_listed_verified_peer_can_stage_files_and_bad_parts_never_reach_a_turn() {
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("received");
+    let bob = agent_with(&b, vec![], None, |cfg| {
+        cfg.staging_dir = Some(staging.clone())
+    });
+    let url = format!("http://{}/", bob.sense.local_addr().unwrap());
+    let post = |parts: Value| {
+        let plain = json!({"fromAgentId": a.did, "text": "look", "issuedAtMs": now_ms(), "attachments": parts});
+        let sealed =
+            seal_envelope(&plain, FriendsKind::Message, &a, &b.did, &b.x25519_public).unwrap();
+        let rpc = sense_a2a::crypto::message_send_request("test", "message/send", &sealed, &b.did);
+        match ureq::post(&url).send_string(&rpc.to_string()) {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r.status(),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let good = json!({"name": "../peer.txt", "mime": "text/plain", "data": "SGk="});
+    assert_eq!(post(json!([good])), 403);
+    bob.sense.handler().register_peer(named(&a, "alice"));
+    assert_eq!(post(json!([good, {"mime":"image/png","data":"?"}])), 400);
+    assert_eq!(
+        post(json!([{"mime":"text/plain","data":"SGk=","path":"/tmp/untrusted"}])),
+        400
+    );
+    assert!(!staging.exists());
+    bob.hears_nothing();
+    assert_eq!(post(json!([good])), 200);
+    let heard = bob.heard();
+    let file = &heard["attachments"][0];
+    assert_eq!(file["name"], "peer.txt");
+    assert_eq!(
+        std::fs::read(file["path"].as_str().unwrap()).unwrap(),
+        b"Hi"
+    );
+    assert!(!dir.path().join("peer.txt").exists());
+    bob.sense.stop();
+}
+
+#[test]
+fn a_missing_card_and_the_old_size_refusal_deliver_the_caption_once() {
+    use crate::delivery::{peer, sealed_in};
+    let (url, log) = peer(vec![
+        (404, "no card"),
+        (413, r#"{"error":"payload_too_large"}"#),
+        (
+            200,
+            r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"submitted"}}}"#,
+        ),
+    ]);
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let alice = agent(&a, vec![endpoint(&b.did, Some(&url))], None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = message(&b.did, "big-for-old-peer");
+    out.attachments
+        .push(file(dir.path(), "photo.png", "image/png", &picture()));
+    let receipt = alice.sense.handler().outbound(out.clone()).unwrap();
+    assert!(receipt.external_message_id.starts_with("a2a-text-only:"));
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let sealed = serde_json::from_value(sealed_in(&requests[2]).clone()).unwrap();
+    let opened = sense_a2a::open_sealed_envelope(&sealed, &b).unwrap();
+    assert_eq!(opened.envelope["text"], out.text);
+    assert!(opened.envelope.get("attachments").is_none());
+    alice.sense.stop();
+}
+
+#[test]
+fn a_lost_caption_receipt_does_not_tell_the_sender_nothing_went_out() {
+    let (url, log) = crate::delivery::peer(vec![
+        (403, r#"{"error":"bad_send_credential"}"#),
+        (202, "broken receipt"),
+    ]);
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let relay = Arc::new(RelayClient::new(&url, &a).unwrap());
+    let handler = sense_a2a::A2AHandler::new(
+        a,
+        HashMap::from([(b.did.clone(), named(&b, "bob"))]),
+        Some(relay),
+        Arc::new(sense_a2a::ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = message(&b.did, "lost");
+    out.attachments
+        .push(file(dir.path(), "note.txt", "text/plain", b"note"));
+    let err = handler.outbound(out).unwrap_err();
+    assert_eq!(log.lock().unwrap().len(), 2);
+    assert_eq!(err.data.as_ref().unwrap()["may_have_arrived"], true);
+    assert!(err.message.contains("may have been delivered"), "{err:?}");
+}
+
+#[test]
+fn the_relay_sender_list_preserves_text_when_file_digests_do_not_fit() {
+    let relay = FakeRelay::start();
+    let me = A2AIdentity::generate().unwrap();
+    let inbox = relay.join(&me);
+    let peers: Vec<_> = (0..489)
+        .map(|_| A2AIdentity::generate().unwrap().did)
+        .collect();
+    let text = inbox.sender_digests(peers.iter());
+    assert!(json!({"senders":text}).to_string().len() <= 64 * 1024);
+    assert_eq!(text.len(), peers.len());
+    let both = inbox.sender_digests(peers[..488].iter());
+    assert_eq!(both.len(), 976);
+    assert_eq!(both.intersection(&text).count(), 488);
 }
 
 #[test]

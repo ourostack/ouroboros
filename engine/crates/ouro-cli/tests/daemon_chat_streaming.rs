@@ -185,7 +185,8 @@ impl ToolExecutor for SlowNotes {
 /// Starts to answer, then keeps going until its call is cancelled. Its first `stalling` calls
 /// do; later ones answer like the synthetic model.
 struct Stalls {
-    calls: AtomicUsize,
+    /// The latest message each call was asked to answer.
+    asked: Mutex<Vec<String>>,
     stalling: usize,
     started: Mutex<Sender<()>>,
     /// A stalled call saw it was cancelled.
@@ -197,7 +198,7 @@ impl Stalls {
     fn new(stalling: usize) -> (Arc<Self>, Receiver<()>) {
         let (started, starts) = mpsc::channel();
         let model = Arc::new(Self {
-            calls: AtomicUsize::new(0),
+            asked: Mutex::default(),
             stalling,
             started: Mutex::new(started),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -216,7 +217,12 @@ impl ModelExecutor for Stalls {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) >= self.stalling {
+        let earlier = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(request.messages.last().unwrap().text());
+            asked.len() - 1
+        };
+        if earlier >= self.stalling {
             return SyntheticModel.complete(request, cancel);
         }
         let started = self.started.lock().unwrap().clone();
@@ -711,12 +717,19 @@ fn a_turn_waiting_for_its_session_is_stopped_before_it_reaches_the_model() {
         assert_eq!(last.event, "error", "{events:?}");
         assert_eq!(last.data["error"]["code"], "cancelled", "{events:?}");
     }
+    // The daemon wakes the agent about the message it dropped, so a turn of the scheduler's own
+    // may be running, and asking the model, by now: nothing else may be.
+    let active = served.daemon.active_turns(None);
+    let woken = |t: &str| t.starts_with("scheduled:");
+    assert!(active.iter().all(|t| woken(&t.session_id)), "{active:?}");
+    let asked = model.asked.lock().unwrap();
+    let times = |job: &str| asked.iter().filter(|a| a.contains(job)).count();
+    assert_eq!(times("the first job"), 1, "{asked:?}");
     assert_eq!(
-        model.calls.load(Ordering::SeqCst),
-        1,
-        "the second turn never reached the model"
+        times("the second job"),
+        0,
+        "the second turn never reached the model: {asked:?}"
     );
-    assert!(served.daemon.active_turns(None).is_empty());
 }
 
 // ---- Stand-in daemons ----------------------------------------------------------------------------

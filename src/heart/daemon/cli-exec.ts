@@ -252,7 +252,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, anyAgentIn, findLiveV2Daemon, findOuroV2Binary, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2AuthArgs } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, anyAgentIn, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -2621,31 +2621,43 @@ function hatchUsage(message: string): Error {
 }
 
 /** The example is one line a person or a script can copy. */
-const HATCH_ANSWERS_HELP = `ouro hatch --answers <path>, where the file holds {"agentName": "Ada", "humanName": "Sam", "provider": "anthropic", "credentials": {"apiKey": "..."}}`
+const hatchAnswersHelp = (deps: OuroCliDeps): string => `${ouroCommand(deps)} hatch --answers <path>, where the file holds {"agentName": "Ada", "humanName": "Sam", "provider": "anthropic", "credentials": {"apiKey": "..."}}`
 
 /** Who to hatch on ouro-v2 and with which credential, all of it settled before anything is written. */
 async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
+  const { askForProvider, askUntil } = await import("./hatch-prompts")
   const answers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
   const ask = !command.answersFile && deps.promptInput && canAskPerson(deps)
     ? async (question: string): Promise<string> => (await deps.promptInput!(question)).trim()
     : undefined
-  const needed = async (value: string | undefined, question: string, missing: string): Promise<string> => {
-    const found = value?.trim() || await ask?.(question)
-    if (!found) throw hatchUsage(`${missing} Nothing was changed. Add it, or put every answer in a file: ${HATCH_ANSWERS_HELP}`)
+  const needed = (value: string | undefined, missing: string): string => {
+    const found = value?.trim()
+    if (!found) throw hatchUsage(`${missing} Nothing was changed. Add it, or put every answer in a file: ${hatchAnswersHelp(deps)}`)
     return found
   }
-  const agentName = await needed(command.agentName ?? answers.agentName, "Hatchling name: ", "The new agent needs a name (--agent, or agentName in the answers file).")
-  if (!/^[A-Za-z0-9][A-Za-z0-9 _-]*$/.test(agentName)) throw hatchUsage(`"${agentName}" can't be an agent's name: use letters, numbers, spaces, - and _. Nothing was changed.`)
+  const nameProblem = (name: string): string | null => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9 _-]*$/.test(name)) return `"${name}" can't be an agent's name: use letters, numbers, spaces, - and _.`
+    return fs.existsSync(agentBundleRoot(name, deps)) ? `There is already an agent in ${agentBundleRoot(name, deps)}.` : null
+  }
+  const namedAlready = (command.agentName ?? answers.agentName)?.trim()
+  const agentName = namedAlready || !ask
+    ? needed(namedAlready, "The new agent needs a name (--agent, or agentName in the answers file).")
+    : await askUntil(ask, deps.writeStdout, "Hatchling name: ", nameProblem)
+  if (!agentName) throw hatchUsage("No agent was made. Nothing was changed.")
+  if (!/^[A-Za-z0-9][A-Za-z0-9 _-]*$/.test(agentName)) throw hatchUsage(`${nameProblem(agentName)} Nothing was changed.`)
   if (fs.existsSync(agentBundleRoot(agentName, deps))) {
-    throw Object.assign(new Error(`There is already an agent in ${agentBundleRoot(agentName, deps)}. Nothing was changed. Hatch the new one under another name, or start this one: ouro up --agent ${shellArg(agentName)}`), { code: "bundle-exists" })
+    throw Object.assign(new Error(`There is already an agent in ${agentBundleRoot(agentName, deps)}. Nothing was changed. Hatch the new one under another name, or start this one: ${ouroCommand(deps)} up --agent ${shellArg(agentName)}`), { code: "bundle-exists" })
   }
   const humanName = (command.humanName ?? answers.humanName)?.trim() || await ask?.("Your name: ") || os.userInfo().username
-  const provider = await needed(command.provider ?? answers.provider, `Provider (${V2_PROVIDERS.join("|")}): `, `The new agent needs a provider (--provider, or provider in the answers file): ${V2_PROVIDERS.join(", ")}.`)
+  const wanted = (command.provider ?? answers.provider)?.trim() || undefined
+  if (!wanted && !ask) throw hatchUsage(`The new agent needs a provider (--provider, or provider in the answers file): ${V2_PROVIDERS.join(", ")}. Nothing was changed. Add it, or put every answer in a file: ${hatchAnswersHelp(deps)}`)
+  const provider = wanted ?? await askForProvider(ask!, deps.writeStdout, V2_PROVIDERS)
+  if (!provider) throw hatchUsage("No agent was made. Nothing was changed.")
   if (!isAgentProvider(provider) || !V2_PROVIDERS.includes(provider)) {
     throw Object.assign(new Error(`${agentName} will run on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
   }
 
-  const words = { who: `${agentName} will run on ouro-v2`, withKey: HATCH_ANSWERS_HELP }
+  const words = { who: `${agentName} will run on ouro-v2`, withKey: hatchAnswersHelp(deps) }
   const vaultUnlockSecret = command.secretFile
     ? await promptConfirmedVaultUnlockSecret({
       promptSecret: ensureVaultSecretPrompt(undefined, "create", command.secretFile),
@@ -2661,7 +2673,17 @@ async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.
   } else if (command.answersFile) {
     throw hatchUsage(`The answers file has no credentials for ${provider}. Nothing was changed. Add ${V2_API_KEYS[provider] ? `"credentials": {"apiKey": "..."}` : `"credentials": {"githubToken": "..."}`}.`)
   } else {
-    credentials = await askV2Credential(agentName, provider, words, deps)
+    const asking = V2_API_KEYS[provider] && ask && deps.promptSecret
+      ? { ...deps, promptSecret: async (question: string) => {
+        const key = await askUntil(deps.promptSecret!, deps.writeStdout, question, (typed) => {
+          if (!typed) return "No key was typed."
+          return isClaudeSignIn(provider, typed) ? "That is a Claude sign-in token, and this needs an API key from console.anthropic.com." : null
+        })
+        if (key === null) throw hatchUsage("No agent was made. Nothing was changed.")
+        return key
+      } }
+      : deps
+    credentials = await askV2Credential(agentName, provider, words, asking)
   }
   return { agentName, humanName, provider, credentials, engine: "v2", ...(vaultUnlockSecret ? { vaultUnlockSecret } : {}) }
 }
@@ -2700,11 +2722,17 @@ async function keepForHatchling(agent: string, provider: AgentProvider, credenti
   }
 }
 
+/** `ouro` as the person's terminal can run it. */
+function ouroCommand(deps: OuroCliDeps): string {
+  return ouroHere({ homeDir: deps.homeDir })
+}
+
 /** Starts a new ouro-v2 agent and opens its chat, or says what to run. */
 async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKept: boolean, chat: boolean, deps: OuroCliDeps): Promise<string> {
   const name = shellArg(agent)
+  const ouro = ouroCommand(deps)
   if (!credentialKept) {
-    const message = `${agent} is hatched in ${agentBundleRoot(agent, deps)}, but ouro-v2 has no credential for it yet, so it wasn't started. The reason is above. Once that is fixed: ouro auth --agent ${name} --provider ${provider}, then ouro up --agent ${name}`
+    const message = `${agent} is hatched in ${agentBundleRoot(agent, deps)}, but ouro-v2 has no credential for it yet, so it wasn't started. The reason is above. Once that is fixed: ${ouro} auth --agent ${name} --provider ${provider}, then ${ouro} up --agent ${name}`
     deps.writeStdout(message)
     return message
   }
@@ -2712,9 +2740,9 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
   const progress = createHumanCommandProgress(deps, "up")
   const up = await startV2Agents(agent, { ...deps, setExitCode: (code) => { started = false; deps.setExitCode?.(code) } }, progress)
   progress.end()
-  deps.writeStdout(up!.text)
+  deps.writeStdout((await import("./hatch-prompts")).commandsHere(up!.text, ouro))
   if (!started) {
-    const message = `${agent} is hatched in ${agentBundleRoot(agent, deps)}. To see what is wrong: ouro doctor --agent ${name}`
+    const message = `${agent} is hatched in ${agentBundleRoot(agent, deps)}. To see what is wrong: ${ouro} doctor --agent ${name}`
     deps.writeStdout(message)
     return message
   }
@@ -2728,12 +2756,12 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
     summary: `${agent} is running and ready for first contact.`,
     sections: [
       { title: "What changed", lines: [`Bundle: ${agentBundleRoot(agent, deps)}`] },
-      { title: "Next moves", lines: [`Talk to them with ouro chat ${name}.`, `Use ouro connect --agent ${name} to bring more capabilities online.`] },
+      { title: "Next moves", lines: [`Talk to them with ${ouro} chat ${name}.`, `Use ${ouro} connect --agent ${name} to bring more capabilities online.`] },
     ],
     fallbackLines: [
       `Hatched ${agent} in ${agentBundleRoot(agent, deps)}.`,
-      `Talk to it: ouro chat ${name}`,
-      `Connect more to it: ouro connect --agent ${name}`,
+      `Talk to it: ${ouro} chat ${name}`,
+      `Connect more to it: ${ouro} connect --agent ${name}`,
     ],
   })
 }
@@ -2745,12 +2773,12 @@ async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" 
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
   if (vaultLocked) {
-    deps.writeStdout(`${agentName}'s vault was made, but this machine couldn't keep what opens it: ${vaultLocked}\nOnce that is fixed: ouro vault unlock --agent ${shellArg(agentName)}`)
+    deps.writeStdout(`${agentName}'s vault was made, but this machine couldn't keep what opens it: ${vaultLocked}\nOnce that is fixed: ${ouroCommand(deps)} vault unlock --agent ${shellArg(agentName)}`)
     deps.setExitCode?.(1)
   }
   const kept = await keepForHatchling(agentName, provider, input.credentials, false, deps)
   if (kept && !input.vaultUnlockSecret) {
-    deps.writeStdout(`${agentName}'s ${provider} credential is kept on this machine only. To give it a vault its other copies can use: ouro vault create --agent ${shellArg(agentName)}`)
+    deps.writeStdout(`${agentName}'s ${provider} credential is kept on this machine only. To give it a vault its other copies can use: ${ouroCommand(deps)} vault create --agent ${shellArg(agentName)}`)
   }
   return bringUpOnV2(agentName, provider, kept, !command.noChat, deps)
 }
@@ -2759,7 +2787,7 @@ async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" 
 async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
   const onV2 = await hatchesOnV2(deps)
   if (onV2 && !canAskPerson(deps)) {
-    throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ouro hatch in a terminal, or answer in a file: ${HATCH_ANSWERS_HELP}`)
+    throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ${ouroCommand(deps)} hatch in a terminal, or answer in a file: ${hatchAnswersHelp(deps)}`)
   }
   // System setup first — ouro command, subagents, UTI — before the interactive specialist
   await performSystemSetup(deps)
@@ -3655,7 +3683,7 @@ async function executePresence(command: PresenceCliCommand, deps: OuroCliDeps): 
   const homeDir = providerCliHomeDir(deps)
   if (command.kind === "presence.location") {
     writeLocalPresenceSettings({ ...readLocalPresenceSettings(homeDir, {}), location: command.location }, homeDir)
-    const message = `this machine's location is now ${command.location}`
+    const message = `this machine's location is now ${command.location}. Only agents on v1 whose presence roster includes this machine read it; agents on ouro-v2 don't.`
     deps.writeStdout(message)
     return message
   }
@@ -7080,9 +7108,6 @@ async function appendBundleSyncSummary(message: string, agent: string, deps: Our
   return syncSummary ? [message, syncSummary].join("\n") : message
 }
 
-/** The providers this CLI and ouro-v2 share (provider_settings in engine/crates/ouro-daemon/src/providers.rs). */
-export const V2_PROVIDERS: AgentProvider[] = ["anthropic", "openai-codex", "github-copilot", "minimax"]
-
 function notOnV2(agent: string, provider: AgentProvider): Error {
   return Object.assign(new Error(`${agent} runs on ouro-v2, which has no ${provider} provider. Pick one of: ${V2_PROVIDERS.join(", ")}. Nothing was changed.`), { code: "provider-not-on-v2" })
 }
@@ -7438,8 +7463,10 @@ interface V2CredentialWords {
   withKey: string
 }
 
+const isClaudeSignIn = (provider: AgentProvider, key: string): boolean => provider === "anthropic" && key.startsWith("sk-ant-oat")
+
 function refuseClaudeSignIn(provider: AgentProvider, key: string, { who, withKey }: V2CredentialWords): void {
-  if (provider !== "anthropic" || !key.startsWith("sk-ant-oat")) return
+  if (!isClaudeSignIn(provider, key)) return
   throw Object.assign(new Error(`That is a Claude sign-in token, which works only for agents on v1. ${who}, which uses an API key from console.anthropic.com. Nothing was changed. With the key, run: ${withKey}`), { code: "usage" })
 }
 
@@ -7522,9 +7549,9 @@ async function keepOnV2(agent: string, provider: AgentProvider, credentials: Hat
   if (vault instanceof Error) {
     // ouro-v2 tries the vault itself for Copilot, and says above how that went.
     const unless = provider === "github-copilot" && !refused ? "Unless ouro-v2 saved a copy there just now, once" : "Once"
-    deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\n${unless} the vault opens (ouro vault unlock --agent ${shellArg(agent)}), run ouro auth --agent ${shellArg(agent)} --provider ${provider} to save it there.`)
+    deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\n${unless} the vault opens (${ouroCommand(deps)} vault unlock --agent ${shellArg(agent)}), run ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider} to save it there.`)
   } else if (refused && vault === "saved") {
-    deps.writeStdout(`The credential is saved in ${agent}'s vault, but ouro-v2 couldn't keep it on this machine. Once that is fixed, run: ouro auth --agent ${shellArg(agent)} --provider ${provider}`)
+    deps.writeStdout(`The credential is saved in ${agent}'s vault, but ouro-v2 couldn't keep it on this machine. Once that is fixed, run: ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider}`)
   }
   return !refused
 }
@@ -8721,13 +8748,18 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     )
     /* v8 ignore start -- the interactive home shell is exercised extensively in daemon-cli tests; V8 miscounts this orchestrator because it chains through recursive command handoffs and early chat health exits @preserve */
     if (interactiveHumanSurfaceEnabled(deps) && canAskPerson(deps)) {
+      const onlyTryouts = discovered.length > 0 && discovered.every((agent) => hasNoModel(agentBundleRoot(agent, deps)))
       const homePrompt = renderOuroHomeScreen({
         agents: discovered,
+        onlyTryouts,
         isTTY: true,
         columns: deps.stdoutColumns ?? process.stdout.columns,
       })
-      const homeAction = resolveOuroHomeAction(await deps.promptInput!(homePrompt), buildOuroHomeActions(discovered))
-      if (!homeAction) throw new Error("Invalid selection")
+      const homeActions = buildOuroHomeActions(discovered, onlyTryouts)
+      let homeAction = resolveOuroHomeAction(await deps.promptInput!(homePrompt), homeActions)
+      while (!homeAction) {
+        homeAction = resolveOuroHomeAction(await deps.promptInput!(`That isn't one of these. Type a number from 1 to ${homeActions.length}, or q to leave: `), homeActions)
+      }
       if (homeAction.kind === "chat" && homeAction.agent) {
         if (await openV2Chat(homeAction.agent, deps)) return ""
         await ensureDaemonRunning(deps)
@@ -8787,7 +8819,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     /* v8 ignore stop */
     } else if (discovered.length === 0 && deps.runSerpentGuide) {
       if (!canAskPerson(deps) && await hatchesOnV2(deps)) {
-        throw needsTerminal(`There are no agents here yet, and no terminal to ask what to do about it. Bring one over with ouro clone <git remote>, or make a new one with ${HATCH_ANSWERS_HELP}`)
+        throw needsTerminal(`There are no agents here yet, and no terminal to ask what to do about it. Bring one over with ${ouroCommand(deps)} clone <git remote>, or make a new one with ${hatchAnswersHelp(deps)}`)
       }
       // Hatch-or-clone choice when promptInput is available
       /* v8 ignore next -- dedicated first-run tests cover the prompt-present path; the no-prompt path falls through to the same hatch bootstrap below @preserve */
@@ -11020,9 +11052,9 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
             {
               title: "Flow",
               lines: [
-                "1. Pick a name and vibe.",
-                "2. Choose providers and capabilities.",
-                "3. Land the bundle and bring it online.",
+                "1. Choose a provider and sign in, or give its API key.",
+                "2. Pick a name and vibe.",
+                "3. Bring your agent online and say hello.",
               ],
             },
           ],
@@ -11071,8 +11103,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         {
           title: "Next moves",
           lines: [
-            `Talk to them with ouro chat ${hatchInput.agentName}.`,
-            `Use ouro connect --agent ${hatchInput.agentName} to bring more capabilities online.`,
+            `Talk to them with ${ouroCommand(deps)} chat ${hatchInput.agentName}.`,
+            `Use ${ouroCommand(deps)} connect --agent ${hatchInput.agentName} to bring more capabilities online.`,
           ],
         },
       ],
