@@ -399,6 +399,8 @@ struct Look {
     step_budget: Option<u32>,
     /// The model call during which they write again.
     wrote_again: Option<usize>,
+    /// What the turn is told as it reads the second look.
+    news: Option<&'static str>,
 }
 
 impl Look {
@@ -409,6 +411,7 @@ impl Look {
             steps,
             step_budget: None,
             wrote_again: None,
+            news: None,
         }
     }
 
@@ -484,8 +487,15 @@ impl Look {
             }
         };
         let mut show = |piece: &str| shown.push_str(piece);
+        let mut left = self.news;
+        let mut news = |history: &[Message]| {
+            let looks = theirs(history).is_empty();
+            let told = if looks { left.take() } else { None };
+            Ok(told.map(String::from).into_iter().collect())
+        };
         let observer = TurnObserver {
             on_delta: Some(&mut show),
+            news: Some(&mut news),
             their_words: Some(&theirs),
             ..TurnObserver::default()
         };
@@ -719,6 +729,34 @@ fn a_heart_goes_out_when_the_second_look_fails() {
     assert_eq!(ran.len(), 1);
     let (_, name, input) = history[history.len() - 2].tool_uses()[0];
     assert_eq!((name, &input["react"]), ("rest", &json!("heart")));
+}
+
+/// A job that ended meanwhile is marked as told once an assistant message follows its news.
+#[test]
+fn news_a_failed_second_look_never_answered_stays_unanswered() {
+    let news = "A job you handed off is over.";
+    let failed = || Err(ModelError::Invalid("down".into()));
+    let answered = |history: &[Message]| {
+        let mut after = history.iter().skip_while(|m| !m.text().contains(news));
+        assert!(after.next().is_some(), "the news is gone: {history:?}");
+        after.any(|m| m.role == Role::Assistant)
+    };
+    let told = |steps| {
+        let mut look = Look::new(steps);
+        look.news = Some(news);
+        look.run()
+    };
+    let wrote = || Ok(calls("", &[word("w", false), rest("r1")]));
+    let (text, history, ran, _) = told(vec![wrote(), failed()]);
+    assert_eq!((text.as_str(), ran.len()), (ouro_core::SILENT_REPLY, 2));
+    assert!(!answered(&history), "{history:?}");
+    assert_eq!(
+        finished_reply(&history).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+    // The model did answer it here.
+    let (_, history, ..) = told(vec![wrote(), Ok(calls("", &[rest("r2")]))]);
+    assert!(answered(&history), "{history:?}");
 }
 
 #[test]

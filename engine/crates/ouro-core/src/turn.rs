@@ -5978,9 +5978,10 @@ fn rested_anyway(
         predecessor_disposition: dctx.predecessor_disposition,
         ownership_fence: dctx.ownership_fence,
     };
-    let Step::Rested(results) = process_calls(deps, cfg, batch, breaker).step else {
+    let Step::Rested(mut results) = process_calls(deps, cfg, batch, breaker).step else {
         return Ok(false);
     };
+    results.extend(take_unread_news(history));
     history.extend([asked, Message::user(results)]);
     commit_step(
         history,
@@ -5989,6 +5990,26 @@ fn rested_anyway(
         dctx.ownership_fence,
     )?;
     Ok(true)
+}
+
+/// Takes out what came in after the prompt or results `history` ends in. No model has answered it,
+/// so it mustn't stand before a `rest` the model didn't ask for: whoever sent it would read that as
+/// its answer.
+fn take_unread_news(history: &mut [Message]) -> Vec<ContentBlock> {
+    let Some(last) = history.last_mut().filter(|m| m.role == Role::User) else {
+        return Vec::new();
+    };
+    let prompts = [NOT_SENT, GO_ON, CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT];
+    let ours = |b: &ContentBlock| match b {
+        ContentBlock::Text { text, .. } => {
+            crate::waiting::is_line(text) || prompts.iter().any(|p| text.starts_with(p))
+        }
+        _ => true,
+    };
+    match last.content.iter().rposition(ours) {
+        Some(at) => last.content.split_off(at + 1),
+        None => Vec::new(),
+    }
 }
 
 fn drive_steps(
