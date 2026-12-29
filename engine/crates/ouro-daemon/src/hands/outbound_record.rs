@@ -810,6 +810,26 @@ pub(crate) fn sends_cut(
     cut.cloned().collect()
 }
 
+/// What a request keeps of the messages a cut leaves out of it, for the front of `kept`: the
+/// running turn's question, at `opened`, and each unsettled send, in their order.
+pub(crate) fn left_by_cut(
+    dropped: &[Message],
+    kept: &[Message],
+    opened: Option<usize>,
+    unsettled: &[Message],
+) -> Vec<Message> {
+    let Some(at) = opened else {
+        return sends_cut(dropped, kept, unsettled, false);
+    };
+    let rest = [&dropped[at..=at], kept].concat();
+    let mut left = sends_cut(&dropped[..at], &rest, unsettled, false);
+    let told: Vec<_> = left.iter().map(|m| m.id.clone()).collect();
+    left.push(dropped[at].clone());
+    let sends = sends_cut(&dropped[at + 1..], &rest, unsettled, false);
+    left.extend(sends.into_iter().filter(|m| !told.contains(&m.id)));
+    left
+}
+
 fn pending_dir(bundle_root: &Path, session: &str) -> PathBuf {
     bundle_root
         .join("state")
