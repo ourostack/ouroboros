@@ -265,7 +265,9 @@ mod tests {
     fn a_notice_not_yet_answered_leaves_the_rest_of_the_evidence_saved() {
         let news = "Ouroboros updated from v2-2.0.1 to v2-2.0.2.\n- Fixes <turn_context> text.";
         let claim = Claim {
-            _lock: File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
+            _lock: File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+                .unwrap()
+                .into(),
             build: "v2-2.0.2".into(),
             told: format!("\n{}", neutralize_turn_context_tags(news)),
         };
