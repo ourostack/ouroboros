@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const LABEL: &str = "bot.ouro.imsg";
@@ -733,10 +733,11 @@ impl MessagesTools {
             return Err(why);
         };
         let from = &ctx.session_id;
-        // It keeps its answer to this question for as long as it is asked with the same id.
         let mut input = call.input.clone();
+        let open = format!("{from} {}", what_is_asked(&self.home, &input, false));
+        let question = question(&open);
         if input.is_object() {
-            input[QUESTION] = json!(random_hex(&OsRng, 8));
+            input[QUESTION] = json!(question);
         }
         // The Mac that said it reads this, and when.
         let mut reads: Option<(String, u64)> = None;
@@ -765,6 +766,13 @@ impl MessagesTools {
                 _ => break Err(there),
             }
         };
+        let on = reads.as_ref().map_or("", |(on, _)| on);
+        if there
+            .as_ref()
+            .is_err_and(|why| !why.is_empty() && missed(why, on))
+        {
+            unanswered().insert(open, question);
+        }
         match there {
             Ok((on, said)) => Ok(self.said_on(&on, &said, &call.input, cancel)),
             Err(there) if there.is_empty() => Err(why),
@@ -898,7 +906,21 @@ fn for_another(call: &ToolCall, ctx: &ToolContext) -> bool {
     ctx.action_key.as_ref() == Some(&call.id)
 }
 
-/// Whether `on` missed a call, by `there`, why no Mac had an answer. It reads on meanwhile.
+/// The questions this Mac gave up on before another answered, by session and what was asked.
+fn unanswered() -> MutexGuard<'static, BTreeMap<String, String>> {
+    static UNANSWERED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    UNANSWERED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The id to ask `open` with: the one it was given up on with, which gets the answer the other Mac
+/// kept for it, or a new one.
+fn question(open: &str) -> String {
+    let before = unanswered().remove(open);
+    before.unwrap_or_else(|| random_hex(&OsRng, 8))
+}
+
+/// Whether `on`, or with no name every Mac, missed a call, by `there`, why none had an answer.
+/// It may read on meanwhile.
 fn missed(there: &str, on: &str) -> bool {
     !there.contains(&format!("{on} said: ")) && !there.contains(NO_FILES)
 }
@@ -1030,7 +1052,6 @@ fn start(run: Runner<'_>, home: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
-    use std::sync::Mutex;
 
     struct At(&'static str);
     impl Clock for At {
@@ -1233,9 +1254,19 @@ mod tests {
     }
 
     #[test]
+    fn a_question_given_up_on_is_asked_again_with_its_own_id_once() {
+        unanswered().insert("a question".into(), "its id".into());
+        assert_eq!(question("a question"), "its id");
+        assert_ne!(question("a question"), "its id");
+    }
+
+    #[test]
     fn only_a_missed_call_is_made_again() {
         assert!(missed("mini didn't answer", "mini"));
-        assert!(!missed("mini said: no such chat", "mini"));
+        assert!(missed("mini didn't answer; studio didn't answer", ""));
+        for on in ["mini", ""] {
+            assert!(!missed("mini said: no such chat", on));
+        }
         let files = format!("mini couldn't be asked ({NO_FILES}: too slow)");
         assert!(!missed(&files, "mini"), "asking again would never end");
     }
