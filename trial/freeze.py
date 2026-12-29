@@ -19,13 +19,16 @@ class Agent:
         (self.root / "psyche").mkdir(parents=True)
         lane = {"provider": "stand-in", "model": "m1"}
         (self.root / "agent.json").write_text(json.dumps(
-            {"name": name, "humanFacing": lane, "agentFacing": lane, "senses": {"cli": {"enabled": True}}}))
+            {"name": name, "humanFacing": lane, "agentFacing": lane, "autoUpdate": False, "senses": {"cli": {"enabled": True}}}))
         (self.root / "psyche/SOUL.md").write_text("I keep promises.")
         self.plist = AGENTS / f"{self.label}.plist"
         self.plist.write_bytes(plistlib.dumps({
             "Label": self.label, "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Interactive",
             "ProgramArguments": [exe, "up", "--foreground", "--bundle", str(self.root)],
             "StandardOutPath": f"/tmp/{name}.log", "StandardErrorPath": f"/tmp/{name}.log"}))
+
+    def version(self):
+        return subprocess.check_output([self.exe, "--version"], text=True).strip()
 
     def load(self):
         subprocess.run(["launchctl", "bootstrap", DOMAIN, str(self.plist)], check=True)
@@ -74,15 +77,21 @@ def check(what, ok):
 AGENTS.mkdir(parents=True, exist_ok=True)
 old, new = Agent("before", sys.argv[1]), Agent("after", sys.argv[2])
 for agent in (old, new):
-    say(agent.name, subprocess.check_output([agent.exe, "--version"], text=True).strip())
+    agent.release = agent.version()
+    say(agent.name, agent.release)
     agent.load()
     check(f"{agent.name}: the service answers", until(90, agent.running))
     until(20, agent.minder)
-    say(agent.name, "pid", agent.pid(), "minder loaded:", agent.minder())
+    agent.first = agent.pid()
+    say(agent.name, "pid", agent.first, "minder loaded:", agent.minder())
 check("only the fixed release has a minder", new.minder() and not old.minder())
 time.sleep(130)
 pids = {agent.name: agent.pid() for agent in (old, new)}
 check("a healthy one is left alone", new.running() and old.running())
+for agent in (old, new):
+    say(agent.name, "about to freeze", agent.pid(), agent.version())
+    check(f"{agent.name}: still its own release and its first process",
+          agent.version() == agent.release and agent.pid() == agent.first)
 
 froze = time.time()
 for agent in (old, new):
@@ -101,12 +110,16 @@ for _ in range(30):
     answered += new.running()
     time.sleep(6)
 check(f"it stayed back: {answered} of 30 looks, same process", answered == 30 and new.pid() == stays)
-check("the older release is still frozen", not old.running())
+check("the older release is still frozen, as the same process",
+      not old.running() and old.pid() == pids["before"] and old.version() == old.release)
 print((new.root / "state/minder.log").read_text() if (new.root / "state/minder.log").exists() else "no minder.log")
 
 out = subprocess.run([new.exe, "down", "--bundle", str(new.root)], capture_output=True, text=True)
 say("down:", out.stdout.strip() or out.stderr.strip())
 time.sleep(150)
 check("stopped on purpose, it stays stopped", not new.running())
-os.kill(pids["before"], signal.SIGKILL)
+try:
+    os.kill(pids["before"], signal.SIGKILL)
+except ProcessLookupError:
+    say("the older process had already gone")
 sys.exit(0 if all(results) else 1)
