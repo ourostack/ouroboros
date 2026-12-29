@@ -129,6 +129,8 @@ struct Note {
     /// the whole note. A task that isn't here has none there, or its build doesn't say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     task_sources: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    promise_carries: Vec<Value>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -1021,6 +1023,7 @@ impl Copies {
             turns,
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
+            promise_carries: super::obligations::carry::share(store).map_err(err)?,
             tasks,
             turns_since_ms,
             given_up,
@@ -1395,11 +1398,23 @@ impl Copies {
 
     /// Brings this copy's tasks up to date with what the others say of them.
     pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
-        let theirs = {
+        let (theirs, learned, rejected) = {
             let state = lock(&self.state);
             let mut theirs = Vec::new();
+            let mut learned = Vec::new();
+            let mut rejected = Vec::new();
             for note in state.peers.values().map(|p| &p.note) {
-                for task in &note.tasks {
+                let mut carry_tasks = Vec::new();
+                for value in &note.promise_carries {
+                    match super::obligations::carry::read_shared(value) {
+                        Ok(shared) => {
+                            carry_tasks.extend(shared.task.iter().cloned());
+                            learned.push(shared);
+                        }
+                        Err(error) => rejected.push(error),
+                    }
+                }
+                for task in note.tasks.iter().chain(&carry_tasks) {
                     let mut task = task.clone();
                     if task.status == "running" {
                         // The run may not end, so it is known here as still to do.
@@ -1417,8 +1432,19 @@ impl Copies {
                     theirs.push((task, source));
                 }
             }
-            theirs
+            (theirs, learned, rejected)
         };
+        for error in rejected {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "promise_carry_rejected",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+        }
         for (task, source) in theirs {
             let learn = |task: &ScheduledTask| match &source {
                 Some(source) => self.store.learn_task_source(task, source),
@@ -1448,6 +1474,9 @@ impl Copies {
                     learn(&task)?;
                 }
             }
+        }
+        for shared in learned {
+            super::obligations::carry::learn(&self.store, &shared)?;
         }
         Ok(())
     }
@@ -2047,6 +2076,79 @@ pub fn health(copies: &Value) -> Health {
         problem,
         ..Health::default()
     }
+}
+
+#[test]
+fn malformed_promise_carry_does_not_discard_the_peers_other_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_798_000_000_000;
+    let make = |name: &str| {
+        let bundle = dir.path().join(name);
+        let store = ArcStore::open_bundle(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("agent.json"),
+            json!({
+                "name":name,
+                "outward":{"provider":"synthetic","model":"synthetic"},
+                "inner":{"provider":"synthetic","model":"synthetic"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Copies::new(
+            Place {
+                bundle,
+                machine: name.into(),
+                name: name.into(),
+                host: name.into(),
+                remote: String::new(),
+                vault: None,
+            },
+            store,
+            Arc::new(ouro_core::ManualClock::new(now)),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        )
+    };
+    let (here, peer) = (make("here"), make("synthetic-peer"));
+    peer.store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "proof",
+            &json!({
+                "status":"kept", "told":false, "words":"Report the finished synthetic proof.",
+                "origin":{"key":"synthetic-chat"}, "steps":[{"step":"proof","done":"finished"}]
+            }),
+        )
+        .unwrap();
+    let daemon = crate::Daemon::open(&peer.place.bundle)
+        .unwrap()
+        .with_clock(Arc::new(ouro_core::ManualClock::new(now)));
+    super::obligations::carry::scan(&daemon).unwrap();
+    let mut facts = super::obligations::carry::share(&peer.store).unwrap();
+    facts.insert(0, json!({"invalid":"not a carry"}));
+    let ordinary = peer.store.wake_task(
+        "ordinary".into(),
+        "ordinary".into(),
+        "synthetic".into(),
+        "own",
+        now,
+    );
+    let note = Note {
+        machine: "synthetic-peer".into(),
+        promise_carries: facts,
+        tasks: vec![ordinary],
+        ..Default::default()
+    };
+    lock(&here.state)
+        .peers
+        .insert("synthetic-peer".into(), Peer::new(note, now, None));
+    here.take_in_tasks().unwrap();
+    assert!(here.store.get_scheduled_task("ordinary").unwrap().is_some());
+    assert_eq!(
+        super::obligations::carry::share(&here.store).unwrap().len(),
+        1
+    );
 }
 
 #[test]

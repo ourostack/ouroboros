@@ -657,79 +657,110 @@ fn copies_started_together_run_each_habit_and_task_once() {
 
 #[test]
 fn two_copies_start_one_follow_up() {
-    let w = World::new();
-    let (a, b) = (w.start("mini"), w.start("studio"));
-    w.pass(3 * MINUTE, &[&a, &b]);
-    for (i, copy) in [&a, &b].into_iter().enumerate() {
-        copy.store
-            .put_record(
-                ouro_arc::KIND_OBLIGATIONS,
-                "proof",
-                &json!({
-                    "status":"asked", "words":"Bring the proofs and let me know.",
-                    "origin":{"friendId":"asker", "key":"imessage:synthetic-chat"},
-                    "steps":[{"step":"bring the proofs", "done":null}],
-                    "createdAt":"2026-12-10T00:00:00Z"
-                }),
-            )
-            .unwrap();
-        let mut task = copy.store.wake_task(
-            "old-helper".into(),
-            "old-helper".into(),
-            "Promise-Step: proof#1".into(),
-            "own",
-            T0,
-        );
-        task.status = "completed".into();
-        task.enabled = false;
-        task.next_run_ms = None;
-        copy.store.create_scheduled_task(&task).unwrap();
-        if i == 0 {
-            let payload = json!({
-                "session":"scheduled:old-helper", "message":task.prompt, "trust":"own"
-            });
+    for source_disappears in [false, true] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(3 * MINUTE, &[&a, &b]);
+        for (i, copy) in [&a, &b].into_iter().enumerate() {
             copy.store
-                .record_inbound(
-                    &ouro_arc::InboundEvent {
-                        transport: "scheduler",
-                        idempotency_key: "old-helper-began",
-                        payload: &payload,
-                    },
-                    T0,
+                .put_record(
+                    ouro_arc::KIND_OBLIGATIONS,
+                    "proof",
+                    &json!({
+                        "status":"asked", "words":"Bring the proofs and let me know.",
+                        "origin":{"friendId":"asker", "key":"imessage:synthetic-chat"},
+                        "steps":[{"step":"bring the proofs", "done":null}],
+                        "createdAt":"2026-12-10T00:00:00Z"
+                    }),
                 )
                 .unwrap();
-            copy.store.begin_turn("old-helper-began", 3, T0).unwrap();
-            copy.store.note_turn_step("old-helper-began").unwrap();
-            copy.store.complete_turn("old-helper-began").unwrap();
-        }
-        copy.store
-            .record_habit_receipt(&ouro_arc::HabitReceipt::new(
-                "old-helper-result",
-                "old-helper",
-                "scheduled_task",
+            let mut task = copy.store.wake_task(
+                "old-helper".into(),
+                "old-helper".into(),
+                "Promise-Step: proof#1".into(),
+                "own",
                 T0,
-                "completed",
-                2,
-                "begun",
-                false,
-            ))
-            .unwrap();
-        let mut turn = ouro_daemon::TurnRequest::new("carry-check", "Check previously begun work.");
-        turn.trust = Trust::Own;
-        copy.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+            );
+            task.status = "completed".into();
+            task.enabled = false;
+            task.next_run_ms = None;
+            copy.store.create_scheduled_task(&task).unwrap();
+            if i == 0 {
+                let payload = json!({
+                    "session":"scheduled:old-helper", "message":task.prompt, "trust":"own"
+                });
+                copy.store
+                    .record_inbound(
+                        &ouro_arc::InboundEvent {
+                            transport: "scheduler",
+                            idempotency_key: "old-helper-began",
+                            payload: &payload,
+                        },
+                        T0,
+                    )
+                    .unwrap();
+                copy.store.begin_turn("old-helper-began", 3, T0).unwrap();
+                copy.store.note_turn_step("old-helper-began").unwrap();
+                copy.store.complete_turn("old-helper-began").unwrap();
+            }
+            copy.store
+                .record_habit_receipt(&ouro_arc::HabitReceipt::new(
+                    "old-helper-result",
+                    "old-helper",
+                    "scheduled_task",
+                    T0,
+                    "completed",
+                    2,
+                    "begun",
+                    false,
+                ))
+                .unwrap();
+            let mut turn =
+                ouro_daemon::TurnRequest::new("carry-check", "Check previously begun work.");
+            turn.trust = Trust::Own;
+            copy.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        }
+        *w.tool.lock().unwrap() = Some((
+            "track_promise",
+            json!({
+                "action":"step", "id":"proof", "step_number":1, "note":"Delivered the synthetic proofs.",
+                "told":"not needed"
+            }),
+        ));
+        if source_disappears {
+            for _ in 0..4 {
+                w.clock.advance(15 * SECOND);
+                a.copies.beat();
+                b.copies.beat();
+            }
+            b.copies.take_in_tasks().unwrap();
+            assert!(b.store.turn_attempt("old-helper-began").unwrap().is_none());
+            assert!(!b.store.list("promise_carries").unwrap().is_empty());
+            assert_eq!(
+                total(&[&a, &b], "The helper for this previously begun part ended"),
+                0
+            );
+            drop(a);
+            w.pass(5 * MINUTE, &[&b]);
+            assert_eq!(
+                b.asked("The helper for this previously begun part ended"),
+                1
+            );
+            drop(b);
+            let b = w.start("studio");
+            w.pass(3 * MINUTE, &[&b]);
+            assert_eq!(
+                b.asked("The helper for this previously begun part ended"),
+                0
+            );
+        } else {
+            w.pass(3 * MINUTE, &[&a, &b]);
+            assert_eq!(
+                total(&[&a, &b], "The helper for this previously begun part ended"),
+                1
+            );
+        }
     }
-    *w.tool.lock().unwrap() = Some((
-        "track_promise",
-        json!({
-            "action":"step", "id":"proof", "step_number":1, "note":"Delivered the synthetic proofs.",
-            "told":"not needed"
-        }),
-    ));
-    w.pass(3 * MINUTE, &[&a, &b]);
-    assert_eq!(
-        total(&[&a, &b], "The helper for this previously begun part ended"),
-        1
-    );
 }
 
 #[test]

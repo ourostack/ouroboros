@@ -20,32 +20,187 @@ const FRESH_AFTER: u32 = 3;
 const FAMILY_AFTER: u32 = FRESH_AFTER + 1;
 const STOP_AFTER: u32 = FAMILY_AFTER + 1;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Carry {
     ask: String,
     step: usize,
     round: u32,
     unchanged: u32,
-    evidence: BTreeSet<String>,
+    evidence: BTreeMap<String, u32>,
+    #[serde(default)]
+    ended: BTreeSet<u32>,
     task: Option<String>,
     #[serde(default)]
     proof: Begun,
     #[serde(default)]
     approvals: BTreeMap<String, ApprovalWait>,
+    #[serde(default)]
+    resolved: BTreeSet<String>,
+    #[serde(default)]
+    closed: bool,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Begun {
     trust: Option<Trust>,
     sessions: BTreeSet<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ApprovalWait {
     until: u64,
     guarded: bool,
+}
+
+impl Carry {
+    fn recount(&mut self) {
+        // An effect's earliest consumed occurrence survives stale and out-of-order delivery.
+        let last_progress = self.evidence.values().copied().max().unwrap_or(0);
+        self.unchanged = self
+            .ended
+            .iter()
+            .filter(|round| **round > last_progress)
+            .count() as u32;
+    }
+
+    fn close(&mut self) {
+        *self = Self {
+            ask: self.ask.clone(),
+            step: self.step,
+            closed: true,
+            ..Default::default()
+        };
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if self.closed || other.closed {
+            self.close();
+            return;
+        }
+        if other.round > self.round {
+            self.round = other.round;
+            self.task.clone_from(&other.task);
+        }
+        self.stop_reason = self.stop_reason.clone().max(other.stop_reason.clone());
+        if self.stop_reason.is_some() {
+            self.task = None;
+        }
+        if let Some(trust) = other.proof.trust {
+            self.proof.trust = Some(self.proof.trust.map_or(trust, |known| known.min(trust)));
+        }
+        self.proof
+            .sessions
+            .extend(other.proof.sessions.iter().cloned());
+        self.ended.extend(&other.ended);
+        for (effect, round) in &other.evidence {
+            self.evidence
+                .entry(effect.clone())
+                .and_modify(|known| *known = (*known).min(*round))
+                .or_insert(*round);
+        }
+        self.resolved.extend(other.resolved.iter().cloned());
+        for (id, wait) in &other.approvals {
+            self.approvals
+                .entry(id.clone())
+                .and_modify(|known| {
+                    known.until = known.until.max(wait.until);
+                    known.guarded |= wait.guarded;
+                })
+                .or_insert_with(|| wait.clone());
+        }
+        self.approvals.retain(|id, _| !self.resolved.contains(id));
+        self.recount();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Shared {
+    id: String,
+    state: Carry,
+    pub(crate) task: Option<ScheduledTask>,
+}
+
+pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
+    arc.list(KIND)?
+        .into_iter()
+        .map(|record| {
+            let state: Carry = serde_json::from_value(record.body)?;
+            let task = state
+                .task
+                .as_deref()
+                .map(|id| arc.get_scheduled_task(id))
+                .transpose()?
+                .flatten()
+                .map(|record| record.body);
+            Ok(serde_json::to_value(Shared {
+                id: record.id,
+                state,
+                task,
+            })?)
+        })
+        .collect()
+}
+
+pub(crate) fn read_shared(value: &Value) -> ouro_arc::Result<Shared> {
+    let invalid = || {
+        ouro_arc::ArcError::Invalid {
+        what: "shared promise carry",
+        detail: "Invalid continuation fact. Agent-runnable: run `ouro-v2 doctor` and reconcile the original promise; other peer tasks remain usable.".into(),
+    }
+    };
+    let shared: Shared = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    let state = &shared.state;
+    let expected = state
+        .round
+        .checked_sub(1)
+        .map(|round| format!("{}-{round}", stem(&state.ask, state.step)));
+    if state.ask.is_empty()
+        || shared.id != stem(&state.ask, state.step)
+        || (!state.closed
+            && state.step > 0
+            && (!matches!(state.proof.trust, Some(Trust::Own | Trust::Family))
+                || state.proof.sessions.is_empty()))
+        || state
+            .ended
+            .iter()
+            .any(|round| *round == 0 || *round > state.round)
+        || state
+            .evidence
+            .values()
+            .any(|round| *round != 0 && !state.ended.contains(round))
+        || (!state.closed && state.round > 0 && state.task.is_none() && state.stop_reason.is_none())
+        || (state.stop_reason.is_some() && state.task.is_some())
+        || state.task.as_ref().is_some_and(|id| {
+            Some(id) != expected.as_ref() || shared.task.as_ref().is_none_or(|task| task.id != *id)
+        })
+        || shared
+            .task
+            .as_ref()
+            .is_some_and(|task| state.task.as_ref() != Some(&task.id))
+    {
+        return Err(invalid());
+    }
+    Ok(shared)
+}
+
+pub(crate) fn learn(arc: &ArcStore, shared: &Shared) -> ouro_arc::Result<bool> {
+    let id = &shared.id;
+    arc.transaction(|tx| {
+        let previous = tx.get_record(KIND, id)?;
+        let generation = previous.as_ref().map(|record| record.generation);
+        let old: Option<Carry> = previous
+            .map(|record| serde_json::from_value(record.body))
+            .transpose()?;
+        let mut next = old.clone().unwrap_or_else(|| shared.state.clone());
+        next.merge(&shared.state);
+        if old.as_ref() == Some(&next) {
+            return Ok(false);
+        }
+        save(tx, id, generation, &next)?;
+        Ok(true)
+    })
 }
 
 impl Begun {
@@ -148,7 +303,8 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
     // Journals stay on their machine. Share only the verified assignment, not its private brief.
     for record in arc.list(KIND)? {
         let state: Carry = serde_json::from_value(record.body)?;
-        if state.step > 0
+        if !state.closed
+            && state.step > 0
             && stem(&state.ask, state.step) == record.id
             && matches!(state.proof.trust, Some(Trust::Own | Trust::Family))
             && !state.proof.sessions.is_empty()
@@ -229,6 +385,9 @@ fn remember(
             .map(|r| serde_json::from_value(r.body))
             .transpose()?
             .unwrap_or_default();
+        if state.closed {
+            return Ok(false);
+        }
         let before = state.proof.clone();
         if let Some(trust) = proof.trust {
             for session in &proof.sessions {
@@ -264,7 +423,10 @@ fn remember_report(
             .map(|r| serde_json::from_value(r.body))
             .transpose()?
             .unwrap_or_default();
-        let before = (state.proof.sessions.clone(), state.approvals.clone());
+        if state.closed {
+            return Ok(false);
+        }
+        let before = state.clone();
         for (key, proof) in begun {
             if key.rsplit_once('#').is_some_and(|(id, _)| id == ask.id) {
                 state.proof.sessions.extend(proof.sessions.iter().cloned());
@@ -279,6 +441,7 @@ fn remember_report(
             if let Some(task) = part.task {
                 state.proof.sessions.insert(format!("scheduled:{task}"));
             }
+            state.resolved.extend(part.resolved);
             for (id, wait) in part.approvals {
                 state
                     .approvals
@@ -290,7 +453,8 @@ fn remember_report(
                     .or_insert(wait);
             }
         }
-        if before.0 == state.proof.sessions && before.1 == state.approvals {
+        state.approvals.retain(|id, _| !state.resolved.contains(id));
+        if before == state {
             return Ok(false);
         }
         state.ask.clone_from(&ask.id);
@@ -445,6 +609,9 @@ fn carry(
         let previous = tx.get_record(KIND, &stem)?;
         let generation = previous.as_ref().map(|r| r.generation);
         let mut state: Carry = previous.map(|r| serde_json::from_value(r.body)).transpose()?.unwrap_or_default();
+        if state.closed {
+            return Ok(0);
+        }
         state.ask.clone_from(&ask.id);
         state.step = step;
         if let Some(id) = &state.task {
@@ -462,13 +629,12 @@ fn carry(
                 return Ok(0);
             }
             state.task = None;
-            if evidence.is_subset(&state.evidence) {
-                state.unchanged += 1;
-            } else {
-                state.unchanged = 0;
-            }
+            state.ended.insert(state.round);
         }
-        state.evidence.extend(evidence.iter().cloned());
+        for effect in &evidence {
+            state.evidence.entry(effect.clone()).or_insert(state.round);
+        }
+        state.recount();
         if state.stop_reason.is_some() {
             return Ok(0);
         }
@@ -559,12 +725,32 @@ fn awaiting_approval(
         .map(|r| serde_json::from_value(r.body))
         .transpose()?
         .unwrap_or_default();
+    if state.closed {
+        return Ok(false);
+    }
     let mut approvals = BTreeMap::new();
     let mut unknown = BTreeSet::new();
+    let mut resolved = state.resolved.clone();
+    let mut contradictory = BTreeSet::new();
     // Share wait facts, not checkpoints or authority. An expired execution lease does not
     // prove the outside action stopped: only original approval recovery can settle that.
-    for (id, wait) in &state.approvals {
+    let known: BTreeSet<_> = state
+        .approvals
+        .keys()
+        .chain(state.resolved.iter())
+        .cloned()
+        .collect();
+    for id in &known {
         let (checkpoint, disposition) = arc.get_approval_checkpoint_and_disposition(id)?;
+        let wait = state.approvals.get(id).cloned().unwrap_or(ApprovalWait {
+            until: checkpoint
+                .as_ref()
+                .map_or(now, |checkpoint| checkpoint.expires_at_ms),
+            guarded: true,
+        });
+        if checkpoint.is_some() && state.resolved.contains(id) {
+            contradictory.insert(id.clone());
+        }
         match disposition {
             Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown) => {
                 approvals.insert(
@@ -575,9 +761,17 @@ fn awaiting_approval(
                     },
                 );
                 unknown.insert(id.clone());
+                contradictory.insert(id.clone());
             }
-            Some(_) => {}
-            None if wait.guarded || (checkpoint.is_none() && now >= wait.until) => {
+            Some(_) if checkpoint.is_none() => {
+                resolved.insert(id.clone());
+            }
+            Some(_) => {
+                approvals.insert(id.clone(), wait);
+                contradictory.insert(id.clone());
+            }
+            None if state.resolved.contains(id) && checkpoint.is_none() => {}
+            None if wait.guarded || now >= wait.until => {
                 approvals.insert(
                     id.clone(),
                     ApprovalWait {
@@ -589,10 +783,9 @@ fn awaiting_approval(
                     unknown.insert(id.clone());
                 }
             }
-            None if now < wait.until => {
-                approvals.insert(id.clone(), wait.clone());
+            None => {
+                approvals.insert(id.clone(), wait);
             }
-            None => {}
         }
     }
     let continuation = state.task.as_ref().map(|id| format!("scheduled:{id}"));
@@ -603,6 +796,7 @@ fn awaiting_approval(
                 && ask.body["origin"]["key"].as_str() == Some(checkpoint.session_id.as_str()))
             || continuation.as_deref() == Some(checkpoint.session_id.as_str())
             || state.approvals.contains_key(&checkpoint.id)
+            || state.resolved.contains(&checkpoint.id)
         {
             use ouro_core::policy::ApprovalStage;
             let owner = match &checkpoint.stage {
@@ -690,16 +884,25 @@ fn awaiting_approval(
                         },
                     );
                 } else {
-                    approvals.remove(&checkpoint.id);
+                    unknown.insert(checkpoint.id.clone());
+                    approvals.insert(
+                        checkpoint.id,
+                        ApprovalWait {
+                            until: checkpoint.expires_at_ms,
+                            guarded: true,
+                        },
+                    );
                 }
             }
         }
     }
     let waiting = !approvals.is_empty();
-    if approvals != state.approvals {
+    unknown.extend(contradictory);
+    if approvals != state.approvals || resolved != state.resolved {
         state.ask.clone_from(&ask.id);
         state.step = step;
         state.approvals = approvals;
+        state.resolved = resolved;
         arc.transaction(|tx| save(tx, &id, generation, &state))?;
         daemon.mark_snapshots_dirty();
     }
@@ -748,7 +951,7 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
             ),
         })?;
     let state: Carry = serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
-    if state.task.as_deref() != Some(task.id.as_str()) {
+    if state.closed || state.task.as_deref() != Some(task.id.as_str()) {
         return Ok(false);
     }
     let Some(ask) = arc.get_record(KIND_OBLIGATIONS, &state.ask)? else {
@@ -772,10 +975,41 @@ fn tidy(
     tasks: &[ScheduledTask],
     asks: &[ouro_arc::Record],
 ) -> ouro_arc::Result<usize> {
+    let mut changed = 0;
+    let mut retired = BTreeSet::new();
+    for record in arc.list(KIND)? {
+        let mut state: Carry = serde_json::from_value(record.body)?;
+        let finished = state.closed
+            || asks.iter().any(|ask| {
+                ask.id == state.ask
+                    && if state.step == 0 {
+                        ask.body["status"] != "kept" || ask.body["told"] != false
+                    } else {
+                        ask.body["status"] != ASKED
+                            || ask.body["steps"]
+                                .get(state.step - 1)
+                                .is_some_and(|step| !step["done"].is_null())
+                    }
+            });
+        if finished {
+            retired.insert(record.id.clone());
+            if !state.closed {
+                state.close();
+                arc.transaction(|tx| save(tx, &record.id, Some(record.generation), &state))?;
+                changed += 1;
+            }
+        }
+    }
     let done = |key: &str| {
         let Some((id, number)) = key.rsplit_once('#') else {
             return false;
         };
+        if number
+            .parse::<usize>()
+            .is_ok_and(|number| retired.contains(&stem(id, number)))
+        {
+            return true;
+        }
         let Some(ask) = asks.iter().find(|a| a.id == id) else {
             return false;
         };
@@ -787,7 +1021,6 @@ fn tidy(
                 .and_then(|i| ask.body["steps"].get(i))
                 .is_some_and(|s| !s["done"].is_null())
     };
-    let mut changed = 0;
     for task in tasks {
         if !matches!(
             task.status.as_str(),
@@ -796,29 +1029,13 @@ fn tidy(
             continue;
         }
         let keys: Vec<_> = monitors::assigned_steps(task).collect();
-        if !keys.is_empty() && keys.iter().all(|key| done(key)) {
+        let ended_carry = is_carry(&task.id)
+            && task
+                .id
+                .rsplit_once('-')
+                .is_some_and(|(id, _)| retired.contains(id));
+        if ended_carry || (!keys.is_empty() && keys.iter().all(|key| done(key))) {
             arc.cancel_scheduled_task(&task.id)?;
-            changed += 1;
-        }
-    }
-    for record in arc.list(KIND)? {
-        let state: Carry = serde_json::from_value(record.body)?;
-        let finished = asks.iter().any(|ask| {
-            ask.id == state.ask
-                && if state.step == 0 {
-                    ask.body["status"] != "kept" || ask.body["told"] != false
-                } else {
-                    done(&format!("{}#{}", state.ask, state.step))
-                }
-        });
-        if finished {
-            if let Some(id) = &state.task
-                && arc.get_scheduled_task(id)?.is_some_and(|t| t.body.enabled)
-            {
-                arc.cancel_scheduled_task(id)?;
-                changed += 1;
-            }
-            arc.delete_record(KIND, &record.id, record.generation)?;
             changed += 1;
         }
     }
@@ -956,6 +1173,18 @@ mod tests {
             checkpoint
         }
 
+        fn take_from(&self, source: &Self) {
+            for value in share(&source.arc).unwrap() {
+                let shared = read_shared(&value).unwrap();
+                if let Some(task) = &shared.task
+                    && self.arc.get_scheduled_task(&task.id).unwrap().is_none()
+                {
+                    self.arc.create_scheduled_task(task).unwrap();
+                }
+                learn(&self.arc, &shared).unwrap();
+            }
+        }
+
         fn task(&self, id: &str, status: &str, at: Option<u64>) -> ScheduledTask {
             let mut task = self.arc.wake_task(
                 id.into(),
@@ -997,6 +1226,122 @@ mod tests {
                 .cas_update(KIND_SCHEDULED_TASKS, &task.id, record.generation, &body)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn shared_progress_is_order_independent_and_cannot_replenish_a_consumed_budget() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        w.end_wake();
+        scan(&w.daemon).unwrap();
+        let record = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        let mut a: Carry = serde_json::from_value(record.body).unwrap();
+        a.evidence.insert("delivered synthetic-x".into(), 1);
+        a.recount();
+        w.end_wake();
+        scan(&w.daemon).unwrap();
+        let record = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        let b: Carry = serde_json::from_value(record.body).unwrap();
+        let mut c = a.clone();
+        c.evidence.insert("delivered synthetic-y".into(), 1);
+        c.recount();
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab, ba);
+        let mut left = ab.clone();
+        left.merge(&c);
+        let mut right = b.clone();
+        right.merge(&c);
+        right.merge(&a);
+        assert_eq!(left, right);
+        let once = left.clone();
+        left.merge(&once);
+        assert_eq!(left, once);
+        assert_eq!(left.unchanged, 1);
+        let task = w
+            .arc
+            .get_scheduled_task(a.task.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .body;
+        learn(
+            &w.arc,
+            &Shared {
+                id: stem("proof", 1),
+                state: a.clone(),
+                task: Some(task.clone()),
+            },
+        )
+        .unwrap();
+        w.end_wake();
+        scan(&w.daemon).unwrap();
+        for _ in 0..3 {
+            let record = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+            let state: Carry = serde_json::from_value(record.body).unwrap();
+            assert_eq!(state.unchanged, 2);
+            learn(
+                &w.arc,
+                &Shared {
+                    id: stem("proof", 1),
+                    state: a.clone(),
+                    task: Some(task.clone()),
+                },
+            )
+            .unwrap();
+            assert_eq!(scan(&w.daemon).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_closed_part_cannot_be_revived_by_a_stale_peer_with_an_open_ask() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let stale = share(&w.arc).unwrap().pop().unwrap();
+        let other = World::new();
+        other.take_from(&w);
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("moot");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        other.take_from(&w);
+        for _ in 0..3 {
+            learn(&other.arc, &read_shared(&stale).unwrap()).unwrap();
+            scan(&other.daemon).unwrap();
+        }
+        assert!(other.wakes().iter().all(|task| !task.enabled));
+        let closed = other
+            .arc
+            .get_record(KIND, &stem("proof", 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.body["closed"], true);
+        assert!(closed.body["task"].is_null());
+        assert!(
+            closed.body["proof"]["sessions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            other
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap()
+                .body["status"],
+            ASKED
+        );
     }
 
     #[test]
@@ -1232,8 +1577,7 @@ mod tests {
             .retire_approval_with_disposition(&checkpoint.id, ApprovalDisposition::Executed)
             .unwrap();
         assert_eq!(scan(&w.daemon).unwrap(), 1);
-        ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
-        ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+        other.take_from(&w);
         assert_eq!(scan(&other.daemon).unwrap(), 0);
         assert_eq!(other.wakes().len(), 1);
     }
@@ -1275,6 +1619,37 @@ mod tests {
             .unwrap();
         assert!(scan(&w.daemon).is_err());
         assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn shared_clearance_cannot_override_a_local_checkpoint_or_unknown_outcome() {
+        use ouro_core::policy::{ApprovalDisposition, ApprovalStore};
+        for interrupted in [false, true] {
+            let w = World::new();
+            w.began("helper", Trust::Own);
+            let checkpoint = w.approval("helper");
+            scan(&w.daemon).unwrap();
+            let other = World::new();
+            other.take_from(&w);
+            ApprovalStore::put(&other.arc, &checkpoint).unwrap();
+            if interrupted {
+                other
+                    .arc
+                    .retire_approval_with_disposition(
+                        &checkpoint.id,
+                        ApprovalDisposition::InterruptedUnknown,
+                    )
+                    .unwrap();
+            }
+            w.arc
+                .retire_approval_with_disposition(&checkpoint.id, ApprovalDisposition::Executed)
+                .unwrap();
+            scan(&w.daemon).unwrap();
+            other.take_from(&w);
+            assert!(scan(&other.daemon).is_err());
+            let task = other.wakes().pop().unwrap();
+            assert!(ready(&other.daemon, &task, NOW).is_err());
+        }
     }
 
     #[test]
@@ -1366,7 +1741,7 @@ mod tests {
     fn a_resumable_approval_keeps_the_original_helper_across_restart() {
         let w = World::new();
         w.began("helper", Trust::Own);
-        w.approval("helper");
+        let checkpoint = w.approval("helper");
         assert_eq!(scan(&w.daemon).unwrap(), 0);
         assert!(w.wakes().is_empty());
         let restarted = Daemon::open(w.dir.path())
@@ -1374,8 +1749,15 @@ mod tests {
             .with_clock(w.clock.clone() as Arc<dyn Clock>);
         assert_eq!(scan(&restarted).unwrap(), 0);
         w.clock.advance(1_001);
+        assert!(scan(&restarted).is_err());
+        w.arc
+            .retire_approval_with_disposition(
+                &checkpoint.id,
+                ouro_core::policy::ApprovalDisposition::Expired,
+            )
+            .unwrap();
         assert_eq!(scan(&restarted).unwrap(), 1);
-        assert_eq!(w.arc.list_approvals(None).unwrap().len(), 1);
+        assert!(w.arc.list_approvals(None).unwrap().is_empty());
     }
 
     #[test]
@@ -1429,7 +1811,14 @@ mod tests {
             .unwrap();
         scan(&w.daemon).unwrap();
         assert_eq!(w.wakes().len(), 1);
-        assert!(w.arc.get_record(KIND, &stem("proof", 1)).unwrap().is_none());
+        let closed = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert_eq!(closed.body["closed"], true);
+        assert!(
+            closed.body["proof"]["sessions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         let report = w.arc.get_record(KIND, &stem("proof", 0)).unwrap().unwrap();
         assert!(!report.body["approvals"].as_object().unwrap().is_empty());
     }
@@ -1453,7 +1842,14 @@ mod tests {
             .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
             .unwrap();
         assert_eq!(scan(&w.daemon).unwrap(), 1);
-        assert!(w.arc.list(KIND).unwrap().is_empty());
+        let closed = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert_eq!(closed.body["closed"], true);
+        assert!(
+            closed.body["proof"]["sessions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert!(w.wakes().is_empty());
     }
 
