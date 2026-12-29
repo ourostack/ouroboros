@@ -6382,9 +6382,10 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
             else {
                 continue;
             };
-            let ours =
-                |(id, name, _): &(&str, &str, &Value)| *name == SET_EFFORT && tool_use_id == id;
-            if !calls.iter().any(ours) {
+            if !calls
+                .iter()
+                .any(|(id, name, _)| *name == SET_EFFORT && tool_use_id == id)
+            {
                 continue;
             }
             match effort_told(content) {
