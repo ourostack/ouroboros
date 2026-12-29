@@ -4201,7 +4201,7 @@ impl Daemon {
         if turns.is_empty() {
             return Ok(());
         }
-        let list = self.unanswered_list(&*self.arc_store()?, turns)?;
+        let list = self.unanswered_list(&self.arc_store()?, turns)?;
         self.wake_agent("Messages were left unanswered".into(), list)?;
         Ok(())
     }
@@ -6473,6 +6473,7 @@ impl Daemon {
                 &key,
                 TurnMailbox::Caller(cancel),
                 on_delta,
+                None,
             )
         })?;
         self.after_turn();
