@@ -1564,6 +1564,24 @@ impl ArcStore {
         })
     }
 
+    /// Whether one of `turns` has a delivered message of its own in this chat. A turn's saved
+    /// history says so too, until the chat is trimmed.
+    pub fn turn_sent_to(&self, turns: &[&str], transport: &str, chat: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM side_effect_journal j
+                 JOIN side_effect_payloads p USING (idempotency_key)
+                 JOIN runtime_blobs owner ON owner.key = 'send-turn:' || j.idempotency_key
+                 WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+                   AND owner.body IN (SELECT json_quote(value) FROM json_each(?1))
+                   AND json_extract(p.payload, '$.transport') = ?2
+                   AND json_extract(p.payload, '$.conversation_id') = ?3)",
+                params![serde_json::to_string(turns)?, transport, chat],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A replay can finish after another turn in the same chat. Only sends bound
     /// to this turn's own tool calls count, regardless of the inbound key's shape.
     pub fn echoes_imessage(&self, turn: &str, chat: &str, text: &str) -> Result<bool> {

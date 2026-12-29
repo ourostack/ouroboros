@@ -647,7 +647,7 @@ fn an_unconfirmed_imessage_tool_send_is_not_echoed_as_final_text() {
         let host = sender.lock().unwrap().take().unwrap();
         let key = "tool:send_message:imessage:room:call:digest";
         host.store()
-            .bind_imessage_turn(req.inbound_key.as_deref().unwrap(), key)
+            .bind_send_turn(req.inbound_key.as_deref().unwrap(), key)
             .unwrap();
         let result = host.send_proactive("imessage", "room", ANSWER, key);
         assert!(result.unwrap_err().contains("Do not resend"));
@@ -847,14 +847,14 @@ fn replay_tool_send(turn: &str, own: bool) {
         clock.advance(100);
         start(author);
     }
-    rig.store.bind_imessage_turn(author, key).unwrap();
+    rig.store.bind_send_turn(author, key).unwrap();
     stuck_on(&rig, "imessage", key, clock.now_ms());
     rig.store
         .unconfirmed_send(key, "no answer", false, clock.now_ms())
         .unwrap();
     if !own {
         rig.store.complete_turn(author).unwrap();
-        rig.store.bind_imessage_turn(turn, key).unwrap();
+        rig.store.bind_send_turn(turn, key).unwrap();
     }
     // A second restart must not move the guard past the original send either.
     clock.advance(1_000);

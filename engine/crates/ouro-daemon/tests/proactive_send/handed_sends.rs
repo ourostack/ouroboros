@@ -977,3 +977,87 @@ fn a_refusal_after_an_approval_is_told_once_it_can_be_saved_and_never_read_befor
     // The step isn't taken again, nor the model asked.
     assert_eq!(world.model.requests.lock().unwrap().len(), asked);
 }
+
+/// The turn wrote to them before it was refused. By the time the refusal can be saved, the chat
+/// no longer holds that turn.
+#[test]
+fn a_late_refusal_adds_nothing_to_an_answer_the_chat_no_longer_holds() {
+    const ANSWER: &str = "Your table is at eight.";
+    for (sense, approved) in [
+        ("imessage", false),
+        ("imessage", true),
+        ("a2a", false),
+        ("a2a", true),
+    ] {
+        let case = format!("{sense}, approved: {approved}");
+        let (world, clock) = World::at_send_time();
+        let host = world.daemon.sense_host().unwrap();
+        let (_, token) = ouro_daemon::ensure_sense_token(&world.root, sense).unwrap();
+        let (chat, sender) = match sense {
+            "a2a" => (super::PEER, super::PEER),
+            _ => ("bridge", FAMILY_PHONE),
+        };
+        let outbox = Arc::new(super::Outbox::default());
+        let peer = (sense == "a2a").then(|| super::connect(&host, sense, &token, outbox.clone()));
+        let (plugin, outbox) = match &peer {
+            Some(peer) => (peer, &outbox),
+            None => (world.plugin.as_ref().unwrap(), &world.outbox),
+        };
+        *world.model.after_hold.lock().unwrap() =
+            Some(ScriptedModel::new(Box::new(move |_, step| {
+                let call = match step + usize::from(!approved) {
+                    0 => ContentBlock::tool_use("book", "book", json!({})),
+                    1 => ContentBlock::tool_use(
+                        "write",
+                        "send_message",
+                        json!({"sense":sense,"conversation_id":chat,"text":ANSWER}),
+                    ),
+                    _ => return Err(ModelError::Refused("safety".into())),
+                };
+                Ok(vec![
+                    ModelEvent::Block(call),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            })));
+        let store = world.daemon.arc_store().unwrap();
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+             WHEN NEW.name LIKE 'turn-refused:%' \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END",
+        )
+        .unwrap();
+        let say = |id: &str, text: &str| {
+            let message = json!({"idempotency_key":id,"transport":sense,"conversation_id":chat,
+                "sender_external_id":sender,"sent_at":1000,"attachments":[],
+                "content_blocks":[{"kind":"text","text":text}],
+                "transport_meta":{"peer":sense == "a2a"}});
+            let message = serde_json::from_value(message).unwrap();
+            assert!(plugin.send_inbound(&message).unwrap().accepted, "{case}");
+            assert!(host.wait_idle(WAIT), "{case}");
+        };
+        say("ask", "Get us a table");
+        if approved {
+            say("yes", "1");
+        }
+        let answers = |outbox: &super::Outbox| {
+            let sent = outbox.sent();
+            sent.iter().filter(|(_, t)| t.contains(ANSWER)).count()
+        };
+        assert_eq!(answers(outbox), 1, "{case}: {:?}", outbox.sent());
+        let before = outbox.sent();
+        let asked = format!("{sense}:{sense}:ask");
+        assert!(!store.turn_refused(&asked).unwrap(), "{case}");
+
+        world.forget(&format!("{sense}:{chat}"));
+        db.execute_batch("DROP TRIGGER unsaved").unwrap();
+        clock.advance(24 * 3_600_000);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(WAIT), "{case}");
+        assert!(store.turn_refused(&asked).unwrap(), "{case}");
+        assert_eq!(outbox.sent(), before, "{case}");
+        if let Some(peer) = peer {
+            peer.shutdown();
+        }
+    }
+}

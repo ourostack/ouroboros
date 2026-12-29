@@ -3539,6 +3539,17 @@ impl Host {
                 let store = &self.inner.store;
                 let key = ctx.origin.key.clone();
                 let now = self.now();
+                // By a later attempt the chat may have been trimmed, and what it sent with it.
+                let already_sent = already_sent
+                    || (ctx.attempt > 1
+                        && match self.sent_by_turn(ctx) {
+                            Ok(sent) => sent,
+                            Err(e) => {
+                                self.alert("refusal_delivery_unreadable", &key, &e.to_string());
+                                self.book_replay(ctx.job, ctx.attempt);
+                                return false;
+                            }
+                        });
                 // A2A carries replies as plain text. Only once the provider has explicitly
                 // refused, don't answer another agent's identical receipt with one of our own.
                 let receipt = ctx.job.sense_id == "a2a"
@@ -3707,6 +3718,15 @@ impl Host {
                 self.on_failure(ctx, retryable, outage, &detail)
             }
         }
+    }
+
+    /// Whether the turn, or the one whose approval it answers, already wrote in this chat with
+    /// `send_message`.
+    fn sent_by_turn(&self, ctx: &Ctx<'_>) -> ouro_arc::Result<bool> {
+        let p = &ctx.job.params;
+        let chat = self.address_now(&p.transport, &p.conversation_id);
+        let turns = [&*ctx.origin.key, &*ctx.job.key];
+        self.inner.store.turn_sent_to(&turns, &p.transport, &chat)
     }
 
     /// What the person is told of a refusal. Told at once, it is plainly about what they just

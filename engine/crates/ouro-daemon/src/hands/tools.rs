@@ -1386,16 +1386,13 @@ impl DaemonTools {
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
                 // An approval continuation may not have saved this step yet. Its
                 // cancellation fence still shares the answering turn's mailbox.
-                if sense == IMESSAGE_SENSE
-                    && made_here
+                if made_here
                     && ctx.subagent_depth == 0
                     && let Some(turn) = host.mailbox_turn(cancel)
                 {
                     host.store()
-                        .bind_imessage_turn(&turn, &idempotency_key)
-                        .map_err(|e| {
-                            format!("could not save the iMessage turn before sending: {e}")
-                        })?;
+                        .bind_send_turn(&turn, &idempotency_key)
+                        .map_err(|e| format!("could not save the turn before sending: {e}"))?;
                 }
                 let (message_id, replayed) = host.send_proactive_with_receipt(
                     sense,

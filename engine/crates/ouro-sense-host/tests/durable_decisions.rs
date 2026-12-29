@@ -1826,6 +1826,46 @@ fn a_late_refusal_says_which_message_it_is_about() {
     stop(host, client);
 }
 
+/// Whether the refused turn wrote to them is looked at again when it can't be read.
+#[test]
+fn a_late_refusal_waits_until_it_is_known_whether_they_had_an_answer() {
+    for (wrote, notices) in [("m1", 0), ("m2", 0), ("m3", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        refused_then_crashed(dir.path(), &clock, &tool);
+        let host = host_on(dir.path(), &clock, echo_runner());
+        let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        // The only message sent so far, as if `wrote` had sent it.
+        let owner = format!("send-turn:out:{}:1", turn_key("m1"));
+        db.execute(
+            "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2))",
+            [&*owner, &*turn_key(wrote)],
+        )
+        .unwrap();
+        db.execute_batch("ALTER TABLE runtime_blobs RENAME TO hidden")
+            .unwrap();
+        let (client, rec) = connected(&host);
+        wait_for("the read to fail", || {
+            host_events(&host, "alert")
+                .iter()
+                .any(|e| attr(e, "kind") == "refusal_delivery_unreadable")
+        });
+        assert!(host.host.wait_idle(T));
+        assert!(rec.texts().is_empty(), "{wrote}: {:?}", rec.texts());
+        assert!(!host.store.turn_refused(&turn_key("m2")).unwrap());
+        db.execute_batch("ALTER TABLE hidden RENAME TO runtime_blobs")
+            .unwrap();
+        clock.advance(3_600_000);
+        host.host.poll_outage_replays();
+        assert!(host.host.wait_idle(T));
+        assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{wrote}");
+        assert!(host.store.turn_refused(&turn_key("m1")).unwrap());
+        assert_eq!(rec.texts().len(), notices, "{wrote}: {:?}", rec.texts());
+        stop(host, client);
+    }
+}
+
 /// What the person reads when the refusal of [`refused_then_crashed`]'s request is told `ago`.
 fn told_late(ago_ms: u64) -> String {
     ouro_sense_host::runner::late_refusal_reply(Some(ago_ms), Some("ship v7"))
