@@ -218,10 +218,12 @@ impl ShellTools {
                 .jobs
                 .start(&spec, command, &cwd, &ctx.session_id)
                 .map_err(|e| e.to_string())?;
+            // It runs now, so its id is always given: a watch told only of an error starts it twice.
+            let sandbox = self.sandbox_of(&id);
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
-                    "sandbox": self.sandbox_of(&id)?,
+                    "sandbox": sandbox.unwrap_or_else(|why| format!("unknown: {why}")),
                     "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
