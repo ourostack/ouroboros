@@ -16,8 +16,13 @@ use std::time::{Duration, Instant};
 /// for a computer too busy to get to it at once.
 const SETTLES: Duration = Duration::from_secs(3);
 
-/// How the problem starts of a daemon that couldn't take the startup lock.
-pub(crate) const NO_LOCK: &str = "cannot take the daemon startup lock";
+/// How long the holder of the startup lock has to show it is a daemon: one says so just after it
+/// takes the lock. 2 seconds: chosen by the up-says-why lane on 2026-12-29
+/// (ourostack/ouroboros#4687), a guess well above the milliseconds that takes, for a busy computer.
+const SAYS_WHO: Duration = Duration::from_secs(2);
+
+/// The problem of a daemon that found another one starting.
+pub(crate) const LOST: &str = "another daemon is starting";
 
 #[derive(Serialize, Deserialize)]
 struct Left {
@@ -34,10 +39,26 @@ pub(crate) fn now_ms() -> u64 {
     ouro_core::SystemClock.now_ms()
 }
 
+/// Why a daemon couldn't take the startup lock: `LOST` only when another daemon took it.
+pub(crate) fn no_lock(root: &Path, error: &std::io::Error) -> String {
+    let until = Instant::now() + SAYS_WHO;
+    while error.kind() == std::io::ErrorKind::WouldBlock {
+        // Let go of already: it was a daemon's, whose start is over.
+        if Startup::in_progress(root) || !Startup::held(root) {
+            return LOST.into();
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    format!("cannot take the daemon startup lock: {error}")
+}
+
 /// Leaves this daemon's reason, unless another daemon is starting: that one's start is what
-/// counts, and this one only lost to it. The winner's lock can't be read yet just after it is taken.
+/// counts, and this one only lost to it.
 pub(crate) fn leave(root: &Path, error: &AxErrorShape) {
-    if error.problem.starts_with(NO_LOCK) || Startup::in_progress(root) {
+    if error.problem == LOST || Startup::in_progress(root) {
         return;
     }
     let left = Left {
@@ -176,9 +197,11 @@ mod tests {
         let starting = Startup::begin(dir.path()).unwrap();
         leave(dir.path(), &reason());
         assert!(left(dir.path(), 0, None).is_none());
-        drop(starting);
+        let refused = Startup::begin(dir.path()).err().unwrap();
         let mut lost = reason();
-        lost.problem = format!("{NO_LOCK}: held");
+        lost.problem = no_lock(dir.path(), &refused);
+        drop(starting);
+        assert_eq!(no_lock(dir.path(), &refused), LOST, "that start is over");
         leave(dir.path(), &lost);
         assert!(left(dir.path(), 0, None).is_none());
     }

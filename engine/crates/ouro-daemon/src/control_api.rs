@@ -225,12 +225,17 @@ impl Startup {
             return false;
         };
         ouro_sandbox::inspect_process(pid).is_some_and(|p| !p.zombie && p.start_token == started)
-            && std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
-                matches!(
-                    file.try_lock_shared(),
-                    Err(std::fs::TryLockError::WouldBlock)
-                )
-            })
+            && Self::held(root)
+    }
+
+    /// Whether any program holds the lock.
+    pub fn held(root: &Path) -> bool {
+        std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
+            matches!(
+                file.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
     }
 }
 
