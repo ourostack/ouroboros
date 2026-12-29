@@ -5,6 +5,7 @@ from telegram import Telegram, github_token
 secret = Path(sys.argv[2]); s = json.loads(secret.read_text(encoding="utf-8-sig")); secret.unlink()
 e = next(e for e in s.get("providerContract") or [s["providerCheck"]] if e["provider"] in ("copilot", "github-copilot"))
 MODEL, conf = e["model"], e["config"]; TOKEN = conf.get("githubToken") or conf["token"]
+HEAD = {"content-type": "application/json", "user-agent": "GitHubCopilotChat/0.26.7", "editor-version": "vscode/1.99.0", "editor-plugin-version": "copilot-chat/0.26.7", "copilot-integration-id": "vscode-chat", "openai-intent": "conversation-panel"}
 def bearer():
     try:
         with urllib.request.urlopen(urllib.request.Request("https://api.github.com/copilot_internal/v2/token", headers={"authorization": f"token {TOKEN}", "accept": "application/json", "user-agent": "GitHubCopilotChat/0.26.7"}), timeout=60) as r: got = json.loads(r.read())
@@ -12,7 +13,7 @@ def bearer():
     except urllib.error.HTTPError: return TOKEN, conf.get("baseUrl") or "https://api.githubcopilot.com"
 def say(*a): print(" ".join(map(str, a)).replace(TOKEN, "<<THE REAL TOKEN GOT OUT>>"), flush=True)
 bin_dir = Path.home() / ".local/bin"; shutil.copytree(Path(sys.argv[1]), bin_dir, dirs_exist_ok=True); ouro = bin_dir / "ouro-v2.exe"; walts = "sk-ant-api03-" + "".join(random.choices(string.ascii_letters + string.digits + "-_", k=93)) + "AA"
-tg = Telegram(bin_dir, say, dict(key=walts, model=MODEL, bearer=bearer, headers={}), {})
+tg = Telegram(bin_dir, say, dict(key=walts, model=MODEL, bearer=bearer, headers=HEAD), {})
 def run(*a, t=600):
     at = time.time(); r = subprocess.run([str(ouro), *a], capture_output=True, text=True, encoding="utf-8", timeout=t, stdin=subprocess.DEVNULL)
     say(f"\n== ouro-v2 {a[0]} (exit {r.returncode}, {round(time.time() - at)} s)\n{(r.stdout + r.stderr).strip()[-1500:]}"); return r.returncode, r.stdout
@@ -37,6 +38,7 @@ script = Path("pasted.ps1"); script.write_text("$PSVersionTable.PSVersion.ToStri
 r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)], input=walts + "\n", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
 say(f"== what he pasted (exit {r.returncode})\n" + (r.stdout + r.stderr).replace(walts, "<his key>")); made = "exit 0" not in r.stdout
 say("answers file gone:", not (Path.home() / "bertie-answers.json").exists())
+if made: say("\nFAIL"); sys.exit(1)
 say("his agent thinks with:", json.dumps({k: v for k, v in json.loads((Path.home() / "AgentBundles/Bertie.ouro/agent.json").read_text(encoding="utf-8")).items() if k in ("outward", "inner")}))
 run("--version"); run("status", "--agent", "Bertie")
 talk, words = run("run-turn", "--agent", "Bertie", "--session", "walt", "--trust", "family", "--from", "Walt", "--message", "Hello Bertie, it's Walt. What did I say I want help with?")
