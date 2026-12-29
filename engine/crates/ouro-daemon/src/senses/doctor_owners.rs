@@ -175,38 +175,57 @@ pub fn owners_of(lines: &[Red<'_>], entries: &Value, now: u64) -> Vec<Option<Own
     owners
 }
 
-/// The place in the fleet's `agents` of `agent` on `host`: the only entry that is on another
-/// machine, whatever name ssh reaches it by, or of several the one on that machine. Without a
-/// `host`, its only entry, or of several the one here.
-fn place(fleet: &Value, agent: &str, host: Option<&str>) -> Option<usize> {
+/// The machine ssh reaches by the name `ssh`, when that name is an alias in its own config.
+fn behind_alias(ssh: &str) -> Option<String> {
+    if ssh.is_empty() || ssh.starts_with('-') {
+        return None;
+    }
+    let out = std::process::Command::new("ssh")
+        .args(["-G", ssh])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let name = text.lines().find_map(|l| l.strip_prefix("hostname "))?;
+    machine_name(name.trim())
+}
+
+/// The place in the fleet's `agents` of `agent` on `host`: the entry that names that machine, or
+/// one whose ssh name is an alias for it (`behind`). An entry without `ssh` is this machine's own.
+/// Without a `host`, its only entry, or of several the one here.
+fn place(
+    fleet: &Value,
+    agent: &str,
+    host: Option<&str>,
+    behind: &dyn Fn(&str) -> Option<String>,
+) -> Option<usize> {
     let agents = fleet["agents"].as_array()?;
-    let mut named: Vec<usize> = (0..agents.len())
-        .filter(|&i| {
-            agents[i]["agent"]
-                .as_str()
-                .is_some_and(|a| a.eq_ignore_ascii_case(agent))
-        })
+    let named = (0..agents.len()).filter(|&i| {
+        agents[i]["agent"]
+            .as_str()
+            .is_some_and(|a| a.eq_ignore_ascii_case(agent))
+    });
+    let Some(host) = host else {
+        let all: Vec<usize> = named.collect();
+        let here: Vec<usize> = (all.iter().copied())
+            .filter(|&i| agents[i]["ssh"].is_null())
+            .collect();
+        return match (&all[..], &here[..]) {
+            ([only], _) | (_, [only]) => Some(*only),
+            _ => None,
+        };
+    };
+    let host = machine_name(host)?;
+    let away: Vec<(usize, &str)> = named
+        .filter_map(|i| Some((i, agents[i]["ssh"].as_str()?)))
         .collect();
-    let ssh = |i: usize| agents[i]["ssh"].as_str();
-    if host.is_some() {
-        named.retain(|&i| ssh(i).is_some());
-    }
-    if named.len() > 1 {
-        match host {
-            None => named.retain(|&i| ssh(i).is_none()),
-            Some(host) => {
-                let host = machine_name(host)?;
-                named.retain(|&i| {
-                    let at = ssh(i).unwrap_or_default();
-                    machine_name(at.rsplit('@').next().unwrap_or(at)).as_ref() == Some(&host)
-                });
-            }
-        }
-    }
-    match named[..] {
-        [only] => Some(only),
-        _ => None,
-    }
+    let is =
+        |ssh: &str| machine_name(ssh.rsplit('@').next().unwrap_or(ssh)).as_ref() == Some(&host);
+    let found = (away.iter().find(|(_, ssh)| is(ssh))).or_else(|| {
+        away.iter()
+            .find(|(_, ssh)| behind(ssh).as_ref() == Some(&host))
+    });
+    found.map(|(i, _)| *i)
 }
 
 /// What the fleet file at `path` declares about `agent` on `host`; null when it says nothing or
@@ -214,7 +233,7 @@ fn place(fleet: &Value, agent: &str, host: Option<&str>) -> Option<usize> {
 pub fn declared(path: &Path, agent: &str, host: &str) -> Value {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let fleet: Value = serde_json::from_str(&text).unwrap_or_default();
-    place(&fleet, agent, Some(host))
+    place(&fleet, agent, Some(host), &behind_alias)
         .map_or(Value::Null, |i| fleet["agents"][i]["doctor_owners"].clone())
 }
 
@@ -242,7 +261,7 @@ pub fn listed_in(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"agents": []}),
         Err(e) => return Err(broken(format!("can't read {}: {e}", path.display()))),
     };
-    if let Some(at) = place(&fleet, agent, host) {
+    if let Some(at) = place(&fleet, agent, host, &behind_alias) {
         return Ok((fleet, at, false));
     }
     let Some(host) = host else {
@@ -254,6 +273,14 @@ pub fn listed_in(
     let Some(agents) = fleet["agents"].as_array_mut() else {
         return Err(broken(format!("{} has no `agents` list", path.display())));
     };
+    // `doctor --agent` follows this list to another machine, so a copy here that was never listed
+    // is listed first and stays the one that name means.
+    let unheard = !agents.iter().any(|m| m["agent"] == agent);
+    let here = path.parent().and_then(Path::parent);
+    let bundle = format!("AgentBundles/{agent}.ouro");
+    if unheard && here.is_some_and(|home| home.join(bundle).is_dir()) {
+        agents.push(json!({"agent": agent}));
+    }
     agents.push(json!({"agent": agent, "ssh": host}));
     let at = agents.len() - 1;
     Ok((fleet, at, true))
@@ -279,7 +306,7 @@ pub fn take(
     let lock = std::fs::File::create(&beside)
         .and_then(|lock| lock.lock().map(|()| lock))
         .map_err(|e| format!("can't lock {}: {e}", beside.display()))?;
-    let (mut fleet, at, new) = listed_in(&file, agent, host).map_err(|e| e.why)?;
+    let (mut fleet, at, new) = listed_in(path, agent, host).map_err(|e| e.why)?;
     let member = &mut fleet["agents"][at];
     if member["doctor_owners"].is_null() {
         member["doctor_owners"] = json!([]);
@@ -373,20 +400,45 @@ mod tests {
 
     #[test]
     fn of_an_agents_two_machines_only_the_one_asked_about_counts() {
+        let behind = |ssh: &str| (ssh == "short-name").then(|| "box".to_string());
+        let at = |fleet: &Value, host: Option<&str>| place(fleet, "pip", host, &behind);
         let fleet = json!({"agents": [
             {"agent": "pip", "ssh": "me@box.example"}, {"agent": "pip", "ssh": "shed"}]});
-        assert_eq!(place(&fleet, "pip", Some("shed")), Some(1));
-        assert_eq!(place(&fleet, "pip", Some("Box")), Some(0));
-        assert_eq!(place(&fleet, "pip", Some("attic")), None);
-        assert_eq!(place(&fleet, "pip", None), None);
+        assert_eq!(at(&fleet, Some("shed")), Some(1));
+        assert_eq!(at(&fleet, Some("Box")), Some(0));
+        assert_eq!(at(&fleet, Some("attic")), None);
+        assert_eq!(at(&fleet, None), None);
         let alias = json!({"agents": [{"agent": "pip", "ssh": "short-name"}]});
-        assert_eq!(place(&alias, "pip", Some("box")), Some(0));
+        assert_eq!(at(&alias, Some("box")), Some(0));
+        assert_eq!(at(&alias, Some("shed")), None);
         // This machine's own copy is never the one on another machine.
         let here = json!({"agents": [{"agent": "pip"}]});
-        assert_eq!(place(&here, "pip", Some("box")), None);
-        assert_eq!(place(&here, "pip", None), Some(0));
+        assert_eq!(at(&here, Some("box")), None);
+        assert_eq!(at(&here, None), Some(0));
         let both = json!({"agents": [{"agent": "pip"}, {"agent": "pip", "ssh": "box"}]});
-        assert_eq!(place(&both, "pip", Some("box")), Some(1));
-        assert_eq!(place(&both, "pip", None), Some(0));
+        assert_eq!(at(&both, Some("box")), Some(1));
+        assert_eq!(at(&both, None), Some(0));
+    }
+    #[test]
+    fn listing_a_peer_lists_the_copy_here_that_its_name_meant() -> Result<(), Unlisted> {
+        let agents = |bundle: bool| {
+            let dir = tempfile::tempdir().map_err(|e| Unlisted {
+                why: e.to_string(),
+                fix: String::new(),
+            })?;
+            if bundle {
+                let _ = std::fs::create_dir_all(dir.path().join("AgentBundles/pip.ouro"));
+            }
+            listed_in(&fleet_path(dir.path()), "pip", Some("box")).map(|(f, at, _)| (f, at))
+        };
+        let (fleet, at) = agents(true)?;
+        assert_eq!(
+            fleet["agents"],
+            json!([{"agent": "pip"}, {"agent": "pip", "ssh": "box"}])
+        );
+        assert_eq!(at, 1);
+        let (fleet, _) = agents(false)?;
+        assert_eq!(fleet["agents"], json!([{"agent": "pip", "ssh": "box"}]));
+        Ok(())
     }
 }

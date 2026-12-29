@@ -199,6 +199,26 @@ fn a_red_line_is_put_in_hand_by_its_area_and_stays_red() {
     );
 }
 
+/// A peer with the name of an agent here is listed beside it, and the name still means the one here.
+#[test]
+fn an_agent_with_a_copy_here_is_read_here_when_its_name_is_listed_elsewhere_too() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let list = |agents: Value| {
+        let fleet = h.join(".ouro-cli/fleet.json");
+        write(&fleet, &json!({ "agents": agents }).to_string());
+        doctor(h, &["--agent", "pip"]).1
+    };
+    let away = json!({"agent": "pip", "ssh": "nowhere.invalid"});
+    let text = list(json!([away]));
+    assert!(
+        text.contains("couldn't reach pip on nowhere.invalid"),
+        "{text}"
+    );
+    let text = list(json!([away, {"agent": "pip"}]));
+    assert!(!text.contains("nowhere.invalid"), "{text}");
+}
+
 /// The scheduled run: `--tell` names who hears the red lines, and with no daemon to hear them
 /// nothing is recorded as told, so the next run tries again.
 #[test]

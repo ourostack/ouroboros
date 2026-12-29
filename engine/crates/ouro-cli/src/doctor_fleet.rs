@@ -146,6 +146,15 @@ pub(crate) fn read_fleet(path: &Path) -> Result<Vec<Member>, String> {
     Ok(out)
 }
 
+/// Where `doctor --agent <name>` goes instead of this machine's bundle: the agent's entry on
+/// another machine or on v1, unless the list has its copy here too.
+pub(crate) fn elsewhere<'a>(fleet: &'a [Member], name: &str) -> Option<&'a Member> {
+    let mut named = fleet.iter().filter(|m| m.agent == name);
+    let away = |m: &Member| m.ssh.is_some() || m.v1;
+    let first = named.clone().find(|m| away(m));
+    first.filter(|_| named.all(away))
+}
+
 /// One entry of the fleet list at `path`.
 fn member_of(m: &Value, path: &Path) -> Result<Member, String> {
     let plain = |s: &str| {

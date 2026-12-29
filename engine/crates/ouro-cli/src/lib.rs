@@ -2140,7 +2140,7 @@ fn live_status(client: &ControlClient) -> Result<Value, String> {
 /// `doctor --agent <name> --in-hand <area> --owner <ref> --until <time>`. `asked` is one of those
 /// flags that was given.
 fn doctor_in_hand(p: &Parsed, asked: &str) -> std::result::Result<ExecResult, Usage> {
-    let shape = "doctor --agent <name> --on <its machine> --in-hand <area> --owner <track/task> --until <time>";
+    let shape = "doctor --agent <name> [--on <machine>, if it runs elsewhere] --in-hand <area> --owner <track/task> --until <time>";
     let refuse = |thing: String, problem: String| Usage {
         thing,
         problem,
@@ -2207,10 +2207,7 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         )]
     } else {
         let name = flag(p, "agent")?;
-        let member = fleet
-            .ok()?
-            .into_iter()
-            .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
+        let member = doctor_fleet::elsewhere(&fleet.ok()?, name)?.clone();
         if flag(p, "sense").is_some() {
             return Some(Err(Usage {
                 thing: "--sense".into(),
