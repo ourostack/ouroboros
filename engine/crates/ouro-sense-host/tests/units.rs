@@ -136,12 +136,18 @@ fn composed_ui_renders_natively_or_as_mobile_safe_text() {
     let Rendered::Text(t) = render(&card(), &Capabilities::default()) else {
         panic!("expected text");
     };
-    assert_eq!(t, text_fallback(&card()));
+    assert_eq!(t, text_fallback(&card(), 1));
     assert!(t.contains("- Needs: Friend") && t.contains("Reply 2 to Deny"));
     assert!(!t.contains('|') && !t.contains('\t'), "no tables on phones");
-    assert_eq!(match_reply(&card(), "2.").unwrap().id, "deny");
-    assert_eq!(match_reply(&card(), "Approve").unwrap().id, "approve");
-    assert!(match_reply(&card(), "3").is_none() && match_reply(&card(), "0").is_none());
+    assert_eq!(match_reply(&card(), 1, "2.").unwrap().id, "deny");
+    assert_eq!(match_reply(&card(), 1, "Approve").unwrap().id, "approve");
+    assert!(match_reply(&card(), 1, "3").is_none() && match_reply(&card(), 1, "0").is_none());
+    assert!(text_fallback(&card(), 3).contains("Reply 4 to Deny"));
+    assert_eq!(match_reply(&card(), 3, "4").unwrap().id, "deny");
+    assert!(
+        match_reply(&card(), 3, "2").is_none(),
+        "another card's number"
+    );
 }
 
 fn binding() -> SenseBinding {
