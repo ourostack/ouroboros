@@ -1850,8 +1850,9 @@ mod other_machines {
         assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
         assert!(news.contains("- on mini, sent"), "{news}");
         assert!(news.contains(HOURS), "{news}");
-        // Once is enough: the next turn there has read it, and sees only the chat's last send.
-        assert!(!family(&b, "imessage:nora").contains(ouro_mind::now::NEWS_PREFIX));
+        // Once is enough: the next turn has it in the chat's history, and isn't given it again.
+        let next = family(&b, "imessage:nora");
+        assert_eq!(next.matches(ouro_mind::now::NEWS_PREFIX).count(), 1, "{next}");
     }
 
     #[test]
