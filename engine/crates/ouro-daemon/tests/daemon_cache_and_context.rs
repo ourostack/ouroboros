@@ -1278,6 +1278,49 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
 }
 
 #[test]
+fn pictures_that_fit_again_after_an_omission_can_also_be_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    // Four 6.1 MB encoded pictures cross the existing 24 MB request limit.
+    let d = d.with_tools(screenshots(4_575_000));
+    let model = Scripted::new(|_, request| {
+        if !request.messages.iter().any(Message::has_tool_use) {
+            let mut events: Vec<_> = (20..24)
+                .map(|n| {
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        format!("picture-{n}"),
+                        "screenshot",
+                        json!({"n": n}),
+                    )))
+                })
+                .collect();
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            return stream(events);
+        }
+        let pictures: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                *STANDARD.decode(data).unwrap().last().unwrap()
+            })
+            .collect();
+        if pictures.contains(&20) || pictures.contains(&23) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert_eq!(pictures, [21, 22], "both acceptable pictures must survive");
+        reply("Both good pictures arrived.", Usage::default())
+    });
+    let report = d
+        .run_turn(&turn("pictures", "Read the pictures.", "k1"), model.as_ref())
+        .unwrap();
+    assert_completed(&report);
+    assert_eq!(report.text, "Both good pictures arrived.");
+}
+
+#[test]
 fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
