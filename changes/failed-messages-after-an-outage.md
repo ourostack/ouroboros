@@ -1,1 +1,1 @@
-After an outage, your agent hears about messages that failed as soon as its model answers again, instead of at the next restart. If the same sender has written again by then, the agent sees the failed messages together with the new one and isn't woken separately for them.
+After an outage, your agent hears about messages that failed within about five minutes of its model answering again, instead of at the next restart. If the same sender has written again by then, the agent sees the failed messages together with the new one and isn't woken separately for them.

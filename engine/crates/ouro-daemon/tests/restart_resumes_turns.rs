@@ -3285,10 +3285,13 @@ fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
     );
 }
 
-/// A provider that can't be reached until `up`. Keeps what each request it answered ended with.
+/// A provider that can't be reached until `up`, and rejects what says POISON. Keeps what each
+/// request it answered ended with. A wake it answers waits for `go` when `held`.
 #[derive(Default)]
 struct Outage {
     up: AtomicBool,
+    held: AtomicBool,
+    go: AtomicBool,
     answered: Mutex<Vec<String>>,
 }
 
@@ -3298,7 +3301,16 @@ impl ModelExecutor for Outage {
             return Err(ModelError::Unreachable("connection refused".into()));
         }
         let asked = format!("{:?}", req.messages.last().unwrap().content);
+        if asked.contains("POISON") {
+            return Err(ModelError::InvalidRequest("unreadable".into()));
+        }
+        let wake = asked.contains("These messages failed");
         self.answered.lock().unwrap().push(asked);
+        let give_up = Instant::now() + PATIENCE;
+        while wake && self.held.load(Ordering::SeqCst) && !self.go.load(Ordering::SeqCst) {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let events = [
             ModelEvent::TextDelta(REPLY.into()),
             ModelEvent::Stop(StopReason::EndTurn),
@@ -3435,7 +3447,7 @@ fn a_failed_message_nobody_sent_again_wakes_the_agent_once_the_model_is_back() {
         world.wait_and_tick();
         let answered = world.answered();
         assert_eq!(answered.len(), 1, "restarts: {restarts}");
-        assert!(answered[0].contains("`permit`: provider unavailable"));
+        assert!(answered[0].contains("`permit`: turn failed: provider unavailable"));
         assert!(answered[0].contains("`older`: no route"), "{answered:?}");
         assert_eq!(world.status("permit"), TurnStatus::Abandoned);
 
@@ -3459,4 +3471,67 @@ fn what_doctor_could_not_tell_wakes_nobody() {
     world.model.up.store(true, Ordering::SeqCst);
     say(&server, doctor, "doctor-2", "The mail sense is down.").unwrap();
     assert!(world.answered()[0].contains("The vault is locked."));
+}
+
+#[test]
+fn a_message_that_fails_by_itself_or_is_too_long_stays_out_of_the_next_and_is_told_by_the_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let long = "Tide table. ".repeat(1_000);
+    assert!(say(&server, "desk", "long", &long).is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    assert!(say(&server, "desk", "bad", "POISON").is_err());
+    say(&server, "desk", "next", "What time is high tide?").unwrap();
+    assert!(!world.answered()[0].contains("Tide table"));
+    world.wait_and_tick();
+    let answered = world.answered();
+    assert_eq!(answered.len(), 2, "{answered:?}");
+    assert!(answered[1].contains("`long`: ") && answered[1].contains("`bad`: "));
+}
+
+#[test]
+fn a_message_the_wake_is_telling_of_is_not_shown_again_to_its_senders_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.held.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        s.spawn(|| world.wait_and_tick());
+        let give_up = Instant::now() + PATIENCE;
+        while world.answered().is_empty() {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        say(&server, "desk", "lunch", "What is for lunch?").unwrap();
+        world.model.go.store(true, Ordering::SeqCst);
+    });
+    let answered = world.answered();
+    assert_eq!(answered.len(), 2, "{answered:?}");
+    assert!(!answered[1].contains("renew the permit"), "{answered:?}");
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+}
+
+#[test]
+fn a_message_sent_under_one_key_until_it_is_given_up_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    for _ in 0..3 {
+        assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+    }
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+    let told = told(&world.store);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("`permit`: "), "{told:?}");
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let give_up = Instant::now() + PATIENCE;
+    while world.answered().is_empty() {
+        assert!(Instant::now() < give_up);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(world.answered().len(), 1);
 }
