@@ -1820,10 +1820,7 @@ impl<'a> SessionMediaExecutor<'a> {
         }
     }
 
-    fn materialized_request<'r>(
-        &self,
-        request: &'r ModelRequest,
-    ) -> (Cow<'r, ModelRequest>, bool) {
+    fn materialized_request<'r>(&self, request: &'r ModelRequest) -> (Cow<'r, ModelRequest>, bool) {
         let mut request = Cow::Borrowed(request);
         // Completed effects remain in the audit history, not in the provider's refused span.
         if request

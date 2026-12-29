@@ -1314,7 +1314,10 @@ fn pictures_that_fit_again_after_an_omission_can_also_be_repaired() {
         reply("Both good pictures arrived.", Usage::default())
     });
     let report = d
-        .run_turn(&turn("pictures", "Read the pictures.", "k1"), model.as_ref())
+        .run_turn(
+            &turn("pictures", "Read the pictures.", "k1"),
+            model.as_ref(),
+        )
         .unwrap();
     assert_completed(&report);
     assert_eq!(report.text, "Both good pictures arrived.");

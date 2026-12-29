@@ -921,10 +921,19 @@ fn check_filtered_picture_repair(private_results: bool) {
             .is_some()
     );
     image::RgbImage::from_pixel(1, 1, image::Rgb([0, 255, 0]))
-        .save(w.root.join("site/next.png"))
+        .save(w.root.join("skills/orchard/next.png"))
         .unwrap();
+    let later = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD
+            .encode(std::fs::read(w.root.join("skills/orchard/next.png")).unwrap())
+    );
     let model = ScriptedModel::new(Box::new(move |request, _| {
-        let handles: Vec<_> = request.messages.iter().flat_map(Message::media_handles).collect();
+        let handles: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .collect();
         assert!(
             handles
                 .iter()
@@ -934,13 +943,26 @@ fn check_filtered_picture_repair(private_results: bool) {
         if handles.contains(&refused.as_str()) {
             return Err(ModelError::InvalidRequest("one picture was refused".into()));
         }
-        assert!(handles.contains(&good.as_str()), "the good picture was lost");
+        assert!(
+            handles.contains(&good.as_str()),
+            "the good picture was lost"
+        );
         let results: Vec<_> = request
             .messages
             .iter()
             .flat_map(|m| &m.content)
             .filter_map(|block| match block {
-                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    if tool_use_id == "later" {
+                        assert!(!*is_error, "{content}");
+                    }
+                    Some(tool_use_id.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -951,16 +973,27 @@ fn check_filtered_picture_repair(private_results: bool) {
             )
         } else if !results.contains(&"later") {
             (
-                ContentBlock::tool_use("later", "view_image", json!({"path": "site/next.png"})),
+                ContentBlock::tool_use(
+                    "later",
+                    "view_image",
+                    json!({"path": "skills/orchard/next.png"}),
+                ),
                 StopReason::ToolUse,
             )
         } else {
             assert_eq!(handles.len(), 2, "the later good picture was lost");
-            (ContentBlock::text("Both good pictures arrived."), StopReason::EndTurn)
+            assert!(handles.contains(&later.as_str()), "the later pixels changed");
+            (
+                ContentBlock::text("Both good pictures arrived."),
+                StopReason::EndTurn,
+            )
         };
         Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
     }));
-    let turn = TurnRequest::new(SAM, "Keep the readable pictures and continue after approval.");
+    let turn = TurnRequest::new(
+        SAM,
+        "Keep the readable pictures and continue after approval.",
+    );
     w.clock.advance(10);
     let report = w.daemon.run_turn(&turn, &model).unwrap();
     let card = report.approval.unwrap();
@@ -970,7 +1003,10 @@ fn check_filtered_picture_repair(private_results: bool) {
         approved: true,
         actor_trust: Trust::Family,
     };
-    let report = w.daemon.decide_approval(&answer, None, turn.lane, &model).unwrap();
+    let report = w
+        .daemon
+        .decide_approval(&answer, None, turn.lane, &model)
+        .unwrap();
     assert_eq!(report.status, "completed");
     assert_eq!(report.text, "Both good pictures arrived.");
 }
