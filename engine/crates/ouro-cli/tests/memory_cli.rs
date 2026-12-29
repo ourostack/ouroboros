@@ -762,8 +762,10 @@ fn a_closed_asks_cli_keeps_agreement_historical() {
             serde_json::from_str::<Value>(&result.content).unwrap()
         };
         receive("first", "Order coffee only.", JUN_2026 * 1000);
-        let opened = track(json!({"action":"open","friend":"Sam","words":"Order coffee only.",
-            "state":"go","owners":["Sam"],"steps":["coffee","cups"],"covers":["coffee"]}));
+        let opened = track(
+            json!({"action":"open","friend":"Sam","words":"Order coffee only.",
+            "state":"go","owners":["Sam"],"steps":["coffee","cups"],"covers":["coffee"]}),
+        );
         let id = opened["id"].as_str().unwrap();
         let mut body = store.get_record("obligations", id).unwrap().unwrap().body;
         body["nextAction"] = json!("ask Sam");
@@ -774,8 +776,10 @@ fn a_closed_asks_cli_keeps_agreement_historical() {
         assert!(active.stdout.contains("\n  Next: ask Sam"), "{active:?}");
         assert!(!active.stdout.contains("Historical next:"), "{active:?}");
         receive("second", "Order coffee and cups.", JUN_2026 * 1000 + 1);
-        track(json!({"action":"decide","id":id,"state":"go","words":"Order coffee and cups.",
-            "covers":["coffee","cups"]}));
+        track(
+            json!({"action":"decide","id":id,"state":"go","words":"Order coffee and cups.",
+            "covers":["coffee","cups"]}),
+        );
         track(json!({"action":"step","id":id,"step":"coffee","note":"ordered coffee"}));
         if outcome == "kept" {
             track(json!({"action":"step","id":id,"step":"cups","note":"ordered cups"}));
@@ -803,10 +807,7 @@ fn a_closed_asks_cli_keeps_agreement_historical() {
         );
         if outcome == "kept" {
             assert!(closed.stdout.contains("Step done: cups"), "{closed:?}");
-            assert!(
-                !closed.stdout.contains("Step not completed:"),
-                "{closed:?}"
-            );
+            assert!(!closed.stdout.contains("Step not completed:"), "{closed:?}");
         } else {
             assert!(
                 closed.stdout.contains("Step not completed: cups"),

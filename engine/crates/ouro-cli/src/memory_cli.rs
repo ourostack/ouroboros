@@ -537,7 +537,11 @@ fn promise_lines(shown: &Value) -> Vec<String> {
         }),
     );
     say(
-        if closed_ask { "Historical next" } else { "Next" },
+        if closed_ask {
+            "Historical next"
+        } else {
+            "Next"
+        },
         text(&record["nextAction"]),
     );
     say(
