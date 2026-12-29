@@ -13,7 +13,7 @@
 
 use crate::hands::carry_on::{self, Asker, Looked};
 use crate::hands::tools::{CopiesSlot, others};
-use crate::heart::copies::{For, NO_FILES};
+use crate::heart::copies::{For, NO_ANSWER, NO_FILES};
 use crate::heart::launchd::{Runner, Service};
 use crate::heart::monitors::watch_look;
 use crate::installation::NO_KVM;
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -566,6 +567,8 @@ pub struct MessagesTools {
     pub copies: CopiesSlot,
     /// Hears the voice notes Messages has no words for.
     pub ear: Arc<dyn Transcriber>,
+    /// Whether this process runs the scheduler, which wakes a session whose read has finished.
+    pub wakes: Arc<AtomicBool>,
 }
 
 impl MessagesTools {
@@ -722,7 +725,21 @@ impl MessagesTools {
     /// Does what `call` asks, however long it takes.
     fn find(&self, call: &ToolCall, ctx: &ToolContext) -> Result<String, String> {
         let cancel = &CancelToken::new();
-        let why = match self.read_chat(&call.input) {
+        // An ask from here and another Mac's differ in what is made of the answer, never in what
+        // `imsg` reads.
+        let (tools, input) = (self.clone(), call.input.clone());
+        let read = carry_on::look(
+            &what_is_asked(&self.home, &input, "from imsg"),
+            Asker::Session(&random_hex(&OsRng, 8)),
+            (&*self.clock, Duration::MAX),
+            cancel,
+            move || tools.read_chat(&input),
+        );
+        let read = match read {
+            Looked::Done(read, _) => read,
+            Looked::Runs { .. } | Looked::Stopped => Err("the read was stopped".into()),
+        };
+        let why = match read {
             // For another Mac they stay as found: it brings them over, then lists them.
             Ok(found) if for_another(call, ctx) => return Ok(found),
             Ok(found) => return Ok(self.list_files(&found, cancel).unwrap_or(found)),
@@ -734,7 +751,7 @@ impl MessagesTools {
         };
         let from = &ctx.session_id;
         let mut input = call.input.clone();
-        let open = format!("{from} {}", what_is_asked(&self.home, &input, false));
+        let open = format!("{from} {}", what_is_asked(&self.home, &input, FOR_HERE));
         let question = question(&open);
         if input.is_object() {
             input[QUESTION] = json!(question);
@@ -842,15 +859,16 @@ impl ToolExecutor for MessagesTools {
             Some(question) if far => Asker::Far(question),
             _ => Asker::Session(&ctx.session_id),
         };
+        let whose = if far { "for another Mac" } else { FOR_HERE };
         let (tools, asks, by) = (self.clone(), call.clone(), ctx.clone());
         let looked = carry_on::look(
-            &what_is_asked(&self.home, &call.input, far),
+            &what_is_asked(&self.home, &call.input, whose),
             asker,
             (&*self.clock, if far { FAR_WAIT } else { FIRST_WAIT }),
             cancel,
             move || tools.find(&asks, &by),
         );
-        let (job, first, so_far) = match looked {
+        let (job, so_far) = match looked {
             Looked::Done(Ok(found), age) => return ToolOutcome::ok(aged(found, age)),
             Looked::Done(Err(why), age) => return ToolOutcome::error(aged(why, age)),
             Looked::Stopped => {
@@ -858,7 +876,7 @@ impl ToolExecutor for MessagesTools {
                     "Stopped waiting for the read. It goes on: asking again joins it.",
                 );
             }
-            Looked::Runs { job, first, so_far } => (job, first, so_far.as_secs()),
+            Looked::Runs { job, so_far } => (job, so_far.as_secs()),
         };
         if far {
             return ToolOutcome::error(format!(
@@ -870,9 +888,9 @@ impl ToolExecutor for MessagesTools {
             chat => format!("the chat {chat}"),
         };
         let now_ms = self.clock.now_ms();
-        let told = match first {
+        let told = match self.wakes.load(Ordering::SeqCst) {
             true => watch_look(&self.store, ctx, &job, &what, call, now_ms),
-            false => Ok(()),
+            false => Err("this chat runs outside the daemon, which does the waking".into()),
         };
         let then = match told {
             Ok(()) => "You'll be told when it has finished, so go on with something else, or end your turn. Asking again with the same input joins this read; it never starts a second.".into(),
@@ -919,10 +937,11 @@ fn question(open: &str) -> String {
     before.unwrap_or_else(|| random_hex(&OsRng, 8))
 }
 
-/// Whether `on`, or with no name every Mac, missed a call, by `there`, why none had an answer.
+/// Whether `on`, or with no name any Mac, missed a call, by `there`, why none had an answer.
 /// It may read on meanwhile.
 fn missed(there: &str, on: &str) -> bool {
-    !there.contains(&format!("{on} said: ")) && !there.contains(NO_FILES)
+    let silent = on.is_empty() && there.contains(NO_ANSWER);
+    (silent || !there.contains(&format!("{on} said: "))) && !there.contains(NO_FILES)
 }
 
 /// The Mac that says in `there`, why no Mac had an answer, that it still reads.
@@ -940,11 +959,23 @@ fn wanted_chat(input: &Value) -> String {
     }
 }
 
-/// What tells one read from another. A blank field is the same as none.
-fn what_is_asked(home: &Path, input: &Value, far: bool) -> String {
+/// Whose the answer is, when it is for this Mac's own agent.
+const FOR_HERE: &str = "for this Mac";
+
+/// What tells one read from another; `whose` answer it is, too. A blank field is the same as none.
+fn what_is_asked(home: &Path, input: &Value, whose: &str) -> String {
     let chat = wanted_chat(input).to_lowercase();
     let (files, before) = (text(input, "files"), text(input, "before"));
-    json!(["read_chat", home, far, chat, input["limit"], files, before]).to_string()
+    json!([
+        "read_chat",
+        home,
+        whose,
+        chat,
+        input["limit"],
+        files,
+        before
+    ])
+    .to_string()
 }
 
 /// Whether this Mac has a reader for its person's Messages.
@@ -1051,6 +1082,7 @@ fn start(run: Runner<'_>, home: &Path) -> Result<(), String> {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ouro_arc::KIND_SCHEDULED_TASKS;
     use std::io::{BufRead, BufReader, Write};
 
     struct At(&'static str);
@@ -1148,6 +1180,7 @@ mod tests {
                 clock,
                 copies,
                 ear,
+                wakes: Arc::new(true.into()),
             }
         }
 
@@ -1267,6 +1300,9 @@ mod tests {
         for on in ["mini", ""] {
             assert!(!missed("mini said: no such chat", on));
         }
+        let one = "mini didn't answer; studio said: no such chat";
+        assert!(missed(one, ""), "mini may still read");
+        assert!(!missed(one, "studio"));
         let files = format!("mini couldn't be asked ({NO_FILES}: too slow)");
         assert!(!missed(&files, "mini"), "asking again would never end");
     }
@@ -1314,6 +1350,55 @@ mod tests {
         // An answer that was had isn't given again: the next read looks afresh.
         answer("a");
         assert_eq!(mac.methods().len(), 4);
+    }
+
+    #[test]
+    fn an_ask_from_here_and_one_from_another_mac_share_one_read() {
+        let mac = busy_mac();
+        let mut tools = mac.tools();
+        tools.clock = Arc::new(Fast(0.into()));
+        let here = || said_by(&tools, "a", json!({"chat": "Ski trip"}), Trust::Family);
+        let far = || {
+            let input = json!({"chat": "Ski trip", (QUESTION): "one"});
+            said_to(&tools, "b", input, Trust::Family, Some("call-1".into()))
+        };
+        let held = mac.held.lock().unwrap();
+        assert!(here().unwrap().starts_with("Still reading"));
+        assert!(far().unwrap_err().starts_with(STILL_READING));
+        drop(held);
+        let mut tries = (0..100).map(|_| here().unwrap());
+        let said = tries.find(|said| !said.starts_with("Still")).unwrap();
+        assert!(said.contains("see you there"), "{said}");
+        let said = (0..100).find_map(|_| far().ok()).unwrap();
+        assert!(said.contains("see you there"), "{said}");
+        assert_eq!(mac.methods(), ["chats.list", "messages.history"]);
+    }
+
+    #[test]
+    fn a_wake_is_promised_only_while_a_watch_that_will_give_it_is_kept() {
+        let mac = busy_mac();
+        let mut tools = mac.tools();
+        tools.clock = Arc::new(Fast(0.into()));
+        let ask = || {
+            let said = said_by(&tools, "a", json!({"chat": "Ski trip"}), Trust::Family);
+            said.unwrap()
+        };
+        let tasks = || tools.store.list(KIND_SCHEDULED_TASKS).unwrap();
+        let _held = mac.held.lock().unwrap();
+        // A process without the scheduler can't wake it, and the daemon knows nothing of its read.
+        tools.wakes.store(false, Ordering::SeqCst);
+        assert!(ask().contains("You won't be told"));
+        assert!(tasks().is_empty());
+        tools.wakes.store(true, Ordering::SeqCst);
+        assert!(ask().contains("You'll be told"));
+        let mut watch = tasks().pop().unwrap();
+        watch.body["status"] = json!("cancelled");
+        let store = &tools.store;
+        store
+            .put_record(KIND_SCHEDULED_TASKS, &watch.id, &watch.body)
+            .unwrap();
+        assert!(ask().contains("You'll be told"));
+        assert_eq!(tasks().len(), 2, "the cancelled one tells nobody");
     }
 
     #[test]

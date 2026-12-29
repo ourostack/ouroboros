@@ -2870,6 +2870,8 @@ pub struct BaseToolsSpec<'a> {
     pub copies: CopiesSlot,
     /// Whose Messages `read_chat` reads here; `None` leaves the tool out.
     pub messages_home: Option<PathBuf>,
+    /// Whether this process runs the scheduler, so a session can be woken from here.
+    pub wakes: Arc<std::sync::atomic::AtomicBool>,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -3095,6 +3097,7 @@ pub fn build_base_tools_with_credentials(
             kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,
             ear: Arc::new(voice_note_transcriber(&spec.bundle_root.join("state"))),
+            wakes: spec.wakes,
         }));
     }
     members.extend(spec.extra);
