@@ -34,10 +34,10 @@ const SAME = new Set(V2_COMMANDS.filter((command) => command.v2 === "agent").map
 
 const WORD = /(?:'[^']*'|\\.|[^\s'\\])+/g
 
-function asOuro(typed: string, agent: string): string | null {
+function asOuro(typed: string, agent: string, usageExample = false): string | null {
   const words: string[] = typed.match(WORD) ?? []
   // `ouro` puts other things in its JSON, so a line that says what to look for there would be wrong.
-  if (words.includes("--json")) return null
+  if (words.includes("--json") && !(usageExample && ["cancel", "senses"].includes(words[0] ?? ""))) return null
   let named = shellArg(agent)
   for (const flag of ["--agent", "--bundle"]) {
     const at = words.indexOf(flag)
@@ -49,6 +49,7 @@ function asOuro(typed: string, agent: string): string | null {
   }
   const two = words.slice(0, 2).join(" ")
   const name = SAME.has(two) ? two : words[0] ?? ""
+  if (usageExample && name === "cancel" && typed === "cancel --agent me --session cli --json") named = shellArg(agent)
   const rest = words.slice(name.split(" ").length).join(" ")
   if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`
   return RENAMED[name]?.(rest, named) ?? null
@@ -64,6 +65,19 @@ export function sayOuro(text: string, agent: string): string {
     return `${before}${instead}${after}`
   }
   const said = text
+    .replace(/(Fix: (?:run|use) `)ouro-v2 ((?:cancel|senses) [^`\n]+)(`)/g, (whole, before: string, typed: string, after: string) => {
+      const instead = asOuro(typed, agent, true)
+      if (instead === null) return whole
+      changed += 1
+      return `${before}${instead}${after}`
+    })
+    .replace(/(?:pipe the credential into|store the credential with) `(ouro-v2 auth [^`\n]+)`/g, (whole, command: string) => {
+      if (!/(?:^| )--provider github-copilot(?: |$)/.test(command) || !/(?:^| )--credential-stdin(?: |$)/.test(command)) return whole
+      const instead = asOuro(command.slice("ouro-v2 ".length).replace(/(?:^| )--credential-stdin(?= |$)/, ""), agent)
+      if (instead === null) return whole
+      changed += 1
+      return `sign in with \`${instead}\``
+    })
     // "`…` there" and "`…` on attic" are for another machine, which may be a container without `ouro`.
     .replace(/(`)ouro-v2 ([^`\n]+)(`)(?! (?:there|on)\b)/g, swap)
     .replace(/(: )ouro-v2 ([^`\n]+?)(\.?)$/gm, swap)

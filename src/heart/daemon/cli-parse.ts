@@ -1042,11 +1042,12 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--provider") {
         const value = rest[i + 1]
-        if (!isAgentProvider(value)) throw new Error(`Usage\n${usage()}`)
+        if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot.`)
         provider = value
         i += 1
         continue
       }
+      throw new Error(`Unknown argument \`${rest[i]}\`. Use \`ouro auth verify --help\` to see what can be typed.`)
     }
     /* v8 ignore stop */
     return {
@@ -1062,7 +1063,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
   for (let i = 0; i < rest.length; i += 1) {
     if (rest[i] === "--provider") {
       const value = rest[i + 1]
-      if (!isAgentProvider(value)) throw new Error(`Usage\n${usage()}`)
+      if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot.`)
       provider = value
       i += 1
       continue
@@ -1077,6 +1078,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
       i += 1
       continue
     }
+    throw new Error(`Unknown argument \`${rest[i]}\`. Use \`ouro auth --help\` to see what can be typed, or \`ouro auth verify\` to check a sign-in.`)
   }
   if (baseUrl && provider !== "anthropic") throw new Error("--base-url is only for --provider anthropic (API-key mode).")
   if (apiKeyFile && !provider) throw new Error("--api-key-file needs --provider, which says whose key it is.")
