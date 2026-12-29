@@ -862,6 +862,10 @@ fn lamps() -> Lamps {
             json!({"item": "lamp"}),
         ))
     };
+    let orders_a_chair = || {
+        let chair = json!({"item": "chair"});
+        Ok(call("buy", "mcp__shop__place_order", chair))
+    };
     let does = replies(move |prompt, request| {
         if prompt.contains("Only look") && !prompt.contains("word 1)") {
             return Ok(say("There is a lamp."));
@@ -876,6 +880,9 @@ fn lamps() -> Lamps {
         let results = from_shop(request);
         let another = prompt.contains("whatever came before")
             && !results.iter().any(|r| r.starts_with("ordered"));
+        if prompt.contains("a chair") && (results.is_empty() || another) {
+            return orders_a_chair();
+        }
         if results.is_empty() || another {
             return orders();
         }
@@ -1115,4 +1122,16 @@ fn an_order_nobody_can_be_told_of_is_shown_to_each_job_that_buys_nothing() {
     assert_eq!(lamps.order("Order a lamp for nobody"), "ordered #1");
     lamps.next_is_shown_it("Order the lamp for nobody");
     lamps.next_is_shown_it("Order that lamp for nobody");
+}
+
+#[test]
+fn another_thing_ordered_since_does_not_hide_an_order_nobody_was_told_of() {
+    let lamps = lamps();
+    assert_eq!(lamps.order("Order a lamp for nobody"), "ordered #1");
+    let shown = lamps.order("Order a chair for nobody, whatever came before");
+    assert!(shown.contains("order #1"), "{shown}");
+    lamps.placed(2);
+    let shown = lamps.order("Order the lamp for nobody");
+    assert!(shown.contains("order #1"), "{shown}");
+    lamps.placed(2);
 }
