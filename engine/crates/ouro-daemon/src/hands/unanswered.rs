@@ -7,8 +7,8 @@
 //! process: a call whose lock nobody holds is one nobody is waiting on any more. One that is
 //! answered after another conversation was shown it stays until that conversation knows, and any
 //! answered one stays until its turn completes: a turn that fails or is cut off by a restart is
-//! followed by one that may not have the answer. What a job that a chat handed off ordered stays
-//! until that chat has heard how a job that knew of it ended.
+//! followed by one that may not have the answer. What a job that a chat handed off ordered is
+//! shown to every turn and job that read the chat before it heard how a job that knew of it ended.
 
 use crate::heart::hand_off::{job_in, of_wake};
 use ouro_core::exec::{Answering, Ending, within};
@@ -188,6 +188,19 @@ struct Learned {
     at_ms: u64,
 }
 
+/// When a chat was told of a call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ToldChat {
+    chat: String,
+    at_ms: u64,
+}
+
+/// How long a call that its chat was told of is kept for work that read the chat before that, as a
+/// job that waits for an approval or is told to go on much later. The agent that wrote this chose a
+/// month on 2026-12-29, as a guess at the longest such wait: nobody has measured it. Longer costs a
+/// small file for each order.
+const KEPT_FOR_OLD_WORK_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
 /// Who a call is shown to.
 #[derive(Clone, Copy)]
 pub(super) struct Reader<'a> {
@@ -248,6 +261,9 @@ pub(super) struct Unanswered {
     /// The jobs that ended a turn knowing it was answered, for the chat that handed them off.
     #[serde(default)]
     learned: Vec<Learned>,
+    /// The chats that heard of it that way.
+    #[serde(default)]
+    told: Vec<ToldChat>,
     /// The turn that got its answer, until that turn completes.
     #[serde(default)]
     heard: Option<Shown>,
@@ -295,7 +311,9 @@ impl Unanswered {
                 m.asker().is_none()
                     || self.asked_in.iter().all(|key| m.is_on(key)) && m.askers().iter().all(theirs)
             }),
-            asker => asker != message.and_then(|m| m.asker()),
+            Some(asker) => message.and_then(|m| m.asker()) != Some(asker),
+            // Nobody is named where only one person writes, but a reminder's job may not know that.
+            None => (message.and_then(|m| m.asker())).is_some_and(|who| !who.is_empty()),
         };
         // Whoever a scheduled task runs for, that stays the same, also in a job's wake.
         let work = |session| job_in(session).map(|id| of_wake(id).unwrap_or(id));
@@ -336,6 +354,13 @@ impl Unanswered {
         message.is_some_and(|m| m.goes_on())
             && self.known.iter().any(|known| known == chat)
             && (session == chat || !self.saw.iter().any(|s| s == session))
+    }
+
+    /// The conversation of a turn in `session` on `message` was told of it before that turn read it.
+    fn is_old_news_to(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        let chat = home(session, message.map(Arc::as_ref));
+        let knows_ms = message.map_or(0, |m| m.knows_ms());
+        (self.told.iter()).any(|told| told.chat == chat && told.at_ms < knows_ms)
     }
 
     /// Another session of the conversation that a turn in `session` on `message` is part of sent it,
@@ -412,6 +437,7 @@ impl Unanswered {
     fn forget_shown(&mut self) -> Had {
         self.known.clear();
         self.learned.clear();
+        self.told.clear();
         Had {
             shown: std::mem::take(&mut self.shown),
             noticed: std::mem::take(&mut self.noticed),
@@ -771,52 +797,58 @@ impl Book {
         }
     }
 
-    /// Lets go of the answered calls that the conversation `chat` was told of: `told` says when it
-    /// heard how a job that knew of the call since a time ended, and is told whether that is the
-    /// job that made it. While another job of the chat
-    /// `may_have_missed` that, the call stays for it, and `turn`, a session of the chat and until
-    /// when that knows what the chat was told, isn't shown it.
-    pub fn chat_has_heard(
-        &self,
-        chat: &str,
-        (session, knows_ms): (&str, u64),
-        told: impl Fn(&str, u64, bool) -> Option<u64>,
-        may_have_missed: impl Fn(u64) -> bool,
-    ) {
+    /// Notes which answered calls the conversation `chat` was told of: `told` says when it heard how
+    /// a job that knew of the call since a time ended. Turns and jobs that read the chat after that
+    /// aren't shown it.
+    pub fn chat_has_heard(&self, chat: &str, told: impl Fn(&str, u64) -> Option<u64>) {
         if !self.dir.is_dir() {
             return;
         }
         let _turn = self.turn();
         self.forget_heard();
-        for mut call in self.every().filter(Unanswered::answered) {
+        let calls: Vec<_> = self.every().collect();
+        for call in calls.iter().filter(|call| call.answered()) {
             let its = call.heard_in() == Some(chat);
             if !its && !call.saw.iter().any(|s| s == chat) {
                 continue;
             }
-            let made_by = job_in(top(&call.sent_in));
-            let told = (call.learned.iter())
-                .filter_map(|l| told(&l.job, l.at_ms, made_by == Some(&l.job)));
-            let Some(told_ms) = told.max() else {
-                continue;
-            };
-            if may_have_missed(told_ms) {
-                if knows_ms > told_ms {
-                    add(&mut call.known, top(session));
-                    let _ = write(&call);
+            let mut call = call.clone();
+            if let Some(told) = call.told.iter().find(|t| t.chat == chat) {
+                let ago = SystemClock.now_ms().saturating_sub(told.at_ms);
+                if ago > KEPT_FOR_OLD_WORK_MS {
+                    call.saw.retain(|s| s != chat);
+                    if its {
+                        call.unhear();
+                    }
+                    self.keep_answered(&call);
                 }
                 continue;
             }
-            call.saw.retain(|s| s != chat);
-            if its {
-                call.unhear();
+            // Whoever knew of it and placed another meant both, and that one is still shown.
+            let followed = |l: &&Learned| {
+                let by = |c: &Unanswered| job_in(top(&c.sent_in)) == Some(l.job.as_str());
+                let later = |c: &Unanswered| c.first_sent_ms >= call.first_sent_ms;
+                let another = |c: &Unanswered| c.server == call.server && c.tool == call.tool;
+                !by(&call) && calls.iter().any(|c| by(c) && later(c) && another(c))
+            };
+            let heard = call.learned.iter().filter_map(|l| told(&l.job, l.at_ms));
+            let passed_on = call.learned.iter().filter(followed).map(|l| l.at_ms);
+            if let Some(at_ms) = heard.chain(passed_on).min() {
+                call.told.push(ToldChat {
+                    chat: chat.into(),
+                    at_ms,
+                });
+                let _ = write(&call);
             }
-            self.keep_answered(&call);
         }
     }
 
     /// Whether whoever `to` is should know of `call`: it is open, or was answered without them
     /// learning of it.
     fn concerns(&self, call: &Unanswered, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        if call.answered() && call.is_old_news_to(session, message) {
+            return false;
+        }
         !call.answered()
             || (!call.is_known_to(session, message)
                 && !self.got(call, session, message)
@@ -1089,6 +1121,7 @@ impl Book {
             saw: vec![new.session.into()],
             known: Vec::new(),
             learned: Vec::new(),
+            told: Vec::new(),
             heard: None,
             with: Vec::new(),
             heard_for: String::new(),

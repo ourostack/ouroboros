@@ -1061,19 +1061,22 @@ fn a_job_from_a_turn_that_began_before_the_chat_was_told_is_shown_the_order() {
             return Ok(say("On it."));
         }
         read.send(()).unwrap();
-        goes_on.lock().unwrap().recv().unwrap();
+        let _ = goes_on.lock().unwrap().recv();
         let mut next = input.clone();
         next["job"] = json!("Order that lamp");
         Ok(call("off", "hand_off", next))
     });
     std::thread::scope(|threads| {
+        // Dropped when this fails, which lets the turn end.
+        let lets_go = go_on;
         let turn = threads.spawn(|| {
             let mut req = TurnRequest::new("cli", "Order that lamp if it isn't yet.");
             req.trust = Trust::Family;
             let chat = Arc::clone(&chat) as Arc<dyn ModelExecutor>;
             lamps.w.daemon.run_turn_arc(&req, chat).unwrap();
         });
-        has_read.recv().unwrap();
+        let wait = std::time::Duration::from_secs(60);
+        has_read.recv_timeout(wait).unwrap();
         lamps.silent.store(false, Ordering::SeqCst);
         lamps.settle();
         assert_eq!(lamps.w.sent().len(), 1);
@@ -1083,11 +1086,33 @@ fn a_job_from_a_turn_that_began_before_the_chat_was_told_is_shown_the_order() {
         side.beside_in = Some("cli".into());
         let thanks = ScriptedModel::new(|_, _| Ok(say("Any time.")));
         lamps.w.daemon.run_turn_arc(&side, thanks).unwrap();
-        go_on.send(()).unwrap();
+        lets_go.send(()).unwrap();
         turn.join().unwrap();
     });
     lamps.settle();
     let shown = lamps.told("The job: Order that lamp");
     assert!(shown.contains("order #1"), "{shown}");
     lamps.placed(1);
+}
+
+#[test]
+fn an_older_job_that_goes_on_is_shown_what_the_chat_was_told_of_since() {
+    let lamps = lamps();
+    let older = lamps.hand_off("Only look for a lamp");
+    assert_eq!(lamps.order("Order a lamp"), "ordered #1");
+    // Told of it, the chat has other turns first.
+    lamps.hand_off("Only look at the shop");
+    lamps.w.say(&older, "Order it");
+    lamps.settle();
+    let shown = lamps.told("word 1)");
+    assert!(shown.contains("order #1"), "{shown}");
+    lamps.placed(1);
+}
+
+#[test]
+fn an_order_nobody_can_be_told_of_is_shown_to_each_job_that_buys_nothing() {
+    let lamps = lamps();
+    assert_eq!(lamps.order("Order a lamp for nobody"), "ordered #1");
+    lamps.next_is_shown_it("Order the lamp for nobody");
+    lamps.next_is_shown_it("Order that lamp for nobody");
 }

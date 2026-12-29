@@ -49,8 +49,8 @@ pub(crate) struct HandOff {
     /// Whose message it was handed off for. `None` when that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked: Option<Asked>,
-    /// When the turn that handed it off began. What the chat was told after that, the job may not
-    /// know.
+    /// When the turn that handed it off read the chat. What the chat was told after that, the job
+    /// may not know.
     since_ms: u64,
     /// How it ended last says what it did: it finished.
     finished: bool,
@@ -272,20 +272,16 @@ pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
 }
 
 /// `message`, answered in `session`, as the turn there acts on it: a job for the chat that handed it
-/// off, as does the wake that tells of one. Also since when that job may have missed what its chat
-/// was told.
-pub(crate) fn acting(arc: &ArcStore, session: &str, message: Answering) -> (Answering, u64) {
+/// off, as does the wake that tells of one. Both may have missed what that chat was told since.
+pub(crate) fn acting(arc: &ArcStore, session: &str, message: Answering) -> Answering {
     let Some(id) = job_in(session) else {
-        return (message, u64::MAX);
+        return message;
     };
-    if let Some(job) = of(arc, id) {
-        return (job.acting(message).for_job(id), job.since_ms);
-    }
-    match of_wake(id).and_then(|id| of(arc, id)) {
-        // What it orders itself, the chat hears of only if it gets through.
-        Some(job) => (job.acting(message).for_job(id), job.since_ms),
+    // What a wake orders itself, the chat hears of only if it gets through.
+    match of(arc, of_wake(id).unwrap_or(id)) {
+        Some(job) => job.acting(message).for_job(id).knowing(job.since_ms),
         // Whose reminder it is isn't known.
-        None => (message.sent_by(Some(String::new())), 0),
+        None => message.sent_by(Some(String::new())),
     }
 }
 
@@ -296,9 +292,8 @@ pub(crate) fn of_wake(id: &str) -> Option<&str> {
 }
 
 /// When the chat that handed job `id` off was told that it finished, if that was after `since_ms`.
-/// For a wake, when it got through. Where there is no chat to tell, what a job did itself, its
-/// `own`, is never told, and what it was shown counts as known once its wake ran.
-pub(crate) fn told(arc: &ArcStore, id: &str, since_ms: u64, own: bool) -> Option<u64> {
+/// For a wake, when it got through.
+pub(crate) fn told(arc: &ArcStore, id: &str, since_ms: u64) -> Option<u64> {
     let at_ms = match of(arc, id) {
         Some(job) if !job.finished => None,
         Some(job) => {
@@ -308,22 +303,23 @@ pub(crate) fn told(arc: &ArcStore, id: &str, since_ms: u64, own: bool) -> Option
                 None => job,
             };
             match &teller.told_by {
-                Some(wake) => got_through(arc, wake, teller.told_ms, own),
+                Some(wake) => got_through(arc, wake, teller.told_ms),
                 None => Some(teller.told_ms),
             }
         }
-        None => got_through(arc, id, 0, own),
+        None => got_through(arc, id, 0),
     }?;
     (at_ms > 0 && at_ms >= since_ms).then_some(at_ms)
 }
 
 /// When `wake` reached its chat. One long gone, made at `made_ms`, counts as having done so.
-fn got_through(arc: &ArcStore, wake: &str, made_ms: u64, own: bool) -> Option<u64> {
+fn got_through(arc: &ArcStore, wake: &str, made_ms: u64) -> Option<u64> {
     let Some(task) = arc.get_scheduled_task(wake).ok()? else {
         return Some(made_ms);
     };
     let task = task.body;
-    if task.status != "completed" || (own && task.target_sense.is_none()) {
+    // Without a chat to answer in, it tells nobody.
+    if task.status != "completed" || task.target_sense.is_none() {
         return None;
     }
     let receipt = arc.latest_habit_receipt(wake).ok().flatten();
@@ -331,70 +327,21 @@ fn got_through(arc: &ArcStore, wake: &str, made_ms: u64, own: bool) -> Option<u6
     ended.or(task.last_run_ms)
 }
 
-/// Whether something at work may have missed what `chat` was told at `told_ms`: a job it handed
-/// off, the wake of one, or any turn, whose chat isn't known here.
-pub(crate) fn may_have_missed(arc: &ArcStore, chat: &str, told_ms: u64) -> bool {
-    let began_before = |(db, since_ms): &(PathBuf, u64)| db == arc.path() && *since_ms <= told_ms;
-    if readings().iter().any(began_before) {
-        return true;
-    }
-    let at_work = |job: &HandOff| {
-        let wake = job.told_by.as_deref();
-        let wake = wake.and_then(|id| arc.get_scheduled_task(id).ok()?);
-        !job.done || wake.is_some_and(|w| matches!(&*w.body.status, "active" | "running"))
-    };
-    let mut jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
-    jobs.any(|rec| {
-        let job: HandOff = serde_json::from_value(rec.body).unwrap_or_default();
-        job.since_ms <= told_ms && job.chat() == chat && at_work(&job)
-    })
-}
-
-/// The turns that go by a history read earlier, each with its bundle's database and when it read
-/// that.
-fn readings() -> MutexGuard<'static, Vec<(PathBuf, u64)>> {
-    static READINGS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
-    READINGS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A turn that goes by the history it read at the start, until it is dropped.
-pub(crate) struct Reading((PathBuf, u64));
-
-impl Reading {
-    /// To call before the history is read.
-    pub(crate) fn begin(arc: &ArcStore, now_ms: u64) -> Self {
-        let reading = (arc.path().to_path_buf(), now_ms);
-        readings().push(reading.clone());
-        Self(reading)
-    }
-}
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        let mut readings = readings();
-        if let Some(at) = readings.iter().position(|r| *r == self.0) {
-            readings.swap_remove(at);
-        }
-    }
-}
-
 /// `hand_off` from a turn that would give a habit it makes `origin` and answers what was `asked`.
 /// The jobs keep both.
 struct HandingOff {
     origin: Option<HabitOrigin>,
     asked: Option<Asked>,
-    /// When the turn began.
-    since_ms: u64,
+    /// Until when the turn knows what its chat was told.
+    since_ms: Option<u64>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
 
-/// `tools`, with a job handed off through them keeping `origin` and whose `message` it is for. The
-/// turn knows what its chat was told until `since_ms`.
+/// `tools`, with a job handed off through them keeping `origin` and whose `message` it is for.
 pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
     message: Option<&Answering>,
-    since_ms: u64,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
@@ -409,7 +356,7 @@ pub(crate) fn asked_by(
     let handing = HandingOff {
         origin,
         asked,
-        since_ms,
+        since_ms: message.map(Answering::knows_ms),
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
@@ -432,7 +379,7 @@ impl ToolExecutor for HandingOff {
             let _ = update(&self.store, id, |job, _| {
                 job.origin.clone_from(&self.origin);
                 job.asked.clone_from(&self.asked);
-                job.since_ms = self.since_ms;
+                job.since_ms = self.since_ms.unwrap_or(job.since_ms);
                 Ok(())
             });
         }
@@ -1272,21 +1219,21 @@ mod tests {
             let wake = format!("wake-{id}-1");
             keep_wake(&arc, &wake, status, sense);
             keep(&arc, &id, &job(true, &wake));
-            assert_eq!(told(&arc, &id, 0, true), at, "{id}");
+            assert_eq!(told(&arc, &id, 0), at, "{id}");
             // What the wake did itself, the chat knows then too.
-            assert_eq!(told(&arc, &wake, 0, true), at, "{wake}");
+            assert_eq!(told(&arc, &wake, 0), at, "{wake}");
         }
         let id = "handoff-completed-true";
-        assert_eq!(told(&arc, id, 50, true), Some(50));
-        assert_eq!(told(&arc, id, 51, true), None, "it learned of it later");
+        assert_eq!(told(&arc, id, 50), Some(50));
+        assert_eq!(told(&arc, id, 51), None, "it learned of it later");
         keep(
             &arc,
             "handoff-other",
             &job(false, "wake-handoff-completed-true-1"),
         );
-        assert_eq!(told(&arc, "handoff-other", 0, true), None, "it failed");
+        assert_eq!(told(&arc, "handoff-other", 0), None, "it failed");
         keep(&arc, "handoff-old", &job(true, "wake-long-gone"));
-        assert_eq!(told(&arc, "handoff-old", 0, true), Some(40));
+        assert_eq!(told(&arc, "handoff-old", 0), Some(40));
         // Its news came with another try's.
         let with = HandOff {
             finished: true,
@@ -1294,52 +1241,20 @@ mod tests {
             ..HandOff::default()
         };
         keep(&arc, "handoff-with", &with);
-        assert_eq!(told(&arc, "handoff-with", 0, true), Some(50));
+        assert_eq!(told(&arc, "handoff-with", 0), Some(50));
         let with = HandOff {
             told_with: Some((id.into(), 1)),
             ..with
         };
         keep(&arc, "handoff-with", &with);
-        assert_eq!(told(&arc, "handoff-with", 0, true), None, "other news");
-        // Where nobody can be told, what it was shown still counts as known.
-        assert_eq!(told(&arc, "handoff-completed-false", 0, false), Some(50));
+        assert_eq!(told(&arc, "handoff-with", 0), None, "other news");
         // Handed to a busy chat at 60, and sent there at 90.
         let wake = format!("wake-{id}-1");
         let mut receipt =
             HabitReceipt::new("r", &wake, "scheduled_task", 60, "completed", 0, "", false);
         receipt.settled_ms = Some(90);
         arc.record_habit_receipt(&receipt).unwrap();
-        assert_eq!(told(&arc, id, 0, true), Some(90));
-    }
-
-    #[test]
-    fn work_that_began_before_the_chat_was_told_may_have_missed_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let arc = ArcStore::open_bundle(dir.path()).unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let other = ArcStore::open_bundle(other.path()).unwrap();
-        let turn = Reading::begin(&arc, 10);
-        assert!(may_have_missed(&arc, "teams:c", 10));
-        assert!(!may_have_missed(&arc, "teams:c", 9), "it began later");
-        assert!(!may_have_missed(&other, "teams:c", 10), "another agent's");
-        drop(turn);
-        assert!(!may_have_missed(&arc, "teams:c", 10));
-        let mut job = HandOff {
-            asker: "teams:c".into(),
-            since_ms: 10,
-            ..HandOff::default()
-        };
-        keep(&arc, "handoff-1", &job);
-        assert!(may_have_missed(&arc, "teams:c", 10));
-        assert!(!may_have_missed(&arc, "teams:c", 9));
-        assert!(!may_have_missed(&arc, "teams:other", 10));
-        // Over, but its wake has yet to run.
-        (job.done, job.told_by) = (true, Some("wake-handoff-1-1".into()));
-        keep(&arc, "handoff-1", &job);
-        for (status, missed) in [("active", true), ("running", true), ("completed", false)] {
-            keep_wake(&arc, "wake-handoff-1-1", status, Some("teams"));
-            assert_eq!(may_have_missed(&arc, "teams:c", 10), missed, "{status}");
-        }
+        assert_eq!(told(&arc, id, 0), Some(90));
     }
 
     #[test]
@@ -1366,17 +1281,17 @@ mod tests {
             ("handoff-1-ab", Some("teams:group"), "nora", true, 7),
             ("wake-handoff-1-ab-3", Some("teams:group"), "nora", true, 7),
             ("handoff-2-cd", Some("teams:group"), "", true, 0),
-            ("water-the-plants", None, "", false, 0),
+            ("water-the-plants", None, "", false, 5),
         ] {
-            let message = Answering::new("m").sent_by(Some("kit".into()));
-            let (message, since_ms) = acting(&arc, &format!("scheduled:{session}"), message);
+            let message = Answering::new("m").sent_by(Some("kit".into())).knowing(5);
+            let message = acting(&arc, &format!("scheduled:{session}"), message);
             assert_eq!(message.chat(), chat, "{session}");
             assert_eq!(message.asker(), Some(by), "{session}");
             assert_eq!(message.job(), job.then_some(session), "{session}");
-            assert_eq!(since_ms, since, "{session}");
+            assert_eq!(message.knows_ms(), since, "{session}");
         }
         let message = Answering::new("m").sent_by(Some("kit".into()));
-        let (message, since_ms) = acting(&arc, "teams:group", message);
-        assert_eq!((message.asker(), since_ms), (Some("kit"), u64::MAX));
+        let message = acting(&arc, "teams:group", message.knowing(5));
+        assert_eq!((message.asker(), message.knows_ms()), (Some("kit"), 5));
     }
 }
