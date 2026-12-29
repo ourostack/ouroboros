@@ -669,7 +669,11 @@ fn a_sent_message_says_what_is_known_since() {
 fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    write(&root, "friends/_rhythms/friend-owner.json", r#"{"timeZone":"Etc/UTC"}"#);
+    write(
+        &root,
+        "friends/_rhythms/friend-owner.json",
+        r#"{"timeZone":"Etc/UTC"}"#,
+    );
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()

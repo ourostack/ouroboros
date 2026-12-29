@@ -7,9 +7,7 @@ use crate::heart::obligations::{PROMISE_KINDS, deadline, unkept};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
 use crate::senses::peers;
-use ouro_arc::{
-    ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
-};
+use ouro_arc::{ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open};
 use ouro_core::ModelExecutor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
@@ -241,7 +239,13 @@ fn read_body(
                 && let Some(deadline) = deadline(&r.body, &calendar)
                 && deadline.at_ms <= now.saturating_add(DUE_IMMINENT_MS)
             {
-                due.push((deadline.at_ms, kind, r.id, unkept(arc, root, &r.body), deadline.day));
+                due.push((
+                    deadline.at_ms,
+                    kind,
+                    r.id,
+                    unkept(arc, root, &r.body),
+                    deadline.day,
+                ));
             }
         }
     }
@@ -563,10 +567,18 @@ mod tests {
             Arc::new(ouro_core::redact::SecretRedactor::new()),
         );
         let result = tools.execute(
-            &ToolCall { id: "deadline-test".into(), name: name.into(), input },
+            &ToolCall {
+                id: "deadline-test".into(),
+                name: name.into(),
+                input,
+            },
             &ToolContext {
-                bundle_id: "synthetic".into(), session_id: "cli:deadline".into(),
-                trust: Trust::Family, approved: false, subagent_depth: 0, action_key: None,
+                bundle_id: "synthetic".into(),
+                session_id: "cli:deadline".into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
             },
         );
         assert!(!result.is_error, "{}", result.content);
@@ -575,8 +587,8 @@ mod tests {
 
     #[test]
     fn promised_days_agree_after_reload_until_the_next_local_midnight() {
-        use ouro_arc::{Calendar, KIND_OBLIGATIONS};
         use crate::proprioception::steering::Steering;
+        use ouro_arc::{Calendar, KIND_OBLIGATIONS};
 
         let hour = 3_600_000;
         for (zone, day, hours, cutoff_utc) in [
@@ -602,11 +614,15 @@ mod tests {
                     input["time_zone"] = zone.into();
                 }
                 let opened = memory_tool(root, &arc, start - 6 * hour, "track_promise", input);
+                println!("Opening confirmation {zone} {day}: {opened}");
                 assert_eq!(opened["due"], day);
                 assert_eq!(opened["due_day"], day);
                 assert_eq!(opened["due_at_ms"], cutoff);
-                let label = if explicit { format!("by the end of {day} ({zone})") }
-                    else { format!("by the end of {day}") };
+                let label = if explicit {
+                    format!("by the end of {day} ({zone})")
+                } else {
+                    format!("by the end of {day}")
+                };
                 assert_eq!(opened["due_local"], label);
                 ids.push(opened["id"].as_str().unwrap().to_string());
             }
@@ -615,14 +631,23 @@ mod tests {
                 ("dated-ask", "asked", day.to_string()),
                 ("midnight-instant", "pending", format!("{day}T00:00:00Z")),
             ] {
-                arc.put_record(KIND_OBLIGATIONS, id, &json!({
-                    "content":"synthetic plan", "words":"send the synthetic plan",
-                    "status":status, "dueAt":due, "origin":{"friendId":"friend-robin"}
-                })).unwrap();
+                arc.put_record(
+                    KIND_OBLIGATIONS,
+                    id,
+                    &json!({
+                        "content":"synthetic plan", "words":"send the synthetic plan",
+                        "status":status, "dueAt":due, "origin":{"friendId":"friend-robin"}
+                    }),
+                )
+                .unwrap();
             }
             ids.push("stored-day".into());
-            let original: Vec<_> = arc.list(KIND_OBLIGATIONS).unwrap()
-                .into_iter().map(|r| (r.id, r.body)).collect();
+            let original: Vec<_> = arc
+                .list(KIND_OBLIGATIONS)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.body))
+                .collect();
             drop(arc);
             let mut times = vec![start - 6 * hour];
             times.extend((0..hours).map(|h| start + h * hour));
@@ -631,9 +656,14 @@ mod tests {
                 let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
                 let steering = Steering::new(Default::default(), Default::default());
                 let view = View {
-                    arc: &arc, bundle_root: root, steering: &steering,
-                    session:"cli:deadline", friend_id:Some("friend-robin"),
-                    whole:true, copies:None, hours:3,
+                    arc: &arc,
+                    bundle_root: root,
+                    steering: &steering,
+                    session: "cli:deadline",
+                    friend_id: Some("friend-robin"),
+                    whole: true,
+                    copies: None,
+                    hours: 3,
                 };
                 let board = view.board(now, None);
                 for id in &ids {
@@ -644,18 +674,36 @@ mod tests {
                 let ask = board.asked.iter().find(|a| a.id == "dated-ask").unwrap();
                 assert_eq!(ask.due.as_deref(), Some(day));
                 let instant = ouro_arc::parse_iso8601_utc_ms(&format!("{day}T00:00:00Z")).unwrap();
-                let exact = board.due.iter().find(|d| d.id == "midnight-instant").unwrap();
+                let exact = board
+                    .due
+                    .iter()
+                    .find(|d| d.id == "midnight-instant")
+                    .unwrap();
                 assert_eq!(exact.day, Some(calendar.day(instant)));
                 assert_eq!(exact.overdue, instant < now);
-                let body = sense(&arc, root, &[], "habit:heartbeat", None, None, &Vec::new, now);
+                let body = sense(
+                    &arc,
+                    root,
+                    &[],
+                    "habit:heartbeat",
+                    None,
+                    None,
+                    &Vec::new,
+                    now,
+                );
                 if now >= cutoff - DUE_IMMINENT_MS {
                     assert!(body.contains(day), "{zone} {now}: {body}");
                     if now == cutoff {
                         assert!(body.contains("overdue"), "{body}");
                     }
                 }
-                let recalled = memory_tool(root, &arc, now, "recall_memory",
-                    json!({"kinds":["obligations"],"limit":20}));
+                let recalled = memory_tool(
+                    root,
+                    &arc,
+                    now,
+                    "recall_memory",
+                    json!({"kinds":["obligations"],"limit":20}),
+                );
                 let hits = recalled["hits"].as_array().unwrap();
                 for id in ids.iter().map(String::as_str).chain(["dated-ask"]) {
                     let due = hits.iter().find(|h| h["id"] == id).unwrap();
@@ -668,12 +716,18 @@ mod tests {
                 assert_eq!(exact["due_at_ms"], instant);
                 assert_eq!(exact["due_day"], calendar.day(instant));
                 assert_eq!(exact["overdue"], now > instant);
-                let after: Vec<_> = arc.list(KIND_OBLIGATIONS).unwrap()
-                    .into_iter().map(|r| (r.id, r.body)).collect();
+                let after: Vec<_> = arc
+                    .list(KIND_OBLIGATIONS)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.id, r.body))
+                    .collect();
                 assert_eq!(original, after, "a read rewrote a promise");
                 if [start - 6 * hour, cutoff - 1, cutoff, cutoff + 1].contains(&now) {
-                    println!("deadline evidence {zone} {day} at {now}\n{}\n{body}\n{recalled}",
-                        board.render().unwrap());
+                    println!(
+                        "deadline evidence {zone} {day} at {now}\n{}\n{body}\n{recalled}",
+                        board.render().unwrap()
+                    );
                 }
             }
         }
@@ -681,8 +735,8 @@ mod tests {
 
     #[test]
     fn elapsed_defaults_and_historical_instants_keep_their_precision() {
-        use ouro_arc::{Calendar, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
         use crate::proprioception::steering::Steering;
+        use ouro_arc::{Calendar, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 
         for zone in ["America/Los_Angeles", "Asia/Tokyo"] {
             let dir = tempfile::tempdir().unwrap();
@@ -691,31 +745,48 @@ mod tests {
             let created = ouro_arc::parse_iso8601_utc_ms("2026-03-01T20:00:00.789Z").unwrap();
             let at = created + 336 * HOUR_MS;
             let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
-            let opened = memory_tool(root, &arc, created, "track_promise",
-                json!({"action":"open","friend":"friend-robin","promise":"synthetic default"}));
+            let opened = memory_tool(
+                root,
+                &arc,
+                created,
+                "track_promise",
+                json!({"action":"open","friend":"friend-robin","promise":"synthetic default"}),
+            );
             let new_id = opened["id"].as_str().unwrap().to_string();
             assert_eq!(opened["due_at_ms"], at);
             for (id, body) in [
                 ("fallback", json!({"updatedAt":"2026-03-01T20:00:00.789Z"})),
                 ("seconds", json!({"dueAt":at / 1_000})),
                 ("milliseconds", json!({"dueAt":at})),
-                ("asked", json!({"status":"asked", "updatedAt":"2026-03-01T20:00:00Z",
-                    "words":"synthetic ask","origin":{"friendId":"friend-robin"}})),
+                (
+                    "asked",
+                    json!({"status":"asked", "updatedAt":"2026-03-01T20:00:00Z",
+                    "words":"synthetic ask","origin":{"friendId":"friend-robin"}}),
+                ),
                 ("timeless", json!({})),
                 ("historic-midnight", json!({"dueAt":"2026-03-16T00:00:00Z"})),
-                ("closed", json!({"status":"kept","dueAt":"2026-03-01T00:00:00Z"})),
+                (
+                    "closed",
+                    json!({"status":"kept","dueAt":"2026-03-01T00:00:00Z"}),
+                ),
             ] {
                 let mut body = body;
                 body["content"] = id.into();
-                if body["status"].is_null() { body["status"] = "pending".into(); }
+                if body["status"].is_null() {
+                    body["status"] = "pending".into();
+                }
                 arc.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
             }
             let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
             for (table, id) in [("intentions", "old-inner"), ("commitments", "old-commitment")] {
                 db.execute(
                     &format!("INSERT INTO {table} (id, body, generation) VALUES (?1, ?2, 1)"),
-                    [id, &json!({"status":"pending","content":"synthetic inner","dueAt":"2026-03-15"}).to_string()],
-                ).unwrap();
+                    [
+                        id,
+                        &json!({"status":"pending","content":"synthetic inner","dueAt":"2026-03-15"}).to_string(),
+                    ],
+                )
+                .unwrap();
             }
             drop(db);
             arc.fold_old_promises().unwrap();
@@ -724,11 +795,24 @@ mod tests {
             for now in [at - 1, at, at + 1] {
                 let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
                 let steering = Steering::new(Default::default(), Default::default());
-                let view = View { arc:&arc, bundle_root:root, steering:&steering,
-                    session:"cli:deadline", friend_id:None, whole:true, copies:None, hours:3 };
+                let view = View {
+                    arc: &arc,
+                    bundle_root: root,
+                    steering: &steering,
+                    session: "cli:deadline",
+                    friend_id: None,
+                    whole: true,
+                    copies: None,
+                    hours: 3,
+                };
                 let board = view.board(now, None);
-                let recalled = memory_tool(root, &arc, now, "recall_memory",
-                    json!({"kinds":[KIND_OBLIGATIONS,KIND_OBLIGATIONS_INNER],"limit":20}));
+                let recalled = memory_tool(
+                    root,
+                    &arc,
+                    now,
+                    "recall_memory",
+                    json!({"kinds":[KIND_OBLIGATIONS,KIND_OBLIGATIONS_INNER],"limit":20}),
+                );
                 let hits = recalled["hits"].as_array().unwrap();
                 let calendar = Calendar::new(jiff::tz::TimeZone::get(zone).unwrap());
                 for id in [new_id.as_str(), "fallback", "milliseconds"] {
@@ -760,16 +844,27 @@ mod tests {
                     let hit = hits.iter().find(|h| h["id"] == id).unwrap();
                     assert!(hit.get("due_day").is_none(), "{hit}");
                 }
-                let body = sense(&arc, root, &[], "habit:heartbeat", None, None, &Vec::new, now);
-                if now == at { assert!(body.contains("overdue"), "{body}"); }
+                let body = sense(
+                    &arc,
+                    root,
+                    &[],
+                    "habit:heartbeat",
+                    None,
+                    None,
+                    &Vec::new,
+                    now,
+                );
+                if now == at {
+                    assert!(body.contains("overdue"), "{body}");
+                }
             }
         }
     }
 
     #[test]
     fn explicit_zones_and_default_midnight_instants_survive_snapshots() {
-        use ouro_arc::{Calendar, ExportOptions, KIND_OBLIGATIONS};
         use crate::proprioception::steering::Steering;
+        use ouro_arc::{Calendar, ExportOptions, KIND_OBLIGATIONS};
 
         for (owner, explicit) in [
             ("Asia/Tokyo", "America/Los_Angeles"),
@@ -783,29 +878,67 @@ mod tests {
             let created = ouro_arc::parse_iso8601_utc_ms("2026-05-26T00:00:00Z").unwrap();
             let exact = created + crate::heart::obligations::DEFAULT_DUE_MS;
             let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
-            let default = memory_tool(root, &arc, created, "track_promise",
-                json!({"action":"open","friend":"friend-robin","promise":"synthetic midnight default"}));
-            let dated = memory_tool(root, &arc, created, "track_promise",
+            let default = memory_tool(
+                root,
+                &arc,
+                created,
+                "track_promise",
+                json!({"action":"open","friend":"friend-robin","promise":"synthetic midnight default"}),
+            );
+            let dated = memory_tool(
+                root,
+                &arc,
+                created,
+                "track_promise",
                 json!({"action":"open","friend":"friend-robin","promise":"synthetic zoned day",
-                    "due":"2026-06-09","time_zone":explicit}));
+                    "due":"2026-06-09","time_zone":explicit}),
+            );
             let id = dated["id"].as_str().unwrap();
             let default_id = default["id"].as_str().unwrap();
             let before = arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body;
-            ouro_arc::export_snapshots_with_options(&arc, root, ExportOptions {
-                require_state_ignored:false, ..ExportOptions::default()
-            }).unwrap();
+            ouro_arc::export_snapshots_with_options(
+                &arc,
+                root,
+                ExportOptions {
+                    require_state_ignored: false,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
             let rebuilt = Arc::new(ArcStore::open(&root.join("rebuilt.db")).unwrap());
             ouro_arc::rebuild_from_snapshots(root, &rebuilt).unwrap();
-            assert_eq!(rebuilt.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap().body, before);
+            assert_eq!(
+                rebuilt
+                    .get_record(KIND_OBLIGATIONS, id)
+                    .unwrap()
+                    .unwrap()
+                    .body,
+                before
+            );
             let cutoff = other.end("2026-06-09").unwrap() + 1;
             let owner_midnight = owner.end("2026-06-09").unwrap() + 1;
-            let mut times = vec![exact, exact + 1, owner_midnight, cutoff - 1, cutoff, cutoff + 1];
+            let mut times = vec![
+                exact,
+                exact + 1,
+                owner_midnight,
+                cutoff - 1,
+                cutoff,
+                cutoff + 1,
+            ];
             times.sort_unstable();
             times.dedup();
             for now in times {
                 let steering = Steering::new(Default::default(), Default::default());
-                let view = View { arc:&rebuilt, bundle_root:root, steering:&steering,
-                    session:"cli:deadline", friend_id:None, whole:true, copies:None, hours:3 };
+                let view = View {
+                    arc: &rebuilt,
+                    bundle_root: root,
+                    steering: &steering,
+                    session: "cli:deadline",
+                    friend_id: None,
+                    whole: true,
+                    copies: None,
+                    hours: 3,
+                };
                 let board = view.board(now, None);
                 for (id, day, at, late) in [
                     (id, "2026-06-09".to_string(), cutoff, now >= cutoff),
@@ -814,17 +947,38 @@ mod tests {
                     let due = board.due.iter().find(|d| d.id == id).unwrap();
                     assert_eq!(due.day.as_deref(), Some(day.as_str()));
                     assert_eq!(due.overdue, late);
-                    let recalled = memory_tool(root, &rebuilt, now, "recall_memory",
-                        json!({"kinds":[KIND_OBLIGATIONS],"limit":20}));
-                    let hit = recalled["hits"].as_array().unwrap().iter()
-                        .find(|h| h["id"] == id).unwrap();
+                    let recalled = memory_tool(
+                        root,
+                        &rebuilt,
+                        now,
+                        "recall_memory",
+                        json!({"kinds":[KIND_OBLIGATIONS],"limit":20}),
+                    );
+                    let hit = recalled["hits"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|h| h["id"] == id)
+                        .unwrap();
                     assert_eq!(hit["due_at_ms"], at);
                     assert_eq!(hit["due_day"], day);
                     assert_eq!(hit["overdue"], late);
                 }
-                let body = sense(&rebuilt, root, &[], "habit:heartbeat", None, None, &Vec::new, now);
+                let body = sense(
+                    &rebuilt,
+                    root,
+                    &[],
+                    "habit:heartbeat",
+                    None,
+                    None,
+                    &Vec::new,
+                    now,
+                );
                 if now == exact {
-                    assert!(body.contains(&format!("promise [{default_id}] overdue")), "{body}");
+                    assert!(
+                        body.contains(&format!("promise [{default_id}] overdue")),
+                        "{body}"
+                    );
                 }
                 if now == cutoff {
                     assert!(body.contains(&format!("promise [{id}] overdue")), "{body}");
