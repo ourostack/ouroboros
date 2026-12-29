@@ -813,23 +813,31 @@ impl Book {
                 continue;
             }
             let mut call = call.clone();
-            if let Some(told) = call.told.iter().find(|t| t.chat == chat) {
-                let ago = SystemClock.now_ms().saturating_sub(told.at_ms);
+            let told_ms = call.told.iter().find(|t| t.chat == chat).map(|t| t.at_ms);
+            // One nobody could be told of is dropped then too, or they would pile up.
+            let learned_ms = call.learned.iter().map(|l| l.at_ms).max();
+            if let Some(at_ms) = told_ms.or(learned_ms) {
+                let ago = SystemClock.now_ms().saturating_sub(at_ms);
                 if ago > KEPT_FOR_OLD_WORK_MS {
                     call.saw.retain(|s| s != chat);
                     if its {
                         call.unhear();
                     }
                     self.keep_answered(&call);
+                    continue;
                 }
+            }
+            if told_ms.is_some() {
                 continue;
             }
-            // Whoever knew of it and placed another meant both, and that one is still shown.
+            // Whoever knew of it and placed the same again meant both, and that one is still shown.
             let followed = |l: &&Learned| {
                 let by = |c: &Unanswered| job_in(top(&c.sent_in)) == Some(l.job.as_str());
                 let later = |c: &Unanswered| c.first_sent_ms >= call.first_sent_ms;
-                let another = |c: &Unanswered| c.server == call.server && c.tool == call.tool;
-                !by(&call) && calls.iter().any(|c| by(c) && later(c) && another(c))
+                let same = |c: &Unanswered| {
+                    (&c.server, &c.tool, &c.thing) == (&call.server, &call.tool, &call.thing)
+                };
+                !by(&call) && calls.iter().any(|c| by(c) && later(c) && same(c))
             };
             let heard = call.learned.iter().filter_map(|l| told(&l.job, l.at_ms));
             let passed_on = call.learned.iter().filter(followed).map(|l| l.at_ms);

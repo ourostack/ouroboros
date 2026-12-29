@@ -7122,7 +7122,10 @@ impl Daemon {
             Some(chat) => answering.beside(chat.clone()),
             None => answering,
         };
-        let answering = hand_off::acting(&shared.arc, &req.session, answering.knowing(read_ms));
+        // One that starts without the chat's history may be given none of what the chat was told.
+        let knows_ms = if req.clean_context { 0 } else { read_ms };
+        let answering =
+            hand_off::acting(&shared.arc, &req.session, answering.knowing(knows_ms));
         let chat = answering.chat().unwrap_or(&req.session);
         self.mcp_tools.chat_has_heard(chat, |job, since_ms| {
             hand_off::told(&shared.arc, job, since_ms)

@@ -2272,18 +2272,22 @@ fn a_guest_alone_in_a_chat_is_shown_an_order_nobody_is_named_for() {
     // The other way round, and sent again it is the same order.
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), DROPS, "looks");
-    let order = |id: &str, call: &str, who: Option<&str>| {
+    let turn = |id: &str, who: Option<&str>| {
         let message = Answering::new(id).sent_by(who.map(Into::into));
         let turn = on(message.for_job(id).beside("teams:kit".into()));
         turn.asked_by(Trust::Friend);
+        turn
+    };
+    let order = |turn: &CancelToken, id: &str, call: &str| {
         let lamp = json!({"item": "lamp"});
         let session = format!("scheduled:{id}");
-        run(&shop, true, &session, call, "place_order", lamp, &turn)
+        run(&shop, true, &session, call, "place_order", lamp, turn)
     };
-    order("j1", "k1", None);
-    let shown = order("j2", "k2", Some(""));
+    order(&turn("j1", None), "j1", "k1");
+    let second = turn("j2", Some(""));
+    let shown = order(&second, "j2", "k2");
     says(&shown, true, &["was not sent yet", "order #1"]);
-    order("j2", "k3", Some(""));
+    order(&second, "j2", "k3");
     let sent = numbers(dir.path());
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0], sent[1]);
