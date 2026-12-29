@@ -4528,12 +4528,13 @@ describe("daemon command plane branches", () => {
     const { daemon, processManager } = make(socketPath, bundlesRoot, { privateRuntimePolicyDeps: policyDeps })
     processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot()])
 
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 6, 9, 10, 1) })
     const poke = await daemon.handleCommand({
       kind: "habit.poke",
       agent: "slugger",
       habitName: "rsvp-wedding",
       trigger: "launchd",
-    })
+    }).finally(() => vi.useRealTimers())
 
     expect(poke).toMatchObject({
       ok: false,
