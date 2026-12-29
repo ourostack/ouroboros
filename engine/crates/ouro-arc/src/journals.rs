@@ -792,6 +792,22 @@ impl ArcStore {
         })
     }
 
+    /// Which of `keys` are turns a chat service brought that aren't over: each is tried again by
+    /// itself until it is. Another client's failed turn runs again only if that client asks, so it
+    /// can stay unfinished for as long as the daemon runs.
+    pub fn waiting_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT k.value FROM json_each(?1) k \
+                 JOIN turn_attempts t ON t.inbound_key = k.value AND t.status IN ('pending','running') \
+                 JOIN inbound_journal i ON i.idempotency_key = k.value \
+                 WHERE json_extract(i.payload,'$.sense_id') IS NOT NULL",
+            )?;
+            let rows = query.query_map([serde_json::to_string(keys)?], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// A caller which lost its connection reads the same receipt from the terminal marker.
     /// Messages read together share one receipt, acknowledged by any of their callers.
     pub fn take_refusal_receipts(

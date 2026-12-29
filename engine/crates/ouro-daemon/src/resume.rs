@@ -154,6 +154,21 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
 }
 
+/// How much of `history` before `own` a trim may take out of the saved chat: what came before the
+/// first turn that is still waiting. Its next attempt needs its message, who wrote it and every
+/// step it took, or it would do them again.
+pub(crate) fn before_waiting(
+    store: &ArcStore,
+    history: &[Message],
+    own: usize,
+) -> ouro_arc::Result<usize> {
+    let older = &history[..own];
+    let keys: Vec<_> = older.iter().filter_map(turn_key).collect();
+    let waiting = store.waiting_keys(&keys)?;
+    let waits = |m: &Message| turn_key(m).is_some_and(|key| waiting.contains(key));
+    Ok(older.iter().position(waits).unwrap_or(own))
+}
+
 /// Only the interrupted step's own send can keep this turn waiting. A previous
 /// turn with the same call id or a different session must not delay it.
 pub(crate) fn interrupted_sends(
@@ -409,6 +424,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_trim_keeps_a_chat_turn_until_it_is_over_and_no_other_clients_failed_one() {
+        let (_dir, store) = store();
+        let sense = json!({"sense_id": "imessage"});
+        let turns = [("done", &sense), ("client", &json!({})), ("waits", &sense)];
+        let mut history = Vec::new();
+        for (key, payload) in turns {
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload,
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 1).unwrap();
+            store.fail_turn(key, "offline", 3).unwrap();
+            history.push(opening("book it", key));
+            history.push(Message::assistant_text("On it."));
+        }
+        store.complete_turn("done").unwrap();
+        history.push(Message::user_text("mine"));
+        assert_eq!(before_waiting(&store, &history, 6).unwrap(), 4);
+        // The turn that runs now isn't one it waits for.
+        assert_eq!(before_waiting(&store, &history, 4).unwrap(), 4);
+        store.complete_turn("waits").unwrap();
+        assert_eq!(before_waiting(&store, &history, 6).unwrap(), 6);
     }
 
     #[test]
