@@ -1022,11 +1022,13 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
 /// an empty list when that is empty, or fails, and keeps what it was asked.
 struct Reader {
     wanted: Option<&'static str>,
+    takes: std::time::Duration,
     asked: Mutex<Vec<String>>,
 }
 
 impl ModelExecutor for Reader {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        std::thread::sleep(self.takes);
         let asked = request.messages[0].text();
         let wanted = self
             .wanted
@@ -1049,6 +1051,16 @@ impl ModelExecutor for Reader {
 
 /// A diary where 40 lines have a word of the question and one says what matters in other words.
 fn reading(dir: &Path, wanted: Option<&'static str>) -> (Harness, Arc<Reader>) {
+    let (h, model, _) = reading_for(dir, wanted, std::time::Duration::ZERO);
+    (h, model)
+}
+
+/// [`reading`], where the model takes a while to answer, and what is logged of it.
+fn reading_for(
+    dir: &Path,
+    wanted: Option<&'static str>,
+    takes: std::time::Duration,
+) -> (Harness, Arc<Reader>, Arc<ouro_core::telemetry::MemorySink>) {
     let mut h = Harness::new(dir);
     let mut diary: Vec<String> = (0..40)
         .map(|n| format!("- Cedric liked interview {n} on the radio"))
@@ -1065,17 +1077,19 @@ fn reading(dir: &Path, wanted: Option<&'static str>) -> (Harness, Arc<Reader>) {
     );
     let model = Arc::new(Reader {
         wanted,
+        takes,
         asked: Mutex::default(),
     });
     let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::clone(&model) as _);
     let lanes = Arc::new(Mutex::new(Some(lanes)));
     let sampler = ouro_daemon::sampling::LaneSampler::new(lanes, "synthetic-1");
+    let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
     let reader = ouro_daemon::hands::memory_reader::MemoryReader::new(
         Arc::new(sampler),
-        Arc::new(ouro_core::telemetry::MemorySink::default()),
+        Arc::clone(&sink) as _,
     );
     h.tools = h.tools.with_reader(Some(Arc::new(reader)));
-    (h, model)
+    (h, model, sink)
 }
 
 #[test]
@@ -1159,29 +1173,56 @@ fn a_model_that_says_none_matters_is_quoted_with_the_order_it_leaves() {
     let order = found["order"].as_str().unwrap();
     assert!(order.contains("then warnings, then the rest"), "{order}");
     assert_eq!(found["hits"][0]["found_as"], Value::Null, "{found}");
+    // "Allergic", and the "never" of the line about ten.
     assert_eq!(found["hits"][1]["found_as"], "warning", "{found}");
-    assert_eq!(found["hits"][2]["found_as"], "close", "{found}");
+    assert_eq!(found["hits"][2]["found_as"], "warning", "{found}");
+    assert_eq!(found["hits"][3]["found_as"], "close", "{found}");
 }
 
 #[test]
-fn the_lesser_search_is_owned_up_to_whenever_something_was_left_out() {
+fn a_search_while_the_model_rests_owns_up_only_when_something_was_left_out() {
     let dir = tempfile::tempdir().unwrap();
-    let (h, model) = reading(dir.path(), None);
-    let search = |query: &str, limit| {
-        let input = json!({"query": query, "also": ["pet"], "limit": limit});
+    // It rests for five times what it took, longer than the searches after it.
+    let takes = std::time::Duration::from_secs(3);
+    let (h, model, sink) = reading_for(dir.path(), None, takes);
+    for day in 1..=6 {
+        write(
+            &h.root,
+            &format!("desk/_record/diary/2026-10-0{day}.md"),
+            &format!("The dog came back.\nShe is allergic to food number {day}.\n"),
+        );
+    }
+    let search = |limit| {
+        let input = json!({"query": "dog", "also": ["pet"], "limit": limit});
         h.ok("recall_memory", input)
     };
-    // The first fails and the second leaves the model to rest.
-    for _ in 0..2 {
-        let found = search("Cedric interview", 5);
-        let why = found["searched"].as_str().unwrap();
-        assert!(why.contains("matching words alone"), "{why}");
-    }
-    // Shown whole, there was nothing for a model to choose.
-    let whole = search("before ten", 30);
-    assert!(whole["hit_count"].as_u64().unwrap() > 0, "{whole}");
+    let skipped = || {
+        let events = sink.events();
+        let skipped = events.iter().filter(|e| e.attrs.contains_key("skipped"));
+        skipped.count()
+    };
+    let asked = || model.asked.lock().unwrap().len();
+    // It fails, and says so.
+    let found = search(10);
+    let why = found["searched"].as_str().unwrap();
+    assert!(
+        why.contains("no network") && !why.contains("not asked"),
+        "{why}"
+    );
+    assert_eq!(skipped(), 0);
+    let once = asked();
+    // Shown whole, there is nothing for a model to choose, so nothing was missed.
+    let whole = search(12);
+    assert_eq!(whole["hit_count"], 12, "{whole}");
     assert_eq!(whole["searched"], Value::Null, "{whole}");
-    assert!(!model.asked.lock().unwrap().is_empty());
+    assert_eq!(skipped(), 0);
+    let found = search(10);
+    let why = found["searched"].as_str().unwrap();
+    assert!(
+        why.contains("not asked") && why.contains("no network"),
+        "{why}"
+    );
+    assert_eq!((skipped(), asked()), (1, once));
 }
 
 #[test]
