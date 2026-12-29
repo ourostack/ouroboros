@@ -2719,6 +2719,8 @@ fn a_watch_told_to_start_again_does_so_when_the_daemon_stops_before_its_turn_end
     w.clock.advance(60_000);
     let id = w.arc().list(KIND_JOB_MONITORS).unwrap().remove(0).id;
     assert_eq!(w.starts(), "old\n");
+    // As a daemon does when it starts. The scheduler itself takes up the turn that was cut off.
+    assert!(w.daemon.interrupted_turns().unwrap().is_empty());
     let mut told: Vec<Vec<String>> = Vec::new();
     assert!(wait_for(|| {
         w.clock.advance(1_000);
