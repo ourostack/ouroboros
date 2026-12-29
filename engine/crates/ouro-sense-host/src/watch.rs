@@ -24,7 +24,8 @@ impl Host {
     ) -> Result<T, Duration> {
         let limit = Duration::from_millis(self.inner.config.stall_ms.max(1));
         // 1 s: this lane 12-27, ouroboros#3801, small beside the 3 minutes it measures; a guess.
-        let look = (limit / 4).min(Duration::from_secs(1));
+        let look = (limit / 4).min(Duration::from_millis(50));
+        let mut peak = Duration::ZERO;
         let (says, said) = channel();
         let runner = Arc::clone(&self.inner.runner);
         let running = std::thread::spawn(move || {
@@ -48,11 +49,22 @@ impl Host {
                     // In this order: what ends just now says so before it goes.
                     let dead = cancel.alive_inside() == Alive::Nothing;
                     let still = cancel.still();
+                    if !dead || still < peak {
+                        note(limit, peak, "alive");
+                        peak = Duration::ZERO;
+                    }
+                    if dead {
+                        peak = still;
+                    }
                     if dead && still >= limit {
+                        note(limit, still, "died");
                         return Err(still);
                     }
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    note(limit, peak, "alive");
+                    break;
+                }
             }
         }
         match running.join() {
@@ -89,4 +101,24 @@ impl Host {
             ],
         );
     }
+}
+
+fn note(limit: Duration, still: Duration, what: &str) {
+    use std::io::Write;
+    if still.as_millis() < 250 {
+        return;
+    }
+    let Ok(path) = std::env::var("QUIET_LOG") else {
+        return;
+    };
+    let line = format!(
+        "{what} limit={} still={}\n",
+        limit.as_millis(),
+        still.as_millis()
+    );
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    let _ = file.unwrap().write_all(line.as_bytes());
 }

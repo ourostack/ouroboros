@@ -1,0 +1,45 @@
+name: probe-5098
+on:
+  push:
+    branches: [probe/5098-quiet-turns]
+permissions:
+  contents: read
+jobs:
+  quiet:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      RUST_TEST_THREADS: 16
+      OURO_SIM_SEEDS: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-windows-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}-daemon
+          restore-keys: rust-v2-windows-latest-
+      - name: Test
+        shell: bash
+        working-directory: engine
+        run: |
+          export QUIET_LOG="$RUNNER_TEMP/quiet.log"
+          touch "$QUIET_LOG"
+          code=0
+          cargo test -p ouro-daemon --locked --no-fail-fast -- --skip copies::a_ > out.txt 2>&1 || code=$?
+          grep -E 'FAILED|panicked|test result|^error' out.txt || true
+          echo "=== healthy quiet stretches over 250 ms, longest first"
+          grep '^alive' "$QUIET_LOG" | sed 's/.*still=//' | sort -rn | head -60 | tr '\n' ' '
+          echo
+          echo "count: $(grep -c '^alive' "$QUIET_LOG")"
+          echo "=== with the 2 s limit"
+          grep 'limit=2000 ' "$QUIET_LOG" | sort | uniq -c | sort -rn | head -80
+          exit $code
