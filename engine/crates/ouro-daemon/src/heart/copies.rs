@@ -2341,10 +2341,11 @@ impl OtherCopies for Copies {
         if state.any_says(key, |t| t.state == "done" || t.went_out == Some(true)) {
             return Say::Done;
         }
-        // Another copy takes a line only from a machine that stopped or went quiet.
-        let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SILENT;
-        // A machine that was alone when it fell asleep may have company since.
-        let stale = now.saturating_sub(state.read_ms) >= SILENT
+        // A copy that starts acts after `SETTLE` at the soonest, and an awake one reads the notes
+        // more often than that. So another can have said a line only if this machine was away for
+        // that long since it was handed over, or restarted.
+        let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SETTLE;
+        let stale = now.saturating_sub(state.read_ms) >= SETTLE
             && (state.blind_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);
         if !old || now >= state.settle_until && !stale {
             return Say::Act;
