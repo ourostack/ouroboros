@@ -1392,6 +1392,7 @@ impl BackgroundScheduler {
                 &chat,
                 resolve_task_trust(&claimed.task),
                 now_ms,
+                true,
             );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
             let host = self.daemon.sense_host();
