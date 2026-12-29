@@ -3455,6 +3455,64 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
+/// How often a Teams message was answered on its own machine, which was cut off answering it and
+/// comes back once the other one has Teams and has been up for `away`.
+fn answers_to_a_cut_off_question(away: u64) -> (usize, usize) {
+    let (w, first, _hangs) = copied_while_answering();
+    drop(first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    if away > 0 {
+        w.pass_for_chats_while_busy(away, &[&second]);
+        assert_eq!(sent_by(&there), 1, "the other machine took it over");
+    }
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    (sent_by(&back), sent_by(&there))
+}
+
+#[test]
+fn a_cut_off_question_the_other_machine_answered_is_not_answered_again_when_its_own_is_back() {
+    assert_eq!(answers_to_a_cut_off_question(8 * MINUTE), (0, 1));
+}
+
+#[test]
+fn a_cut_off_question_no_other_machine_answered_is_answered_when_its_own_is_back() {
+    assert_eq!(answers_to_a_cut_off_question(0), (1, 0));
+}
+
+#[test]
+fn a_cut_off_question_is_answered_after_one_look_even_offline_and_before_a_later_one() {
+    let (w, first, _hangs) = copied_while_answering();
+    drop(first);
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    let later = InboundParams {
+        idempotency_key: "teams:chat:two".into(),
+        content_blocks: w.message("two").content_blocks,
+        ..w.in_teams()
+    };
+    assert!(back.sense.send_inbound(&later).unwrap().accepted);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(sent_by(&back), 0, "it hasn't looked yet");
+    // No time passes on the machine's clock.
+    first.copies.beat();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while sent_by(&back) == 0 {
+        assert!(std::time::Instant::now() < until, "it still waits");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    let sent = back.sent.lock().unwrap();
+    assert!(sent[0].contains("question one"), "{sent:?}");
+    assert!(
+        sent.iter().any(|text| text.contains("question two")),
+        "{sent:?}"
+    );
+}
+
 #[test]
 fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one() {
     let (w, first, hangs) = copied_while_answering();

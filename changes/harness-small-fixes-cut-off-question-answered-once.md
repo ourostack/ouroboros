@@ -1,0 +1,1 @@
+- When one agent runs on two machines whose databases started as copies, a Teams message cut off by a restart is no longer answered again if the other machine answered it in the meantime. The machine that comes back takes one look at what the other did, for a few seconds, and otherwise answers as before.

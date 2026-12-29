@@ -52,6 +52,12 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
+    /// Whether the message `key`, which came in on this machine and was cut off here, still runs
+    /// again: not once another copy answered it, and not yet while one is on it or before this
+    /// copy has first looked for the others' notes.
+    fn again(&self, _key: &str) -> Say {
+        Say::Act
+    }
 }
 
 impl Host {
@@ -85,6 +91,7 @@ impl Host {
                 || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
                     || owed::is_owed_replay(&job.key))
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
+                || self.only_here(&job) && self.waits_here(copies.as_ref(), &job)
         });
         let Some(copies) = held else {
             return self.start(job);
@@ -98,6 +105,23 @@ impl Host {
             let (host, copies) = (self.clone(), Arc::clone(copies));
             std::thread::spawn(move || host.judge_held(copies.as_ref()));
         }
+    }
+
+    /// Whether `job` came in through a sense that reaches only this machine.
+    fn only_here(&self, job: &Job) -> bool {
+        job.came_from.is_none()
+            && !HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+            && !owed::is_owed_replay(&job.key)
+    }
+
+    /// Whether such a message can't start yet: it was cut off and may have been answered
+    /// elsewhere since, or it came after one that waits for that.
+    fn waits_here(&self, copies: &dyn Copies, job: &Job) -> bool {
+        let chat = |j: &Job| conv_key(&j.params.transport, &j.params.conversation_id);
+        job.is_cut_off() && copies.again(&job.key) != Say::Act
+            || lock(&self.inner.held)
+                .iter()
+                .any(|held| chat(held) == chat(job))
     }
 
     /// Judges the held messages in the order they came, until none is left.
@@ -155,6 +179,13 @@ impl Host {
             if owed::is_owed_replay(&job.key) && owed.is_empty() {
                 return Say::Done;
             }
+        }
+        if self.only_here(job) {
+            return if job.is_cut_off() {
+                copies.again(&job.key)
+            } else {
+                Say::Act
+            };
         }
         copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
     }

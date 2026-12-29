@@ -1961,6 +1961,27 @@ impl OtherCopies for Copies {
         let mut others = state.peers.values().filter(|p| p.alive(now));
         others.all(|p| p.moved_ms >= since_ms + BEAT && !p.trails.contains_key(key))
     }
+
+    fn again(&self, key: &str) -> Say {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        // An answer that never left the other machine can still be given here.
+        if state.any_says(key, |t| t.went_out.unwrap_or(t.state == "done")) {
+            return Say::Done;
+        }
+        let on_it = |p: &Peer| {
+            let mut runs = p.trails.iter().filter(|(k, _)| answers(k) == answers(key));
+            runs.any(|(_, t)| now.saturating_sub(t.grew_ms.max(t.until_ms)) < SILENT)
+        };
+        // The first look ends within seconds, whether or not it reaches the remote.
+        let looked = state.read_ms > 0 || state.blind_since.is_some();
+        if looked && !state.peers.values().any(|p| p.alive(now) && on_it(p)) {
+            return Say::Act;
+        }
+        drop(state);
+        self.kick();
+        Say::Wait
+    }
 }
 
 /// What doctor knows of the agent's copies: the list of them from their notes when its bundle

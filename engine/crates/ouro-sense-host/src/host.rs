@@ -264,6 +264,11 @@ impl Job {
         relay::is_relay(&self.params.transport_meta)
     }
 
+    /// Whether it is a person's message that runs again.
+    fn is_cut_off(&self) -> bool {
+        !self.is_handed() && self.burst.as_ref().is_some_and(|turn| !turn.is_empty())
+    }
+
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
     fn is_late_file(&self) -> bool {
         self.params.transport_meta.get(LATE_FILE_META).is_some()
