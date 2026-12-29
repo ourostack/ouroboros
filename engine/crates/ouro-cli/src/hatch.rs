@@ -322,7 +322,7 @@ fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<
         model,
         said,
     } = thinks_with(answers, &open(root)?, word);
-    let summary = format!("{summary} {said}");
+    let summary = format!("{said} {summary}");
     let mut out = done(answers, root, &summary);
     out.data = Some(json!({
         "agent": agent, "person": answers.person, "bundle": root,
@@ -396,6 +396,13 @@ struct Thinks {
 /// answers say now, so this says when that isn't the one they name. The answers can be old, and its
 /// person can have moved it since, so whether to move it is theirs to say.
 fn thinks_with(answers: &Answers, daemon: &Daemon, word: &str) -> Thinks {
+    let Answers {
+        agent,
+        person,
+        provider: asked_provider,
+        model: asked,
+        ..
+    } = answers;
     let named = |lane| {
         let lane = daemon.bundle().agent.lane(lane);
         let or_none = |name: &Option<String>| name.clone().unwrap_or_else(|| "nothing".into());
@@ -405,19 +412,13 @@ fn thinks_with(answers: &Answers, daemon: &Daemon, word: &str) -> Thinks {
     let inner = named(LaneName::Inner);
     let on = |(provider, model): &(String, String)| format!("{model} on `{provider}`");
     let mut said = match inner == outward {
-        true => format!("It thinks with {}.", on(&outward)),
+        true => format!("{agent} thinks with {}.", on(&outward)),
         false => format!(
-            "It thinks with {} when it talks to people, and {} otherwise.",
+            "{agent} thinks with {} when it talks to people, and {} otherwise.",
             on(&outward),
             on(&inner)
         ),
     };
-    let Answers {
-        person,
-        provider: asked_provider,
-        model: asked,
-        ..
-    } = answers;
     let uses = |lane: &(String, String)| lane.0 == *asked_provider;
     let has_account = uses(&outward) || uses(&inner);
     let only_account = uses(&outward) && uses(&inner);

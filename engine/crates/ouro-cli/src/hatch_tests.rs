@@ -538,7 +538,7 @@ fn the_reply_names_the_model_the_agent_thinks_with() {
     let (model, said) = told(&Here::new(), json!({}));
     assert_eq!(model, default_model("anthropic"));
     assert!(
-        said.contains("It thinks with claude-opus-5-5 on `anthropic`."),
+        said.contains("Juniper thinks with claude-opus-5-5 on `anthropic`."),
         "{said}"
     );
     let (_, said) = told(
@@ -546,7 +546,7 @@ fn the_reply_names_the_model_the_agent_thinks_with() {
         json!({"provider": "synthetic", "credentials": null}),
     );
     assert!(
-        said.contains("It thinks with synthetic on `synthetic`."),
+        said.contains("Juniper thinks with synthetic on `synthetic`."),
         "{said}"
     );
 
@@ -563,7 +563,7 @@ fn the_reply_names_the_model_the_agent_thinks_with() {
         let (model, said) = told(&here, change);
         assert_eq!(model, "m-2");
         assert!(
-            said.contains("It thinks with m-2 on `anthropic`."),
+            said.contains("Juniper thinks with m-2 on `anthropic`."),
             "{said}"
         );
         assert_eq!(said.contains(ask_for_another), other, "{said}");
@@ -585,6 +585,7 @@ fn the_reply_names_the_model_the_agent_thinks_with() {
     for same in ["M-2", "vendor/m-2"] {
         let (_, said) = told(&here, json!({"model": same}));
         assert!(!said.contains("The answers"), "{said}");
+        assert!(said.ends_with("Nothing in it was changed."), "{said}");
     }
     // `hatch` has a model of its own for each provider, and nobody asked for that one.
     let (_, said) = told(&here, json!({"provider": "openai-codex"}));
