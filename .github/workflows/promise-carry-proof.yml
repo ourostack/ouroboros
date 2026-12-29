@@ -1,0 +1,25 @@
+name: promise carry proof
+on:
+  push:
+    branches: [lane/promise-hosted-4112]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned Rust
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Synthetic carry regressions
+        working-directory: engine
+        run: cargo test -p ouro-daemon --locked --test personal_continuity -- --test-threads=4
