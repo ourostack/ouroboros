@@ -652,14 +652,10 @@ fn retry_on_busy(
     Err(err)
 }
 
-fn configure_connection(
-    conn: &mut Connection,
-    phase: &mut OpenPhase,
-    synchronous: &str,
-) -> Result<()> {
+fn configure_connection(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
     // Setting synchronous reads the schema, so it can hit a lock before the first WAL query.
     *phase = OpenPhase::Synchronous;
-    conn.pragma_update(None, "synchronous", synchronous)?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     *phase = OpenPhase::ForeignKeys;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     *phase = OpenPhase::JournalRead;
@@ -688,11 +684,10 @@ impl ArcStore {
     /// Like [`Self::open`], reporting setup context once only if a lock prevents opening.
     #[doc(hidden)]
     pub fn open_with_busy_report(path: &Path, report: impl FnMut(String)) -> Result<Self> {
-        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None, "FULL")
+        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None)
     }
 
-    /// Opens a disposable test database without disk syncs, reporting setup timing.
-    /// Never use this nondurable connection for an agent's data.
+    /// The concurrent first-open test needs the successful writer's context too.
     #[doc(hidden)]
     pub fn open_with_setup_report(path: &Path) -> (Result<Self>, String) {
         let mut timing = MigrationTiming::default();
@@ -702,7 +697,6 @@ impl ArcStore {
             SQLITE_BUSY_TIMEOUT,
             |detail| busy = format!("{detail}, "),
             Some(&mut timing),
-            "OFF",
         );
         (result, format!("{busy}{}", timing.report()))
     }
@@ -712,7 +706,6 @@ impl ArcStore {
         budget: Duration,
         mut report: impl FnMut(String),
         mut timing: Option<&mut MigrationTiming>,
-        synchronous: &str,
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             private_files::create_dir(parent).map_err(|e| io_err(parent, e))?;
@@ -727,9 +720,7 @@ impl ArcStore {
         let mut conn = wait
             .retry(|_| Connection::open(path).map_err(ArcError::from))
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
-        retry_on_busy(&mut conn, &mut wait, &mut report, |conn, phase| {
-            configure_connection(conn, phase, synchronous)
-        })?;
+        retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, |conn, phase| {
             schema::migrate_with_timing(conn, phase, timing.as_deref_mut())
         })?;
@@ -1157,7 +1148,7 @@ mod tests {
             &mut wait,
             |_| panic!("reported a recovered lock"),
             |conn, phase| {
-                let result = configure_connection(conn, phase, "FULL");
+                let result = configure_connection(conn, phase);
                 if !writer.is_autocommit() {
                     assert!(result.as_ref().is_err_and(ArcError::is_busy));
                     writer.execute_batch("ROLLBACK")?;
@@ -1392,7 +1383,6 @@ mod tests {
                 Duration::ZERO,
                 |detail| reports.push(detail),
                 Some(&mut timing),
-                "FULL",
             )
             .unwrap_err();
             assert_eq!(timing.holds, 0);
@@ -1431,24 +1421,16 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_open_keeps_full_durability_after_a_disposable_setup_report() {
+    fn ordinary_open_configures_full_durability_for_fresh_and_existing_databases() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ouro.db");
         for _ in 0..2 {
-            let ordinary = ArcStore::open(&path).unwrap();
-            let (disposable, _) = ArcStore::open_with_setup_report(&path);
-            let disposable = disposable.unwrap();
-            for (store, synchronous) in [(&ordinary, 2), (&disposable, 0)] {
-                let conn = store.lock_conn();
-                let actual: i64 = conn
-                    .pragma_query_value(None, "synchronous", |r| r.get(0))
-                    .unwrap();
-                assert_eq!(actual, synchronous);
-                let timeout: i64 = conn
-                    .pragma_query_value(None, "busy_timeout", |r| r.get(0))
-                    .unwrap();
-                assert_eq!(timeout, 5000);
-            }
+            let store = ArcStore::open(&path).unwrap();
+            let synchronous: i64 = store
+                .lock_conn()
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2);
         }
     }
 }

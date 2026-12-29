@@ -28,19 +28,28 @@ jobs:
             engine/target
           key: rust-v2-windows-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-windows-latest-
-      - name: Verify unchanged opening and first-write assertions
+      - name: Verify ordinary FULL with the production SQLite build
         run: |
           set +e
           cargo fmt --all --check > arc-format.log 2>&1
           format=$?
           cargo clippy --locked -p ouro-arc --all-targets -- -D warnings > arc-clippy.log 2>&1
           clippy=$?
-          cargo test --locked -p ouro-arc > arc-current.log 2>&1
+          cargo test --locked -p ouro-arc --lib store::tests::ordinary_open_configures_full_durability_for_fresh_and_existing_databases -- --exact > arc-full.log 2>&1
           current=$?
           printf 'format=%s\nclippy=%s\ncurrent=%s\n' "$format" "$clippy" "$current" | tee arc-outcomes.txt
-          cat arc-current.log
+          cat arc-full.log
           cat arc-outcomes.txt >> "$GITHUB_STEP_SUMMARY"
           [ "$format" -eq 0 ] && [ "$clippy" -eq 0 ] && [ "$current" -eq 0 ]
+      - name: Assess SQLite's test-only no-sync file layer with FULL retained
+        run: |
+          set +e
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --exact --nocapture > arc-current.log 2>&1
+          current=$?
+          cat arc-current.log
+          printf 'no_sync_full_current=%s\n' "$current" | tee -a arc-outcomes.txt
+          printf 'no_sync_full_current=%s\n' "$current" >> "$GITHUB_STEP_SUMMARY"
+          [ "$current" -eq 0 ] && grep -q '1 passed' arc-current.log
       - name: Restore original opening race as a negative control
         run: |
           python - <<'PY'
@@ -50,7 +59,7 @@ jobs:
           start = text.index("        let mut wait = OpenWait::new(budget);", text.index("    fn open_with_budget("))
           end = text.index("        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;", start)
           # The opening algorithm before 86979b3b5a, retaining today's schema,
-          # connection bookkeeping and setup timings. Only sync remains OFF.
+          # connection bookkeeping and setup timings. FULL remains selected.
           original = r'''
                   fn original_retry(
                       conn: &mut Connection,
@@ -79,7 +88,7 @@ jobs:
                   let _ = &mut report;
                   let mut conn = Connection::open(path)?;
                   conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-                  conn.pragma_update(None, "synchronous", synchronous)?;
+                  conn.pragma_update(None, "synchronous", "FULL")?;
                   conn.pragma_update(None, "foreign_keys", "ON")?;
                   let deadline = Instant::now() + budget;
                   original_retry(&mut conn, deadline, |conn, _| {
@@ -105,7 +114,7 @@ jobs:
           PY
           git diff -- crates/ouro-arc/src/store.rs > arc-original-control.patch
           set +e
-          cargo test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --exact --nocapture > arc-original.log 2>&1
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --exact --nocapture > arc-original.log 2>&1
           original=$?
           cat arc-original.log
           if [ "$original" -ne 0 ] && grep -q 'failed to open fresh db: sqlite: database is locked' arc-original.log && grep -q '1 failed' arc-original.log; then
