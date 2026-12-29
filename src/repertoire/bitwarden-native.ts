@@ -18,7 +18,6 @@ import * as crypto from "node:crypto"
 import * as http from "node:http"
 import * as https from "node:https"
 import * as os from "node:os"
-import "../heart/connect-time"
 import { emitNervesEvent } from "../nerves/runtime"
 import { sharedVaultLogin } from "./vault-unlock"
 import { deriveMasterKey, deriveMasterPasswordHash, deriveStretchedMasterKey } from "./vault-setup"
@@ -78,8 +77,10 @@ export interface NativeVaultReaderDeps {
 const REQUEST_TIMEOUT_MS = 30_000
 
 /** One request with node:http(s): global fetch would load undici, about 7 MB more per process. */
-export function nodeVaultRequest(url: string, init: VaultHttpRequest, timeoutMs = REQUEST_TIMEOUT_MS): Promise<VaultHttpResponse> {
-  return new Promise((resolve, reject) => {
+export async function nodeVaultRequest(url: string, init: VaultHttpRequest, timeoutMs = REQUEST_TIMEOUT_MS): Promise<VaultHttpResponse> {
+  // Here, not at the top: `ouro --version` loads this file too, and never asks the vault anything.
+  await import("../heart/connect-time")
+  return await new Promise((resolve, reject) => {
     const client = url.startsWith("https:") ? https : http
     const request = client.request(url, { method: init.method, headers: init.headers, timeout: timeoutMs }, (response) => {
       const chunks: Buffer[] = []

@@ -4,7 +4,7 @@
  * Node gives each 250 ms and then drops it for the next, so on a busy machine a healthy server can miss with all of
  * them. An address that never answers now costs up to this long before the next is tried.
  *
- * Imported for this effect by each entry point, and by the vault client for whoever loads it alone.
+ * Imported for this effect by each entry point that makes requests, and by the vault client for whoever loads it alone.
  */
 import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net"
 
