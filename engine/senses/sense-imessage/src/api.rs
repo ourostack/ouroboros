@@ -441,12 +441,17 @@ impl BlueBubblesApi {
     /// `any` instead of its service, so its people's service answers. A lookup that fails
     /// answers no, since plain text reads right everywhere.
     pub(crate) fn is_imessage(&self, chat_guid: &str, limit: Option<Duration>) -> bool {
+        self.known_imessage(chat_guid, limit) == Some(true)
+    }
+
+    /// As [`Self::is_imessage`], with `None` when BlueBubbles couldn't say, or there was no time
+    /// to ask it.
+    pub(crate) fn known_imessage(&self, chat_guid: &str, limit: Option<Duration>) -> Option<bool> {
         match chat_guid.split(';').next() {
-            Some("iMessage") => true,
-            Some("any") => self
-                .chat_info(chat_guid, limit)
-                .is_ok_and(|chat| chat.all_imessage),
-            _ => false,
+            Some("iMessage") => Some(true),
+            Some("any") if limit.is_some_and(|limit| limit.is_zero()) => None,
+            Some("any") => (self.chat_info(chat_guid, limit).ok()).map(|chat| chat.all_imessage),
+            _ => Some(false),
         }
     }
 
