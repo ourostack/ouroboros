@@ -300,3 +300,27 @@ fn a_refusal_is_printed_before_it_is_counted() {
         assert!(silent.accept().is_ok(), "the daemon was told: {refused:?}");
     }
 }
+
+/// The daemon answers `/v1/health` and nothing else, as one on an overloaded machine can.
+#[test]
+fn doctor_names_no_update_or_restart_for_a_daemon_that_is_only_slow() {
+    let teams_on = |root: &Path| {
+        let path = root.join("agent.json");
+        let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        agent["senses"] = json!({"teams": {"enabled": true}});
+        std::fs::write(path, agent.to_string()).unwrap();
+    };
+    let (_, v, _) = ask_with(ONLY_HEALTH, &["doctor"], teams_on, |_, ()| ());
+    let build = &v["data"]["build"];
+    assert_eq!(build["ok"], true, "{v}");
+    assert_eq!(build["unread"], true, "{build}");
+    assert!(build["fix"].is_null(), "{build}");
+    let says = build["says"].as_str().unwrap();
+    assert!(says.contains("is running (pid"), "{says}");
+    // Still red, so one that hangs is seen, and it doesn't say the daemon stopped.
+    let teams = &v["data"]["senses"][0];
+    assert_eq!(teams["ok"], false, "{teams}");
+    assert_eq!(teams["code"], "daemon_not_answering", "{teams}");
+    let fix = teams["fix"].as_str().unwrap();
+    assert!(!fix.contains("restart"), "{fix}");
+}
