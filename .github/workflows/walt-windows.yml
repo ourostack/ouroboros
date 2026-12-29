@@ -1,0 +1,22 @@
+name: Walt's agent on Windows, published build
+# For #4134. Walt is made up; the model is live, behind a relay, and his agent holds only a made-up token.
+on: { push: { branches: ["probe/4134-newcomers"] } }
+permissions: { contents: read }
+jobs:
+  walt:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v6
+        with: { sparse-checkout: newcomers }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          bash newcomers/get.sh v2-2.0.43 "$PWD/dl"
+          python -m venv v; v/Scripts/python.exe -m pip -q install cryptography certifi
+      # Its own step, so the secret isn't in the environment of anything an agent can see.
+      - env: { S: "${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}" }
+        run: |
+          printf '%s' "$S" > "$RUNNER_TEMP/s.json"
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + .' "$RUNNER_TEMP/s.json"
+      - run: v/Scripts/python.exe -u newcomers/windows.py dl/bin "$(cygpath -w "$RUNNER_TEMP")\\s.json"
