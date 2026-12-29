@@ -718,6 +718,12 @@ async function startFakeModel() {
         res.end(JSON.stringify({ error: { message: "not found" } }))
         return
       }
+      if (JSON.parse(body).stream) {
+        const chunk = (choice) => `data: ${JSON.stringify({ id: "chatcmpl-edge", object: "chat.completion.chunk", created: 1, model: MODEL, choices: [{ index: 0, ...choice }] })}\n\n`
+        res.writeHead(200, { "content-type": "text/event-stream" })
+        res.end(`${chunk({ delta: { role: "assistant", content: "pong" }, finish_reason: null })}${chunk({ delta: {}, finish_reason: "stop" })}data: [DONE]\n\n`)
+        return
+      }
       res.writeHead(200, { "content-type": "application/json" })
       res.end(JSON.stringify({
         id: "chatcmpl-edge",
