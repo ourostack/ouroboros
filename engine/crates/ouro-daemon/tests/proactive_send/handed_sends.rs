@@ -790,8 +790,8 @@ fn check_cut_turn(cut: usize, tokens: u64, overflow: bool) {
         ])
     }));
     let trimmed = turn(&world, "And now?", Trust::Family, &quiet);
-    // Once its line is cut, the send has a message of its own and waits for nothing.
-    let waits = usize::from(cut == 1);
+    // The saved chat keeps the undecided turn whole, so the send still waits for it.
+    let waits = 1;
     assert_eq!(trimmed.trimmed_messages, cut);
     let request = quiet.requests().pop().unwrap();
     let shown: Vec<_> = (request.messages.iter()).map(|m| m.text()).collect();
