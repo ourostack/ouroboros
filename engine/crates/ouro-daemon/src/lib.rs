@@ -1843,14 +1843,14 @@ impl<'a> SessionMediaExecutor<'a> {
             .next()
             .is_some();
         if has_pictures {
-            (request, has_pictures)
+            request
                 .to_mut()
                 .messages
                 .iter_mut()
                 .flat_map(Message::media_blocks_mut)
                 .for_each(|block| self.materialize(block));
         }
-        request
+        (request, has_pictures)
     }
 
     /// Leaves the oldest inline images out of `messages` once they add up to more than `limit`
