@@ -324,7 +324,7 @@ impl Connect<'_> {
         }
         self.listens()?;
         let text = format!(
-            "`{}` has mail: {address}. To try it, send an email there. {writes} Mail from an address not yet screened normally waits in Screener, even if it belongs to a linked friend. Someone in the family can tell `{}` to let the address in.",
+            "`{}` has mail: {address}. To try it, send an email there. {writes} Mail from a new address waits, even a friend's, until `{}` lets it in. Someone in the family can ask for that.",
             self.agent, self.agent
         );
         Ok(self.outcome(OutcomeState::Done, data, text))
