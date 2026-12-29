@@ -20,7 +20,9 @@ use crate::web::{
     PinnedResolver, agent_user_agent, decode_html_entities, parse_and_check_url_syntax,
     read_response_body, remaining_timeout, strip_all_tags, validate_and_resolve,
 };
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    CancelToken, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -97,6 +99,15 @@ pub struct WebSearchResponse {
 pub trait HostedSearch: Send + Sync {
     /// Runs `query` (already carrying any `site:` filter) and returns up to `max_results` hits.
     fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>, String>;
+
+    fn search_in_turn(
+        &self,
+        query: &str,
+        max_results: usize,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.search(query, max_results)
+    }
 }
 
 /// Resolves optional search API keys (`BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`) without
@@ -358,6 +369,16 @@ impl WebSearchTools {
         max_results: usize,
         site: Option<&str>,
     ) -> Result<WebSearchResponse, String> {
+        self.search_in_turn(query, max_results, site, &CancelToken::new())
+    }
+
+    fn search_in_turn(
+        &self,
+        query: &str,
+        max_results: usize,
+        site: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<WebSearchResponse, String> {
         let trimmed_query = query.trim();
         if trimmed_query.is_empty() {
             return Err("`query` (non-empty string) is required".into());
@@ -394,7 +415,7 @@ impl WebSearchTools {
                 SearchBackend::Amazon => continue,
                 SearchBackend::Copilot => match &self.hosted {
                     Some(hosted) => hosted
-                        .search(&effective_query, max_results)
+                        .search_in_turn(&effective_query, max_results, cancel)
                         .map(|hits| clean_hosted_hits(hits, max_results)),
                     None => Err("no github-copilot credential".to_string()),
                 },
@@ -593,7 +614,7 @@ impl WebSearchTools {
         parse_wikipedia_json(&resp.body, max_results)
     }
 
-    fn run_search(&self, input: &Value) -> Result<String, String> {
+    fn run_search(&self, input: &Value, cancel: &CancelToken) -> Result<String, String> {
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -624,7 +645,7 @@ impl WebSearchTools {
                 if s.is_empty() { None } else { Some(s) }
             }
         };
-        let response = self.search(query, max_results, site)?;
+        let response = self.search_in_turn(query, max_results, site, cancel)?;
         serde_json::to_string(&response).map_err(|e| format!("failed serializing search hits: {e}"))
     }
 }
@@ -661,13 +682,22 @@ impl ToolExecutor for WebSearchTools {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         if call.name != "web_search" {
             return ToolOutcome::error(format!("unknown tool `{}`", call.name));
         }
         if let Err(why) = ctx.needs_friend("web_search") {
             return ToolOutcome::error(why);
         }
-        match self.run_search(&call.input) {
+        match self.run_search(&call.input, cancel) {
             Ok(text) => ToolOutcome::ok(text),
             Err(err) => ToolOutcome::error(err),
         }
