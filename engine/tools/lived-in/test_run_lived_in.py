@@ -1442,7 +1442,7 @@ class LoopScenarioTests(unittest.TestCase):
 
             def drive(body: Dict[str, Any], timeout: float) -> Any:
                 loop = body["inbound_key"] == "li-af-loop"
-                count = (51 if stops else 71) if loop else (61 if useful else 12)
+                count = (51 if stops else 71) if loop else (121 if useful else 100)
                 content, role = body["message"], "user"
                 for n in range(count):
                     request = li.ModelRequest(n, "/chat/completions", {
