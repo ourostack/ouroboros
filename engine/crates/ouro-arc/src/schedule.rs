@@ -10,11 +10,11 @@
 use crate::error::{ArcError, Result};
 use crate::jobs::{JobMonitor, KIND_JOB_MONITORS, TASK_WATCHING};
 use crate::machine::remembered;
-use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_SCHEDULED_TASKS, Record};
+use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const MS_PER_SECOND: u64 = 1_000;
 const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
@@ -1614,6 +1614,15 @@ impl ArcStore {
             .cadence
             .as_deref()
             .and_then(|c| match ScheduleExpr::parse(c) {
+                Ok(expr @ ScheduleExpr::Interval { .. }) if last_ms.is_none() => {
+                    let first_due = self
+                        .get_record("habit_first_due", &rec.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.body["at_ms"].as_u64())
+                        .unwrap_or(now_ms);
+                    expr.habit_next_run_ms(None, first_due)
+                }
                 Ok(expr) => expr.habit_next_run_ms(last_ms, now_ms),
                 Err(_) => {
                     due.invalid_cadence = true;
@@ -1632,6 +1641,39 @@ impl ArcStore {
             (a, b) => a.or(b),
         };
         due
+    }
+
+    /// Keeps the first due time of never-run interval habits. It must not move on each poll or
+    /// restart: their first occurrence is immediately due, not one interval after discovery.
+    pub fn anchor_first_habit_due(&self, now_ms: u64) -> Result<usize> {
+        let mut first = Vec::new();
+        for rec in self.list(KIND_HABITS)? {
+            if self.get_record("habit_first_due", &rec.id)?.is_some() {
+                continue;
+            }
+            let due = self.habit_due(&rec, now_ms);
+            if due.last_ms.is_none()
+                && due.next_ms.is_some()
+                && due.cadence.as_deref().is_some_and(|c| {
+                    matches!(ScheduleExpr::parse(c), Ok(ScheduleExpr::Interval { .. }))
+                })
+            {
+                first.push(rec.id);
+            }
+        }
+        if first.is_empty() {
+            return Ok(0);
+        }
+        self.transaction(|tx| {
+            let mut inserted = 0;
+            for id in &first {
+                if tx.get_record("habit_first_due", id)?.is_none() {
+                    tx.put_record("habit_first_due", id, &json!({"at_ms": now_ms}))?;
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
+        })
     }
 
     /// When a person last messaged the agent, or `None` when nobody has. The agent's own work,

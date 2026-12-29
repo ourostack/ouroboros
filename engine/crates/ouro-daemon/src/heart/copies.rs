@@ -1377,6 +1377,62 @@ impl Copies {
         self.ended(&format!("habit:{id}"));
     }
 
+    /// Habits another live copy says are running, from notes this copy has read recently.
+    /// Reading this does not ask for ownership or change the takeover decision.
+    pub(crate) fn running_habits(&self) -> Vec<String> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        if now.saturating_sub(state.read_ms) >= SILENT {
+            return Vec::new();
+        }
+        state
+            .peers
+            .values()
+            .filter(|p| p.alive(now))
+            .flat_map(|p| p.note.turns.iter())
+            .filter(|t| t.state == "running" && t.key != t.chat)
+            .filter_map(|t| t.chat.strip_prefix("habit:").map(str::to_string))
+            .collect()
+    }
+
+    /// Why an unstarted habit waits on copy coordination, without asking for ownership.
+    pub(crate) fn habit_waits(&self) -> ouro_arc::Result<BTreeMap<String, String>> {
+        let habits = self.store.list(ouro_arc::KIND_HABITS)?;
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        Ok(habits
+            .into_iter()
+            .filter_map(|rec| {
+                let key = format!("habit:{}", rec.id);
+                if state.acting.contains_key(&key) {
+                    return None;
+                }
+                let home = rec.body["frontmatter"]["machine"]
+                    .as_str()
+                    .filter(|home| !is_home(home, &self.place.machine, &self.place.name));
+                let why = if let Some((home, why)) =
+                    home.and_then(|h| state.cant_hear(h, now).map(|w| (h, w)))
+                {
+                    format!("waiting for its home machine `{home}`: {why}")
+                } else if state.unsure(now) {
+                    "waiting for copy coordination to settle".to_string()
+                } else if let Some(home) = home.filter(|home| {
+                    state.peers.values().any(|p| {
+                        is_home(home, &p.note.machine, &p.note.name)
+                            && (p.alive(now) || state.read_ms.saturating_sub(p.moved_ms) < SILENT)
+                    })
+                }) {
+                    format!("waiting for its home machine `{home}`")
+                } else if state.asked.contains_key(&key) {
+                    "waiting for its turn among the agent's copies".to_string()
+                } else {
+                    return None;
+                };
+                Some((rec.id, why))
+            })
+            .collect())
+    }
+
     /// Work begun with [`Say::Act`] whose end the store doesn't show has ended.
     fn ended(&self, key: &str) {
         lock(&self.state).acting.remove(key);
@@ -2244,6 +2300,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
             reason == "matched"
         );
     }
+
     peer.store
         .set_flag(crate::PAUSE_CONTROL_FLAG, true, now)
         .unwrap();
@@ -2251,4 +2308,106 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+}
+
+#[test]
+fn doctor_exempts_only_habits_reported_running_in_fresh_live_copy_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("companion.ouro");
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    std::fs::write(root.join("agent.json"), r#"{"name":"companion","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#).unwrap();
+    std::fs::write(
+        root.join("habits/heartbeat.md"),
+        "---\ncadence: 30m\nlastRun: 2026-12-10T08:00:00Z\n---\nBeat.\n",
+    )
+    .unwrap();
+    let now = ouro_arc::parse_iso8601_utc_ms("2026-12-10T09:30:00Z").unwrap();
+    let clock = Arc::new(ouro_core::ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let copies = Arc::new(Copies::new(
+        Place {
+            bundle: root.clone(),
+            machine: "here".into(),
+            name: "here".into(),
+            host: "here".into(),
+            remote: String::new(),
+            vault: None,
+        },
+        daemon.arc_store().unwrap(),
+        clock.clone(),
+        Box::new(Here::default),
+        Arc::new(ouro_core::telemetry::NullSink),
+    ));
+    daemon.set_copies(Arc::clone(&copies));
+    let note = |stopped, turn_state: &str| {
+        serde_json::from_value::<Note>(json!({
+                "machine":"other", "name":"other", "at_ms":now, "stopped":stopped,
+                "turns":[{"key":"habit:heartbeat:1","chat":"habit:heartbeat","started_ms":now-60*MINUTE,"state":turn_state}]
+            })).unwrap()
+    };
+    let hear = |note| {
+        let mut state = lock(&copies.state);
+        state.read_ms = clock.now_ms();
+        state
+            .peers
+            .insert("other".into(), Peer::new(note, clock.now_ms(), None));
+    };
+    let late = || {
+        daemon.doctor()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "habit_late")
+    };
+    assert!(late());
+    hear(note(false, "running"));
+    assert!(!late(), "another copy is running the heartbeat");
+    let mut ownership = note(false, "running");
+    ownership.turns[0].key = "habit:heartbeat".into();
+    hear(ownership);
+    assert!(
+        late(),
+        "ownership held through a followup is not an executing heartbeat"
+    );
+    hear(note(false, "done"));
+    assert!(
+        late(),
+        "a finished turn without a current receipt is not a running turn"
+    );
+    hear(note(true, "running"));
+    assert!(late(), "a stopped copy's old note proves no run");
+    hear(note(false, "running"));
+    clock.advance(SILENT);
+    assert!(late(), "a stale note proves no run");
+    std::fs::write(
+        root.join("habits/heartbeat.md"),
+        "---\ncadence: 30m\nmachine: other\nlastRun: 2026-12-10T08:00:00Z\n---\nBeat.\n",
+    )
+    .unwrap();
+    let mut idle_home = note(false, "done");
+    idle_home.turns.clear();
+    idle_home.at_ms = clock.now_ms();
+    hear(idle_home);
+    let report = crate::BackgroundScheduler::new(
+        daemon.clone(),
+        Arc::new(crate::SyntheticModel),
+        crate::SchedulerConfig::default(),
+    )
+    .tick();
+    assert!(report.habits_ran.is_empty(), "{report:?}");
+    let live = daemon.status().unwrap();
+    let other = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    for report in [daemon.doctor(), other.doctor_with_status(Some(&live))] {
+        let fault = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "habit_late")
+            .unwrap();
+        let says = fault["message"].as_str().unwrap();
+        assert!(
+            says.contains("home machine `other`") && !says.contains("scheduler dispatch"),
+            "{report}"
+        );
+    }
 }
