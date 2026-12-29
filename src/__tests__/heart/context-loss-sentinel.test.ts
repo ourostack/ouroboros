@@ -603,6 +603,22 @@ describe("context-loss Sentinel core", () => {
       expect(view.degraded.issues).toEqual([])
     })
 
+    it("saves the receipt and clears the other old days when one can't be read or cleared", async () => {
+      const { agentRoot, historyDir } = await agentWithHistory({ "2026-04-10": 5, "2026-06-06": 600 })
+      fs.mkdirSync(path.join(historyDir, "2026-04-11.jsonl"))
+      fs.mkdirSync(path.join(historyDir, "2026-06-07.jsonl"))
+
+      const receipt = await refreshAt(agentRoot, "2026-06-08T00:01:00.000Z", "sentinel-past-bad-days")
+
+      expect(receipt.id).toBe("sentinel-past-bad-days")
+      expect(fs.readdirSync(historyDir).sort()).toEqual([
+        "2026-04-11.jsonl",
+        "2026-06-06.jsonl",
+        "2026-06-07.jsonl",
+        "2026-06-08.jsonl",
+      ])
+    })
+
     it("still says so when a day is there but can't be read", async () => {
       const { agentRoot, historyDir } = await agentWithHistory({})
       fs.mkdirSync(path.join(historyDir, "2026-06-07.jsonl"))
