@@ -2046,7 +2046,9 @@ mod tests {
                 "ouro-v2" => String::new(),
                 sense => format!("{sense}:"),
             };
-            format!("\x1eouro-v2-build:{name}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e")
+            let record =
+                format!("\x1eouro-v2-build:{name}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
+            [record.as_bytes(), ouro_arc::compatibility::stamp()].concat()
         };
         let dir = tempfile::tempdir().unwrap();
         let unpacked = dir.path().join("unpacked");
