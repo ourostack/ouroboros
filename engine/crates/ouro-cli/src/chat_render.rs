@@ -206,31 +206,7 @@ pub(super) fn clip(text: &str, max: usize) -> String {
 /// The argument that says most about a tool call: its path, command, query or URL, else its
 /// first text argument, else its JSON, on one line and clipped.
 pub(super) fn tool_args(input: &Value) -> String {
-    const TELLING: [&str; 11] = [
-        "path",
-        "file_path",
-        "file",
-        "command",
-        "cmd",
-        "query",
-        "pattern",
-        "url",
-        "name",
-        "id",
-        "message",
-    ];
-    let text = match input {
-        Value::Null => String::new(),
-        Value::Object(map) if map.is_empty() => String::new(),
-        Value::Object(map) => TELLING
-            .iter()
-            .find_map(|k| map.get(*k).and_then(Value::as_str))
-            .or_else(|| map.values().find_map(Value::as_str))
-            .map_or_else(|| input.to_string(), str::to_string),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    clip(&one_line(&text), 60)
+    clip(&one_line(&ouro_core::telling_arg(input)), 60)
 }
 
 /// `read_file src/lib.rs`: a tool call by its name and its most telling argument.
