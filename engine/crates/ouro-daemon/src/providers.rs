@@ -712,7 +712,8 @@ pub enum Silence {
     NotBuilt,
     /// The check could not connect to the provider.
     Unreachable,
-    /// It was still rate limited or unavailable after the waits a turn makes.
+    /// It was still rate limited or unavailable after the waits its caller makes, or it asked for
+    /// a longer one.
     Busy,
     /// Its account has no quota or credit left.
     OutOfQuota,
