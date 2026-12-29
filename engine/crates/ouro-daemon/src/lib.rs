@@ -433,15 +433,23 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
-    /// The message whose request the turn carries on, when `inbound_key` is only the approval of
-    /// it (see `ouro_sense_host::runner::TurnRequest::answers`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<String>,
+    /// The messages whose requests the turn carries on, its own first, when `inbound_key` doesn't
+    /// say (see `ouro_sense_host::runner::TurnRequest::answers`). An older build saved one, as
+    /// `answers`.
+    #[serde(default, rename = "answers_all", skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
+    /// Who wrote the messages it answers, when that is several people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub askers: Vec<String>,
     /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
     /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
     /// read, and never one that needs an approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<bool>,
+    /// The session the messages of such a turn belong to, which isn't its own (see
+    /// `ouro_sense_host::runner::Beside::session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside_in: Option<String>,
 }
 
 impl TurnRequest {
@@ -468,8 +476,10 @@ impl TurnRequest {
             reply_to: None,
             habit_origin: None,
             clean_context: false,
-            answers: None,
+            answers: Vec::new(),
+            askers: Vec::new(),
             beside: None,
+            beside_in: None,
         }
     }
 }
@@ -506,6 +516,15 @@ pub struct TurnReport {
     /// it (also reported as `steer_undelivered`): send it as a message. Always 0 for a turn on a
     /// caller's token, such as the sense host's, which settles its own.
     pub undelivered_guidance: u32,
+}
+
+/// Whether the turn ended with words for whoever it answers.
+fn replies(report: &TurnReport) -> bool {
+    use ouro_sense_host::runner::TurnReply;
+    matches!(
+        TurnReply::from_text(report.text.clone()),
+        TurnReply::Text(_)
+    )
 }
 
 impl TurnReport {
@@ -7054,11 +7073,30 @@ impl Daemon {
         let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         // A clean turn isn't told what the failed one before it did or was shown.
-        let answers = req.answers.as_deref().unwrap_or(key);
-        cfg.message = Some(Arc::new(if req.clean_context {
+        let (answers, also) = match req.answers.split_first() {
+            Some((first, also)) => (first.as_str(), also),
+            None => (key, &[][..]),
+        };
+        let answering = if req.clean_context {
             Answering::afresh(answers, hands::unanswered::fresh_key())
         } else {
             Answering::new(answers)
+        };
+        // One of a failed turn, or still owed an answer, goes to another turn until it gets one.
+        let owes = !req.answers.is_empty()
+            && (req.clean_context
+                || !also.is_empty()
+                || req.inbound_key.as_deref() != Some(answers));
+        // Who asked matters only in a group.
+        let asker = (req.group.as_ref()).map(|_| req.friend_id.clone().unwrap_or_default());
+        let answering = answering
+            .along_with(also)
+            .sent_by(asker)
+            .written_by(&req.askers)
+            .owing(owes);
+        cfg.message = Some(Arc::new(match &req.beside_in {
+            Some(chat) => answering.beside(chat.clone()),
+            None => answering,
         }));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
@@ -7404,10 +7442,13 @@ impl Daemon {
         report.events = self.sink.names();
         if let Some(message) = &cfg.message {
             match report.status.as_str() {
+                // It never replied, so what it ordered or saw may be news to the next one.
+                "completed" if message.owes() && !replies(&report) => {}
                 "completed" => message.finish(),
                 "awaiting_approval" => message.pause(),
                 _ => {}
             }
+            self.mcp_tools.turn_ended(message);
         }
         report
     }

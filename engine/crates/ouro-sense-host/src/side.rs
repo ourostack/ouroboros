@@ -70,6 +70,13 @@ pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
 }
 
+/// The message whose request a turn on `key` carries on: one that answers an owed message, or takes
+/// back what a side turn had, has a key of its own.
+pub(super) fn asked_in(key: &str) -> &str {
+    let key = ouro_arc::answers(key);
+    key.strip_prefix(BACK).unwrap_or(key)
+}
+
 /// The session a chat's side turns run in.
 pub(super) fn session(ck: &str) -> String {
     format!("{ck}{BESIDE}")
@@ -483,6 +490,7 @@ impl Host {
         let pictures = pictures.filter_map(|file| file.picture.as_ref());
         let ck = errand.chat_key();
         let last = errand.jobs.last().unwrap_or(first);
+        let session = session_of(&ck, &last.params);
         let to = self.reply_to(last, &session_of(&ck, p));
         let request = TurnRequest {
             session_id: side.to_string(),
@@ -494,11 +502,17 @@ impl Host {
             group: self.group_of(first),
             reply_to: to.clone(),
             clean_context: true,
-            answers: None,
+            answers: errand
+                .jobs
+                .iter()
+                .map(|j| asked_in(&j.key).into())
+                .collect(),
+            askers: Vec::new(),
             inbound_key: Some(errand.key.clone()),
         };
         let beside = Beside {
             chat: errand.chat.clone(),
+            session,
             takes: errand.takes(),
         };
         let text = match self.inner.runner.run_beside(&request, &beside) {

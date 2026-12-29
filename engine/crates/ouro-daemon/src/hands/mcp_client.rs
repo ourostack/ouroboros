@@ -39,6 +39,7 @@ use super::unanswered::{self, Book, New, Overtaken, Reader, Unanswered};
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
 use crate::friends_living::FRIENDS_PACKAGE;
+use ouro_core::exec::Answering;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -3041,6 +3042,11 @@ fn running(client: &Client, launch: &Version) -> Option<Version> {
 }
 
 impl McpClientTools {
+    /// Tells the calls that must not happen twice how a turn that answers `message` ended.
+    pub fn turn_ended(&self, message: &Arc<Answering>) {
+        self.unanswered.ended(message);
+    }
+
     /// Whether the bundle configures a server by this name.
     pub fn has_server(&self, server: &str) -> bool {
         self.lock_inner()
@@ -3248,7 +3254,11 @@ impl McpClientTools {
             // Counted from the start again after a restart, it can be an earlier call's key.
             key = key.filter(|key| !same.iter().any(|u| u.key == *key));
             let given = route.contract.number_in(&args);
-            let open = || same.iter().rev().filter(|u| !u.answered());
+            // What somebody else asked for is another order, unless this turn is on their message.
+            let open = || {
+                let open = same.iter().rev().filter(|u| !u.answered());
+                open.filter(|u| !u.withheld || u.carried)
+            };
             let named = open().find(|u| given.as_ref() == Some(&u.number));
             earlier.same = named.or_else(|| open().next()).cloned();
             earlier.alike = same;
@@ -3352,7 +3362,7 @@ impl McpClientTools {
             }
         };
         let (mut out, unknown) = self.send(&sending, first, contract.clone());
-        if unknown {
+        if unknown && !same.is_some_and(|same| same.withheld) {
             let how = self.how_to_look(&sending, &contract, &earlier.number);
             out.content.push(' ');
             out.content.push_str(&self.redactor.redact(&how));
@@ -3365,9 +3375,13 @@ impl McpClientTools {
             }
         }
         if let Some(same) = same.filter(|_| !unknown && !out.is_error) {
-            let number = self.redactor.redact(&same.number);
+            let number = if same.withheld {
+                String::new()
+            } else {
+                format!(", `{}`", self.redactor.redact(&same.number))
+            };
             out.content.push_str(&format!(
-                "\n\n[This went out under the same number as the call of {} that hadn't answered, `{number}`. If the service keeps these numbers, this may be that first one and not a new one. The next call gets a new number.]",
+                "\n\n[This went out under the same number as the call of {} that hadn't answered{number}. If the service keeps these numbers, this may be that first one and not a new one. The next call gets a new number.]",
                 when(same.first_sent_ms)
             ));
         }
@@ -3396,6 +3410,7 @@ impl McpClientTools {
                 .filter(|m| m.is_afresh() || (!u.answered() && earlier.alike.contains(u)))
                 .map(|m| m.reader()),
             reply: sending.cancel.reply(),
+            turn: message.as_ref(),
         };
         // Safe to repeat means as the same order, so under the same number where it takes one.
         let repeats = |u: &Unanswered| {
@@ -3420,16 +3435,22 @@ impl McpClientTools {
                 "Another call"
             };
             let left = if earlier_call.answered()
-                && !earlier_call.answered_elsewhere(&sending.ctx.session_id)
+                && !earlier_call.answered_elsewhere(&sending.ctx.session_id, message.as_ref())
             {
                 "was answered, so it most likely went through, but the turn or sub-agent that made it was cut short and you may not have seen the answer"
             } else if earlier_call.answered() {
-                "was answered since you were shown it, in another conversation, so it may have gone through"
+                "was answered since, in another conversation or in a sub-agent, so it may have gone through"
             } else if earlier_call.under_way {
                 "is still waiting for its answer, so it may be going through now"
             } else {
                 "never answered, so it may have gone through"
             };
+            if earlier_call.withheld {
+                return format!(
+                    "Another call of this tool, which somebody else in this conversation may have asked for, was sent at {} and {left}. Its details may be theirs, so they aren't shown here. If it could be the one you are about to make, ask here before you make it again; the owner can check.",
+                    when(earlier_call.first_sent_ms)
+                );
+            }
             format!(
                 "{what}, {}, was sent at {} and {left}. {}",
                 earlier_call.asked,
@@ -3449,6 +3470,12 @@ impl McpClientTools {
         }
         let number = match (&earlier.same, &contract.number_field) {
             (None, _) => "it goes out as a new one".to_string(),
+            (Some(same), Some(field)) if same.withheld && earlier.anew => format!(
+                "with that `{field}` it goes out as a new one. With `{field}` left out it goes out under the first one's number, so a service that keeps these numbers won't do it twice"
+            ),
+            (Some(same), Some(_)) if same.withheld => {
+                "it goes out under the same number, so a service that keeps these numbers won't do it twice".to_string()
+            }
             (Some(same), Some(field)) => format!(
                 "with `{field}` left out it goes out under the same number, `{}`, so a service that keeps these numbers won't do it twice. To have another one besides it, give `{field}` a number of your own",
                 same.number
