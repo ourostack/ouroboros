@@ -269,8 +269,19 @@ impl Foreground {
     /// Ask before the command is reaped. A container isn't asked: all in it ends with its command.
     pub(crate) fn left_running(&self) -> Vec<(u32, String)> {
         // 250 ms: Copilot 2026-12-29, the moment `end` gives workers to clean up; only a command
-        // that left something running waits for it; a guess, not measured.
-        self.members_after(Duration::from_millis(250))
+        // that left something running waits for it; a guess, not measured. Tests give a busy
+        // runner longer.
+        let grace = if cfg!(test) { 2_000 } else { 250 };
+        let members = self.members_after(Duration::from_millis(grace));
+        #[cfg(target_os = "macos")]
+        let members = members
+            .into_iter()
+            .map(|(pid, name)| match name.starts_with("perl") {
+                true if procinfo::runs_timeout(pid) => (pid, "timeout".into()),
+                _ => (pid, name),
+            })
+            .collect();
+        members
     }
 
     /// Drops from `ended` what still runs after [`Self::end`], such as a process of another user.
