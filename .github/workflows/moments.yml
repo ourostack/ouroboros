@@ -16,7 +16,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, wording-check, wording]
+        options: [moments, passing-asks, wording-check, wording, opening]
         default: moments
       cases:
         description: "Wording: case numbers, protections, filing, or all"
@@ -38,6 +38,45 @@ permissions:
   contents: read
 
 jobs:
+  opening:
+    if: github.event_name == 'workflow_dispatch' && inputs.play == 'opening'
+    runs-on: ubuntu-latest
+    # #3803, 2026-12-29: same cold engine build as the existing synthetic moments; estimate.
+    timeout-minutes: 40
+    env:
+      WORDS: 8cf5301b45361bb8c77acdcebfcf8e3432b1619c
+      DISCOVERY: ef7d893d37bc6b1dbbe8bb77ca60274a3916f79b
+      CANDIDATE: 23501fca6b7bc932cf7c1bb543d793ebc9defd64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Measure the candidate with both synthetic tool catalogs
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/pull/4756/head | cut -f1)" = "$DISCOVERY"
+          test "$(git ls-remote origin refs/heads/arimendelow-words-repair-current | cut -f1)" = "$WORDS"
+          combined=$(git merge-tree --write-tree "$WORDS" "$DISCOVERY")
+          test "$combined" = ce03a8d9ba81ab63cbd922fb89c59c11db24da2b
+          git diff --exit-code "$WORDS" "$combined" -- engine/words
+          wake=$(git rev-parse "$CANDIDATE:engine/tools/word_integrated.inc")
+          export GIT_INDEX_FILE="$RUNNER_TEMP/measurement.index"
+          git read-tree "$combined"
+          git update-index --cacheinfo "100644,$wake,engine/words/wake.inc"
+          tree=$(git write-tree)
+          echo "Wording $WORDS + discovery $DISCOVERY = $combined; wake $wake from $CANDIDATE: $tree" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/combined"
+          git archive "$tree" engine | tar -x -C "$RUNNER_TEMP/combined"
+          cd "$RUNNER_TEMP/combined/engine"
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --test ouro-daemon -- \
+            --exact daemon_cache_and_context::discovery::a_hundred_jobs_reach_the_same_tools_under_thirty_thousand_initial_tokens \
+            --nocapture | tee "$RUNNER_TEMP/measurement"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/measurement"
+          grep -F 'Synthetic daemon full: 100/100 jobs' "$RUNNER_TEMP/measurement" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'Synthetic daemon discovery: 100/100 jobs' "$RUNNER_TEMP/measurement" >> "$GITHUB_STEP_SUMMARY"
+
   wording:
     if: github.event_name == 'workflow_dispatch' && (inputs.play == 'wording-check' || inputs.play == 'wording')
     runs-on: ubuntu-latest
