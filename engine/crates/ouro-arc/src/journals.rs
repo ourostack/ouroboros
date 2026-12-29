@@ -1303,6 +1303,17 @@ impl ArcStore {
         max_attempts: u32,
         claim: impl Fn(&ReplayTurn) -> bool,
     ) -> Result<TurnRecovery> {
+        self.recover_incomplete_sparing(max_attempts, |_| false, claim)
+    }
+
+    /// [`Self::recover_incomplete_where`], which never gives up a turn that `spare` names, however
+    /// many attempts it had.
+    pub fn recover_incomplete_sparing(
+        &self,
+        max_attempts: u32,
+        spare: impl Fn(&str) -> bool,
+        claim: impl Fn(&ReplayTurn) -> bool,
+    ) -> Result<TurnRecovery> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT t.inbound_key, t.attempts, i.transport, i.payload, t.last_started_ms, \
@@ -1345,7 +1356,9 @@ impl ArcStore {
                 if !claim(&turn) || finish_deferred_stop(tx, &turn.inbound_key, attempts)? {
                     continue;
                 }
-                if out_of_attempts(tx, &turn.inbound_key, turn.fruitless(), max_attempts)? {
+                if !spare(&turn.inbound_key)
+                    && out_of_attempts(tx, &turn.inbound_key, turn.fruitless(), max_attempts)?
+                {
                     set_turn(
                         tx,
                         &turn.inbound_key,
@@ -1655,6 +1668,39 @@ impl ArcStore {
     /// Refuse a queued recovery if another writer has advanced the send since planning.
     pub fn retry_planned_attempt(&self, key: &str, expected: u32, now_ms: u64) -> Result<u32> {
         self.retry_attempt(key, now_ms, Some(expected))
+    }
+
+    /// Gives an unconfirmed plain send other words before it is made again under the same key, for
+    /// a target that goes by the key alone. False when it has moved on from `attempt`.
+    pub fn reword_attempt(
+        &self,
+        key: &str,
+        attempt: u32,
+        payload: &Value,
+        digest: &str,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Attempted
+                || rec.attempts != attempt
+                || !rec.supports_idempotency
+            {
+                return Ok(false);
+            }
+            let changed = tx.conn().execute(
+                "UPDATE side_effect_payloads SET payload = ?2 \
+                 WHERE idempotency_key = ?1 AND payload_kind = 'non_approval'",
+                params![key, serde_json::to_string(payload)?],
+            )?;
+            if changed == 1 {
+                tx.conn().execute(
+                    "UPDATE side_effect_journal SET digest = ?2, generation = generation + 1 \
+                     WHERE idempotency_key = ?1",
+                    params![key, digest],
+                )?;
+            }
+            Ok(changed == 1)
+        })
     }
 
     fn retry_attempt(&self, key: &str, now_ms: u64, expected: Option<u32>) -> Result<u32> {
@@ -2577,6 +2623,72 @@ mod tests {
         let winner = next.turn_attempt("answer").unwrap().unwrap();
         assert_eq!((winner.status, winner.attempts), (TurnStatus::Running, 3));
         assert!(next.complete_stopped_answer("answer", 3).unwrap());
+    }
+
+    #[test]
+    fn only_the_planned_attempt_of_a_plain_send_is_reworded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let start = |key: &str, idempotent: bool, approval: Option<(&str, &str)>| {
+            let attempt = SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "old",
+                supports_idempotency: idempotent,
+                can_reconcile: false,
+            };
+            let payload = json!({"text": "before"});
+            store
+                .begin_side_effect_with_payload(&attempt, &payload, approval, 1)
+                .unwrap();
+        };
+        start("plain", true, None);
+        start("card", true, Some(("id", "digest")));
+        start("unsure", false, None);
+        let after = json!({"text": "after"});
+        for (key, attempt, reworded) in [
+            ("plain", 2, false),
+            ("card", 1, false),
+            ("unsure", 1, false),
+            ("plain", 1, true),
+        ] {
+            assert_eq!(
+                store.reword_attempt(key, attempt, &after, "new").unwrap(),
+                reworded,
+                "{key} {attempt}"
+            );
+            let (rec, stored) = store.get_side_effect_and_payload(key).unwrap();
+            let (digest, text) = if reworded {
+                ("new", "after")
+            } else {
+                ("old", "before")
+            };
+            assert_eq!(rec.unwrap().digest, digest, "{key}");
+            assert_eq!(stored.unwrap().payload["text"], text, "{key}");
+        }
+        store.record_receipt("plain", &json!({}), 2).unwrap();
+        assert!(!store.reword_attempt("plain", 1, &after, "new").unwrap());
+    }
+
+    /// Bad content stays bad. A store that can't be read may work again.
+    #[test]
+    fn damage_is_told_apart_from_a_store_that_fails() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let read = |sql: &str| -> ArcError {
+            db.query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_err()
+                .into()
+        };
+        assert!(read("SELECT json_extract('{', '$.a')").is_damage());
+        assert!(read("SELECT 'text'").is_damage());
+        assert!(corrupt("t", "id", "bad".into()).is_damage());
+        assert!(ArcError::from(serde_json::from_str::<Value>("{").unwrap_err()).is_damage());
+        assert!(!read("SELECT 1 FROM missing").is_damage());
+        let missing = ArcError::NotFound {
+            kind: "turn".into(),
+            id: "x".into(),
+        };
+        assert!(!missing.is_damage());
     }
 
     #[test]

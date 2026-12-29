@@ -71,3 +71,26 @@ pub(crate) fn io_err(path: &std::path::Path, source: std::io::Error) -> ArcError
         source,
     }
 }
+
+impl ArcError {
+    /// Whether what was read is itself bad, so reading it again won't help. Anything else, such
+    /// as a busy or missing database, may pass.
+    pub fn is_damage(&self) -> bool {
+        use rusqlite::Error::{
+            FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType, SqliteFailure,
+        };
+        match self {
+            Self::Json(_) | Self::CorruptRow { .. } => true,
+            Self::Sqlite(e) => match e {
+                FromSqlConversionFailure(..)
+                | IntegralValueOutOfRange(..)
+                | InvalidColumnType(..) => true,
+                SqliteFailure(_, why) => why
+                    .as_ref()
+                    .is_some_and(|why| why.contains("malformed JSON")),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
