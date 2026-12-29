@@ -1267,8 +1267,19 @@ function pruneHistoryDays(paths: ContextLossSentinelPaths, writtenDay: string): 
   let kept = 0
   for (const fileName of days) {
     const filePath = path.join(paths.historyDir, fileName)
-    if (kept < CONTEXT_LOSS_SENTINEL_RECEIPT_FILE_LIMIT) kept += readHistoryDay(filePath).split("\n").length - 1
-    else if (fileName !== `${writtenDay}.jsonl`) fs.rmSync(filePath, { force: true })
+    try {
+      if (kept < CONTEXT_LOSS_SENTINEL_RECEIPT_FILE_LIMIT) kept += readHistoryDay(filePath).split("\n").length - 1
+      else if (fileName !== `${writtenDay}.jsonl`) fs.rmSync(filePath, { force: true })
+    } catch (error) {
+      // The receipt is already saved, so a day that can't be read or cleared must not make its refresh a failure.
+      emitNervesEvent({
+        level: "warn",
+        component: "engine",
+        event: "engine.context_loss_sentinel_history_day_kept",
+        message: "context-loss Sentinel left a day of its history that it could not read or clear",
+        meta: { filePath, reason: String(error) },
+      })
+    }
   }
 }
 

@@ -265,8 +265,7 @@ Sentinel by reading.
 
 `history/YYYY-MM-DD.jsonl` is the recent Sentinel ledger. Lines are only ever added to
 a day, and whole old days are cleared once newer ones hold at least 512 receipts.
-Individual
-`receipts/<receiptId>.json` detail files are a bounded recent-detail cache:
+Individual `receipts/<receiptId>.json` detail files are a bounded recent-detail cache:
 Sentinel keeps the newest detail files plus the current/latest-ready receipts
 and prunes older duplicates during mutating refreshes so agent bundles do not
 grow without limit.
