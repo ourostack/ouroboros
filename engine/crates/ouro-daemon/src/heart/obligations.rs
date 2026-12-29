@@ -210,6 +210,40 @@ pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option
     }
 }
 
+/// What becomes of the promise in `body` once what it is linked to is over, or why it is the
+/// agent's to act on now.
+pub(crate) fn once_linked(arc: &ArcStore, bundle_root: &Path, body: &Value) -> String {
+    if let Some(now) = unkept(arc, bundle_root, body) {
+        return now;
+    }
+    let ends = if unfinished_ask(body) {
+        "I finish its last `step`"
+    } else {
+        "I `close` it"
+    };
+    let by = body["keptBy"].as_str().unwrap_or_default();
+    if by.contains('/') {
+        return format!("the card being done doesn't close this: it stays open until {ends}");
+    }
+    if hand_off::of(arc, by).is_some() {
+        return format!(
+            "its result comes back to me, and this stays open until I tell them and {ends}"
+        );
+    }
+    let sends =
+        arc.get_scheduled_task(by).ok().flatten().is_some_and(|t| {
+            t.body.target_sense.is_some() && t.body.target_conversation_id.is_some()
+        });
+    match (sends, unfinished_ask(body)) {
+        (true, false) => "its message closes this once it is delivered".into(),
+        (true, true) => format!("its message doesn't close this: it stays open until {ends}"),
+        (false, _) => format!(
+            "it only wakes me, so it doesn't keep this: the promise stays open after it runs, \
+             until {ends}"
+        ),
+    }
+}
+
 /// What a promise says, whichever build wrote it.
 pub(crate) fn title(body: &Value) -> Option<&str> {
     ["content", "delegatedContent", "title", "summary"]

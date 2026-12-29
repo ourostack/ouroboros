@@ -10,8 +10,8 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
-    unfinished_ask, unkept,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, once_linked, steps_left,
+    title, unfinished_ask,
 };
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -461,7 +461,7 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
 
-        let payload = json!({
+        let mut payload = json!({
             "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), now_ms),
             "id": id,
             "friend": friend_json(&friend),
@@ -471,6 +471,9 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or one-time task doing it or `close` it. A one-time reminder that only wakes me can be linked too: its run leaves the promise open"
             ),
         });
+        if kept_by.is_some() {
+            payload["next"] = json!(once_linked(&self.store, &self.bundle_root, &body));
+        }
         Ok(self.redacted_json(&payload))
     }
 
@@ -642,7 +645,7 @@ impl MemoryTools {
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        linked["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
+        linked["next"] = json!(once_linked(&self.store, &self.bundle_root, &body));
         Ok(self.redacted_json(&linked))
     }
 

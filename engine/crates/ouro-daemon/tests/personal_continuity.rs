@@ -451,7 +451,35 @@ fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_
     let linked = h.ok("track_promise", link("task-noon"));
     assert_eq!(linked["instead_of"], "task-later");
     assert_eq!(linked["kept_by"], "task-noon");
-    assert_eq!(linked["next"], Value::Null);
+    let stays = "it only wakes me, so it doesn't keep this: the promise stays open after it runs, \
+                 until I `close` it";
+    assert_eq!(linked["next"], stays);
+    let attached = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "Bring back Jordan's tent",
+               "kept_by": "task-later"}),
+    );
+    assert_eq!(attached["next"], stays);
+    let mut sends = h
+        .store
+        .get_record("scheduled_tasks", "task-later")
+        .unwrap()
+        .unwrap()
+        .body;
+    sends["id"] = json!("task-sends");
+    sends["target_sense"] = json!("imessage");
+    sends["target_conversation_id"] = json!("+15551234567");
+    h.store
+        .put_record("scheduled_tasks", "task-sends", &sends)
+        .unwrap();
+    let sending = h.ok(
+        "track_promise",
+        json!({"action": "link", "id": attached["id"], "kept_by": "task-sends"}),
+    );
+    assert_eq!(
+        sending["next"],
+        "its message closes this once it is delivered"
+    );
 
     let daemon = Daemon::open(&h.root).unwrap().with_clock(h.clock.clone());
     let scheduler = BackgroundScheduler::new(
