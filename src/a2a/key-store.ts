@@ -21,8 +21,8 @@ export interface A2AKeySlot {
   kind: A2AStoreKind
   /** `macos-keychain (service bot.ouro.a2a, account default)`: public, and enough to find the key again. */
   describe: string
-  /** The seed, or null only when the store itself says it has none. */
-  read(): string | null
+  /** The seed, or null only when the store itself says it has none. With `haveCopy`, a store that doesn't answer is given up on sooner. */
+  read(options?: { haveCopy?: boolean }): string | null
   /** Keeps a seed where there is none. */
   add(seed: string): void
   /**
@@ -47,7 +47,7 @@ function openSlot(kind: A2AStoreKind, service: string, account: string, deps: Lo
   return {
     kind,
     describe: `${STORE_NAMES[kind]} (service ${service}, account ${account})`,
-    read: () => store.read(slot),
+    read: (options) => store.read(slot, options),
     add: (seed) => store.write(slot, seed, { replace: false }),
     ...(kind === "macos-keychain" || kind === "linux-secret-service"
       ? {

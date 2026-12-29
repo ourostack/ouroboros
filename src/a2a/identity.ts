@@ -326,10 +326,11 @@ function fileKey(sodium: Sodium, filePath: string, file: IdentityFile): A2AIdent
 function readMovedIdentity(sodium: Sodium, filePath: string, file: IdentityFile): A2AFileIdentity {
   const slot = a2aKeySlotAt(file.movedTo!)
   if (!slot) throw new Error(`A2A identity file ${filePath} says its key is in ${file.movedTo}, which ouro can't read. Move it back to this machine's keychain with sense-a2a.`)
+  const spare = file.did === undefined ? null : readSpare(sodium, slot, file.did)
   let stored: A2AIdentity | null = null
   let problem: unknown
   try {
-    const seed = slot.read()
+    const seed = slot.read({ haveCopy: spare !== null })
     stored = seed === null ? null : deriveIdentity(sodium, decodeSeed(seed))
   } catch (error) {
     problem = error
@@ -338,7 +339,6 @@ function readMovedIdentity(sodium: Sodium, filePath: string, file: IdentityFile)
     keepSpare(slot, stored)
     return { ...stored, keptIn: slot.describe }
   }
-  const spare = file.did === undefined ? null : readSpare(sodium, slot, file.did)
   if (spare) {
     const restored = !stored && !problem && putBack(slot, spare)
     emitNervesEvent({ level: "warn", component: "channels", event: "channel.a2a_client_identity_spare_used", message: "the key store did not have the A2A client key; used the copy sealed to this machine", meta: { did: spare.did, store: slot.kind, restored } })
