@@ -41,6 +41,17 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
    - GitHub Copilot: a GitHub account that has Copilot. `gh auth token` gives
      the token on a computer where they are signed in with `gh auth login`.
    - MiniMax: an API key from platform.minimax.io.
+
+   Each sells several models, at very different prices. If you talk about what
+   it will cost, settle on one model before you make the agent: say its name
+   and what you expect it to cost, and get their yes to that one. "That sounds
+   fine" to two prices isn't a yes to either. Ask again if they turn up with
+   another company's account.
+
+   If they ask where the key is kept: on that computer, for their login only,
+   and not in the agent's own folder. A Mac keeps it in the keychain, Linux in
+   the desktop's keyring, and Windows in an encrypted file under
+   `%LOCALAPPDATA%\Ouro\credentials`.
 6. If the computer is a Mac, whether they want to talk to it on Telegram. They
    message @BotFather, send `/newbot` and give you the token it answers with,
    then send their new bot any message. If they are talking to you on
@@ -75,14 +86,21 @@ Write the answers to a file on that computer that only they can read:
 
 `provider` is `anthropic`, `openai-codex`, `github-copilot` or `minimax`.
 Copilot takes `"credentials": {"githubToken": "..."}`. Leave out `manner` and
-`talk` when there is nothing to put in them, and add `model` only if they want
-a certain one. `computer` is what `hostname` prints there.
+`talk` when there is nothing to put in them. `model` is the one they said yes
+to, or asked for, by its name in the provider's API. Without it, `hatch` picks
+one, and it is seldom the cheapest.
+`computer` is what `hostname` prints there.
 
 Then run `ouro-v2 hatch --answers <file> --json`. It checks the answers before
 it writes anything, tests the account, starts the agent and connects Telegram.
 
 - It says what is wrong and what to do about it. Fix that and run the same
   command: it carries on from where it stopped.
+- If their account can't use the model they agreed to, don't just try another.
+  Tell them which you would use and what it costs, and get their yes.
+- An agent that is already made keeps its model. If the reply says the answers
+  name another one, do what it says once they've said yes to that model in
+  this chat. Otherwise ask them: they may have changed it since.
 - If the shell doesn't find `ouro-v2`, use `~/.local/bin/ouro-v2`.
 - Read `state`, not the exit code: `needs-human` means they still have to get
   an account. Tell them which ones do, and pick up here when they have it.
@@ -92,5 +110,5 @@ it writes anything, tests the account, starts the agent and connects Telegram.
 ## Finish
 
 Delete the answers file: it holds their keys. Tell them where their agent is
-and how to say hello to it, and that it already knows what they want help
-with. Stay until it has answered them once.
+and how to say hello to it, which model it thinks with, and that it already
+knows what they want help with. Stay until it has answered them once.

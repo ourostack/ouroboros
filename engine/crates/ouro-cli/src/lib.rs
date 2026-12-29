@@ -7188,7 +7188,7 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -7328,7 +7328,7 @@ mod tests {
         json!({"data": outcome.data, "error": outcome.error, "next": outcome.next})
     }
 
-    fn keychain_only() -> CredentialManager {
+    pub(crate) fn keychain_only() -> CredentialManager {
         CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
             .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
     }
