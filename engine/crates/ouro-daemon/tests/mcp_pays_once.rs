@@ -992,17 +992,22 @@ fn an_order_shown_to_a_turn_that_a_restart_cut_off_is_shown_to_it_again() {
     assert_eq!(made.content, "ordered #2");
 }
 
+/// The shop in `dir`, as an agent's `agent.json` has it.
+pub(crate) fn shop_server(dir: &Path) -> Value {
+    json!({
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--ignored", "--exact", "mcp_pays_once::mock_shop", "--nocapture"],
+        "env": {"SHOP_DIR": dir, "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
+    })
+}
+
 /// An agent's folder in `dir`, with the shop as its server.
 fn shop_agent(dir: &Path) -> PathBuf {
     let root = dir.join("mock.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
-    let agent = json!({"name": "mock", "outward": lane, "inner": lane, "mcpServers": {"shop": {
-        "command": std::env::current_exe().unwrap(),
-        "args": ["--ignored", "--exact", "mcp_pays_once::mock_shop", "--nocapture"],
-        "env": {"SHOP_DIR": dir, "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
-    }}});
+    let agent = json!({"name": "mock", "outward": lane, "inner": lane, "mcpServers": {"shop": shop_server(dir)}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     root
 }
@@ -2115,4 +2120,104 @@ fn a_tool_that_buys_says_to_show_the_order_first() {
 
     let tools = agent(dir.path(), DROPS, "optional").descriptors();
     assert_eq!(tools[0].input_schema.get("required"), None);
+}
+
+/// A turn of the job `id`, on its message `key`, that the chat "teams:c" handed off.
+fn works_on(id: &str, key: &str) -> CancelToken {
+    on(Answering::new(key).for_job(id, "teams:c".into()))
+}
+
+/// The chat hears what a job did only once the job is over, and can hand the same thing off again.
+#[test]
+fn a_second_job_is_shown_what_the_first_ordered_until_the_chat_has_heard() {
+    for completed in [true, false] {
+        for wants in ["lamp", "a lamp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let shop = agent(dir.path(), "", "looks");
+            let first = works_on("j1", "m1");
+            orders_in(&shop, &first, "scheduled:j1", "k1", "lamp");
+            if completed {
+                completes(&shop, first);
+            } else {
+                drop(first);
+            }
+            // Another chat's job has nothing to do with it.
+            let other = on(Answering::new("m9").for_job("j9", "teams:other".into()));
+            let made = orders_in(&shop, &other, "scheduled:j9", "k9", "lamp");
+            assert_eq!(made.content, "ordered #2");
+            // So does a restart in between.
+            let shop = agent(dir.path(), "", "looks");
+            let second = works_on("j2", "m2");
+            let shown = orders_in(&shop, &second, "scheduled:j2", "k2", wants);
+            says(&shown, true, &["was answered", "order #1"]);
+            assert_eq!(orders(dir.path()).len(), 2, "{completed}, {wants}");
+            let made = orders_in(&shop, &second, "scheduled:j2", "k2", wants);
+            assert_eq!(made.content, "ordered #3", "{completed}, {wants}");
+        }
+    }
+}
+
+/// The job itself knows what it did.
+#[test]
+fn a_job_that_goes_on_is_not_held_up_by_what_it_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = works_on("j1", "m1");
+    orders_in(&shop, &first, "scheduled:j1", "k1", "lamp");
+    completes(&shop, goes_on(&shop, first));
+    let next = works_on("j1", "m2");
+    let made = orders_in(&shop, &next, "scheduled:j1", "k2", "lamp");
+    assert_eq!(made.content, "ordered #2");
+}
+
+#[test]
+fn a_second_job_is_shown_an_order_still_on_its_way_though_it_words_its_own_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let waiting = agent(dir.path(), HANGS, "looks").with_call_timeout(Duration::from_secs(30));
+    let other = agent(dir.path(), HANGS, "looks");
+    let first = works_on("j1", "m1");
+    std::thread::scope(|threads| {
+        threads.spawn(|| orders_in(&waiting, &first, "scheduled:j1", "k1", "lamp"));
+        wait_for_an_order(dir.path());
+        let second = works_on("j2", "m2");
+        let shown = orders_in(&other, &second, "scheduled:j2", "k2", "a lamp");
+        // Another chat's order is its own.
+        let third = on(Answering::new("m3").for_job("j3", "teams:other".into()));
+        let made = orders_in(&other, &third, "scheduled:j3", "k3", "a lamp");
+        first.cancel();
+        says(&shown, true, &["still waiting for its answer", "order #1"]);
+        says(&made, false, &["ordered #2"]);
+    });
+}
+
+#[test]
+fn a_guests_second_job_is_shown_their_first_ones_order_and_nobody_elses() {
+    let guest = |shop: &McpClientTools, id: &str, chat: &str, who: Option<&str>| {
+        let message = Answering::new(id).sent_by(who.map(Into::into));
+        let turn = on(message.for_job(id, chat.into()));
+        turn.asked_by(Trust::Friend);
+        let session = format!("scheduled:{id}");
+        let lamp = json!({"item": "lamp"});
+        run(shop, true, &session, id, "place_order", lamp, &turn)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    guest(&shop, "j1", "teams:kit", None);
+    says(
+        &guest(&shop, "j2", "teams:nora", None),
+        false,
+        &["ordered #2"],
+    );
+    let shown = guest(&shop, "j3", "teams:kit", None);
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    // In a group, somebody else's is only said to be there.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    guest(&shop, "j1", "teams:group", Some("nora"));
+    let shown = guest(&shop, "j2", "teams:group", Some("kit"));
+    says(&shown, true, &["somebody else in this conversation"]);
+    assert!(!shown.content.contains("lamp"), "{}", shown.content);
+    let shown = guest(&shop, "j3", "teams:group", Some("nora"));
+    says(&shown, true, &["was not sent yet", "order #1"]);
 }

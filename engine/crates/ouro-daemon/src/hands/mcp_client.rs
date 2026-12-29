@@ -3051,6 +3051,12 @@ impl McpClientTools {
         self.unanswered.ended(message);
     }
 
+    /// Lets go of the calls that the conversation `chat` knows were answered, given whether it
+    /// `has_heard` of a job's end since a time.
+    pub(crate) fn chat_has_heard(&self, chat: &str, has_heard: impl Fn(&str, u64) -> bool) {
+        self.unanswered.chat_has_heard(chat, has_heard);
+    }
+
     /// Whether the bundle configures a server by this name.
     pub fn has_server(&self, server: &str) -> bool {
         self.lock_inner()
@@ -3409,10 +3415,11 @@ impl McpClientTools {
         earlier: &Earlier,
     ) -> Option<ToolOutcome> {
         // An order for something else may be the same one, asked for in other words. One still
-        // running is just another order.
-        let others = earlier.others.iter();
-        let others = others.filter(|u| contract.buys && !u.under_way);
+        // running is just another order, unless another job of the chat sent it.
         let message = sending.cancel.message();
+        let beside = |u: &Unanswered| u.sent_beside(&sending.ctx.session_id, message.as_ref());
+        let others = earlier.others.iter();
+        let others = others.filter(|u| contract.buys && (!u.under_way || beside(u)));
         let to = |u: &Unanswered| Reader {
             session: &sending.ctx.session_id,
             // Only another go at the same thing can be taken for the one still open, but a turn
