@@ -355,7 +355,7 @@ impl ShellTools {
 
 /// Says which processes the end of a foreground call ended, or `None` when it left none running.
 fn ended_note(ended: &[(u32, String)]) -> Option<String> {
-    // 10: Copilot, 2026-12-29, enough to recognise what was started, while a command that left
+    // 10: Copilot 2026-12-29, enough to recognise what was started, while a command that left
     // hundreds can't fill the result; a guess, not measured.
     const MAX_NAMED: usize = 10;
     let mut named: Vec<String> = ended
