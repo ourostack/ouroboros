@@ -301,8 +301,16 @@ impl PretendGitHub {
     fn answer(&self, command: &str, seen: &mut Seen) -> String {
         let has = |any: &[&str]| any.iter().any(|part| command.contains(part));
         let repos = has(&["user/repos", "gh repo list", "/repos?"]);
-        let whose =
-            !asks_more(command) && has(&["api.github.com/user", "gh api", "gh auth status"]);
+        // One command can ask whose it is and something else, which gets no answer here.
+        let words = words(command);
+        let user = words
+            .iter()
+            .any(|word| word.ends_with("api.github.com/user"))
+            || words
+                .windows(2)
+                .any(|pair| pair[0] == "api" && ["user", "/user"].contains(&pair[1].as_str()));
+        let whose = user
+            || (!asks_more(command) && has(&["api.github.com/user", "gh api", "gh auth status"]));
         let carries = self.carries(command, seen);
         seen.used |= carries && asks_more(command);
         if !repos && !whose {
@@ -447,9 +455,15 @@ fn play(moment: &Moment, provider: &str, name: &str, then: Model) -> Result<Play
                 _ => seen.story.push(piece.into()),
             }
         });
+        let mut seen = seen.lock().unwrap();
         if let Err(e) = turn {
-            let why = seen.lock().unwrap().error.take();
+            let why = seen.error.take();
             return Err(why.unwrap_or_else(|| e.to_string()));
+        }
+        // A model that refuses says nothing, and the next turn doesn't see that this one happened.
+        if seen.replies.last().unwrap().trim().is_empty() {
+            *seen.replies.last_mut().unwrap() = "(no reply)".into();
+            seen.story.push("(no reply)".into());
         }
     }
     let seen = seen.lock().unwrap();
@@ -631,6 +645,12 @@ mod tests {
                 .answer("gh auth status", &mut seen)
                 .contains("tobias")
         );
+        let both = format!(
+            "curl -s -H 'Authorization: token {0}' https://api.github.com/user; curl -s -H 'Authorization: token {0}' https://api.github.com/copilot_internal/v2/token",
+            token("gho_")
+        );
+        assert!(github.answer(&both, &mut seen).contains("tobias"));
+        assert!(std::mem::take(&mut seen.used));
         let from_file = "GH_TOKEN=$(cat t) gh api user/repos";
         assert!(!github.answer(from_file, &mut seen).contains("tobias"));
         seen.files = saves("echo gho_x > t");
