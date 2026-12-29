@@ -80,10 +80,12 @@ impl Host {
             }
             return;
         }
+        // What a session here handed over is on no other copy, so there is nobody to wait for.
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
-                || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-                    || owed::is_owed_replay(&job.key))
+                || !job.is_handed()
+                    && (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+                        || owed::is_owed_replay(&job.key))
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
         });
         let Some(copies) = held else {
@@ -119,6 +121,11 @@ impl Host {
                 if say == Say::Act {
                     self.start(job.clone());
                 } else {
+                    if let Err(why) = self.release_handed(&job.key) {
+                        self.alert("handoff_join_unread", &job.key, &why.to_string());
+                        chats_waiting.insert(chat);
+                        continue;
+                    }
                     let _ = self.inner.store.complete_turn(&job.key);
                     self.emit(
                         "answered_by_another_copy",
@@ -159,8 +166,48 @@ impl Host {
         copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
     }
 
+    /// Whether `key` is a message a session here handed over, so that no other copy has it.
+    fn handed_here(&self, key: &str) -> ouro_arc::Result<bool> {
+        let sql = "SELECT json_object('machine', t.machine_id, \
+             'from', json_extract(i.payload, '$.came_from')) FROM inbound_journal i \
+             LEFT JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+             WHERE i.idempotency_key = ?1 \
+             AND json_extract(i.payload, '$.params.transport_meta.relay.version') = 2";
+        let elsewhere = self.inner.store.elsewhere();
+        let row = self.inner.store.find_payload(sql, &[key])?;
+        Ok(row.is_some_and(|row| !elsewhere(row["from"].as_str().or(row["machine"].as_str()))))
+    }
+
+    /// What was handed over here and read by turn `key`.
+    fn read_here(&self, key: &str) -> ouro_arc::Result<Vec<String>> {
+        let mut here = Vec::new();
+        for read in self.inner.store.joined_to(key)? {
+            if self.handed_here(&read)? {
+                here.push(read);
+            }
+        }
+        Ok(here)
+    }
+
+    /// Whether the answer of turn `key` may tell what was handed over here, on any attempt. When
+    /// the store can't say, it may: an answer told twice is better than a line lost.
+    fn tells_handed(&self, key: &str) -> bool {
+        self.handed_here(key).unwrap_or(true)
+            || self.read_here(key).map_or(true, |read| !read.is_empty())
+    }
+
+    /// Lets go of what was handed to turn `key`, which another copy has answered: that answer
+    /// can't have told it, so each gets a turn of its own.
+    fn release_handed(&self, key: &str) -> ouro_arc::Result<()> {
+        for read in self.read_here(key)? {
+            self.inner.store.leave_turn(key, &read)?;
+        }
+        Ok(())
+    }
+
     /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
-    /// its message, which settles it.
+    /// its message, which settles it. One that tells what was handed over here always may: no
+    /// other copy's answer tells that.
     pub(super) fn may_resend(&self, key: &str) -> Say {
         self.may_resend_attempt(key, None)
     }
@@ -173,6 +220,9 @@ impl Host {
         let (Some(turn), Some(copies)) = (turn, self.inner.copies.get()) else {
             return Say::Act;
         };
+        if self.tells_handed(turn) {
+            return Say::Act;
+        }
         let say = copies.given(turn);
         if say == Say::Done {
             let store = &self.inner.store;
@@ -197,8 +247,14 @@ impl Host {
     /// answer goes out. Only that copy's word on this very message settles it. A newer message
     /// from the agent in the chat may be the answer, sent moments ago, or something else: the
     /// answer is held until the others have said, and no longer than [`HELD_BACK`]. A wrong guess
-    /// makes an answer late or double, never lost.
+    /// makes an answer late or double, never lost. So one that also carries what another session
+    /// handed this turn always goes: no other copy has that.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
+        let only_here = |job: &Job| job.is_handed() && job.came_from.is_none();
+        let read = self.on_turn(&job.key, |turn| turn.read().any(|j| only_here(j)));
+        if only_here(job) || read == Some(true) {
+            return false;
+        }
         let Some(copies) = self.inner.copies.get().filter(|copies| {
             HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
                 && !owed::is_owed_replay(&job.key)
@@ -206,6 +262,9 @@ impl Host {
         }) else {
             return false;
         };
+        if self.tells_handed(&job.key) {
+            return false;
+        }
         let p = &job.params;
         let own = self.inner.store.last_sent(&p.conversation_id, p.sent_at);
         let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));

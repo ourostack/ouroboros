@@ -764,7 +764,19 @@ impl World {
     /// Runs a turn in `session` whose model calls `send_message` to `conversation_id`, and
     /// returns the tool's receipt.
     fn send_message(&self, session: &str, conversation_id: &str, text: &str) -> Value {
-        let receipt = self.send_message_text(session, conversation_id, text);
+        let shown = self.send_message_text(session, conversation_id, text);
+        let requests = self.model.requests.lock().unwrap();
+        let whole = requests.iter().rev().find_map(|r| {
+            r.messages.last()?.content.iter().find_map(|b| match b {
+                ouro_core::ContentBlock::ToolResult { content, .. }
+                    if content.starts_with(&shown) =>
+                {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+        });
+        let receipt = whole.unwrap_or(shown);
         serde_json::from_str(&receipt).unwrap_or_else(|e| panic!("receipt {receipt:?}: {e}"))
     }
 
@@ -908,8 +920,11 @@ fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
         );
         let host = world.daemon.sense_host().unwrap();
         assert!(host.wait_idle(WAIT));
-        let receipt = world.send_message("cli:dispatch", "bridge", line);
-        assert_eq!(receipt["delivered"], true, "{receipt}");
+        let recorder = world.daemon.outbound_recorder("send_message");
+        let from = Some("cli:dispatch");
+        recorder
+            .send(&host, "imessage", "bridge", line, "bridge-1", from)
+            .unwrap();
         clock.advance(60_000);
         world.inbound("bridge", question);
         assert!(host.wait_idle(WAIT));
@@ -1074,41 +1089,6 @@ fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
         "No problem, see you soon.",
     );
     assert_eq!(world.records("imessage:chat-2"), vec![record]);
-}
-
-#[test]
-fn a_send_into_a_conversation_whose_turn_is_running_lands_when_that_turn_ends() {
-    let (world, _) = World::at_send_time();
-    world.deliver("chat-3", &format!("{HOLD} Are we still on for tonight?"));
-    world.model.wait_until_held();
-
-    let receipt = world.send_message("cli:owner", "chat-3", "Your table is booked for 7.");
-    assert!(receipt.get("session_record").is_none(), "{receipt}");
-    assert!(world.records("imessage:chat-3").is_empty());
-
-    world.model.release();
-    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
-    let sent = world.outbox.sent();
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(
-        sent[1],
-        ("chat-3".into(), "Your table is booked for 7.".into())
-    );
-    let history = world.history("imessage:chat-3");
-    assert_eq!(
-        history.last().unwrap(),
-        &(
-            "assistant".to_string(),
-            sent_by("cli:owner", "Your table is booked for 7.")
-        ),
-        "{history:?}"
-    );
-
-    world.inbound("chat-3", "Perfect, thank you.");
-    assert_eq!(
-        world.records("imessage:chat-3"),
-        vec![sent_by("cli:owner", "Your table is booked for 7.")]
-    );
 }
 
 #[test]
@@ -1736,33 +1716,27 @@ fn an_unconfirmed_message_is_not_said_again_by_the_turn_running_in_the_chat() {
 }
 
 #[test]
-fn a_workers_message_to_a_quiet_chat_is_sent_and_starts_no_turn_there() {
+fn a_workers_message_to_a_quiet_chat_is_told_by_the_chats_own_turn() {
     let (world, _) = World::at_send_time();
     world.deliver_from(FAMILY_PHONE, "chat-9", "free for the npm sign-in?");
     world.outbox.wait_for(1);
 
-    let worker = "mcp:friend-ari:worker-1";
     let text = "Here's the sign-in link: https://x/1";
-    let receipt = world.send_message(worker, "chat-9", text);
-    assert!(receipt.get("handed").is_none(), "{receipt}");
-    assert!(receipt["message_id"].is_string(), "{receipt}");
+    let receipt = world.send_message("mcp:friend-ari:worker-1", "chat-9", text);
+    assert_eq!(receipt["handed"], true, "{receipt}");
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
 
-    // The person gets the worker's words as written, recorded in the chat like any other
-    // proactive send; no turn ran in the chat to (maybe fail to) say them.
     let sent = world.outbox.sent();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[1], ("chat-9".to_string(), text.to_string()));
-    assert_eq!(
-        world.records("imessage:chat-9"),
-        vec![sent_by(worker, text)]
-    );
+    assert_eq!(sent[1].0, "chat-9");
+    assert!(world.records("imessage:chat-9").is_empty());
     let requests = world.model.requests.lock().unwrap();
+    let read = requests.last().unwrap().messages.last().unwrap().text();
     assert!(
-        !requests.iter().any(|r| serde_json::to_string(&r.messages)
-            .unwrap()
-            .contains("from your session")),
-        "nothing was handed to a turn"
+        read.contains("from your session mcp:friend-ari:worker-1"),
+        "{read}"
     );
+    assert!(read.ends_with(text), "{read}");
 }
 
 #[test]
@@ -1801,7 +1775,7 @@ fn another_sessions_message_joins_the_turn_running_in_the_chat() {
 }
 
 #[test]
-fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
+fn a_message_the_running_turn_never_read_gets_the_chats_next_turn_once() {
     let (world, _) = World::at_send_time();
     world.deliver_from(FAMILY_PHONE, "chat-13", &format!("{HOLD} yes"));
     world.model.wait_until_held();
@@ -1816,14 +1790,17 @@ fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
     assert_eq!(again["handed"], true, "{again}");
     let asked = world.model.requests.lock().unwrap().len();
 
-    // The turn was on its last step, so it ends without reading it.
+    // The turn was on its last step, so it ends without reading it, and the chat's next one does.
     world.model.release();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
     let sent = world.outbox.sent();
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[1], ("chat-13".to_string(), text.to_string()));
-    assert_eq!(world.records("imessage:chat-13"), [sent_by(other, text)]);
-    assert_eq!(world.model.requests.lock().unwrap().len(), asked);
+    assert_ne!(sent[1].1, text, "it went out as written");
+    assert!(world.records("imessage:chat-13").is_empty());
+    let requests = world.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), asked + 1);
+    let read = requests.last().unwrap().messages.last().unwrap().text();
+    assert!(read.ends_with(text), "{read}");
 }
 
 fn run_running_turn(expected_stall: Option<&str>) {
@@ -1877,11 +1854,10 @@ fn running_turn_process() {
     step("waiting for the turn to end");
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
     let sent = world.outbox.sent();
-    assert_eq!(sent.len(), 3, "{sent:?}");
-    // The turn wrote before it read the link and not after, so the link follows as written.
     assert_eq!(sent[1], ("chat-10".into(), UPDATE_TEXT.into()));
-    assert_eq!(sent[2], ("chat-10".into(), link.into()));
-    let guidance = "[from your session mcp-v1:worker, for this chat;";
+    // The turn read the link, so what it says of it is the turn's own.
+    assert!(sent.iter().all(|(_, text)| text != link), "{sent:?}");
+    let guidance = "[from your session mcp-v1:worker, handoff id";
     step("checking the model requests");
     let requests = world.model.requests.lock().unwrap();
     let answering = requests
@@ -1904,10 +1880,7 @@ fn running_turn_process() {
     drop(requests);
 
     step("reading the chat histories");
-    assert_eq!(
-        world.records("imessage:chat-10"),
-        vec![sent_by("mcp-v1:worker", link)]
-    );
+    assert!(world.records("imessage:chat-10").is_empty());
     assert_eq!(
         world.records("imessage:chat-11"),
         vec![sent_by("mcp-v1:worker", "Elsewhere: lunch at 1.")]

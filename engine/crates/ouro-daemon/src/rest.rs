@@ -452,12 +452,20 @@ impl Rest {
 }
 
 /// What `rest` takes. The last two are only for a phone call.
-const FIELDS: [&str; 5] = ["reason", "react", "react_to", "hang_up", "hang_up_silently"];
+const FIELDS: [&str; 6] = [
+    "reason",
+    "react",
+    "react_to",
+    "hang_up",
+    "hang_up_silently",
+    "left",
+];
 
 impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
+            "left":{"type":"array","description":"Handoffs read but not passed on. Each goes back once, with why, only to its originating chat or open job.","items":{"type":"object","required":["id","why"],"additionalProperties":false,"properties":{"id":{"type":"string"},"why":{"type":"string"}}}},
             "reason":{"type":"string","description":"Why stay quiet, in a few words your other sessions see. For example: already answered, or they're off to bed."},
             "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
             "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
@@ -490,7 +498,7 @@ impl ToolExecutor for Rest {
             .is_some_and(|args| args.keys().any(|k| !FIELDS.contains(&k.as_str())))
         {
             return ToolOutcome::error(
-                "Use only reason, react, react_to and, on a phone call, hang_up and hang_up_silently.",
+                "Use only reason, react, react_to, left and, on a phone call, hang_up and hang_up_silently.",
             );
         }
         let reason = self
@@ -501,6 +509,23 @@ impl ToolExecutor for Rest {
             why => format!("rested: {why}"),
         };
         let mut receipt = json!({"session":ctx.session_id, "reason":reason});
+        if !call.input["left"].is_null() {
+            let left = match serde_json::from_value::<Vec<ouro_sense_host::relay::Left>>(
+                call.input["left"].clone(),
+            ) {
+                Ok(left) => left,
+                Err(e) => return ToolOutcome::error(format!("left needs [{{id, why}}]: {e}")),
+            };
+            if !left.is_empty() {
+                let Some(host) = &self.host else {
+                    return ToolOutcome::error("left requires this chat's attached host");
+                };
+                if let Err(e) = host.leave_handed(&self.key, &left) {
+                    return ToolOutcome::error(e);
+                }
+            }
+            receipt["left"] = json!(left);
+        }
         let react = &call.input["react"];
         if !react.is_null() && react.as_str().is_none_or(|name| !name.trim().is_empty()) {
             let Some(name) = react.as_str().map(str::trim).filter(|s| s.len() <= 64) else {

@@ -1,0 +1,1 @@
+A job's news and messages from other sessions are saved for the destination chat's own turn, rather than sent by a second notification session. Handoffs keep the requesting person, thread, trust, fact times, files and execution receipts; a chat can explicitly return a handoff it chooses not to pass on.

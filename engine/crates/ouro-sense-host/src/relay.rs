@@ -1,27 +1,62 @@
-//! One voice per chat: a message another of the agent's sessions wants a person to get goes out
-//! through the turn running in that person's chat, so the two don't talk past each other.
-//!
-//! [`crate::host::Host::relay`] puts the message in that turn's context before its next step, so
-//! the turn says it in its own next message. It costs no model turn of its own, ever: what the
-//! turn ends without saying (it never read it, rested, failed, or waits on an approval) is sent
-//! as written, once, right after it. So is a message from a session trusted below the person the
-//! turn answers, which the turn never reads. When the turn read it and wrote something without
-//! it, or a message holding it may not have arrived, the agent is woken to judge
-//! ([`crate::runner::TurnRunner::left_out`]), once no send still being tried and no failed
-//! turn's next attempt can say it. Ordinary omissions from one turn with the same writer trust
-//! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
-//! once: see [`IN_DOUBT`].
-//!
-//! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
-//! and the caller sends the message itself.
-//!
-//! A handed message is journaled like an inbound one, under the key its direct send would have
-//! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
-//! is never taken for the person's words.
+//! A handoff is saved as inbound work for the destination chat's own turn.
+//! It joins only a turn with the same audience, thread and trust; otherwise it runs next.
+//! Legacy framing and settlement remain for handoffs saved by older releases.
 
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// The origin and evidence of a handoff, saved with it rather than inferred from the next speaker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelayContext {
+    pub requester: Option<InboundParams>,
+    pub origin: Option<InboundParams>,
+    pub thread_id: Option<String>,
+    pub seen_at: Option<Value>,
+    pub files: Vec<ouro_sense_sdk::AttachmentRef>,
+    pub ran: Vec<String>,
+    pub returned: bool,
+    /// Another machine's call brought it here, so that machine knows its task and this one doesn't.
+    pub forwarded: bool,
+    /// An agent's or a mailbox's quiet chat gives it a turn too, though the caller could send it.
+    #[serde(skip)]
+    pub own_turn: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Left {
+    pub id: String,
+    pub why: String,
+}
+
+pub fn chat_owned(p: &InboundParams) -> bool {
+    p.transport_meta[RELAY_META]["version"] == 2
+}
+
+pub(crate) fn context_of(p: &InboundParams) -> Result<RelayContext, String> {
+    serde_json::from_value(p.transport_meta[RELAY_META]["context"].clone())
+        .map_err(|e| format!("could not read the saved handoff context: {e}"))
+}
+
+pub(crate) fn framed(handed: &Handed<'_>, context: &RelayContext) -> String {
+    let seen = match &context.seen_at {
+        Some(Value::String(at)) => format!("When these facts were true: {at}."),
+        Some(at) => format!("When these facts were true: {at}."),
+        None => "This session doesn't say when this was true.".into(),
+    };
+    format!(
+        "{HEAD}{}, handoff id {}; the person here didn't write this. \
+         Read it and answer in this chat, not as another notification. {seen} \
+         If you choose not to pass it on, rest with left: [{{id, why}}].]\n{}",
+        handed.from, handed.key, handed.text
+    )
+}
+
+/// The senses with no chat where a message can wait for its next turn.
+pub const NOT_CHATS: [&str; 4] = ["voice", "cli", "ahp", "mcp"];
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
 pub const RELAY_META: &str = "relay";
@@ -46,9 +81,9 @@ pub const SEEN_TO: &str = "What another of your sessions gave you to say here, a
 /// What [`crate::host::Host::relay`] did with an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relayed {
-    /// The chat's turn has it, or it goes out right after that turn.
+    /// Saved for the chat's own turn.
     Handed,
-    /// No turn is running in the chat; nothing was journaled, so the caller sends it.
+    /// The sender is the destination chat's own session; it sends its own reply.
     NoRunningTurn,
     /// The same item was handed over before; nothing new happened.
     AlreadyHanded,

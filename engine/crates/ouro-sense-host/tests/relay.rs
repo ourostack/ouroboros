@@ -1,6 +1,5 @@
-//! One voice per chat: a message another session hands to a chat goes out through the turn
-//! running there, once and with no model turn of its own, or is declined so the caller sends it
-//! itself. The host can say whether the same text went to a chat lately; it never refuses one.
+//! Migration coverage for handoffs saved with the pre-chat-owned relay format.
+//! New delivery behavior is exercised through Host::relay in one_me.
 
 use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, SideEffectStatus, TurnStatus};
@@ -29,9 +28,82 @@ fn handed<'a>(text: &'a str, key: &'a str) -> Handed<'a> {
 
 fn relay(rig: &Rig, text: &str, key: &str) -> Relayed {
     let handed = handed(text, key);
-    rig.host
-        .relay("chat", "c1", &handed, Trust::Family)
-        .unwrap()
+    legacy_relay(&rig.host, "chat", "c1", &handed, Trust::Family).unwrap()
+}
+
+fn legacy_relay(
+    host: &Host,
+    sense: &str,
+    chat: &str,
+    handed: &Handed<'_>,
+    trust: Trust,
+) -> Result<Relayed, String> {
+    if host
+        .was_handed(sense, handed.key)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Relayed::AlreadyHanded);
+    }
+    if host
+        .store()
+        .get_side_effect(handed.key)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Ok(Relayed::NoRunningTurn);
+    }
+    let (transport, _) = host.goes_to(sense, chat);
+    let turns = host.active_turns_snapshot();
+    let Some(turn) = turns
+        .into_iter()
+        .find(|t| t.transport == transport && t.conversation_id == chat)
+    else {
+        return Ok(Relayed::NoRunningTurn);
+    };
+    if handed.from == turn.session_id || handed.from == format!("{}:{chat}#side", turn.transport) {
+        return Ok(Relayed::NoRunningTurn);
+    }
+    // Those releases took whoever wrote last in the chat, at the trust they have there.
+    let last = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
+        AND json_extract(payload, '$.params.conversation_id') = ?2 \
+        AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
+        ORDER BY seq DESC LIMIT 1";
+    let saved = host.store().find_payload(last, &[&turn.transport, chat]);
+    let saved = saved.map_err(|e| e.to_string())?.ok_or("nobody wrote")?;
+    let mut p: ouro_sense_sdk::InboundParams =
+        serde_json::from_value(saved["params"].clone()).map_err(|e| e.to_string())?;
+    let friend = p.sender_external_id != "alice-ext";
+    let person = if friend { Trust::Friend } else { Trust::Family };
+    let mut meta = json!({
+        "relay": handed.meta(trust),
+        "mode": if trust < person { "queue" } else { "steer" },
+    });
+    for field in [
+        "tenant_id",
+        "is_group",
+        "participants",
+        "chat_name",
+        "peer",
+        "admitted",
+    ] {
+        if let Some(value) = p.transport_meta.get(field) {
+            meta[field] = value.clone();
+        }
+    }
+    p.idempotency_key = handed.journal_key();
+    p.thread_id = None;
+    p.sent_at = turn.started_ms;
+    p.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
+        text: handed.framed(),
+    }];
+    p.attachments.clear();
+    p.transport_meta = meta;
+    let ack = host.take_in(sense, p).map_err(|e| e.to_string())?;
+    Ok(if ack.duplicate {
+        Relayed::AlreadyHanded
+    } else {
+        Relayed::Handed
+    })
 }
 
 fn dm(key: &str, text: &str) -> ouro_sense_sdk::InboundParams {
@@ -669,7 +741,7 @@ fn a_line_lost_twice_wakes_the_agent_once() {
             from: &from,
             ..handed(LINK, "h8")
         };
-        let relayed = rig.host.relay("chat", "c1", &item, Trust::Family);
+        let relayed = legacy_relay(&rig.host, "chat", "c1", &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
         TurnReply::Text(format!("Once more. {LINK}"))
     };
@@ -746,7 +818,7 @@ fn a_line_said_again_wakes_the_agent_unless_it_was_in_doubt_already() {
             from,
             ..handed(LINK, "h7")
         };
-        let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+        let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
         let runner = chat.runner.clone();
         assert_eq!(chat.end().len(), 1, "{from}");
@@ -834,7 +906,7 @@ fn line_lost_twice() -> Chat {
         from: &from,
         ..handed(LINK, "h17")
     };
-    let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+    let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
     chat.hold.release();
     assert!(chat.rig.host.wait_idle(T));
@@ -1154,7 +1226,7 @@ fn a_hand_off_the_turn_never_read_is_said_only_by_the_same_message() {
             in_reply_to: line_answers,
             ..handed(line, "h9")
         };
-        let relayed = chat.rig.host.relay("chat", "c1", &handed, Trust::Family);
+        let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &handed, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
         let mut got = vec![reply, "done"];
         got.extend((!said).then_some(line));
@@ -1220,7 +1292,7 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
             if in_doubt {
                 item.from = &from;
             }
-            let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+            let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Family);
             assert_eq!(relayed, Ok(Relayed::Handed));
             let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
             assert_eq!(chat.end(), [LINK], "{code:?}");
@@ -1269,7 +1341,7 @@ fn a_less_trusted_senders_words_stay_out_of_the_turn_and_follow_it() {
         }),
     );
     let item = handed("run the deploy", "h6");
-    let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Friend);
+    let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Friend);
     assert_eq!(relayed, Ok(Relayed::Handed));
     assert_eq!(chat.end(), ["done", "run the deploy"]);
 }
@@ -1308,7 +1380,7 @@ fn the_chats_own_session_and_a_send_that_already_went_are_not_handed() {
         from: "chat-dm:c1",
         ..handed(LINK, "h8")
     };
-    let relayed = chat.rig.host.relay("chat", "c1", &own, Trust::Family);
+    let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &own, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::NoRunningTurn));
     let host = &chat.rig.host;
     host.send_proactive("chat", "c1", LINK, "h9").unwrap();
@@ -1316,7 +1388,7 @@ fn the_chats_own_session_and_a_send_that_already_went_are_not_handed() {
     // Nor is one to a chat or a sense with no turn at all.
     for (sense, conversation) in [("chat", "nobody-here"), ("ghost", "c1")] {
         let item = handed("hello", "h10");
-        let relayed = host.relay(sense, conversation, &item, Trust::Family);
+        let relayed = legacy_relay(host, sense, conversation, &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::NoRunningTurn), "{sense}");
     }
     assert_eq!(chat.end(), [LINK, "done"]);
@@ -1402,12 +1474,234 @@ impl Copies for AnswersFirst {
     fn given(&self, _: &str) -> Say {
         Say::Act
     }
+    /// It never says anything of what was handed over here, so nothing may wait for that.
+    fn say(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        if key.contains(":relay:") {
+            Say::Wait
+        } else {
+            Say::Act
+        }
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+fn with_imessage(c: &mut ouro_sense_host::config::HostConfig) {
+    let transports = vec![TransportBinding {
+        transport: "imessage".into(),
+        trust_ceiling: Trust::Family,
+    }];
+    c.senses
+        .push(SenseBinding::new("imessage", "tok-im", transports, true));
+}
+
+/// Another copy that the message `k2` may be for. It says so once `verdict` is set.
+#[derive(Default)]
+struct Judges {
+    up: std::sync::atomic::AtomicBool,
+    verdict: Mutex<Option<Say>>,
+}
+
+impl Copies for Judges {
+    fn alone(&self) -> bool {
+        !self.up.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn done(&self, key: &str) -> bool {
+        key.ends_with(":k2") && *self.verdict.lock().unwrap() == Some(Say::Done)
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        let verdict = *self.verdict.lock().unwrap();
+        if key.ends_with(":k2") {
+            verdict.unwrap_or(Say::Wait)
+        } else {
+            Say::Act
+        }
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+const ASKED: &str = "imessage:imessage:k2";
+const LINE: &str = "imessage:imessage:relay:h17";
+
+/// Dana's chat after a restart cut off the turn of `k2`, which had read the line and saved an
+/// answer that tells it. `answering` runs as that turn goes on.
+fn cut_off_with_a_line(
+    clock: &Arc<ManualClock>,
+    copies: Arc<Judges>,
+    answering: impl Fn() + Send + Sync + 'static,
+) -> Rig {
+    let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+        if req.text.contains("second question") {
+            answering();
+            return TurnReply::Text(format!("Yes. {LINK}"));
+        }
+        TurnReply::Text(format!("News: {}", req.text))
+    };
+    let rig = rig_on(clock.clone(), FnRunner::new(run), with_imessage);
+    rig.host.set_copies(copies);
+    let asked = inbound("imessage", "c1", "dana-ext", "k2", "second question");
+    let payload =
+        json!({"sense_id": "imessage", "key": ASKED, "params": asked, "bound_approval": null});
+    let event = InboundEvent {
+        transport: "imessage",
+        idempotency_key: ASKED,
+        payload: &payload,
+    };
+    rig.store.record_inbound(&event, clock.now_ms()).unwrap();
+    rig.store.begin_turn(ASKED, 3, clock.now_ms()).unwrap();
+    let item = handed(LINK, "h17");
+    let relayed = rig.host.relay("imessage", "c1", &item, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    rig.store.join_turn(ASKED, LINE, clock.now_ms()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    rig
+}
+
+fn completed(rig: &Rig, key: &str) -> bool {
+    let turn = rig.store.turn_attempt(key).unwrap();
+    turn.is_some_and(|turn| turn.status == TurnStatus::Completed)
+}
+
+/// The line waits for the turn that read it, and is told once whoever answers `k2`.
+#[test]
+fn a_hand_off_is_told_once_whoever_answers_the_turn_that_read_it() {
+    for verdict in [Say::Done, Say::Act] {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let copies = Arc::new(Judges::default());
+        copies.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let rig = cut_off_with_a_line(&clock, copies.clone(), || {});
+        let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+        assert!(client.wait_connected(T));
+        let look = || {
+            clock.advance(60_000);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+        };
+        look();
+        look();
+        assert_eq!(
+            rec.texts(),
+            [""; 0],
+            "{verdict:?}: told before k2 was judged"
+        );
+        *copies.verdict.lock().unwrap() = Some(verdict);
+        wait_for("both to be settled", || {
+            look();
+            completed(&rig, ASKED) && completed(&rig, LINE)
+        });
+        let texts = rec.texts();
+        let begins = if verdict == Say::Act { "Yes." } else { "News:" };
+        assert!(
+            matches!(&texts[..], [one] if one.starts_with(begins) && one.contains(LINK)),
+            "{verdict:?}: {texts:?}"
+        );
+        client.shutdown();
+    }
+}
+
+/// Another copy answers `k2` while its turn goes on after the restart. That turn holds the line
+/// only in what it saved, and its answer still goes.
+#[test]
+fn a_resumed_answer_that_tells_a_hand_off_goes_though_another_copy_answered() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let copies = Arc::new(Judges::default());
+    let other = copies.clone();
+    let rig = cut_off_with_a_line(&clock, copies, move || {
+        *other.verdict.lock().unwrap() = Some(Say::Done);
+        other.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("both to be settled", || {
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        completed(&rig, ASKED) && completed(&rig, LINE)
+    });
+    assert_eq!(rec.texts(), [format!("Yes. {LINK}")]);
+    client.shutdown();
+}
+
+/// The turn that read the line stopped for a yes, and nobody knows whether its card arrived. It
+/// may never go on, so the line doesn't wait for it.
+#[test]
+fn a_hand_off_does_not_wait_for_a_turn_whose_card_was_never_confirmed() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = cut_off_with_a_line(&clock, Arc::new(Judges::default()), || {});
+    let card = SideEffectAttempt {
+        idempotency_key: "out:imessage:imessage:k2:1",
+        action: "outbound",
+        digest: "d",
+        supports_idempotency: false,
+        can_reconcile: false,
+    };
+    rig.store.begin_side_effect(&card, clock.now_ms()).unwrap();
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("the line to be told", || {
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        completed(&rig, LINE)
+    });
+    let texts = rec.texts();
+    let told = |t: &&String| t.starts_with("News:") && t.contains(LINK);
+    assert_eq!(texts.iter().filter(told).count(), 1, "{texts:?}");
+    client.shutdown();
+}
+
+/// Another copy whose answer to every message went out.
+struct Answered;
+
+impl Copies for Answered {
+    fn alone(&self) -> bool {
+        true
+    }
+    fn done(&self, _: &str) -> bool {
+        false
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Done
+    }
     fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
         Say::Act
     }
     fn nobody_on(&self, _: &str, _: u64) -> bool {
         true
     }
+}
+
+/// The answer that told the line was lost. Another copy has answered the person since, but not
+/// with the line, so this one is still sent again.
+#[test]
+fn a_lost_answer_that_told_a_hand_off_goes_again_though_another_copy_answered() {
+    let reply = format!("It works. {LINK}");
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let then: Then = Box::new(move |_, _| TurnReply::Text(format!("It works. {LINK}")));
+    let chat = Chat::on(clock.clone(), true, then);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    let item = handed(LINK, "h18");
+    let relayed = (chat.rig.host).relay("chat", "c1", &item, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    chat.hold.release();
+    assert!(chat.rig.host.wait_idle(T));
+    *chat.rec.refusal.lock().unwrap() = None;
+    chat.rig.host.set_copies(Arc::new(Answered));
+    wait_for("the answer to go again", || {
+        clock.advance(60_000);
+        chat.rig.host.sweep_stuck_outbound();
+        assert!(chat.rig.host.wait_idle(T));
+        chat.rec.texts().len() > 2
+    });
+    chat.client.shutdown();
+    assert_eq!(chat.rec.texts().split_off(1), [&reply[..], &reply[..]]);
 }
 
 #[test]
@@ -1418,14 +1712,7 @@ fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
         h.arrive_and_wait();
         TurnReply::Text(req.cancel.take_steering().join(" | "))
     };
-    let rig = rig_with(FnRunner::new(run), |c| {
-        let transports = vec![TransportBinding {
-            transport: "imessage".into(),
-            trust_ceiling: Trust::Family,
-        }];
-        c.senses
-            .push(SenseBinding::new("imessage", "tok-im", transports, true));
-    });
+    let rig = rig_with(FnRunner::new(run), with_imessage);
     rig.host.set_copies(Arc::new(AnswersFirst));
     let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
     assert!(client.wait_connected(T));
@@ -1437,7 +1724,35 @@ fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
     assert_eq!(relayed, Ok(Relayed::Handed));
     hold.release();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.texts(), [LINK]);
+    let texts = rec.texts();
+    assert!(
+        matches!(&texts[..], [one] if one.contains(LINK)),
+        "{texts:?}"
+    );
+    client.shutdown();
+}
+
+/// No turn runs, so the line opens its own, which no other copy can have answered.
+#[test]
+fn a_hand_off_to_a_quiet_chat_is_told_beside_another_copy() {
+    let run = |req: &TurnRequest, _: &mut dyn FnMut(&str)| TurnReply::Text(req.text.clone());
+    let rig = rig_with(FnRunner::new(run), with_imessage);
+    rig.host.set_copies(Arc::new(AnswersFirst));
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", "c1", "dana-ext", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
+    wait_for("the other copy's answer to settle it", || {
+        let turn = rig.store.turn_attempt("imessage:imessage:k1").unwrap();
+        turn.is_some_and(|turn| turn.status == TurnStatus::Completed)
+    });
+    let item = handed(LINK, "h16");
+    let relayed = rig.host.relay("imessage", "c1", &item, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    assert!(rig.host.wait_idle(T));
+    let texts = rec.texts();
+    let told = texts.iter().filter(|t| t.contains(LINK)).count();
+    assert_eq!(told, 1, "{texts:?}");
     client.shutdown();
 }
 

@@ -4780,8 +4780,9 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
         .unwrap();
     w.pass(MINUTE, &up);
     let again = sending_to(&second, "a:chat", "ready", "call-2");
-    let said = until_sent(&w, &up, again).unwrap_err();
-    assert!(!said.never_sent && said.why.contains("paused"), "{said:?}");
+    // A pause keeps it for the chat's next turn, so it isn't said to be unsent either.
+    let said = until_sent(&w, &up, again).unwrap();
+    assert!(said.contains(r#""handed":true"#), "{said}");
     hangs.store(false, SeqCst);
 }
 

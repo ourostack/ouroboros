@@ -1317,7 +1317,8 @@ impl BackgroundScheduler {
         if !reclaimed && saved.is_none() {
             return Ok(false);
         }
-        let Some(relay) = arc.reminder_handoffs(&run)?.outcome else {
+        let handoffs = arc.reminder_handoffs(&run)?;
+        let Some(relay) = handoffs.outcome else {
             return Ok(false);
         };
         // Recovery can release an old sender after the hand-off receipt was saved.
@@ -1350,9 +1351,12 @@ impl BackgroundScheduler {
              was not confirmed. Check that conversation before sending it again.",
             task.title, task.id
         );
-        if delivered {
+        if delivered && let Some(why) = &handoffs.left {
+            receipt.outcome = "rested".into();
+            receipt.summary = truncate_summary(&format!("The chat didn't pass it on: {why}"));
+        } else if delivered {
             receipt.outcome = "completed".into();
-            receipt.summary = "The busy chat sent the reminder.".into();
+            receipt.summary = "The chat's own turn read the reminder and answered.".into();
         } else {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
@@ -1374,7 +1378,8 @@ impl BackgroundScheduler {
         }
         self.publish_event(
             "scheduler_task_settled",
-            json!({"task_id": task.id, "outcome": receipt.outcome, "delivered": delivered}),
+            json!({"task_id": task.id, "outcome": receipt.outcome,
+                "delivered": receipt.outcome == "completed"}),
             now,
         );
         Ok(true)

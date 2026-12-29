@@ -287,17 +287,28 @@ pub(crate) struct TeamsSense {
 
 impl TeamsSense {
     pub(crate) fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
-        let host = build_sense_host(
-            Arc::clone(daemon),
-            Arc::new(SyntheticModel),
-            LaneName::Outward,
-            vec![],
-        )
-        .unwrap();
-        let (_path, token) = ensure_sense_token(root, "teams").unwrap();
+        Self::connect_with_model(daemon, root, Arc::new(SyntheticModel))
+    }
+
+    pub(crate) fn connect_with_model(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Self {
+        Self::connect_as(daemon, root, model, "teams")
+    }
+
+    pub(crate) fn connect_as(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        model: Arc<dyn ModelExecutor>,
+        sense: &str,
+    ) -> Self {
+        let host = build_sense_host(Arc::clone(daemon), model, LaneName::Outward, vec![]).unwrap();
+        let (_path, token) = ensure_sense_token(root, sense).unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(sense, token.trim(), Capabilities::default()),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
@@ -313,6 +324,11 @@ impl TeamsSense {
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
+    }
+
+    pub(crate) fn inbound(&self, params: &ouro_sense_sdk::InboundParams) {
+        self.client.send_inbound(params).unwrap();
+        assert!(self.host.wait_idle(Duration::from_secs(30)));
     }
 
     pub(crate) fn close(self, daemon: &Daemon) {
@@ -770,6 +786,103 @@ fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
     assert!(scheduler.tick().tasks_ran.is_empty());
     assert_eq!(task().status, "failed");
     assert!(store.cut_off_turns("scheduled:two").unwrap().is_empty());
+    assert_eq!(model.count(), 0);
+}
+
+#[test]
+fn a_reminder_given_to_a_chats_own_turn_ends_as_that_turn_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "own-turn", json!({}));
+    let clock = Arc::new(ManualClock::new(1_000));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let store = daemon.arc_store().unwrap();
+    let relays = [
+        "answered",
+        "failed",
+        "left",
+        "waiting",
+        "silent",
+        "on-its-way",
+        "lost",
+        "joined",
+    ];
+    for id in relays {
+        store.create_scheduled_task(&reminder(id, 1_000)).unwrap();
+        store
+            .claim_due_scheduled_task(1_000, "old", false, &[])
+            .unwrap()
+            .unwrap();
+        let run = format!("scheduled:{id}:1000");
+        let record = |key: &str, payload: &Value, reminder| {
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload,
+            };
+            store
+                .record_inbound_for_reminder(&event, 1_000, reminder)
+                .unwrap();
+        };
+        record(&run, &json!({"session":format!("scheduled:{id}")}), None);
+        store.begin_turn(&run, 3, 1_000).unwrap();
+        let send = format!("send-{id}");
+        let relay = json!({"sense_id":"teams","params":{"transport_meta":{"relay":{"version":2}}}});
+        record(id, &relay, Some((run.as_str(), send.as_str())));
+        store
+            .recover_incomplete_where(3, |turn| turn.inbound_key == run)
+            .unwrap();
+    }
+    store.note_turn_error("failed", "no model").unwrap();
+    store
+        .put_record(
+            "handoff_left",
+            "send-left",
+            &json!({"why":"They cancelled it."}),
+        )
+        .unwrap();
+    store.mark_unanswered("silent", 1_000).unwrap();
+    // The answer to "joined" is that of the turn that read it.
+    store.join_turn("lost", "joined", 1_000).unwrap();
+    for id in ["on-its-way", "lost"] {
+        let key = format!("out:{id}:1");
+        let attempt = SideEffectAttempt {
+            idempotency_key: &key,
+            action: "sense.outbound",
+            digest: "",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&attempt, 1_000).unwrap();
+    }
+    store.quarantine_side_effect("out:lost:1", 1_000).unwrap();
+    for id in relays.iter().filter(|id| **id != "waiting") {
+        store.complete_turn(id).unwrap();
+    }
+    let model = ScriptedModel::replying("Do not run.");
+    let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+    let errors = scheduler.tick().errors;
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    let ended = relays.map(|id| {
+        let task = store.get_scheduled_task(id).unwrap().unwrap().body;
+        let receipt = store.latest_habit_receipt(id).unwrap().unwrap();
+        (task.status, receipt.outcome)
+    });
+    let ended = ended.each_ref().map(|(s, o)| (s.as_str(), o.as_str()));
+    assert_eq!(
+        ended,
+        [
+            ("completed", "completed"),
+            ("failed", "undelivered"),
+            ("rested", "rested"),
+            ("running", "handed"),
+            ("failed", "undelivered"),
+            ("running", "handed"),
+            ("failed", "undelivered"),
+            ("failed", "undelivered"),
+        ]
+    );
+    let left = store.latest_habit_receipt("left").unwrap().unwrap();
+    assert!(left.summary.contains("They cancelled it."), "{left:?}");
     assert_eq!(model.count(), 0);
 }
 
