@@ -659,5 +659,7 @@ describe("commands that find the agent, and v1's own ones asked of an agent on o
     expect(message).not.toContain("quiet.ouro")
     expect(message).not.toContain("written no daemon log")
     expect(message).toContain("Run: ouro doctor")
+    const card = CLI_COMMANDS.find(({ name }) => name === "logs")?.ax?.errors?.find(({ code }) => code === "runs-on-v2")
+    expect(card?.means).toContain("the text names any log ouro-v2's daemon wrote")
   })
 })
