@@ -1201,9 +1201,9 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         text.push_str(&format!("Matched lines:\n{lines}\n"));
     }
     if !wake.repeats.is_empty() {
+        let lines = mark("a background command's output", &wake.repeats.join("\n"));
         text.push_str(&format!(
-            "An earlier run of the command had already printed these, so they're maybe old news:\n{}\n",
-            wake.repeats.join("\n")
+            "An earlier run of the command had already printed these, so they're maybe old news:\n{lines}\n"
         ));
         if wake.lines.is_empty() && !wake.last {
             text.push_str("This wake isn't counted.\n");

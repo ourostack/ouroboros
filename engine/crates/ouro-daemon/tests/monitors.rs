@@ -1558,6 +1558,10 @@ fn lose_job(w: &World, id: &str) {
 /// Its last wake went on a line it had already been woken for, and the news it waited for was missed.
 #[test]
 fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
+    let said = |head: &str, line: &str| {
+        let line = ouro_core::outside::mark("a background command's output", line);
+        format!("{head}:\n{line}\n")
+    };
     for paused in [false, true] {
         let w = world();
         let Some(id) = w.monitor(
@@ -1583,7 +1587,7 @@ fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
         w.clock.advance(1_000);
         assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
         let told = w.model.all().pop().unwrap();
-        assert!(told.contains("maybe old news:\nA closed\n"), "{told}");
+        assert!(told.contains(&said("maybe old news", "A closed")), "{told}");
         assert!(told.contains("1 of 2 wakes used"), "{told}");
         assert_eq!(told.contains("started again from the top"), !paused);
 
@@ -1592,7 +1596,7 @@ fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
         w.clock.advance(1_000);
         assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
         let told = w.model.all().pop().unwrap();
-        assert!(told.contains("Matched lines:\nB closed\n"), "{told}");
+        assert!(told.contains(&said("Matched lines", "B closed")), "{told}");
         assert!(!told.contains("old news:"), "{told}");
         assert!(told.contains("The watch is finished"), "{told}");
     }
