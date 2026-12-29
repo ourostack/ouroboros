@@ -1,0 +1,1 @@
+- In an AHP chat, a message queued behind a running turn now starts when you resume a paused agent, if that turn ended during the pause. Before, it stayed in the queue until another turn in that chat ended.
