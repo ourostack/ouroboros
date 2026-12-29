@@ -404,10 +404,11 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
-    /// The message whose request the turn carries on, when `inbound_key` is only the approval of
-    /// it (see `ouro_sense_host::runner::TurnRequest::answers`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<String>,
+    /// The messages whose requests the turn carries on, its own first, when `inbound_key` doesn't
+    /// say (see `ouro_sense_host::runner::TurnRequest::answers`). An older build saved one, as
+    /// `answers`.
+    #[serde(default, rename = "answers_all", skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
     /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
     /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
     /// read, and never one that needs an approval.
@@ -439,7 +440,7 @@ impl TurnRequest {
             reply_to: None,
             habit_origin: None,
             clean_context: false,
-            answers: None,
+            answers: Vec::new(),
             beside: None,
         }
     }
@@ -6966,12 +6967,16 @@ impl Daemon {
         let child_model = child_model.filter(|_| req.beside.is_none());
         let mut cfg = self.conversation_turn_config(req, model_name);
         // A clean turn isn't told what the failed one before it did or was shown.
-        let answers = req.answers.as_deref().unwrap_or(key);
-        cfg.message = Some(Arc::new(if req.clean_context {
+        let (answers, also) = match req.answers.split_first() {
+            Some((first, also)) => (first.as_str(), also),
+            None => (key, &[][..]),
+        };
+        let answering = if req.clean_context {
             Answering::afresh(answers, hands::unanswered::fresh_key())
         } else {
             Answering::new(answers)
-        }));
+        };
+        cfg.message = Some(Arc::new(answering.along_with(also)));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()

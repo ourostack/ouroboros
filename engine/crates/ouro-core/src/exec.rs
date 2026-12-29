@@ -239,6 +239,9 @@ pub struct Answering {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Answers {
     key: String,
+    /// The other messages it was asked to answer along with that one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
 }
@@ -248,6 +251,7 @@ impl Answering {
     pub fn new(key: &str) -> Self {
         Self::going_on(Answers {
             key: key.into(),
+            also: Vec::new(),
             afresh: None,
         })
     }
@@ -256,8 +260,15 @@ impl Answering {
     pub fn afresh(key: &str, id: String) -> Self {
         Self::going_on(Answers {
             key: key.into(),
+            also: Vec::new(),
             afresh: Some(id),
         })
+    }
+
+    /// It was asked to answer the messages `keys` too.
+    pub fn along_with(mut self, keys: &[String]) -> Self {
+        self.who.also = keys.to_vec();
+        self
     }
 
     /// The turn that goes on after an approval saved with `who`.
@@ -274,6 +285,11 @@ impl Answering {
 
     pub fn key(&self) -> &str {
         &self.who.key
+    }
+
+    /// Whether the message `key` is among those the turn answers.
+    pub fn is_on(&self, key: &str) -> bool {
+        self.who.key == key || self.who.also.iter().any(|k| k == key)
     }
 
     /// Whether the turn knows nothing of an earlier one that answered the same message.

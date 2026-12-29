@@ -70,6 +70,13 @@ pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
 }
 
+/// The message whose request a turn on `key` carries on: one that answers an owed message, or takes
+/// back what a side turn had, has a key of its own.
+pub(super) fn asked_in(key: &str) -> &str {
+    let key = ouro_arc::answers(key);
+    key.strip_prefix(BACK).unwrap_or(key)
+}
+
 /// The session a chat's side turns run in.
 pub(super) fn session(ck: &str) -> String {
     format!("{ck}{BESIDE}")
@@ -494,7 +501,11 @@ impl Host {
             group: self.group_of(first),
             reply_to: to.clone(),
             clean_context: true,
-            answers: None,
+            answers: errand
+                .jobs
+                .iter()
+                .map(|j| asked_in(&j.key).into())
+                .collect(),
             inbound_key: Some(errand.key.clone()),
         };
         let beside = Beside {

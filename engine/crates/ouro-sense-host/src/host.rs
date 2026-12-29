@@ -2909,6 +2909,7 @@ impl Host {
             wrote: false,
             stalled: false,
             preface: None,
+            owed: Vec::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -3016,6 +3017,7 @@ impl Host {
                 return true;
             }
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
+            ctx.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
             let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
@@ -3188,6 +3190,7 @@ impl Host {
         text.insert_str(0, &self.take_notes(&ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
+            ctx.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
@@ -3226,6 +3229,12 @@ impl Host {
         };
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
+        let mut answers = vec![side::asked_in(&ctx.origin.key).to_string()];
+        for key in ctx.owed.iter().map(|key| side::asked_in(key)) {
+            if !answers.iter().any(|k| k == key) {
+                answers.push(key.into());
+            }
+        }
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -3236,8 +3245,7 @@ impl Host {
             group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
-            // A turn that answers an owed message still answers that message.
-            answers: Some(ouro_arc::answers(&ctx.origin.key).into()),
+            answers,
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
@@ -7654,6 +7662,8 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// The chat's owed messages it was asked to answer too, by key.
+    owed: Vec<String>,
 }
 
 #[derive(Default)]
