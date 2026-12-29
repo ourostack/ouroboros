@@ -1,0 +1,351 @@
+//! Finishing what a copy that went quiet was in the middle of (#5053).
+//!
+//! A message only one machine gets is answered there. When that machine dies in the middle, its
+//! last note still names the turn and what was asked. Each other copy that has read the notes and
+//! not heard it for [`SILENT`] makes the same one-shot task of it, and the copies settle who runs
+//! that as they do for any task. No copy holds the job: should two be on it at once, each send is
+//! announced before it goes, and of two to the same person one gives way
+//! ([`Copies::gives_way`]).
+//!
+//! The turn that carries on belongs to the chat it was asked in: it is shown what was sent from
+//! there and the others are told of its sends as from there. When the first copy is back it
+//! leaves the job alone ([`Copies::carried`]).
+
+use super::{
+    Copies, FORGOTTEN, HEARD_BY_EVERY_COPY, Here, NOTE_TURNS, NOTE_WINDOW, Peer, SILENT, Say,
+    State, lock, task_run,
+};
+use crate::TurnRequest;
+use crate::heart::scheduler::is_occurrence;
+use ouro_arc::{RecentTurn, ScheduledTask, TurnStatus, answers, format_iso8601_utc};
+use ouro_core::exec::Trust;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+const CARRY_ON: &str = "carry-on-";
+
+/// A turn under way that another copy can finish, with what that takes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Unfinished {
+    key: String,
+    session: String,
+    started_ms: u64,
+    asked: String,
+    trust: Trust,
+    /// The sense its message came in on, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sense: Option<String>,
+}
+
+/// What becomes of a task that carries on another copy's turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarryOn {
+    /// It is needed, or it is no such task.
+    Needed,
+    /// The copy it was made for is back on its turn.
+    Leave,
+    /// Nothing is left to carry on.
+    Over,
+}
+
+/// The start of the id of each task that carries on the turn `key`.
+fn carries(key: &str) -> String {
+    let hash = Sha256::digest(answers(key).as_bytes());
+    let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{CARRY_ON}{hash}-")
+}
+
+/// The run of such a task `id`: due when the turn it carries on began, on every copy.
+fn run_of(id: &str) -> Option<(u64, String)> {
+    let at = id
+        .strip_prefix(CARRY_ON)?
+        .rsplit_once('-')?
+        .1
+        .parse()
+        .ok()?;
+    Some((at, task_run(id, at)))
+}
+
+/// The id of the carrying task that the turn `key` runs, if it runs one.
+fn task_of(key: &str) -> Option<&str> {
+    let id = key.strip_prefix("scheduled:")?.rsplit_once(':')?.0;
+    id.starts_with(CARRY_ON).then_some(id)
+}
+
+/// What was `asked`, with a word on the `count` files that came with it and stay on `name`.
+fn with_files(asked: &str, count: usize, name: &str) -> String {
+    match count {
+        0 => asked.to_string(),
+        1 => format!("{asked}\n[It came with a file, which is on {name}.]"),
+        n => format!("{asked}\n[It came with {n} files, which are on {name}.]"),
+    }
+}
+
+impl Peer {
+    /// Whether the notes were read long enough after its last one to call it gone.
+    fn gone(&self, state: &State) -> bool {
+        state.read_ms.saturating_sub(self.moved_ms) >= SILENT
+    }
+}
+
+impl State {
+    /// The ids of the carrying tasks the other copies began.
+    fn carried_on(&self) -> HashSet<&str> {
+        let notes = self.peers.values().map(|p| &p.note);
+        notes
+            .flat_map(|n| {
+                let begun = n.turns.iter().filter(|t| t.state != "queued");
+                let begun = begun.filter_map(|t| task_of(&t.key));
+                n.carried.iter().map(String::as_str).chain(begun)
+            })
+            .collect()
+    }
+}
+
+impl Copies {
+    /// Those of `turns` that another copy could finish. A guest's isn't: it could read nothing of
+    /// the chat it was asked in here. Nor is a command, or an answer beside a busy turn.
+    pub(super) fn unfinished(
+        &self,
+        turns: &[RecentTurn],
+        here: &Here,
+    ) -> ouro_arc::Result<Vec<Unfinished>> {
+        let mut found = Vec::new();
+        let running = turns.iter().filter(|t| t.state == "running");
+        for turn in running.filter(|t| !is_occurrence(&t.key)) {
+            let Some(started_ms) = turn.started_ms else {
+                continue;
+            };
+            let name = &self.place.name;
+            let one = if let Some(ask) = here.asks.get(&turn.key) {
+                let session = here.sessions.get(&turn.key).map(|(session, _)| session);
+                session.map(|session| Unfinished {
+                    key: turn.key.clone(),
+                    session: session.clone(),
+                    started_ms,
+                    asked: with_files(&ask.text, ask.files, name),
+                    trust: ask.trust,
+                    sense: Some(ask.sense_id.clone()),
+                })
+            } else {
+                let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+                let payload = self.store.find_payload(sql, &[&turn.key])?;
+                let payload = payload.filter(|p| p["command"] != true && p["sense_id"].is_null());
+                let req = payload.and_then(|p| serde_json::from_value::<TurnRequest>(p).ok());
+                req.filter(|req| req.beside.is_none())
+                    .map(|req| Unfinished {
+                        key: turn.key.clone(),
+                        session: req.session,
+                        started_ms,
+                        asked: with_files(&req.message, req.media.len(), name),
+                        trust: req.trust,
+                        sense: None,
+                    })
+            };
+            found.extend(one.filter(|u| !u.trust.is_guest() && !u.asked.trim().is_empty()));
+        }
+        Ok(found)
+    }
+
+    /// The ids of the carrying tasks begun here, kept as long as a copy that was away may come
+    /// back to its turn.
+    pub(super) fn carried_here(
+        &self,
+        tasks: &[ScheduledTask],
+        now: u64,
+    ) -> ouro_arc::Result<Vec<String>> {
+        let mut begun = Vec::new();
+        for task in tasks {
+            let Some((at, run)) = run_of(&task.id) else {
+                continue;
+            };
+            if now.saturating_sub(at) < FORGOTTEN
+                && (self.store.turn_attempt(&run)?).is_some_and(|t| t.attempts > 0)
+            {
+                begun.push(task.id.clone());
+            }
+        }
+        Ok(begun)
+    }
+
+    /// Makes a task of each turn a copy that went quiet left unfinished, unless somebody has it.
+    /// Every copy makes the same one.
+    pub(crate) fn carry_on(&self) -> ouro_arc::Result<()> {
+        let now = self.clock.now_ms();
+        let connected = (self.here)().senses;
+        let left: Vec<(String, Unfinished)> = {
+            let state = lock(&self.state);
+            if state.unsure(now) {
+                return Ok(());
+            }
+            let gone = state.peers.values().filter(|p| p.gone(&state));
+            gone.flat_map(|p| p.note.unfinished.iter().map(|u| (&p.note.name, u)))
+                .filter(|(_, u)| now.saturating_sub(u.started_ms) < NOTE_WINDOW)
+                .filter(|(_, u)| {
+                    let mut live = state.peers.values().filter(|p| !p.gone(&state));
+                    // Each copy that has the message answers it itself ([`Copies::turn_of`]).
+                    let heard = u.sense.as_deref().is_some_and(|sense| {
+                        HEARD_BY_EVERY_COPY.contains(&sense)
+                            && (connected.iter().any(|s| s == sense)
+                                || live.clone().any(|p| p.has_sense(sense)))
+                    });
+                    !heard
+                        && !state.any_says(&u.key, |t| t.state == "done")
+                        && !live.any(|p| p.note.unfinished.iter().any(|l| l.key == u.key))
+                })
+                .map(|(name, u)| (name.clone(), u.clone()))
+                .collect()
+        };
+        for (name, turn) in left {
+            let id = format!("{}{}", carries(&turn.key), turn.started_ms);
+            let mine = self.store.turn_attempt(&turn.key)?;
+            if mine.is_some_and(|t| matches!(t.status, TurnStatus::Completed | TurnStatus::Running))
+                || self.store.get_scheduled_task(&id)?.is_some()
+            {
+                continue;
+            }
+            self.store
+                .create_scheduled_task(&task_for(id, &name, turn))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the task `id` is still to run. Asked before its first start only: once begun, on
+    /// any copy, it is finished like any task.
+    pub(crate) fn still_carries(&self, id: &str) -> ouro_arc::Result<CarryOn> {
+        let Some((at, run)) = run_of(id) else {
+            return Ok(CarryOn::Needed);
+        };
+        if (self.store.turn_attempt(&run)?).is_some_and(|t| t.attempts > 0) {
+            return Ok(CarryOn::Needed);
+        }
+        let state = lock(&self.state);
+        if state.carried_on().contains(id) {
+            return Ok(CarryOn::Needed);
+        }
+        let with_it = |gone: bool| {
+            let mut peers = state.peers.values().filter(|p| p.gone(&state) == gone);
+            peers.any(|p| {
+                let mut turns = p.note.unfinished.iter();
+                turns.any(|u| id == format!("{}{}", carries(&u.key), u.started_ms))
+            })
+        };
+        let done = state
+            .peers
+            .values()
+            .flat_map(|p| &p.note.turns)
+            .any(|t| t.state == "done" && id == format!("{}{at}", carries(&t.key)));
+        Ok(if done {
+            CarryOn::Over
+        } else if with_it(false) {
+            CarryOn::Leave
+        } else if with_it(true) {
+            CarryOn::Needed
+        } else {
+            CarryOn::Over
+        })
+    }
+
+    /// Whether a copy carried on the turn `key`, this one included. Should that one die in turn,
+    /// its task is finished by the next, so nobody goes back to the turn itself.
+    pub(super) fn carried(&self, key: &str) -> bool {
+        let task = carries(key);
+        let theirs = {
+            let state = lock(&self.state);
+            state.carried_on().iter().any(|id| id.starts_with(&task))
+        };
+        theirs || {
+            let mut mine = self.store.list_scheduled_tasks().unwrap_or_default();
+            mine.retain(|t| t.id.starts_with(&task));
+            !mine.is_empty()
+                && (self.carried_here(&mine, self.clock.now_ms()))
+                    .is_ok_and(|begun| !begun.is_empty())
+        }
+    }
+
+    /// Whether this copy goes on with its own turn `key` after a restart. It first tells the
+    /// others it is back and reads what they did, though not for ever.
+    pub(super) fn goes_on_with(&self, key: &str) -> Say {
+        let known = {
+            let state = lock(&self.state);
+            state.noted_ms != 0 && state.read_ms != 0 || self.clock.now_ms() >= state.settle_until
+        };
+        if self.carried(key) {
+            Say::Done
+        } else if known {
+            Say::Act
+        } else {
+            self.kick();
+            Say::Wait
+        }
+    }
+
+    /// The chat a turn in `session` works for: where it was asked for, when it carries on.
+    pub(crate) fn asked_in(&self, session: &str) -> String {
+        let id = session.strip_prefix("scheduled:");
+        let task = id
+            .filter(|id| id.starts_with(CARRY_ON))
+            .and_then(|id| self.store.get_scheduled_task(id).ok().flatten());
+        task.and_then(|t| t.body.created_by_session)
+            .unwrap_or_else(|| session.to_string())
+    }
+
+    /// Whether another copy may be on the same job as a turn in `session`: this one carries on, or
+    /// a turn here is one that another copy carried on.
+    pub(super) fn shares_job(&self, session: &str) -> bool {
+        if session
+            .strip_prefix("scheduled:")
+            .is_some_and(|id| id.starts_with(CARRY_ON))
+        {
+            return true;
+        }
+        let theirs: Vec<String> = {
+            let state = lock(&self.state);
+            state.carried_on().into_iter().map(String::from).collect()
+        };
+        if theirs.is_empty() {
+            return false;
+        }
+        let since = self.clock.now_ms().saturating_sub(NOTE_WINDOW);
+        let turns = self.store.recent_turns(since, NOTE_TURNS);
+        turns.unwrap_or_default().iter().any(|t| {
+            let task = carries(&t.key);
+            t.state == "running" && theirs.iter().any(|id| id.starts_with(&task))
+        })
+    }
+}
+
+fn task_for(id: String, name: &str, turn: Unfinished) -> ScheduledTask {
+    let session = &turn.session;
+    let prompt = format!(
+        "Your copy on {name} took this up in session `{session}` and went quiet before it was \
+         done. Finish it from here. This is what was asked:\n\n{}\n\nDo only what is still \
+         undone. What that copy sent is listed with this turn: whoever is shown as sent to has \
+         heard, so leave them out. Where someone may have heard, look in that chat first, and if \
+         you can't tell, say in the message that it may be a repeat. Whatever else it did isn't \
+         listed, so check before you repeat anything that can't be undone. Your open promises may \
+         hold its plan. Then tell the person who asked how it stands with `send_message`: what you \
+         answer here reaches nobody.",
+        turn.asked
+    );
+    ScheduledTask {
+        id,
+        title: format!("Finish what your copy on {name} was doing"),
+        prompt,
+        schedule: format_iso8601_utc(turn.started_ms),
+        next_run_ms: Some(turn.started_ms),
+        last_run_ms: None,
+        enabled: true,
+        one_shot: true,
+        target_sense: None,
+        target_conversation_id: None,
+        created_by_session: Some(turn.session),
+        status: "active".into(),
+        claim_token: None,
+        claimed_at_ms: None,
+        created_at_ms: Some(turn.started_ms),
+        trust: Some(turn.trust.as_str().into()),
+        machine_id: None,
+    }
+}

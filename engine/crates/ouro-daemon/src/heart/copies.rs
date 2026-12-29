@@ -40,7 +40,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use ouro_sense_host::host::{Asked, Copies as OtherCopies, Host, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -51,8 +51,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+mod carry_on;
 mod promises;
 mod sends;
+pub(crate) use carry_on::CarryOn;
 
 mod calls;
 pub(crate) use calls::FOR_ANOTHER;
@@ -125,6 +127,12 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// The turns under way there that another copy can finish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unfinished: Vec<carry_on::Unfinished>,
+    /// The tasks begun there that carry on another copy's turn ([`Copies::carried_here`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carried: Vec<String>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
     /// None is an old build, not proof that it had no promises.
@@ -225,6 +233,8 @@ pub struct Here {
     pub answers: Vec<String>,
     /// The session of each chat turn under way and how far it is, by its key.
     pub sessions: HashMap<String, (String, Progress)>,
+    /// What each of those was asked, by its key.
+    pub asks: HashMap<String, Asked>,
     /// How far each other turn is, by its session.
     pub others: HashMap<String, Progress>,
     /// Chats with an approval open.
@@ -253,6 +263,7 @@ impl Here {
             phones: host.is_some_and(crate::hands::tools::phones),
             answers,
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
+            asks: host.map(Host::running_asks).unwrap_or_default(),
             others: daemon.steering.progress(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
             teams: None,
@@ -983,12 +994,14 @@ impl Copies {
                 turn.limit_ms = u64::try_from(progress.limit.as_millis()).unwrap_or(u64::MAX);
             }
         }
+        let unfinished = self.unfinished(&turns, &here).map_err(err)?;
         let mut receipts = store.list_habit_receipts(None).map_err(err)?;
         receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
         for r in &mut receipts {
             r.summary.clear();
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
+        let carried = self.carried_here(&tasks, now).map_err(err)?;
         let mut handed = HashMap::new();
         for task in tasks.iter().filter(|t| t.enabled && t.one_shot) {
             let Some(due) = task.next_run_ms.filter(|due| *due <= now) else {
@@ -1100,6 +1113,8 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            unfinished,
+            carried,
             receipts,
             promises: Some(self.promises(now)?),
             task_sources: store.task_sources(&tasks).map_err(err)?,
@@ -1594,6 +1609,9 @@ impl Copies {
             let here = (self.here)().asking;
             here.iter().any(|c| same_chat(c) == same_chat(chat))
         };
+        if sense.is_some() && home.is_none() && self.carried(key) {
+            return Say::Done;
+        }
         let mut state = lock(&self.state);
         // Decide completion and priority from the same read of the notes.
         if state.peers.values().any(|p| {
@@ -1740,6 +1758,10 @@ impl Copies {
                 continue;
             };
             if crate::heart::hand_off::stays(&self.store, &task.id) {
+                continue;
+            }
+            if self.still_carries(&task.id)? == CarryOn::Leave {
+                leave.push(task.id);
                 continue;
             }
             let key = task_run(&task.id, due);
@@ -1989,7 +2011,11 @@ impl OtherCopies for Copies {
     }
 
     fn done(&self, key: &str) -> bool {
-        lock(&self.state).any_says(key, |t| t.state == "done")
+        lock(&self.state).any_says(key, |t| t.state == "done") || self.carried(key)
+    }
+
+    fn carried_on(&self, key: &str) -> Say {
+        self.goes_on_with(key)
     }
 
     fn given(&self, key: &str) -> Say {

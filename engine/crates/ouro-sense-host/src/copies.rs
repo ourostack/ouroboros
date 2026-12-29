@@ -42,6 +42,11 @@ pub trait Copies: Send + Sync {
     }
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
+    /// Whether this copy goes on with its own turn `key`, which a restart cut off: `Done` when
+    /// another took it up meanwhile, `Wait` until that is known.
+    fn carried_on(&self, _key: &str) -> Say {
+        Say::Act
+    }
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
     /// its note can't be known yet, else `Act`.
     fn given(&self, key: &str) -> Say;
@@ -52,6 +57,13 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
+}
+
+impl Job {
+    /// Whether other copies may be on it too: they hear it, or it was owed an answer.
+    fn every_copy_hears(&self) -> bool {
+        HEARD_BY_EVERY_COPY.contains(&self.sense_id.as_str()) || owed::is_owed_replay(&self.key)
+    }
 }
 
 impl Host {
@@ -82,9 +94,13 @@ impl Host {
         }
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
-                || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-                    || owed::is_owed_replay(&job.key))
+                || job.every_copy_hears()
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
+                || !copies.alone() && self.was_begun(&job)
+                || lock(&self.inner.held).iter().any(|held| {
+                    held.params.transport == job.params.transport
+                        && held.params.conversation_id == job.params.conversation_id
+                })
         });
         let Some(copies) = held else {
             return self.start(job);
@@ -136,7 +152,20 @@ impl Host {
         }
     }
 
+    /// Whether a turn for `job` began before, and a restart may have cut it off.
+    fn was_begun(&self, job: &Job) -> bool {
+        let turn = self.inner.store.turn_attempt(&job.key).ok().flatten();
+        turn.is_some_and(|t| t.attempts > 0)
+    }
+
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
+        if job.came_from.is_none() && !job.every_copy_hears() {
+            return if self.was_begun(job) {
+                copies.carried_on(&job.key)
+            } else {
+                Say::Act
+            };
+        }
         let p = &job.params;
         // What this copy failed to answer may have been answered by another one since.
         let since = self.now().saturating_sub(owed::OWED_WINDOW_MS);

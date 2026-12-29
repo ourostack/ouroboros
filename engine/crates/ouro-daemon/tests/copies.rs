@@ -73,13 +73,19 @@ struct Model {
 /// to, one by one.
 const TELL_GUESTS: &str = "Tell the twelve guests the shuttle leaves at four";
 
-/// The machine that loses its power in the turn that tells the guests.
+/// Stops a machine in the turn that tells the guests.
 #[derive(Default)]
 struct Power {
-    /// Which, and how many guests its turn tells first.
-    fails: Mutex<Option<(&'static str, usize)>>,
+    fails: Mutex<Option<Outage>>,
     out: AtomicBool,
-    test_over: AtomicBool,
+    test_over: Arc<AtomicBool>,
+}
+
+struct Outage {
+    machine: &'static str,
+    /// How many guests its turn knows of as told by then.
+    after: usize,
+    until: Arc<AtomicBool>,
 }
 
 struct ModelCall {
@@ -143,18 +149,20 @@ impl ModelExecutor for Model {
             };
             let mut guests = (1..=12).map(|n| format!("guest-{n:02}"));
             let sent = guests.clone().filter(told).count();
-            let fails = *self.power.fails.lock().unwrap();
-            if fails.is_some_and(|(machine, after)| machine == self.machine && sent >= after) {
-                *self.power.fails.lock().unwrap() = None;
+            let outage = (self.power.fails.lock().unwrap())
+                .take_if(|o| o.machine == self.machine && sent >= o.after);
+            if let Some(outage) = outage {
                 self.power.out.store(true, SeqCst);
-                while !self.power.test_over.load(SeqCst) {
+                while !outage.until.load(SeqCst) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-            } else if let Some(guest) = guests.find(|guest| !told(guest)) {
+            }
+            let over = self.power.test_over.load(SeqCst);
+            if let Some(guest) = guests.find(|guest| !told(guest)).filter(|_| !over) {
                 let input = json!({"sense": "teams", "conversation_id": guest,
                     "text": format!("{} ({})", "The shuttle leaves at four", self.machine)});
                 let call = ouro_core::ContentBlock::tool_use(
-                    &format!("call-{guest}"),
+                    format!("call-{guest}"),
                     "send_message",
                     input,
                 );
@@ -1050,10 +1058,15 @@ mod promises {
 
     /// The person asks `a` to tell the twelve guests, and its machine loses its power once five of
     /// them have heard. Its turn is still running, as far as its last note says.
-    fn power_lost_after_five(w: &World, a: &Copy, heard: &Heard) -> JoinHandle<()> {
+    fn power_lost_after_five(
+        w: &World,
+        a: &Copy,
+        heard: &Heard,
+        until: &Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
         // As in the agent's daemon, which keeps each turn it can go on with.
         a.daemon.interrupted_turns().unwrap();
-        *w.power.fails.lock().unwrap() = Some((a.machine, 5));
+        stops(w, a.machine, 5, until);
         let mut req = TurnRequest::new("imessage:requester", TELL_GUESTS);
         req.trust = Trust::Family;
         req.friend_id = Some("asker".into());
@@ -1066,9 +1079,35 @@ mod promises {
             assert!(!turn.is_finished(), "the turn ended before the power went");
             std::thread::sleep(Duration::from_millis(10));
         }
+        w.power.out.store(false, SeqCst);
         assert_eq!(heard.0.lock().unwrap().len(), 5);
         a.copies.beat();
         turn
+    }
+
+    fn stops(w: &World, machine: &'static str, after: usize, until: &Arc<AtomicBool>) {
+        *w.power.fails.lock().unwrap() = Some(Outage {
+            machine,
+            after,
+            until: Arc::clone(until),
+        });
+    }
+
+    /// Lets five minutes pass on `b`, and does `then` while it is in the middle of the job it took
+    /// over, eight guests told.
+    fn halfway(w: &World, b: &Copy, heard: &Heard, then: impl FnOnce(&Arc<AtomicBool>)) {
+        let go_on = Arc::new(AtomicBool::new(false));
+        stops(w, b.machine, 8, &go_on);
+        std::thread::scope(|s| {
+            let passing = s.spawn(|| w.pass(5 * MINUTE, &[b]));
+            while !w.power.out.load(SeqCst) && !passing.is_finished() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let told = heard.0.lock().unwrap().len();
+            then(&go_on);
+            go_on.store(true, SeqCst);
+            assert_eq!(told, 8, "the other copy was not halfway");
+        });
     }
 
     fn each_guest_once(heard: &Heard) {
@@ -1083,7 +1122,7 @@ mod promises {
     fn the_other_copy_finishes_a_dead_ones_errand_with_nobody_writing() {
         let (w, a, b, heard, _senses) = guests();
         b.daemon.interrupted_turns().unwrap();
-        let turn = power_lost_after_five(&w, &a, &heard);
+        let turn = power_lost_after_five(&w, &a, &heard, &w.power.test_over);
         drop(a);
         w.pass(5 * MINUTE, &[&b]);
         each_guest_once(&heard);
@@ -1092,6 +1131,63 @@ mod promises {
         each_guest_once(&heard);
         w.power.test_over.store(true, SeqCst);
         turn.join().unwrap();
+    }
+
+    #[test]
+    fn a_copy_back_halfway_leaves_its_errand_to_the_one_that_took_it_over() {
+        let (w, a, b, heard, _senses) = guests();
+        b.daemon.interrupted_turns().unwrap();
+        let turn = power_lost_after_five(&w, &a, &heard, &w.power.test_over);
+        // The turn is still in this process, so its owner has to read as another one.
+        let owner = json!({"boot": "before the power went", "owner_pid": std::process::id()});
+        a.store.set_turn_owner("asked-for-guests", &owner).unwrap();
+        drop(a);
+        let mut back = None;
+        halfway(&w, &b, &heard, |_| {
+            let a = w.start("mini");
+            let teams = w.connect(&a, Capabilities::default(), heard.clone());
+            let server = ControlServer::start(
+                a.daemon.clone(),
+                a.model.clone(),
+                Some(a.host.clone()),
+                ControlConfig::default(),
+            )
+            .unwrap();
+            a.copies.beat();
+            let settled = || {
+                let turn = a.store.turn_attempt("asked-for-guests").unwrap();
+                turn.is_some_and(|t| t.status == ouro_arc::TurnStatus::Completed)
+            };
+            for _ in 0..600 {
+                if settled() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(settled(), "the first copy went on with its turn");
+            back = Some((a, teams, server));
+        });
+        each_guest_once(&heard);
+        let (a, _teams, _server) = back.unwrap();
+        w.pass(20 * MINUTE, &[&a, &b]);
+        each_guest_once(&heard);
+        w.power.test_over.store(true, SeqCst);
+        turn.join().unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_only_slept_and_the_one_that_took_over_tell_nobody_twice() {
+        let (w, a, b, heard, _senses) = guests();
+        b.daemon.interrupted_turns().unwrap();
+        let wakes = Arc::new(AtomicBool::new(false));
+        let turn = power_lost_after_five(&w, &a, &heard, &wakes);
+        // Both go on at the same moment, neither knowing how far the other is.
+        halfway(&w, &b, &heard, |go_on| {
+            wakes.store(true, SeqCst);
+            go_on.store(true, SeqCst);
+            turn.join().unwrap();
+        });
+        each_guest_once(&heard);
     }
 
     #[test]

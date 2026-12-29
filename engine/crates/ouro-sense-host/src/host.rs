@@ -405,6 +405,17 @@ struct Turn {
     talked_over: bool,
 }
 
+/// What a turn under way was asked ([`Host::running_asks`]).
+#[derive(Debug, Clone)]
+pub struct Asked {
+    pub sense_id: String,
+    /// The least trust of all who wrote to it.
+    pub trust: Trust,
+    /// Their messages' words, in the order they came.
+    pub text: String,
+    pub files: usize,
+}
+
 /// One message a turn was given or wrote, in its sender's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
@@ -1171,6 +1182,48 @@ impl Host {
                 let at = (t.session_id.clone(), progress.unwrap_or_default());
                 (t.key.clone(), at)
             })
+            .collect()
+    }
+
+    /// What each turn under way was asked, by the key of the message it answers. One that
+    /// another chat's turn handed over is that turn's.
+    pub fn running_asks(&self) -> HashMap<String, Asked> {
+        let turns: Vec<(String, Vec<Job>)> = {
+            let convs = lock(&self.inner.convs);
+            let turns = convs.values().map(|c| &c.turn);
+            turns
+                .map(|t| {
+                    let jobs = std::iter::once(&t.opening).chain(&t.absorbed);
+                    (t.key.clone(), jobs.cloned().collect())
+                })
+                .collect()
+        };
+        let asked = |jobs: Vec<Job>| {
+            let binding = self.inner.config.binding(&jobs[0].sense_id)?;
+            let mut asked = Asked {
+                sense_id: jobs[0].sense_id.clone(),
+                trust: Trust::Family,
+                text: String::new(),
+                files: 0,
+            };
+            for job in jobs.iter().filter(|j| !j.is_handed()) {
+                let friends = self.inner.friends.as_ref();
+                let sender = identity::bind_inbound(binding, friends, &job.params, || false);
+                asked.trust = asked.trust.min(sender.ok()?.effective);
+                asked.files += job.params.attachments.len();
+                for block in &job.params.content_blocks {
+                    if let ContentBlock::Text { text } = block {
+                        asked.text.push_str(text);
+                        asked.text.push('\n');
+                    }
+                }
+            }
+            asked.text.truncate(asked.text.trim_end().len());
+            Some(asked)
+        };
+        let turns = turns.into_iter();
+        turns
+            .filter_map(|(key, jobs)| Some((key, asked(jobs)?)))
             .collect()
     }
 

@@ -24,7 +24,7 @@ use ouro_core::{
     NotYet, OsRng, Trust, random_hex,
 };
 use ouro_mind::LaneName;
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Copies as _, Host, Say};
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::polled::PolledStream;
 use serde::{Deserialize, Serialize};
@@ -1875,6 +1875,7 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
     for mut turns in by_session.into_values() {
         let state = Arc::clone(state);
         std::thread::spawn(move || {
+            turns.retain(|turn| !carried_on(&state, turn));
             while !turns.is_empty() {
                 let req = turns.remove(0);
                 // When they can't be read together, each runs by itself.
@@ -1898,6 +1899,33 @@ fn resume_turns(state: &Arc<ServerState>, turns: Vec<TurnRequest>) {
             }
         });
     }
+}
+
+/// Whether another copy of the agent finished or took over the interrupted `turn` while this one
+/// was away, which settles it here. It waits until the other copies' word is known.
+fn carried_on(state: &ServerState, turn: &TurnRequest) -> bool {
+    let (Some(copies), Some(key)) = (state.daemon.copies(), &turn.inbound_key) else {
+        return false;
+    };
+    loop {
+        match copies.carried_on(key) {
+            Say::Act => return false,
+            Say::Wait if state.stop.load(Ordering::SeqCst) => return false,
+            Say::Wait => std::thread::sleep(Duration::from_millis(500)),
+            Say::Done => break,
+        }
+    }
+    let settled = state
+        .daemon
+        .arc_store()
+        .is_ok_and(|store| store.complete_turn(key).is_ok());
+    let now = state.daemon.clock().now_ms();
+    state.daemon.telemetry_sink().emit(
+        TelemetryEvent::new("copies", "turn_left_to_another_copy", Level::Info, now)
+            .attr("key", key.as_str())
+            .attr("settled", settled),
+    );
+    true
 }
 
 /// How often the turns whose process may still live are looked at again.

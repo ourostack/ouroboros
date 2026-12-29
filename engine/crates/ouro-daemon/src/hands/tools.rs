@@ -1234,7 +1234,8 @@ impl DaemonTools {
     /// Refuses, once, a message to a chat where another copy already sent these words, or may
     /// have sent something, and again when there is another such send. Not when one of them was
     /// this very call, by its key, and it is `left` where it can still be asked about: making it
-    /// again brings its receipt, whatever else went there.
+    /// again brings its receipt, whatever else went there. Otherwise the keys of those sends,
+    /// which the agent was told of.
     #[allow(clippy::too_many_arguments)]
     fn not_sent_by_a_copy(
         &self,
@@ -1245,12 +1246,13 @@ impl DaemonTools {
         said: &str,
         this: &str,
         left: impl FnOnce() -> Result<bool, String>,
-    ) -> Result<(), String> {
-        let Some((keys, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
-            return Ok(());
+    ) -> Result<Vec<String>, String> {
+        let sent = copies.sent_elsewhere(to.sense, to.conversation_id, said, session);
+        let Some((keys, note)) = sent else {
+            return Ok(Vec::new());
         };
         if keys.iter().any(|key| key == this) && left()? {
-            return Ok(());
+            return Ok(keys);
         }
         let call = (
             session.to_string(),
@@ -1258,7 +1260,7 @@ impl DaemonTools {
         );
         let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
         if (told.get(&call)).is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
-            return Ok(());
+            return Ok(keys);
         }
         told.insert(call, keys);
         Err(note)
@@ -1335,15 +1337,17 @@ impl DaemonTools {
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
                 if let Some(copies) = told {
+                    let mut known = Vec::new();
                     if !copies.announced(&idempotency_key) {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = || copies.was_left(session, key, &input, cancel);
-                        self.not_sent_by_a_copy(copies, session, &to, text, &said, key, left)?;
+                        known =
+                            self.not_sent_by_a_copy(copies, session, &to, text, &said, key, left)?;
                     }
                     let from = &ctx.session_id;
                     // It logs why it couldn't, and the send goes anyway.
-                    let _ = copies.before_send(
+                    let announced = copies.before_send(
                         &idempotency_key,
                         sense,
                         conversation_id,
@@ -1351,6 +1355,12 @@ impl DaemonTools {
                         text,
                         &said,
                     );
+                    if announced.is_ok()
+                        && let Some(why) = copies.gives_way(&idempotency_key, from, &known, cancel)
+                    {
+                        copies.after_send(&idempotency_key, true);
+                        return Err(why);
+                    }
                 }
                 let sent = copies.send_through_another(
                     For::SendMessage,
@@ -1421,9 +1431,11 @@ impl DaemonTools {
             }
         }
         let copies = told;
+        let mut known = Vec::new();
         if let Some(copies) = copies.filter(|_| !tried) {
             let (session, key) = (&ctx.session_id, &idempotency_key);
-            self.not_sent_by_a_copy(copies, session, &to, text, &said, key, || Ok(false))?;
+            known =
+                self.not_sent_by_a_copy(copies, session, &to, text, &said, key, || Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
@@ -1446,6 +1458,12 @@ impl DaemonTools {
             let from = &ctx.session_id;
             (copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said)).err()
         });
+        if let Some(copies) = copies.filter(|_| unannounced.is_none())
+            && let Some(why) = copies.gives_way(&idempotency_key, &ctx.session_id, &known, cancel)
+        {
+            copies.after_send(&idempotency_key, true);
+            return Err(why);
+        }
         if attachments.is_empty() {
             let handed = Handed {
                 from: &ctx.session_id,

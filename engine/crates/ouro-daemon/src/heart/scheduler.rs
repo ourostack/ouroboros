@@ -24,7 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
-use crate::heart::copies::turn_of;
+use crate::heart::copies::{CarryOn, Copies, turn_of};
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
@@ -1122,6 +1122,13 @@ impl BackgroundScheduler {
             self.undo_quiet_hours(arc, now_ms, report);
         }
 
+        // A paused copy takes up nothing.
+        if !self.daemon.is_paused()
+            && let Some(copies) = self.daemon.copies()
+            && let Err(e) = copies.carry_on()
+        {
+            report.errors.push(e.to_string());
+        }
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
             Err(e) => {
@@ -1221,7 +1228,11 @@ impl BackgroundScheduler {
                 }),
                 None => Vec::new(),
             };
-            if given_up.contains(&run_key) || copies.is_some_and(|c| c.ran(&run_key)) {
+            let over = |c: &Copies| {
+                let carries = c.still_carries(&claimed.task.id);
+                c.ran(&run_key) || carries.is_ok_and(|c| c == CarryOn::Over)
+            };
+            if given_up.contains(&run_key) || copies.is_some_and(over) {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));
                 continue;

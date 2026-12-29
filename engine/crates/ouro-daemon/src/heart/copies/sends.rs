@@ -11,15 +11,21 @@
 //! A plain answer in the chat a turn answers waits for none of this.
 
 use super::calls::is_abroad;
-use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat};
+use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, SILENT, lock, place_in_line, same_chat};
 use crate::hands::outbound_record::sent_text;
 use crate::hands::tools::{in_chat, sent_whole, text_only};
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
 use ouro_arc::{SideEffectRecord, SideEffectStatus, TurnStatus};
+use ouro_core::exec::CancelToken;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+
+/// How long the first in line waits for another copy to say what became of a send to the same
+/// person: twice what one push to the remote may take there, and it gives way after that.
+const SETTLES: Duration = Duration::from_secs(40);
 
 /// In the note before it went out, with no journal entry yet.
 const PLANNED: &str = "planned";
@@ -40,7 +46,7 @@ pub(super) struct Sent {
     sense: String,
     /// The conversation it goes to.
     to: String,
-    /// The session of the turn that made it: where it was asked for.
+    /// The session it was asked for in ([`Copies::asked_in`]).
     from: String,
     state: String,
     at_ms: u64,
@@ -122,6 +128,7 @@ impl Copies {
         said: &str,
     ) -> Result<(), String> {
         let now = self.clock.now_ms();
+        let from = &self.asked_in(from);
         let words = sent_text(text, &[]);
         let alone = {
             let mut state = lock(&self.state);
@@ -129,7 +136,7 @@ impl Copies {
                 key: key.into(),
                 sense: sense.into(),
                 to: to.into(),
-                from: from.into(),
+                from: from.clone(),
                 state: PLANNED.into(),
                 at_ms: now,
                 said: Some(digest(said)),
@@ -271,7 +278,7 @@ impl Copies {
                 key: row.idempotency_key.clone(),
                 sense: sense.into(),
                 to: to.into(),
-                from: from.into(),
+                from: self.asked_in(from),
                 state: went(&row).into(),
                 at_ms: row.attempted_at_ms,
                 said: Some(digest(&sent_whole(text, files))),
@@ -290,14 +297,37 @@ impl Copies {
     /// when they sent nothing from there.
     pub fn sends_from(&self, sessions: &[&str]) -> Option<String> {
         let now = self.clock.now_ms();
+        let asked: Vec<String> = sessions.iter().map(|s| self.asked_in(s)).collect();
+        let carries_on = asked.iter().zip(sessions).any(|(asked, at)| asked != at);
+        // A turn that carries on has none of this copy's own earlier sends in its history.
+        let own = if carries_on {
+            self.sends_here(now)
+        } else {
+            Vec::new()
+        };
         let here = |s: &Sent| {
             now.saturating_sub(s.at_ms) < NOTE_WINDOW
-                && sessions
-                    .iter()
-                    .any(|at| same_chat(at) == same_chat(&s.from))
+                && asked.iter().any(|at| same_chat(at) == same_chat(&s.from))
         };
         let state = lock(&self.state);
         let mut out = Vec::new();
+        let own: Vec<&Sent> = own.iter().filter(|s| here(s)).collect();
+        if !own.is_empty() {
+            out.push("Sent for that chat from this machine:".to_string());
+        }
+        for s in own {
+            let how = match s.state.as_str() {
+                SENT => "sent, with a receipt",
+                NOT_SENT => "never left",
+                _ => "may have arrived. Look in that chat before you send it again",
+            };
+            out.push(format!(
+                "- {} {}: {how} ({})",
+                s.sense,
+                s.to,
+                ago(now, s.at_ms)
+            ));
+        }
         for peer in state.peers.values() {
             let sends = peer.note.sends.iter().flatten();
             let sends: Vec<&Sent> = sends.filter(|s| here(s)).collect();
@@ -343,15 +373,23 @@ impl Copies {
 
     /// The sends another copy made to `sense` conversation `to` lately that had these words
     /// (`said`), or may have arrived: their keys, and what to tell the agent before it sends
-    /// there too. `None` when there are none.
+    /// there too. `None` when there are none. Two copies never word a message alike, so for one
+    /// job on both ([`Self::shares_job`]) any words from the chat it was asked in count.
     pub(crate) fn sent_elsewhere(
         &self,
         sense: &str,
         to: &str,
         said: &str,
+        session: &str,
     ) -> Option<(Vec<String>, String)> {
         let now = self.clock.now_ms();
         let said = digest(said);
+        let job = (self.shares_job(session)).then(|| self.asked_in(session));
+        let same_job = |s: &Sent| {
+            let job = job.as_deref();
+            job.is_some_and(|job| same_chat(job) == same_chat(&s.from))
+        };
+        let mut other_words = false;
         let state = lock(&self.state);
         let (mut keys, mut told) = (Vec::new(), Vec::new());
         let (mut look, mut wait) = (false, false);
@@ -363,9 +401,13 @@ impl Copies {
                         && now.saturating_sub(s.at_ms) < NOTE_WINDOW
                         && (s.open()
                             || s.state == SENT
-                                && s.said.as_ref().is_none_or(|there| *there == said))
+                                && (s.said.as_ref().is_none_or(|there| *there == said)
+                                    || same_job(s)))
                 })
                 .collect();
+            other_words |= there
+                .iter()
+                .any(|s| s.state == SENT && s.said.as_ref().is_some_and(|there| *there != said));
             keys.extend(there.iter().map(|s| s.key.clone()));
             let name = &peer.note.name;
             let alive = peer.alive(now);
@@ -379,8 +421,13 @@ impl Copies {
                 })
             };
             if let Some(when) = when(&[SENT]) {
+                let what = if other_words {
+                    "already wrote to this chat for the same job"
+                } else {
+                    "already sent this to this chat"
+                };
                 told.push(format!(
-                    "your copy on {name} already sent this to this chat {when}, and it arrived."
+                    "your copy on {name} {what} {when}, and it arrived."
                 ));
             }
             let unsure: &[&str] = if alive {
@@ -424,6 +471,91 @@ impl Copies {
             keys,
             format!("not sent yet: {} {next}", told.join(" Also, ")),
         ))
+    }
+
+    /// Whether the send `key`, just announced here for a job another copy may be on too, gives
+    /// way to that copy's send to the same person, and what to tell the agent then. Both announce
+    /// before they look, so at least one sees the other. The later in a fixed order gives way at
+    /// once; the first waits to hear that it did, or that its send went. `known` are the sends
+    /// the agent was told of and chose to follow with its own.
+    pub(crate) fn gives_way(
+        &self,
+        key: &str,
+        session: &str,
+        known: &[String],
+        cancel: &CancelToken,
+    ) -> Option<String> {
+        let now = self.clock.now_ms();
+        let mine = {
+            let state = lock(&self.state);
+            if state.alone(now) {
+                return None;
+            }
+            state.sending.get(key)?.clone()
+        };
+        // Sent or tried before: this only asks again how it went.
+        if !matches!(self.store.get_side_effect(key), Ok(None)) {
+            return None;
+        }
+        let connected = (self.here)().senses;
+        // One that was cut off may not know yet that its job was taken up.
+        let mut read = false;
+        if now.saturating_sub(lock(&self.state).read_ms) >= SILENT {
+            read = self.read(&connected).is_ok();
+        }
+        if !self.shares_job(session) {
+            return None;
+        }
+        if !read {
+            let _ = self.read(&connected);
+        }
+        let end = Instant::now() + SETTLES;
+        let mut met: Option<(String, String)> = None;
+        loop {
+            let theirs = {
+                let state = lock(&self.state);
+                let now = self.clock.now_ms();
+                let mut found = state.peers.values().flat_map(|p| {
+                    let sends = p.note.sends.iter().flatten();
+                    sends.map(move |s| (p, s))
+                });
+                found
+                    .find(|(p, s)| match &met {
+                        Some((machine, key)) => p.note.machine == *machine && s.key == *key,
+                        None => {
+                            p.alive(now)
+                                && s.key != key
+                                && !known.contains(&s.key)
+                                && s.sense == mine.sense
+                                && same_chat(&s.to) == same_chat(&mine.to)
+                                && same_chat(&s.from) == same_chat(&mine.from)
+                                && now.saturating_sub(s.at_ms) < NOTE_WINDOW
+                                && s.state != NOT_SENT
+                        }
+                    })
+                    .map(|(p, s)| ((p.note.machine.clone(), p.note.name.clone()), s.clone()))
+            };
+            let ((machine, name), send) = theirs.filter(|(_, s)| s.state != NOT_SENT)?;
+            let gives = |how: &str| {
+                Some(format!(
+                    "not sent: your copy on {name} is on the same job and {how}. Leave this one to \
+                     it and go on with what is left."
+                ))
+            };
+            match send.state.as_str() {
+                SENT => return gives("already wrote to this chat"),
+                UNKNOWN => return gives("may already have written to this chat"),
+                _ => {}
+            }
+            let first =
+                place_in_line(&self.place.machine, &mine.to) < place_in_line(&machine, &mine.to);
+            if !first || cancel.is_cancelled() || Instant::now() >= end {
+                return gives("is writing to this chat now");
+            }
+            met = Some((machine, send.key));
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = self.read(&connected);
+        }
     }
 }
 
