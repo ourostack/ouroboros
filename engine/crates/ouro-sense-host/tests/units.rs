@@ -348,6 +348,7 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         assert_eq!(told(vouches), let_in);
     }
     assert!(let_in("events", false).starts_with("nobody"));
+    assert!(let_in("mail", false).contains("any other address waits, a friend's included"));
 }
 
 #[test]

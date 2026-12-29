@@ -105,11 +105,11 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     if sense_id == "events" {
         return "nobody: it takes no messages. An outside event starts a turn only when it matches a watch the agent set".into();
     }
+    if sense_id == "mail" {
+        return "only addresses let in with `mail_sender`, as an acquaintance at most when the agent has no friend record for them. Mail from any other address waits, a friend's included. A sender's address can be faked".into();
+    }
     let known = "people the agent has a friend record for, at acquaintance or above";
     let also = match sense_id {
-        "mail" => {
-            "and, as an acquaintance at most, an address the owner let in through the mail screener. A sender's address can be faked"
-        }
         "voice" => {
             "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
         }
