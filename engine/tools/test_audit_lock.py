@@ -18,25 +18,44 @@ ZIP = "RUSTSEC-2 zip 1.0.0"
 CLEAN = "none serde 1.0.0"
 
 
-class AuditLock(unittest.TestCase):
-    """Stand-ins for cargo-audit and gh; a line of a lockfile here is an advisory, the crate it is in and its version."""
+NO_FETCH = "error: couldn't fetch advisory database: git operation failed: Transport handshake failed"
+BAD_IGNORES = "error: cargo-audit fatal error: parse error: TOML parse error at line 1, column 11"
+BAD_LOCK = "error: not found: Couldn't load Cargo.lock"
+NO_INDEX = "warning: couldn't update crates.io index: registry: failed to request cargo version information"
+NOT_CHECKED = "The check for yanked crates didn't finish"
+SLOW = "slow"
 
-    def audit(self, head, base=None, ignored=(), base_ignored=(), commit="abc", warnings=None, said="", slow=0, gh=""):
-        """The exit code and the output. `slow` audits run out of time, and `gh` is what it says when it fails."""
+
+class AuditLock(unittest.TestCase):
+    """Stand-ins for cargo-audit 0.23.0 and gh.
+
+    A line of a lockfile here is an advisory, the crate it is in and its version.
+    """
+
+    def audit(self, head, base=None, ignored=(), base_ignored=(), commit="abc", warnings=None, **fails):
+        """The exit code and the output.
+
+        `fails` holds what goes wrong: `tries`, what each audit says instead of reporting; `base_audit`, the same for
+        the base's; `yanked`, what the check for yanked crates says; and `gh`, what gh says. SLOW runs out of time.
+        """
         with tempfile.TemporaryDirectory() as folder:
             engine = Path(folder)
             (engine / ".cargo").mkdir()
             (engine / "Cargo.lock").write_text("\n".join(head))
             (engine / ".cargo" / "audit.toml").write_text("\n".join(ignored))
-            left = {"slow": slow}
+            tries = list(fails.get("tries", ()))
             self.commands = []
 
-            def cargo_audit(command, cwd):
-                database = Path(command[command.index("--db") + 1])
-                (database / "crates").mkdir(parents=True, exist_ok=True)
-                if left["slow"]:
-                    left["slow"] -= 1
+            def stops(command, said):
+                if said == SLOW:
                     raise subprocess.TimeoutExpired(command, 1)
+                return subprocess.CompletedProcess(command, 1, "", said)
+
+            def report(command, cwd):
+                if cwd != engine and "base_audit" in fails:
+                    return stops(command, fails["base_audit"])
+                if tries:
+                    return stops(command, tries.pop(0))
                 skip = (Path(cwd) / ".cargo" / "audit.toml").read_text().split()
                 found = [line.split() for line in (Path(cwd) / "Cargo.lock").read_text().splitlines()]
                 items = [
@@ -44,15 +63,25 @@ class AuditLock(unittest.TestCase):
                     for name, crate, version in found
                     if name != "none" and name not in skip
                 ]
-                report = {"vulnerabilities": {"list": items}, "warnings": warnings or {}}
-                return subprocess.CompletedProcess(command, 1 if items else 0, json.dumps(report), said)
+                printed = json.dumps({"vulnerabilities": {"list": items}, "warnings": warnings or {}})
+                return subprocess.CompletedProcess(command, 1 if items else 0, printed, "")
+
+            def plain_text(command):
+                said = fails.get("yanked", "")
+                if said == SLOW:
+                    return stops(command, said)
+                printed = "Crate:     http\nVersion:   0.12.0\nTitle:     Header injection\n\n"
+                if not said:
+                    printed += "Crate:     futures-util\nVersion:   0.3.30\nWarning:   yanked\n\n"
+                said = f"    Updating crates.io index\n{said}\n    Scanning Cargo.lock for vulnerabilities\n"
+                return subprocess.CompletedProcess(command, 0, printed, said)
 
             def run(command, cwd=None, **_):
                 self.commands.append(command)
                 if command[0] == "cargo-audit":
-                    return cargo_audit(command, cwd)
-                if gh:
-                    return subprocess.CompletedProcess(command, 1, "", gh)
+                    return report(command, cwd) if "--json" in command else plain_text(command)
+                if "gh" in fails:
+                    return stops(command, fails["gh"])
                 lines = base if "Cargo.lock" in command[2] else base_ignored
                 return subprocess.CompletedProcess(command, 0, "\n".join(lines), "")
 
@@ -83,7 +112,10 @@ class AuditLock(unittest.TestCase):
         self.assertNotIn("0.12.0", error)
 
     def test_a_vulnerable_version_in_anothers_place_passes(self):
-        self.assertEqual(self.audit([OLDER_HTTP], base=[HTTP])[0], 0)
+        code, said = self.audit([OLDER_HTTP], base=[HTTP])
+        self.assertEqual(code, 0)
+        self.assertIn("http 0.11.0: About RUSTSEC-1", said)
+        self.assertNotIn("Already on the base", said)
 
     def test_a_change_that_stops_ignoring_an_advisory_has_to_fix_it(self):
         code, said = self.audit([HTTP, ZIP], base=[HTTP, ZIP], base_ignored=["RUSTSEC-2"])
@@ -105,34 +137,55 @@ class AuditLock(unittest.TestCase):
 
     def test_a_clean_lockfile_passes_without_asking_for_the_base(self):
         self.assertEqual(self.audit([CLEAN])[0], 0)
-        self.assertEqual([command[0] for command in self.commands], ["cargo-audit"])
+        self.assertEqual([command[0] for command in self.commands], ["cargo-audit"] * 2)
 
     def test_every_warning_is_shown_and_fails_nothing(self):
         crate = {"name": "atty", "version": "0.2.14"}
         about = {"id": "RUSTSEC-3", "title": "Unaligned read"}
         warnings = {
             "unsound": [{"kind": "unsound", "package": crate, "advisory": about}],
-            "yanked": [{"kind": "yanked", "package": {"name": "zip", "version": "1.0.0"}, "advisory": None}],
+            "unmaintained": [{"kind": "unmaintained", "package": crate, "advisory": about}],
         }
         code, said = self.audit([CLEAN], warnings=warnings)
         self.assertEqual(code, 0)
         self.assertIn("::warning::atty 0.2.14 is unsound: Unaligned read", said)
-        self.assertIn("::warning::zip 1.0.0 is yanked", said)
+        self.assertIn("::warning::atty 0.2.14 is unmaintained: Unaligned read", said)
 
-    def test_a_check_for_yanked_crates_that_did_not_run_is_said(self):
-        code, said = self.audit([CLEAN], said="warning: couldn't open crates.io index")
-        self.assertEqual(code, 0)
-        self.assertIn("::warning::warning: couldn't open crates.io index", said)
-        code, said = self.audit([CLEAN], slow=1)
-        self.assertEqual(code, 0)
-        self.assertIn("skips the check for yanked crates", said)
-        self.assertIn("--no-yanked", self.commands[-1])
-        self.assertNotIn("::warning::", self.audit([CLEAN])[1])
+    def test_yanked_crates_are_named_or_the_log_says_they_were_not_checked(self):
+        for head, expected in (([CLEAN], 0), ([HTTP], 1)):
+            code, said = self.audit(head, commit="")
+            self.assertEqual(code, expected)
+            self.assertIn("::warning::futures-util 0.3.30 is yanked", said)
+            self.assertNotIn("http 0.12.0 is yanked", said)
+            self.assertNotIn(NOT_CHECKED, said)
+            for fault in (NO_INDEX, SLOW):
+                code, said = self.audit(head, commit="", yanked=fault)
+                self.assertEqual(code, expected)
+                self.assertIn(NOT_CHECKED, said)
 
-    def test_an_audit_that_never_answers_fails(self):
-        with self.assertRaises(SystemExit) as stopped:
-            self.audit([CLEAN], slow=audit_lock.TRIES)
-        self.assertEqual(stopped.exception.code, 1)
+    def test_a_file_that_cannot_be_read_is_named_at_once_without_advice_to_run_again(self):
+        for fault in (BAD_IGNORES, BAD_LOCK):
+            code, said = self.audit([CLEAN], tries=[fault])
+            self.assertEqual(code, 1)
+            self.assertEqual(len(self.commands), 1)
+            self.assertIn(fault, said.split("::error::")[1])
+            self.assertNotIn("again", said)
+            self.assertNotIn("crates.io", said)
+
+    def test_a_fetch_that_fails_or_hangs_is_tried_again(self):
+        for fault in (NO_FETCH, SLOW):
+            self.assertEqual(self.audit([CLEAN], tries=[fault])[0], 0)
+            code, said = self.audit([CLEAN], tries=[fault] * audit_lock.TRIES)
+            self.assertEqual(code, 1)
+            self.assertIn("Run this job again", said.split("::error::")[1])
+            self.assertNotIn("crates.io", said)
+
+    def test_a_change_can_land_on_a_base_that_cannot_be_audited(self):
+        self.assertEqual(self.audit([CLEAN], base=[HTTP], base_audit=BAD_IGNORES)[0], 0)
+        code, said = self.audit([HTTP], base=[HTTP], base_audit=BAD_IGNORES)
+        self.assertEqual(code, 1)
+        self.assertIn("Couldn't audit the base", said)
+        self.assertNotIn("This change adds", said)
 
 
 if __name__ == "__main__":
