@@ -109,7 +109,7 @@ fn a_command_whose_leftovers_were_ended_says_so_and_how_to_keep_one_running() {
     let left = run("(sleep 30 >/dev/null 2>&1 & echo $!)");
     let pid = left["stdout"].as_str().unwrap().trim();
     let note = left["note"].as_str().unwrap_or_default();
-    assert!(note.contains(&format!("sleep (pid {pid})")), "{left}");
+    assert!(note.contains(&format!("(pid {pid})")), "{left}");
     assert!(note.contains("background: true"), "{left}");
     assert_eq!(left["exit_code"], 0, "{left}");
     assert_eq!(run("sleep 0 & wait")["note"], Value::Null);

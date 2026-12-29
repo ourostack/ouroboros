@@ -29,7 +29,18 @@ eval { kill $signal, () ; 1 } or fail("unknown signal '$signal'");
 
 # The leader of the group this was started in: once it is gone, so is whoever wanted the answer.
 my $leader = getpgrp;
-setpgrp unless $foreground;
+my $outer = $$;
+if (!$foreground) {
+    # The outer process stays in that group, so its owner can see that this still runs and tell it
+    # to stop. The inner one leaves it, so it is still there to stop the command once they are gone.
+    defined(my $inner = fork) or fail("fork: $!");
+    if ($inner) {
+        $SIG{$_} = sub { kill $_[0], $inner } for grep { ($SIG{$_} // "") ne "IGNORE" } qw(TERM INT HUP QUIT);
+        waitpid($inner, 0);
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+    }
+    setpgrp;
+}
 my ($child, $timed_out);
 my $deadline = $limit && time + $limit;
 
@@ -50,7 +61,7 @@ if (!$child) {
 }
 $SIG{$_} = \&stop for grep { ($SIG{$_} // "") ne "IGNORE" } qw(TERM INT HUP QUIT);
 until (waitpid($child, WNOHANG) == $child) {
-    stop("KILL") if !kill(0, $leader) && $!{ESRCH};
+    stop("KILL") if !kill(0, $leader) && $!{ESRCH} || !$foreground && getppid != $outer;
     if ($deadline && time >= $deadline) {
         $timed_out = 1;
         stop($signal);
