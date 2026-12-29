@@ -410,6 +410,70 @@ fn a_reconnect_that_cannot_list_turns_retries_without_another_reconnect() {
 }
 
 #[test]
+fn an_unreadable_turn_does_not_block_another_conversations_retry() {
+    let provider = Arc::new(Provider::default());
+    let (rig, _) = rig(provider.runner(), |_| {});
+    let (client, _) = connected(&rig, text_caps());
+
+    provider.set_down(true);
+    client
+        .send_inbound(&dm("m1", "this turn will be unreadable"))
+        .unwrap();
+    client
+        .send_inbound(&inbound(
+            "chat-dm",
+            "c2",
+            "alice-ext",
+            "m2",
+            "this turn should still be answered",
+        ))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 1));
+
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    provider.set_down(false);
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch(
+        "DROP INDEX inbound_chat; DROP INDEX inbound_activity; \
+         PRAGMA ignore_check_constraints = ON;",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE inbound_journal SET payload = 'not json' WHERE idempotency_key = ?1",
+        [KEY],
+    )
+    .unwrap();
+
+    let (retry_client, rec) = connected(&rig, text_caps());
+    wait_for("the readable sense's turn to complete", || {
+        turn(&rig, KEY2).0 == TurnStatus::Completed
+    });
+    assert!(rig.host.wait_idle(T));
+    let bad_status: String = db
+        .query_row(
+            "SELECT status FROM turn_attempts WHERE inbound_key = ?1",
+            [KEY],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bad_status, "abandoned");
+    assert_eq!(
+        rec.texts().last().unwrap(),
+        "answer: this turn should still be answered"
+    );
+    assert_eq!(provider.runs(), 3);
+    assert!(
+        host_events(&rig, "alert")
+            .iter()
+            .any(|event| event.attrs["kind"] == "turn_recovery_unreadable")
+    );
+    retry_client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});

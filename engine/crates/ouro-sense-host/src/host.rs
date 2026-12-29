@@ -7261,6 +7261,9 @@ impl Host {
                 for key in turns.abandoned {
                     self.gave_up(&key, "too many failed attempts");
                 }
+                for (key, detail) in turns.unreadable {
+                    self.alert("turn_recovery_unreadable", &key, &detail);
+                }
                 let stale_before = self
                     .now()
                     .saturating_sub(self.inner.config.turn_replay_window_ms);
