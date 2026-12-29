@@ -78,7 +78,7 @@ def notice():
     f = d / "end.json"
     says(f)
     a = agent(f)
-    a.write("habits/look.md", "---\ntitle: Look\ncadence: 30s\nstatus: active\n---\nReply with one line saying the look ran.\n")
+    a.write("habits/heartbeat.md", "---\ntitle: Heartbeat\ncadence: 30s\nstatus: active\n---\nReply with one line saying the look ran.\n")
     try:
         a.start()
         a.ask("Hello", "s1")
@@ -100,7 +100,7 @@ def notice():
         steps.append(step(a, "signed in again for 90 days"))
         says(f, 30)
         steps.append(step(a, "the new sign-in ends in 30 hours"))
-        result("4127", "one agent", doctor=shown, steps=steps, agents_own_facts=facts()[:4], habit_runs=len([r for r in a.model.requests if "saying the look ran" in json.dumps(r["body"])]))
+        result("4127", "one agent", doctor=shown, steps=steps, agents_own_facts=facts()[:4], body_lines=sorted({l.strip()[:300] for r in a.model.requests for m in r["body"]["messages"] for l in text_of(m).splitlines() if l.startswith("body: ")})[:8], habit_runs=len([r for r in a.model.requests if "saying the look ran" in json.dumps(r["body"])]))
     finally:
         a.stop()
         a.tail(8)
