@@ -8402,6 +8402,9 @@ mod approval_durability_tests {
                 let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| down()));
                 d.decide_approval(&answer, None, LaneName::Outward, &model)
                     .unwrap_err();
+                assert_eq!(model.call_count(), 1);
+                let store = d.arc_store().unwrap();
+                assert!(store.get(&answer.checkpoint_id).unwrap().is_none());
                 assert_eq!(answered(&d), after, "tried again");
             }
         }
