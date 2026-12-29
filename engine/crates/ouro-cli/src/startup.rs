@@ -209,7 +209,8 @@ fn linux_job(
         run("systemctl", &["--user", "start", &name])?;
     }
     let when = match linger(run) {
-        Ok(()) => "at boot".to_string(),
+        // Not "at boot": Windows starts without starting the Linux inside it.
+        Ok(()) => "when Linux starts".to_string(),
         Err(why) => {
             format!("at login only ({why}); for startup at boot run `loginctl enable-linger`")
         }

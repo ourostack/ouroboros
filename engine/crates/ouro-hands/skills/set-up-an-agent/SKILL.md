@@ -31,9 +31,12 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
    - A Mac: they can talk to it on Telegram, so they never need a terminal.
    - Linux or Windows: it works, and they talk to it in a terminal there.
    - After the computer restarts, the agent starts again by itself once they
-     sign in. On a Linux computer nobody signs in to, somebody has to unlock
-     its keyring first, every time. Tell them that before they choose, and
-     pass on anything `hatch` says about starting after a restart.
+     sign in. On a Linux computer nobody signs in to, it starts but can't
+     answer until somebody unlocks the keyring, every time. Inside WSL2
+     somebody has to open WSL2 first too, because Windows doesn't. The steps
+     are at https://github.com/ourostack/ouroboros#install-v2. Tell them that
+     before they choose, and if `hatch` couldn't set up starting after a
+     restart, tell them why.
 5. An account for one model. Say it early and plainly: the agent thinks with a
    model, and that costs money. Any one of these does:
    - Anthropic: an API key from platform.claude.com. A Claude subscription

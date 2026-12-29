@@ -365,7 +365,7 @@ fn went_wrong(step: ExecResult) -> Option<(String, String)> {
 }
 
 /// What `up` said about starting the agent again after a restart: how it will, or why that isn't
-/// sure. Nothing when that was set up before.
+/// sure. On a Mac and Windows it says nothing when that was set up before.
 fn starts_again(step: &ExecResult) -> String {
     let ExecResult::Outcome { outcome, .. } = step else {
         return String::new();
