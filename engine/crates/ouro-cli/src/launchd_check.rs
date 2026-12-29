@@ -111,7 +111,10 @@ fn launch_kill(labels: &[String], report: &str) -> Option<Kill> {
         || !labels.iter().any(|label| {
             let rest = job.strip_prefix(label.as_str());
             // The job that restarts a daemon runs the same program, to check that it starts.
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(".restart."))
+            rest.is_some_and(|rest| {
+                let old = rest.strip_prefix(".restart.");
+                rest.is_empty() || old.is_some_and(|old| old.parse::<u64>().is_ok())
+            })
         })
     {
         return None;
@@ -516,6 +519,7 @@ mod tests {
 
         let mut others = vec![
             kill("ouro-v2", "bot.ouro.v2.adam", daemon),
+            kill("ouro-v2", "bot.ouro.v2.ada.restart.bob", daemon),
             kill("ouro-v2", "com.openssh.sshd.1", daemon),
         ];
         let mut damaged = kill("ouro-v2", job, daemon);
