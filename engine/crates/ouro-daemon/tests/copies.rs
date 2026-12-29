@@ -3719,11 +3719,12 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     );
 }
 
-/// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone.
+/// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone,
+/// and leave `remote.git/refused` once it has.
 fn refusing(w: &World, what: &str) -> PathBuf {
     let hook = w.dir.path().join("remote.git/hooks/update");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    let script = format!("#!/bin/sh\ncase $1 in refs/ouro/{what}/*) exit 1;; esac\n");
+    let script = format!("#!/bin/sh\ncase $1 in refs/ouro/{what}/*) : > refused; exit 1;; esac\n");
     std::fs::write(&hook, script).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -3821,8 +3822,11 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     }
     let hook = refusing(&w, "answers");
     let send = sending_to(&second, "a:chat", "ready", "call-1");
-    let until = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < until {
+    // An answer is left only once the words were handed over.
+    let refused = w.dir.path().join("remote.git/refused");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !refused.exists() {
+        assert!(std::time::Instant::now() < until, "it was never handed over");
         first.copies.make_calls();
         std::thread::sleep(Duration::from_millis(100));
     }
