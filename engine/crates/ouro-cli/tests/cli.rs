@@ -2095,7 +2095,7 @@ mod first_up {
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
               start) : > "$HOME/$3.active"; echo start >> "$HOME/changes"
                 if [ -f "$HOME/reason" ]; then
-                  at=$(/bin/date +%s%3N); why=$(/bin/cat "$HOME/reason")
+                  at=$(/bin/date +%s)999; why=$(/bin/cat "$HOME/reason")
                   echo "{\"pid\":1,\"at_ms\":$at,\"error\":$why}" > "$B/state/daemon.start-failed.json"
                 elif [ "$3" = ouro-v2-daemon-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
               stop) echo "$3" > "$HOME/stopped";;
@@ -2106,7 +2106,7 @@ mod first_up {
                 "loginctl",
                 r#"case "$*" in
               show-user*) if [ -f "$HOME/linger" ]; then echo yes; else echo no; fi;;
-              *enable-linger*) /bin/sleep 0.1; : > "$HOME/linger";;
+              *enable-linger*) if [ -f "$HOME/reason" ]; then /bin/sleep 1.1; fi; : > "$HOME/linger";;
               *) exit 1;;
             esac"#,
             );
