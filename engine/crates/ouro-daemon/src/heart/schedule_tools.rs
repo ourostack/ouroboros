@@ -864,7 +864,7 @@ impl ScheduleTools {
                 monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
             }
             if restart {
-                monitors::restart(jobs, id, &mut watch, self.clock.now_ms())?;
+                monitors::start_afresh(jobs, id, &mut watch, self.clock.now_ms())?;
             }
             monitors::save(
                 &self.store,

@@ -399,7 +399,7 @@ pub(super) fn resume(
 /// Asks for the watch's command to be started again from the top. [`follow_job`] does it, so it
 /// needs no turn, survives a restart of the daemon and reads the old job's output to its end
 /// first. The wake whose turn may be asking for this stays as it is.
-pub(super) fn restart(
+pub(super) fn start_afresh(
     jobs: &JobManager,
     id: &str,
     watch: &mut JobMonitor,
