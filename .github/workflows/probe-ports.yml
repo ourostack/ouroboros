@@ -1,0 +1,18 @@
+name: probe-ports
+on: { push: { branches: ["probe/4385-ports"] } }
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          cat /etc/os-release | head -2; sysctl net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports
+          grep -rn port_range /etc/sysctl* /usr/lib/sysctl.d 2>/dev/null || true
+          ss -ltnp | head -40
+          python3 - <<'P'
+          import socket
+          ps=[]
+          for _ in range(4000):
+              s=socket.socket(); s.bind(("127.0.0.1",0)); ps.append(s.getsockname()[1]); s.close()
+          print("min",min(ps),"max",max(ps),"in 20000-29999:",sum(20000<=p<30000 for p in ps),"of",len(ps))
+          P
