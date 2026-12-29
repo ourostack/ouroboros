@@ -30,6 +30,7 @@
 //! until it has run for [`RAN_WELL_MS`] since it was last started.
 
 use crate::Daemon;
+use crate::hands::carry_on::{self, Behind};
 use crate::heart::obligations;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
@@ -39,7 +40,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, random_hex};
+use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, random_hex};
 use ouro_hands::{JobError, JobManager};
 use ouro_mind::now::NEWS_PREFIX;
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,9 @@ const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Times a wake whose turn failed or was cut off by a restart is run again.
 const MAX_WAKE_ATTEMPTS: u32 = 3;
+/// How long a look's watch waits for it.
+/// 24 h: Claude 12-28, as long as a job's watch does by default; a look ends itself far sooner
+const LOOK_EXPIRES: u64 = 24 * 60 * 60 * 1_000;
 /// Matching lines a wake carries: the latest.
 const MAX_MATCHED: usize = 20;
 /// Lines of earlier runs a watch still knows when they're printed again: the last run's first,
@@ -394,6 +398,21 @@ fn follow_job(
             });
         }
         return caught_up;
+    }
+    let session = task.created_by_session.as_deref().unwrap_or_default();
+    if let Some(look) = carry_on::behind(&monitor.job_id, session) {
+        monitor.resume_job = false;
+        let reason = match look {
+            Behind::Runs if now_ms < monitor.expires_at_ms => return true,
+            Behind::Runs => "expired",
+            Behind::AskAgain => "exited",
+            Behind::Told => "stopped",
+        };
+        monitor.ended.get_or_insert_with(|| MonitorEnd {
+            reason: reason.into(),
+            exit_code: None,
+        });
+        return true;
     }
     let job = match jobs.status(&monitor.job_id) {
         Ok(job) => Some(job),
@@ -1153,8 +1172,108 @@ pub(crate) fn watched(
     .collect()
 }
 
+/// Has the session of `ctx` told, as of a job of its own, when the look `job` of
+/// [`carry_on`] ends, unless a watch it still has tells it. `what` is what it looks for, and
+/// `again` the call that gets the answer.
+pub(crate) fn watch_look(
+    arc: &ArcStore,
+    ctx: &ToolContext,
+    job: &str,
+    what: &str,
+    again: &ToolCall,
+    now_ms: u64,
+) -> Result<(), String> {
+    // Two of a turn's calls can ask at once.
+    static SAVES: Mutex<()> = Mutex::new(());
+    let _one = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let tells = |id: &str| {
+        let task = arc.get_record(KIND_SCHEDULED_TASKS, id).ok().flatten();
+        task.is_some_and(|t| {
+            t.body["status"] == TASK_WATCHING
+                && t.body["created_by_session"] == ctx.session_id.as_str()
+        })
+    };
+    if (all(arc).iter()).any(|(id, m)| m.job_id == job && !m.done && tells(id)) {
+        return Ok(());
+    }
+    let id = format!("watch-{now_ms}-{}", random_hex(&OsRng, 4));
+    let task = ScheduledTask {
+        id: id.clone(),
+        title: format!("Get the answer: {what}"),
+        prompt: format!(
+            "`{0}` ({what}) has finished. Unless you already have its answer, call `{0}` once more \
+             with exactly this input: {1}. It answers at once, unless Ouro restarted since; then it \
+             starts again. Then see in session `{2}` (`peek_session`) what it was for and whether \
+             that is done by now. If it isn't, finish it and answer whoever waits there.",
+            again.name,
+            again.input,
+            ctx.starting_session()
+        ),
+        schedule: "when it has finished".into(),
+        next_run_ms: None,
+        last_run_ms: None,
+        enabled: true,
+        one_shot: true,
+        target_sense: None,
+        target_conversation_id: None,
+        created_by_session: Some(ctx.session_id.clone()),
+        status: TASK_WATCHING.into(),
+        claim_token: None,
+        claimed_at_ms: None,
+        created_at_ms: Some(now_ms),
+        trust: Some(ctx.trust.as_str().into()),
+        machine_id: arc.machine(),
+    };
+    let monitor = JobMonitor {
+        job_id: job.into(),
+        command: again.name.clone(),
+        cwd: String::new(),
+        wake_on: WakeOn::Exit,
+        pattern: None,
+        expires_at_ms: now_ms.saturating_add(LOOK_EXPIRES),
+        max_wakes: 1,
+        debounce_ms: 0,
+        wakes: 0,
+        uncounted_wakes: 0,
+        offset: 0,
+        matched: Vec::new(),
+        repeats: Vec::new(),
+        to_repeat: Vec::new(),
+        matched_since_ms: None,
+        ended: None,
+        relaunches: 0,
+        wake: None,
+        paused_from: None,
+        resume_job: false,
+        done: false,
+        running_since_ms: None,
+        failed_starts: 0,
+        next_start_ms: None,
+    };
+    carry_on::wakes(job, format!("scheduled:{id}"));
+    let keep = || {
+        let source = arc.tool_source(ctx, now_ms)?;
+        let (task, monitor) = (
+            serde_json::to_value(&task)?,
+            serde_json::to_value(&monitor)?,
+        );
+        arc.transaction(|tx| {
+            tx.put_record_from(KIND_SCHEDULED_TASKS, &id, &task, &source)?;
+            tx.put_record_from(KIND_JOB_MONITORS, &id, &monitor, &source)?;
+            Ok(())
+        })
+    };
+    keep().map_err(|e: ouro_arc::ArcError| e.to_string())
+}
+
 /// What a woken task's prompt says about the wake.
 pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
+    if carry_on::behind(&monitor.job_id, "").is_some() {
+        return match wake.reason.as_str() {
+            "expired" => "It still ran after a day, so this watch gave up on it.\n".into(),
+            _ => String::new(),
+        };
+    }
     if monitor.wake_on == WakeOn::Event {
         return event_lines(monitor, wake, task_id);
     }

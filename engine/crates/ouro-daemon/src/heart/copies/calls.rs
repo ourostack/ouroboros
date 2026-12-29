@@ -22,7 +22,7 @@ use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{Alive, CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
@@ -275,6 +275,12 @@ fn has_files(input: &Value) -> bool {
         .is_some_and(|files| !files.is_empty())
 }
 
+/// Ends why a machine that was asked isn't known to have answered.
+pub(crate) const NO_ANSWER: &str = " didn't answer";
+
+/// Begins why the files of an answer that came couldn't be brought here.
+pub(crate) const NO_FILES: &str = "the answer came, but not its files";
+
 /// Whether `call`'s answer has files, a chat's.
 fn wants_files(tool: For, input: &Value) -> bool {
     tool == For::ReadChat && input["files"].is_string()
@@ -451,7 +457,7 @@ impl Copies {
                  `peek_session` before you steer again: once {on} answers, it lists the note if it \
                  got there"
             ),
-            End::Paused | End::Silent => format!("{on}{has} didn't answer"),
+            End::Paused | End::Silent => format!("{on}{has}{NO_ANSWER}"),
         };
         Err(NotThere { why, said: false })
     }
@@ -466,6 +472,20 @@ impl Copies {
         input: &Value,
         cancel: &CancelToken,
     ) -> Result<(String, String), String> {
+        self.ask_the_rest(tool, session, trust, input, &mut BTreeMap::new(), cancel)
+    }
+
+    /// The same, without asking the machines in `told` again. It holds why each that answered had
+    /// nothing, by the machine's id, and those that answer so now are added.
+    pub fn ask_the_rest(
+        &self,
+        tool: For,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        told: &mut BTreeMap<String, String>,
+        cancel: &CancelToken,
+    ) -> Result<(String, String), String> {
         let (mut able, mut why) = (Vec::new(), Vec::new());
         let now = self.clock.now_ms();
         let state = lock(&self.state);
@@ -477,7 +497,9 @@ impl Copies {
         for p in peers.filter(|p| !kept || keeps(p)) {
             let name = &p.note.name;
             let has = p.note.answers.as_ref();
-            if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
+            if let Some(told) = told.get(&p.note.machine) {
+                why.push(told.clone());
+            } else if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {
                 // Its iMessage sense is what looks in Find My.
                 if tool == For::Whereabouts && p.senses.contains_key("imessage") {
                     why.push(format!("{name}'s iMessage sense can't look in Find My now"));
@@ -506,7 +528,12 @@ impl Copies {
             }
             match self.ask_there(tool, (&id, &name), "", session, trust, input, cancel) {
                 Ok(said) => return Ok((name, said)),
-                Err(e) => why.push(e.why),
+                Err(e) => {
+                    if e.said {
+                        told.insert(id, e.why.clone());
+                    }
+                    why.push(e.why);
+                }
             }
         }
         Err(why.join("; "))
@@ -1058,7 +1085,7 @@ impl Copies {
                     *said = found.to_string();
                 }
                 Err(why) => {
-                    end = End::Never(format!("the answer came, but not its files: {why}"));
+                    end = End::Never(format!("{NO_FILES}: {why}"));
                 }
             }
         }

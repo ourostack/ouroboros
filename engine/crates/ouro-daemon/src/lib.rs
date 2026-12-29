@@ -1050,6 +1050,8 @@ pub struct Daemon {
     extra_tools: Vec<Arc<dyn ToolExecutor>>,
     /// The home folder of the person whose Messages this Mac may have; `None` off a Mac.
     messages_home: Option<PathBuf>,
+    /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
+    wakes: Arc<AtomicBool>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
@@ -2460,6 +2462,7 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
+            wakes: Arc::default(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
             machine: None,
@@ -2924,6 +2927,7 @@ impl Daemon {
                 copies: Arc::clone(&self.copies),
                 extra: self.extra_tools.clone(),
                 messages_home: self.messages_home.clone(),
+                wakes: Arc::clone(&self.wakes),
             },
             Some(Arc::clone(&self.credentials)),
         );
