@@ -7229,6 +7229,7 @@ mod tests {
                 json!(present.then_some(true))
             );
             assert!(!result.stdout.contains("gho_"));
+            eprintln!("{}", plain.stdout);
             if !present {
                 let retry = answer["next"][0]["command"].as_str().unwrap();
                 assert!(retry.contains("--provider github-copilot --second --check"));
@@ -7454,6 +7455,7 @@ mod tests {
                     assert!(line.ok && line.unread);
                     assert!(line.says.contains("not known when these end"));
                     assert!(line.says.contains("anthropic") && line.says.contains("openai"));
+                    eprintln!("{}", line.says);
                 }
                 assert!(transport.requests().is_empty());
             });

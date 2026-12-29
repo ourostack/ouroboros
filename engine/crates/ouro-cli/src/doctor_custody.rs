@@ -577,6 +577,7 @@ mod tests {
                 assert!(!data.to_string().contains(private) && !printed.contains(private));
             }
             assert!(printed.contains("differs"));
+            eprintln!("{printed}");
             match status {
                 "verified" => {
                     assert_eq!(headline(&rows), "all green");
