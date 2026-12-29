@@ -269,12 +269,12 @@ impl FakeCloud {
             return;
         }
         self.speech.lock().unwrap().push(asked);
-        let said = self.speech_answers.lock().unwrap().pop_front();
         let held = self.held_speech.lock().unwrap().take();
         if let Some(held) = held {
             held.arrived.send(()).unwrap();
             held.release.recv_timeout(WAIT).unwrap();
         }
+        let said = self.speech_answers.lock().unwrap().pop_front();
         let pcm = spoken();
         let (now, later) = pcm.split_at(pcm.len() / 2);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", pcm.len());
