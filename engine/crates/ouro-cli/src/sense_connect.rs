@@ -1582,25 +1582,15 @@ fn no_connection(e: &ureq::Transport) -> String {
     format!("no connection ({}{})", e.kind(), cause.unwrap_or_default())
 }
 
-/// What to look at when TLS turned a certificate down, from the words rustls has for it.
+/// What to look at when TLS turned a certificate down, from the words rustls has for it: the
+/// clock for one out of its dates, and for any other, whoever answered with it.
 fn about_certificate(cause: &str) -> &'static str {
-    let says = |words: &[&str]| words.iter().any(|w| cause.contains(w));
-    if says(&[
-        "certificate expired",
-        "certificate not valid yet",
-        "Expired",
-        "NotValidYet",
-    ]) {
-        "; check that this computer's date and time are right"
-    } else if says(&[
-        "UnknownIssuer",
-        "BadSignature",
-        "certificate not valid for name",
-        "NotValidForName",
-    ]) {
-        "; a VPN, a security app or the network may be answering in its place"
-    } else {
+    if !cause.contains("certificate") {
         ""
+    } else if cause.contains("certificate expired") || cause.contains("certificate not valid yet") {
+        "; check that this computer's date and time are right"
+    } else {
+        "; a VPN, a security app or the network may be answering in its place"
     }
 }
 
@@ -2544,6 +2534,10 @@ mod tests {
         for (cause, look_at) in [
             ("invalid peer certificate: UnknownIssuer", "VPN"),
             ("invalid peer certificate: BadSignature", "VPN"),
+            (
+                "invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))",
+                "VPN",
+            ),
             (
                 "invalid peer certificate: certificate not valid for name \"api.telegram.org\"",
                 "VPN",
