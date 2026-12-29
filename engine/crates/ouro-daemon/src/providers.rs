@@ -865,8 +865,9 @@ fn ask_once(
 }
 
 /// Asks `provider`'s `model` one short question with `lane`'s effort and thinking settings, on
-/// the agent's stored credential and with no fallback, so only that model can answer. How long
-/// it took, or the exact error.
+/// the agent's stored credential and with no fallback, so only that model can answer. It waits out
+/// a busy provider as [`probe_lane_models`] does. How long it took, or the exact error.
+#[allow(clippy::too_many_arguments)]
 pub fn test_model(
     agent: &AgentConfig,
     lane: LaneName,
@@ -874,19 +875,29 @@ pub fn test_model(
     model: &str,
     creds: &Arc<CredentialManager>,
     ctx: &BuildContext,
+    sleeper: Arc<dyn Sleeper>,
     redactor: &ouro_core::redact::SecretRedactor,
 ) -> std::result::Result<u64, SwitchError> {
-    let failed = |e: String| SwitchError::TestFailed {
+    let failed = |e: String, cause| SwitchError::TestFailed {
         lane,
         error: redactor.redact(&e),
+        cause,
     };
     let executor =
         build_one(provider, creds, &CredentialLookup::default(), ctx).map_err(|e| match e {
             DaemonError::CredentialRequired { provider } => SwitchError::NoCredential { provider },
-            e => failed(e.to_string()),
+            e => failed(e.to_string(), Silence::NotBuilt),
         })?;
+    let executor = waiting(
+        executor,
+        Arc::clone(&ctx.clock),
+        sleeper,
+        Arc::clone(&ctx.sink),
+    )
+    .for_probe();
     let request = test_request(agent, lane, model);
-    ask_once(executor.as_ref(), &request, ctx.clock.as_ref()).map_err(|e| failed(e.to_string()))
+    ask_once(&executor, &request, ctx.clock.as_ref())
+        .map_err(|e| failed(e.to_string(), Silence::from(&e)))
 }
 
 /// One short question to `model`, with `lane`'s effort and thinking settings.

@@ -6,11 +6,11 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_daemon::credentials::{CredentialManager, MemoryKeychain};
 use ouro_daemon::models::{self, Switch, SwitchError};
-use ouro_daemon::providers;
+use ouro_daemon::providers::{self, Silence};
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{
     BuildContext, FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport,
-    TransportError,
+    RecordingSleeper, TransportError,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -68,8 +68,20 @@ fn switch(
     lanes: Vec<LaneName>,
     transport: Arc<dyn HttpTransport>,
 ) -> Result<Vec<models::Moved>, SwitchError> {
+    switch_waiting(root, model, lanes, transport).0
+}
+
+/// [`switch`], and how long it waited for the provider.
+fn switch_waiting(
+    root: &Path,
+    model: &str,
+    lanes: Vec<LaneName>,
+    transport: Arc<dyn HttpTransport>,
+) -> (Result<Vec<models::Moved>, SwitchError>, u64) {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sleeper = Arc::new(RecordingSleeper::advancing(clock.clone()));
     let agent = Bundle::load(root).unwrap().agent;
-    models::switch_lanes(
+    let moved = models::switch_lanes(
         root,
         &agent,
         &Switch {
@@ -79,10 +91,12 @@ fn switch(
         },
         &creds(),
         transport,
-        Arc::new(ManualClock::new(1_000)),
+        clock,
+        sleeper.clone(),
         &SecretRedactor::new(),
         &MemorySink::default(),
-    )
+    );
+    (moved, sleeper.total_ms())
 }
 
 fn message_requests(transport: &FakeTransport) -> Vec<Value> {
@@ -183,8 +197,8 @@ fn a_model_that_fails_its_test_leaves_agent_json_as_it_was_with_the_providers_er
     )
     .unwrap_err();
     match &err {
-        SwitchError::TestFailed { lane, error } => {
-            assert_eq!(*lane, LaneName::Outward);
+        SwitchError::TestFailed { lane, error, cause } => {
+            assert_eq!((*lane, *cause), (LaneName::Outward, Silence::Refused));
             assert!(error.contains("effort high is not supported"), "{error}");
         }
         other => panic!("{other:?}"),
@@ -192,6 +206,48 @@ fn a_model_that_fails_its_test_leaves_agent_json_as_it_was_with_the_providers_er
     assert!(err.to_string().contains("`outward` lane's test request"));
     let after = std::fs::read_to_string(root.join("agent.json")).unwrap();
     assert_eq!(after, AGENT_JSON);
+}
+
+#[test]
+fn a_busy_provider_is_waited_out_and_one_that_stays_busy_or_away_says_which() {
+    let both = || vec![LaneName::Outward, LaneName::Inner];
+    let busy = || FakeResponse::new(429, "busy").with_header("retry-after", "5");
+    let listed = || {
+        let transport = Arc::new(FakeTransport::new());
+        transport.route("/v1/models", listing(&["claude-opus-5.7"]));
+        transport
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+
+    // Busy for good: nothing is written.
+    let transport = listed();
+    transport.route("/v1/messages", busy());
+    let (moved, waited) = switch_waiting(&root, "claude-opus-5.7", both(), transport);
+    let Err(SwitchError::TestFailed { cause, .. }) = moved else {
+        panic!("{moved:?}")
+    };
+    assert_eq!(cause, Silence::Busy);
+    assert!((5_000..=120_000).contains(&waited), "{waited}");
+
+    // No connection: said at once.
+    let transport = listed();
+    transport.push_error(TransportError::Connect("connection refused".into()));
+    let (moved, waited) = switch_waiting(&root, "claude-opus-5.7", both(), transport);
+    let Err(SwitchError::TestFailed { cause, .. }) = moved else {
+        panic!("{moved:?}")
+    };
+    assert_eq!((cause, waited), (Silence::Unreachable, 0));
+    let after = std::fs::read_to_string(root.join("agent.json")).unwrap();
+    assert_eq!(after, AGENT_JSON);
+
+    // Busy for a moment, on the second lane: both move.
+    let transport = listed();
+    transport.push(answer()).push(busy()).push(answer());
+    let (moved, waited) = switch_waiting(&root, "claude-opus-5.7", both(), transport.clone());
+    assert_eq!(moved.unwrap().len(), 2);
+    assert!((5_000..10_000).contains(&waited), "{waited}");
+    assert_eq!(message_requests(&transport).len(), 3);
 }
 
 #[test]
@@ -223,6 +279,7 @@ fn a_move_remembers_the_provider_and_one_without_a_credential_says_so() {
         &creds(),
         transport,
         Arc::new(ManualClock::new(1_000)),
+        Arc::new(RecordingSleeper::default()),
         &SecretRedactor::new(),
         &MemorySink::default(),
     )

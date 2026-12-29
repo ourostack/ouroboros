@@ -12,7 +12,7 @@ use crate::{
 };
 use ouro_daemon::credentials::CredentialLookup;
 use ouro_daemon::models::{Switch, SwitchError};
-use ouro_daemon::providers::OURO_PROVIDERS;
+use ouro_daemon::providers::{OURO_PROVIDERS, Silence};
 use ouro_daemon::{CredentialError, Daemon, SYNTHETIC_PROVIDER};
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
@@ -685,10 +685,16 @@ fn move_in(
         })
         .and_then(|()| {
             (hands.answers)(&daemon, &switch).map_err(|e| {
-                no_model(
-                    format!("{model} on `{provider}`: {e}"),
-                    "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
-                )
+                let fix = match &e {
+                    SwitchError::TestFailed { cause: Silence::Busy, .. } => {
+                        "nothing in the answers needs changing: wait a few minutes"
+                    }
+                    SwitchError::TestFailed { cause: Silence::Unreachable, .. } => {
+                        "check this computer's network connection"
+                    }
+                    _ => "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
+                };
+                no_model(format!("{model} on `{provider}`: {e}"), fix)
             })
         })
         .and_then(|()| std::fs::rename(staging, root).map_err(|e| not_made(agent, e)));

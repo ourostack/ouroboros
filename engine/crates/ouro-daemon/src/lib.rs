@@ -3795,6 +3795,7 @@ impl Daemon {
             &self.credentials,
             transport,
             self.clock(),
+            Arc::new(ThreadSleeper),
             &self.redactor(),
             self.telemetry_sink().as_ref(),
         )

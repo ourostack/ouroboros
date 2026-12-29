@@ -1,0 +1,1 @@
+Setting up a new agent (`ouro-v2 hatch --answers`) and moving one to another model (`ouro-v2 models --use`) now wait, for up to two minutes, when the model provider is over its rate limit for a moment, instead of failing. If it stays busy or can't be reached, the error says to wait or to check the network rather than to check the credential and its payment.

@@ -97,9 +97,18 @@ impl Here {
             },
             answers: &|_, switch| {
                 let asked = format!("asked {}/{}", switch.provider, switch.model);
-                self.step("answers", asked)
-                    .then_some(())
-                    .ok_or(SwitchError::ChangedMeanwhile)
+                let answered = self.step("answers", asked);
+                let cause = match self.fails.get() {
+                    "too busy" => Silence::Busy,
+                    "no network" => Silence::Unreachable,
+                    _ if answered => return Ok(()),
+                    _ => Silence::SignInRefused,
+                };
+                Err(SwitchError::TestFailed {
+                    lane: LaneName::Inner,
+                    error: "the provider's own words".into(),
+                    cause,
+                })
             },
             start: &|daemon| ran("start", format!("started {}", daemon.bundle().agent.name)),
             telegram: &|_, token| ran("telegram", format!("telegram {token}")),
@@ -275,6 +284,23 @@ fn a_model_that_doesnt_answer_leaves_nothing_behind() {
     assert!(!out.summary.contains("was already made"));
     assert!(here.text("psyche/TACIT.md").contains("> school emails"));
     assert!(!here.root().join("friends/friend-nroa.json").exists());
+}
+
+#[test]
+fn what_to_do_about_a_silent_model_fits_why_it_is_silent() {
+    let here = Here::new();
+    for (why, fix) in [
+        ("too busy", "wait a few minutes"),
+        ("no network", "network connection"),
+        ("answers", "credential in the answers file is current"),
+    ] {
+        here.fails.set(why);
+        let error = here.hatch(&answers()).error.unwrap();
+        let said = error.fix.unwrap();
+        assert!(said.contains(fix), "{why}: {said}");
+        assert_eq!(said.contains("can pay"), why == "answers", "{why}: {said}");
+        assert!(said.contains("ouro-v2 hatch --answers"), "{why}: {said}");
+    }
 }
 
 #[test]
