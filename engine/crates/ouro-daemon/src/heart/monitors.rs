@@ -778,6 +778,17 @@ impl<'a> OwnJobs<'a> {
         let Some(wake) = monitor.wake.take() else {
             return;
         };
+        let elsewhere = self.arc.elsewhere();
+        if wake.last
+            && self.arc.get_job(&monitor.job_id).is_ok_and(|job| {
+                job.is_some_and(|j| {
+                    j.status == JobStatus::Running && !elsewhere(j.machine_id.as_deref())
+                })
+            })
+        {
+            // Its job couldn't be stopped. The wake's own turn tries again when it ends.
+            return;
+        }
         let mut told = task.body;
         if wake.last {
             monitor.done = true;
