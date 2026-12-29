@@ -29,7 +29,6 @@ mod signed_in;
 pub mod synthetic;
 mod waiting;
 
-use hands::outbound_record::DrainedBy;
 use hands::{chat_history, outbound_record};
 use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
@@ -5034,10 +5033,10 @@ impl Daemon {
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
     fn drain_outbound_records(&self, session: &str) {
-        self.drain_at_boundary(session, DrainedBy::Another);
+        self.drain_at_boundary(session, None);
     }
 
-    fn drain_at_boundary(&self, session: &str, by: DrainedBy<'_>) {
+    fn drain_at_boundary(&self, session: &str, finished: Option<&str>) {
         match outbound_record::has_pending_records(self.bundle().root(), session) {
             Ok(false) => return,
             Ok(true) => {}
@@ -5073,7 +5072,7 @@ impl Daemon {
             }
         };
         if let Err(error) =
-            outbound_record::drain_at_boundary(self.bundle().root(), &shared.arc, session, by)
+            outbound_record::drain_at_boundary(self.bundle().root(), &shared.arc, session, finished)
         {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -6767,7 +6766,7 @@ impl Daemon {
         let waits = WaitsForSignIn::new(model, model_name, req.lane, self.sign_ins(), Some(waiter));
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
-        self.drain_at_boundary(&req.session, DrainedBy::Starting(key));
+        self.drain_outbound_records(&req.session);
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
@@ -7265,11 +7264,8 @@ impl Daemon {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         }
-        let by = match outcome {
-            TurnOutcome::Completed { .. } => DrainedBy::Finished(key),
-            _ => DrainedBy::Another,
-        };
-        self.drain_at_boundary(&req.session, by);
+        let finished = matches!(outcome, TurnOutcome::Completed { .. }).then_some(key);
+        self.drain_at_boundary(&req.session, finished);
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
@@ -7975,11 +7971,10 @@ impl Daemon {
             };
         }
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
-        let by = match (&outcome, original_key.as_deref()) {
-            (TurnOutcome::Completed { .. }, Some(key)) => DrainedBy::Finished(key),
-            _ => DrainedBy::Another,
-        };
-        self.drain_at_boundary(&req.session, by);
+        let finished = original_key
+            .as_deref()
+            .filter(|_| matches!(outcome, TurnOutcome::Completed { .. }));
+        self.drain_at_boundary(&req.session, finished);
         self.after_turn();
         let delivered = delivered_by(
             history.get(opened..).unwrap_or_default(),

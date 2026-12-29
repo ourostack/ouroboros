@@ -3697,8 +3697,12 @@ impl Host {
         let detail = failure_detail(&self.inner.config.redactor, detail);
         // Only a retryable failure goes back to `pending` for another attempt. Any other is
         // settled now: the turn stays `running`, keeps why it failed, and `process` completes it.
-        let status = if retryable {
-            Some(self.inner.store.fail_turn(&ctx.job.key, &detail, max))
+        // One out of attempts stays `running` too while a clean start answers for it below.
+        let store = &self.inner.store;
+        let status = if retryable && outage {
+            Some(store.fail_turn(&ctx.job.key, &detail, max))
+        } else if retryable {
+            Some(store.fail_turn_before_clean_start(&ctx.job.key, &detail, max))
         } else {
             let _ = self.inner.store.note_turn_error(&ctx.job.key, &detail);
             None
@@ -3750,6 +3754,10 @@ impl Host {
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
             self.recover(ctx, &detail, streak);
+            if abandoned {
+                // A bound of no attempts abandons it now, unless the clean start was refused.
+                let _ = store.fail_turn(&ctx.job.key, &detail, 0);
+            }
             return finished;
         }
         self.tell_owner_of_failure(ctx, owner.as_ref(), true, false, &detail);
