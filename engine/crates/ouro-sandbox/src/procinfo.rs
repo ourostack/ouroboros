@@ -489,8 +489,12 @@ mod tests {
             .arg("procinfo::tests::looks_where_nothing_can_start")
             .status()
             .unwrap();
-        assert!(ended.success());
+        assert_eq!(ended.code(), Some(LOOKED), "{ended}");
     }
+
+    /// A helper that ran no test ends with 0, so the one that looked says so itself.
+    #[cfg(target_os = "macos")]
+    const LOOKED: i32 = 42;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -511,6 +515,7 @@ mod tests {
         );
         assert!(booted_at().is_some());
         assert!(inspect(std::process::id()).unwrap().is_some());
+        std::process::exit(LOOKED);
     }
 
     /// Jobs saved before macOS was asked without `ps` keep the token `ps` gave them.

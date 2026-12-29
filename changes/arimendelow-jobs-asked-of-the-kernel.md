@@ -2,4 +2,4 @@ A watch or background job that is still running is no longer reported as vanishe
 
 A watch whose command really did stop, but can't be started again right now, keeps trying once a minute for about an hour before it tells the agent, instead of ending at the first failure.
 
-Ouro asks macOS when the Mac last started without running a command, so checking on its background jobs after a restart can no longer wait on an unrelated process.
+Ouro asks macOS when the Mac last started without running a command, so that check can no longer wait on an unrelated process.
