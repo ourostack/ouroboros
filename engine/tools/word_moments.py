@@ -19,29 +19,22 @@ NOTES = {
     18: "New tool? I read its guide and each user's view and save a link.",
 }
 
-# Exact reviewed sentence from #4482 (5d01c5247); the old filing arm changes this line alone.
-REPAIR = "When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. "
-ROLE_CHECK = "New tool? I read its guide, save the link and check each user's view, even the most limited."
-
-
 def integrated(old_repair=False, omitted=None):
-    source = Path(__file__).with_name("word_candidate.inc").read_text(encoding="utf-8")
-    parts = []
-    for label, text in labelled_lines(source, {c["id"] for c in CASES}):
-        if label == "repair" and text.startswith("When something is late") and not old_repair:
-            text = REPAIR
-        if label == "noted":
-            text = "I check, act and verify with tools. My desk keeps lasting notes. "
-        if label == "waiting" and text.startswith("I say"):
-            text = "I say a word before long work and update whoever waits. "
-        if label == "thread":
-            text = "For `replying to` I use send_message in the thread, not main. "
-        if label == "handoff":
-            text = "I delegate goals, evidence and limits, not chat history. "
-        if label == "unfamiliar" and text.startswith("Before you explain") and omitted != 18:
-            parts.append(ROLE_CHECK + " ")
-        parts.append(text)
-    return "".join(parts) + " " + " ".join(note for n, note in NOTES.items() if n not in (18, omitted))
+    ids = {c["id"] for c in CASES}
+    source = Path(__file__).with_name("word_integrated.inc").read_text(encoding="utf-8")
+    lines = list(labelled_lines(source, ids))
+    if old_repair:
+        old = Path(__file__).with_name("word_candidate.inc").read_text(encoding="utf-8")
+        prior, = [line for label, line in labelled_lines(old, ids)
+                  if label == "repair" and line.startswith("When something is late")]
+        index, = [i for i, (label, text) in enumerate(lines)
+                  if label == "repair" and text.startswith("When something is late")]
+        lines[index] = ("repair", prior)
+    if omitted is not None:
+        prefix = "New tool?" if omitted == 18 else NOTES[omitted]
+        index, = [i for i, (_, text) in enumerate(lines) if text.startswith(prefix)]
+        del lines[index]
+    return "".join(text for _, text in lines).rstrip()
 
 
 def filing(arm):
@@ -152,5 +145,5 @@ if __name__ == "__main__":
     desk = read_words((WORDS / "desk.inc").read_text(encoding="utf-8"), ids)
     contract = read_words((WORDS / "chat/turn-context.inc").read_text(encoding="utf-8"), ids)
     opening = packet["wake"] + " " + desk + "\n\n" + contract
-    print(f"Wake: {len(packet['wake'])} characters. With Desk and turn contract: {len(opening)}.", file=sys.stderr)
+    print(f"Wake: {len(packet['wake'])} characters. With turn contract: {len(packet['wake']) + 2 + len(contract)}. With Desk and turn contract: {len(opening)}.", file=sys.stderr)
     print(json.dumps(packet))

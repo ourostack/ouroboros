@@ -46,6 +46,7 @@ jobs:
     env:
       WORDS: 8cf5301b45361bb8c77acdcebfcf8e3432b1619c
       BASE: 6e973824368290d9b62e0f79d04e2c7d1ac27576
+      ADVICE: b775ffb1a9a8dc51dc877f8f4dfb3db07232fbd9
       ARM: ${{ inputs.arm }}
       CASES: ${{ inputs.cases }}
       ROUNDS: ${{ inputs.rounds }}
@@ -63,11 +64,35 @@ jobs:
             ':!engine/tools/test_word_moments.py' ':!engine/tools/word_scenes.json' ':!engine/tools/word_candidate.inc' \
             ':!engine/tools/word_integrated.inc' ':!engine/tools/word_filing.json'
           git show "$BASE:engine/crates/ouro-daemon/src/lib.rs" > "$RUNNER_TEMP/original.rs"
+          git show "$ADVICE:engine/crates/ouro-daemon/src/lib.rs" > "$RUNNER_TEMP/advice.rs"
           git show "$WORDS:engine/words/wake.inc" > "$RUNNER_TEMP/before.inc"
           echo "Subject $WORDS, trial $GITHUB_SHA, $ARM, cases $CASES" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -B engine/tools/word_moments.py "$ARM" "$CASES" "$RUNNER_TEMP/before.inc" \
             > "$RUNNER_TEMP/trial.json" 2> >(tee -a "$GITHUB_STEP_SUMMARY" >&2)
           python3 -B -m unittest discover -s engine/tools -p 'test_word*.py'
+          python3 -B - "$RUNNER_TEMP" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "engine/tools")
+          from test_words import CASES, WORDS, read_words
+          from word_moments import integrated
+          root = Path(sys.argv[1])
+          def original(name):
+              src = (root / name).read_text()
+              literal = src.split('const STATIC_INSTRUCTIONS: &str = ', 1)[1].split('";\n', 1)[0] + '"'
+              return json.loads(literal.replace("\\\n    ", ""))
+          wake = original("original.rs")
+          ids = {case["id"] for case in CASES}
+          if wake != read_words((WORDS / "wake.inc").read_text(), ids):
+              raise SystemExit("The extraction changed main's wake.")
+          advice = original("advice.rs")
+          passage = advice[advice.index("Before you explain"):advice.index("Keep a note")]
+          repair = wake[wake.index("When something is late"):wake.index("That change putting")]
+          candidate = integrated()
+          if candidate.count(passage) != 1 or candidate.count(repair) != 1:
+              raise SystemExit("Use the exact advice and repair text in the proposed opening.")
+          print(f"Main wake unchanged: {len(wake)} characters. Exact repair: {len(repair)}. Exact advice: {len(passage)}.")
+          PY
       - name: Compile the example and check the extracted wake and habit on the hosted runner
         working-directory: engine
         run: |
