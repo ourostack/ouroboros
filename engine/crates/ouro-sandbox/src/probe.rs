@@ -319,12 +319,15 @@ pub struct Selection {
 }
 
 fn unmet(report: &BackendReport, need: &BTreeSet<Guarantee>) -> Vec<String> {
-    need.difference(&report.guarantees)
+    let mut gaps: Vec<_> = need
+        .difference(&report.guarantees)
         .map(|g| match report.missing.get(g) {
             Some(why) => why.clone(),
             None => format!("{} cannot enforce {}", report.kind.name(), g.label()),
         })
-        .collect()
+        .collect();
+    gaps.dedup();
+    gaps
 }
 
 impl Capabilities {
