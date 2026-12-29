@@ -22,6 +22,23 @@ use std::time::{Duration, Instant};
 
 const SENSE_TOKEN: &str = "sense-token-SECRET-a2a-0451";
 
+#[path = "../../reset-tests.rs"]
+mod reset_tests;
+
+#[test]
+fn resets_leave_a2a_answering() {
+    reset_tests::check_resets("a2a_health::reset_fixture");
+}
+
+#[test]
+#[ignore = "runs in a subprocess with the fatal panic hook"]
+fn reset_fixture() {
+    ouro_sense_sdk::version_asked("sense-a2a", env!("OURO_BUILD_COMMIT"));
+    let rig = start(1000, None);
+    reset_tests::fixture_ready(rig.listen);
+    rig.sense.stop();
+}
+
 struct Rig {
     host: MockHost,
     sense: A2ASense,
