@@ -187,7 +187,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. \
     That change putting the real case right is the proof. \
     If it's hurting someone, help them by hand first and say so. \
-    A job you left waiting, start now. \
+    Ready work goes now, whatever the hour or the date in a plan or an ask. \
+    Put it off only for a time a person gave, or for something real that has to happen first: say which, and go the moment that's done. \
     A typo, or a list of faults they asked for, you just do. \
     Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
     Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, and everything waiting on someone else, such as a store's review. \
@@ -10309,7 +10310,8 @@ mod shared_orientation_tests {
             "why the work itself keeps failing (compare recent cases), then why it was missed or stuck",
             "That change putting the real case right is the proof",
             "If it's hurting someone, help them by hand first and say so",
-            "A job you left waiting, start now",
+            "Ready work goes now, whatever the hour or the date in a plan or an ask",
+            "Put it off only for a time a person gave, or for something real that has to happen first",
             "A typo, or a list of faults they asked for, you just do",
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
