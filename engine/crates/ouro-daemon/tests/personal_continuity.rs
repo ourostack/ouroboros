@@ -266,6 +266,13 @@ fn a_deadline_in_local_time_is_read_and_said_back_in_that_zone() {
             "2027-03-15T06:59:00Z",
             "Sun 14 Mar 11:59pm (America/Los_Angeles)",
         ),
+        // Clocks there go back at midnight, so 11:59pm comes twice; the day ends at the second.
+        (
+            "2027-10-28",
+            "Africa/Cairo",
+            "2027-10-28T21:59:00Z",
+            "Thu 28 Oct 11:59pm (Africa/Cairo)",
+        ),
         (
             "2027-03-13T20:00:00Z",
             la,
@@ -292,6 +299,25 @@ fn a_deadline_in_local_time_is_read_and_said_back_in_that_zone() {
         bad.contains("`due` `next Friday` with `time_zone`"),
         "{bad}"
     );
+    // A name two friends share is never guessed at; either's id still works.
+    for (id, name, zone) in [("sam-la", "Sam", la), ("sam", "Sam Fox", "Europe/London")] {
+        let sam = json!({"id": id, "name": name, "trustLevel": "friend"});
+        friend(&h.root, id, sam);
+        let zone = json!({"timeZone": zone}).to_string();
+        std::fs::write(rhythms.join(format!("{id}.json")), zone).unwrap();
+    }
+    let kept = h.store.list(KIND_OBLIGATIONS).unwrap().len();
+    let either = open("2027-03-13T12:00", "Sam").unwrap_err();
+    assert!(
+        either.contains("sam-la") && either.contains("Sam Fox"),
+        "{either}"
+    );
+    assert_eq!(h.store.list(KIND_OBLIGATIONS).unwrap().len(), kept);
+    let one = open("2027-03-13T12:00", "sam").unwrap();
+    assert_eq!(one["due"], "2027-03-13T12:00:00Z", "{one}");
+    let full = open("2027-03-13T12:00", "Sam Fox").unwrap();
+    assert_eq!(full["due"], "2027-03-13T12:00:00Z", "{full}");
+
     let unknown = open("2027-03-13T12:00", "Pat").unwrap_err();
     assert!(unknown.contains("neither an IANA time zone"), "{unknown}");
     let zoneless = open("2027-03-13T12:00", "").unwrap_err();
