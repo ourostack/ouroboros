@@ -386,7 +386,6 @@ fn with_no_model_to_try_again_a_lost_sign_in_of_the_lanes_own_model_is_what_is_r
     let lost = || map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
     let spent = || ModelError::QuotaExhausted("none left".into());
     let down = || ModelError::Unavailable("503".into());
-    let barred = || map_http_error(403, &[], "not from here");
     let cases = [
         (lost(), spent(), lost()),
         // The backup may be back in a moment.
@@ -394,16 +393,6 @@ fn with_no_model_to_try_again_a_lost_sign_in_of_the_lanes_own_model_is_what_is_r
         // Not the lane's own sign-in, so it isn't blamed for it.
         (spent(), lost(), lost()),
         (spent(), spent(), spent()),
-        // The backup can't be asked at all: its account is barred, or its address is wrong.
-        (lost(), barred(), lost()),
-        (lost(), map_http_error(404, &[], "gone"), lost()),
-        (spent(), barred(), barred()),
-        // The turn mends the request and asks again.
-        (
-            lost(),
-            map_http_error(400, &[], "bad"),
-            map_http_error(400, &[], "bad"),
-        ),
     ];
     for (first, second, reported) in cases {
         let a = Scripted::new(vec![Err(first)]);

@@ -423,16 +423,7 @@ impl ModelExecutor for FailoverChain {
                         .record(entry, self.state.entries.get(i + 1), &e, false, asked);
                     out.push((entry.name(), e));
                 }
-                // A backup that can't be asked at all leaves the lane's own lost sign-in to mend.
-                // What it says of the request itself is for the turn to act on.
-                Err(other) => {
-                    let mend = out.first().map(|(_, own)| own).filter(|own| {
-                        !request.partway
-                            && matches!(other, ModelError::Invalid(_))
-                            && is_sign_in_turned_away(own)
-                    });
-                    return Err(mend.cloned().unwrap_or(other));
-                }
+                Err(other) => return Err(other),
             }
         }
         Err(decisive(&out, request.partway)
