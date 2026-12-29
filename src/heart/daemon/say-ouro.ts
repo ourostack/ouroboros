@@ -69,7 +69,7 @@ export function sayOuro(text: string, agent: string): string {
   }
   const said = text
     // A daemon that didn't start. `ouro` starts none in the foreground, and its doctor says what is wrong without JSON.
-    .replace(/`ouro-v2 (doctor --bundle [^`\n]+) --json` or `ouro-v2 up --foreground` to inspect startup/g, (whole, typed: string) => {
+    .replace(/`ouro-v2 (doctor --bundle [^`\n]+) --json` or `ouro-v2 up [^`\n]*--foreground` to inspect startup/g, (whole, typed: string) => {
       const instead = asOuro(typed, agent)
       if (instead === null) return whole
       changed += 1
