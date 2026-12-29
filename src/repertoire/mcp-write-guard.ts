@@ -155,6 +155,10 @@ export async function guardShellMcpCall(input: { turn: string; server: string; t
     return { rejected: `${named} did not run, because this shell's turn may not use ${input.surfacedName}: its relationship's profile doesn't list it. ${whose} The owner can ask for it in their own chat with you.` }
   }
   const guarded = guardMcpArgs({ toolName: input.tool, declaresDryRun: declaresDryRun(input.inputSchema), args: input.args, caller })
+  // An ouro-v2 agent's tools aren't described here, so nothing can tell whether this one has a dry run to switch on.
+  if (guarded.rejected === undefined && caller.replay && input.inputSchema === undefined && input.args.dry_run !== true) {
+    return { rejected: `${named} did not run: this is a rehearsal, and a call to an ouro-v2 agent's tool could change something for real. Pass dry_run: true if the tool has it.` }
+  }
   if (guarded.rejected === undefined || guarded.familyOnly === undefined) return guarded
   const [what, fix] = guarded.familyOnly === "dry_run" ? ["run it for real", "pass dry_run: true to preview it"] : [`use its ${guarded.familyOnly} argument`, "leave that argument out"]
   return { rejected: `${named} did not run, because only family may ${what}. ${whose} You can also ${fix}, or have someone with family trust ask for it in their own chat with you.` }
