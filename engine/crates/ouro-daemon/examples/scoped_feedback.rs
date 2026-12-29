@@ -237,6 +237,7 @@ fn failure(error: &ModelError) -> &'static str {
         ModelError::QuotaExhausted(_) => "quota exhausted",
         ModelError::Refused(_) => "model refusal",
         ModelError::SignInRefused { .. } => "sign-in refused",
+        ModelError::SignInMissing { .. } => "sign-in missing",
         ModelError::InvalidRequest(_) => "invalid request",
         ModelError::UnsupportedModel(_) => "unsupported model",
         ModelError::ContextOverflow(_) => "context overflow",
