@@ -212,7 +212,7 @@ fn linux_job(
         // Not "at boot": Windows starts without starting the Linux inside it.
         Ok(()) => "when Linux starts".to_string(),
         Err(why) => {
-            format!("at login only ({why}); for startup at boot run `loginctl enable-linger`")
+            format!("at login only ({why}); to have it start whenever Linux does, run `loginctl enable-linger`")
         }
     };
     Ok((
