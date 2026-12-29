@@ -872,9 +872,7 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.fail(ModelError::Unavailable(format!(
-                        "stream read failed: {e}"
-                    )));
+                    self.fail(ModelError::Unavailable(format!("stream read failed: {e}")));
                 }
             }
         }
