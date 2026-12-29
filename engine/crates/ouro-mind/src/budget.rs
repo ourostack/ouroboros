@@ -117,17 +117,20 @@ impl ContextBudget {
         self.fixed_tokens + self.chat_room() * (100 - usize::from(self.context_margin)) / 100
     }
 
-    /// What to take a request for when the provider refused it as too long. `known` is its size by
-    /// what the provider counted before: a little too long is cut a little. Without one, or when
-    /// it is under half the window and so can't be right, the chat is taken to fill its room twice,
-    /// as in v1. Always at least the window, and past [`Self::trims_past`], so a refused request is
-    /// cut and sent again even when the chat has no room at all.
-    pub fn refused_tokens(&self, known: Option<usize>) -> usize {
+    /// Whether a request of `known` tokens, by what the provider counted before, may have been
+    /// refused as too long: under half the window, that count can't be right.
+    pub fn explains_refusal(&self, known: usize) -> bool {
         // Half the window: Claude 2026-12-29, v1 allows for a request twice as long as it looked;
         // guess.
-        let size = known
-            .filter(|known| *known >= self.model_window / 2)
-            .unwrap_or(self.fixed_tokens + self.chat_room() * 2);
+        known >= self.model_window / 2
+    }
+
+    /// What to take a request for when the provider refused it as too long. `known` is its size by
+    /// what the provider counted before. Without one the chat is taken to fill its room twice, as
+    /// in v1. Always at least the window, and past [`Self::trims_past`], so a refused request is
+    /// cut and sent again even when the chat has no room at all.
+    pub fn refused_tokens(&self, known: Option<usize>) -> usize {
+        let size = known.unwrap_or(self.fixed_tokens + self.chat_room() * 2);
         size.max(self.model_window).max(self.trims_past() + 1)
     }
 

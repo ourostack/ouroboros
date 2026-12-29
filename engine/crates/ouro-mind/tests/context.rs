@@ -418,17 +418,20 @@ fn a_request_refused_as_a_little_too_long_loses_a_little() {
         assert!(sent < 175_000, "clearly shorter: {sent}");
     }
 
-    let mut resumed = vec![words(2_000); 60];
-    resumed.push(words(500));
-    resumed.extend(call("shed", "list_files", &"four".repeat(60_000)));
-    let own_before = resumed.len();
-    resumed.push(words(500));
-    let report = trim_report(&resumed, &resumed, &refused, measured, 60, own_before);
-    assert!(
-        (1..60).contains(&report.messages_dropped),
-        "older messages stay: {report:?}"
-    );
-    assert_eq!(report.outputs_dropped, 0, "and so does the turn's output");
+    for output in [60_000, 82_000, 100_000] {
+        let older = (180_000 - output) / 2_000;
+        let mut resumed = vec![words(2_000); older];
+        resumed.push(words(500));
+        resumed.extend(call("shed", "list_files", &"four".repeat(output)));
+        let own_before = resumed.len();
+        resumed.push(words(500));
+        let report = trim_report(&resumed, &resumed, &refused, measured, older, own_before);
+        assert!(
+            (1..older).contains(&report.messages_dropped),
+            "older messages stay: {report:?}"
+        );
+        assert_eq!(report.outputs_dropped, 0, "and so does the turn's output");
+    }
 
     // maxTokens is far below the window, and the turn alone nearly fills the window.
     let settings = ContextSettings {

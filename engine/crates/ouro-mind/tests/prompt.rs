@@ -231,9 +231,9 @@ fn a_fixed_part_over_max_tokens_leaves_the_chat_some_room() {
     let whole = ContextBudget::for_model(200_000, 16_000, &ContextSettings::default());
     assert_eq!(whole.refused_tokens(Some(150_000)), 200_000);
     assert_eq!(whole.refused_tokens(Some(230_000)), 230_000);
-    for unknown in [None, Some(900)] {
-        assert_eq!(whole.refused_tokens(unknown), 2 * 184_000);
-    }
+    assert_eq!(whole.refused_tokens(None), 2 * 184_000);
+    assert!(whole.explains_refusal(150_000));
+    assert!(!whole.explains_refusal(900));
 }
 
 #[test]

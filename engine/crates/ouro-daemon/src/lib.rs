@@ -1982,7 +1982,7 @@ impl TurnGuard {
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
 /// output), it trims what came before the turn ([`ContextBudget::refused_tokens`]), old tool output
-/// first and then the oldest messages, and sends the step once more
+/// first and then the oldest messages, and sends the step again, twice at most
 /// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
 /// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
 /// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
@@ -2302,7 +2302,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
-        let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
+        let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
@@ -2311,47 +2311,59 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        // The cut is made in the saved history too, so it is chosen where every call is in sight.
-        let whole = self.trimmed(&state, &guarded);
         let budget = self.budget.after_refusal();
         let known = Self::latest_measure(&state)
             .or(self.earlier_measure)
             .map(|m| {
                 budget.fixed_tokens + (estimate_sent_tokens(&working) as f64 * m.scale()) as usize
-            });
-        let trim = trim_report(
-            &whole,
-            &working,
-            &budget,
-            budget.refused_tokens(known),
-            self.keep_from.saturating_sub(state.dropped),
-            self.guard.start.saturating_sub(state.dropped),
-        );
-        if !trim.trimmed() {
-            return Err(overflow);
+            })
+            .filter(|known| budget.explains_refusal(*known));
+        // First by the size the provider's counts give, which can be too low: it may count thinking
+        // it doesn't show. Refused again, or without such a size, as if the chat were far too long.
+        for size in known.map(Some).into_iter().chain([None]) {
+            // The cut is made in the saved history too, so it is chosen where every call is in
+            // sight.
+            let whole = self.trimmed(&state, &guarded);
+            let trim = trim_report(
+                &whole,
+                &working,
+                &budget,
+                budget.refused_tokens(size),
+                self.keep_from.saturating_sub(state.dropped),
+                self.guard.start.saturating_sub(state.dropped),
+            );
+            if !trim.trimmed() {
+                continue;
+            }
+            state.note_cut(&working[..trim.messages_dropped]);
+            drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
+            working.drain(..trim.messages_dropped);
+            state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
+            state.dropped += trim.messages_dropped;
+            state.overflow_retries += 1;
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "context_overflow_retry",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", self.session_id)
+                .attr("error", overflow.to_string())
+                .attr("messages_before", trim.messages_before)
+                .attr("messages_dropped", trim.messages_dropped)
+                .attr("outputs_dropped", trim.outputs_dropped),
+            );
+            match self.send(request, Some(&working), cancel, &mut state) {
+                Err(error) if is_context_overflow(&error) => overflow = error,
+                other => {
+                    let first = state.dropped;
+                    return Self::note_refusal(&mut state, &working, stored, first, other);
+                }
+            }
         }
-        state.note_cut(&working[..trim.messages_dropped]);
-        drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
-        working.drain(..trim.messages_dropped);
-        state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
-        state.dropped += trim.messages_dropped;
-        state.overflow_retries += 1;
-        self.sink.emit(
-            TelemetryEvent::new(
-                "daemon",
-                "context_overflow_retry",
-                Level::Warn,
-                self.clock.now_ms(),
-            )
-            .attr("session_id", self.session_id)
-            .attr("error", overflow.to_string())
-            .attr("messages_before", trim.messages_before)
-            .attr("messages_dropped", trim.messages_dropped)
-            .attr("outputs_dropped", trim.outputs_dropped),
-        );
-        let sent = self.send(request, Some(&working), cancel, &mut state);
-        let first = state.dropped;
-        Self::note_refusal(&mut state, &working, stored, first, sent)
+        state.refused = None;
+        Err(overflow)
     }
 }
 

@@ -146,11 +146,15 @@ pub fn trim_report(
     };
     // What of the current turn has to stay is as fixed as the instructions are. Older messages
     // share the room beside it, or one long message would push out all of them.
-    let own = (keep_from..own_before).map(size_left).sum::<usize>()
-        + estimate_sent_tokens(&sent[own_before..]);
-    let beside = budget
-        .clone()
-        .with_fixed(budget.fixed_tokens + (share * own as f64) as usize);
+    // Its earlier output only counts as staying while all of the turn fits.
+    let with_turn = |own: usize| budget.fixed_tokens + (share * own as f64) as usize;
+    let whole = with_turn(estimate_sent_tokens(&sent[keep_from..]));
+    let beside = budget.clone().with_fixed(if whole < budget.trims_past() {
+        whole
+    } else {
+        let own = (keep_from..own_before).map(size_left).sum::<usize>();
+        with_turn(own + estimate_sent_tokens(&sent[own_before..]))
+    });
     let target = beside.target_tokens();
     report.target_tokens = target;
     let take_outputs =

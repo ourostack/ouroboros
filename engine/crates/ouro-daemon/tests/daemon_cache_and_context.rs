@@ -1532,6 +1532,39 @@ fn a_request_that_carried_thinking_does_not_make_the_chat_look_longer() {
     }
 }
 
+/// The size a provider's counts give a refused chat costs it no more than it has to, but can be
+/// too low. Refused again, the chat is cut hard rather than failing the turn.
+#[test]
+fn a_refused_chat_is_cut_by_its_known_size_and_then_hard() {
+    let dropped = [1, 2].map(|refusals| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        let earlier = [
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+        ];
+        seed_history(&root, "ledger", &earlier.concat());
+        let (d, _) = daemon(&root);
+        let model = Scripted::new(move |n, _| match n {
+            0 => reply("Noted.", usage(130_000, 10, 0, 0)),
+            n if n <= refusals => Err(overflow()),
+            _ => reply("Here.", usage(60_000, 10, 0, 0)),
+        });
+        d.run_turn(&turn("ledger", "First?", "k1"), model.as_ref())
+            .unwrap();
+        let report = d
+            .run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.overflow_retries as usize, refusals);
+        report.trimmed_messages
+    });
+    // About half of the chat stays, and then about a quarter of that.
+    assert!((1..=8).contains(&dropped[0]), "{dropped:?}");
+    assert!((10..14).contains(&dropped[1]), "{dropped:?}");
+}
+
 /// The measure from before a cut describes messages that have left. A turn that dies after its cut
 /// mustn't leave it for the next one, which would cut again.
 #[test]
