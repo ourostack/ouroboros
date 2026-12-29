@@ -6592,6 +6592,11 @@ impl Daemon {
                 Ok(r)
             }
             Err(e) => {
+                // It failed or was stopped, but what it said in the steps it finished got there.
+                if let Ok(history) = self.load_history(&req.session) {
+                    let said = resume::said(&history, &key, history.len());
+                    self.list_answer(arc, &key, &req.session, &said);
+                }
                 // The scheduler tries again as another occurrence, never under this key.
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
@@ -8252,6 +8257,25 @@ mod approval_durability_tests {
         root
     }
 
+    fn answers(arc: &ArcStore) -> Vec<String> {
+        let moments = arc.timeline(&Default::default()).unwrap().into_iter();
+        moments
+            .filter(|m| m.kind == ouro_arc::MomentKind::Answered)
+            .map(|m| m.text)
+            .collect()
+    }
+
+    /// Notes what is listed as answered just before each save a resumed turn makes.
+    fn note_answers_at_each_save(root: PathBuf, seen: Arc<Mutex<Vec<Vec<String>>>>) {
+        TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |_: &str| {
+                let listed = answers(&ArcStore::open_bundle(&root).unwrap());
+                seen.lock().unwrap().push(listed);
+                note_answers_at_each_save(root.clone(), seen.clone());
+            }));
+        });
+    }
+
     #[test]
     fn an_answer_that_waited_for_an_approval_is_listed_once_and_only_where_no_sense_sends_it() {
         let say = |words: &str, call: bool| {
@@ -8293,14 +8317,7 @@ mod approval_durability_tests {
                 req.trust = Trust::Family;
                 req
             };
-            let answered = |d: &Daemon| -> Vec<String> {
-                let moments = d.arc_store().unwrap().timeline(&Default::default());
-                let answers = moments.unwrap().into_iter();
-                answers
-                    .filter(|m| m.kind == ouro_arc::MomentKind::Answered)
-                    .map(|m| m.text)
-                    .collect()
-            };
+            let answered = |d: &Daemon| answers(&d.arc_store().unwrap());
             let asks = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
                 say("I'll deploy v9.", true)
             }));
@@ -8323,10 +8340,13 @@ mod approval_durability_tests {
                 }
                 say("It's out.", false)
             }));
+            let saves = Arc::new(Mutex::new(Vec::new()));
+            note_answers_at_each_save(root.clone(), saves.clone());
             let report = d
                 .decide_approval(&answer, None, LaneName::Outward, &model)
                 .unwrap();
             assert_eq!(report.status == "refused", refuses);
+            TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| cell.borrow_mut().take());
             // Refused, none of its words are left to read.
             let after: &[&str] = if listed && !refuses {
                 &["I'll deploy v9.\n\nIt's out."]
@@ -8334,6 +8354,10 @@ mod approval_durability_tests {
                 &[]
             };
             assert_eq!(answered(&d), after, "{transport}");
+            if !refuses {
+                // Listed by the save that ends the turn, in case the daemon stops right after it.
+                assert_eq!(saves.lock().unwrap().last().unwrap(), after, "{transport}");
+            }
             drop(d);
             assert_eq!(answered(&open()), after, "{transport}, after a restart");
         }

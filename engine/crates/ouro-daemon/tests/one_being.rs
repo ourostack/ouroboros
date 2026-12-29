@@ -2100,6 +2100,8 @@ fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
         _ => Err(ModelError::Unavailable("down".into())),
     }));
     d.run_turn(&again, &fails).unwrap_err();
+    // It failed, but they had read that much.
+    assert_eq!(peek("lee")[0], entry("answered", "Looking."));
     let says = |words: &'static str| {
         ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
             Ok(vec![
