@@ -45,6 +45,9 @@ pub struct Ask {
     pub summary: String,
     /// The whole message, kept so that a retry sends the same words.
     pub text: String,
+    /// The id of the job's message that made the call, which outlives the approval.
+    #[serde(default)]
+    pub step: Option<String>,
 }
 
 /// What a person answered.
@@ -155,6 +158,7 @@ impl Host {
             asker_trust: checkpoint.asker_trust,
             summary: prompt.summary,
             text,
+            step: checkpoint.assistant_message_id.clone(),
         };
         let body = serde_json::to_value(&ask).map_err(|e| e.to_string())?;
         store

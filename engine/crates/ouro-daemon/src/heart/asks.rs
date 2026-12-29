@@ -2,11 +2,15 @@
 //! its own session with the answer, or with none once its time is up.
 
 use super::scheduler::scheduler_lane;
-use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
+use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest, resume};
 use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
-use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
+use ouro_core::policy::{
+    ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
+    ApprovalStore,
+};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
+use ouro_core::{Message, SteerNotes};
 use ouro_sense_host::host::{Host, ask_send_key};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -39,6 +43,10 @@ const OWED: &str = "asks_owed:";
 /// asked, and nothing runs without a yes.
 const DROPPED: &str = "asks_dropped:";
 
+/// Why a job stopped, as its chat is told.
+const ALL_FAILED: &str = "every try to go on failed";
+const REFUSED: &str = "the model refused to go on with it";
+
 /// A job with something to do about its question.
 pub(super) enum Due {
     /// Its question to send, or a decision to go on with.
@@ -61,6 +69,8 @@ enum Again {
     Soon(String),
     /// Going on with the job failed, so each failure waits longer.
     Slower(String),
+    /// The model refused the job's turn, and that couldn't be saved.
+    Refused(String),
 }
 
 impl From<String> for Again {
@@ -81,6 +91,8 @@ pub(super) struct Asks {
     busy: Mutex<HashSet<String>>,
     /// When, and how often going on has failed.
     later: Mutex<HashMap<String, (u64, u32)>>,
+    /// Those whose model refused to go on, until that is saved and told: it isn't asked again.
+    refused: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -186,17 +198,23 @@ impl Asks {
         lanes: &LaneExecutorRegistry,
         due: &Due,
     ) {
-        let done = ouro_core::panics::catch(|| step(daemon, arc, lanes, due))
+        let refused = lock(&self.refused).contains(due.id());
+        let done = ouro_core::panics::catch(|| step(daemon, arc, lanes, due, refused))
             .unwrap_or_else(|said| Err(Again::Slower(format!("panicked: {said}"))));
         match done {
             Ok(()) => {
                 lock(&self.later).remove(due.id());
+                lock(&self.refused).remove(due.id());
             }
             Err(again) => {
                 let mut later = lock(&self.later);
                 let failed = later.get(due.id()).map_or(0, |(_, failed)| *failed);
                 let (why, wait, failed) = match again {
                     Again::Soon(why) => (why, TRY_AGAIN_MS, failed),
+                    Again::Refused(why) => {
+                        lock(&self.refused).insert(due.id().to_string());
+                        (why, TRY_AGAIN_MS, failed)
+                    }
                     Again::Slower(why) => {
                         let wait = TRY_AGAIN_MS.saturating_mul(1 << failed.min(16));
                         (why, wait.min(LONGEST_WAIT_MS), failed + 1)
@@ -271,8 +289,12 @@ fn step(
     arc: &ArcStore,
     lanes: &LaneExecutorRegistry,
     due: &Due,
+    refused: bool,
 ) -> Result<(), Again> {
     let host = daemon.sense_host().ok_or("no senses are running")?;
+    if refused {
+        return stop_refused(daemon, arc, &host, due.id());
+    }
     let cp = match due {
         Due::Waiting(cp) => cp,
         Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
@@ -309,7 +331,7 @@ fn step(
     }
     let tries = arc.incr_counter(&format!("{OWED}{}", cp.id), 1);
     if tries.map_err(|e| e.to_string())? > TRIES && !pending {
-        return give_up(daemon, arc, &host, &cp.id);
+        return give_up(daemon, arc, &host, &cp.id, ALL_FAILED);
     }
     let lane = scheduler_lane(daemon);
     let answer = ApprovalAnswer {
@@ -324,6 +346,7 @@ fn step(
         Err(DaemonError::Turn(TurnError::Approval(ApprovalError::Expired))) => {
             return go_on(daemon, arc, lanes, &host, &cp.id);
         }
+        Err(e) if unsaved_refusal(&e) => return stop_refused(daemon, arc, &host, &cp.id),
         Err(e) => return Err(Again::Slower(daemon.redactor().redact(&e.to_string()))),
     };
     daemon.telemetry_sink().emit(
@@ -336,8 +359,11 @@ fn step(
         .attr("checkpoint_id", cp.id.as_str())
         .attr("session_id", cp.session_id.as_str())
         .attr("approved", answer.approved)
-        .attr("status", report.status),
+        .attr("status", report.status.as_str()),
     );
+    if report.status == "refused" {
+        return give_up(daemon, arc, &host, &cp.id, REFUSED);
+    }
     settled(arc, &cp.id)
 }
 
@@ -355,6 +381,10 @@ fn go_on(
     };
     if cancelled(arc, &ask.session) {
         return settled(arc, checkpoint_id);
+    }
+    let refusal = arc.retired_refusal(checkpoint_id);
+    if refusal.map_err(|e| e.to_string())?.is_some() {
+        return give_up(daemon, arc, host, checkpoint_id, REFUSED);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let message = match host.ask_answer(checkpoint_id)? {
@@ -387,21 +417,157 @@ fn go_on(
     req.transport = Some("scheduler".into());
     // A key runs one turn however often it is tried, and is given up on after three failures.
     for round in 0..TRIES / 3 {
-        req.inbound_key = Some(format!("{OWED}{checkpoint_id}:{round}"));
-        let ran = daemon
-            .try_run_scheduled_turn_arc(&req, lanes.executor(req.lane))
-            .map_err(|e| Again::Slower(daemon.redactor().redact(&e.to_string())))?
-            .ok_or("its session is busy")?;
-        if ran.status != "abandoned" {
-            return settled(arc, checkpoint_id);
+        req.inbound_key = Some(round_key(checkpoint_id, round));
+        let ran = match daemon.try_run_scheduled_turn_arc(&req, lanes.executor(req.lane)) {
+            Ok(ran) => ran.ok_or("its session is busy")?,
+            Err(e) if unsaved_refusal(&e) => return stop_refused(daemon, arc, host, checkpoint_id),
+            Err(e) => return Err(Again::Slower(daemon.redactor().redact(&e.to_string()))),
+        };
+        match ran.status.as_str() {
+            "abandoned" => {}
+            "refused" => return give_up(daemon, arc, host, checkpoint_id, REFUSED),
+            _ => return settled(arc, checkpoint_id),
         }
     }
-    give_up(daemon, arc, host, checkpoint_id)
+    give_up(daemon, arc, host, checkpoint_id, ALL_FAILED)
 }
 
-/// Tells the chat that its job stopped, and leaves the job.
-fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) -> Result<(), Again> {
-    emit(daemon, "ask_given_up", checkpoint_id, "every try failed");
+/// The key of the turn that goes on with a job in `round`.
+fn round_key(checkpoint_id: &str, round: u64) -> String {
+    format!("{OWED}{checkpoint_id}:{round}")
+}
+
+/// Whether the model refused the turn that ended with `error`, and nothing recorded it.
+fn unsaved_refusal(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::Turn(TurnError::RefusalRetirement(ApprovalError::Store(_)))
+    )
+}
+
+/// Leaves a job whose model refused it, once that is saved.
+fn stop_refused(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    checkpoint_id: &str,
+) -> Result<(), Again> {
+    save_refusal(daemon, arc, checkpoint_id).map_err(Again::Refused)?;
+    give_up(daemon, arc, host, checkpoint_id, REFUSED)
+}
+
+/// Saves that the model refused to go on, as the turn it refused would have: the turn is over and
+/// hidden from the ones after it, and an approval still there is used up.
+fn save_refusal(daemon: &Daemon, arc: &ArcStore, checkpoint_id: &str) -> Result<(), String> {
+    let now = daemon.clock().now_ms();
+    let notes = SteerNotes::default();
+    let left = arc.get_approval_with_generation(checkpoint_id);
+    if let Some(left) = left.map_err(|e| e.to_string())? {
+        let cp = left.checkpoint;
+        let how = match cp.stage {
+            ApprovalStage::Executed {
+                disposition: Some(how),
+                ..
+            } => how,
+            _ => ApprovalDisposition::InterruptedUnknown,
+        };
+        let history = daemon.load_history(&cp.session_id);
+        let history = history.map_err(|e| e.to_string())?;
+        let turn = (cp.assistant_message_id.as_deref())
+            .and_then(|step| opening_of(&history, step))
+            .and_then(|at| resume::turn_key(&history[at]));
+        let store = match turn {
+            Some(turn) => arc.for_direct_approval(checkpoint_id, turn, None),
+            None => arc.clone(),
+        };
+        let saved = store.retire_refused_if_generation(
+            checkpoint_id,
+            left.generation,
+            how,
+            "refusal",
+            &notes,
+            now,
+        );
+        return match saved.map_err(|e| e.to_string())? {
+            true => Ok(()),
+            false => Err("its approval was just used".into()),
+        };
+    }
+    // The newest is the one it refused: an earlier one was given up on.
+    for round in (0..TRIES / 3).rev() {
+        let key = round_key(checkpoint_id, round);
+        let ran = arc.turn_attempt(&key).map_err(|e| e.to_string())?;
+        if ran.is_some() {
+            let saved = arc.refuse_turn(&key, "refusal", None, &[], &notes, now);
+            return saved.map_err(|e| e.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Where the turn that sent the message `step` opens in `history`.
+fn opening_of(history: &[Message], step: &str) -> Option<usize> {
+    let at = (history.iter()).rposition(|m| m.id.as_deref() == Some(step))?;
+    let opened = resume::opened(&history[..=at]);
+    (opened <= at).then_some(opened)
+}
+
+/// The first message of `history` that a job in `session` still needs: the task of the earliest
+/// turn whose question isn't settled. Nothing from there on may be trimmed, or the job would go on
+/// without its task, or run again what it no longer sees that it did.
+pub(crate) fn still_needed(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    session: &str,
+    history: &[Message],
+) -> Result<Option<usize>, DaemonError> {
+    if !session.starts_with(JOB) {
+        return Ok(None);
+    }
+    let host = daemon.sense_host();
+    let asked = |id: &str| match &host {
+        Some(host) => host.asked(id).map_err(DaemonError::ControlApi),
+        None => Ok(None),
+    };
+    let now = daemon.clock().now_ms();
+    let mut steps = Vec::new();
+    for cp in arc.list_session_approvals(session)? {
+        // As long as `due` still brings the job back for it.
+        let wanted = now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS);
+        if cp.stage.is_pending() && (wanted || asked(&cp.id)?.is_some()) {
+            steps.extend(cp.assistant_message_id);
+        }
+    }
+    for (name, _) in arc.counters_with_prefix(OWED)? {
+        let ask = asked(name.strip_prefix(OWED).unwrap_or_default())?;
+        steps.extend(ask.filter(|a| a.session == session).and_then(|a| a.step));
+    }
+    let mut first = None;
+    while let Some(step) = steps.pop() {
+        let Some(at) = opening_of(history, &step) else {
+            continue;
+        };
+        first = Some(first.map_or(at, |first: usize| first.min(at)));
+        // A turn that went on with the job says only what came of its question: the task is in the
+        // turn that asked it.
+        let went_on =
+            resume::turn_key(&history[at]).and_then(|key| key.strip_prefix(OWED)?.rsplit_once(':'));
+        if let Some((id, _)) = went_on {
+            steps.extend(asked(id)?.and_then(|a| a.step));
+        }
+    }
+    Ok(first)
+}
+
+/// Tells the chat that its job stopped and why, and leaves the job.
+fn give_up(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    checkpoint_id: &str,
+    why: &str,
+) -> Result<(), Again> {
+    emit(daemon, "ask_given_up", checkpoint_id, why);
     if let Some(ask) = host.asked(checkpoint_id)? {
         let approved = host.ask_answer(checkpoint_id)?.is_some_and(|a| a.approved);
         let ran = match approved && !never_ran(arc, checkpoint_id)? {
@@ -409,8 +575,7 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
             false => "",
         };
         let text = format!(
-            "The job that asked request {} ({}) stopped before it was done: every try to go on \
-             failed.{ran}",
+            "The job that asked request {} ({}) stopped before it was done: {why}.{ran}",
             ask.number, ask.summary
         );
         let key = format!("ask_stopped:{checkpoint_id}");

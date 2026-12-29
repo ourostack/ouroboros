@@ -57,7 +57,7 @@ use ouro_arc::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
-use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
@@ -1984,6 +1984,8 @@ fn until_first_output(mut stream: ModelStream) -> std::result::Result<ModelStrea
 struct TurnGuard {
     /// Where new messages start in the loop's history.
     start: usize,
+    /// The first message that a request too long for the model may not lose.
+    keep_from: usize,
     /// Openings of this turn's earlier attempts, identified before the request drops their ids.
     attempts: Vec<usize>,
     /// Whether that message opens with the turn's own evidence, the one block left as it is.
@@ -2325,7 +2327,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        let keep_from = self.guard.start.saturating_sub(state.dropped);
+        let keep_from = self.guard.keep_from.saturating_sub(state.dropped);
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
         let mut whole = guarded.get(state.dropped..).unwrap_or_default().to_vec();
         let trim = trim_messages(
@@ -6637,7 +6639,8 @@ impl Daemon {
                 task.prompt
                     .push_str(&format!(" Unread guidance: {missed}."));
             }
-            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
+            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)
+                .map_err(|e| TurnError::RefusalRetirement(ApprovalError::Store(e.to_string())))?;
             self.mark_snapshots_dirty();
         }
         let mut result = report(key, "refused", REFUSAL_REPLY);
@@ -7162,7 +7165,10 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_messages(&mut history, &budget, measured, own);
+        // Another run of a job that waits for a yes leaves it what it goes on from.
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history)?;
+        let keep_from = needed.unwrap_or(own).min(own);
+        let trim = trim_messages(&mut history, &budget, measured, keep_from);
         if trim.trimmed() {
             log.emit(
                 TelemetryEvent::new(
@@ -7191,6 +7197,7 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
+                keep_from: needed.map_or(turn_start, |_| keep_from - trim.messages_dropped),
                 attempts: if history_trust < req.trust && mine < turn_start {
                     TurnGuard::attempts(&history, key)
                 } else {
@@ -7808,6 +7815,11 @@ impl Daemon {
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history);
+        let needed = match needed {
+            Ok(needed) => needed,
+            Err(error) => return early_err(error),
+        };
         let answers = recent_exchange::room_of(req);
         let looped = TrimmingExecutor::new(
             &model,
@@ -7817,6 +7829,7 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
+                keep_from: needed.unwrap_or(turn_start),
                 attempts: if history_trust < req.trust
                     && let Some(key) = &original_key
                 {
