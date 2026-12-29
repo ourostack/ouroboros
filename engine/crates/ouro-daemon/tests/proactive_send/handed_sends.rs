@@ -737,6 +737,11 @@ fn check_cut_turn(cut: usize, tokens: u64, overflow: bool) {
         }
         Ok(vec![
             ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+            // The chat is short again, so the turn after this one cuts nothing more.
+            ModelEvent::Usage(Usage {
+                input_tokens: 1_000,
+                ..Usage::default()
+            }),
             ModelEvent::Stop(StopReason::EndTurn),
         ])
     }));
