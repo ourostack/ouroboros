@@ -2146,10 +2146,9 @@ fn malformed_promise_carry_does_not_discard_the_peers_other_work() {
         .insert("synthetic-peer".into(), Peer::new(note, now, None));
     here.take_in_tasks().unwrap();
     assert!(here.store.get_scheduled_task("ordinary").unwrap().is_some());
-    assert_eq!(
-        super::obligations::carry::share(&here.store).unwrap().len(),
-        1
-    );
+    let learned = here.store.list("promise_carries").unwrap();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].body["ask"], "proof");
 }
 
 #[test]
