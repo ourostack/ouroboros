@@ -1,0 +1,1 @@
+The test that opens one new agent database from eight threads at once no longer fails with "database is locked" when a build machine's disk is slow. Agents' own databases still save every change to the disk before going on, and a new test checks that.

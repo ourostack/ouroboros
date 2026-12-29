@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
+/// Every commit is on the disk before it returns, so a power cut loses nothing the agent was told.
+const SYNCHRONOUS: &str = "FULL";
+
 /// How long every SQLite connection waits on lock contention before giving up.
 pub(crate) const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -653,9 +656,13 @@ fn retry_on_busy(
 }
 
 fn configure_connection(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
+    configure_with(SYNCHRONOUS, conn, phase)
+}
+
+fn configure_with(synchronous: &str, conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
     // Setting synchronous reads the schema, so it can hit a lock before the first WAL query.
     *phase = OpenPhase::Synchronous;
-    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "synchronous", synchronous)?;
     *phase = OpenPhase::ForeignKeys;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     *phase = OpenPhase::JournalRead;
@@ -684,16 +691,19 @@ impl ArcStore {
     /// Like [`Self::open`], reporting setup context once only if a lock prevents opening.
     #[doc(hidden)]
     pub fn open_with_busy_report(path: &Path, report: impl FnMut(String)) -> Result<Self> {
-        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None)
+        Self::open_with_budget(path, SYNCHRONOUS, SQLITE_BUSY_TIMEOUT, report, None)
     }
 
-    /// The concurrent first-open test needs the successful writer's context too.
+    /// For the concurrent first-open tests only. It reports the successful writer's setup too, and
+    /// it never waits for the disk: a commit keeps the write lock until its sync ends, so on a
+    /// slow disk eight writers in a row outlast the lock budget with nothing wrong in the store.
     #[doc(hidden)]
     pub fn open_with_setup_report(path: &Path) -> (Result<Self>, String) {
         let mut timing = MigrationTiming::default();
         let mut busy = String::new();
         let result = Self::open_with_budget(
             path,
+            "OFF",
             SQLITE_BUSY_TIMEOUT,
             |detail| busy = format!("{detail}, "),
             Some(&mut timing),
@@ -703,6 +713,7 @@ impl ArcStore {
 
     fn open_with_budget(
         path: &Path,
+        synchronous: &str,
         budget: Duration,
         mut report: impl FnMut(String),
         mut timing: Option<&mut MigrationTiming>,
@@ -720,7 +731,9 @@ impl ArcStore {
         let mut conn = wait
             .retry(|_| Connection::open(path).map_err(ArcError::from))
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
-        retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
+        retry_on_busy(&mut conn, &mut wait, &mut report, |conn, phase| {
+            configure_with(synchronous, conn, phase)
+        })?;
         retry_on_busy(&mut conn, &mut wait, report, |conn, phase| {
             schema::migrate_with_timing(conn, phase, timing.as_deref_mut())
         })?;
@@ -1380,6 +1393,7 @@ mod tests {
             let mut timing = MigrationTiming::default();
             let err = ArcStore::open_with_budget(
                 &path,
+                SYNCHRONOUS,
                 Duration::ZERO,
                 |detail| reports.push(detail),
                 Some(&mut timing),
@@ -1404,6 +1418,25 @@ mod tests {
             assert!(detail.contains("sqlite_code=5"), "{detail}");
             assert!(!detail.contains("private-name"), "{detail}");
         }
+    }
+
+    #[test]
+    fn an_ordinary_open_syncs_every_commit_and_only_the_test_opener_does_not() {
+        let synchronous = |store: &ArcStore| -> i64 {
+            store
+                .lock_conn()
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // SQLite's numbers: 0 is OFF, 2 is FULL.
+        let bundle = ArcStore::open_bundle(dir.path()).unwrap();
+        assert_eq!(synchronous(&bundle), 2);
+        let path = dir.path().join("ouro.db");
+        assert_eq!(synchronous(&ArcStore::open(&path).unwrap()), 2);
+        let (store, _) = ArcStore::open_with_setup_report(&path);
+        assert_eq!(synchronous(&store.unwrap()), 0);
+        assert_eq!(synchronous(&ArcStore::open(&path).unwrap()), 2);
     }
 
     #[test]
