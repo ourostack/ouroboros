@@ -75,6 +75,7 @@ fn add_updates(
 
 /// [`report`] with its live calls handed in.
 /// `checking` hears each check as it starts, with what was found before it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn report_with(
     home: Option<&Path>,
     daemon: &Daemon,

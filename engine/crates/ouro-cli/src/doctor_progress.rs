@@ -6,6 +6,7 @@
 
 use crate::doctor_fleet::REPAIRED;
 use crate::doctor_report::{self, Line};
+use ouro_mind::Diagnostic;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 static SAID: AtomicBool = AtomicBool::new(false);
 static REPAIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SCANNED: Mutex<Vec<Diagnostic>> = Mutex::new(Vec::new());
 
 /// Has this process say each check from here on.
 pub(crate) fn say() {
@@ -25,11 +27,20 @@ pub(crate) fn repaired(did: &[String]) {
     *REPAIRS.lock().unwrap_or_else(PoisonError::into_inner) = did.to_vec();
 }
 
+/// The bundle scan found these, which join the report only at its end: each check that starts
+/// with a report from here on says them.
+pub(crate) fn scanned(findings: &[Diagnostic]) {
+    *SCANNED.lock().unwrap_or_else(PoisonError::into_inner) = findings.to_vec();
+}
+
 /// `check` starts now, after `found`.
 pub(crate) fn checking(check: &str, found: &Value) {
     if SAID.load(Ordering::Relaxed) {
         let did = REPAIRS.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = writeln!(std::io::stderr(), "{}", line_of(check, found, &did));
+        let mut found = found.clone();
+        let scanned = SCANNED.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::doctor_fix::add_findings(&mut found, &scanned);
+        let _ = writeln!(std::io::stderr(), "{}", line_of(check, &found, &did));
     }
 }
 

@@ -5215,11 +5215,13 @@ fn execute_for_bundle(
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
         "doctor" => {
+            let scan = doctor_fix::Scan::of(daemon.bundle().root());
+            doctor_progress::scanned(&scan.diagnostics);
             let mut data = report(&daemon, &agent, has(p, "probe"));
             if let Some(sense) = flag(p, "sense").filter(|_| !has(p, "probe")) {
                 doctor_report::probe_sense(&mut data, daemon.bundle().root(), sense);
             }
-            let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
+            let repairs = doctor_fix::extend_doctor(&scan, &mut data);
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
