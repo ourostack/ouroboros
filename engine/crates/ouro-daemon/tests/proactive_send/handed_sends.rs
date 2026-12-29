@@ -1,4 +1,4 @@
-use super::{FAMILY_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
+use super::{FAMILY_PHONE, GUEST_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
 use ouro_arc::QueryOptions;
 use ouro_core::message::sendable_messages;
 use ouro_core::policy::ApprovalAnswer;
@@ -1039,4 +1039,98 @@ fn check_trim(overflow: bool) {
         turn(&world, "When?", Trust::Friend, &next);
         check_send(&world, &next.requests()[step]);
     }
+}
+
+#[test]
+fn a_turn_waiting_for_its_provider_goes_on_after_another_turn_trimmed_the_chat() {
+    // Its opening, then the message it sent too, then all of it.
+    for (cut, tokens) in [(1, 175_000), (3, 250_000), (5, 400_000)] {
+        check_trimmed_retry(FAMILY_PHONE, cut, tokens, false);
+        check_trimmed_retry(GUEST_PHONE, cut, tokens, false);
+    }
+    check_trimmed_retry(FAMILY_PHONE, 5, 0, true);
+}
+
+/// A turn takes two steps and loses its provider. Then the chat has grown to `tokens`, or a
+/// request there is refused as too long, so a later turn is sent it without its first `cut`
+/// messages. The first turn's retry still knows its message and what it did.
+fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
+    const ASK: &str = "Tell the harbour that the gate is shut";
+    const NEWS: &str = "The gate is shut.";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    // A guest's turn can't write to other chats, so it only looks.
+    let tell = move || {
+        if phone == FAMILY_PHONE {
+            let to = json!({"sense": "imessage", "conversation_id": "harbour", "text": NEWS});
+            ContentBlock::tool_use("tell", "send_message", to)
+        } else {
+            ContentBlock::tool_use("tell", "sense_status", json!({}))
+        }
+    };
+    let first = tell();
+    let step = |block: ContentBlock| {
+        Ok(vec![
+            ModelEvent::Block(block),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    };
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |_, n| match n {
+            0 => step(first.clone()),
+            1 => step(ContentBlock::tool_use("look", "sense_status", json!({}))),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })));
+    assert!(world.deliver_from(phone, "bridge", ASK));
+    assert!(host.wait_idle(WAIT));
+    let told = || {
+        let sent = world.outbox.sent();
+        sent.iter().filter(|(_, text)| text == NEWS).count()
+    };
+    let sends = usize::from(phone == FAMILY_PHONE);
+    assert_eq!(told(), sends);
+
+    let long = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
+    turn(&world, "Anything new?", Trust::Family, &long);
+    let later = ScriptedModel::new(Box::new(move |_, n| {
+        if overflow && n == 0 {
+            return Err(ModelError::ContextOverflow("too long".into()));
+        }
+        Ok(reply(1_000))
+    }));
+    let trimmed = turn(&world, "And now?", Trust::Family, &later);
+    assert_eq!(trimmed.trimmed_messages, cut);
+    let request = later.requests().pop().unwrap();
+    let shown = |request: &ModelRequest, id: &str| {
+        let calls = request.messages.iter().flat_map(|m| m.tool_uses());
+        calls.filter(|call| call.0 == id).count()
+    };
+    assert!(!request.messages.iter().any(|m| m.text().contains(ASK)));
+    assert_eq!(shown(&request, "tell"), usize::from(cut < 3));
+    assert_eq!(shown(&request, "look"), usize::from(cut < 5));
+
+    // The provider is back. A turn that doesn't see what it did does it again.
+    let again = tell();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |request, _| {
+            let calls = request.messages.iter().flat_map(|m| m.tool_uses());
+            if calls.filter(|call| call.0 == "tell").count() == 0 {
+                return step(again.clone());
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("All done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+    let before = world.model.requests.lock().unwrap().len();
+    clock.advance(3_600_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(world.outbox.sent().last().unwrap().1, "All done.");
+    assert_eq!(told(), sends);
+    let requests = world.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 1);
+    let retried = &requests[before];
+    assert!(retried.messages[0].text().contains(ASK));
+    assert_eq!((shown(retried, "tell"), shown(retried, "look")), (1, 1));
 }
