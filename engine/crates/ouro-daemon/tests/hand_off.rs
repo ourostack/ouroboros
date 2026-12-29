@@ -1356,6 +1356,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "cancel_scheduled_task",
                 "send_message",
                 "rest",
+                "record_feedback",
                 "track_promise",
                 "schedule_task",
                 "read_file",
