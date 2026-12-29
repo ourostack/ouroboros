@@ -52,20 +52,21 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
-    /// Whether another copy has answered the message `key`. The others' notes are read first, for
+    /// Whether other copies have answered all the messages `keys`. Their notes are read first, for
     /// a few seconds at most, when this copy has been out of touch with them. They are too when
-    /// another copy may have the message (it was `cut_off` here, or a note tells of it), unless
-    /// this is only about showing `more` of a message the person can already see.
-    fn answered(self: Arc<Self>, _key: &str, _cut_off: bool, _more: bool) -> bool {
+    /// another copy may have one of the messages (it was `cut_off` here, or a note tells of it),
+    /// unless this is only about showing `more` of a message the person can already see.
+    fn answered(self: Arc<Self>, _keys: &[String], _cut_off: bool, _more: bool) -> bool {
         false
     }
-    /// Whether another copy that is up is on the message `key`, by the notes last read.
-    fn answering(&self, _key: &str) -> bool {
+    /// Whether another copy that is up, with `sense` connected, is on any of the messages `keys`,
+    /// by the notes last read.
+    fn answering(&self, _keys: &[String], _sense: &str) -> bool {
         false
     }
-    /// Has the others told now that the message `key` is done, if `cut_off` or another copy has
-    /// had it too: one of them may be about to answer it.
-    fn tell(self: Arc<Self>, _key: &str, _cut_off: bool) {}
+    /// Has the others told now that the messages `keys` are done, if `cut_off` or another copy has
+    /// had one of them too: it may be about to answer it.
+    fn tell(self: Arc<Self>, _keys: &[String], _cut_off: bool) {}
 }
 
 impl Host {
@@ -189,7 +190,7 @@ impl Host {
         };
         let answered = Self::comes_to_one_copy(job)
             && job.is_cut_off()
-            && Arc::clone(copies).answered(&job.key, true, false);
+            && Arc::clone(copies).answered(std::slice::from_ref(&job.key), true, false);
         if answered {
             let _ = self.inner.store.complete_turn(&job.key);
             self.say_answered(&job.key);
@@ -212,34 +213,16 @@ impl Host {
         if self.was_answered(&ck, &job.key) {
             return true;
         }
-        if !Arc::clone(copies).answered(&job.key, job.is_cut_off(), more) {
-            return false;
-        }
-        // What it hasn't read yet gets a turn of its own.
-        let read = |conv: &mut Conv| -> Vec<String> {
-            conv.turn
-                .read()
-                .map(|with_it| with_it.key.clone())
-                .collect()
-        };
-        let running = |conv: &&mut Conv| conv.turn.key == job.key;
-        let with_it = lock(&self.inner.convs)
-            .get_mut(&ck)
-            .filter(running)
-            .map(read);
-        let Some(with_it) = with_it else {
-            return false;
-        };
-        let mut each = with_it.iter();
-        if !each.all(|key| Arc::clone(copies).answered(key, false, true)) {
+        let keys = self.keys_of(job);
+        if !Arc::clone(copies).answered(&keys, job.is_cut_off(), more) {
             return false;
         }
         {
             let mut convs = lock(&self.inner.convs);
-            let Some(conv) = convs.get_mut(&ck).filter(running) else {
+            let Some(conv) = convs.get_mut(&ck).filter(|conv| conv.turn.key == job.key) else {
                 return false;
             };
-            if read(conv) != with_it {
+            if conv.turn.keys() != keys {
                 return false;
             }
             conv.turn.answered_elsewhere = true;
@@ -251,11 +234,22 @@ impl Host {
         true
     }
 
-    /// Whether another copy is at work on `job` too. Then this one shows its answer only once it
-    /// is whole, so the person never sees the start of one that is then dropped.
+    /// The messages that the running turn of `job` answers.
+    fn keys_of(&self, job: &Job) -> Vec<String> {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        lock(&self.inner.convs)
+            .get_mut(&ck)
+            .filter(|conv| conv.turn.key == job.key)
+            .map_or_else(|| vec![job.key.clone()], |conv| conv.turn.keys())
+    }
+
+    /// Whether another copy is at work on what the turn of `job` answers too. Then this one shows
+    /// its answer only once it is whole, so the person never sees the start of one that is then
+    /// dropped.
     pub(super) fn answered_in_parallel(&self, job: &Job) -> bool {
         Self::comes_to_one_copy(job)
-            && (self.inner.copies.get()).is_some_and(|copies| copies.answering(&job.key))
+            && (self.inner.copies.get())
+                .is_some_and(|copies| copies.answering(&self.keys_of(job), &job.sense_id))
     }
 
     /// Whether [`Host::answered_meanwhile`] found the running turn `key` answered.
@@ -291,12 +285,15 @@ impl Host {
         );
     }
 
-    /// Tells the other copies that `job` is settled, if one of them may be answering it too.
-    pub(super) fn tell_answered(&self, job: &Job) {
+    /// Tells the other copies that `job` is settled, and what its turn read on the way, if one of
+    /// them may be answering it too.
+    pub(super) fn tell_answered(&self, job: &Job, absorbed: &[Job]) {
         if let Some(copies) = self.inner.copies.get()
             && Self::comes_to_one_copy(job)
         {
-            Arc::clone(copies).tell(&job.key, job.is_cut_off());
+            let all = std::iter::once(job).chain(absorbed);
+            let keys: Vec<String> = all.map(|job| job.key.clone()).collect();
+            Arc::clone(copies).tell(&keys, job.is_cut_off());
         }
     }
 

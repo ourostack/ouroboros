@@ -86,7 +86,8 @@ const NOTE_TURNS: u32 = 300;
 const KIND_GIVEN_UP: &str = "given_up_runs";
 const GIT_LIMIT: Duration = Duration::from_secs(20);
 /// How long looks at the other notes may hold up answers, all told, in each [`BEAT`]. When it runs
-/// out the answer goes, so with a dead remote there can be a second one.
+/// out the answer goes by the notes last read, so there can be a second one: with a dead remote, or
+/// when a turn both machines are on writes several messages within a beat.
 // 5 s: lane harness-small-fixes 12-29, #3831's follow-up; a fetch takes a second or two; a guess.
 const LOOK_LIMIT: Duration = Duration::from_secs(5);
 /// Without a look for this long, this copy is out of touch: another one that started just after
@@ -398,6 +399,11 @@ impl State {
             let mut turns = p.note.turns.iter();
             turns.any(|t| answers(&t.key) == answers(key) && what(t))
         })
+    }
+
+    /// Whether another copy has had any of the messages `keys`.
+    fn any_has(&self, keys: &[String]) -> bool {
+        keys.iter().any(|key| self.any_says(key, |_| true))
     }
 
     /// Why this copy may know less than the other machines' notes say.
@@ -1130,6 +1136,16 @@ impl Copies {
 
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
+        self.publish_as(stopped, true)
+    }
+
+    /// Publishes it between beats. Before the first beat's own note this one doesn't count as
+    /// the first, so that beat still does all it does at a start.
+    fn publish_early(&self) -> Result<(), String> {
+        self.publish_as(false, false)
+    }
+
+    fn publish_as(&self, stopped: bool, counts: bool) -> Result<(), String> {
         let _git = lock(&self.git);
         if !stopped && (self.stop.load(Ordering::SeqCst) || lock(&self.state).leaving) {
             // It would take back the note that says this copy stopped.
@@ -1155,7 +1171,9 @@ impl Copies {
         self.git(&["push", "-q", &self.place.remote, &to], None)?;
         let tidy = {
             let mut state = lock(&self.state);
-            state.noted_ms = now;
+            if counts || state.noted_ms > 0 {
+                state.noted_ms = now;
+            }
             state.told_teams = teams;
             let told = self.clock.now_ms();
             state.told_ms.retain(|sense, _| senses.contains(sense));
@@ -2002,28 +2020,29 @@ impl OtherCopies for Copies {
         others.all(|p| p.moved_ms >= since_ms + BEAT && !p.trails.contains_key(key))
     }
 
-    fn answering(&self, key: &str) -> bool {
+    fn answering(&self, keys: &[String], sense: &str) -> bool {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         let mut up = state.peers.values().filter(|p| p.alive(now));
+        // One without the sense only has the message from the database it was copied with.
         up.any(|p| {
-            let mut turns = p.note.turns.iter();
-            turns.any(|t| answers(&t.key) == answers(key) && t.state == "running")
+            let mut running = p.note.turns.iter().filter(|t| t.state == "running");
+            p.has_sense(sense)
+                && running.any(|t| keys.iter().any(|key| answers(&t.key) == answers(key)))
         })
     }
 
-    fn answered(self: Arc<Self>, key: &str, cut_off: bool, more: bool) -> bool {
+    fn answered(self: Arc<Self>, keys: &[String], cut_off: bool, more: bool) -> bool {
         // An answer that never left the other machine is still to give.
-        let answered =
-            |state: &State| state.any_says(key, |t| t.state == "done" && t.went_out != Some(false));
+        let gave = |t: &RecentTurn| t.state == "done" && t.went_out != Some(false);
+        let answered = |state: &State| keys.iter().all(|key| state.any_says(key, gave));
         {
             let state = lock(&self.state);
             if answered(&state) {
                 return true;
             }
             let away = self.clock.now_ms().saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
-            let shared = cut_off || state.any_says(key, |_| true);
-            if !away && (more || !shared) {
+            if !away && (more || !(cut_off || state.any_has(keys))) {
                 return false;
             }
         }
@@ -2031,15 +2050,14 @@ impl OtherCopies for Copies {
         answered(&lock(&self.state))
     }
 
-    fn tell(self: Arc<Self>, key: &str, cut_off: bool) {
+    fn tell(self: Arc<Self>, keys: &[String], cut_off: bool) {
         let shared = {
             let state = lock(&self.state);
-            // Before its first note there is nothing to correct: that one says it.
-            state.noted_ms > 0 && (cut_off || state.any_says(key, |_| true))
+            state.any_has(keys) || cut_off && state.noted_ms > 0
         };
         if shared {
             // Not left to the beat, which may be waiting for the vault.
-            std::thread::spawn(move || self.publish(false));
+            std::thread::spawn(move || self.open().and_then(|()| self.publish_early()));
         }
     }
 }

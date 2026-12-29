@@ -485,6 +485,13 @@ impl Turn {
         self.absorbed.iter_mut().chain(steers)
     }
 
+    /// Every message it answers by now. What it hasn't read yet gets a turn of its own.
+    fn keys(&mut self) -> Vec<String> {
+        let mut keys = vec![self.key.clone()];
+        keys.extend(self.read().map(|job| job.key.clone()));
+        keys
+    }
+
     /// Tells whoever listens each message it has read and not told of yet.
     fn tell_read(&mut self) {
         let Some(tell) = self.tell.clone() else {
@@ -2625,7 +2632,7 @@ impl Host {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
             if settled && !answered {
-                self.tell_answered(&job);
+                self.tell_answered(&job, &absorbed);
             }
             for steer in absorbed {
                 self.release(&steer.key);

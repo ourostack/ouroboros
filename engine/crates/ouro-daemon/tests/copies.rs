@@ -3653,6 +3653,66 @@ fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
 }
 
 #[test]
+fn a_restarted_machine_tells_at_once_what_it_answered_before_its_first_note() {
+    let (w, first, hangs) = copied_while_answering();
+    let second = w.start("studio");
+    let there = w.live_teams_on(&second);
+    let hangs_there = w.hang_next();
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(second.asked("question one"), 1, "the other took it over");
+    drop(first);
+    // Its first beat is still to come, as while the vault is slow.
+    let first = w.start("mini");
+    let back = w.live_teams_on(&first);
+    let until = std::time::Instant::now() + Duration::from_secs(45);
+    while sent_by(&back) == 0 {
+        assert!(std::time::Instant::now() < until, "it still waits");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    std::thread::sleep(Duration::from_secs(3));
+    hangs_there.store(false, SeqCst);
+    assert!(second.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!((sent_by(&back), sent_by(&there)), (1, 0));
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn a_follow_up_the_other_machine_is_on_is_answered_once() {
+    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
+    let two = also_in_teams(&w, "two");
+    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+    std::fs::remove_file(w.root("studio").join("state/ouro.db")).unwrap();
+    w.copy_database();
+    *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
+    let again = w.hang_next();
+    hangs.store(false, SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question two") == 0 {
+        assert!(std::time::Instant::now() < until, "it never read it");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The other machine answers the first question and is still on the second.
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    let on_one = w.hang_next();
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let on_two = w.hang_next();
+    on_one.store(false, SeqCst);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    assert!(second.asked("question two") > 0);
+    // This one wakes and answers both, in one piece.
+    again.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(sent_by(&teams), 1);
+    std::thread::sleep(Duration::from_secs(3));
+    on_two.store(false, SeqCst);
+    assert!(second.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 1));
+}
+
+#[test]
 fn a_follow_up_the_other_machine_never_had_is_answered_by_the_turn_that_read_it() {
     let (w, first, teams, hangs) = copied_with(World::live_teams_on);
     let two = also_in_teams(&w, "two");
