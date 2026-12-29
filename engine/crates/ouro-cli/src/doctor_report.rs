@@ -8,7 +8,7 @@
 //! who fixes it.
 
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
-use ouro_core::ouro_cli::{agent_word, shell_word};
+use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
@@ -96,7 +96,7 @@ pub(super) fn report_with(
             RepairActor::AgentRunnable,
             format!(
                 "run `ouro-v2 restart --bundle {}`, then doctor again; the new daemon takes the lock",
-                daemon.bundle().root().display()
+                path_word(daemon.bundle().root())
             ),
         );
         crate::doctor_fix::add_findings(&mut data, &[lost]);
@@ -3017,11 +3017,10 @@ mod tests {
         );
         assert!(!found.message.contains("Mac password") && !found.repair.contains("Mac password"));
         assert!(found.repair.contains("ouro-v2 doctor --probe"));
-        assert!(
-            found
-                .repair
-                .contains("ouro vault escrow --agent 'my slugger'")
-        );
+        assert!(found.repair.contains(&format!(
+            "ouro vault escrow --agent {}",
+            shell_word("my slugger")
+        )));
         assert_eq!(
             *asked.borrow(),
             vec!["https://vault.ouro.bot:slugger@ouro.bot".to_string()]
@@ -4080,7 +4079,10 @@ for line in sys.stdin:
         );
         assert_eq!(
             lines[0].fix.as_deref(),
-            Some("sign in again: `ouro auth --agent 'my agent' --provider github-copilot`")
+            Some(&*format!(
+                "sign in again: `ouro auth --agent {} --provider github-copilot`",
+                shell_word("my agent")
+            ))
         );
         assert!(lines[1].says.contains("is the one turns try"));
 
@@ -4106,7 +4108,10 @@ for line in sys.stdin:
         assert!(!line.ok && line.says.starts_with(says), "{}", line.says);
         let fix = line.fix.as_deref().unwrap();
         assert!(
-            fix.starts_with("`ouro-v2 models --agent 'my agent' --test --second` asks its models"),
+            fix.starts_with(&format!(
+                "`ouro-v2 models --agent {} --test --second` asks its models",
+                shell_word("my agent")
+            )),
             "{fix}"
         );
 
@@ -4332,7 +4337,10 @@ for line in sys.stdin:
             "{printed:?}"
         );
         assert_eq!(printed[4], "  voice   green  connected");
-        let fix = "run `ouro connect voice --agent 'my agent'`";
+        let fix = format!(
+            "run `ouro connect voice --agent {}`",
+            shell_word("my agent")
+        );
         assert_eq!(d["senses"][5]["fix"], fix);
         assert_eq!(d["ok"], json!(false));
     }

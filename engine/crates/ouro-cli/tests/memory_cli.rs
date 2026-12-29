@@ -1748,7 +1748,7 @@ fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
         let command = command.as_str().unwrap();
         // A Windows path is quoted for the shell.
         let words = command.split(' ').skip(1);
-        let args: Vec<&str> = words.map(|word| word.trim_matches('\'')).collect();
+        let args: Vec<&str> = words.map(|word| word.trim_matches(['\'', '"'])).collect();
         let out = call(&args);
         assert_eq!((out.exit, out.stderr.as_str()), (EXIT_DONE, ""));
         assert_eq!(out.stdout, sent);

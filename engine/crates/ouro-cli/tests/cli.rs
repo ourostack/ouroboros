@@ -2841,3 +2841,78 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
     assert!(ouro_daemon::read_descriptor(&root).is_none_or(|d| d.pid == back.pid));
     assert!(!ouro(&["status", "--bundle", b, "--json"]).contains("\"daemon_running\":true"));
 }
+
+/// #5060: what `ouro-v2` says to run next works when it is pasted into any of Windows's shells.
+#[cfg(windows)]
+#[test]
+fn a_suggested_command_runs_in_every_windows_shell() {
+    let folder = Path::new(env!("CARGO_BIN_EXE_ouro-v2")).parent().unwrap();
+    let mut dirs = vec![folder.to_path_buf()];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(dirs).unwrap();
+    let shells: [(&str, &[&str], &str); 3] = [
+        ("cmd", &["/D", "/Q"], "exit %errorlevel%"),
+        (
+            "powershell",
+            &["-NoProfile", "-Command", "-"],
+            "exit $LASTEXITCODE",
+        ),
+        (
+            "pwsh",
+            &["-NoProfile", "-Command", "-"],
+            "exit $LASTEXITCODE",
+        ),
+    ];
+    let paste = |(shell, args, end): (&str, &[&str], &str), command: &str| {
+        let mut child = Command::new(shell)
+            .args(args)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut typed = child.stdin.take().unwrap();
+        let lines = format!("{command}\r\n{end}\r\n");
+        std::io::Write::write_all(&mut typed, lines.as_bytes()).unwrap();
+        drop(typed);
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let problem = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{shell}: {command}\n{said}{problem}");
+        said
+    };
+    for name in ["agents", "my agents (old)"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(name);
+        std::fs::create_dir(&home).unwrap();
+        let root = bundle(&home, "synthetic");
+        let program = home.join("ouro-v2.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_ouro-v2"), &program).unwrap();
+        for shell in shells {
+            let version = format!("{} --version", ouro_core::ouro_cli::program_word(&program));
+            assert!(paste(shell, &version).contains("ouro-v2"), "{version}");
+            let up = json_of(&call(&[
+                "up",
+                "--synthetic",
+                "--bundle",
+                root.to_str().unwrap(),
+                "--json",
+            ]));
+            let next: Vec<&str> = up["next"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step["command"].as_str().unwrap())
+                .collect();
+            let (status, down) = (next[0], next[1]);
+            assert!(
+                status.contains(" status ") && down.contains(" down "),
+                "{up}"
+            );
+            println!("{}: {status}", shell.0);
+            assert!(paste(shell, status).contains("synthetic"));
+            assert!(paste(shell, down).contains("synthetic"));
+        }
+    }
+}
