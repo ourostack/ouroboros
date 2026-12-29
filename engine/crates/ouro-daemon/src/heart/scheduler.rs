@@ -1506,6 +1506,7 @@ impl BackgroundScheduler {
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
         req.clean_context = claimed.task.id.starts_with("refusal-");
+        req.expects_result = job.is_some();
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
 
@@ -1513,6 +1514,7 @@ impl BackgroundScheduler {
         // What a handed-off job wrote, whole: its receipt keeps only the start.
         let mut wrote = None;
         let mut failed = None;
+        let mut no_result = false;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -1542,6 +1544,7 @@ impl BackgroundScheduler {
                 return false;
             }
             Err(e) => {
+                no_result = matches!(&e, DaemonError::Turn(TurnError::NoResult(_)));
                 let err_msg = self.daemon.redactor().redact(&e.to_string());
                 report.errors.push(err_msg.clone());
                 failed = Some(err_msg.clone());
@@ -1799,7 +1802,7 @@ impl BackgroundScheduler {
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
-                let again = (task_outcome == "failed" && claimed.task.one_shot)
+                let again = (task_outcome == "failed" && claimed.task.one_shot && !no_result)
                     .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
                     .flatten()
                     .copied();
@@ -1817,6 +1820,7 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let went = Went {
+                        key: &key,
                         text: wrote.as_deref(),
                         stopped,
                         again: again.is_some(),
