@@ -2184,8 +2184,8 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     let clock = Arc::new(ManualClock::new(sent + 60_000));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let event = ouro_arc::InboundEvent {
-        transport: "teams",
-        idempotency_key: "teams:synthetic-ask",
+        transport: "mail",
+        idempotency_key: "mail:synthetic-ask",
         payload: &json!({"params":{"sent_at":sent}}),
     };
     daemon
@@ -2204,7 +2204,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
         "combined",
         &write("---\ncadence: 1h\nhabit_origin: {\"kind\":\"self\"}\n---\nCheck the tide."),
     );
-    ask.transport = Some("teams".into());
+    ask.transport = Some("mail".into());
     ask.trust = Trust::Family;
     ask.friend_id = Some("fixture-requester".into());
     ask.sender_name = Some("Robin".into());
@@ -2212,7 +2212,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     ask.beside = Some(true);
     ask.inbound_key = Some(format!("side:{}", event.idempotency_key));
     ask.reply_to = Some(ouro_sense_host::runner::ReplyTo {
-        sense: "teams".into(),
+        sense: "mail".into(),
         conversation_id: "fixture-harbour".into(),
         message_id: Some("private-message-id".into()),
         in_reply_to: None,
@@ -2222,7 +2222,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
         .unwrap();
     let file = || std::fs::read_to_string(root.join(path)).unwrap();
     let made = file();
-    assert!(made.contains("fixture-requester") && made.contains("teams:fixture-harbour"));
+    assert!(made.contains("fixture-requester") && made.contains("mail:fixture-harbour"));
     assert!(!made.contains("not-the-requester") && !made.contains("private-message-id"));
     let original = made
         .lines()
@@ -2265,7 +2265,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     for request in requests {
         let opening = request.messages.last().unwrap();
         let evidence = turn_context_of(opening).unwrap();
-        assert!(evidence.contains(r#"answering "Robin (friend_id: fixture-requester)" in chat "teams:fixture-harbour" at 2026-12-10T08:03:00Z"#), "{evidence}");
+        assert!(evidence.contains(r#"answering "Robin (friend_id: fixture-requester)" in chat "mail:fixture-harbour" at 2026-12-10T08:03:00Z"#), "{evidence}");
         assert!(!evidence.contains("reply_to:") && !evidence.contains("fixture-editor"));
         assert!(
             opening.text().contains("Check the morning tide.")

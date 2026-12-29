@@ -780,3 +780,34 @@ fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
     assert_eq!(sent.len(), 1, "{sent:#?}");
     assert!(sent[0].contains("Tram A is 2 euros cheaper."));
 }
+
+#[test]
+fn a_habit_a_job_makes_says_who_asked_for_the_job() {
+    let habit = "---\ncadence: 1h\n---\nCheck the tide.";
+    let file = json!({"path": "habits/tide.md", "content": habit});
+    let w = world(model(move |prompt, request| {
+        Ok(
+            match (
+                prompt.contains("This job was handed to you"),
+                has_result(request),
+            ) {
+                (true, false) => call("make", "write_file", file.clone()),
+                (true, true) => say("It is made."),
+                (false, false) => call("off", "hand_off", comparison()),
+                (false, true) => say("On it."),
+            },
+        )
+    }));
+    let mut req = text_from_nora("teams", Trust::Family, "check the tide every hour");
+    req.friend_id = Some("friend-nora".into());
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.settle();
+    let made = std::fs::read_to_string(w.root.join("habits/tide.md")).unwrap();
+    let origin = made.lines().find(|l| l.starts_with("habit_origin:"));
+    let origin = origin.unwrap();
+    assert!(
+        origin.contains("Nora (friend_id: friend-nora)") && origin.contains("teams:conv-nora"),
+        "{origin}"
+    );
+}

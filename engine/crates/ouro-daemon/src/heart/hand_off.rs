@@ -12,16 +12,21 @@
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
-    ArcStore, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask, TASK_WATCHING,
+    ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
+    TASK_WATCHING,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{ContentBlock, Message, OsRng, Role, ToolContext, Trust, random_hex};
+use ouro_core::{
+    ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust, random_hex,
+};
+use ouro_hands::CompositeTools;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +42,9 @@ pub(crate) struct HandOff {
     /// What the person wrote, letter for letter.
     #[serde(skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    /// Who asked for it and where, for a habit it makes. `None` when that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<HabitOrigin>,
     /// Shared by the tries at one job until they have all been told of together.
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
@@ -212,6 +220,52 @@ pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
 /// there, or a handed-off job, which only that machine tells the asker of.
 pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
     monitors::of(arc, id).is_some() || of(arc, id).is_some()
+}
+
+/// `hand_off` from a turn that would give a habit it makes `origin`. The jobs keep it.
+struct HandingOff {
+    origin: HabitOrigin,
+    store: Arc<ArcStore>,
+    tools: Arc<dyn ToolExecutor>,
+}
+
+/// `tools`, with a job handed off through them keeping `origin`.
+pub(crate) fn asked_by(
+    origin: Option<HabitOrigin>,
+    store: &Arc<ArcStore>,
+    tools: Arc<dyn ToolExecutor>,
+) -> Arc<dyn ToolExecutor> {
+    let Some(origin) = origin else {
+        return tools;
+    };
+    let handing = HandingOff {
+        origin,
+        store: Arc::clone(store),
+        tools: Arc::clone(&tools),
+    };
+    Arc::new(CompositeTools::new(vec![Arc::new(handing), tools]))
+}
+
+impl ToolExecutor for HandingOff {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut tools = self.tools.descriptors();
+        tools.retain(|d| d.name == "hand_off");
+        tools
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = self.tools.execute(call, ctx);
+        let made: Value = serde_json::from_str(&done.content).unwrap_or_default();
+        let ids = made["handed_off"].as_array().into_iter().flatten();
+        for id in ids.filter_map(Value::as_str) {
+            // The job runs without it too: only who asked would be missing from its habits.
+            let _ = update(&self.store, id, |job, _| {
+                job.origin = Some(self.origin.clone());
+                Ok(())
+            });
+        }
+        done
+    }
 }
 
 /// Changes job `id` and its task in one transaction. `change` says no with why.
@@ -450,7 +504,7 @@ fn ask(
 }
 
 /// The id of the task whose turn, or a sub-agent of it, runs in `session`.
-fn job_in(session: &str) -> Option<&str> {
+pub(crate) fn job_in(session: &str) -> Option<&str> {
     session.strip_prefix("scheduled:")?.split("/sub-").next()
 }
 
