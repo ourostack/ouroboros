@@ -1234,6 +1234,53 @@ fn a_word_that_disagrees_with_its_number_answers_nothing_and_asks() {
 }
 
 #[test]
+fn a_word_that_disagrees_with_its_number_mid_turn_gets_its_own_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let rig = host_on(dir.path(), &clock, holding("look it up", &clock, &gate));
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    client.send_inbound(&dm("m2", "look it up")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("m3", "deny 1")).unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert!(host_events(&rig, "turn_steered").is_empty());
+    let told = rec.texts().last().unwrap().clone();
+    assert!(told.contains("don't match"), "{told}");
+    client.send_inbound(&dm("m4", "approve 1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(rec.texts().last().unwrap(), "cp-deploy approved=true");
+    stop(rig, client);
+}
+
+#[test]
+fn a_card_takes_a_low_number_again_before_it_reaches_a_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    // One always waits while the next opens, so the numbers climb.
+    said("ask-0", "/ask step-0");
+    for n in 1..50 {
+        said(&format!("ask-{n}"), &format!("/ask step-{n}"));
+        said(&format!("answer-{n}"), &format!("approve {}", 2 * n - 1));
+    }
+    let card = said("ask-50", "/ask step-50");
+    assert!(card.contains("Reply 1 to Approve"), "{card}");
+    assert_eq!(said("m1", "approve 99"), "cp-step-49 approved=true");
+    assert_eq!(said("m2", "approve 1"), "cp-step-50 approved=true");
+    stop(rig, client);
+}
+
+#[test]
 fn a_number_that_a_card_and_a_job_share_answers_neither() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1250,13 +1297,18 @@ fn a_number_that_a_card_and_a_job_share_answers_neither() {
     }
     assert!(said("m0", "deny 101").contains("reply 101 to approve or 102 to deny"));
     let job = job_asks(&rig, &clock, "book");
-    for (key, text) in [("m1", "approve 101"), ("m2", "deny 101"), ("m3", "101")] {
+    for (key, text) in [
+        ("m1", "approve 101"),
+        ("m2", "deny 101"),
+        ("m3", "101"),
+        ("m4", "yes 101"),
+    ] {
         let told = said(key, text);
         assert!(told.contains("approved and denied nothing"), "{told}");
         assert_eq!(job_approved(&rig, &job), None, "{text}");
     }
     // The card is still open under its other number.
-    assert_eq!(said("m4", "deny 102"), "cp-step-50 approved=false");
+    assert_eq!(said("m5", "deny 102"), "cp-step-50 approved=false");
     assert_eq!(job_approved(&rig, &job), None);
     stop(rig, client);
 }

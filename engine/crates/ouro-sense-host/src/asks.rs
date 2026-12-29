@@ -4,9 +4,11 @@
 //! The question and its answer are write-once facts beside the host's other decisions
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
-use super::{Host, IngressApprovalContext, conv_key, reply_target, unified_threads};
-use crate::identity;
+use super::{
+    Host, IngressApprovalContext, PendingApproval, conv_key, reply_target, unified_threads,
+};
 use crate::runner::ApprovalPrompt;
+use crate::{compose, identity};
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Questions are numbered from 101, so low numbers stay the chat cards' own Approve and Deny.
 /// Chosen with this feature on 2026-12-29, to keep the two apart; nothing depends on the size.
-const NUMBERED_AFTER: u64 = 100;
+pub(super) const NUMBERED_AFTER: u64 = 100;
 
 fn ask_key(checkpoint_id: &str) -> String {
     format!("decisions:ask:{checkpoint_id}")
@@ -102,24 +104,29 @@ struct Words {
 }
 
 fn words_of(text: &str) -> Option<Words> {
+    if compose::is_amount(text) {
+        return None;
+    }
     let text = text.to_lowercase();
+    let plain = |part: &str| {
+        part.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_string()
+    };
     let mut parts = text
         .split_whitespace()
-        .map(|part| part.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|part| !part.is_empty());
-    let (first, second) = (parts.next()?, parts.next());
+        .filter(|part| !plain(part).is_empty());
+    let (first, second) = (plain(parts.next()?), parts.next());
     if parts.next().is_some() {
         return None;
     }
-    let number = |part: &str| part.parse::<u64>().ok();
-    let (says, outright) = match first {
+    let (says, outright) = match first.as_str() {
         "approve" => (true, true),
         "deny" => (false, true),
         "yes" => (true, false),
         "no" => (false, false),
         _ => {
             return (second.is_none())
-                .then(|| number(first))
+                .then(|| first.parse::<u64>().ok())
                 .flatten()
                 .map(|n| Words {
                     says: None,
@@ -129,7 +136,7 @@ fn words_of(text: &str) -> Option<Words> {
         }
     };
     let number = match second {
-        Some(part) => Some(number(part)?),
+        Some(part) => Some(compose::number_after_word(part)?),
         None => None,
     };
     Some(Words {
@@ -362,7 +369,9 @@ impl Host {
                     Some(n) if n <= NUMBERED_AFTER => {
                         matches!(cards, IngressApprovalContext::NoneOpen) && words.says.is_some()
                     }
-                    Some(_) => words.says.is_some(),
+                    Some(_) => {
+                        words.says.is_some() || !matches!(cards, IngressApprovalContext::NoneOpen)
+                    }
                     None => words.outright,
                 };
                 answers.then(|| {
@@ -427,10 +436,11 @@ impl Host {
                     }
                 };
         }
-        // Cards number upwards while any waits, so one can reach a question's number.
-        // Shared, it answers neither.
-        let names_card =
-            words.number.is_some() && cards.cards().iter().any(|card| card.is_named_by(text));
+        // With about fifty cards waiting, one reaches a question's number. Then it answers neither.
+        let names_card = words.number.is_some_and(|n| {
+            let numbers = |card: &PendingApproval| card.first as u64..card.next() as u64;
+            live.iter().any(|card| numbers(card).contains(&n))
+        });
         let chosen = match (words.number, words.says) {
             (Some(_), _) if names_card => None,
             (Some(n), _) => open.iter().find(|o| o.ask.number == n),
@@ -626,6 +636,10 @@ mod tests {
         assert_eq!(words_of(" 101 "), words(None, false, Some(101)));
         for talk in [
             "yes please",
+            "approve $101",
+            "deny 101 %",
+            "approve -101",
+            "approve 101?",
             "approve it",
             "101 people",
             "no 101 is fine",

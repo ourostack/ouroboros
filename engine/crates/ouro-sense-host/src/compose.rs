@@ -2,6 +2,7 @@
 //! text a phone renders cleanly, with numbered replies for the actions.
 
 use ouro_sense_sdk::{Capabilities, ComposedUi, UiAction};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rendered {
@@ -46,14 +47,31 @@ fn reply_word(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Whether `text` speaks of an amount ("$3", "3 %"), whose number is no answer's.
+pub fn is_amount(text: &str) -> bool {
+    text.contains(['$', '€', '£', '¥', '%'])
+}
+
+/// The number typed after an answer's word: "3", "#3" or "3.", but not "-3", "3.5" or "3?".
+pub fn number_after_word<T: FromStr>(part: &str) -> Option<T> {
+    let part = part.trim_matches(['"', '\'', '“', '”', '‘', '’', '`', '*', '(', ')']);
+    let part = part.trim_end_matches(['.', ',', '!']);
+    let digits = part.strip_prefix('#').unwrap_or(part);
+    let plain = digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
 /// A typed reply's word and number: "approve", "3", or the two together, "approve 3".
 fn reply_parts(text: &str) -> (Option<String>, Option<usize>) {
     let said = reply_word(text);
+    if is_amount(text) {
+        return (Some(said), None);
+    }
     if let Ok(n) = said.parse() {
         return (None, Some(n));
     }
-    if let Some((word, number)) = said.rsplit_once(char::is_whitespace)
-        && let Ok(n) = reply_word(number).parse()
+    if let Some((word, number)) = text.trim().rsplit_once(char::is_whitespace)
+        && let Some(n) = number_after_word(number)
     {
         return (Some(reply_word(word)), Some(n));
     }

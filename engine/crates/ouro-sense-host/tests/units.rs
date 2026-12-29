@@ -162,6 +162,12 @@ fn composed_ui_renders_natively_or_as_mobile_safe_text() {
         "section 3",
         "approve 3 4",
         "approve 3.5",
+        "approve $3",
+        "approve $ 3",
+        "approve 3%",
+        "approve -3",
+        "approve 3?",
+        "$3",
     ] {
         assert!(match_reply(&card(), 3, text).is_none(), "{text}");
         assert!(!disagrees(&card(), 3, text), "{text}");

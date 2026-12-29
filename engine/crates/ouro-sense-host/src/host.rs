@@ -3855,6 +3855,18 @@ impl Host {
                     .partition(|p| pending.replaces(p) || p.expired(now));
                 if let Some(next) = waiting.iter().map(PendingApproval::next).max() {
                     pending.first = next;
+                    // A job's questions are numbered after these, so go back to the lowest free.
+                    if pending.next() as u64 > asks::NUMBERED_AFTER + 1 {
+                        let mut free: Vec<_> = waiting.iter().map(PendingApproval::next).collect();
+                        free.push(decisions::first_reply());
+                        free.sort_unstable();
+                        for first in free {
+                            pending.first = first;
+                            if !waiting.iter().any(|p| pending.shares_numbers(p)) {
+                                break;
+                            }
+                        }
+                    }
                 }
                 let first = pending.first;
                 // Kept before the card goes out so digest-bound button replies and post-receipt
