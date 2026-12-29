@@ -1434,7 +1434,8 @@ fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
         let (d, _) = daemon(&root);
         let d = d.with_tools(Box::new(ReportTool { len: 200 }));
         let model = Scripted::new(move |n, _| match n {
-            0 => reply("Noted.", usage(40_000, 10, 0, 0)),
+            // Past the 20,000 by a little, so the cut leaves messages a second one could take.
+            0 => reply("Noted.", usage(24_000, 10, 0, 0)),
             1 => tool_call("call-1", "fetch_report", after_cut),
             2 | 3 => Err(ModelError::Unavailable("synthetic outage".into())),
             _ => reply("Here.", usage(10_000, 10, 0, 0)),
@@ -1448,6 +1449,8 @@ fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
                 .unwrap_err();
             assert_eq!(events(&d, "context_trimmed").len(), 1);
         }
+        let dropped = attr(&events(&d, "context_trimmed")[0], "messages_dropped");
+        assert!(dropped.as_u64().unwrap() < 6, "the cut took all: {dropped}");
 
         let third = d
             .run_turn(&turn("ledger", "Third?", "k3"), model.as_ref())
