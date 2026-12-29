@@ -257,11 +257,11 @@ mod tests {
         assert!(!done.is_error, "{name}: {}", done.content);
     }
 
-    /// Every save the daemon makes to a synced file, while sync may be replacing it.
+    /// The daemon's saves to synced files, while sync may be replacing them.
     #[test]
     fn a_save_during_a_merge_leaves_a_copy_for_sync() {
         type Save = fn(&Path);
-        let saves: [(&str, &str, Save); 9] = [
+        let saves: [(&str, &str, Save); 11] = [
             ("agent.json", "{}", |root| {
                 assert!(enable_sense(root, "teams", None).unwrap());
             }),
@@ -305,6 +305,15 @@ mod tests {
                 let tools = crate::DaemonTools::new(root.into(), clock());
                 let input = serde_json::json!({"text": "Mine."});
                 run(&tools, "desk_record_write", input);
+            }),
+            ("desk/_record/notes/friend-sam.md", "Before.\n", |root| {
+                let tools = crate::DaemonTools::new(root.into(), clock());
+                let input = serde_json::json!({"friend": "sam", "text": "Mine."});
+                run(&tools, "friend_note_write", input);
+            }),
+            ("agent.json", r#"{"was": 1}"#, |root| {
+                // How a lane is switched.
+                crate::models::write_atomically(&root.join("agent.json"), "{}").unwrap();
             }),
             ("psyche/TACIT.md", "Stay.\nDrop me.\n", |root| {
                 let tacit = root.join("psyche/TACIT.md");

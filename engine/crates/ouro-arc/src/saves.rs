@@ -1,7 +1,8 @@
 //! Keeps a save that lands while bundle sync has git replace the bundle's files. Git compares each
 //! file with what it expects and then replaces it, so a save between the two would be in no file
 //! and no commit. Nobody waits for anybody: the save is made as always and also leaves a copy, and
-//! sync puts back what git replaced.
+//! sync keeps those that git replaced
+//! where a person finds them.
 
 use crate::not_live_db;
 use std::path::{Component, Path, PathBuf};
@@ -13,43 +14,58 @@ use std::{fs, io, process};
 pub const MERGING: &str = "state/bundle-sync-interrupted";
 /// Starts that marker when it's about a merge that replaces files.
 pub const MERGING_FILES: &str = "files ";
-/// A folder for each save made meanwhile, named so that they sort by time: `was/<path>` has the
-/// file as the save found it, if there was one, and `now/<path>` as the save left it.
+/// Where that marker goes then, so that a save can tell that a merge came and went meanwhile.
+pub const MERGED: &str = "state/bundle-sync-merged";
+/// A folder for each save made during a merge, named so that they sort by time: `was/<path>` has
+/// the file as the save found it, if there was one, `now/<path>` as the save left it, and `merge`
+/// the marker.
 pub const SAVED: &str = "state/bundle-sync-saved";
 
-/// Whether sync may be replacing files.
-pub fn merging(bundle: &Path) -> bool {
-    fs::read(bundle.join(MERGING)).is_ok_and(|text| text.starts_with(MERGING_FILES.as_bytes()))
+/// The marker of the merge that may be replacing files.
+fn merging(bundle: &Path) -> Option<Vec<u8>> {
+    let marker = fs::read(bundle.join(MERGING)).ok()?;
+    marker
+        .starts_with(MERGING_FILES.as_bytes())
+        .then_some(marker)
 }
 
-/// A save to one of the bundle's files: started before the file is read for the last time or
-/// written, and told afterwards what it wrote.
+/// A save to one of the bundle's files: started before the file is written, and told afterwards
+/// what it wrote.
 pub struct Saving {
     /// The bundle, and the file's path in it. `None` for a file that sync doesn't replace.
     at: Option<(PathBuf, PathBuf)>,
     was: Option<Vec<u8>>,
-    merging: bool,
+    merging: Option<Vec<u8>>,
+    merged: Option<Vec<u8>>,
 }
 
 impl Saving {
     pub fn of(bundle: &Path, path: &Path) -> Self {
         let at = synced(bundle, path).map(|rel| (bundle.to_path_buf(), rel));
+        let ours = at.is_some();
         Self {
-            merging: at.is_some() && merging(bundle),
-            was: at.as_ref().and_then(|_| read(path)),
+            merging: ours.then(|| merging(bundle)).flatten(),
+            merged: ours.then(|| fs::read(bundle.join(MERGED)).ok()).flatten(),
+            was: ours
+                .then(|| not_live_db(path).and_then(fs::read).ok())
+                .flatten(),
             at,
         }
     }
 
     /// The file was replaced by `now`.
     pub fn made(self, now: &[u8]) {
-        let Some((bundle, rel)) = &self.at else {
+        let Some((bundle, rel)) = self.at else {
             return;
         };
-        // In this order nothing slips through. With no marker yet, git has yet to compare the file
-        // and sees this save. With none any more, git is done, and the file shows what it did.
-        if (self.merging || merging(bundle) || read(&bundle.join(rel)).as_deref() != Some(now))
-            && let Err(e) = keep(bundle, rel, self.was.as_deref(), now)
+        // In this order nothing slips through. A merge that hasn't begun has yet to compare the
+        // file and sees this save, and one that is over has left its marker as the last.
+        let merge = merging(&bundle).or(self.merging).or_else(|| {
+            let last = fs::read(bundle.join(MERGED)).ok();
+            last.filter(|last| self.merged.as_ref() != Some(last))
+        });
+        if let Some(merge) = merge
+            && let Err(e) = keep(&bundle, &rel, self.was.as_deref(), now, &merge)
         {
             eprintln!(
                 "bundle sync: could not keep a copy of `{}`: {e}",
@@ -64,10 +80,6 @@ impl Saving {
         now.extend_from_slice(text);
         self.made(&now);
     }
-}
-
-fn read(path: &Path) -> Option<Vec<u8>> {
-    not_live_db(path).and_then(fs::read).ok()
 }
 
 /// `path` from the bundle's folder, if it's one of the files that sync commits and git replaces.
@@ -88,7 +100,7 @@ fn synced(bundle: &Path, path: &Path) -> Option<PathBuf> {
     (plain && top != "state" && top != ".git").then_some(rel)
 }
 
-fn keep(bundle: &Path, rel: &Path, was: Option<&[u8]>, now: &[u8]) -> io::Result<()> {
+fn keep(bundle: &Path, rel: &Path, was: Option<&[u8]>, now: &[u8], merge: &[u8]) -> io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -106,5 +118,6 @@ fn keep(bundle: &Path, rel: &Path, was: Option<&[u8]>, now: &[u8]) -> io::Result
             fs::write(&file, bytes)?;
         }
     }
+    fs::write(pending.join("merge"), merge)?;
     fs::rename(&pending, saved.join(name))
 }
