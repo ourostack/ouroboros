@@ -1438,4 +1438,22 @@ mod source_warning_tests {
             assert!(note.contains("doesn't say which repositories"), "{note}");
         }
     }
+
+    #[test]
+    fn a_pattern_covering_multiple_repositories_names_none_to_the_relay() {
+        for pattern in [
+            "^github example/project#7|^github example/other#8",
+            "^github example/project.*#7",
+            "^github example/project",
+            r"^github example/project\s*.*",
+            r"^github(\s+)example/project#7|^github(\s+)example/other#7",
+        ] {
+            let mut reply = json!({"note": "Watching."});
+            ScheduleTools::report_source_with(pattern, &mut reply, |source, repository| {
+                assert_eq!((source, repository), ("github", None), "{pattern}");
+                Some(Ok(Coverage::UnknownRepositories))
+            });
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+    }
 }
