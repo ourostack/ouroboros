@@ -7,8 +7,8 @@ use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
     CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN, Seen, check,
-    daemon_answers, dark_prompt, doctor_said, names_a_restart, names_an_upgrade, observe, peers,
-    probe_card, recovery, report, spawn, told, watch_own,
+    daemon_answers, dark_prompt, names_a_restart, names_an_upgrade, observe, peers, probe_card,
+    recovery, report, spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -1085,7 +1085,8 @@ fn the_daemon_runs_its_own_agents_doctor_unless_something_else_just_did() {
     let stop = (Mutex::new(false), Condvar::new());
     let runs = Cell::new(0);
     std::fs::create_dir_all(dir.path().join("state")).unwrap();
-    let said = std::fs::File::create(doctor_said(dir.path())).unwrap();
+    let said =
+        std::fs::File::create(ouro_daemon::senses::peers::doctor_probed(dir.path())).unwrap();
     let finish = || *stop.0.lock().unwrap() = true;
     let check = Duration::from_millis(1);
 
