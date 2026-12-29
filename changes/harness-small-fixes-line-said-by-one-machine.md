@@ -1,1 +1,1 @@
-- When one agent runs on two machines whose databases started as copies, a line that another conversation or a reminder handed to a chat no longer goes out from both. Before, if the first machine slept or was off for a few minutes, the second sent the line and the first sent it again when it came back.
+- When one agent runs on two machines whose databases started as copies, a machine that slept or was off no longer repeats a line or reminder the other one sent to a chat in the meantime. A reminder sent that way counts as delivered, and one the other machine left out doesn't.
