@@ -238,6 +238,10 @@ pub(super) struct Unanswered {
     /// one that is the same reader.
     #[serde(default)]
     kept: Option<String>,
+    /// A turn that didn't learn of it replied to the message it was placed for, so no turn on that
+    /// will tell whoever asked.
+    #[serde(default)]
+    passed: bool,
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
@@ -255,7 +259,11 @@ impl Unanswered {
     /// It as a guest's turn in `session` on `message` may know it: whole if they asked for it, only
     /// that there is one if somebody else in the conversation did, and otherwise not at all.
     fn for_guest(mut self, session: &str, message: Option<&Arc<Answering>>) -> Option<Self> {
-        self.withheld = self.asker.as_deref() != message.and_then(|m| m.asker());
+        self.withheld = match self.asker.as_deref() {
+            // Any of several people may have asked, so it is for a turn on the same messages.
+            Some("") => !message.is_some_and(|m| self.asked_in.iter().all(|key| m.is_on(key))),
+            asker => asker != message.and_then(|m| m.asker()),
+        };
         let asked =
             |m: &Arc<Answering>| self.was_for(m) || self.asked_in.iter().any(|key| m.is_on(key));
         self.carried = message.is_some_and(asked);
@@ -277,19 +285,27 @@ impl Unanswered {
         top(&self.placed) == home(session, message.map(Arc::as_ref))
     }
 
-    /// A turn on one of the messages `message` is on got its answer. One in `session` that starts
-    /// afresh knows nothing of the conversation, and a chat's side turns and its own don't read
-    /// each other, so there it counts whichever message that turn answered.
+    /// A turn on one of the messages `message` is on got its answer, or one in the conversation that
+    /// `session` is part of: they may ask for it again in a later message.
     fn heard_by_another(&self, message: &Answering, session: &str) -> bool {
         self.heard.as_ref().is_some_and(|by| {
-            let apart = message.is_afresh() || top(&by.session) != top(session);
             // An older build didn't write down the conversation.
             let place = match self.heard_for.as_str() {
                 "" => top(&by.session),
                 place => place,
             };
-            self.was_for(message) || (apart && place == home(session, Some(message)))
+            // Somebody else's order is news only to a turn that can't read of it in the chat.
+            let news = !self.withheld || !self.is_read_by(message, session);
+            self.was_for(message) || (news && place == home(session, Some(message)))
         })
+    }
+
+    /// A turn in `session` on `message` reads what the turn that got its answer saved: one that
+    /// starts afresh is given nothing of the conversation, and a chat's side turns and its own don't
+    /// read each other.
+    fn is_read_by(&self, message: &Answering, session: &str) -> bool {
+        let by = self.heard.as_ref();
+        !message.is_afresh() && by.is_some_and(|by| top(&by.session) == top(session))
     }
 
     /// The turn that got its answer was on one of the messages `message` is on.
@@ -306,6 +322,7 @@ impl Unanswered {
     /// Nobody has its answer now.
     fn unhear(&mut self) {
         self.heard = None;
+        self.passed = false;
         self.with.clear();
         self.heard_for.clear();
         self.seen.clear();
@@ -380,6 +397,7 @@ pub(super) struct Sent {
     session: String,
     /// Who had been shown the earlier try this one repeats.
     had_shown: Vec<Shown>,
+    had_told: Vec<Told>,
     _under_way: Held,
 }
 
@@ -405,6 +423,7 @@ pub(super) struct New<'a> {
 pub(super) struct Overtaken;
 
 /// What a conversation was shown that the files alone don't say.
+#[derive(Clone)]
 struct Told {
     path: PathBuf,
     to: Shown,
@@ -416,14 +435,26 @@ struct Told {
     turn: Option<Weak<Answering>>,
     /// It was answered by then.
     answered: bool,
+    /// Only that there is one, so nobody has learned what became of it.
+    withheld: bool,
 }
 
 impl Told {
+    /// It is of `call`, as much of it as `call` tells.
+    fn is_of(&self, call: &Unanswered) -> bool {
+        self.path == call.path && self.withheld == call.withheld
+    }
+
     /// Only this says it. What a turn that is gone was shown may never have been saved with it, so
     /// that doesn't count.
     fn is_unsaved(&self) -> bool {
-        !self.saved && (self.turn.as_ref()).is_none_or(|turn| turn.strong_count() > 0)
+        !self.saved && !self.turn.as_ref().is_some_and(is_gone)
     }
+}
+
+/// `turn` is over, or was left behind for another attempt.
+fn is_gone(turn: &Weak<Answering>) -> bool {
+    turn.upgrade().is_none_or(|turn| turn.ending().left())
 }
 
 /// An answered call and the turn of this process that got the answer.
@@ -470,7 +501,7 @@ impl Book {
     /// Settles the answered calls of turns that are gone. One whose turn neither completed nor
     /// waits for an approval stays written down for the turn that answers the message in its place.
     fn forget_heard(&self) {
-        self.let_go(|heard| heard.turn.strong_count() == 0);
+        self.let_go(|heard| is_gone(&heard.turn));
     }
 
     /// Forgets the turns of the answered calls that are `done`, and writes down what is left to
@@ -508,12 +539,12 @@ impl Book {
         }
         let _turn = self.turn();
         self.let_go(|heard| {
-            let gone = heard.turn.strong_count() == 0;
-            gone || (heard.turn.as_ptr() == Arc::as_ptr(turn) && !ending.awaits(&heard.session))
+            is_gone(&heard.turn)
+                || (heard.turn.as_ptr() == Arc::as_ptr(turn) && !ending.awaits(&heard.session))
         });
         // What its sessions were shown, now that it is saved.
         let mut shown = Vec::new();
-        for told in self.told().iter_mut().filter(|t| !t.saved) {
+        for told in (self.told().iter_mut()).filter(|t| !t.saved && !t.withheld) {
             if (told.turn.as_ref()).is_some_and(|t| t.as_ptr() == Arc::as_ptr(turn)) {
                 told.saved = true;
                 shown.push((told.path.clone(), told.to.clone(), told.answered));
@@ -522,6 +553,9 @@ impl Book {
         // What a sub-agent was shown and never reported isn't known to the turn.
         let knows = |session: &str| !ending.awaits(session) && ending.told("", session);
         let reader = turn.reader();
+        // Later turns in the chat read what this one saved. Side turns and those that start afresh
+        // don't, and only the chat's own turns read each other.
+        let read = !turn.is_afresh() && turn.chat().is_none();
         for mut call in self.every() {
             let mine: Vec<_> = shown
                 .iter()
@@ -539,10 +573,14 @@ impl Book {
                     .any(|key| turn.is_on(key));
                 let kept = call.kept.as_deref() == Some(reader);
                 // Any other turn that saw it may have been about something else and told nobody.
-                if ending.completed() && (kept || (seen && own)) {
+                if ending.completed() && (kept || (seen && (own || (call.passed && read)))) {
                     call.unhear();
                     self.keep_answered(&call);
                     continue;
+                }
+                if ending.completed() && own && !call.passed {
+                    call.passed = true;
+                    let _ = write(&call);
                 }
                 if ending.paused() && told {
                     add(&mut call.seen, reader);
@@ -560,9 +598,8 @@ impl Book {
         !call.answered() || call.answered_elsewhere(session) || self.lost_on(call, session, message)
     }
 
-    /// Whether `call` was answered to an earlier turn on the same message, to one that a turn
-    /// starting afresh knows nothing of, or to a sub-agent that never reported it, and `session`
-    /// may not know.
+    /// Whether `call` was answered to an earlier turn in the conversation or on the same message, or
+    /// to a sub-agent that never reported it, and `session` may not know.
     fn lost_on(&self, call: &Unanswered, session: &str, message: Option<&Arc<Answering>>) -> bool {
         let Some(by) = call.heard.as_ref().filter(|_| call.answered()) else {
             return false;
@@ -573,10 +610,15 @@ impl Book {
             heard.any(|h| to_this_turn(h) && h.ending.told(session, &by.session))
         };
         if let Some(message) = message.filter(|m| call.heard_by_another(m, session)) {
-            // One that goes on after an approval has everything its first part saved.
-            let goes_on = |h: &Heard| h.ending.paused() && h.reader == message.reader();
-            return call.kept.as_deref() != Some(message.reader())
-                && !known(&|h| h.turn.as_ptr() == Arc::as_ptr(message) || goes_on(h));
+            // One that goes on after an approval has everything its first part saved, and a later
+            // turn in the chat reads it.
+            let reads = call.is_read_by(message, session);
+            let saved = |h: &Heard| {
+                (h.ending.paused() && (reads || h.reader == message.reader()))
+                    || (h.ending.completed() && reads)
+            };
+            let kept = (call.kept.as_deref()).is_some_and(|by| reads || by == message.reader());
+            return !kept && !known(&|h| h.turn.as_ptr() == Arc::as_ptr(message) || saved(h));
         }
         // Whichever message the conversation is on by now.
         let sub_agent_of = by.session.rsplit_once("/sub-").map(|(parent, _)| parent);
@@ -587,7 +629,7 @@ impl Book {
 
     /// The unanswered calls of `tool`, oldest first: of the same `thing`, and of others. Among
     /// the same are those that were answered without `session` learning of it, and among both those
-    /// answered to an earlier turn on `message`, or to a sub-agent, that this one may not know of.
+    /// answered to an earlier turn or a sub-agent that this one may not know of.
     /// A guest's turn may not read other people's words, so it gets its own conversation's only.
     pub fn of(
         &self,
@@ -642,12 +684,13 @@ impl Book {
         let told = self.told();
         let told = told
             .iter()
-            .find(|t| t.path == call.path && t.to.session == to.session);
+            .find(|t| t.is_of(call) && t.to.session == to.session);
         if told.is_some_and(|t| to.reply.is_some() && t.reply == to.reply) {
             return false;
         }
         let unsaved = told.filter(|t| t.is_unsaved()).map(|t| &t.to);
-        let mut shown = call.shown.iter().chain(unsaved);
+        let whole = call.shown.iter().filter(|_| !call.withheld);
+        let mut shown = whole.chain(unsaved);
         shown.any(|s| {
             s.session == to.session && (to.message.is_none() || s.message.as_deref() == to.message)
         })
@@ -661,6 +704,9 @@ impl Book {
             message: to.message.map(Into::into),
         };
         let _turn = self.turn();
+        if call.withheld {
+            return self.tell(call, shown, to, false);
+        }
         let mut now = read(&call.path).unwrap_or_else(|| Unanswered {
             open: 0,
             shown: Vec::new(),
@@ -680,8 +726,12 @@ impl Book {
             }
         }
         let saved = write(&now).is_ok() && (late || to.turn.is_none());
+        self.tell(call, shown, to, saved);
+    }
+
+    fn tell(&self, call: &Unanswered, shown: Shown, to: Reader<'_>, saved: bool) {
         let mut told = self.told();
-        told.retain(|t| t.path != call.path || t.to.session != session);
+        told.retain(|t| !t.is_of(call) || t.to.session != shown.session);
         told.push(Told {
             path: call.path.clone(),
             to: shown,
@@ -689,24 +739,18 @@ impl Book {
             saved,
             turn: to.turn.map(Arc::downgrade),
             answered: call.answered(),
+            withheld: call.withheld,
         });
     }
 
-    fn forget_told(&self, path: &Path) {
-        self.told().retain(|t| t.path != path);
+    fn forget_told(&self, path: &Path) -> Vec<Told> {
+        self.told().extract_if(.., |t| t.path == path).collect()
     }
 
     /// Writes down another try of `call`, before it is sent. `None` when it can't be.
     pub fn again(&self, call: &Unanswered, session: &str) -> Option<Sent> {
         let _turn = self.turn();
-        let shown: Vec<_> = {
-            let told = self.told();
-            let unsaved = told
-                .iter()
-                .filter(|t| t.path == call.path && t.is_unsaved());
-            unsaved.map(|t| t.to.clone()).collect()
-        };
-        self.forget_told(&call.path);
+        let had_told = self.forget_told(&call.path);
         let mut now = read(&call.path).unwrap_or_else(|| Unanswered {
             open: 0,
             ..call.clone()
@@ -714,11 +758,8 @@ impl Book {
         now.open += 1;
         now.unhear();
         self.heard().retain(|h| h.path != call.path);
-        for who in shown {
-            now.was_shown_to(&who);
-        }
         let had_shown = std::mem::take(&mut now.shown);
-        sending(now, session, had_shown)
+        sending(now, session, had_shown, had_told)
     }
 
     /// Writes down a first try, before it is sent. `None` when it can't be: the call goes anyway.
@@ -744,6 +785,9 @@ impl Book {
         // This conversation knows of these now. One whose turn didn't complete stays for the next
         // turn that may not: this call can be turned down, and this turn can fail too.
         for mut answered in all.into_iter().filter(Unanswered::answered) {
+            if answered.withheld {
+                continue;
+            }
             answered.saw.retain(|s| s != new.session);
             self.keep_answered(&answered);
         }
@@ -757,7 +801,7 @@ impl Book {
             key: new.key.into(),
             first_sent_ms: new.now_ms,
             placed: home(new.session, new.message.map(Arc::as_ref)).into(),
-            asker: new.message.and_then(|m| m.asker()).map(Into::into),
+            asker: new.message.and_then(|m| m.asked_by()).map(Into::into),
             asked_in: (new.message.iter())
                 .flat_map(|m| std::iter::once(m.key()).chain(m.also().iter().map(String::as_str)))
                 .map(Into::into)
@@ -771,11 +815,12 @@ impl Book {
             seen: Vec::new(),
             kept: None,
             under_way: false,
+            passed: false,
             withheld: false,
             carried: false,
             path: self.dir.join(format!("{name}.json")),
         };
-        Ok(sending(call, new.session, Vec::new()))
+        Ok(sending(call, new.session, Vec::new(), Vec::new()))
     }
 
     /// Keeps an answered call for whoever may not know it was, if anyone.
@@ -852,6 +897,17 @@ impl Book {
             self.keep_answered(&now);
             return;
         }
+        // Those whose turns go on may still be cut off, so theirs isn't written down yet.
+        let mut told = self.told();
+        for had in &sent.had_told {
+            let since = |t: &Told| {
+                (&t.path, t.withheld, &t.to.session) == (&had.path, had.withheld, &had.to.session)
+            };
+            if !told.iter().any(since) {
+                told.push(had.clone());
+            }
+        }
+        drop(told);
         for had in &sent.had_shown {
             if !now.shown.iter().any(|s| s.session == had.session) {
                 now.shown.push(had.clone());
@@ -888,7 +944,12 @@ fn open_lock(path: &Path) -> Option<File> {
 }
 
 /// Two tries of one call can be on their way at once, so each holds a share of the lock.
-fn sending(call: Unanswered, session: &str, had_shown: Vec<Shown>) -> Option<Sent> {
+fn sending(
+    call: Unanswered,
+    session: &str,
+    had_shown: Vec<Shown>,
+    had_told: Vec<Told>,
+) -> Option<Sent> {
     let lock = open_lock(&lock_path(&call.path))?;
     lock.try_lock_shared().ok()?;
     let lock = Held(lock);
@@ -902,6 +963,7 @@ fn sending(call: Unanswered, session: &str, had_shown: Vec<Shown>) -> Option<Sen
         call,
         session: session.into(),
         had_shown,
+        had_told,
         _under_way: lock,
     })
 }

@@ -175,7 +175,6 @@ impl Host {
             }
             // What it says was done was done, even if nobody read it.
             for reply in self.unconfirmed_reply(m) {
-                let reply = clip(&reply, OWED_QUOTE_CHARS);
                 out.push_str("  Your reply was:\n");
                 for line in reply.lines() {
                     out.push_str(&format!("  > {line}\n"));
@@ -187,17 +186,21 @@ impl Host {
 
     /// The words of a reply to `m` that may not have arrived, oldest first.
     fn unconfirmed_reply(&self, m: &OwedMessage) -> Vec<String> {
-        if m.last_error.as_deref() != Some(REPLY_UNCONFIRMED) {
-            return Vec::new();
-        }
         let p = &m.payload["params"];
+        let key = "j.idempotency_key";
         let its_own = super::sql_text(&format!("out:{}:", m.inbound_key));
+        // Of a turn that answered it later, with a key of its own.
+        let later = super::sql_text(&format!("out:{OWED_REPLAY_PREFIX}"));
+        let about = super::sql_text(&format!(":{}:", m.inbound_key));
         let sent = self.recent_sends(
-            &format!("j.receipt IS NULL AND instr(j.idempotency_key, {its_own}) = 1"),
+            &format!(
+                "j.receipt IS NULL AND (instr({key}, {its_own}) = 1 \
+                 OR (instr({key}, {later}) = 1 AND instr({key}, {about}) > 0))"
+            ),
             p["transport"].as_str().unwrap_or_default(),
             p["conversation_id"].as_str().unwrap_or_default(),
             0,
-            super::RECENT_SENDS,
+            super::DEFAULT_QUERY_MAX_ROWS,
         );
         let mut words: Vec<String> = sent.into_iter().rev().map(|(_, text)| text).collect();
         words.dedup();
@@ -312,7 +315,7 @@ impl Host {
             && let Some(newest) = owed.pop()
         {
             let asked = message_text(&newest.payload);
-            if newest.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+            if !self.unconfirmed_reply(&newest).is_empty() {
                 owed.push(newest);
             }
             return (asked, owed, check_first);

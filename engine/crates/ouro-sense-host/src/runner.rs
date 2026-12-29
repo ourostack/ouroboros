@@ -48,6 +48,8 @@ pub struct TurnRequest {
     /// and then those still owed an answer. The first differs from `inbound_key` when that is the
     /// reply that approved, or the key an owed or handed back message came in again under.
     pub answers: Vec<String>,
+    /// Somebody other than `sender` wrote one of those.
+    pub others_asked: bool,
     /// The inbound journal key of the message this turn answers, so the turn can tell what came
     /// before it (`None` for a turn no journaled message started).
     pub inbound_key: Option<String>,

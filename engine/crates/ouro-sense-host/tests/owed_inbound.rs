@@ -807,6 +807,68 @@ fn a_recovery_turn_is_told_what_a_reply_that_may_not_have_arrived_said() {
     stop(d, client);
 }
 
+/// The reply that was lost can be one to an owed message, and as long as replies get. What it bought
+/// may be in its last words.
+#[test]
+fn a_recovery_turn_is_told_all_of_what_a_lost_reply_to_an_owed_message_said() {
+    let once = |c: &mut HostConfig| c.senses[0].idempotent_outbound = false;
+    let (runner, _) = poisoned_build();
+    let d = start_with(None, "v1", runner, T15, once);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "A lamp, please"));
+    let dir = stop(d, client);
+
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let (runner, _) = model(move |_| {
+        held.pass();
+        TurnReply::Text(format!("{}Ordered the lamp, #1.", "Well. ".repeat(200)))
+    });
+    let d = start_with(Some(dir), "v2", runner, T15 + HOUR, once);
+    let (client, rec) = connected(&d);
+    gate.wait_reached(1);
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+    (0..9).for_each(|_| gate.release());
+    assert!(d.rig.host.wait_idle(T));
+    let dir = stop(d, client);
+
+    let (runner, seen) = model(|req| {
+        if req.clean_context {
+            return TurnReply::Silent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start_with(Some(dir), "v3", runner, T15 + 2 * HOUR, once);
+    let (client, _) = connected(&d);
+    wait_for("both turns", || seen.lock().unwrap().len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    for req in seen.lock().unwrap().iter() {
+        assert!(req.text.contains("Ordered the lamp, #1."), "{}", req.text);
+    }
+    stop(d, client);
+}
+
+/// An order placed for messages of several people isn't one person's.
+#[test]
+fn a_turn_says_whether_somebody_else_wrote_a_message_it_answers_too() {
+    for (second, others) in [("juno-ext", false), ("alice-ext", true)] {
+        let (runner, seen) = poisoned_build();
+        let d = start(None, "v1", runner, T15);
+        let (client, _) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "first"));
+        send(&d, &client, &in_group("e2", second, "second"));
+        let turns = seen.lock().unwrap();
+        let said: Vec<_> = turns.iter().map(|req| req.others_asked).collect();
+        assert_eq!(said, [false, false, others, others], "{second}");
+        drop(turns);
+        stop(d, client);
+    }
+}
+
 /// The agent is asked once whether to repeat a reply that may not have arrived. Resting means it
 /// judged the reply did, so no later build asks again.
 #[test]

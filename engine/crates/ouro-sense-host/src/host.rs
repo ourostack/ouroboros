@@ -2910,6 +2910,7 @@ impl Host {
             stalled: false,
             preface: None,
             owed: Vec::new(),
+            others_asked: false,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -3017,7 +3018,7 @@ impl Host {
                 return true;
             }
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
-            ctx.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
+            ctx.owes(&owed);
             let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
@@ -3190,7 +3191,7 @@ impl Host {
         text.insert_str(0, &self.take_notes(&ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
-            ctx.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
+            ctx.owes(&owed);
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
@@ -3246,6 +3247,7 @@ impl Host {
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
             answers,
+            others_asked: ctx.others_asked,
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
@@ -3785,7 +3787,7 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        ctx.owed = earlier.iter().map(|m| m.inbound_key.clone()).collect();
+        ctx.owes(&earlier);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,
@@ -7665,6 +7667,17 @@ struct Ctx<'a> {
     preface: Option<String>,
     /// The chat's owed messages it was asked to answer too, by key.
     owed: Vec<String>,
+    /// Somebody else wrote one of those.
+    others_asked: bool,
+}
+
+impl Ctx<'_> {
+    fn owes(&mut self, owed: &[owed::OwedMessage]) {
+        let sender = &self.job.params.sender_external_id;
+        let another = |m: &owed::OwedMessage| m.payload["params"]["sender_external_id"] != **sender;
+        self.others_asked = owed.iter().any(another);
+        self.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
+    }
 }
 
 #[derive(Default)]

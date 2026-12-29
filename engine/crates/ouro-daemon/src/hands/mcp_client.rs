@@ -3374,11 +3374,14 @@ impl McpClientTools {
                 (false, false) => self.unanswered.settle(&kept, message.as_ref()),
             }
         }
-        let same = same.filter(|same| !same.withheld);
         if let Some(same) = same.filter(|_| !unknown && !out.is_error) {
-            let number = self.redactor.redact(&same.number);
+            let number = if same.withheld {
+                String::new()
+            } else {
+                format!(", `{}`", self.redactor.redact(&same.number))
+            };
             out.content.push_str(&format!(
-                "\n\n[This went out under the same number as the call of {} that hadn't answered, `{number}`. If the service keeps these numbers, this may be that first one and not a new one. The next call gets a new number.]",
+                "\n\n[This went out under the same number as the call of {} that hadn't answered{number}. If the service keeps these numbers, this may be that first one and not a new one. The next call gets a new number.]",
                 when(same.first_sent_ms)
             ));
         }
@@ -3467,6 +3470,9 @@ impl McpClientTools {
         }
         let number = match (&earlier.same, &contract.number_field) {
             (None, _) => "it goes out as a new one".to_string(),
+            (Some(same), Some(field)) if same.withheld && earlier.anew => format!(
+                "with that `{field}` it goes out as a new one. With `{field}` left out it goes out under the first one's number, so a service that keeps these numbers won't do it twice"
+            ),
             (Some(same), Some(_)) if same.withheld => {
                 "it goes out under the same number, so a service that keeps these numbers won't do it twice".to_string()
             }

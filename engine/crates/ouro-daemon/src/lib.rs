@@ -409,6 +409,9 @@ pub struct TurnRequest {
     /// `answers`.
     #[serde(default, rename = "answers_all", skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<String>,
+    /// Somebody other than its sender wrote one of those.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub others_asked: bool,
     /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
     /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
     /// read, and never one that needs an approval.
@@ -445,6 +448,7 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             answers: Vec::new(),
+            others_asked: false,
             beside: None,
             beside_in: None,
         }
@@ -6995,13 +6999,13 @@ impl Daemon {
             && (req.clean_context
                 || !also.is_empty()
                 || req.inbound_key.as_deref() != Some(answers));
-        // Who asked matters only in a group. A turn on several messages there, or on one from
-        // somebody unknown, is nobody's in particular, so its orders are like no one else's.
-        let asker = req.group.as_ref().map(|_| match &req.friend_id {
-            Some(friend) if also.is_empty() => friend.clone(),
-            _ => hands::unanswered::fresh_key(),
-        });
-        let answering = answering.along_with(also).sent_by(asker).owing(owes);
+        // Who asked matters only in a group.
+        let asker = (req.group.as_ref()).map(|_| req.friend_id.clone().unwrap_or_default());
+        let answering = answering
+            .along_with(also)
+            .sent_by(asker)
+            .shared_with(req.others_asked)
+            .owing(owes);
         cfg.message = Some(Arc::new(match &req.beside_in {
             Some(chat) => answering.beside(chat.clone()),
             None => answering,

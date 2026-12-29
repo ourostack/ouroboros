@@ -542,7 +542,7 @@ fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
 }
 
 #[test]
-fn a_side_turn_says_which_thread_its_message_came_in() {
+fn a_side_turn_says_which_session_its_message_belongs_to() {
     let gate = Arc::new(Gate::default());
     let busy = gate.clone();
     let runner = FnRunner::new(move |req, _| {
@@ -555,15 +555,19 @@ fn a_side_turn_says_which_thread_its_message_came_in() {
     let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
     let (client, _rec) = connect(&rig.host, "chat", "tok-chat", typing());
     assert!(client.wait_connected(T));
+    // The busy turn is in a thread, and the message that waits isn't.
     let mut said = inbound("chat-dm", "c1", "alice-ext", "k1", "make the album");
     said.thread_id = Some("7".into());
     client.send_inbound(&said).unwrap();
     gate.wait_reached(1);
+    let said = inbound("chat-dm", "c1", "alice-ext", "k2", "what time's the van?");
+    client.send_inbound(&said).unwrap();
     clock.advance(46 * SEC);
     wait_for("a side turn", || !runner.beside.lock().unwrap().is_empty());
-    let thread = SIDE.replace("#side", "#7");
-    assert_eq!(runner.beside.lock().unwrap()[0].session, thread);
-    gate.release();
+    let beside = runner.beside.lock().unwrap()[0].clone();
+    assert_eq!(beside.chat, "chat-dm:c1#7");
+    assert_eq!(beside.session, "chat-dm:c1");
+    (0..9).for_each(|_| gate.release());
     assert!(rig.host.wait_idle(T));
     client.shutdown();
 }

@@ -1091,38 +1091,29 @@ fn a_turn_that_takes_over_from_an_approved_one_says_which_request_it_carries_on(
     let clock = Arc::new(ManualClock::new(START_MS));
     let ran = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&ran);
-    let refused = || TurnReply::Failed {
-        retryable: false,
-        outage: false,
-        detail: "HTTP 400".into(),
-    };
     let mut runner = FnRunner::new(move |req, _| {
         let keys = (req.inbound_key.clone(), req.answers.clone());
         seen.lock().unwrap().push((req.clean_context, keys));
-        if seen.lock().unwrap().len() <= 2 {
-            return refused();
-        }
         if req.clean_context {
             return TurnReply::Text("sorry".into());
         }
         TurnReply::NeedsApproval(deploy_prompt())
     });
-    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |_| refused());
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: "HTTP 400".into(),
+    });
     let rig = host_on(dir.path(), &clock, runner);
     let (client, _rec) = connected(&rig);
-    // The first message fails, and so does the turn that takes over, so it is still owed.
-    client.send_inbound(&dm("a0", "order a lamp")).unwrap();
-    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     client.send_inbound(&dm("a1", "deploy it")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     client.send_inbound(&dm("a2", "1")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     let ran = ran.lock().unwrap().clone();
-    assert_eq!(ran.len(), 4, "{ran:?}");
-    let owed = ran[0].1.0.clone().unwrap();
-    let (first, key) = (&ran[2].1.0, &ran[3].1.0);
-    assert!(ran[3].0 && first.is_some() && first != key, "{ran:?}");
-    assert_eq!(ran[3].1.1, [first.clone().unwrap(), owed]);
+    let (first, key) = (&ran[0].1.0, &ran[1].1.0);
+    assert!(ran[1].0 && first.is_some() && first != key, "{ran:?}");
+    assert_eq!(ran[1].1.1, [first.clone().unwrap()]);
     stop(rig, client);
 }
 

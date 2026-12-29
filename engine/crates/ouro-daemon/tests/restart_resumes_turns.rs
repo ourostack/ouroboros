@@ -1523,6 +1523,7 @@ fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
             }),
             clean_context: true,
             answers: Vec::new(),
+            others_asked: false,
             inbound_key: Some(format!("side:{CHAT}")),
         };
         let beside = Beside {

@@ -852,6 +852,7 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
                 reply_to: None,
                 clean_context: false,
                 answers: Vec::new(),
+                others_asked: false,
                 inbound_key: None,
             },
             &mut |_| {},

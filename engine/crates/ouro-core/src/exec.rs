@@ -247,9 +247,12 @@ pub struct Answers {
     /// For a turn beside a busy one: the session its messages belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<String>,
-    /// Who in a group asked.
+    /// Who in a group wrote the message it answers first, empty when that isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asker: Option<String>,
+    /// Somebody else wrote one of the others.
+    #[serde(default)]
+    shared: bool,
     /// One of its messages stays unanswered, for another turn, unless this one replies.
     #[serde(default)]
     owes: bool,
@@ -264,6 +267,7 @@ impl Answering {
             afresh: None,
             chat: None,
             asker: None,
+            shared: false,
             owes: false,
         })
     }
@@ -276,6 +280,7 @@ impl Answering {
             afresh: Some(id),
             chat: None,
             asker: None,
+            shared: false,
             owes: false,
         })
     }
@@ -296,6 +301,12 @@ impl Answering {
     /// `asker` sent the message it answers.
     pub fn sent_by(mut self, asker: Option<String>) -> Self {
         self.who.asker = asker;
+        self
+    }
+
+    /// Whether `others` wrote some of the messages it answers.
+    pub fn shared_with(mut self, others: bool) -> Self {
+        self.who.shared = others;
         self
     }
 
@@ -335,6 +346,12 @@ impl Answering {
         self.who.asker.as_deref()
     }
 
+    /// Who asked for what it does: empty when that can be any of several people.
+    pub fn asked_by(&self) -> Option<&str> {
+        self.asker()
+            .map(|one| if self.who.shared { "" } else { one })
+    }
+
     pub fn owes(&self) -> bool {
         self.who.owes
     }
@@ -356,12 +373,17 @@ impl Answering {
 
     /// The turn is saved and waits for an approval, after which it goes on from what it saved.
     pub fn pause(&self) {
-        self.ending.saved.store(PAUSED, Ordering::SeqCst);
+        self.ending.end(PAUSED);
     }
 
     /// The turn completed and is saved, so no other turn will answer the message.
     pub fn finish(&self) {
-        self.ending.saved.store(COMPLETED, Ordering::SeqCst);
+        self.ending.end(COMPLETED);
+    }
+
+    /// Another attempt has taken the turn's place, though this one may never end.
+    fn leave(&self) {
+        self.ending.end(LEFT);
     }
 
     /// A sub-agent starts in `session`, and may go on after the turn has ended.
@@ -391,6 +413,7 @@ impl Answering {
 
 const PAUSED: u8 = 1;
 const COMPLETED: u8 = 2;
+const LEFT: u8 = 3;
 
 /// How a turn ended: neither until it does, nor when it failed or was cut off.
 #[derive(Debug, Clone, Default)]
@@ -403,6 +426,17 @@ pub struct Ending {
 }
 
 impl Ending {
+    /// One that was left behind saves nothing any more, whatever it says of itself.
+    fn end(&self, how: u8) {
+        let was = |was| (was != LEFT).then_some(how);
+        let _ = (self.saved).fetch_update(Ordering::SeqCst, Ordering::SeqCst, was);
+    }
+
+    /// Nothing the turn was told since its last saved step reaches the attempt in its place.
+    pub fn left(&self) -> bool {
+        self.saved.load(Ordering::SeqCst) == LEFT
+    }
+
     fn running(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -630,6 +664,9 @@ impl CancelToken {
     pub fn abandon(&self) {
         self.0.root().abandoned.store(true, Ordering::SeqCst);
         self.0.root().cancelled.store(true, Ordering::SeqCst);
+        if let Some(message) = self.message() {
+            message.leave();
+        }
     }
 
     pub fn is_abandoned(&self) -> bool {
