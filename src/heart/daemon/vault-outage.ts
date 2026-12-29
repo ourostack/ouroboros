@@ -74,7 +74,7 @@ export async function prepareProviderRuntimeTolerantOfVaultOutage(
       message: "fresh provider readiness was unavailable before daemon startup",
       meta: { agent },
     })
-    if (result.providerFailure) report(agent, result.mayQuoteKey ? { ...result, error: result.issue?.summary } : result, deps, "provider failed its live check")
+    if (result.providerFailure) report(agent, result, deps, "provider failed its live check")
     if (result.issue) {
       const { summary, detail, actions } = result.issue
       return { summary, actions, ...(result.providerFailure && !result.mayQuoteKey && detail ? { reason: detail } : {}) }
@@ -89,7 +89,7 @@ export async function prepareProviderRuntimeTolerantOfVaultOutage(
 
 /** File what a failed check found. A rejection (not just silence) needs a human; it stays degraded and visible while the retries go on. */
 function report(agent: string, result: ConfigCheckResult, deps: VaultOutageDeps, firstReason = "vault unreachable"): void {
-  const reason = result.error ?? firstReason
+  const reason = (result.mayQuoteKey ? result.issue?.summary : result.error) ?? firstReason
   if (result.backup) deps.onBackup(agent, reason, result.fix, result.backup)
   else if (result.providerFailure) deps.onProviderFailed(agent, reason, result.fix)
   else deps.onDegraded(agent, reason)

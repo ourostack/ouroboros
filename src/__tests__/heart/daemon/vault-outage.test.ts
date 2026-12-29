@@ -55,6 +55,13 @@ async function boot(agents: string[], deps: ReturnType<typeof harness>["deps"]) 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
 describe("daemon startup during a vault outage", () => {
+  it("leaves a refused key's words out of what an agent on its backup reports", async () => {
+    const backup = { provider: "minimax", model: "MiniMax-M3" } as never
+    const { deps, onBackup } = harness(async () => ({ ...rejected, error: "Incorrect API key provided: sk-abc", fix: "sign in again", providerFailure: true, mayQuoteKey: true, backup }))
+    await boot(["slugger"], deps)
+    expect(onBackup).toHaveBeenCalledWith("slugger", rejected.issue!.summary, "sign in again", backup)
+  })
+
   it("starts a running, degraded daemon instead of exiting when the vault is unreachable", async () => {
     const { deps, onDegraded, timers } = harness(async () => unreachable)
     const { started, startDaemon, exit } = await boot(["slugger"], deps)
