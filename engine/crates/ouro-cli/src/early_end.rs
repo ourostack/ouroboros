@@ -11,9 +11,13 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 /// How long a start must look over before `up` calls it ended without a reason: the daemon lets
-/// go of its startup lock just before it writes one. 1 second: chosen by the up-says-why lane on
-/// 2026-12-28 (ourostack/ouroboros#4687), a guess well above the milliseconds that write takes.
-const SETTLES: Duration = Duration::from_secs(1);
+/// go of its startup lock just before it writes one. 3 seconds: chosen by the up-says-why lane on
+/// 2026-12-28 (ourostack/ouroboros#4687), a guess well above the milliseconds that write takes,
+/// for a computer too busy to get to it at once.
+const SETTLES: Duration = Duration::from_secs(3);
+
+/// How the problem starts of a daemon that couldn't take the startup lock.
+pub(crate) const NO_LOCK: &str = "cannot take the daemon startup lock";
 
 #[derive(Serialize, Deserialize)]
 struct Left {
@@ -31,9 +35,9 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// Leaves this daemon's reason, unless another daemon is starting: that one's start is what
-/// counts, and this one only lost to it.
+/// counts, and this one only lost to it. The winner's lock can't be read yet just after it is taken.
 pub(crate) fn leave(root: &Path, error: &AxErrorShape) {
-    if Startup::in_progress(root) {
+    if error.problem.starts_with(NO_LOCK) || Startup::in_progress(root) {
         return;
     }
     let left = Left {
@@ -56,10 +60,10 @@ pub(crate) fn clear(root: &Path) {
     let _ = std::fs::remove_file(path(root));
 }
 
-/// The reason a daemon left at or after `since_ms`.
-fn left(root: &Path, since_ms: u64) -> Option<AxErrorShape> {
+/// The reason a daemon left at or after `since_ms`: the daemon `pid`, where that is known.
+fn left(root: &Path, since_ms: u64, pid: Option<u32>) -> Option<AxErrorShape> {
     let left: Left = serde_json::from_slice(&std::fs::read(path(root)).ok()?).ok()?;
-    (left.at_ms >= since_ms).then_some(left.error)
+    (left.at_ms >= since_ms && pid.is_none_or(|pid| pid == left.pid)).then_some(left.error)
 }
 
 /// Watches a daemon that was just started for an end before it answers.
@@ -91,7 +95,13 @@ impl<'a> Watch<'a> {
 
     /// How the start ended; `None` while a daemon is starting or runs, however slowly.
     pub(crate) fn ended(&mut self) -> Option<Ended> {
+        let pid = self.child.as_ref().map(Child::id);
         if Startup::in_progress(self.root) {
+            // launchd or systemd is at it again: the start seen before this one ended.
+            if self.child.is_none() && self.over_since.is_some() {
+                let because = left(self.root, self.since_ms, pid);
+                return Some(because.map_or(Ended::Unexplained(None), Ended::Because));
+            }
             self.seen_starting = true;
             self.over_since = None;
             return None;
@@ -100,8 +110,9 @@ impl<'a> Watch<'a> {
             .child
             .as_mut()
             .and_then(|c| c.try_wait().ok().flatten());
-        let because = left(self.root, self.since_ms);
-        if because.is_none() && exit.is_none() && !self.seen_starting {
+        let because = left(self.root, self.since_ms, pid);
+        let may_be_over = exit.is_some() || (self.child.is_none() && self.seen_starting);
+        if because.is_none() && !may_be_over {
             return None;
         }
         if !matches!(
@@ -151,7 +162,7 @@ mod tests {
         let dir = bundle();
         leave(dir.path(), &reason());
         let starting = Startup::begin(dir.path()).unwrap();
-        let mut watch = Watch::new(dir.path(), 0, Some(exited()));
+        let mut watch = Watch::new(dir.path(), 0, None);
         assert!(watch.ended().is_none());
         std::thread::sleep(SETTLES + Duration::from_millis(200));
         assert!(watch.ended().is_none(), "slow is not ended");
@@ -162,9 +173,35 @@ mod tests {
     #[test]
     fn a_daemon_that_lost_to_another_start_leaves_no_reason() {
         let dir = bundle();
-        let _starting = Startup::begin(dir.path()).unwrap();
+        let starting = Startup::begin(dir.path()).unwrap();
         leave(dir.path(), &reason());
-        assert!(left(dir.path(), 0).is_none());
+        assert!(left(dir.path(), 0, None).is_none());
+        drop(starting);
+        let mut lost = reason();
+        lost.problem = format!("{NO_LOCK}: held");
+        leave(dir.path(), &lost);
+        assert!(left(dir.path(), 0, None).is_none());
+    }
+
+    #[test]
+    fn another_starts_reason_is_not_this_ones() {
+        let dir = bundle();
+        leave(dir.path(), &reason());
+        let mut own = Watch::new(dir.path(), 0, Some(exited()));
+        assert!(own.ended().is_none(), "another daemon left that");
+        assert!(left(dir.path(), 0, Some(std::process::id())).is_some());
+    }
+
+    #[test]
+    fn a_service_that_keeps_ending_and_starting_is_reported() {
+        let dir = bundle();
+        let first = Startup::begin(dir.path()).unwrap();
+        let mut watch = Watch::new(dir.path(), 0, None);
+        assert!(watch.ended().is_none());
+        drop(first);
+        assert!(watch.ended().is_none());
+        let _again = Startup::begin(dir.path()).unwrap();
+        assert!(matches!(watch.ended(), Some(Ended::Unexplained(None))));
     }
 
     #[test]

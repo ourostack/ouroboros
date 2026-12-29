@@ -2446,7 +2446,6 @@ fn socket_path_refusal(p: &Parsed, root: &Path) -> Option<Box<OutcomeBuilder>> {
 }
 
 fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
-    let asked_ms = early_end::now_ms();
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
     let explicit_model =
@@ -2577,7 +2576,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 return refused(Box::new(failure(
                     "up",
                     "control_api_error",
-                    format!("cannot take the daemon startup lock: {e}"),
+                    format!("{}: {e}", early_end::NO_LOCK),
                     format!("check `{TOOL_NAME} status` and that state/ is writable"),
                 )));
             }
@@ -2818,6 +2817,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             };
         }
     };
+    let asked_ms = early_end::now_ms();
     // A LaunchAgent has its own arguments, so launchd starts only a daemon nothing else is asked of.
     let by_launchd = if custom || systemd_unit.is_some() {
         Ok(None)
@@ -2931,7 +2931,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         if let Some(ended) = watch.ended() {
             let again = match (&launch_agent, &systemd_unit) {
                 (Some(label), _) => format!("; launchd starts it again, as {label}"),
-                (_, Some(unit)) => format!("; systemd starts it again, as {unit}"),
+                (_, Some(unit)) => {
+                    format!("; systemd runs it, as {unit}, and may stop trying if it keeps failing")
+                }
                 _ => String::new(),
             };
             let error = match ended {
@@ -4879,6 +4881,13 @@ fn execute(
                     "point --bundle at a .ouro directory containing agent.json, e.g. `{TOOL_NAME} status --bundle ~/AgentBundles/me.ouro`"
                 ),
             );
+            if p.command == "up"
+                && has(p, "foreground")
+                && !has(p, "check")
+                && let Some(error) = &o.error
+            {
+                early_end::leave(&bundle_dir, error);
+            }
             let text = o
                 .error
                 .as_ref()
