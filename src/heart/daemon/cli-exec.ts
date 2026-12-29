@@ -7270,6 +7270,13 @@ async function executeProviderCheck(
     // A script reads the exit code, not the sentence.
     if (!pingResult.ok) deps.setExitCode?.(1)
     const attempts = pingAttemptCount(pingResult)
+    const backup = !pingResult.ok && config.providerFallback?.length
+      ? await (await import("./agent-config-check")).findProviderLaneBackup(
+        command.agent, config, command.lane, pingResult,
+        (provider, record, options) => pingProvider(provider, credentialPingConfig(record), options),
+        { attemptPolicy: { baseDelayMs: 0 }, sleep: deps.sleep },
+      )
+      : undefined
     recordProviderLaneReadiness({
       agentRoot,
       agentName: command.agent,
@@ -7281,6 +7288,7 @@ async function executeProviderCheck(
       checkedAt: new Date().toISOString(),
       ...(pingResult.ok ? {} : { error: pingResult.message }),
       ...(attempts === undefined ? {} : { attempts }),
+      ...(backup ? { backup } : {}),
     })
     const message = `${command.agent} ${command.lane} ${binding.provider} / ${binding.model}: ${status}`
     emitNervesEvent({

@@ -15,9 +15,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npx vitest run src/__tests__/heart/core-provider-fallback.test.ts src/__tests__/heart/daemon/provider-cli-commands.test.ts
+      - run: npx tsc
+      - run: npm run check:cards && npm run release:preflight
+      - run: npx vitest run src/__tests__/heart/core-provider-fallback.test.ts src/__tests__/heart/daemon/provider-cli-commands.test.ts src/__tests__/heart/daemon/agent-config-check.test.ts
+      - run: npx vitest run --config vitest.integration.config.ts src/__tests__/integration/provider-status.test.ts

@@ -20,6 +20,8 @@ export interface HermeticRuntimeHarness {
   fakeBinDir: string
   socketPath: string
   providerBaseUrl: string
+  setProviderMode: (mode: HermeticProviderMode) => void
+  setBackupMode: (mode: HermeticProviderMode) => void
   runCli: (args: string[]) => Promise<CliRunResult>
   cleanup: () => Promise<void>
 }
@@ -296,9 +298,11 @@ process.exit(1)
 /** What the pretend model does next in a streamed turn, given the conversation so far. */
 export type HermeticReply = (messages: Array<Record<string, any>>) => { text?: string; calls?: Array<{ name: string; args: Record<string, unknown> }> }
 
-async function startFakeProviderServer(mode: HermeticProviderMode, reply?: HermeticReply): Promise<{ server: http.Server; baseUrl: string }> {
+async function startFakeProviderServer(mode: HermeticProviderMode, reply?: HermeticReply) {
+  let backupMode: HermeticProviderMode = "ok"
   const server = http.createServer((req, res) => {
-    if (req.method !== "POST" || req.url !== "/chat/completions") {
+    const backup = req.url === "/backup/chat/completions"
+    if (req.method !== "POST" || (!backup && req.url !== "/chat/completions")) {
       res.writeHead(404, { "content-type": "application/json" })
       res.end(JSON.stringify({ error: { message: "not found" } }))
       return
@@ -319,8 +323,8 @@ async function startFakeProviderServer(mode: HermeticProviderMode, reply?: Herme
         return
       }
 
-      if (mode === "fail-live-check") {
-        res.writeHead(401, { "content-type": "application/json" })
+      if ((backup ? backupMode : mode) === "fail-live-check") {
+        res.writeHead(401, { "content-type": "application/json", "retry-after": "1" })
         res.end(JSON.stringify({ error: { message: "integration test rejected this credential" } }))
         return
       }
@@ -368,6 +372,8 @@ async function startFakeProviderServer(mode: HermeticProviderMode, reply?: Herme
   return {
     server,
     baseUrl: `http://127.0.0.1:${address.port}`,
+    setProviderMode: (next: HermeticProviderMode) => { mode = next },
+    setBackupMode: (next: HermeticProviderMode) => { backupMode = next },
   }
 }
 
@@ -432,7 +438,7 @@ function runSpawnedProcess(command: string, args: string[], options: { env: Node
 }
 
 export async function createHermeticRuntimeHarness(
-  options: { providerMode?: HermeticProviderMode; reply?: HermeticReply } = {},
+  options: { providerMode?: HermeticProviderMode; reply?: HermeticReply; backup?: boolean } = {},
 ): Promise<HermeticRuntimeHarness> {
   ensureBuildExists()
   const providerMode = options.providerMode ?? "ok"
@@ -456,6 +462,12 @@ export async function createHermeticRuntimeHarness(
 
   const providerServer = await startFakeProviderServer(providerMode, options.reply)
   const updatedAt = new Date().toISOString()
+  if (options.backup) {
+    const configPath = path.join(agentRoot, "agent.json")
+    const config = createAgentJson()
+    config.providerFallback = [{ provider: "openai-compatible", model: "synthetic-backup" }]
+    fs.writeFileSync(configPath, JSON.stringify(config))
+  }
 
   const unlockKey = `ouro.vault:${VAULT_SERVER_URL}:${VAULT_EMAIL}`
   fs.writeFileSync(unlockStatePath, JSON.stringify({ [unlockKey]: VAULT_UNLOCK_SECRET }, null, 2) + "\n", "utf8")
@@ -479,6 +491,24 @@ export async function createHermeticRuntimeHarness(
       revisionDate: updatedAt,
     }],
   }
+  if (options.backup) {
+    bwState.items.push({
+      id: "provider-backup",
+      name: "providers/openai-compatible",
+      login: {
+        username: "openai-compatible",
+        password: JSON.stringify({
+          schemaVersion: 1, kind: "provider-credential", provider: "openai-compatible", updatedAt,
+          credentials: { apiKey: "synthetic-backup-key" },
+          config: { baseUrl: `${providerServer.baseUrl}/backup` },
+          provenance: { source: "manual", updatedAt },
+        }),
+        uris: [{ uri: "https://providers/openai-compatible" }],
+      },
+      notes: "Synthetic backup credentials.",
+      revisionDate: updatedAt,
+    })
+  }
   fs.writeFileSync(bwStatePath, JSON.stringify(bwState, null, 2) + "\n", "utf8")
   writeFakeBw(fakeBinDir, bwStatePath)
 
@@ -499,6 +529,8 @@ export async function createHermeticRuntimeHarness(
     fakeBinDir,
     socketPath,
     providerBaseUrl: providerServer.baseUrl,
+    setProviderMode: providerServer.setProviderMode,
+    setBackupMode: providerServer.setBackupMode,
     runCli: async (args: string[]) => {
       return runSpawnedProcess(
         process.execPath,

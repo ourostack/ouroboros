@@ -1,0 +1,1 @@
+Provider status now keeps a verified answering backup after an explicit lane check, and refreshes from actual provider calls when a running agent's main provider fails or recovers. Failed or unavailable backups are no longer reported as answering; each lane keeps its own failure reason without exposing its credentials.
