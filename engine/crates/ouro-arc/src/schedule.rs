@@ -2221,7 +2221,7 @@ mod tests {
     #[test]
     fn a_wake_for_failed_messages_stays_with_the_machine_they_came_in_on() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ArcStore::open(dir.path().join("arc.db")).unwrap();
+        let store = ArcStore::open(&dir.path().join("arc.db")).unwrap();
         store.set_machine("kitchen").unwrap();
         for id in [format!("{UNANSWERED_WAKE}1"), "wake-1".into()] {
             let task = store.wake_task(id, "Wake".into(), "Look.".into(), "family", 1_000);
