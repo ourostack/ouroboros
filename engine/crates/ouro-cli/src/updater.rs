@@ -1619,7 +1619,12 @@ pub(crate) fn run_update_for_candidate(
     transport: &dyn ReleaseTransport,
     candidate: Option<(&str, Option<&str>)>,
 ) -> Result<UpdateResult, String> {
-    run_update_beside(opts, transport, default_install_dir().ok().as_deref(), candidate)
+    run_update_beside(
+        opts,
+        transport,
+        default_install_dir().ok().as_deref(),
+        candidate,
+    )
 }
 
 /// [`run_update`], with the folder the running program is in and the only release it may install, if that is settled.
@@ -1627,7 +1632,7 @@ fn run_update_beside(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
     beside: Option<&Path>,
-    candidate: Option<&str>,
+    candidate: Option<(&str, Option<&str>)>,
 ) -> Result<UpdateResult, String> {
     validate_repo(&opts.repo)?;
     if let Some(tag) = &opts.requested_version {
@@ -1983,6 +1988,9 @@ mod tests {
         opts.check_only = true;
         assert!(run(&opts).is_err());
         opts.check_only = false;
+        // Nor does an update that may only install the release it named.
+        let named = Some(("v2-alpha.7", None));
+        assert!(run_update_beside(&opts, &refusing, Some(&unpacked), named).is_err());
 
         // Nor does a folder with a program missing or from another release.
         let mail = file("sense-mail");
