@@ -354,7 +354,7 @@ fn cancel_with_reply(reply: &str, early: bool, exit: i32) -> Value {
             v["error"]["fix"],
             format!(
                 "run `ouro-v2 doctor --bundle {} --json`",
-                ouro_core::ouro_cli::path_word(root)
+                ouro_core::ouro_cli::path_word(&root)
             ),
             "{v}"
         );
