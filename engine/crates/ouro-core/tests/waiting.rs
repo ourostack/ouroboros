@@ -489,7 +489,16 @@ impl Look {
             their_words: Some(&theirs),
             ..TurnObserver::default()
         };
-        let opening = Message::user_text(if history.is_empty() { "go" } else { GO_ON });
+        // A pickup opens with the evidence the daemon puts before its prompt.
+        let opening = if history.is_empty() {
+            Message::user_text("go")
+        } else {
+            let evidence = "<turn_context>\ntime_utc: noon\n</turn_context>";
+            Message::user(vec![
+                ContentBlock::text(evidence),
+                ContentBlock::text(GO_ON),
+            ])
+        };
         let out = run_turn_observed(&deps, &cfg, &mut history, opening, observer).unwrap();
         let TurnOutcome::Completed { text, .. } = out else {
             panic!("{out:?}");

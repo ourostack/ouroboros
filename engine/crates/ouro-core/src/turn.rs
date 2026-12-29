@@ -6548,11 +6548,12 @@ fn forget_quiet_look(history: &mut Vec<Message>, reply: &str) -> bool {
     let is_result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
     let is_look = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN));
     let is_line = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if crate::waiting::is_line(text));
-    // A pickup's prompt answers for nothing once the reply is out, and would read as one owed.
+    // A pickup's prompt answers for nothing once the reply is out, and would read as one owed. The
+    // host may have put the turn's evidence before it; anything after it is news, and stays.
     let only_goes_on = |m: &Message| {
         m.read_notes.is_empty()
-            && (m.content.iter())
-                .all(|b| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(GO_ON)))
+            && (m.content.iter()).all(|b| matches!(b, ContentBlock::Text { .. }))
+            && matches!(m.content.last(), Some(ContentBlock::Text { text, .. }) if text.starts_with(GO_ON))
     };
     let (before, after) = (&history[..look], &history[look + 1..]);
     let blocks = &history[look].content;
