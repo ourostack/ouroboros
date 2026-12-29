@@ -1,0 +1,133 @@
+"""#3981: a daemon killed in a turn that answered two questions and then read a third. Made-up people, a stand-in
+model and a stand-in BlueBubbles, with the published friends, which is down until the daemon is back."""
+import signal
+
+from lib import *
+
+FRIENDS = pathlib.Path.home() / "friends/node_modules/@ouro.bot/friends/dist/mcp/bin.js"
+CHAT = f"iMessage;-;{ROBIN}"
+ANSWER = "The boiler is on, and the bins went out."
+FIRST, SECOND, THIRD = "Is the boiler on?", "Did the bins go out?", "And who is feeding the cat?"
+
+
+def ask_friends(a, calls):
+    """Asks a friends of its own, over the same folder, once the daemon is gone."""
+    lines = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "trial", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}]
+    lines += [{"jsonrpc": "2.0", "id": n + 1, "method": "tools/call", "params": {"name": t, "arguments": args}}
+              for n, (t, args) in enumerate(calls)]
+    p = subprocess.Popen(["node", str(FRIENDS), "--dir", str(a.root / "friends")], env=a.env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    got = {}
+    for line in lines:
+        p.stdin.write(json.dumps(line) + "\n")
+        p.stdin.flush()
+        if "id" in line:
+            for back in p.stdout:
+                m = json.loads(back)
+                if m.get("id") == line["id"] and "method" not in m:
+                    got[m["id"]] = m
+                    break
+    p.kill()
+    return [got.get(n + 1) for n in range(len(calls))]
+
+
+def records(a):
+    found = []
+    for f in sorted((a.root / "friends/_rooms").glob("*.jsonl")):
+        for line in f.read_text().splitlines():
+            try:
+                found.append(json.loads(line.strip().strip(",")))
+            except ValueError:
+                pass
+    return found
+
+
+def trial(case, third):
+    up = pathlib.Path(tempfile.mkdtemp(prefix="friends-", dir="/tmp")) / "up"
+    a = Agent()
+    j = json.loads((a.root / "agent.json").read_text())
+    j["mcpServers"] = {"friends": {"command": "sh", "autoUpdate": False, "args": [
+        "-c", f"[ -e {up} ] || exit 1; exec node {FRIENDS} --dir {a.root}/friends"]}}
+    (a.root / "agent.json").write_text(json.dumps(j, indent=1))
+    began, second, last, stuck = (threading.Event() for _ in range(4))
+    back = {"up": False}
+    glob = lambda n: {"tool": "glob", "args": {"pattern": f"*.nothing{n}"}}
+
+    def opens(body):
+        began.set()
+        second.wait(60)
+        return glob(1)
+
+    def after_answer(body):
+        last.wait(60)
+        return glob(2)
+
+    def cut(body):
+        if back["up"]:
+            time.sleep(15)
+            return {"text": "NO_REPLY"}
+        stuck.set()
+        time.sleep(90)
+        return {"text": "NO_REPLY"}
+
+    a.model.scripts["turn"] = [
+        opens, {"tool": "send_message", "args": {"sense": "imessage", "conversation_id": CHAT, "text": ANSWER}},
+        after_answer, glob(3), cut] + [{"text": "NO_REPLY"}] * 6
+    real = a.model.reply
+
+    def quiet(body):
+        said = real(body)
+        return {"text": "NO_REPLY"} if said.get("text", "").startswith("Noted.") else said
+
+    a.model.reply = quiet
+    try:
+        a.start().start_sense()
+        log(case, "first:", a.text("m1", ROBIN, f"{FIRST} DO:turn"))
+        until("the turn", began.is_set)
+        log(case, "second:", a.text("m2", ROBIN, SECOND))
+        time.sleep(1)
+        written = time.time()
+        second.set()
+        until("the answer", lambda: any(s["text"] == ANSWER for s in a.bb.sent))
+        time.sleep(1)
+        if third:
+            log(case, "third:", a.text("m3", ROBIN, THIRD, sent_at=written))
+            time.sleep(1)
+        last.set()
+        until("the turn to be cut off in", stuck.is_set)
+        read_third = [r["step"] for r in a.model.of("turn") if THIRD in json.dumps(r["body"])]
+        time.sleep(1)
+        heard_before = [r for r in records(a) if "text" in r]
+        a.daemon.send_signal(signal.SIGKILL)
+        a.daemon.wait()
+        a.stop(a.sense)
+        back["up"] = True
+        up.write_text("")
+        again = time.time()
+        a.start().start_sense()
+        went_on = until("the turn to go on", lambda: [r for r in a.model.of("turn") if r["at"] > again], 60)
+        time.sleep(35)
+        a.stop()
+        kept = records(a)
+        rooms = {r[k] for r in kept for k in ("room",) if isinstance(r.get(k), str)}
+        rooms |= {r["id"] for r in kept if "observations" in r or r.get("kind") == "room" or "platform" in r}
+        rooms |= {CHAT}
+        seen = {}
+        for room in sorted(rooms):
+            got = ask_friends(a, [("perceive", {"room": room, "self": "twin"})])[0]
+            words = json.dumps(got, ensure_ascii=False)
+            seen[room] = words[:1500] if "wed" in words else words[:200]
+        body = json.dumps(seen, ensure_ascii=False)
+        result("3981", case, third_question_read_at_steps=read_third, friends_heard_before_the_restart=len(heard_before),
+               turn_went_on=bool(went_on), sent=[s["text"] for s in a.bb.sent],
+               friends_was_told=[r for r in kept][:12], friends_says=seen)
+    finally:
+        a.stop()
+        a.tail(12)
+
+
+if __name__ == "__main__":
+    run_all({"read-late": lambda: trial("a third question, read after the answer", True),
+             "answered": lambda: trial("both questions read before the answer (control)", False)})
