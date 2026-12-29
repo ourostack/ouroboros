@@ -1,0 +1,1 @@
+When you give your agent, or another of your agents, the login for a machine or account, your agent now takes that as your yes to use it for your work there. It reads what you actually said, then uses the login without asking you again, and never tries it anywhere else.
