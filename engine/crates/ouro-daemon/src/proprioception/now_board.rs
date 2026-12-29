@@ -497,7 +497,10 @@ impl View<'_> {
             let waking = monitor
                 .and_then(|m| m.wake.as_ref())
                 .is_some_and(|w| !w.last || monitor.is_some_and(monitors::standing));
-            if task.status == TASK_WATCHING || waking {
+            // A handed-off job waits for an answer, not on anything that looks.
+            let watching =
+                task.status == TASK_WATCHING && !crate::heart::hand_off::is_of_one(&task.id);
+            if watching || waking {
                 let obs = monitor.map_or_else(monitors::Observation::default, |m| {
                     monitors::Observation::here(self.arc, &groups, &task.id, m)
                 });

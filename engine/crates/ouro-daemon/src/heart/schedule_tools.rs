@@ -539,7 +539,8 @@ impl ScheduleTools {
                     m,
                 ));
             }
-            if status == TASK_WATCHING {
+            // A handed-off job waits for an answer, not on anything that looks.
+            if status == TASK_WATCHING && !hand_off::is_of_one(&task.id) {
                 status = observation.get_or_insert_default().status();
             }
             let machine = theirs.as_ref().map_or_else(
