@@ -2106,6 +2106,8 @@ pub(crate) mod tests {
             repo: DEFAULT_REPO.into(),
             requested_version: None,
             check_only: false,
+            older: false,
+            failed: Vec::new(),
             install_dir: Some(bin.clone()),
             target,
         };
@@ -2408,7 +2410,8 @@ pub(crate) mod tests {
     #[test]
     fn a_limit_that_runs_out_between_requests_is_not_called_a_missing_release() {
         let transport = RunsOut(std::cell::Cell::new(0));
-        let problem = latest_release(&transport, DEFAULT_REPO).unwrap_err();
+        let problem =
+            latest_release(&transport, DEFAULT_REPO, NOT_INSTALLED, false, &[]).unwrap_err();
         assert!(problem.starts_with(RATE_LIMITED), "{problem}");
         assert_eq!(transport.0.get(), 2, "it asks no more once refused");
     }
