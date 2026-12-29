@@ -1739,40 +1739,108 @@ fn crash_after_checkpoint_consumed(how: Approve) {
 
 #[test]
 fn a_refusal_survives_retirement_before_the_host_records_resume() {
-    check_retired_refusal(None);
+    check_retired_refusal(None, 3);
 }
 
 #[test]
 fn a_retired_refusal_that_cannot_be_read_is_looked_at_again() {
-    check_retired_refusal(Some("retired_refusal"));
+    for attempts in [3, 2] {
+        check_retired_refusal(Some("retired_refusal"), attempts);
+    }
 }
 
 #[test]
 fn a_retired_refusal_that_cannot_be_saved_is_looked_at_again() {
-    check_retired_refusal(Some("refusal_not_recorded"));
+    for attempts in [3, 2] {
+        check_retired_refusal(Some("refusal_not_recorded"), attempts);
+    }
 }
 
-/// `fails` names what the store can't do the first time the restarted host needs it.
-fn check_retired_refusal(fails: Option<&str>) {
-    let dir = tempfile::tempdir().unwrap();
-    let sessions = dir.path().join("sessions");
-    let clock = Arc::new(ManualClock::new(START_MS));
-    let tool = Arc::new(DeployTool::default());
-    let runner = |crash| {
-        DiskCoreRunner::new(
-            ArcStore::open_bundle(dir.path()).unwrap(),
-            sessions.clone(),
-            tool.clone(),
-            clock.clone(),
-            crash,
+/// Each read a replay makes before it gets to the refusal.
+#[test]
+fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
+    let facts = ["turn", "refusal_stop", "resumed", "resuming", "interrupted"];
+    for (fact, attempts) in facts.map(|fact| (fact, 3)).into_iter().chain([
+        ("resumed", 2),
+        ("resuming", 2),
+        ("interrupted", 2),
+    ]) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        refused_then_crashed(dir.path(), &clock, &tool);
+        let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+        let host = host_on_with_attempts(dir.path(), &clock, after.clone(), attempts);
+        let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        let key = format!("decisions:{fact}:{}", turn_key("m2"));
+        let saved = host.store.side_effect_payload(&key).unwrap();
+        // An approval without its fields, or not JSON at all.
+        let broken = if fact == "turn" {
+            r#"{"kind":"approval"}"#
+        } else {
+            "?"
+        };
+        db.execute(
+            "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
+             ON CONFLICT(idempotency_key) DO UPDATE SET payload = ?2",
+            [&*key, broken],
         )
-    };
-    let before = runner(ResumeCrash::AfterCheckpointConsumed);
+        .unwrap();
+        let (client, rec) = connected(&host);
+        wait_for("the store to fail", || {
+            !host_events(&host, "decision_store_failed").is_empty()
+        });
+        assert!(host.host.wait_idle(T), "{fact}");
+        assert!(rec.texts().is_empty(), "{fact}: {:?}", rec.texts());
+        match saved {
+            Some(saved) => db.execute(
+                "UPDATE side_effect_payloads SET payload = ?2 WHERE idempotency_key = ?1",
+                [&*key, &*saved.to_string()],
+            ),
+            None => db.execute(
+                "DELETE FROM side_effect_payloads WHERE idempotency_key = ?1",
+                [&*key],
+            ),
+        }
+        .unwrap();
+        // The sense stays connected, so only a booked replay looks again.
+        clock.advance(3_600_000);
+        assert_eq!(host.host.poll_outage_replays(), 1, "{fact} {attempts}");
+        assert!(host.host.wait_idle(T), "{fact}");
+        assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{fact}");
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+        assert_eq!(after.resumes(), 0, "{fact}");
+        assert!(after.model.inner.asked.lock().unwrap().is_empty());
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{fact}");
+        assert_eq!(host.store.list_scheduled_tasks().unwrap().len(), 1);
+        stop(host, client);
+    }
+}
+
+fn disk_runner(
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    tool: &Arc<DeployTool>,
+    crash: ResumeCrash,
+) -> Arc<DiskCoreRunner> {
+    DiskCoreRunner::new(
+        ArcStore::open_bundle(dir).unwrap(),
+        dir.join("sessions"),
+        tool.clone(),
+        clock.clone(),
+        crash,
+    )
+}
+
+/// A host whose model refuses after the step `m2` approved, and that dies before it can say so.
+/// Returns the approval's ID.
+fn refused_then_crashed(dir: &Path, clock: &Arc<ManualClock>, tool: &Arc<DeployTool>) -> String {
+    let before = disk_runner(dir, clock, tool, ResumeCrash::AfterCheckpointConsumed);
     before
         .model
         .refuse_on_post_tool
         .store(true, Ordering::SeqCst);
-    let first = host_on(dir.path(), &clock, before.clone());
+    let first = host_on(dir, clock, before.clone());
     let (client, rec) = connected(&first);
     first
         .store
@@ -1826,9 +1894,18 @@ fn check_retired_refusal(fails: Option<&str>) {
     assert_eq!(rec.texts().len(), 1);
     stop(first, client);
     drop(before);
+    id
+}
 
-    let after = runner(ResumeCrash::None);
-    let second = host_on(dir.path(), &clock, after.clone());
+/// `fails` names what the store can't do the first time the restarted host needs it. The host
+/// gives a turn up after `attempts`; the first was the one that crashed.
+fn check_retired_refusal(fails: Option<&str>, attempts: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let id = refused_then_crashed(dir.path(), &clock, &tool);
+    let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+    let second = host_on_with_attempts(dir.path(), &clock, after.clone(), attempts);
     let refusal = format!("approval_refusal:{id}");
     let db = rusqlite::Connection::open(second.store.path()).unwrap();
     let write = |payload: &str| {
@@ -1858,6 +1935,8 @@ fn check_retired_refusal(fails: Option<&str>) {
         assert!(second.host.wait_idle(T));
         assert_eq!(turn(&second, "m2"), (TurnStatus::Running, 2));
         assert!(rec.texts().is_empty());
+        // Nobody reads what was refused while it waits.
+        assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
         // The sense stays connected, so only the booked replay looks again.
         write("\"safety\"");
         db.execute_batch("DROP TRIGGER IF EXISTS unsaved").unwrap();
