@@ -380,7 +380,7 @@ impl Host {
         let answers_card = job.ask.is_none()
             && said.as_ref().is_some_and(|said| {
                 let cards = job.bound_approval.cards();
-                (cards.iter()).any(|card| card.may_mean(&said.text))
+                (cards.iter()).any(|card| card.is_named_by(&said.text))
             });
         typed
             && (said.is_some() || !job.files.is_empty())
