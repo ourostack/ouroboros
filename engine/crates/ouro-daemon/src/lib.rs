@@ -1894,8 +1894,8 @@ impl<'a> SessionMediaExecutor<'a> {
 
 impl ModelExecutor for SessionMediaExecutor<'_> {
     fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
-        let mut request = self.materialized_request(request).0.into_owned();
-        self.fit(&mut request.messages, self.image_bytes.load(Ordering::SeqCst));
+        // A size-limited picture can fit again after another is omitted.
+        let (request, _) = self.materialized_request(request);
         self.inner.picture_handles(&request)
     }
 
