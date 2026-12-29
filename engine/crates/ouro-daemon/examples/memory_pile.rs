@@ -47,16 +47,16 @@ fn plain(text: &str) -> String {
 
 /// The pile's days, each case's lines among 20,000 others.
 fn days(cases: &[Value]) -> BTreeMap<String, Vec<Vec<String>>> {
-    let noise_of = read("../ouro-arc/tests/fixtures/search-pile.json");
+    let noise_of = read("examples/pile-3-noise.json");
     let mut dice = Dice(30_303);
     let mut noise = BTreeSet::new();
     while noise.len() < 20_000 {
         let mut line = String::new();
-        let mut rest = dice.pick(&noise_of["noise"]["templates"]);
+        let mut rest = dice.pick(&noise_of["templates"]);
         while let Some((before, after)) = rest.split_once('{') {
             let (slot, after) = after.split_once('}').unwrap();
             line += before;
-            line += dice.pick(&noise_of["noise"]["slots"][slot]);
+            line += dice.pick(&noise_of["slots"][slot]);
             rest = after;
         }
         noise.insert(line + rest);
@@ -153,7 +153,9 @@ fn play() -> Result<Table, String> {
             let picked = reader.pick(query, near, &options, limit, &CancelToken::new());
             let (reading, how) = match picked {
                 Ok(picked) => (has(&picked.hits), None),
-                Err(why) if why.contains("rate limited") => return Err(why),
+                Err(why) if why.contains("rate limited") || why.contains("sign-in refused") => {
+                    return Err(why);
+                }
                 Err(why) => (by_words, Some(why)),
             };
             score(name, reach, reading, how.is_none());
