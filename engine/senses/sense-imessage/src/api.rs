@@ -1138,7 +1138,15 @@ fn json_response(
                 _ => return Ok(parsed),
             }
         }
-        Err(ureq::Error::Status(status, r)) => (status, error_body(r).unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(status, r)) => {
+            let body = error_body(r).unwrap_or(Value::Null);
+            if send.is_some() && status == 500 && helper_refused_post(path, &body) {
+                let mut error = response_error(path, status, &body, password, send);
+                error.data = Some(json!({"not_sent": true}));
+                return Err(error);
+            }
+            (status, body)
+        }
         Err(ureq::Error::Transport(t)) => {
             if is_timeout_transport(&t) {
                 timeout();
@@ -1150,6 +1158,21 @@ fn json_response(
         timeout();
     }
     Err(response_error(path, status, &body, password, send))
+}
+
+// BlueBubbles' MessageInterface checks the helper before dispatching either private API
+// post. Only its exact send error proves this; a later health check says nothing about it.
+fn helper_refused_post(path: &str, body: &Value) -> bool {
+    let message = match path {
+        "api/v1/message/text" => "Message Send Error",
+        "api/v1/message/attachment" => "Attachment Send Error",
+        _ => return false,
+    };
+    *body
+        == json!({
+            "status": 500, "message": message,
+            "error": {"type": "iMessage Error", "message": "iMessage Private API Helper is not connected!"}
+        })
 }
 
 fn response_error(
@@ -1338,6 +1361,29 @@ pub fn canonical_to_tapback(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attachment_refusal_before_handoff_must_be_for_the_upload() {
+        let upload = "api/v1/message/attachment";
+        let body = json!({
+            "status":500, "message":"Attachment Send Error",
+            "error":{"type":"iMessage Error","message":"iMessage Private API Helper is not connected!"}
+        });
+        let post = |path| {
+            let response = ureq::Response::new(500, "Error", &body.to_string()).unwrap();
+            json_response(
+                path,
+                Err(ureq::Error::Status(500, response)),
+                "",
+                Some(("chat", "temp")),
+                || {},
+            )
+            .unwrap_err()
+        };
+        assert_eq!(post(upload).data, Some(json!({"not_sent": true})));
+        assert!(post("api/v1/message/text").data.is_none());
+        assert!(post("api/v1/message/edit").data.is_none());
+    }
 
     #[test]
     fn a_shorter_request_budget_also_stops_the_tcp_connect() {
