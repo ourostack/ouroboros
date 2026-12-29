@@ -343,7 +343,7 @@ function otherClaudeServerName(configPath: string, agent: string): string | unde
   }
   return Object.entries(servers ?? {}).find(([name, { args = [] }]) =>
     name !== `ouro-${agent}` && args.includes("mcp-serve")
-    && (args[args.indexOf("--agent") + 1] === agent || path.basename(args[args.indexOf("--bundle") + 1]) === `${agent}.ouro`))?.[0]
+    && (args[args.indexOf("--agent") + 1] === agent || path.basename(args[args.indexOf("--bundle") + 1] ?? "") === `${agent}.ouro`))?.[0]
 }
 
 function registerMcpServer(addCommand: string, removeCommand: string): "registered" | "replaced" {
