@@ -1,0 +1,43 @@
+name: contacts-4250-preflight
+
+on:
+  push:
+    branches: [probe/contacts-4250-preflight-attempt1]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    # Contact continuation, 2026-12-29: allow a cold npm install and the existing static gates; estimate.
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 1ab16129ac58828f0be9773bf73fc1dfb57dc9dc
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record the exact source
+        run: |
+          test "$(git rev-parse HEAD)" = 1ab16129ac58828f0be9773bf73fc1dfb57dc9dc
+          git rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install pinned dependencies
+        run: bash scripts/ci-install.sh
+      - name: Release preflight
+        run: |
+          set -o pipefail
+          npm run release:preflight 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Action cards
+        if: success() || failure()
+        run: npm run check:cards
+      - name: Type check
+        if: success() || failure()
+        run: npx tsc --noEmit
