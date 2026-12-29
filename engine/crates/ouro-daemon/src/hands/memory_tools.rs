@@ -942,12 +942,13 @@ impl MemoryTools {
                         .or_insert_with(|| self.in_their_chat(&person, m))
             })
             .collect();
-        hits.sort_by_key(|(shared, m)| std::cmp::Reverse((*shared, m.at_ms)));
-        hits.truncate(MAX_TOLD);
-        hits.sort_by_key(|(_, m)| m.at_ms);
-        let Some(newest) = hits.last().map(|(_, m)| m.at_ms) else {
+        let Some(newest) = hits.iter().map(|(_, m)| m.at_ms).max() else {
             return Ok(None);
         };
+        // The newest is always among them: it can be what holds the step open.
+        hits.sort_by_key(|(shared, m)| std::cmp::Reverse((m.at_ms == newest, *shared, m.at_ms)));
+        hits.truncate(MAX_TOLD);
+        hits.sort_by_key(|(_, m)| m.at_ms);
         let said: Vec<Value> = (hits.iter())
             .map(|(_, m)| json!({"at": format_iso8601_utc(m.at_ms), "text": bounded_text(&m.text)}))
             .collect();
@@ -958,7 +959,7 @@ impl MemoryTools {
             next: format!(
                 "not ticked yet: compare what you told {name} with your `note`. If it gives them \
                  all of that, call `step` again the same way. If it gives them less or something \
-                 else, first tell {name} in their own chat what they have now, name what you'd told \
+                 else and none of these says so, first tell {name} in their own chat what they have now, name what you'd told \
                  them they'd get that this isn't, and say whether that is still coming; telling \
                  whoever asked you for this doesn't reach {name}. Then \
                  leave the step open while more is coming, or call `step` again if this is all"
@@ -1112,7 +1113,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. If I've since sent them messages about it, `step` first shows me those and leaves it open; the same call again finishes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. If I've since sent them messages about it, `step` first shows me those and leaves it open; call again to finish it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],

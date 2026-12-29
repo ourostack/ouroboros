@@ -1753,6 +1753,14 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     send("less", OWNER_CHAT, less);
     assert_eq!(texts(&step(1)), [promised, less]);
     assert_eq!(texts(&step_in("later", 1)), [promised, less]);
+    // Older messages closer to the step's words don't hide the newest.
+    for n in 1..=5 {
+        send(&format!("near-{n}"), OWNER_CHAT, "a way to share photos");
+    }
+    step_in("later", 1);
+    send("newest", OWNER_CHAT, "photos next week");
+    let held = texts(&step_in("later", 1));
+    assert_eq!((held.len(), held[4].as_str()), (5, "photos next week"));
     assert_eq!(step_in("later", 1)["left"], 2);
     assert_eq!(step(2)["left"], 1, "nothing was said about the garage");
 
