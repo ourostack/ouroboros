@@ -56,6 +56,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
@@ -500,7 +501,9 @@ impl Mailbox {
         // The person's words can change what the turn does next; a handed message only adds to
         // what it says, so it costs the turn no step.
         if let Some(words) = job.steer.as_ref().filter(|_| job.is_handed()) {
-            let lines = std::iter::once(words.clone()).chain(job.file_notes()).collect::<Vec<_>>();
+            let lines = std::iter::once(words.clone())
+                .chain(job.file_notes())
+                .collect::<Vec<_>>();
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
             self.token.note_with_media(lines.join("\n"), pictures);
@@ -1354,7 +1357,13 @@ impl Host {
         handed: &Handed<'_>,
         trust: Trust,
     ) -> Result<Relayed, String> {
-        self.relay_with(sense_id, conversation_id, handed, trust, &Default::default())
+        self.relay_with(
+            sense_id,
+            conversation_id,
+            handed,
+            trust,
+            &Default::default(),
+        )
     }
 
     /// Supplies a saved requester, thread, files and fact times for the same relay path.
@@ -1388,7 +1397,10 @@ impl Host {
         if handed.from == session || handed.from == side::session(&ck) {
             return Ok(Relayed::NoRunningTurn);
         }
-        let binding = self.inner.config.binding(sense_id)
+        let binding = self
+            .inner
+            .config
+            .binding(sense_id)
             .ok_or("the destination sense is not configured")?;
         let mut context = context.clone();
         if context.origin.is_none() {
@@ -1467,16 +1479,25 @@ impl Host {
         self.emit(
             "relay_handed",
             Level::Info,
-            &[("sense_id", json!(sense_id)), ("fresh", json!(recorded.is_some()))],
+            &[
+                ("sense_id", json!(sense_id)),
+                ("fresh", json!(recorded.is_some())),
+            ],
         );
-        Ok(if recorded.is_some() { Relayed::Handed } else { Relayed::AlreadyHanded })
+        Ok(if recorded.is_some() {
+            Relayed::Handed
+        } else {
+            Relayed::AlreadyHanded
+        })
     }
 
     /// The person who started a session, from its own inbound journal, never another chat's last speaker.
     pub fn relay_requester(&self, session: &str) -> Result<Option<InboundParams>, String> {
-        if let Some(person) = lock(&self.inner.convs).values()
+        if let Some(person) = lock(&self.inner.convs)
+            .values()
             .find(|c| c.turn.session_id == session)
-            .map(|c| c.turn.opening.params.clone()) {
+            .map(|c| c.turn.opening.params.clone())
+        {
             return Ok(Some(person));
         }
 
@@ -1486,38 +1507,72 @@ impl Host {
                 json_extract(payload, '$.params.thread_id') = ?1) \
             AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
             ORDER BY seq DESC LIMIT 1";
-        let payload = self.inner.store.find_payload(sql, &[session])
+        let payload = self
+            .inner
+            .store
+            .find_payload(sql, &[session])
             .map_err(|e| format!("could not read the requesting session: {e}"))?;
-        let Some(payload) = payload else { return Ok(None); };
-        serde_json::from_value(payload["params"].clone()).map(Some)
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        serde_json::from_value(payload["params"].clone())
+            .map(Some)
             .map_err(|e| format!("could not read the saved requester: {e}"))
     }
 
     /// Binds an explicitly named recipient even in a chat with no prior inbound message.
-    pub fn requester_in_chat(&self, sense: &str, chat: &str, who: &str) -> Result<InboundParams, String> {
-        if who.trim().is_empty() { return Err("for must name the requesting person".into()); }
+    pub fn requester_in_chat(
+        &self,
+        sense: &str,
+        chat: &str,
+        who: &str,
+    ) -> Result<InboundParams, String> {
+        if who.trim().is_empty() {
+            return Err("for must name the requesting person".into());
+        }
         let (transport, chat) = self.goes_to(sense, chat);
         let sql = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
             AND json_extract(payload, '$.params.conversation_id') = ?2 \
             AND json_extract(payload, '$.params.sender_external_id') = ?3 \
             AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
             ORDER BY seq DESC LIMIT 1";
-        let payload = self.inner.store.find_payload(sql, &[&transport, &chat, who]).map_err(|e| e.to_string())?;
+        let payload = self
+            .inner
+            .store
+            .find_payload(sql, &[&transport, &chat, who])
+            .map_err(|e| e.to_string())?;
         if let Some(payload) = payload {
             return serde_json::from_value(payload["params"].clone()).map_err(|e| e.to_string());
         }
-        let mut person = self.chat_person(&transport, &chat).unwrap_or_else(|| InboundParams {
-            idempotency_key: String::new(), transport, conversation_id: chat,
-            thread_id: None, sender_external_id: who.into(), sent_at: self.now(),
-            content_blocks: Vec::new(), attachments: Vec::new(), transport_meta: json!({}),
-        });
+        let mut person = self
+            .chat_person(&transport, &chat)
+            .unwrap_or_else(|| InboundParams {
+                idempotency_key: String::new(),
+                transport,
+                conversation_id: chat,
+                thread_id: None,
+                sender_external_id: who.into(),
+                sent_at: self.now(),
+                content_blocks: Vec::new(),
+                attachments: Vec::new(),
+                transport_meta: json!({}),
+            });
         person.sender_external_id = who.into();
         person.idempotency_key.clear();
         person.thread_id = None;
         person.content_blocks.clear();
         person.attachments.clear();
         let previous = std::mem::replace(&mut person.transport_meta, json!({}));
-        for field in ["tenant_id", "tenantId", "is_group", "participants", "chat_name", "conversation_type", "chat_type", "channel_type"] {
+        for field in [
+            "tenant_id",
+            "tenantId",
+            "is_group",
+            "participants",
+            "chat_name",
+            "conversation_type",
+            "chat_type",
+            "channel_type",
+        ] {
             if let Some(value) = previous.get(field) {
                 person.transport_meta[field] = value.clone();
             }
@@ -1528,14 +1583,21 @@ impl Host {
     /// Work receipts of handoffs this turn has actually read.
     pub fn handed_ran(&self, session: &str) -> Result<Vec<String>, String> {
         let mut convs = lock(&self.inner.convs);
-        let Some(turn) = convs.values_mut().find(|c| c.turn.session_id == session)
-            .map(|c| &mut c.turn) else { return Ok(Vec::new()); };
+        let Some(turn) = convs
+            .values_mut()
+            .find(|c| c.turn.session_id == session)
+            .map(|c| &mut c.turn)
+        else {
+            return Ok(Vec::new());
+        };
         let opening = turn.opening.params.clone();
         let read = std::iter::once(opening).chain(turn.read().map(|j| j.params.clone()));
         let mut ran = Vec::new();
         for p in read.filter(relay::chat_owned) {
             for name in relay::context_of(&p)?.ran {
-                if !ran.contains(&name) { ran.push(name); }
+                if !ran.contains(&name) {
+                    ran.push(name);
+                }
             }
         }
         Ok(ran)
@@ -1543,42 +1605,67 @@ impl Host {
 
     /// Explicitly returns only handoffs the current turn has read.
     pub fn leave_handed(&self, turn_key: &str, left: &[relay::Left]) -> Result<(), String> {
-        let read = self.on_turn(turn_key, |turn| {
-            let from = turn.session_id.clone();
-            let opening = turn.opening.params.clone();
-            let read = std::iter::once(opening).chain(turn.read().map(|j| j.params.clone()))
-                .filter(relay::chat_owned).collect::<Vec<_>>();
-            (from, read)
-        }).ok_or("this turn is not running in a chat")?;
+        let read = self
+            .on_turn(turn_key, |turn| {
+                let from = turn.session_id.clone();
+                let opening = turn.opening.params.clone();
+                let read = std::iter::once(opening)
+                    .chain(turn.read().map(|j| j.params.clone()))
+                    .filter(relay::chat_owned)
+                    .collect::<Vec<_>>();
+                (from, read)
+            })
+            .ok_or("this turn is not running in a chat")?;
         let mut returns = Vec::new();
         for item in left {
             if item.id.trim().is_empty() || item.why.trim().is_empty() {
                 return Err("each left handoff needs its id and a non-empty why".into());
             }
-            let p = read.1.iter().find(|p| Handed::of(p).is_some_and(|h| h.key == item.id))
+            let p = read
+                .1
+                .iter()
+                .find(|p| Handed::of(p).is_some_and(|h| h.key == item.id))
                 .ok_or("left names a handoff this turn has not read")?;
             returns.push((item, p, relay::context_of(p)?));
         }
         for (item, p, context) in returns {
             let handed = Handed::of(p).ok_or("the saved handoff is invalid")?;
-            if context.returned { continue; }
+            if context.returned {
+                continue;
+            }
             if handed.from.starts_with("scheduled:") {
-                self.inner.runner.handoff_left(handed.from, &item.id, &item.why)?;
+                self.inner
+                    .runner
+                    .handoff_left(handed.from, &item.id, &item.why)?;
             } else if let Some(origin) = context.origin {
-                let sense = self.inner.config.senses.iter()
+                let sense = self
+                    .inner
+                    .config
+                    .senses
+                    .iter()
                     .find(|s| s.ceiling_for(&origin.transport).is_some())
                     .ok_or("the originating chat sense is no longer configured")?;
                 let key = format!("left:{}", item.id);
                 let text = format!("Handoff {} was not passed on: {}", item.id, item.why);
                 let returned = Handed {
-                    from: &read.0, text: &text, in_reply_to: None, key: &key,
+                    from: &read.0,
+                    text: &text,
+                    in_reply_to: None,
+                    key: &key,
                 };
                 let context = relay::RelayContext {
-                    requester: Some(origin.clone()), thread_id: origin.thread_id.clone(),
-                    returned: true, ..Default::default()
+                    requester: Some(origin.clone()),
+                    thread_id: origin.thread_id.clone(),
+                    returned: true,
+                    ..Default::default()
                 };
-                let result = self.relay_with(&sense.sense_id, &origin.conversation_id,
-                    &returned, Handed::trust_of(p), &context)?;
+                let result = self.relay_with(
+                    &sense.sense_id,
+                    &origin.conversation_id,
+                    &returned,
+                    Handed::trust_of(p),
+                    &context,
+                )?;
                 if result == Relayed::NoRunningTurn {
                     return Err("a returned handoff unexpectedly targeted its own session".into());
                 }
@@ -1636,7 +1723,8 @@ impl Host {
     /// in by then: after a restart it goes on from them, and isn't given those messages again.
     pub fn turn_saved(&self, turn_key: &str) {
         let read = self.on_turn(turn_key, |turn| {
-            let new = (turn.read()).filter(|job| !job.saved && (!job.is_handed() || relay::chat_owned(&job.params)));
+            let new = (turn.read())
+                .filter(|job| !job.saved && (!job.is_handed() || relay::chat_owned(&job.params)));
             let new = new.map(|job| {
                 job.saved = true;
                 job.key.clone()
@@ -1924,8 +2012,13 @@ impl Host {
 
     fn read_file(&self, job: &Job, att: &AttachmentRef) -> FileRead {
         let source = if relay::chat_owned(&job.params) {
-            att.handle.split(':').nth(1).unwrap_or(&job.params.transport)
-        } else { &job.params.transport };
+            att.handle
+                .split(':')
+                .nth(1)
+                .unwrap_or(&job.params.transport)
+        } else {
+            &job.params.transport
+        };
         let m = match media::validate(&self.inner.config.media, source, att) {
             Ok(m) => m,
             Err(e) => {
@@ -3084,16 +3177,25 @@ impl Host {
             let ck = conv_key(&p.transport, &p.conversation_id);
             let session = ctx.session_id.clone();
             self.read_files(ctx.job);
-            let mut text = p.content_blocks.iter().filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            }).collect::<Vec<_>>().join("\n");
+            let mut text = p
+                .content_blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             for note in ctx.job.file_notes() {
                 text.push('\n');
                 text.push_str(&note);
             }
-            let media = ctx.job.read().filter_map(|f| f.picture.as_ref())
-                .map(|(staged, _)| staged.clone()).collect();
+            let media = ctx
+                .job
+                .read()
+                .filter_map(|f| f.picture.as_ref())
+                .map(|(staged, _)| staged.clone())
+                .collect();
             return self.run_model(ctx, &ck, &session, text, media);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
@@ -4976,7 +5078,9 @@ impl Host {
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
-                _ if relay::chat_owned(&job.params) => heard && !unconfirmed && !matches!(reply, TurnReply::Failed { .. }),
+                _ if relay::chat_owned(&job.params) => {
+                    heard && !unconfirmed && !matches!(reply, TurnReply::Failed { .. })
+                }
                 _ if job.is_handed() => false,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
@@ -5293,7 +5397,9 @@ impl Host {
             transport: p.transport.clone(),
             conversation_id: p.conversation_id.clone(),
             thread_id: p.thread_id.clone(),
-            in_reply_to: relay::chat_owned(p).then(|| Handed::of(p).and_then(|h| h.in_reply_to.map(str::to_owned))).flatten(),
+            in_reply_to: relay::chat_owned(p)
+                .then(|| Handed::of(p).and_then(|h| h.in_reply_to.map(str::to_owned)))
+                .flatten(),
             kind,
             stream_id,
             text: text.into(),
@@ -5973,64 +6079,115 @@ impl Host {
     }
 
     /// Resolves a previously staged attachment's capability id, never an arbitrary file path.
-    pub fn prepare_attachment_id(&self, id: &str, session: &str, trust: Trust) -> Result<OutboundMedia, String> {
-                        let policy = &self.inner.config.media;
-                        let visible = if trust < Trust::Family {
-                            Some(self.inner.store.files_sent_in(session).map_err(|e| format!("could not read this turn's visible files: {e}"))?)
-                        } else { None };
-                        let paths = visible.as_ref().map(serde_json::to_string).transpose()
-                            .map_err(|e| format!("could not describe this turn's visible files: {e}"))?.unwrap_or_default();
-                        let file = if let Some(prefix) = id.strip_prefix("attachment:outbound:") {
-                            if prefix.len() != 16 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
-                                return Err("the outbound attachment id is invalid".into());
-                            }
-                            let paths = std::fs::read_dir(media::outbound_dir(policy))
-                                .map_err(|e| format!("could not read staged attachments: {e}"))?
-                                .map(|e| e.map(|e| e.path()))
-                                .collect::<std::io::Result<Vec<_>>>()
-                                .map_err(|e| format!("could not read staged attachments: {e}"))?;
-                            let mut matches = paths.into_iter().filter(|p| p.file_stem()
-                                .and_then(|s| s.to_str()).is_some_and(|s| s.starts_with(prefix)));
-                            let path = matches.next().ok_or("that attachment id is not staged here")?;
-                            if matches.next().is_some() {
-                                return Err("the attachment id is ambiguous; use its original id".into());
-                            }
-                            OutboundFile { path: path.to_string_lossy().into_owned(), name: None, mime: None }
-                        } else {
-                            let sql = "SELECT i.payload FROM inbound_journal i, \
+    pub fn prepare_attachment_id(
+        &self,
+        id: &str,
+        session: &str,
+        trust: Trust,
+    ) -> Result<OutboundMedia, String> {
+        let policy = &self.inner.config.media;
+        let visible = if trust < Trust::Family {
+            Some(
+                self.inner
+                    .store
+                    .files_sent_in(session)
+                    .map_err(|e| format!("could not read this turn's visible files: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let paths = visible
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| format!("could not describe this turn's visible files: {e}"))?
+            .unwrap_or_default();
+        let file = if let Some(prefix) = id.strip_prefix("attachment:outbound:") {
+            if prefix.len() != 16 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err("the outbound attachment id is invalid".into());
+            }
+            let paths = std::fs::read_dir(media::outbound_dir(policy))
+                .map_err(|e| format!("could not read staged attachments: {e}"))?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| format!("could not read staged attachments: {e}"))?;
+            let mut matches = paths.into_iter().filter(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with(prefix))
+            });
+            let path = matches
+                .next()
+                .ok_or("that attachment id is not staged here")?;
+            if matches.next().is_some() {
+                return Err("the attachment id is ambiguous; use its original id".into());
+            }
+            OutboundFile {
+                path: path.to_string_lossy().into_owned(),
+                name: None,
+                mime: None,
+            }
+        } else {
+            let sql = "SELECT i.payload FROM inbound_journal i, \
                                 json_each(i.payload, '$.params.attachments') a \
                                 WHERE json_extract(a.value, '$.handle') = ?1 \
                                 AND (?2 = '' OR json_extract(a.value, '$.path') IN (SELECT value FROM json_each(?2))) \
                                 ORDER BY i.seq DESC LIMIT 1";
-                            let payload = self.inner.store.find_payload(sql, &[id, &paths]).map_err(|e| e.to_string())?
-                                .ok_or(if visible.is_some() { "that attachment is not visible in this turn's chat" } else { "that attachment id is not in this journal" })?;
-                            let p: InboundParams = serde_json::from_value(payload["params"].clone())
-                                .map_err(|e| format!("could not read the attachment's journal: {e}"))?;
-                            let att = p.attachments.iter().find(|a| a.handle == id
-                                && visible.as_ref().is_none_or(|paths| a.path.as_ref().is_some_and(|path| paths.contains(&PathBuf::from(path)))))
-                                .ok_or("the saved attachment does not match its id")?;
-                            let staged = media::validate(policy, &p.transport, att).map_err(|e| e.to_string())?;
-                            OutboundFile {
-                                path: staged.original.to_string_lossy().into_owned(),
-                                name: att.name.clone(), mime: Some(att.mime.clone()),
-                            }
-                        };
-                        if let Some(visible) = visible {
-                            let actual = std::fs::canonicalize(&file.path).map_err(|e| format!("could not resolve the attachment: {e}"))?;
-                            let mut allowed = false;
-                            for path in visible {
-                                match path.canonicalize() {
-                                    Ok(path) if path == actual => { allowed = true; break; }
-                                    Ok(_) => {}
-                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                    Err(e) => return Err(format!("could not resolve a file visible in this chat: {e}")),
-                                }
-                            }
-                            if !allowed {
-                                return Err("that attachment is not visible in this turn's chat".into());
-                            }
-                        }
-                        media::prepare_outbound(policy, &file).map_err(|e| e.to_string())
+            let payload = self
+                .inner
+                .store
+                .find_payload(sql, &[id, &paths])
+                .map_err(|e| e.to_string())?
+                .ok_or(if visible.is_some() {
+                    "that attachment is not visible in this turn's chat"
+                } else {
+                    "that attachment id is not in this journal"
+                })?;
+            let p: InboundParams = serde_json::from_value(payload["params"].clone())
+                .map_err(|e| format!("could not read the attachment's journal: {e}"))?;
+            let att = p
+                .attachments
+                .iter()
+                .find(|a| {
+                    a.handle == id
+                        && visible.as_ref().is_none_or(|paths| {
+                            a.path
+                                .as_ref()
+                                .is_some_and(|path| paths.contains(&PathBuf::from(path)))
+                        })
+                })
+                .ok_or("the saved attachment does not match its id")?;
+            let staged = media::validate(policy, &p.transport, att).map_err(|e| e.to_string())?;
+            OutboundFile {
+                path: staged.original.to_string_lossy().into_owned(),
+                name: att.name.clone(),
+                mime: Some(att.mime.clone()),
+            }
+        };
+        if let Some(visible) = visible {
+            let actual = std::fs::canonicalize(&file.path)
+                .map_err(|e| format!("could not resolve the attachment: {e}"))?;
+            let mut allowed = false;
+            for path in visible {
+                match path.canonicalize() {
+                    Ok(path) if path == actual => {
+                        allowed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "could not resolve a file visible in this chat: {e}"
+                        ));
+                    }
+                }
+            }
+            if !allowed {
+                return Err("that attachment is not visible in this turn's chat".into());
+            }
+        }
+        media::prepare_outbound(policy, &file).map_err(|e| e.to_string())
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense

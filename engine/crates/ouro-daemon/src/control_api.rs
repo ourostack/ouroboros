@@ -1427,29 +1427,56 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             }
             let requester = match body.get("for") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(who)) => match host.requester_in_chat(&sense_id, conversation_id, who) {
-                    Ok(person) => Some(person),
-                    Err(why) => return HttpResp::err(400, "Bad Request", "invalid_handoff_requester", &why),
-                },
-                _ => return HttpResp::err(400, "Bad Request", "invalid_handoff_requester", "for must name the requesting person's external id"),
+                Some(Value::String(who)) => {
+                    match host.requester_in_chat(&sense_id, conversation_id, who) {
+                        Ok(person) => Some(person),
+                        Err(why) => {
+                            return HttpResp::err(
+                                400,
+                                "Bad Request",
+                                "invalid_handoff_requester",
+                                &why,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    return HttpResp::err(
+                        400,
+                        "Bad Request",
+                        "invalid_handoff_requester",
+                        "for must name the requesting person's external id",
+                    );
+                }
             };
             let context = ouro_sense_host::relay::RelayContext {
                 requester,
-                thread_id: body.get("thread_id").and_then(Value::as_str).map(Into::into),
+                thread_id: body
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(Into::into),
                 seen_at: body.get("seen_at").filter(|v| !v.is_null()).cloned(),
                 ..Default::default()
             };
             let handed = ouro_sense_host::relay::Handed {
-                from: "api", text,
+                from: "api",
+                text,
                 in_reply_to: body.get("in_reply_to").and_then(Value::as_str),
                 key: &idempotency_key,
             };
             match host.relay_with(&sense_id, conversation_id, &handed, Trust::Family, &context) {
-                Ok(ouro_sense_host::relay::Relayed::Handed | ouro_sense_host::relay::Relayed::AlreadyHanded) => {
-                    return HttpResp::json(200, "OK", &json!({
-                        "ok":true, "handed":true, "idempotency_key":idempotency_key,
-                        "result":"given to the chat",
-                    }));
+                Ok(
+                    ouro_sense_host::relay::Relayed::Handed
+                    | ouro_sense_host::relay::Relayed::AlreadyHanded,
+                ) => {
+                    return HttpResp::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "ok":true, "handed":true, "idempotency_key":idempotency_key,
+                            "result":"given to the chat",
+                        }),
+                    );
                 }
                 Ok(ouro_sense_host::relay::Relayed::NoRunningTurn) => {}
                 Err(why) => return HttpResp::err(502, "Bad Gateway", "handoff_failed", &why),

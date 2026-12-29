@@ -1225,16 +1225,23 @@ impl DaemonTools {
         let mut ids = Vec::new();
         for file in input["attachments"].as_array().into_iter().flatten() {
             if let Some(id) = file.get("id") {
-                let id = id.as_str().filter(|s| !s.trim().is_empty())
+                let id = id
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or("an attachment id must be a non-empty string")?;
                 if file.get("path").is_some() {
                     return Err("an attachment takes id or path, not both".into());
                 }
                 ids.push(id);
-            } else { paths.push(file.clone()); }
+            } else {
+                paths.push(file.clone());
+            }
         }
-        let files = if ids.is_empty() { outbound_files(&input["attachments"])? }
-            else { outbound_files(&json!(paths))? };
+        let files = if ids.is_empty() {
+            outbound_files(&input["attachments"])?
+        } else {
+            outbound_files(&json!(paths))?
+        };
         if text.trim().is_empty() && files.is_empty() && ids.is_empty() {
             return Err(
                 "`text` (non-empty string) is required unless `attachments` names a file".into(),
@@ -1251,55 +1258,106 @@ impl DaemonTools {
         let mut attachments = if files.is_empty() {
             Vec::new()
         } else {
-            local_host.as_ref().ok_or("the sense host is not attached")?
+            local_host
+                .as_ref()
+                .ok_or("the sense host is not attached")?
                 .prepare_attachments(&files)
                 .map_err(|e| e.to_string())?
         };
-        let parent = if !ids.is_empty() && let Some(id) = ctx.starting_session().strip_prefix("scheduled:") {
-            match self.store.as_ref().map(|s| s.get_record(ouro_arc::KIND_HAND_OFFS, id)).transpose().map_err(|e| format!("could not read the job's file scope: {e}"))?.flatten() {
-                Some(record) => Some(record.body["asker"].as_str().ok_or("the job has no originating chat for its files")?.to_owned()),
+        let parent = if !ids.is_empty()
+            && let Some(id) = ctx.starting_session().strip_prefix("scheduled:")
+        {
+            match self
+                .store
+                .as_ref()
+                .map(|s| s.get_record(ouro_arc::KIND_HAND_OFFS, id))
+                .transpose()
+                .map_err(|e| format!("could not read the job's file scope: {e}"))?
+                .flatten()
+            {
+                Some(record) => Some(
+                    record.body["asker"]
+                        .as_str()
+                        .ok_or("the job has no originating chat for its files")?
+                        .to_owned(),
+                ),
                 None => None,
             }
-        } else { None };
+        } else {
+            None
+        };
         let file_session = parent.as_deref().unwrap_or(ctx.starting_session());
         for id in ids {
-            attachments.push(local_host.as_ref().ok_or("the sense host is not attached")?.prepare_attachment_id(id, file_session, ctx.trust)?);
+            attachments.push(
+                local_host
+                    .as_ref()
+                    .ok_or("the sense host is not attached")?
+                    .prepare_attachment_id(id, file_session, ctx.trust)?,
+            );
         }
         let mut context = if !made_here && !input["_handoff"].is_null() {
-            serde_json::from_value::<ouro_sense_host::relay::RelayContext>(input["_handoff"]["context"].clone())
-                .map_err(|e| format!("the originating machine sent an invalid handoff context: {e}"))?
+            serde_json::from_value::<ouro_sense_host::relay::RelayContext>(
+                input["_handoff"]["context"].clone(),
+            )
+            .map_err(|e| format!("the originating machine sent an invalid handoff context: {e}"))?
         } else {
-            let origin = local_host.as_ref().map(|h| h.relay_requester(ctx.starting_session())).transpose()?.flatten();
+            let origin = local_host
+                .as_ref()
+                .map(|h| h.relay_requester(ctx.starting_session()))
+                .transpose()?
+                .flatten();
             ouro_sense_host::relay::RelayContext {
-                requester: origin.clone().filter(|p| p.conversation_id == conversation_id),
+                requester: origin
+                    .clone()
+                    .filter(|p| p.conversation_id == conversation_id),
                 origin,
                 thread_id: input["thread_id"].as_str().map(Into::into),
                 seen_at: match &input["seen_at"] {
                     Value::Null => None,
                     Value::String(at) if !at.trim().is_empty() => Some(json!(at)),
                     Value::Object(_) => Some(input["seen_at"].clone()),
-                    _ => return Err("seen_at is a time string, or an object naming each fact's time".into()),
+                    _ => {
+                        return Err(
+                            "seen_at is a time string, or an object naming each fact's time".into(),
+                        );
+                    }
                 },
                 ..Default::default()
             }
         };
         if !input["for"].is_null() {
-            if !input["for"].is_string() { return Err("for must name the requesting person's external id".into()); }
+            if !input["for"].is_string() {
+                return Err("for must name the requesting person's external id".into());
+            }
             context.requester = None;
         }
-        for name in self.steering.as_ref().and_then(|s| s.ran(&ctx.session_id)).unwrap_or_default() {
-            if !context.ran.contains(&name) { context.ran.push(name); }
+        for name in self
+            .steering
+            .as_ref()
+            .and_then(|s| s.ran(&ctx.session_id))
+            .unwrap_or_default()
+        {
+            if !context.ran.contains(&name) {
+                context.ran.push(name);
+            }
         }
         if let Some(host) = &local_host {
             for name in host.handed_ran(&ctx.session_id)? {
-                if !context.ran.contains(&name) { context.ran.push(name); }
+                if !context.ran.contains(&name) {
+                    context.ran.push(name);
+                }
             }
         }
-        context.files = attachments.iter().map(OutboundMedia::attachment_ref).collect();
+        context.files = attachments
+            .iter()
+            .map(OutboundMedia::attachment_ref)
+            .collect();
         let from = if made_here || input["_handoff"].is_null() {
             ctx.session_id.as_str()
         } else {
-            input["_handoff"]["from"].as_str().ok_or("the originating machine omitted the handoff source")?
+            input["_handoff"]["from"]
+                .as_str()
+                .ok_or("the originating machine omitted the handoff source")?
         };
         let idempotency_key = self.send_message_key(
             &ctx.session_id,
@@ -1319,7 +1377,12 @@ impl DaemonTools {
             let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
             let handed = handed.transpose();
             if handed.map_err(|e| e.to_string())? == Some(true) {
-                return Ok(handed_over(sense, conversation_id, &idempotency_key, ALREADY_HANDED));
+                return Ok(handed_over(
+                    sense,
+                    conversation_id,
+                    &idempotency_key,
+                    ALREADY_HANDED,
+                ));
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
@@ -1399,13 +1462,14 @@ impl DaemonTools {
             if let Some(who) = input["for"].as_str() {
                 context.requester = Some(host.requester_in_chat(sense, conversation_id, who)?);
             }
-            let note = match host.relay_with(sense, conversation_id, &handed, ctx.trust, &context)? {
-                Relayed::NoRunningTurn => None,
-                Relayed::Handed => Some(
-                    "given to the chat; you'll hear if it isn't passed on. Don't resend it",
-                ),
-                Relayed::AlreadyHanded => Some(ALREADY_HANDED),
-            };
+            let note =
+                match host.relay_with(sense, conversation_id, &handed, ctx.trust, &context)? {
+                    Relayed::NoRunningTurn => None,
+                    Relayed::Handed => Some(
+                        "given to the chat; you'll hear if it isn't passed on. Don't resend it",
+                    ),
+                    Relayed::AlreadyHanded => Some(ALREADY_HANDED),
+                };
             if let Some(note) = note {
                 return Ok(handed_over(sense, conversation_id, &idempotency_key, note));
             }
@@ -2653,15 +2717,24 @@ pub(crate) fn sent_receipt(
         }
     };
     if let Some(step) = step
-        && let Some(key) = store.bound_send(&send_binding(session_id, turn, step, call_id, input))?
+        && let Some(key) =
+            store.bound_send(&send_binding(session_id, turn, step, call_id, input))?
     {
         let journal_key = format!("relay:{key}");
         let sql = "SELECT payload FROM inbound_journal WHERE \
             json_extract(payload, '$.sense_id') = ?1 \
             AND json_extract(payload, '$.params.idempotency_key') = ?2 \
             AND json_extract(payload, '$.params.conversation_id') = ?3";
-        if store.find_payload(sql, &[to.sense, &journal_key, to.conversation_id])?.is_some() {
-            return Ok(Some(handed_over(to.sense, to.conversation_id, &key, ALREADY_HANDED)));
+        if store
+            .find_payload(sql, &[to.sense, &journal_key, to.conversation_id])?
+            .is_some()
+        {
+            return Ok(Some(handed_over(
+                to.sense,
+                to.conversation_id,
+                &key,
+                ALREADY_HANDED,
+            )));
         }
     }
     if let Some(step) = step
@@ -2786,7 +2859,12 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
     // Another machine gave it to a turn there to say, so it may not have been sent.
     if receipt["handed"] == true {
         let to = |key: &str| input[key].as_str().unwrap_or_default();
-        return handed_over(to("sense"), to("conversation_id"), receipt["handoff_key"].as_str().unwrap_or_default(), ALREADY_HANDED);
+        return handed_over(
+            to("sense"),
+            to("conversation_id"),
+            receipt["handoff_key"].as_str().unwrap_or_default(),
+            ALREADY_HANDED,
+        );
     }
     let mut result = json!({
         "delivered": true,

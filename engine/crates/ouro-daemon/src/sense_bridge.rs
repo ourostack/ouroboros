@@ -448,10 +448,20 @@ impl DaemonTurnRunner {
             let ran = ran.get_or_insert_with(Vec::new);
             if let Some(host) = self.daemon.sense_host() {
                 match host.handed_ran(&session) {
-                    Ok(handed) => for name in handed {
-                        if !ran.contains(&name) { ran.push(name); }
-                    },
-                    Err(why) => return TurnReply::Failed { retryable:true, outage:false, detail:why },
+                    Ok(handed) => {
+                        for name in handed {
+                            if !ran.contains(&name) {
+                                ran.push(name);
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        return TurnReply::Failed {
+                            retryable: true,
+                            outage: false,
+                            detail: why,
+                        };
+                    }
                 }
             }
         }

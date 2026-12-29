@@ -146,7 +146,10 @@ impl ScheduleTools {
         }
     }
 
-    pub(crate) fn with_sense_host(mut self, host: Arc<Mutex<Option<ouro_sense_host::host::Host>>>) -> Self {
+    pub(crate) fn with_sense_host(
+        mut self,
+        host: Arc<Mutex<Option<ouro_sense_host::host::Host>>>,
+    ) -> Self {
         self.sense_host = host;
         self
     }
@@ -448,9 +451,16 @@ impl ScheduleTools {
 
     fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
-        let host = self.sense_host.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let requester = host.as_ref().map(|h| h.relay_requester(ctx.starting_session()))
-            .transpose()?.flatten();
+        let host = self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let requester = host
+            .as_ref()
+            .map(|h| h.relay_requester(ctx.starting_session()))
+            .transpose()?
+            .flatten();
         let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx, requester)?;
         if let Some(hook) = &self.on_arc_write {
             hook();

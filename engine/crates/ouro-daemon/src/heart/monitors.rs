@@ -110,7 +110,13 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
     if !daemon.is_paused() {
         let quiet = daemon.bundle().agent.scheduler.detached_turn_idle_minutes;
         let host = daemon.sense_host();
-        super::hand_off::scan(arc, now_ms, quiet.saturating_mul(60_000), &mut scan, host.as_ref())?;
+        super::hand_off::scan(
+            arc,
+            now_ms,
+            quiet.saturating_mul(60_000),
+            &mut scan,
+            host.as_ref(),
+        )?;
     }
     Ok(scan)
 }

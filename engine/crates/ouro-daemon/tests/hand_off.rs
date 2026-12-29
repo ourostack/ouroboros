@@ -72,13 +72,22 @@ fn world_with_agent(model: Arc<ScriptedModel>, agent: Value) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "handy", agent);
     std::fs::create_dir_all(root.join("friends")).unwrap();
-    std::fs::write(root.join("friends/nora.json"), json!({
-        "id":"nora", "name":"Nora", "kind":"human", "trustLevel":"family",
-        "externalIds":[{"provider":"teams","externalId":"nora-ext"}],
-    }).to_string()).unwrap();
+    std::fs::write(
+        root.join("friends/nora.json"),
+        json!({
+            "id":"nora", "name":"Nora", "kind":"human", "trustLevel":"family",
+            "externalIds":[{"provider":"teams","externalId":"nora-ext"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open(&root, &clock, &model);
-    let teams = Some(TeamsSense::connect_with_model(&daemon, &root, model.clone()));
+    let teams = Some(TeamsSense::connect_with_model(
+        &daemon,
+        &root,
+        model.clone(),
+    ));
     World {
         teams,
         scheduler,
@@ -168,7 +177,12 @@ impl World {
                 "{:?}",
                 report.errors
             );
-            assert!(self.daemon.sense_host().unwrap().wait_idle(std::time::Duration::from_secs(30)));
+            assert!(
+                self.daemon
+                    .sense_host()
+                    .unwrap()
+                    .wait_idle(std::time::Duration::from_secs(30))
+            );
         }
     }
 
@@ -220,76 +234,142 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
     ] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
+    let captured = w.teams.as_ref().unwrap().sent();
+    println!(
+        "{}",
+        json!({
+            "scenario":"job-to-chat", "native_send_count":captured.len(),
+            "conversation_id":captured[0].conversation_id, "in_reply_to":captured[0].in_reply_to,
+            "captured_text":captured[0].text,
+            "separate_notification_tasks":w.arc().list_scheduled_tasks().unwrap().iter().filter(|task| task.id.starts_with("wake-")).count(),
+        })
+    );
 }
 
-    pub(crate) fn prove_a_reminder_is_handed_once() {
-        let model = model(|prompt, request| {
-            if has_result(request) {
-                Ok(say("Given to the chat, not a second notification."))
-            } else if prompt.contains("Synthetic reminder") {
-                Ok(call("reminder-send", "send_message", json!({
+pub(crate) fn prove_a_reminder_is_handed_once() {
+    let model = model(|prompt, request| {
+        if has_result(request) {
+            Ok(say("Given to the chat, not a second notification."))
+        } else if prompt.contains("Synthetic reminder") {
+            Ok(call(
+                "reminder-send",
+                "send_message",
+                json!({
                     "sense":"teams", "conversation_id":"conv-nora", "for":"nora-ext",
                     "in_reply_to":"msg-7", "text":"Synthetic reminder news.",
-                })))
-            } else {
-                Ok(say("Synthetic idle."))
-            }
-        });
-        let w = world(model);
-        let (result, failed) = w.tool(Trust::Family, "schedule_task", &json!({
+                }),
+            ))
+        } else {
+            Ok(say("Synthetic idle."))
+        }
+    });
+    let w = world(model);
+    let (result, failed) = w.tool(
+        Trust::Family,
+        "schedule_task",
+        &json!({
             "title":"Synthetic reminder", "prompt":"Synthetic reminder",
             "in_minutes":1, "target_sense":"teams", "target_conversation_id":"conv-nora",
-        }));
-        assert!(!failed, "{result}");
-        let id = w.arc().list_scheduled_tasks().unwrap().iter().find(|task| task.title == "Synthetic reminder").unwrap().id.clone();
-        w.clock.advance(60_000);
-        w.settle();
-        assert_eq!(w.status(&id), "completed");
-        assert_eq!(w.sent().len(), 1);
-        assert!(w.sent()[0].contains("Synthetic reminder news."), "{:?}", w.sent());
-        w.clock.advance(60_000);
-        w.settle();
-        assert_eq!(w.sent().len(), 1);
-    }
+        }),
+    );
+    assert!(!failed, "{result}");
+    let id = w
+        .arc()
+        .list_scheduled_tasks()
+        .unwrap()
+        .iter()
+        .find(|task| task.title == "Synthetic reminder")
+        .unwrap()
+        .id
+        .clone();
+    w.clock.advance(60_000);
+    w.settle();
+    assert_eq!(w.status(&id), "completed");
+    assert_eq!(w.sent().len(), 1);
+    assert!(
+        w.sent()[0].contains("Synthetic reminder news."),
+        "{:?}",
+        w.sent()
+    );
+    w.clock.advance(60_000);
+    w.settle();
+    assert_eq!(w.sent().len(), 1);
+    let captured = w.teams.as_ref().unwrap().sent();
+    println!(
+        "{}",
+        json!({
+            "scenario":"reminder-retry", "native_send_count":captured.len(),
+            "conversation_id":captured[0].conversation_id, "task_status":w.status(&id),
+            "captured_text":captured[0].text,
+        })
+    );
+}
 
-    pub(crate) fn prove_left_reaches_only_an_open_job() {
-        let model = ScriptedModel::new(|_, request| {
-            let prompt = newest_prompt(request);
-            if let Some((_, handoff)) = prompt.split_once("handoff id ") {
-                let key = handoff.split(';').next().unwrap();
-                return Ok(call("leave-news", "rest", json!({
+pub(crate) fn prove_left_reaches_only_an_open_job() {
+    let model = ScriptedModel::new(|_, request| {
+        let prompt = newest_prompt(request);
+        if let Some((_, handoff)) = prompt.split_once("handoff id ") {
+            let key = handoff.split(';').next().unwrap();
+            return Ok(call(
+                "leave-news",
+                "rest",
+                json!({
                     "reason":"The synthetic question is no longer needed.",
                     "left":[{"id":key,"why":"The synthetic question is no longer needed."}],
-                })));
-            }
-            if prompt.contains("was not asked or passed on") {
-                return Ok(say("Nothing else to ask."));
-            }
-            if has_result(request) {
-                return Ok(say("Waiting for the synthetic answer."));
-            }
-            Ok(call("ask-job", "hand_off", json!({"ask":"Which synthetic tram?"})))
-        });
-        let w = world(model);
-        let id = w.hand_off(&comparison()).remove(0);
-        w.settle();
-        assert_eq!(w.status(&id), "completed");
-        assert!(w.sent().is_empty());
-        assert!(w.arc().list_scheduled_tasks().unwrap().iter().all(|task| !task.id.starts_with("wake-")));
-        let record = w.arc().get_record(ouro_arc::KIND_HAND_OFFS, &id).unwrap().unwrap();
-        assert_eq!(record.body["said_n"], 1, "{record:?}");
-        let before = w.arc().list_habit_receipts(Some(&id)).unwrap().len();
-        w.clock.advance(60_000);
-        w.settle();
-        assert_eq!(w.arc().list_habit_receipts(Some(&id)).unwrap().len(), before);
-    }
+                }),
+            ));
+        }
+        if prompt.contains("was not asked or passed on") {
+            return Ok(say("Nothing else to ask."));
+        }
+        if has_result(request) {
+            return Ok(say("Waiting for the synthetic answer."));
+        }
+        Ok(call(
+            "ask-job",
+            "hand_off",
+            json!({"ask":"Which synthetic tram?"}),
+        ))
+    });
+    let w = world(model);
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(w.status(&id), "completed");
+    assert!(w.sent().is_empty());
+    assert!(
+        w.arc()
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| !task.id.starts_with("wake-"))
+    );
+    let record = w
+        .arc()
+        .get_record(ouro_arc::KIND_HAND_OFFS, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.body["said_n"], 1, "{record:?}");
+    let before = w.arc().list_habit_receipts(Some(&id)).unwrap().len();
+    w.clock.advance(60_000);
+    w.settle();
+    assert_eq!(
+        w.arc().list_habit_receipts(Some(&id)).unwrap().len(),
+        before
+    );
+}
 
 #[test]
 fn a_finished_job_never_makes_a_second_notification_task() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
     w.settle();
-    assert!(w.arc().list_scheduled_tasks().unwrap().iter().all(|r| !r.id.starts_with("wake-")));
+    assert!(
+        w.arc()
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|r| !r.id.starts_with("wake-"))
+    );
     assert_eq!(w.sent().len(), 1);
     assert_eq!(w.status(&id), "completed");
 }
@@ -301,18 +381,34 @@ pub(crate) fn prove_a_peer_gets_the_jobs_work() {
         if has_result(request) {
             Ok(say("Synthetic job result."))
         } else {
-            Ok(call("lookup", "read_file", json!({"path":lookup.lock().unwrap().as_ref().unwrap()})))
+            Ok(call(
+                "lookup",
+                "read_file",
+                json!({"path":lookup.lock().unwrap().as_ref().unwrap()}),
+            ))
         }
     });
-    let w = world_with_agent(model, json!({"senses":{"cli":{"enabled":true},"teams":{"enabled":true},"a2a":{"enabled":true}}}));
+    let w = world_with_agent(
+        model,
+        json!({"senses":{"cli":{"enabled":true},"teams":{"enabled":true},"a2a":{"enabled":true}}}),
+    );
     let path = w.root.join("synthetic-fares.txt");
-    std::fs::write(&path, "synthetic_fare_lookup_succeeded: tram A is 2 euros cheaper.").unwrap();
+    std::fs::write(
+        &path,
+        "synthetic_fare_lookup_succeeded: tram A is 2 euros cheaper.",
+    )
+    .unwrap();
     *file.lock().unwrap() = Some(path);
     let peer = "did:key:zSyntheticPeer";
-    std::fs::write(w.root.join("friends").join("synthetic-peer.json"), json!({
-        "id":"synthetic-peer","name":"Synthetic peer","kind":"agent","trustLevel":"friend",
-        "externalIds":[{"provider":"a2a","externalId":peer}],
-    }).to_string()).unwrap();
+    std::fs::write(
+        w.root.join("friends").join("synthetic-peer.json"),
+        json!({
+            "id":"synthetic-peer","name":"Synthetic peer","kind":"agent","trustLevel":"friend",
+            "externalIds":[{"provider":"a2a","externalId":peer}],
+        })
+        .to_string(),
+    )
+    .unwrap();
     let captured = TeamsSense::connect_as(&w.daemon, &w.root, w.model.clone(), "a2a");
     let mut input = comparison();
     input["answer_to"] = json!({"sense":"a2a","conversation_id":peer,"for":peer});
@@ -323,7 +419,15 @@ pub(crate) fn prove_a_peer_gets_the_jobs_work() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].conversation_id, peer);
     assert!(sent[0].text.contains("read_file"), "{sent:?}");
-    assert!(w.model.requests().iter().flat_map(|r| &r.messages).flat_map(|m| &m.content).any(|block| matches!(block, ouro_core::ContentBlock::ToolResult {content,is_error:false,..} if content.contains("synthetic_fare_lookup_succeeded"))));
+    let read_succeeded = w.model.requests().iter().flat_map(|r| &r.messages).flat_map(|m| &m.content).any(|block| matches!(block, ouro_core::ContentBlock::ToolResult {content,is_error:false,..} if content.contains("synthetic_fare_lookup_succeeded")));
+    assert!(read_succeeded);
+    println!(
+        "{}",
+        json!({
+            "scenario":"job-to-peer", "native_send_count":sent.len(), "conversation_id":sent[0].conversation_id,
+            "successful_file_read":read_succeeded, "captured_text":sent[0].text,
+        })
+    );
     w.clock.advance(60_000);
     w.settle();
     assert_eq!(captured.sent().len(), 1);
@@ -341,19 +445,34 @@ pub(crate) fn prove_a_saved_source_does_not_override_the_destination() {
         }
     });
     let w = world(model);
-    w.teams.as_ref().unwrap().inbound(&serde_json::from_value(json!({
-        "idempotency_key":"source-ask","transport":"teams","conversation_id":"conv-source",
-        "thread_id":"source-thread","sender_external_id":"nora-ext","sent_at":0,
-        "content_blocks":[{"type":"text","text":"Hand a synthetic job to Nora"}],
-        "attachments":[],"transport_meta":{"message_id":"source-message"},
-    })).unwrap());
+    w.teams.as_ref().unwrap().inbound(
+        &serde_json::from_value(json!({
+            "idempotency_key":"source-ask","transport":"teams","conversation_id":"conv-source",
+            "thread_id":"source-thread","sender_external_id":"nora-ext","sent_at":0,
+            "content_blocks":[{"type":"text","text":"Hand a synthetic job to Nora"}],
+            "attachments":[],"transport_meta":{"message_id":"source-message"},
+        }))
+        .unwrap(),
+    );
     w.settle();
     let sent = w.teams.as_ref().unwrap().sent();
-    let target = sent.iter().filter(|p| p.conversation_id == "conv-nora").collect::<Vec<_>>();
+    let target = sent
+        .iter()
+        .filter(|p| p.conversation_id == "conv-nora")
+        .collect::<Vec<_>>();
     assert_eq!(target.len(), 1, "{sent:?}");
     assert_eq!(target[0].in_reply_to.as_deref(), Some("msg-7"));
-    assert!(target[0].text.contains("Synthetic destination result."), "{sent:?}");
-    assert!(w.arc().list_scheduled_tasks().unwrap().iter().all(|task| !task.id.starts_with("wake-")));
+    assert!(
+        target[0].text.contains("Synthetic destination result."),
+        "{sent:?}"
+    );
+    assert!(
+        w.arc()
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| !task.id.starts_with("wake-"))
+    );
 }
 
 #[test]
@@ -580,7 +699,11 @@ fn a_handed_off_job_survives_a_restart() {
     assert!(claimed.is_some());
     w.teams.take().unwrap().close(&w.daemon);
     (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
-    w.teams = Some(TeamsSense::connect_with_model(&w.daemon, &w.root, w.model.clone()));
+    w.teams = Some(TeamsSense::connect_with_model(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 1, "{sent:#?}");

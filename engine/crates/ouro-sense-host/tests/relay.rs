@@ -31,30 +31,60 @@ fn relay(rig: &Rig, text: &str, key: &str) -> Relayed {
     legacy_relay(&rig.host, "chat", "c1", &handed, Trust::Family).unwrap()
 }
 
-fn legacy_relay(host: &Host, sense: &str, chat: &str, handed: &Handed<'_>, trust: Trust) -> Result<Relayed, String> {
-    if host.was_handed(sense, handed.key).map_err(|e| e.to_string())? {
+fn legacy_relay(
+    host: &Host,
+    sense: &str,
+    chat: &str,
+    handed: &Handed<'_>,
+    trust: Trust,
+) -> Result<Relayed, String> {
+    if host
+        .was_handed(sense, handed.key)
+        .map_err(|e| e.to_string())?
+    {
         return Ok(Relayed::AlreadyHanded);
     }
-    if host.store().get_side_effect(handed.key).map_err(|e| e.to_string())?.is_some() {
+    if host
+        .store()
+        .get_side_effect(handed.key)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
         return Ok(Relayed::NoRunningTurn);
     }
-    let Some(turn) = host.active_turns_snapshot().into_iter().find(|t| t.conversation_id == chat) else {
+    let Some(turn) = host
+        .active_turns_snapshot()
+        .into_iter()
+        .find(|t| t.conversation_id == chat)
+    else {
         return Ok(Relayed::NoRunningTurn);
     };
     if handed.from == turn.session_id || handed.from == format!("{}:{chat}#side", turn.transport) {
         return Ok(Relayed::NoRunningTurn);
     }
-    let mut p = host.relay_requester(&turn.session_id)?.ok_or("legacy fixture has no person")?;
+    let mut p = host
+        .relay_requester(&turn.session_id)?
+        .ok_or("legacy fixture has no person")?;
     p.idempotency_key = handed.journal_key();
-    p.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text { text: handed.framed() }];
+    p.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
+        text: handed.framed(),
+    }];
     p.attachments.clear();
     if !p.transport_meta.is_object() {
         p.transport_meta = json!({});
     }
     p.transport_meta["relay"] = handed.meta(trust);
-    p.transport_meta["mode"] = json!(if trust < Trust::Family { "queue" } else { "steer" });
+    p.transport_meta["mode"] = json!(if trust < Trust::Family {
+        "queue"
+    } else {
+        "steer"
+    });
     let ack = host.take_in(sense, p).map_err(|e| e.to_string())?;
-    Ok(if ack.duplicate { Relayed::AlreadyHanded } else { Relayed::Handed })
+    Ok(if ack.duplicate {
+        Relayed::AlreadyHanded
+    } else {
+        Relayed::Handed
+    })
 }
 
 fn dm(key: &str, text: &str) -> ouro_sense_sdk::InboundParams {

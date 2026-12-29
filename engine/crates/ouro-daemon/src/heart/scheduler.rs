@@ -1384,14 +1384,18 @@ impl BackgroundScheduler {
                 return ReminderVerdict::Delivered;
             }
             let handed = (|| -> ouro_arc::Result<bool> {
-                let Some(blob) = arc.session_history_blob(&run_session)? else { return Ok(false); };
+                let Some(blob) = arc.session_history_blob(&run_session)? else {
+                    return Ok(false);
+                };
                 let history: Vec<ouro_core::Message> = serde_json::from_str(&blob)?;
                 crate::resume::handed(arc, &history, &run_session, &key, sense, conv)
             })();
             match handed {
                 Ok(true) => return ReminderVerdict::Handed,
                 Ok(false) => {}
-                Err(e) => report.errors.push(format!("could not verify the reminder's handoff: {e}")),
+                Err(e) => report
+                    .errors
+                    .push(format!("could not verify the reminder's handoff: {e}")),
             }
             let current = arc
                 .get_scheduled_task(&claimed.task.id)
@@ -1581,7 +1585,10 @@ impl BackgroundScheduler {
                 report.errors.push(text.clone());
                 diagnostic = Some(text.clone());
             }
-            None | Some(ReminderVerdict::Delivered | ReminderVerdict::Handed | ReminderVerdict::Rested(_)) => {
+            None
+            | Some(
+                ReminderVerdict::Delivered | ReminderVerdict::Handed | ReminderVerdict::Rested(_),
+            ) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
                 let again = (task_outcome == "failed" && claimed.task.one_shot)

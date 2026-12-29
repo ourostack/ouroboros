@@ -4,8 +4,8 @@
 
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
-use serde_json::{Value, json};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 /// The origin and evidence of a handoff, saved with it rather than inferred from the next speaker.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

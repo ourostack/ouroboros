@@ -448,7 +448,14 @@ impl Rest {
 }
 
 /// What `rest` takes. The last two are only for a phone call.
-const FIELDS: [&str; 6] = ["reason", "react", "react_to", "hang_up", "hang_up_silently", "left"];
+const FIELDS: [&str; 6] = [
+    "reason",
+    "react",
+    "react_to",
+    "hang_up",
+    "hang_up_silently",
+    "left",
+];
 
 impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
@@ -499,7 +506,9 @@ impl ToolExecutor for Rest {
         };
         let mut receipt = json!({"session":ctx.session_id, "reason":reason});
         if !call.input["left"].is_null() {
-            let left = match serde_json::from_value::<Vec<ouro_sense_host::relay::Left>>(call.input["left"].clone()) {
+            let left = match serde_json::from_value::<Vec<ouro_sense_host::relay::Left>>(
+                call.input["left"].clone(),
+            ) {
                 Ok(left) => left,
                 Err(e) => return ToolOutcome::error(format!("left needs [{{id, why}}]: {e}")),
             };

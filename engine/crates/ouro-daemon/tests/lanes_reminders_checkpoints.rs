@@ -288,18 +288,21 @@ impl TeamsSense {
         Self::connect_with_model(daemon, root, Arc::new(SyntheticModel))
     }
 
-    pub(crate) fn connect_with_model(daemon: &Arc<Daemon>, root: &Path, model: Arc<dyn ModelExecutor>) -> Self {
+    pub(crate) fn connect_with_model(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Self {
         Self::connect_as(daemon, root, model, "teams")
     }
 
-    pub(crate) fn connect_as(daemon: &Arc<Daemon>, root: &Path, model: Arc<dyn ModelExecutor>, sense: &str) -> Self {
-        let host = build_sense_host(
-            Arc::clone(daemon),
-            model,
-            LaneName::Outward,
-            vec![],
-        )
-        .unwrap();
+    pub(crate) fn connect_as(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        model: Arc<dyn ModelExecutor>,
+        sense: &str,
+    ) -> Self {
+        let host = build_sense_host(Arc::clone(daemon), model, LaneName::Outward, vec![]).unwrap();
         let (_path, token) = ensure_sense_token(root, sense).unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
