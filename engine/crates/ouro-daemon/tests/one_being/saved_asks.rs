@@ -823,10 +823,14 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
         );
         println!("outcome={outcome}; {}", detail["decision"]);
         let store = c.daemon.arc_store().unwrap();
-        let mut body = detail["record"].clone();
+        let record = store
+            .get_record("obligations", id.as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut body = record.body;
         body["ask"] = json!({"unreadable":true});
         store
-            .put_record("obligations", id.as_str().unwrap(), &body)
+            .cas_update("obligations", id.as_str().unwrap(), record.generation, &body)
             .unwrap();
         let unreadable = c.track(json!({"action":"ask","id":id})).unwrap();
         assert_eq!(unreadable["state"], "closed");

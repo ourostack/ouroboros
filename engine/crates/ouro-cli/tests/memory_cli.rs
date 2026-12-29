@@ -767,9 +767,12 @@ fn a_closed_asks_cli_keeps_agreement_historical() {
             "state":"go","owners":["Sam"],"steps":["coffee","cups"],"covers":["coffee"]}),
         );
         let id = opened["id"].as_str().unwrap();
-        let mut body = store.get_record("obligations", id).unwrap().unwrap().body;
+        let record = store.get_record("obligations", id).unwrap().unwrap();
+        let mut body = record.body;
         body["nextAction"] = json!("ask Sam");
-        store.put_record("obligations", id, &body).unwrap();
+        store
+            .cas_update("obligations", id, record.generation, &body)
+            .unwrap();
         let active = call(&["obligations", "--show", id, "--bundle", b]);
         assert!(active.stdout.contains("Step left: coffee"), "{active:?}");
         assert!(active.stdout.contains("Not agreed: cups"), "{active:?}");
@@ -788,10 +791,13 @@ fn a_closed_asks_cli_keeps_agreement_historical() {
                 "needs":[{"question":"Which cups?","of":"Sam","by":"Friday","if_no_answer":"wait"}]}));
         }
         track(json!({"action":"close","id":id,"outcome":outcome,"note":"finished reviewing"}));
-        let mut body = store.get_record("obligations", id).unwrap().unwrap().body;
+        let record = store.get_record("obligations", id).unwrap().unwrap();
+        let mut body = record.body;
         body["nextAction"] = json!("ask Sam");
         body["latestNote"] = json!("review finished");
-        store.put_record("obligations", id, &body).unwrap();
+        store
+            .cas_update("obligations", id, record.generation, &body)
+            .unwrap();
         let closed = call(&["obligations", "--show", id, "--bundle", b]);
         assert!(closed.stdout.contains("historical decision:"), "{closed:?}");
         assert!(closed.stdout.contains("Step done: coffee"), "{closed:?}");
@@ -828,8 +834,12 @@ fn a_closed_asks_cli_keeps_agreement_historical() {
         let decision = shown["data"]["decision"].as_str().unwrap();
         assert!(decision.contains("historical decision:"), "{decision}");
         assert!(decision.ends_with("no current scope"), "{decision}");
+        let record = store.get_record("obligations", id).unwrap().unwrap();
+        let mut body = record.body;
         body["ask"] = json!({"unreadable":true});
-        store.put_record("obligations", id, &body).unwrap();
+        store
+            .cas_update("obligations", id, record.generation, &body)
+            .unwrap();
         let unreadable = call(&["obligations", "--show", id, "--bundle", b]);
         assert!(
             unreadable.stdout.contains("unreadable historical decision"),
