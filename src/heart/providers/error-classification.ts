@@ -38,6 +38,11 @@ export function isNetworkError(error: Error): boolean {
   return NETWORK_ERROR_MESSAGE_PATTERNS.some((pat) => msg.includes(pat))
 }
 
+/** The provider answered with no choice in it: no text, no tool call and no reason. Taken for an answer, it ends the turn in silence. */
+export class NoChoicesError extends Error {
+  constructor() { super("the model's reply had nothing in it") }
+}
+
 // Provider-specific overrides for the standard HTTP→classification mapping.
 // Each override is consulted before the default rule for its category.
 export interface ClassifyHttpOverrides {
@@ -67,7 +72,7 @@ export function classifyHttpError(
     if (overrides?.isUsageLimit?.(error)) return "usage-limit"
     return "rate-limit"
   }
-  if (overrides?.isServerError?.(error) || (status !== undefined && status >= 500)) {
+  if (error instanceof NoChoicesError || overrides?.isServerError?.(error) || (status !== undefined && status >= 500)) {
     return "server-error"
   }
   if (isNetworkError(error)) return "network-error"

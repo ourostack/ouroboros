@@ -2,6 +2,7 @@ import { heldBackForMark, printedCallAt } from "./printed-tool-calls";
 import type OpenAI from "openai";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ChannelCallbacks } from "./core";
+import { NoChoicesError } from "./providers/error-classification";
 
 export interface UsageData {
   input_tokens: number;
@@ -704,6 +705,8 @@ export async function streamChatCompletion(
   eagerSettleStreaming = true,
   /** The provider's own markup for a tool call. Text from the first mark on is never shown. */
   callMarks: readonly string[] = [],
+  /** Throws when a chunk says the provider failed in some way of its own. */
+  checkChunk?: (chunk: unknown) => void,
 ): Promise<TurnResult> {
   emitNervesEvent({
     component: "engine",
@@ -724,6 +727,7 @@ export async function streamChatCompletion(
     { id: string; name: string; arguments: string }
   > = {};
   let streamStarted = false;
+  let sawChoice = false;
   let usage: UsageData | undefined;
   let finishReason: ProviderFinishReason | null = null;
   let refused = false;
@@ -795,6 +799,7 @@ export async function streamChatCompletion(
   try {
     for await (const chunk of response) {
       if (signal?.aborted) break;
+      checkChunk?.(chunk);
     // Capture usage from final chunk (sent when stream_options.include_usage is true)
     if (chunk.usage) {
       const u = chunk.usage;
@@ -808,7 +813,8 @@ export async function streamChatCompletion(
         total_tokens: u.total_tokens,
       };
     }
-      const choice = chunk.choices[0];
+      const choice = chunk.choices?.[0];
+      if (choice) sawChoice = true;
       if (choice?.finish_reason != null) {
         let reason: ProviderFinishReason;
         switch (choice.finish_reason) {
@@ -874,6 +880,7 @@ export async function streamChatCompletion(
         }
       }
     }
+    if (!sawChoice && !signal?.aborted) throw new NoChoicesError();
   } catch (error) {
     textOutput.discard();
     answerStreamer.cancel();

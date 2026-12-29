@@ -57,6 +57,8 @@ describe("a MiniMax reply that says it failed in base_resp", () => {
     expect(await failure(turn())).toMatchObject({ is: "usage-limit" })
     asJson({ error: "no such model" })
     expect(await failure(turn())).toMatchObject({ is: "unknown", message: "no such model" })
+    asJson({ error: { type: "made_up" } })
+    expect(await failure(turn())).toMatchObject({ is: "unknown", message: '{"type":"made_up"}' })
   })
 
   it("fails a reply that breaks off with a refusal after some text", async () => {
@@ -92,8 +94,10 @@ describe("a reply with no choices in it", () => {
     expect(await failure(turn())).toMatchObject(wanted)
     asStream({ id: "made-up" })
     expect(await failure(turn())).toMatchObject(wanted)
-    asJson({ id: "made-up" })
-    expect(await failure(turn())).toMatchObject(wanted)
+    for (const body of [{ id: "made-up" }, null]) {
+      asJson(body)
+      expect(await failure(turn())).toMatchObject(wanted)
+    }
   })
 
   it("is no failure when the turn was stopped", async () => {
