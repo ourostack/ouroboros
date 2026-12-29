@@ -1,0 +1,1 @@
+`ouro-v2 doctor` has a new `answering` line for an agent on several machines. It is green only when two of them have a working sense for people and aren't paused. It names a copy that is paused, can't reach people, only stands by for Teams or hasn't said enough to tell.
