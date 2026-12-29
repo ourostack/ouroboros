@@ -88,9 +88,11 @@ const TIMED_OUT: V2Answer = { exitCode: null, stdout: "", stderr: "" }
 describe("ouro up", () => {
   it("names ouro commands in a failed start's guidance", async () => {
     v2Agent("ada", "stopped")
-    const { deps } = cli({ "up ada": { exitCode: 1, stdout: "", stderr: "up failed: daemon did not report healthy on loopback within 30s. Fix: run `ouro-v2 doctor --bundle /b/ada.ouro --json` or `ouro-v2 up --foreground` to inspect startup.\n" } })
-    const result = await runOuroCli(["up"], { ...deps, isTTY: false })
-    expect(result).toContain("Fix: run `ouro doctor --agent ada` to see why.")
+    for (const which of ["--agent ada", "--bundle /b/ada.ouro"]) {
+      const { deps } = cli({ "up ada": { exitCode: 1, stdout: "", stderr: `up failed: daemon did not report healthy on loopback within 30s. Fix: run \`ouro-v2 doctor --bundle /b/ada.ouro --json\` or \`ouro-v2 up ${which} --foreground\` to inspect startup.\n` } })
+      const result = await runOuroCli(["up"], { ...deps, isTTY: false })
+      expect(result).toContain("Fix: run `ouro doctor --agent ada` to see why.")
+    }
   })
 
   it("points to ouro-v2 itself when it said nothing, because ouro up hides what it prints", async () => {
