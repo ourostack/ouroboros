@@ -1,0 +1,1 @@
+On a computer where every agent runs on ouro-v2, `ouro logs` no longer says that ouro-v2 writes no daemon log. It names each log file there is and when it was last written, or says that there is none.

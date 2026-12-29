@@ -513,6 +513,30 @@ fn a_stale_sweep_cannot_retire_the_retry_of_a_reply_carrying_a_hand_off() {
     overlapping_sweeps(Say::Act, 10);
 }
 
+/// A stopping daemon says it has stopped only after this, and `down` waits seconds for that.
+#[test]
+fn a_host_stops_at_once_while_a_resend_waits_for_its_sense() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let then: Then = Box::new(move |_, _| TurnReply::Text(format!("It works. {LINK}")));
+    let chat = Chat::on(clock.clone(), true, then);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+    awaiting_retry(&chat);
+    let receipt = Arc::new(Hold::default());
+    let held = receipt.clone();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.arrive_and_wait()));
+    clock.advance(60_000);
+    receipt.wait_arrived();
+
+    let began = std::time::Instant::now();
+    chat.rig.host.shutdown();
+    let took = began.elapsed();
+    receipt.release();
+    chat.client.shutdown();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
 fn overlapping_sweeps(answer: Say, minutes_later: u64) {
     const KEY: &str = "out:chat:chat-dm:k2:1";
     let reply = format!("It works. {LINK}");

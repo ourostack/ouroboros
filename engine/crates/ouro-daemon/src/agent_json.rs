@@ -119,6 +119,58 @@ pub fn enable_sense(
     Ok(true)
 }
 
+/// Turns `sync` on with `origin` in the `agent.json` of the bundle at `root`, and names `branch` as
+/// the one it syncs when the file names none. Whether that changed the file: a change is pushed to
+/// every other copy of the agent.
+pub fn enable_sync(root: &Path, branch: Option<&str>) -> Result<bool, String> {
+    let path = root.join("agent.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let new = with_sync_on(&text, branch)?;
+    if new == text {
+        return Ok(false);
+    }
+    crate::models::write_atomically(&path, &new)?;
+    Ok(true)
+}
+
+fn with_sync_on(text: &str, branch: Option<&str>) -> Result<String, String> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = &text[..text.len() - body.len()];
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("agent.json is not valid JSON: {e}"))?;
+    if !root.is_object() {
+        return Err("agent.json must hold a JSON object".into());
+    }
+    let now = &root["sync"];
+    let mut set = Vec::new();
+    if let Some(branch) = branch.filter(|_| now["branch"].as_str().is_none_or(str::is_empty)) {
+        set.push(("branch", Value::from(branch)));
+    }
+    if now["remote"].as_str().is_some_and(|r| r != "origin") {
+        set.push(("remote", "origin".into()));
+    }
+    if now["enabled"] != true {
+        set.push(("enabled", true.into()));
+    }
+    let top = body.find('{').unwrap_or_default();
+    let mut edited = match member(body, top, "sync") {
+        None => insert(body, top, r#""sync": {}"#),
+        Some(sync) if !now.is_object() => replace(body, sync, "{}"),
+        Some(_) => body.to_string(),
+    };
+    for (key, value) in set {
+        let Some(sync) = member(&edited, top, "sync") else {
+            break;
+        };
+        edited = match member(&edited, sync.start, key) {
+            Some(at) => replace(&edited, at, &value.to_string()),
+            None => insert(&edited, sync.start, &format!("\"{key}\": {value}")),
+        };
+    }
+    Ok(format!("{bom}{edited}"))
+}
+
 /// `text` (an `agent.json`) with `senses.<sense>.enabled` true and the sense's settings kept.
 fn with_sense_on(text: &str, sense: &str) -> Result<String, String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -232,6 +284,33 @@ fn member(text: &str, object: usize, key: &str) -> Option<Range<usize>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_goes_on_and_the_rest_of_the_file_stays() {
+        let on = |text: &str, branch| with_sync_on(text, branch).unwrap();
+        for same in [
+            r#"{"sync": {"enabled": true}, "a": 1}"#,
+            r#"{"sync": {"enabled": true, "remote": "origin", "branch": "trunk"}}"#,
+        ] {
+            assert_eq!(on(same, None), same);
+        }
+        assert_eq!(
+            on("{\n  \"version\": 2\n}\n", None),
+            "{\n  \"sync\": {\"enabled\": true},\n  \"version\": 2\n}\n"
+        );
+        let read = |text: &str, branch| -> Value {
+            serde_json::from_str::<Value>(&on(text, branch)).unwrap()["sync"].clone()
+        };
+        let all = serde_json::json!({"enabled": true, "remote": "origin", "branch": "trunk"});
+        let elsewhere = r#"{"sync": {"enabled": false, "remote": "backup"}}"#;
+        assert_eq!(read(elsewhere, Some("trunk")), all);
+        let named = r#"{"sync": {"enabled": true, "remote": "origin", "branch": "trunk"}}"#;
+        assert_eq!(read(named, Some("other")), all);
+        assert_eq!(
+            read(r#"{"sync": null}"#, None),
+            serde_json::json!({"enabled": true})
+        );
+    }
 
     #[test]
     fn an_mcp_switch_honours_a_new_pin_and_undoes_a_failed_handoff() {

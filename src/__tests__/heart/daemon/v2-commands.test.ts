@@ -650,4 +650,26 @@ describe("commands that find the agent, and v1's own ones asked of an agent on o
     await cli(home({ slugger: "v2", butler: "v1" }), { tailLogs }).run("logs")
     expect(tailLogs).toHaveBeenCalledTimes(1)
   })
+
+  it("says in `ouro logs` where and when each ouro-v2 daemon last wrote a log, and that there is none only when there is none", async () => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2", quiet: "v2" })
+    const said = async () => ((await cli(bundlesRoot).run("logs").catch((error: Error) => error)) as Error).message
+    expect(await said()).toContain("ouro-v2 has written no daemon log file here either.")
+    const logs = ["other", "slugger"].map((agent) => path.join(bundlesRoot, `${agent}.ouro`, "state", "daemon.log"))
+    for (const log of logs) {
+      fs.mkdirSync(path.dirname(log))
+      fs.writeFileSync(log, "stopped\n")
+    }
+    const lastWeek = new Date("2026-12-01T08:00:00.000Z")
+    fs.utimesSync(logs[0], lastWeek, lastWeek)
+    const message = await said()
+    expect(message).toContain(`${logs[0]} at 2026-12-01T08:00:00.000Z`)
+    expect(message).toContain(`${logs[1]} at ${fs.statSync(logs[1]).mtime.toISOString()}`)
+    expect(message).toContain("one started since may write no log")
+    expect(message).not.toContain("quiet.ouro")
+    expect(message).not.toContain("written no daemon log")
+    expect(message).toContain("Run: ouro doctor")
+    const card = CLI_COMMANDS.find(({ name }) => name === "logs")?.ax?.errors?.find(({ code }) => code === "runs-on-v2")
+    expect(card?.means).toContain("the text names any log ouro-v2's daemon wrote")
+  })
 })

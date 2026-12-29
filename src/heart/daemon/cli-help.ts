@@ -119,7 +119,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   clone: {
     category: "Lifecycle",
-    description: "Clone an existing agent bundle from a git remote onto this machine",
+    description: "Bring an existing agent to this machine from its git remote. An agent on ouro-v2 is also unlocked, started and checked for what it could do elsewhere and can't here",
     usage: "ouro clone <remote> [--agent <name>]",
     example: "ouro clone https://github.com/user/myagent.ouro.git",
   },

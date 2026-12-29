@@ -69,6 +69,7 @@ describe("how ouro runs in this terminal", () => {
 
   it("replaces only commands", () => {
     expect(commandsHere("Ada: ouro updates itself. See: ouro doctor --agent Ada, or `ouro up`\nouro status", "~/o")).toBe("Ada: ouro updates itself. See: ~/o doctor --agent Ada, or `~/o up`\n~/o status")
+    expect(commandsHere("run `ouro vault unlock --agent Ada` on each of them, then `ouro use --agent Ada` here", "~/o")).toBe("run `ouro vault unlock --agent Ada` on each of them, then `~/o use --agent Ada` here")
   })
 
   it("is ouro where npx installed nothing", () => expect(ouroHere({ homeDir: home, searchPath: "", platform: "linux" })).toBe("ouro"))

@@ -16,11 +16,13 @@ mod backup_cli;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
+mod clone_cli;
 mod doctor_build;
 mod doctor_custody;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
+mod doctor_moved;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
@@ -274,6 +276,41 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 status --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
+        name: "clone",
+        aliases: &[],
+        summary: "Bring an agent to this computer from its git remote: fetch it, turn its sync on, check that its vault opens, start it, and list what it could do on its other computers and can't do here (`doctor --moved`). Run it again after a stop and it goes on from there",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "remote",
+            description: "The git remote of the agent's bundle, as `git clone` takes it",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[Flag::str_opt(
+            "agent",
+            "The agent's name here (default: the remote's last part, without .ouro.git)",
+        )],
+        refusals: &[
+            "agent_json_unwritable",
+            "branch_missing",
+            "clone_failed",
+            "folder_taken",
+            "folder_unwritable",
+            "git_missing",
+            "no_home",
+            "not_an_agent",
+            "remote_unreachable",
+            "runs_on_v1",
+            "vault_locked",
+            "vault_unreachable",
+            "vault_unusable",
+        ],
+        example: "ouro-v2 clone https://github.com/you/ada.ouro.git",
+    },
+    Command {
         name: "up",
         aliases: &[],
         summary: "Start the daemon and check its health. Plain up sets up automatic startup on Mac and Linux and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
@@ -495,6 +532,10 @@ const COMMANDS: &[Command] = &[
             Flag::str_opt(
                 "sense",
                 "Also have this one sense, such as imessage, try the service it stands for, and call no model",
+            ),
+            Flag::bool_opt(
+                "moved",
+                "After a move to this machine: try each thing the agent could do before (senses, models, tool servers, Mac-only readers, sign-ins), and list what works here, what doesn't and how to bring it, and what couldn't be tried. Calls the models and starts the tool servers",
             ),
             Flag::bool_opt(
                 "all",
@@ -2488,10 +2529,12 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    let gets_minder = !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|f| root.parent() == Some(f.as_path()));
     let minded = || {
-        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
-        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        if kept && !uses_synthetic {
+        if gets_minder {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2652,7 +2695,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         }
         // Before anything can arrive or fall due.
         ouro_arc::close_state(&root);
-        let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
+        let mut beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
             .map(PathBuf::from)
@@ -2746,20 +2789,42 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             }
         };
         early_end::clear(&root);
-        // A service can start this process directly, with no `up` waiting for it to answer.
-        let minder = minded();
-        if !minder.is_empty() {
-            eprintln!("{TOOL_NAME}: {}", minder.trim());
+        if let Some(socket) = sense_socket_server {
+            server.own_sense_socket(socket);
         }
         drop(starting);
+        // A service can start this process directly, with no `up` waiting for it to answer. Its job
+        // can be slow to load, and neither a stop nor the next `up` waits for that.
+        if gets_minder {
+            let (root, agent) = (root.clone(), agent.clone());
+            std::thread::spawn(move || {
+                let minder = minder::for_up(&root, &agent);
+                if !minder.is_empty() {
+                    eprintln!("{TOOL_NAME}: {}", minder.trim());
+                }
+            });
+        }
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                drop(daemon.flush_snapshots_now());
+                let (daemon, senses) = (Arc::clone(&daemon), sense_host.clone());
+                // A turn cut off here goes on in the next daemon, so another copy must not take it.
+                let idle = move || daemon.active_turns(senses.as_deref()).is_empty();
+                if idle() {
+                    let (close, beating) = (server.closer(), beating.take());
+                    in_the_time_left(move || {
+                        // Nothing may start once the others hear that this one stopped.
+                        close();
+                        match idle() {
+                            true => drop(beating),
+                            false => std::mem::forget(beating),
+                        }
+                    });
+                }
+            });
             let _ = daemon.flush_snapshots_if_due();
-        }
-        if let Some(mut srv) = sense_socket_server {
-            srv.stop();
         }
         let _ = daemon.flush_snapshots_now();
         // First, so its descriptor is gone before a next daemon writes its own: sync may take a
@@ -3249,10 +3314,25 @@ fn after(sentence: &str) -> String {
     format!("{stop}{sentence}")
 }
 
+/// Does what a daemon ended by a signal still can, for as long as whoever ends it is likely to
+/// wait. A run that began just now can hold the scheduler up for longer than that.
+fn in_the_time_left(last: impl FnOnce() + Send + 'static) {
+    /// 10 s: Claude 12-28, half of [`startup::ENDS_WITHIN_S`], and telling the other machines
+    /// takes a second or two; a guess.
+    const LAST: Duration = Duration::from_secs(10);
+    let (did, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        last();
+        let _ = did.send(());
+    });
+    let _ = done.recv_timeout(LAST);
+}
+
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
+    let ran = read_descriptor(root);
     let systemd_unit = match startup::stop(agent, root) {
         Ok(unit) => unit,
         Err(problem) => {
@@ -3281,7 +3361,6 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             return refused(Box::new(failure("down", "stop_failed", problem, fix)));
         }
     };
-    // launchd ends the daemon with a signal, which leaves its descriptor in place.
     let by_service = answered && (launch_agent.is_some() || systemd_unit.is_some());
     let stays = if let Some(unit) = &systemd_unit {
         format!(
@@ -3296,7 +3375,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     } else {
         String::new()
     };
-    let Some(desc) = read_descriptor(root) else {
+    // One that its service ended has taken its record away, unless it was cut off.
+    let Some(desc) = read_descriptor(root).or(ran.filter(|_| by_service)) else {
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
@@ -4928,6 +5008,19 @@ fn execute(
             valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
         });
     }
+    if p.command == "doctor"
+        && has(p, "moved")
+        && let Some(other) = ["all", "fix", "tell", "sense"]
+            .into_iter()
+            .find(|o| has(p, o) || flag(p, o).is_some())
+    {
+        return Err(Usage {
+            thing: "--moved".into(),
+            problem: format!("`--moved` can't be combined with `--{other}`"),
+            fix: format!("leave out `--{other}`"),
+            valid: vec!["--moved".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
     if p.command == "doctor" && has(p, "dry-run") && !has(p, "fix") {
         return Err(Usage {
             thing: "--dry-run".into(),
@@ -4941,6 +5034,8 @@ fn execute(
 
     if p.command == "doctor"
         && !has(p, "dry-run")
+        // Always about this machine.
+        && !has(p, "moved")
         && (flag(p, "bundle").is_none() || flag(p, "tell").is_some())
         && let Some(result) = doctor_for_fleet(p)
     {
@@ -4950,6 +5045,11 @@ fn execute(
     // A backup is checked anywhere, before it is restored: no bundle needed.
     if p.command == "backup verify" {
         return backup_cli::verify(p);
+    }
+
+    // Its bundle isn't here yet.
+    if p.command == "clone" {
+        return clone_cli::run(p);
     }
 
     // The reader serves every agent on the Mac: no bundle needed.
@@ -5229,6 +5329,38 @@ fn execute_for_bundle(
         "peer-board" => peer_board_cli::run(&daemon, agent),
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
+        }
+        "doctor" if has(p, "moved") => {
+            let scope = match flag(p, "bundle") {
+                Some(bundle) => format!(" --bundle {}", memory_cli::shell_word(bundle)),
+                None => format!(" --agent {}", memory_cli::shell_word(&agent)),
+            };
+            let (data, text) = match doctor_moved::run(&daemon, &agent, &scope) {
+                Ok(told) => told,
+                Err(why) => return Ok(refused(why)),
+            };
+            let mut out = OutcomeBuilder::done("doctor", doctor_moved::headline(&data));
+            out.target = Some(AxRef {
+                kind: "bundle".into(),
+                id: agent,
+                name: None,
+            });
+            out.findings = data["ok"] != true;
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "asked the running daemon for each sense, model and tool server; `abilities` marks what gave no answer `untried`, and `compared_with` says which machines' records were read"
+                    .into(),
+            };
+            out.data = Some(data);
+            out.next = vec![next_step(
+                format!("{TOOL_NAME} doctor --moved{scope} --json"),
+                "after a fix, try everything again",
+            )];
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text,
+            }
         }
         "doctor" => {
             let mut data = report(&daemon, &agent, has(p, "probe"));

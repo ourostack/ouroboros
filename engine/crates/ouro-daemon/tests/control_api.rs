@@ -22,7 +22,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn write_file(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -1789,6 +1789,39 @@ fn a_stopping_daemon_leaves_a_newer_daemons_sense_socket() {
     }
     newer.stop();
     assert!(std::fs::symlink_metadata(&sock_path).is_err());
+}
+
+/// `down` returns once the descriptor is gone, and an `up` straight after it binds the same path.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_stopped_daemon_has_let_go_of_its_sense_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.migrate_arc().unwrap();
+    let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
+    let host = || {
+        let (daemon, model) = (Arc::clone(&daemon), Arc::clone(&model));
+        Arc::new(build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap())
+    };
+    let sock_path = ouro_daemon::default_sense_socket_path(&root);
+    let socket = ouro_daemon::SenseSocketServer::bind(&sock_path, host()).unwrap();
+    let server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::clone(&model),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    server.own_sense_socket(socket);
+
+    server.client().shutdown().unwrap();
+    let began = Instant::now();
+    while ouro_daemon::read_descriptor(&root).is_some() {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ouro_daemon::SenseSocketServer::bind(&sock_path, host()).unwrap();
 }
 
 /// A symlink at the socket path is someone's link, never a stale socket: binding refuses it and
