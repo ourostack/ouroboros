@@ -2190,7 +2190,8 @@ fn left_out_tokens(dropped: &[Message], saved: usize, question: Option<usize>) -
     let steps = dropped.iter().enumerate().skip(saved);
     let steps = steps.filter(|(i, _)| Some(*i) != question);
     steps
-        .map(|(_, m)| estimate_tokens(std::slice::from_ref(m)))
+        .map(|(_, m)| std::slice::from_ref(m))
+        .map(|m| estimate_tokens(m) + session_media_estimate_gap(m))
         .sum()
 }
 
@@ -7356,7 +7357,8 @@ impl Daemon {
         let mut left = 0;
         let unsettled_sends = self.unsettled_sends(&req.session, &history);
         // The saved chat keeps a turn that is still waiting. Only requests leave that out.
-        let mut save_from = resume::before_waiting(&shared.arc, &history, own)?;
+        let mut save_from =
+            resume::before_waiting(&shared.arc, &history, own, self.clock.now_ms())?;
         let cut = trim.messages_dropped.min(save_from);
         if trim.trimmed() {
             let (dropped, kept) = history.split_at_mut(cut);
@@ -8056,10 +8058,12 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
-        looped.save_from = match resume::before_waiting(&shared.arc, &history, looped.keep_from) {
-            Ok(save_from) => save_from,
-            Err(error) => return early_err(error.into()),
-        };
+        let now = self.clock.now_ms();
+        looped.save_from =
+            match resume::before_waiting(&shared.arc, &history, looped.keep_from, now) {
+                Ok(save_from) => save_from,
+                Err(error) => return early_err(error.into()),
+            };
         looped.turn = original_key.as_deref();
         looped.unsettled_sends = self.unsettled_sends(&req.session, &history);
         let rng = OsRng;

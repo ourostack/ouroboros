@@ -1,1 +1,1 @@
-- A message that waits for its next try, for example while the model provider is down, no longer starts over when other messages make the chat long enough to trim. Your agent goes on from what it had already done, so it doesn't send or do the same thing twice.
+- A message that waits for its next try, for example while the model provider is down or an approval is open, no longer starts over when other messages make the chat long enough to trim. Your agent goes on from what it had already done, so it doesn't send or do the same thing twice.
