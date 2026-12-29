@@ -1407,6 +1407,7 @@ function shellCommandsContainMailCacheSync(
 const VAULT_ITEM_GET = /\bvault\s+(?:-.*\s)?item\s+(?:-.*\s)?get\b/
 const ONLY_MENTION = new Set(["grep", "egrep", "rg", "git", "gh"])
 const ONLY_SAY = new Set(["echo", "printf"])
+const DEFINES_FUNCTION = /^\s*\S+\s*\(\s*\)/
 const COULD_RUN_WHAT_IS_SAID = /[$`|]|[<>]\(/
 const SHOWS = new Set("awk base bat cat column cut dd echo egrep expand fmt fold gawk grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd yq ! builtin busybox caffeinate command doas env eval exec nice nohup script setsid source stdbuf sudo time timeout uv uvx xargs".split(" "))
 const TAKES_SCRIPT = new Set("bash bun dash deno fish ksh node osascript perl php python ruby sh zsh".split(" "))
@@ -1424,7 +1425,7 @@ function readsVaultItem(command: string, said: boolean): boolean {
   return command.replace(/['"\\]/g, "").split(/[;&|\n`]|[$<>]\(/)
     .some(part => {
       const program = path.posix.basename(part.trim().split(/\s+/)[0]!)
-      return VAULT_ITEM_GET.test(part) && !ONLY_MENTION.has(program) && !(said && ONLY_SAY.has(program))
+      return VAULT_ITEM_GET.test(part) && (DEFINES_FUNCTION.test(part) || (!ONLY_MENTION.has(program) && !(said && ONLY_SAY.has(program))))
     })
 }
 

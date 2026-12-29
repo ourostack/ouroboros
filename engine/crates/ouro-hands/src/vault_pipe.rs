@@ -29,6 +29,11 @@ const ONLY_MENTION: [&str; 5] = ["grep", "egrep", "rg", "git", "gh"];
 /// Programs that only say the words, while nothing in the command could run what they say.
 const ONLY_SAY: [&str; 2] = ["echo", "printf"];
 
+/// A function named like one of those, whose body does run.
+#[allow(clippy::expect_used)]
+static DEFINES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\S+\s*\(\s*\)").expect("a valid pattern"));
+
 /// A pipe, a variable or a substitution, which could run what [`ONLY_SAY`] says.
 #[allow(clippy::expect_used)]
 static COULD_RUN: LazyLock<Regex> =
@@ -89,8 +94,9 @@ pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<Stri
         NEXT.split(&bare).any(|part| {
             let program = part.split_whitespace().next().map_or("", name);
             GET.is_match(part)
-                && !ONLY_MENTION.contains(&program)
-                && !(said && ONLY_SAY.contains(&program))
+                && (DEFINES.is_match(part)
+                    || !ONLY_MENTION.contains(&program)
+                        && !(said && ONLY_SAY.contains(&program)))
         })
     });
     if !reads {
