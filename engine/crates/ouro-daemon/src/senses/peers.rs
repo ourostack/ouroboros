@@ -34,10 +34,10 @@
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
-use ouro_core::exec::Trust;
-use ouro_core::{OsRng, random_hex};
 use crate::senses::events::{TAILNET, append, remember, remembered};
+use ouro_core::exec::Trust;
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::{OsRng, random_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,7 +113,12 @@ pub fn tailscale_backend(report: &Value) -> Option<&str> {
     report["BackendState"].as_str().filter(|state| {
         matches!(
             *state,
-            "Running" | "Stopped" | "Starting" | "NeedsLogin" | "NeedsMachineAuth" | "NoState"
+            "Running"
+                | "Stopped"
+                | "Starting"
+                | "NeedsLogin"
+                | "NeedsMachineAuth"
+                | "NoState"
                 | "InUseOtherUser"
         )
     })
@@ -152,7 +157,10 @@ struct LocalOutage {
 }
 
 fn read_local_outage(root: &Path) -> std::io::Result<LocalOutage> {
-    match std::fs::read_to_string(root.join("state/events").join(format!("{LOCAL_TAILSCALE}.json"))) {
+    match std::fs::read_to_string(
+        root.join("state/events")
+            .join(format!("{LOCAL_TAILSCALE}.json")),
+    ) {
         Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LocalOutage::default()),
         Err(error) => Err(error),
@@ -166,7 +174,8 @@ fn save_local_outage(root: &Path, outage: &LocalOutage) -> std::io::Result<()> {
     let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
     pending.write_all(&serde_json::to_vec(outage)?)?;
     pending.as_file().sync_all()?;
-    pending.persist(dir.join(format!("{LOCAL_TAILSCALE}.json")))
+    pending
+        .persist(dir.join(format!("{LOCAL_TAILSCALE}.json")))
         .map_err(|e| e.error)?;
     Ok(())
 }
@@ -175,7 +184,8 @@ fn cancel_wake(daemon: &Daemon, id: &str) -> std::io::Result<()> {
     let arc = daemon.arc_store().map_err(std::io::Error::other)?;
     let task = arc.get_scheduled_task(id).map_err(std::io::Error::other)?;
     if task.is_some_and(|t| t.body.status == "active") {
-        arc.cancel_scheduled_task(id).map_err(std::io::Error::other)?;
+        arc.cancel_scheduled_task(id)
+            .map_err(std::io::Error::other)?;
     }
     Ok(())
 }
@@ -198,7 +208,11 @@ fn local_outage(
         save_local_outage(root, outage)?;
     }
     let names = |peers: Vec<&Peer>| {
-        peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+        peers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let hidden = names(affected.to_vec());
     let routes = names(watched.iter().filter(|p| tailnet_card(p)).collect());
@@ -857,7 +871,9 @@ pub fn check(
     local: LocalTailscale<'_>,
 ) -> std::io::Result<Vec<String>> {
     let lock = daemon.session_lock("sense:a2a-peer-watch");
-    let _guard = lock.lock().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let _guard = lock
+        .lock()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let root = daemon.bundle().root();
     let told: BTreeMap<String, u64> = remembered(root, TOLD);
     let now_ms = daemon.clock().now_ms();
@@ -867,16 +883,27 @@ pub fn check(
     let mut lines = Vec::new();
     let watched = peers(root);
     let results: Vec<_> = watched.iter().map(probe).collect();
-    let affected: Vec<_> = watched.iter().zip(&results)
-        .filter(|(peer, result)| tailnet_card(peer) && result.is_err()
-            && !result.as_ref().is_err_and(|why| why == SENSE_ALONE))
-        .map(|(peer, _)| peer).collect();
+    let affected: Vec<_> = watched
+        .iter()
+        .zip(&results)
+        .filter(|(peer, result)| {
+            tailnet_card(peer)
+                && result.is_err()
+                && !result.as_ref().is_err_and(|why| why == SENSE_ALONE)
+        })
+        .map(|(peer, _)| peer)
+        .collect();
     let (mut outage, local_usable) = match read_local_outage(root) {
         Ok(outage) => (outage, true),
         Err(error) => {
             daemon.telemetry_sink().emit(
                 TelemetryEvent::new("senses", "a2a_local_tailscale_unknown", Level::Warn, now_ms)
-                    .attr("error", daemon.redactor().redact(&format!("local outage record: {error}"))),
+                    .attr(
+                        "error",
+                        daemon
+                            .redactor()
+                            .redact(&format!("local outage record: {error}")),
+                    ),
             );
             (LocalOutage::default(), false)
         }
@@ -887,16 +914,26 @@ pub fn check(
                 let state = tailscale_backend(&report).map(str::to_string);
                 if state.is_none() {
                     daemon.telemetry_sink().emit(
-                        TelemetryEvent::new("senses", "a2a_local_tailscale_unknown", Level::Warn, now_ms)
-                            .attr("error", "local status has no recognized BackendState"),
+                        TelemetryEvent::new(
+                            "senses",
+                            "a2a_local_tailscale_unknown",
+                            Level::Warn,
+                            now_ms,
+                        )
+                        .attr("error", "local status has no recognized BackendState"),
                     );
                 }
                 state
             }
             Err(error) => {
                 daemon.telemetry_sink().emit(
-                    TelemetryEvent::new("senses", "a2a_local_tailscale_unknown", Level::Warn, now_ms)
-                        .attr("error", daemon.redactor().redact(&error)),
+                    TelemetryEvent::new(
+                        "senses",
+                        "a2a_local_tailscale_unknown",
+                        Level::Warn,
+                        now_ms,
+                    )
+                    .attr("error", daemon.redactor().redact(&error)),
                 );
                 None
             }
@@ -918,7 +955,8 @@ pub fn check(
     for (peer, result) in watched.into_iter().zip(results) {
         let seen = known.entry(peer.name.clone()).or_default();
         if local_state.as_deref().is_some_and(|s| s != "Running")
-            && tailnet_card(&peer) && result.is_err()
+            && tailnet_card(&peer)
+            && result.is_err()
             && !result.as_ref().is_err_and(|why| why == SENSE_ALONE)
         {
             if let Some(id) = seen.wake.take() {
