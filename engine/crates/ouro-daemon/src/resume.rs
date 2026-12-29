@@ -273,7 +273,7 @@ pub(crate) fn bring_back(
         crate::recent_exchange::opened_in_group(m)
             && (opening.is_none() || m.group_all_family != Some(true))
     });
-    let audience = if guest_since {
+    let audience = if guest_since && opening.is_none() {
         Some(false)
     } else {
         opening.and_then(|m| m.group_all_family)
