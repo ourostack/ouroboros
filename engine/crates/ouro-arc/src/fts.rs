@@ -305,9 +305,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars <= 3 {
         return text.chars().take(max_chars).collect();
     }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
+    format!(
+        "{}...",
+        ouro_core::redact::cut_before_key(text, max_chars - 3)
+    )
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {
@@ -1350,6 +1351,44 @@ fn latest_line(fts_query: &str, name: &str, body: &str, file_ms: u64) -> Option<
     Some((at_ms, clean_snippet(&shown, "", "")))
 }
 
+/// The FTS snippet `snip` of `body`, begun at the start of the word it was cut in and ended before
+/// a link's key it was cut in. FTS cuts at any punctuation, and part of a link no longer looks like
+/// one to redaction.
+fn from_word_start(snip: &str, body: &str) -> String {
+    let whole = || {
+        let headless = snip.strip_prefix("...");
+        let rest = headless.unwrap_or(snip);
+        let cut = rest.strip_suffix("...").unwrap_or(rest);
+        let start = body.find(cut)?;
+        let end = |from: usize| {
+            let text = &body[from..];
+            let kept = body[from..start + cut.len()].chars().count();
+            match rest.len() > cut.len() {
+                true => format!("{}...", ouro_core::redact::cut_before_key(text, kept)),
+                false => text[..start + cut.len() - from].to_string(),
+            }
+        };
+        if headless.is_none() {
+            return Some(end(start));
+        }
+        let run = body[..start].rsplit(char::is_whitespace).next()?;
+        let parts = || run.split(|c: char| !c.is_ascii_graphic());
+        let names_site = |part: &&str| {
+            let path = part
+                .split_once('.')
+                .map(|(_, rest)| rest.contains(['/', '#']));
+            part.contains("://") || path == Some(true)
+        };
+        let word = match parts().find(names_site).and_then(|site| run.find(site)) {
+            Some(at) => &run[at..],
+            // Chinese and Japanese put no spaces between words, so a word there could be a page.
+            None => parts().next_back()?,
+        };
+        Some(format!("...{}", end(start - word.len())))
+    };
+    whole().unwrap_or_else(|| snip.to_string())
+}
+
 /// Fills a hit's snippet from its indexed row: the latest matching line of a diary or notes file,
 /// with the time that line was written, else the FTS snippet around the match.
 fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut MemoryHit) {
@@ -1361,6 +1400,7 @@ fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .unwrap_or_default();
+    let snip = from_word_start(&snip, &body);
     let line = matches!(hit.kind.as_str(), KIND_DIARY | KIND_NOTES)
         .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms))
         .flatten();
@@ -1734,6 +1774,63 @@ mod tests {
 
         assert!(build_fts_query_candidates("??? --- !!!").is_empty());
         assert!(build_fts_query_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn a_snippet_never_begins_inside_a_link() {
+        let body = "note: see https://plans.example/s/abc and he read it";
+        let whole = "...https://plans.example/s/abc and he...";
+        assert_eq!(from_word_start("...example/s/abc and he...", body), whole);
+        assert_eq!(
+            from_word_start("...and he read it", body),
+            "...and he read it"
+        );
+        assert_eq!(from_word_start("note: see...", body), "note: see...");
+        assert_eq!(from_word_start("...晚餐", "我们今天一起吃晚餐"), "...晚餐");
+        let body = "see https://plans.example/s/q7Zt0VbX3nLr-K9dYwP2mHs5GfTcJ8 today";
+        for start in ["see https://", "...example/"] {
+            let snip = format!(
+                "{start}{}s/q7Zt0VbX3nLr...",
+                match start {
+                    "see https://" => "plans.example/",
+                    _ => "",
+                }
+            );
+            let shown = from_word_start(&snip, body);
+            assert!(shown.ends_with("https://plans.example/s/..."), "{shown}");
+        }
+
+        for page in [
+            "https://plans.example/équipe/s/",
+            "https://plans.example/会议/v1.2/s/",
+            "plans.example/équipe/s/",
+            "plans.example/会议/s/",
+        ] {
+            let body = format!("计划在这里（{page}abc 晚餐");
+            let whole = format!("...{page}abc 晚餐");
+            assert_eq!(from_word_start("...s/abc 晚餐", &body), whole);
+        }
+
+        let (_dir, store) = temp_store();
+        let words: Vec<String> = (0..60).map(|n| format!("word{n}")).collect();
+        let link = "https://plans.example/s/q7Zt0VbX3nLr";
+        // A match near the start gets a snippet from the first word.
+        let lead = "Sam sent the plan to everyone who asked for it on Friday and it is at";
+        let content = format!("{lead} {link} {}", words.join(" "));
+        let body = json!({"id": "o1", "content": content, "status": "pending"});
+        store.put_record(KIND_OBLIGATIONS, "o1", &body).unwrap();
+        store.sync_memory_index(None, 1).unwrap();
+        let mut cut_there = 0;
+        for word in &words {
+            let hits = store.recall_memory(Some(word), &options(&[], 5), &|_| true);
+            let snippet = hits.unwrap()[0].snippet.clone();
+            assert!(
+                snippet.contains(link) || !snippet.contains("/q7Zt0VbX3nLr"),
+                "{snippet}"
+            );
+            cut_there += usize::from(snippet.starts_with("...https://"));
+        }
+        assert!(cut_there > 0, "no search was cut inside the link");
     }
 
     #[test]

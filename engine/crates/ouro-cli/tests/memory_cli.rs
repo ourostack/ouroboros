@@ -745,6 +745,24 @@ fn obligations_show_gives_one_promise_whole() {
         v["data"]["promise"],
         "Update https://plans.example/s/[REDACTED:link-key]"
     );
+    // Every form of the list and of one promise hides it too, and says how to read it whole.
+    for args in [
+        &["obligations", "--bundle", b][..],
+        &["obligations", "--status", "all", "--bundle", b],
+        &["obligations", "--show", "plan-link", "--bundle", b],
+        &["memory", "search", "update", "--bundle", b],
+    ] {
+        let (_, v) = call_json(args);
+        let how = v["data"]["hidden"].as_str().unwrap_or_default();
+        assert!(how.contains("ouro-v2 sessions --message"), "{args:?}: {v}");
+        for text in [v.to_string(), call(args).stdout] {
+            assert!(text.contains("/s/[REDACTED:link-key]"), "{args:?}: {text}");
+            assert!(text.contains(how), "{args:?}: {text}");
+            assert!(!text.contains("q7Zt0VbX3nLr"), "{args:?}: {text}");
+        }
+    }
+    let (_, v) = show("obl-coffee");
+    assert!(v["data"].get("hidden").is_none(), "{v}");
 
     // The list leads to it, and it leads to the conversation it was made in.
     let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);

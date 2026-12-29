@@ -1139,6 +1139,9 @@ fn a_tracked_promise_is_the_only_one_and_shows_until_it_is_closed() {
 #[test]
 fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_own() {
     let dir = tempfile::tempdir().unwrap();
+    // Made up: it opens nothing. The side turn answers in the same chat, so it reads the link whole.
+    let ask =
+        "copy the photos over to https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
     let gate = Arc::new(Gate::default());
     let model = Arc::new(ScriptedModel::new(Box::new(|req, _| {
         let heard = req.messages.last().map(own_words).unwrap_or_default();
@@ -1168,7 +1171,7 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
     let runner = DaemonTurnRunner::new(Arc::new(daemon), model.clone(), LaneName::Outward);
     std::thread::scope(|scope| {
         let busy = scope.spawn(|| {
-            let ask = from_sam(SAM_SESSION, Some("friend-sam"), "copy the photos over");
+            let ask = from_sam(SAM_SESSION, Some("friend-sam"), ask);
             runner.run(&ask, &mut |_| {})
         });
         gate.wait_reached(1);
@@ -1188,7 +1191,7 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
                 heard.contains(r#"last tool call: lookup {"disk":"photos"}"#),
                 "{heard}"
             );
-            assert!(heard.contains("copy the photos over"), "{heard}");
+            assert!(heard.contains(ask), "{heard}");
             let mut held: Vec<_> = asked.tools.iter().map(|t| t.name.as_str()).collect();
             held.retain(|name| ["book", "lookup"].contains(name));
             held.sort_unstable();

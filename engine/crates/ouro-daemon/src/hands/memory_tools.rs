@@ -60,7 +60,7 @@ fn bounded_text(text: &str) -> String {
     if trimmed.chars().count() <= MAX_MEMORY_TEXT_CHARS {
         return trimmed.to_string();
     }
-    let mut out: String = trimmed.chars().take(MAX_MEMORY_TEXT_CHARS - 3).collect();
+    let mut out = ouro_core::redact::cut_before_key(trimmed, MAX_MEMORY_TEXT_CHARS - 3).to_string();
     out.push_str("...");
     out
 }
@@ -218,9 +218,26 @@ impl MemoryTools {
         }
     }
 
-    fn redacted_json(&self, payload: &Value) -> String {
-        let scrubbed = self.redactor.redact_value(payload);
-        self.redactor.redact(&scrubbed.to_string())
+    /// `payload` about the promise `body`, for `session` to read. The session that made it keeps
+    /// its working links. [`Self::told`] has already hidden what `session` may not read in `told`.
+    fn redacted_json(&self, payload: &Value, body: &Value, session: &str) -> String {
+        let mut shown = self.redactor.redact_value(payload);
+        if !reads_whole(body, session) {
+            let told = shown.get_mut("told").map(Value::take);
+            shown = ouro_core::redact::hide_link_keys_in(&shown);
+            if let Some(told) = told {
+                shown["told"] = told;
+            }
+        }
+        self.explained(shown)
+    }
+
+    /// `shown` as text, with how to read a link whole when it hides one's key.
+    fn explained(&self, mut shown: Value) -> String {
+        if shown.to_string().contains(ouro_core::redact::LINK_KEY) {
+            shown["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
+        }
+        self.redactor.redact(&shown.to_string())
     }
 
     /// Eight hex characters that keep ids written in the same millisecond apart.
@@ -241,13 +258,27 @@ impl MemoryTools {
             .collect()
     }
 
-    fn hit_json(&self, hit: &MemoryHit) -> Value {
+    fn hit_json(&self, hit: &MemoryHit, session: &str) -> Value {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
+        // A record can quote what another session said; the agent wrote the rest to keep.
+        let own = [
+            ouro_arc::KIND_DIARY,
+            ouro_arc::KIND_NOTES,
+            ouro_arc::KIND_FRIENDS,
+        ]
+        .contains(&hit.kind.as_str())
+            || PROMISE_KINDS.contains(&hit.kind.as_str())
+                && matches!(self.store.get_record(&hit.kind, &hit.id),
+                    Ok(Some(record)) if reads_whole(&record.body, session));
+        let shown = |text: &str| match own {
+            true => self.redactor.redact(text),
+            false => self.redactor.redact_elsewhere(text),
+        };
         obj.insert("id".into(), json!(self.redactor.redact(&hit.id)));
-        obj.insert("title".into(), json!(self.redactor.redact(&hit.title)));
-        obj.insert("snippet".into(), json!(self.redactor.redact(&hit.snippet)));
+        obj.insert("title".into(), json!(shown(&hit.title)));
+        obj.insert("snippet".into(), json!(shown(&hit.snippet)));
         if hit.updated_at_ms > 0 {
             obj.insert("when".into(), json!(day_from_ms(hit.updated_at_ms)));
         }
@@ -352,7 +383,11 @@ impl MemoryTools {
         payload.insert("hit_count".into(), json!(hits.len()));
         payload.insert(
             "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
+            Value::Array(
+                hits.iter()
+                    .map(|h| self.hit_json(h, &ctx.session_id))
+                    .collect(),
+            ),
         );
         if hits.is_empty() {
             payload.insert(
@@ -362,16 +397,16 @@ impl MemoryTools {
                 ),
             );
         }
-        Ok(self.redacted_json(&Value::Object(payload)))
+        Ok(self.explained(self.redactor.redact_value(&Value::Object(payload))))
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("track_promise")?;
         match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
             "open" => self.open_promise(input, ctx),
-            "step" => self.finish_step(input),
-            "link" => self.link_promise(input),
-            "close" => self.close_promise(input),
+            "step" => self.finish_step(input, ctx),
+            "link" => self.link_promise(input, ctx),
+            "close" => self.close_promise(input, ctx),
             old @ ("done" | "cancel") => Err(format!(
                 "`{old}` is now `close` with an `outcome`: {}",
                 OUTCOMES.join(", ")
@@ -471,7 +506,7 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
-        Ok(self.redacted_json(&payload))
+        Ok(self.redacted_json(&payload, &body, &ctx.session_id))
     }
 
     /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
@@ -556,7 +591,7 @@ impl MemoryTools {
     }
 
     /// Marks one step of what a person asked as done; the last one closes it as kept.
-    fn finish_step(&self, input: &Value) -> Result<String, String> {
+    fn finish_step(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let done = required_str(input, "note", "what was done, in a sentence")?;
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
@@ -581,7 +616,7 @@ impl MemoryTools {
             close_obligation(obj, &now, "kept", Some("every step is done"));
         }
         let told = if open == 0 {
-            self.told(&mut body, input)?
+            self.told(&mut body, input, &ctx.session_id)?
         } else {
             Value::Null
         };
@@ -589,9 +624,11 @@ impl MemoryTools {
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        Ok(self.redacted_json(&json!({
-            "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
-        })))
+        let payload = json!({
+            "done": wanted, "step_number": number, "left": open, "status": body["status"],
+            "id": id, "told": told,
+        });
+        Ok(self.redacted_json(&payload, &body, &ctx.session_id))
     }
 
     /// The `kept_by` in `input`, once it names work that can still keep a promise or has.
@@ -609,7 +646,7 @@ impl MemoryTools {
     }
 
     /// Names what keeps an open promise, and closes it at once when that has already told them.
-    fn link_promise(&self, input: &Value) -> Result<String, String> {
+    fn link_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
         let kept_by = self.kept_by(input)?.unwrap_or_default();
         let (kind, record) = self.find_promise(input)?;
@@ -622,9 +659,10 @@ impl MemoryTools {
         if !unfinished_ask(&record.body)
             && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by)
         {
-            return self.close_promise(&json!({
+            let close = json!({
                 "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
-            }));
+            });
+            return self.close_promise(&close, ctx);
         }
         let mut body = record.body;
         body["keptBy"] = json!(kept_by);
@@ -634,7 +672,8 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
         let next = unkept(&self.store, &self.bundle_root, &body);
-        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by, "next": next})))
+        let payload = json!({"linked": id, "kept_by": kept_by, "next": next});
+        Ok(self.redacted_json(&payload, &body, &ctx.session_id))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -700,7 +739,7 @@ impl MemoryTools {
     }
 
     /// Closes a promise with its outcome. Closing a closed one corrects its outcome.
-    fn close_promise(&self, input: &Value) -> Result<String, String> {
+    fn close_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let what = "how it ended: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown`";
         let outcome = required_str(input, "outcome", what)?;
         if !OUTCOMES.contains(&outcome) {
@@ -747,7 +786,7 @@ impl MemoryTools {
         });
         close_obligation(obj, &now, outcome, note.as_deref());
         let told = if outcome == "kept" {
-            self.told(&mut body, input)?
+            self.told(&mut body, input, &ctx.session_id)?
         } else {
             Value::Null
         };
@@ -792,7 +831,7 @@ impl MemoryTools {
                 friend.display_name()
             ));
         }
-        Ok(self.redacted_json(&payload))
+        Ok(self.redacted_json(&payload, &body, &ctx.session_id))
     }
 }
 
@@ -801,7 +840,7 @@ impl MemoryTools {
     /// or that none is named yet. Returns their words beside that message's, or beside the last
     /// one they were sent since, to read together: a newer message may be about something else.
     /// Nothing for a promise to an agent or to myself.
-    fn told(&self, body: &mut Value, input: &Value) -> Result<Value, String> {
+    fn told(&self, body: &mut Value, input: &Value, session: &str) -> Result<Value, String> {
         let friends = BundleFriends::new(&self.bundle_root).records();
         let person = friends.iter().find(|f| body["origin"]["friendId"] == f.id);
         let Some(person) = person.filter(|f| f.kind.as_deref() != Some("agent")) else {
@@ -838,6 +877,11 @@ impl MemoryTools {
             transport != "mcp" && matches!(wrote, Ok(Some(())))
         };
         let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
+        // Another chat may have sent it, and only that one keeps its working links.
+        let text = |m: &Moment| match m.session == session {
+            true => m.text.clone(),
+            false => ouro_core::redact::hide_link_keys(&m.text),
+        };
         let named = match given {
             Some(id) => self.store.moments_named(id, None),
             None => Ok(Vec::new()),
@@ -849,8 +893,11 @@ impl MemoryTools {
                     this again with that message as `told`";
         let words = body["words"].as_str().or_else(|| title(body));
         let mut said = json!({"they_asked": words, "steps_left": steps_left(body)});
+        if !reads_whole(body, session) {
+            said = ouro_core::redact::hide_link_keys_in(&said);
+        }
         if let Some(m) = named {
-            said["you_sent"] = json!(m.text);
+            said["you_sent"] = json!(text(&m));
             said["next"] = json!(read);
             body["told"] = json!(m.key);
             return Ok(said);
@@ -882,7 +929,7 @@ impl MemoryTools {
             ),
         });
         if let Some(m) = last {
-            said["last_sent"] = json!({"id": m.message_id.unwrap_or(m.key), "text": m.text});
+            said["last_sent"] = json!({"text": text(&m), "id": m.message_id.unwrap_or(m.key)});
         }
         Ok(said)
     }
@@ -892,6 +939,9 @@ impl MemoryTools {
 /// identical steps was ticked must not silently finish the other one.
 fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String> {
     let label = optional_str(input, "step")?;
+    // Another session was shown the step with a link's key hidden.
+    let shown =
+        |step: &Value| ouro_core::redact::hide_link_keys(step["step"].as_str().unwrap_or_default());
     if steps.is_empty() {
         return Err(format!("`{id}` has no steps; use `close` with the outcome"));
     }
@@ -911,7 +961,8 @@ fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String
                 "`{id}` step #{n} is already done; see the now board for what is left"
             ));
         }
-        if !step["step"].is_string() || label.is_some_and(|s| step["step"] != s) {
+        if !step["step"].is_string() || label.is_some_and(|s| step["step"] != s && shown(step) != s)
+        {
             return Err(format!(
                 "`step` doesn't match `{id}` step #{n}; check the now board and retry with `step_number`"
             ));
@@ -919,10 +970,11 @@ fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String
         return Ok(n);
     }
     let wanted = label.ok_or("give `step_number` from the now board or a unique `step`")?;
-    let mut matches = steps
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s["step"] == wanted);
+    let whole = steps.iter().any(|s| s["step"] == wanted);
+    let mut matches = steps.iter().enumerate().filter(|(_, s)| match whole {
+        true => s["step"] == wanted,
+        false => shown(s) == wanted,
+    });
     if let Some((i, step)) = matches.next() {
         if matches.next().is_some() {
             return Err(format!(
@@ -942,6 +994,21 @@ fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String
         "no step left is called `{wanted}`; left: {}",
         open.join("; ")
     ))
+}
+
+/// Whether `session` may read the links in the promise `body` whole: it made the promise, and what
+/// was written in it since, which any session may do, holds no link's key.
+fn reads_whole(body: &Value, session: &str) -> bool {
+    let mut since = body.clone();
+    if let Some(record) = since.as_object_mut() {
+        record.remove("content");
+        record.remove("words");
+    }
+    let steps = since.get_mut("steps").and_then(Value::as_array_mut);
+    for step in steps.into_iter().flatten() {
+        *step = step["done"].clone();
+    }
+    body["origin"]["key"] == session && ouro_core::redact::hide_link_keys_in(&since) == since
 }
 
 /// The `steps` in `input`, none of them done.
@@ -1038,7 +1105,8 @@ impl ToolExecutor for MemoryTools {
         };
         match result {
             Ok(text) => ToolOutcome::ok(text),
-            Err(err) => ToolOutcome::error(err),
+            // It can quote what another session wrote in a promise.
+            Err(err) => ToolOutcome::error(ouro_core::redact::hide_link_keys(&err)),
         }
     }
 }

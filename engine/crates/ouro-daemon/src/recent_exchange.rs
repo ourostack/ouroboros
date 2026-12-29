@@ -32,7 +32,7 @@ pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its
     `hand_off` has a job run it and tell you.";
 
 /// [`WHOLE_LINK`] for a list that holds more than messages.
-pub(crate) const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
+pub const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
     lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`, or \
     `hand_off` has a job run it if this turn has no `shell`; for a scheduled task, \
     `list_scheduled_tasks` with its `id`; for anything else, find the message it came from with \

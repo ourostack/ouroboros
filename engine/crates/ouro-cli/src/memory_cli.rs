@@ -287,6 +287,15 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
     lines
 }
 
+/// Says in `data` and `lines` how to read a link whole, when `data` hides one's key.
+fn say_whole_link(data: &mut Value, lines: &mut Vec<String>) {
+    if data.to_string().contains(ouro_core::redact::LINK_KEY) {
+        let how = ouro_daemon::recent_exchange::WHOLE_LINK_IN_RECORD;
+        data["hidden"] = json!(how);
+        lines.push(how.to_string());
+    }
+}
+
 /// `ouro-v2 memory search <query...> [--kind <kind>] [--limit N]`.
 pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
@@ -358,6 +367,7 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
             lines.extend(hit_lines(hit, true));
         }
     }
+    say_whole_link(&mut reply, &mut lines);
     let mut out = OutcomeBuilder::done("memory search", &summary);
     out.target = Some(agent_ref(agent));
     out.postcondition = Postcondition {
@@ -596,7 +606,7 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }
     };
-    let Some(shown) = shown else {
+    let Some(mut shown) = shown else {
         let ids = match ids {
             Ok(ids) => ids,
             Err(problem) => {
@@ -642,7 +652,9 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
             let saved = saved_sessions(daemon).unwrap_or_default();
             saved.iter().any(|s| s["id"] == session.as_str())
         });
-    let text = promise_lines(&shown).join("\n");
+    let mut lines = promise_lines(&shown);
+    say_whole_link(&mut shown, &mut lines);
+    let text = lines.join("\n");
     out.data = Some(shown);
     out.next = session
         .map(|session| {
@@ -791,7 +803,7 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         holds: Some(true),
         how: "listed the outward and inner obligations in state/ouro.db newest first, each open or closed as its record says and linked to friends as the agent links them".into(),
     };
-    out.data = Some(json!({
+    let mut data = json!({
         "status": status,
         "friend_query": friend,
         "friend": resolved,
@@ -801,7 +813,9 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "more": more,
         "db_present": true,
         "obligations": &promises,
-    }));
+    });
+    say_whole_link(&mut data, &mut lines);
+    out.data = Some(data);
     out.next = Vec::new();
     match more {
         Some(true) => out.next.push(next_step(
