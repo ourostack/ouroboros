@@ -4825,8 +4825,7 @@ for line in sys.stdin:
                 late: 3,
                 longest_wait_ms: Some(660_000),
                 last_late_ms: Some(0),
-                handed_over: 0,
-                elsewhere: None,
+                ..Default::default()
             },
             ..Default::default()
         };

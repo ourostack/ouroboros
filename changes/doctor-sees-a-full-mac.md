@@ -1,0 +1,1 @@
+When iMessages came in late, `ouro-v2 doctor` now also checks whether the Mac is too full for the macOS helpers that unlock and send texts. If so it says that, instead of blaming the connection to Apple.

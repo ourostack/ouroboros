@@ -52,6 +52,9 @@ pub mod codes {
 
 pub const DEFAULT_IMESSAGE_HEALTH_URL: &str = "http://127.0.0.1:18790/health";
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long [`helpers_starve`] gives its tiny task. Chosen by an agent for #4684 on 2026-12-29, from
+/// timing it: over 60 s, five times of five, on a Mac where texts waited minutes. Fairly sure.
+const HELPERS_DUE: Duration = Duration::from_secs(5);
 /// The `schema` of [`SelfHealingScorecard::to_json`].
 pub const SELF_HEALING_SCHEMA: &str = "ouro.self_healing.v1";
 
@@ -581,6 +584,9 @@ pub struct ArrivedTexts {
     pub handed_over: u64,
     /// How the late ones did on another of the agent's Macs.
     pub elsewhere: Option<ShownElsewhere>,
+    /// This Mac is too full now for the macOS helpers a text waits for ([`helpers_starve`]).
+    /// Only `doctor` looks, and only when some came in late.
+    pub mac_full: bool,
 }
 
 /// The late texts another machine timed too, and the slowest of them here.
@@ -743,7 +749,7 @@ fn read_counters(
                 longest_wait_ms: millis(row, "longest_wait_ms"),
                 last_late_ms: millis(row, "last_late_ms"),
                 handed_over: count(row, "handed_over"),
-                elsewhere: None,
+                ..ArrivedTexts::default()
             };
             out.imessage_week = Some(TextWeek {
                 total: count(row, "week_total"),
@@ -1159,7 +1165,14 @@ pub fn runtime_diagnostics(
             codes::IMESSAGE_ARRIVED_LATE,
             late,
             RepairActor::AgentRunnable,
-            "Unless this Mac or its agent was off then, its connection to Apple had probably gone dead until something was sent on it. They are here now, so nothing needs repair.",
+            if counters.texts.mac_full {
+                format!(
+                    "This Mac is too full right now for the macOS helpers that unlock and send texts: a tiny task at their priority wasn't done in {}, where a full second is already slow. That may be why these were late, rather than a dead connection. It eases when less runs here; ask before you close anything of a person's.",
+                    age_text(HELPERS_DUE.as_millis() as u64)
+                )
+            } else {
+                "Unless this Mac or its agent was off then, its connection to Apple had probably gone dead until something was sent on it. They are here now, so nothing needs repair.".into()
+            },
         ));
     }
     let sends = &counters.sends;
@@ -1499,6 +1512,7 @@ fn run_self_healing(
     live: Option<&Value>,
     mut imessage: SenseCheck<IMessageLive>,
     mut imessage_diagnostics: Vec<Diagnostic>,
+    mac_full: impl FnOnce() -> bool,
 ) -> SelfHealingRun {
     let bundle = daemon.bundle();
     let now_ms = daemon.clock().now_ms();
@@ -1511,7 +1525,9 @@ fn run_self_healing(
     }
     let sense_diagnostics: Vec<Diagnostic> =
         senses.iter().filter_map(SenseVerdict::diagnostic).collect();
-    let runtime = read_runtime_counters(&bundle_db_path(bundle.root()), live, now_ms, &thresholds);
+    let mut runtime =
+        read_runtime_counters(&bundle_db_path(bundle.root()), live, now_ms, &thresholds);
+    runtime.texts.mac_full = runtime.texts.late > 0 && mac_full();
     let runtime_diagnostics = runtime_diagnostics(
         &runtime,
         bundle.root(),
@@ -1552,7 +1568,7 @@ pub fn extend_doctor(daemon: &Daemon, live: Option<&Value>, doctor: &mut Value) 
         }
         None => (SenseCheck::Off, Vec::new()),
     };
-    let run = run_self_healing(daemon, live, imessage, imessage_diagnostics);
+    let run = run_self_healing(daemon, live, imessage, imessage_diagnostics, helpers_starve);
     merge_into_doctor(doctor, &run);
 }
 
@@ -1571,7 +1587,40 @@ pub fn self_healing_scorecard(daemon: &Daemon, live: Option<&Value>) -> SelfHeal
             }
         },
     };
-    run_self_healing(daemon, live, imessage, imessage_diagnostics).scorecard
+    run_self_healing(daemon, live, imessage, imessage_diagnostics, || false).scorecard
+}
+
+/// Whether this Mac is too full for macOS's own background helpers. Texts wait for two of them,
+/// `ctkd` and `coreauthd`, to be unlocked and to leave, and macOS runs those at its lowest
+/// priority whatever is asked of it. So a tiny task at that priority is timed.
+fn helpers_starve() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let mut task = std::process::Command::new("/usr/sbin/taskpolicy");
+    task.args(["-c", "background", "/bin/sh", "-c"])
+        .arg("i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done");
+    outlasts(task, HELPERS_DUE)
+}
+
+/// Whether `task` is still running after `limit`. It is ended then.
+fn outlasts(mut task: std::process::Command, limit: Duration) -> bool {
+    let began = std::time::Instant::now();
+    let quiet = std::process::Stdio::null;
+    task.stdin(quiet()).stdout(quiet()).stderr(quiet());
+    let Ok(mut child) = task.spawn() else {
+        return false;
+    };
+    while matches!(child.try_wait(), Ok(None)) {
+        if began.elapsed() >= limit {
+            let _ = child.kill();
+            // A starved task can take minutes to end even so.
+            std::thread::spawn(move || child.wait());
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 fn merge_into_doctor(doctor: &mut Value, run: &SelfHealingRun) {
@@ -2242,6 +2291,17 @@ mod tests {
         assert_eq!(down.turns.stuck, 4);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_outlasts_its_limit_is_ended_without_waiting_for_it() {
+        let mut long = std::process::Command::new("/bin/sleep");
+        long.arg("600");
+        assert!(outlasts(long, Duration::from_millis(50)));
+        let mut short = std::process::Command::new("/bin/sleep");
+        short.arg("0");
+        assert!(!outlasts(short, Duration::from_secs(120)));
+    }
+
     #[test]
     fn late_imessages_are_counted_with_how_late_they_came() {
         let dir = tempfile::tempdir().unwrap();
@@ -2271,6 +2331,9 @@ mod tests {
         let on_time = self_healing_scorecard(&daemon, None);
         assert_eq!(on_time.runtime.texts.total, 2);
         assert_eq!(on_time.late_texts(), None);
+        run_self_healing(&daemon, None, SenseCheck::Off, Vec::new(), || {
+            panic!("nothing came in late, so there is nothing to explain")
+        });
 
         text("late", "imessage", 3 * 60 * MIN, 11 * MIN, false);
         text("later", "imessage", 20 * MIN, 3 * MIN, false);
@@ -2295,6 +2358,17 @@ mod tests {
         let scorecard = self_healing_scorecard(&daemon, None);
         assert_eq!(scorecard.late_texts().as_deref(), Some(says));
         assert!(scorecard.healthy());
+
+        let blames = |full: bool| {
+            let run = run_self_healing(&daemon, None, SenseCheck::Off, Vec::new(), || full);
+            let mut found = run.runtime_diagnostics.into_iter();
+            let found = found.find(|d| d.code == codes::IMESSAGE_ARRIVED_LATE);
+            let found = found.unwrap();
+            assert_eq!(found.message, says);
+            found.repair
+        };
+        assert!(blames(true).starts_with("This Mac is too full right now"));
+        assert!(blames(false).contains("connection to Apple had probably gone dead"));
 
         // A tapback, as the iMessage sense records it, changes none of it, here or below.
         let reaction = json!({"name": "love", "target": {"message_id": "prompt"}});
