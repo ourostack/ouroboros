@@ -356,9 +356,10 @@ describe("ouro update", () => {
     }
   })
 
-  it.each<[string, () => Promise<{ outcome: "updated" | "unreachable"; summary: string }>, string]>([
+  it.each<[string, () => Promise<{ outcome: "updated" | "unreachable" | "install-timed-out"; summary: string }>, string]>([
     ["and updates", async () => ({ outcome: "updated", summary: "updated" }), "latest"],
     ["and keeps it when no release source answers", async () => ({ outcome: "unreachable", summary: "offline" }), "pinned"],
+    ["and keeps it when all installs time out", async () => ({ outcome: "install-timed-out", summary: "install timed out" }), "pinned"],
     ["and keeps it when the update breaks", async () => { throw new Error("disk full") }, "pinned"],
   ])("ends the wait after a rollback %s", async (_name, second, mode) => {
     let intent: VersionIntent = { schemaVersion: 1, mode: "pinned", targetVersion: "older", pinnedAt: "2999-01-01T00:00:00.000Z", reason: "rollback" }
