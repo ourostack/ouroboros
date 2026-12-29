@@ -39,7 +39,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_host::host::{Copies as OtherCopies, Host, Look, Say};
+use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -85,16 +85,13 @@ const NOTE_TURNS: u32 = 300;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
 const GIT_LIMIT: Duration = Duration::from_secs(20);
-/// How long a cut-off message waits for the first look before it runs again. Chosen 2026-12-29
-/// with #3831's follow-up: a push and a fetch take a second or two, and a person who writes
-/// meanwhile waits too. A guess at what goes unnoticed; the answer is checked again before it goes.
-const FIRST_LOOK: Duration = Duration::from_secs(5);
-/// How long an answer that another copy may have given waits for a look. Chosen with
-/// [`FIRST_LOOK`], and longer because a wrong guess here is a second answer.
-const FRESH_LOOK: Duration = Duration::from_secs(10);
-/// Without a look for this long, this machine slept long enough for another copy to take its work
-/// over: that takes [`SILENT`], counted from a note up to a [`LONE_LOOK`] older than the last look.
-const SLEPT: u64 = SILENT - LONE_LOOK;
+/// How long looks at the other notes may hold up answers, all told, in each [`BEAT`]. When it runs
+/// out the answer goes, so with a dead remote there can be a second one.
+// 5 s: lane harness-small-fixes 12-29, #3831's follow-up; a fetch takes a second or two; a guess.
+const LOOK_LIMIT: Duration = Duration::from_secs(5);
+/// Without a look for this long, this copy is out of touch: another one that started just after
+/// the last look is done settling and may have answered. Looks are at most a [`LONE_LOOK`] apart.
+const OUT_OF_TOUCH: u64 = SETTLE;
 /// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
 /// goes out meanwhile.
 const VAULT_LIMIT: Duration = Duration::from_secs(120);
@@ -485,10 +482,8 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
-    /// Looks at the other notes begun, and the last of them that ended, read or not.
-    looks: (u64, u64),
-    /// When that one ended; when this copy started, before the first.
-    looked_ms: u64,
+    /// How long looks that brought nothing held up answers, and since when that is counted.
+    held_up: (Duration, u64),
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
     notes: u32,
@@ -809,7 +804,6 @@ impl Copies {
     ) -> Self {
         let state = State {
             settle_until: clock.now_ms() + SETTLE,
-            looked_ms: clock.now_ms(),
             ..State::default()
         };
         Self {
@@ -1135,6 +1129,10 @@ impl Copies {
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
+        if !stopped && self.stop.load(Ordering::SeqCst) {
+            // It would take back the note that says this copy stopped.
+            return Ok(());
+        }
         let now = self.clock.now_ms();
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
@@ -1188,11 +1186,6 @@ impl Copies {
     fn read(&self, connected: &[String]) -> Result<(), String> {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
-        let look = {
-            let mut state = lock(&self.state);
-            state.looks.0 += 1;
-            state.looks.0
-        };
         let refs = format!("+{REFS}*:{REFS}*");
         let fetched = self.git(
             &[
@@ -1217,8 +1210,6 @@ impl Copies {
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
-        state.looks.1 = look;
-        state.looked_ms = now;
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
         let mut relay_answers = Vec::new();
@@ -1491,6 +1482,31 @@ impl Copies {
     }
 
     /// Has the note go out now.
+    /// Reads the other copies' notes now, for as long as [`LOOK_LIMIT`] allows. Not left to the
+    /// beat, which may be waiting for the vault.
+    fn look_now(self: &Arc<Self>) {
+        let now = self.clock.now_ms();
+        let left = {
+            let mut state = lock(&self.state);
+            if now.saturating_sub(state.held_up.1) >= BEAT {
+                state.held_up = (Duration::ZERO, now);
+            }
+            LOOK_LIMIT.saturating_sub(state.held_up.0)
+        };
+        if left.is_zero() || self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let began = Instant::now();
+        let (done, read) = std::sync::mpsc::channel();
+        let copies = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _ = done.send(copies.open().and_then(|()| copies.read(&[])));
+        });
+        if !matches!(read.recv_timeout(left), Ok(Ok(()))) {
+            lock(&self.state).held_up.0 += began.elapsed();
+        }
+    }
+
     fn kick(&self) {
         *lock(&self.kicked.0) = true;
         self.kicked.1.notify_all();
@@ -1984,38 +2000,29 @@ impl OtherCopies for Copies {
         others.all(|p| p.moved_ms >= since_ms + BEAT && !p.trails.contains_key(key))
     }
 
-    fn answered(&self, key: &str, look: Look) -> bool {
-        let began = std::time::Instant::now();
-        let mut needed = None;
-        loop {
+    fn answered(self: Arc<Self>, key: &str, look: bool) -> bool {
+        // An answer that never left the other machine is still to give.
+        let answered =
+            |state: &State| state.any_says(key, |t| t.state == "done" && t.went_out != Some(false));
+        {
             let state = lock(&self.state);
-            // An answer that never left the other machine is still to give.
-            if state.any_says(key, |t| t.state == "done" && t.went_out != Some(false)) {
+            if answered(&state) {
                 return true;
             }
-            let slept = || self.clock.now_ms().saturating_sub(state.looked_ms) >= SLEPT;
-            let (needed, limit) = match look {
-                Look::First => (1, FIRST_LOOK),
-                Look::Fresh => (*needed.get_or_insert(state.looks.0 + 1), FRESH_LOOK),
-                Look::Recent if needed.is_some() || slept() => {
-                    (*needed.get_or_insert(state.looks.0 + 1), FRESH_LOOK)
-                }
-                Look::Recent => return false,
-            };
-            if state.looks.1 >= needed
-                || began.elapsed() >= limit
-                || self.stop.load(Ordering::SeqCst)
-            {
+            let away = self.clock.now_ms().saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
+            if !(look || away || state.any_says(key, |_| true)) {
                 return false;
             }
-            drop(state);
-            self.kick();
-            std::thread::sleep(Duration::from_millis(50));
         }
+        self.look_now();
+        answered(&lock(&self.state))
     }
 
-    fn tell(&self) {
-        self.kick();
+    fn tell(self: Arc<Self>, key: &str, cut_off: bool) {
+        if cut_off || lock(&self.state).any_says(key, |_| true) {
+            // Not left to the beat, which may be waiting for the vault.
+            std::thread::spawn(move || self.publish(false));
+        }
     }
 }
 

@@ -219,7 +219,8 @@ fn recent_turns_sql() -> String {
         )
     };
     let own = went_out("i.idempotency_key");
-    // A message another turn took in was answered by that turn's answer.
+    // A message another turn took in was answered by that turn's answer. One handed over from
+    // another session may have been left out of it.
     let reader = |flag: &str| {
         went_out(&format!(
             "(SELECT substr(r.name, length('{flag}:' || i.idempotency_key) + 2)
@@ -246,7 +247,8 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       coalesce({own}, {waited}, {joined})
+       CASE WHEN json_extract(i.payload, '$.params.transport_meta.relay') IS NULL
+            THEN coalesce({own}, {waited}, {joined}) ELSE {own} END
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
@@ -2576,16 +2578,22 @@ mod tests {
     fn other_copies_hear_that_an_unsent_answer_left_every_message_of_its_turn_unanswered() {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
-        for key in ["one", "two", "three"] {
+        for key in ["one", "two", "three", "handed"] {
+            let meta = if key == "handed" {
+                json!({"relay": {}})
+            } else {
+                json!({})
+            };
             let event = InboundEvent {
                 transport: "teams",
                 idempotency_key: key,
-                payload: &json!({"params": {"conversation_id": "a:chat"}}),
+                payload: &json!({"params": {"conversation_id": "a:chat", "transport_meta": meta}}),
             };
             store.record_inbound(&event, 1).unwrap();
             store.begin_turn(key, 3, 2).unwrap();
         }
         store.join_turn("one", "two", 3).unwrap();
+        store.join_turn("one", "handed", 3).unwrap();
         let went_out = |key: &str| {
             let turns = store.recent_turns(0, 10).unwrap();
             turns.into_iter().find(|t| t.key == key).unwrap().went_out
@@ -2607,6 +2615,7 @@ mod tests {
         store.record_receipt("out:one:1", &json!({}), 6).unwrap();
         assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
         assert_eq!(went_out("three"), None);
+        assert_eq!(went_out("handed"), None, "the answer may have left it out");
     }
 
     #[test]

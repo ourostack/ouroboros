@@ -2918,16 +2918,25 @@ impl World {
     }
 
     fn teams_that(&self, copy: &Copy, unconfirmed: bool) -> Chatting {
+        let capabilities = Capabilities {
+            media_upload: true,
+            ..Capabilities::default()
+        };
+        self.teams_with(copy, unconfirmed, capabilities)
+    }
+
+    /// Teams as it is, which shows an answer while it is written. Each piece counts as sent.
+    fn live_teams_on(&self, copy: &Copy) -> Chatting {
+        self.teams_with(copy, false, sense_teams::capabilities())
+    }
+
+    fn teams_with(&self, copy: &Copy, unconfirmed: bool, capabilities: Capabilities) -> Chatting {
         let sent = Arc::default();
         let phone = Phone {
             sent: Arc::clone(&sent),
             chat: Arc::default(),
             clock: self.clock.clone(),
             unconfirmed,
-        };
-        let capabilities = Capabilities {
-            media_upload: true,
-            ..Capabilities::default()
         };
         let sense = self.connect(copy, capabilities, Arc::new(phone));
         Chatting { sense, sent }
@@ -2962,9 +2971,15 @@ fn until_gone(copy: &Copy, sense: &str) {
 }
 
 fn copied_with_teams_up(unconfirmed: bool) -> (World, Copy, Chatting, Arc<AtomicBool>) {
+    copied_with(|w, first| w.teams_that(first, unconfirmed))
+}
+
+fn copied_with(
+    teams: impl FnOnce(&World, &Copy) -> Chatting,
+) -> (World, Copy, Chatting, Arc<AtomicBool>) {
     let w = World::new();
     let first = w.start("mini");
-    let teams = w.teams_that(&first, unconfirmed);
+    let teams = teams(&w, &first);
     w.pass(MINUTE, &[&first]);
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
@@ -3496,9 +3511,11 @@ fn also_in_teams(w: &World, id: &str) -> InboundParams {
 fn a_cut_off_question_and_a_new_one_are_answered_soon_without_any_look() {
     let (w, first, hangs) = copied_while_answering();
     drop(first);
+    let remote = w.dir.path().join("remote.git");
+    move_dir(&remote, &w.dir.path().join("away.git"));
     let first = w.start("mini");
     let back = w.teams_on(&first);
-    // Its beat never runs, as while the vault or the remote hangs.
+    // Its beat never runs, as while the vault hangs, and the remote is out of reach.
     let two = also_in_teams(&w, "two");
     assert!(back.sense.send_inbound(&two).unwrap().accepted);
     let until = std::time::Instant::now() + Duration::from_secs(45);
@@ -3531,32 +3548,88 @@ fn a_message_the_other_machine_never_had_is_answered_after_one_it_answered() {
     hangs.store(false, SeqCst);
 }
 
-/// The same for a machine that sleeps for `asleep` while it answers, and wakes with its turn still
-/// running. `other` says whether the other machine is up meanwhile.
-fn answers_after_a_sleep(asleep: u64, other: bool) -> (usize, usize) {
-    let (w, first, teams, hangs) = copied_with_teams_up(false);
+/// What happens on a machine that wakes with its turn still running, before its model goes on.
+#[derive(Clone, Copy, PartialEq)]
+enum Waking {
+    Quietly,
+    /// Its first look at the notes fails, for its network comes back a little later.
+    WithoutNetwork,
+    /// The model then answers with `send_message`.
+    ToSendMessage,
+}
+
+/// The same for a machine that sleeps for `asleep` while it answers in a Teams that shows an
+/// answer as it is written. `other` says whether the other machine is up meanwhile. Also the last
+/// that the first one showed.
+fn answers_after_a_sleep(asleep: u64, other: bool, waking: Waking) -> (usize, usize, String) {
+    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
     let second = other.then(|| w.start("studio"));
     let there = second.as_ref().map(|second| w.teams_on(second));
     match &second {
         Some(second) => w.pass_for_chats_while_busy(asleep, &[second]),
         None => w.clock.advance(asleep),
     }
-    // Its answer is ready before it has looked at the notes again.
+    let shown = |teams: &Chatting| teams.sent.lock().unwrap().len();
+    let before = shown(&teams);
+    match waking {
+        Waking::Quietly => {}
+        Waking::WithoutNetwork => {
+            let remote = w.dir.path().join("remote.git");
+            let away = w.dir.path().join("away.git");
+            move_dir(&remote, &away);
+            first.copies.beat();
+            move_dir(&away, &remote);
+        }
+        Waking::ToSendMessage => {
+            let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
+            *w.tool.lock().unwrap() = Some(("send_message", to));
+        }
+    }
+    // Its answer is ready before its next beat.
     hangs.store(false, SeqCst);
-    std::thread::sleep(Duration::from_secs(1));
-    first.copies.beat();
-    assert!(first.host.wait_idle(Duration::from_secs(30)));
-    (sent_by(&teams), there.map_or(0, |there| sent_by(&there)))
+    assert!(first.host.wait_idle(Duration::from_secs(60)));
+    let last = teams.sent.lock().unwrap().last().cloned();
+    let there = there.map_or(0, |there| sent_by(&there));
+    (shown(&teams) - before, there, last.unwrap_or_default())
 }
 
 #[test]
-fn a_question_answered_while_its_machine_slept_is_not_answered_again_when_it_wakes() {
-    assert_eq!(answers_after_a_sleep(8 * MINUTE, true), (0, 1));
+fn a_machine_that_wakes_shows_nothing_of_an_answer_the_other_one_gave() {
+    for waking in [
+        Waking::Quietly,
+        Waking::WithoutNetwork,
+        Waking::ToSendMessage,
+    ] {
+        let (here, there, _) = answers_after_a_sleep(8 * MINUTE, true, waking);
+        assert_eq!((here, there), (0, 1));
+    }
 }
 
 #[test]
 fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes() {
-    assert_eq!(answers_after_a_sleep(8 * MINUTE, false), (1, 0));
+    let (here, _, last) = answers_after_a_sleep(8 * MINUTE, false, Waking::Quietly);
+    assert!(here > 0);
+    assert!(last.contains("question one"), "{last}");
+    let (here, _, _) = answers_after_a_sleep(8 * MINUTE, false, Waking::ToSendMessage);
+    assert!(here > 0);
+}
+
+#[test]
+fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    let hangs_there = w.hang_next();
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(second.asked("question one"), 1, "the other took it over");
+    // The first wakes, answers, and has no beat before the second is ready.
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(sent_by(&teams), 1);
+    std::thread::sleep(Duration::from_secs(3));
+    hangs_there.store(false, SeqCst);
+    assert!(second.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
 }
 
 #[test]
@@ -3570,9 +3643,8 @@ fn an_answer_is_checked_again_when_the_first_look_failed() {
     let away = w.dir.path().join("away.git");
     move_dir(&remote, &away);
     let first = w.start("mini");
-    first.copies.beat();
     let again = w.hang_next();
-    let back = w.teams_on(&first);
+    let back = w.live_teams_on(&first);
     let until = std::time::Instant::now() + Duration::from_secs(30);
     while first.asked("question one") == 0 {
         assert!(std::time::Instant::now() < until, "the turn never began");
@@ -3581,8 +3653,6 @@ fn an_answer_is_checked_again_when_the_first_look_failed() {
     // The network is back while the model works.
     move_dir(&away, &remote);
     again.store(false, SeqCst);
-    std::thread::sleep(Duration::from_secs(1));
-    first.copies.beat();
     assert!(first.host.wait_idle(Duration::from_secs(30)));
     assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
     hangs.store(false, SeqCst);

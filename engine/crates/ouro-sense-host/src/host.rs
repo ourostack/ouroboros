@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
 mod copies;
-pub use copies::{Copies, Look, Say};
+pub use copies::{Copies, Say};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -402,6 +402,8 @@ struct Turn {
     carries_on: bool,
     /// Someone talked over it while no model loop ran. Only a turn that carries on heeds it.
     talked_over: bool,
+    /// Another copy of the agent answered it ([`Host::answered_meanwhile`]).
+    answered_elsewhere: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -466,6 +468,7 @@ impl Turn {
             goes_on: false,
             carries_on: false,
             talked_over: false,
+            answered_elsewhere: false,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -2621,6 +2624,9 @@ impl Host {
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            if settled && !answered {
+                self.tell_answered(&job);
+            }
             for steer in absorbed {
                 self.release(&steer.key);
             }
@@ -3438,6 +3444,9 @@ impl Host {
         {
             return;
         }
+        if self.answered_meanwhile(ctx.job, stream.id.is_none()) {
+            return;
+        }
         let kind = if stream.id.is_none() {
             if let Some(typing) = group_typing {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
@@ -3451,6 +3460,7 @@ impl Host {
         // Streamed pieces are display only: the journaled final carries the whole text.
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
         if sent.is_ok() {
+            stream.shown.clone_from(&stream.buffer);
             self.note_writing(ctx.job, true, true);
         }
     }
@@ -3467,6 +3477,12 @@ impl Host {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
+            return;
+        }
+        if !stream.buffer.trim().is_empty()
+            && !ouro_core::is_silent_reply(&stream.buffer)
+            && self.answered_meanwhile(ctx.job, stream.id.is_none())
+        {
             return;
         }
         let said = std::mem::take(stream);
@@ -3502,6 +3518,24 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        let answers = matches!(
+            reply,
+            TurnReply::Text(_) | TurnReply::NeedsApproval(_) | TurnReply::Failed { .. }
+        );
+        let stopped = matches!(reply, TurnReply::Silent | TurnReply::Sent)
+            && self.was_answered(ck, &ctx.job.key);
+        if stopped || answers && self.answered_meanwhile(ctx.job, stream_id.is_none()) {
+            if let (Some(id), Some(started)) = (stream_id, stream) {
+                // What the person already saw of this answer stays, finished.
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &started.shown,
+                );
+            }
+            return true;
+        }
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.
         let reply = if let TurnReply::Text(text) = &reply
@@ -3671,9 +3705,7 @@ impl Host {
                     .is_ok()
             }
             TurnReply::NeedsApproval(prompt) => {
-                if ctx.sent == 0 && self.answered_elsewhere(ctx.job)
-                    || self.answered_meanwhile(ctx.job, ctx.sent == 0)
-                {
+                if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
                     return true;
                 }
                 let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
@@ -5346,9 +5378,7 @@ impl Host {
         type_in: Option<&InboundParams>,
     ) -> bool {
         ctx.sent += 1;
-        if ctx.sent == 1 && self.answered_elsewhere(ctx.job)
-            || self.answered_meanwhile(ctx.job, ctx.sent == 1)
-        {
+        if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
@@ -5360,9 +5390,6 @@ impl Host {
         let delivered = self.deliver_keyed(ctx, &key, kind, stream_id, text, None, None);
         if let Some(p) = type_in {
             self.typing(ctx.link, p, TypingState::Stop);
-        }
-        if delivered {
-            self.tell_answered(ctx.job);
         }
         delivered || self.plain_answer(&key)
     }
@@ -7724,6 +7751,8 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    /// What of it the person can see.
+    shown: String,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

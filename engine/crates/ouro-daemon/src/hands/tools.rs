@@ -1381,6 +1381,16 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
+        if made_here
+            && ctx.subagent_depth == 0
+            && host.turn_answered_elsewhere(cancel, sense, conversation_id)
+        {
+            return Err(
+                "not sent: you already answered this message from your other machine, so this \
+                 would be a second answer. This turn ends here."
+                    .into(),
+            );
+        }
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {

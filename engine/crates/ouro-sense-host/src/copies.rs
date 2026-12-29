@@ -52,24 +52,15 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
-    /// Whether another copy has answered the message `key`, as far as it can be told once `look`
-    /// has been had, or could not be had soon.
-    fn answered(&self, _key: &str, _look: Look) -> bool {
+    /// Whether another copy has answered the message `key`. The others' notes are read first, for
+    /// a few seconds at most, when `look` asks for it, another copy has had the message too, or
+    /// this one has been out of touch with them.
+    fn answered(self: Arc<Self>, _key: &str, _look: bool) -> bool {
         false
     }
-    /// Has the others told now what was done here.
-    fn tell(&self) {}
-}
-
-/// Which look at the other copies' notes an answer rests on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Look {
-    /// The first one since this copy started, or any later one.
-    First,
-    /// One that begins now.
-    Fresh,
-    /// The last one, or one that begins now when that is so long ago that this machine slept.
-    Recent,
+    /// Has the others told now that the message `key` is done, if `cut_off` or another copy has
+    /// had it too: one of them may be about to answer it.
+    fn tell(self: Arc<Self>, _key: &str, _cut_off: bool) {}
 }
 
 impl Host {
@@ -193,7 +184,7 @@ impl Host {
         };
         let answered = Self::comes_to_one_copy(job)
             && job.is_cut_off()
-            && copies.answered(&job.key, Look::First);
+            && Arc::clone(copies).answered(&job.key, true);
         if answered {
             let _ = self.inner.store.complete_turn(&job.key);
             self.say_answered(&job.key);
@@ -201,34 +192,70 @@ impl Host {
         answered
     }
 
-    /// The same of all that the turn of `job` answers, asked just before its answer goes out:
-    /// another copy may have answered while this machine slept or worked on it. A message no
-    /// other copy answered keeps the answer.
-    pub(super) fn answered_meanwhile(&self, job: &Job, first: bool) -> bool {
+    /// Whether another copy answered all that the turn of `job` answers, asked before each thing
+    /// the turn shows the person: it can have happened while this machine slept, was offline or
+    /// worked on it. `starts` is that a new message begins, not more of one they can see. A
+    /// message no other copy answered keeps the answer. Once it is so, the turn is stopped.
+    pub(super) fn answered_meanwhile(&self, job: &Job, starts: bool) -> bool {
         let Some(copies) = self.inner.copies.get() else {
             return false;
         };
         if !Self::comes_to_one_copy(job) {
             return false;
         }
-        let look = if first && job.is_cut_off() {
-            Look::Fresh
-        } else {
-            Look::Recent
-        };
-        if !copies.answered(&job.key, look) {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        if self.was_answered(&ck, &job.key) {
+            return true;
+        }
+        let look = starts && job.is_cut_off();
+        if !Arc::clone(copies).answered(&job.key, look) {
             return false;
         }
-        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let with_it: Vec<String> = lock(&self.inner.convs)
             .get(&ck)
             .map(|conv| conv.turn.absorbed.iter().map(|j| j.key.clone()).collect())
             .unwrap_or_default();
-        let all = with_it.iter().all(|key| copies.answered(key, Look::First));
-        if all {
-            self.say_answered(&job.key);
+        if !with_it
+            .iter()
+            .all(|key| Arc::clone(copies).answered(key, false))
+        {
+            return false;
         }
-        all
+        if let Some(conv) = lock(&self.inner.convs).get_mut(&ck)
+            && conv.turn.key == job.key
+        {
+            conv.turn.answered_elsewhere = true;
+            if let Some(mailbox) = &conv.turn.mailbox {
+                mailbox.token.cancel();
+            }
+        }
+        self.say_answered(&job.key);
+        true
+    }
+
+    /// Whether [`Host::answered_meanwhile`] found the running turn `key` answered.
+    pub(super) fn was_answered(&self, ck: &str, key: &str) -> bool {
+        lock(&self.inner.convs)
+            .get(ck)
+            .is_some_and(|conv| conv.turn.key == key && conv.turn.answered_elsewhere)
+    }
+
+    /// Whether the turn that `token` belongs to answers this chat, and another copy has answered
+    /// it: then what the turn is about to write there would be a second answer.
+    pub fn turn_answered_elsewhere(
+        &self,
+        token: &CancelToken,
+        sense: &str,
+        conversation: &str,
+    ) -> bool {
+        let job = lock(&self.inner.convs).values().find_map(|conv| {
+            let turn = &conv.turn;
+            let here = turn.sense_id == sense
+                && turn.conversation_id == conversation
+                && turn.mailbox.as_ref()?.token.shares_mailbox(token);
+            here.then(|| turn.opening.clone())
+        });
+        job.is_some_and(|job| self.answered_meanwhile(&job, true))
     }
 
     fn say_answered(&self, key: &str) {
@@ -239,14 +266,12 @@ impl Host {
         );
     }
 
-    /// Tells the other copies at once that the cut-off `job` is answered, since one of them may be
-    /// about to answer it too.
+    /// Tells the other copies that `job` is settled, if one of them may be answering it too.
     pub(super) fn tell_answered(&self, job: &Job) {
         if let Some(copies) = self.inner.copies.get()
             && Self::comes_to_one_copy(job)
-            && job.is_cut_off()
         {
-            copies.tell();
+            Arc::clone(copies).tell(&job.key, job.is_cut_off());
         }
     }
 
