@@ -3,7 +3,7 @@ import type { ConfigCheckResult } from "./agent-config-check"
 
 export interface ReadinessIssueSummary {
   summary: string
-  /** What the provider itself said, when it answered the live check with an error. Only that: other failures' details can hold paths or tool output. */
+  /** What the provider itself said, when it answered the live check with an error that can't quote a key. Only that: other failures' details can hold paths or tool output. */
   reason?: string
   actions: ReadonlyArray<{ actor: string; command: string; label?: string }>
 }
@@ -74,10 +74,10 @@ export async function prepareProviderRuntimeTolerantOfVaultOutage(
       message: "fresh provider readiness was unavailable before daemon startup",
       meta: { agent },
     })
-    if (result.providerFailure) report(agent, result, deps)
+    if (result.providerFailure) report(agent, result.mayQuoteKey ? { ...result, error: result.issue?.summary } : result, deps, "provider failed its live check")
     if (result.issue) {
       const { summary, detail, actions } = result.issue
-      return { summary, actions, ...(result.providerFailure && detail ? { reason: detail } : {}) }
+      return { summary, actions, ...(result.providerFailure && !result.mayQuoteKey && detail ? { reason: detail } : {}) }
     }
     return {
       summary: `${agent}: provider runtime unavailable`,

@@ -36,6 +36,8 @@ export interface ConfigCheckResult {
   vaultUnlockRejected?: boolean
   /** The vault answered; the provider itself failed its live check. */
   providerFailure?: boolean
+  /** The provider's own words may repeat part of the key, as a refusal of one can, so a start that this stops doesn't print or file them. */
+  mayQuoteKey?: boolean
   /** With `tryBackups`: a main provider failed, and this entry of the agent's own fallback chain answered in its place. */
   backup?: ProviderChainEntry
   /** With `tryBackups`: a main provider failed in a way turns fall back on, and no backup answered either. */
@@ -394,6 +396,7 @@ function failedPingResult(
     ok: false,
     error: `${lane} provider ${provider} model ${model} failed live check: ${result.message}`,
     providerFailure: true,
+    ...(result.classification === "auth-failure" || result.classification === "unknown" ? { mayQuoteKey: true } : {}),
     fix: providerLiveCheckFix({
       agentName,
       lane,

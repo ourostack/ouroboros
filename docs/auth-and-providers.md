@@ -128,7 +128,7 @@ The daemon's start-up check follows the same chain. When a main provider fails i
 
 All processes using the same agent bundle share benches and notice history in `state/provider-fallback.sqlite`. A one-off run or a restart doesn't retry a benched primary when a backup is ready, or repeat an alert. The two notices have separate rolling 24-hour limits. The backup notice also needs a new outage: only a successful response from the affected primary ends the previous one, not the expiry of its bench.
 
-Without `providerFallback`, nothing falls back automatically, and a main provider that fails its start-up check stops the daemon from starting. The start-up error and `ouro status` then give the provider's own reason and the fix, and the health file says `down`.
+Without `providerFallback`, nothing falls back automatically, and a main provider that fails its start-up check stops the daemon from starting. The start-up error and `ouro status` then give the provider's own reason and the fix, and the health file says `down`. When the provider refused the key, its words are left out, because they can repeat part of it.
 
 ### Reply gate in group chats
 
