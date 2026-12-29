@@ -3047,10 +3047,16 @@ impl McpClientTools {
         self.unanswered.ended(message);
     }
 
-    /// Lets go of the calls that the conversation `chat` knows were answered, given whether it
-    /// `has_heard` of a job's end since a time.
-    pub(crate) fn chat_has_heard(&self, chat: &str, has_heard: impl Fn(&str, u64) -> bool) {
-        self.unanswered.chat_has_heard(chat, has_heard);
+    /// Lets go of the calls that a chat knows were answered ([`Book::chat_has_heard`]).
+    pub(crate) fn chat_has_heard(
+        &self,
+        chat: &str,
+        turn: (&str, u64),
+        told: impl Fn(&str, u64) -> Option<u64>,
+        may_have_missed: impl Fn(u64) -> bool,
+    ) {
+        self.unanswered
+            .chat_has_heard(chat, turn, told, may_have_missed);
     }
 
     /// Whether the bundle configures a server by this name.

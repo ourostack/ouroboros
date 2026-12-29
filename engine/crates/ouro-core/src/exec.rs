@@ -244,7 +244,8 @@ pub struct Answers {
     also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
-    /// For a turn beside a busy one, or of a job: the session its messages belong to.
+    /// For a turn beside a busy one, or that acts for a chat elsewhere: the session its messages
+    /// belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<String>,
     /// The job it works on.
@@ -303,11 +304,11 @@ impl Answering {
         self
     }
 
-    /// It works on the `job` that the session `chat` handed off, which hears what it did only when
-    /// it is told how the job ended.
-    pub fn for_job(mut self, job: &str, chat: String) -> Self {
+    /// It works on the `job` that a chat handed off, which hears what it did only when it is told how
+    /// the job ended.
+    pub fn for_job(mut self, job: &str) -> Self {
         self.who.job = Some(job.into());
-        self.beside(chat)
+        self
     }
 
     /// `asker` sent the message it answers.

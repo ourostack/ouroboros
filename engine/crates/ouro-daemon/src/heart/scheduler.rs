@@ -2414,6 +2414,7 @@ impl HabitRunner for LiveHabitRunner {
         handed_off.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),
+            self.clock.now_ms(),
         );
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(

@@ -33,7 +33,13 @@ struct World {
 /// A model that does the jobs with `job`, given how many turns of a job have begun and the request,
 /// and that in a wake sends all it was told, with the arguments it was given.
 fn model(job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static) -> Arc<ScriptedModel> {
-    ScriptedModel::new(move |_, request| {
+    ScriptedModel::new(replies(job))
+}
+
+fn replies(
+    job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
+) -> impl Fn(usize, &ModelRequest) -> Reply + Send + Sync + 'static {
+    move |_, request| {
         let prompt = newest_prompt(request);
         let Some((_, told)) = prompt.split_once("[Scheduled Task: A job you handed off") else {
             return job(&prompt, request);
@@ -45,7 +51,7 @@ fn model(job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static) -> 
         let mut input: Value = serde_json::from_str(to.lines().next().unwrap()).unwrap();
         input["text"] = json!(told);
         Ok(call("send", "send_message", input))
-    })
+    }
 }
 
 /// The text of the newest message that isn't a tool's result.
@@ -822,60 +828,196 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
     );
 }
 
-/// A made-up shop took the first job's order, and then that job's model failed for good.
-#[test]
-fn a_job_for_the_same_order_is_shown_it_until_the_chat_was_told_by_one_that_finished() {
-    let results = |request: &ModelRequest| -> Vec<String> {
-        let blocks = request.messages.iter().flat_map(|m| m.content.iter());
-        let results = blocks.filter_map(|b| match b {
-            ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
-            _ => None,
-        });
-        results.collect()
-    };
+/// A chat whose jobs order lamps from a made-up shop.
+struct Lamps {
+    w: World,
+    /// No wake gets through while this holds.
+    silent: Arc<AtomicBool>,
+    shop: tempfile::TempDir,
+}
+
+/// The results of the shop's tool in `request`, since its newest prompt.
+fn from_shop(request: &ModelRequest) -> Vec<String> {
+    let prompt = newest_prompt(request);
+    let since = request.messages.iter().rposition(|m| m.text() == prompt);
+    let blocks = request.messages[since.unwrap_or(0)..]
+        .iter()
+        .flat_map(|m| m.content.iter());
+    let results = blocks.filter_map(|b| match b {
+        ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+        _ => None,
+    });
+    results.filter(|r| r.contains("order")).collect()
+}
+
+fn lamps() -> Lamps {
     let shop = tempfile::tempdir().unwrap();
     let servers = json!({"mcpServers": {"shop": shop_server(shop.path())}});
-    let does = model(move |prompt, request| {
-        if results(request).is_empty() {
-            let lamp = json!({"item": "lamp"});
-            return Ok(call("buy", "mcp__shop__place_order", lamp));
+    let silent = Arc::new(AtomicBool::new(false));
+    let orders = || {
+        Ok(call(
+            "buy",
+            "mcp__shop__place_order",
+            json!({"item": "lamp"}),
+        ))
+    };
+    let does = replies(move |prompt, request| {
+        if prompt.contains("Only look") && !prompt.contains("word 1)") {
+            return Ok(say("There is a lamp."));
         }
-        if prompt.contains("Order a lamp, badly") {
+        if prompt.contains("Ask first") {
+            return Ok(if has_result(request) {
+                say("I asked.")
+            } else {
+                call("ask", "hand_off", json!({"ask": "Which one?"}))
+            });
+        }
+        if from_shop(request).is_empty() {
+            return orders();
+        }
+        if prompt.contains("badly") {
             return Err(ModelError::Invalid("the tram site is down".into()));
         }
-        Ok(say("Done."))
+        // Told to go on, it orders and then asks.
+        Ok(if prompt.contains("word 1)") && !asked(request) {
+            call("ask", "hand_off", json!({"ask": "Another?"}))
+        } else {
+            say("Done.")
+        })
     });
-    let w = world_with(does, servers);
+    let no_wake = Arc::clone(&silent);
+    let model = ScriptedModel::new(move |step, request| {
+        let prompt = newest_prompt(request);
+        if prompt.contains("[Scheduled Task: A job you handed off") {
+            if prompt.contains("the wake orders") && from_shop(request).is_empty() {
+                return orders();
+            }
+            if no_wake.load(Ordering::SeqCst) {
+                return Ok(say("I told nobody."));
+            }
+        }
+        does(step, request)
+    });
+    let w = world_with(model, servers);
     // An order is dated by the real clock.
     let now = SystemClock.now_ms() + 24 * 60 * MINUTE;
     w.clock.advance(now - w.clock.now_ms());
-    let order = |job: &str| {
+    Lamps { w, silent, shop }
+}
+
+/// Whether the request holds a call that asked something.
+fn asked(request: &ModelRequest) -> bool {
+    let mut blocks = request.messages.iter().flat_map(|m| m.content.iter());
+    blocks.any(|b| matches!(b, ouro_core::ContentBlock::ToolUse { id, .. } if id == "ask"))
+}
+
+impl Lamps {
+    /// Hands `job` off, and gives it and its wakes time to end.
+    fn hand_off(&self, job: &str) -> String {
         let mut input = comparison();
         input["job"] = json!(job);
-        w.hand_off(&input);
+        let id = self.w.hand_off(&input).remove(0);
+        self.settle();
+        id
+    }
+
+    fn settle(&self) {
         for _ in 0..4 {
-            w.settle();
-            w.clock.advance(6 * MINUTE);
+            self.w.settle();
+            self.w.clock.advance(6 * MINUTE);
         }
-        let requests = w.model.requests();
+    }
+
+    /// The first thing the shop's tool told a turn whose prompt contains `prompt`.
+    fn told(&self, prompt: &str) -> String {
+        let requests = self.w.model.requests();
         let its = requests
             .iter()
-            .rev()
-            .filter(|r| newest_prompt(r).contains(job));
-        let told = its.map(results).find(|r| !r.is_empty());
-        told.expect("the job never called the shop").remove(0)
-    };
-    let placed = || {
-        let orders = std::fs::read_to_string(shop.path().join("orders"));
-        orders.unwrap().lines().count()
-    };
-    assert_eq!(order("Order a lamp, badly"), "ordered #1");
-    assert_eq!(placed(), 1);
-    let shown = order("Order a lamp, please");
-    assert!(shown.contains("was answered"), "{shown}");
-    assert!(shown.contains("order #1"), "{shown}");
-    assert_eq!(placed(), 1);
-    assert_eq!(w.sent().len(), 2);
+            .filter(|r| newest_prompt(r).contains(prompt));
+        let told = its.map(from_shop).find(|r| !r.is_empty());
+        told.expect("it never called the shop").remove(0)
+    }
+
+    fn order(&self, job: &str) -> String {
+        self.hand_off(job);
+        self.told(&format!("The job: {job}"))
+    }
+
+    /// A job for the same thing is shown the first order, and none is placed.
+    fn next_is_shown_it(&self, job: &str) {
+        let shown = self.order(job);
+        assert!(shown.contains("was answered"), "{shown}");
+        assert!(shown.contains("order #1"), "{shown}");
+        self.placed(1);
+    }
+
+    fn placed(&self, n: usize) {
+        let orders = std::fs::read_to_string(self.shop.path().join("orders"));
+        assert_eq!(orders.unwrap().lines().count(), n);
+    }
+}
+
+#[test]
+fn a_job_for_the_same_order_is_shown_it_until_the_chat_was_told_by_one_that_finished() {
+    let lamps = lamps();
+    // It ordered, and then its model failed for good.
+    assert_eq!(lamps.order("Order a lamp, badly"), "ordered #1");
+    lamps.placed(1);
+    lamps.next_is_shown_it("Order a lamp, please");
+    assert_eq!(lamps.w.sent().len(), 2);
     // The chat was told of it, so the next one is another order.
-    assert_eq!(order("Order one more lamp"), "ordered #2");
+    assert_eq!(lamps.order("Order one more lamp"), "ordered #2");
+}
+
+#[test]
+fn an_order_is_shown_to_the_next_job_while_the_wake_has_not_got_through() {
+    let lamps = lamps();
+    lamps.silent.store(true, Ordering::SeqCst);
+    assert_eq!(lamps.order("Order a lamp"), "ordered #1");
+    assert!(lamps.w.sent().is_empty());
+    lamps.next_is_shown_it("Order a lamp, please");
+    lamps.silent.store(false, Ordering::SeqCst);
+    lamps.next_is_shown_it("Order that lamp");
+    assert_eq!(lamps.order("Order one more lamp"), "ordered #2");
+}
+
+#[test]
+fn a_wake_is_shown_what_its_job_ordered() {
+    let lamps = lamps();
+    assert_eq!(
+        lamps.order("Order a lamp badly, then the wake orders"),
+        "ordered #1"
+    );
+    let shown = lamps.told("[Scheduled Task: A job you handed off");
+    assert!(shown.contains("order #1"), "{shown}");
+    lamps.placed(1);
+}
+
+#[test]
+fn what_a_wake_ordered_is_shown_until_it_has_got_through() {
+    let lamps = lamps();
+    lamps.silent.store(true, Ordering::SeqCst);
+    lamps.hand_off("Only look; the wake orders");
+    let made = lamps.told("[Scheduled Task: A job you handed off");
+    assert_eq!(made, "ordered #1");
+    lamps.next_is_shown_it("Order a lamp, please");
+}
+
+#[test]
+fn what_a_job_orders_after_it_was_told_to_go_on_is_not_known_from_what_it_said_before() {
+    let lamps = lamps();
+    let id = lamps.hand_off("Only look for a lamp");
+    assert_eq!(lamps.w.sent().len(), 1);
+    lamps.w.say(&id, "Order it");
+    lamps.settle();
+    assert_eq!(lamps.told("word 1)"), "ordered #1");
+    lamps.next_is_shown_it("Order a lamp, please");
+}
+
+#[test]
+fn a_job_that_waits_for_an_answer_holds_up_no_later_order() {
+    let lamps = lamps();
+    lamps.hand_off("Ask first");
+    assert_eq!(lamps.order("Order a lamp"), "ordered #1");
+    assert_eq!(lamps.order("Order one more lamp"), "ordered #2");
 }

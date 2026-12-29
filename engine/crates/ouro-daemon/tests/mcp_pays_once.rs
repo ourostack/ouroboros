@@ -2124,7 +2124,7 @@ fn a_tool_that_buys_says_to_show_the_order_first() {
 
 /// A turn of the job `id`, on its message `key`, that the chat "teams:c" handed off.
 fn works_on(id: &str, key: &str) -> CancelToken {
-    on(Answering::new(key).for_job(id, "teams:c".into()))
+    on(Answering::new(key).for_job(id).beside("teams:c".into()))
 }
 
 /// The chat hears what a job did only once the job is over, and can hand the same thing off again.
@@ -2142,7 +2142,9 @@ fn a_second_job_is_shown_what_the_first_ordered_until_the_chat_has_heard() {
                 drop(first);
             }
             // Another chat's job has nothing to do with it.
-            let other = on(Answering::new("m9").for_job("j9", "teams:other".into()));
+            let other = on(Answering::new("m9")
+                .for_job("j9")
+                .beside("teams:other".into()));
             let made = orders_in(&shop, &other, "scheduled:j9", "k9", "lamp");
             assert_eq!(made.content, "ordered #2");
             // So does a restart in between.
@@ -2182,7 +2184,9 @@ fn a_second_job_is_shown_an_order_still_on_its_way_though_it_words_its_own_diffe
         let second = works_on("j2", "m2");
         let shown = orders_in(&other, &second, "scheduled:j2", "k2", "a lamp");
         // Another chat's order is its own.
-        let third = on(Answering::new("m3").for_job("j3", "teams:other".into()));
+        let third = on(Answering::new("m3")
+            .for_job("j3")
+            .beside("teams:other".into()));
         let made = orders_in(&other, &third, "scheduled:j3", "k3", "a lamp");
         first.cancel();
         says(&shown, true, &["still waiting for its answer", "order #1"]);
@@ -2194,7 +2198,7 @@ fn a_second_job_is_shown_an_order_still_on_its_way_though_it_words_its_own_diffe
 fn a_guests_second_job_is_shown_their_first_ones_order_and_nobody_elses() {
     let guest = |shop: &McpClientTools, id: &str, chat: &str, who: Option<&str>| {
         let message = Answering::new(id).sent_by(who.map(Into::into));
-        let turn = on(message.for_job(id, chat.into()));
+        let turn = on(message.for_job(id).beside(chat.into()));
         turn.asked_by(Trust::Friend);
         let session = format!("scheduled:{id}");
         let lamp = json!({"item": "lamp"});
@@ -2220,4 +2224,25 @@ fn a_guests_second_job_is_shown_their_first_ones_order_and_nobody_elses() {
     assert!(!shown.content.contains("lamp"), "{}", shown.content);
     let shown = guest(&shop, "j3", "teams:group", Some("nora"));
     says(&shown, true, &["was not sent yet", "order #1"]);
+}
+
+/// Any of several people may have asked for it, and it is the same job that goes on.
+#[test]
+fn a_job_several_people_asked_for_knows_its_own_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let order = |key: &str| {
+        let writers = ["kit".to_string(), "nora".to_string()];
+        let message = Answering::new(key).sent_by(Some(String::new()));
+        let turn = on(message
+            .written_by(&writers)
+            .for_job("j1")
+            .beside("teams:group".into()));
+        turn.asked_by(Trust::Friend);
+        let lamp = json!({"item": "lamp"});
+        run(&shop, true, "scheduled:j1", key, "place_order", lamp, &turn)
+    };
+    order("m1");
+    let shown = order("m2");
+    says(&shown, true, &["was not sent yet", "order #1", "lamp"]);
 }
