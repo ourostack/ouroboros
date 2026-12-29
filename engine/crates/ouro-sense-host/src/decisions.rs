@@ -375,6 +375,25 @@ impl Decisions<'_> {
         Ok(Some(serde_json::from_value(raw)?))
     }
 
+    /// The answers to cards in a chat whose turns aren't settled: running, or waiting to go on.
+    /// Each comes with its turn's key.
+    pub fn in_progress(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> Result<Vec<(String, Approved)>> {
+        let turns = &self.0;
+        let answers = turns.unsettled_turns_with(transport, conversation, &fact("turn", ""))?;
+        answers
+            .into_iter()
+            .filter(|(_, raw)| raw["kind"] != "choice")
+            .map(|(key, raw)| {
+                let Decided::Approval(approved) = serde_json::from_value(raw)?;
+                Ok((key, approved))
+            })
+            .collect()
+    }
+
     /// Records that the turn `turn_key` is about to invoke `runner.resume` for its approval.
     /// Written before `runner.resume` runs so a crash between checkpoint consumption and
     /// [`Self::resumed`] is distinguishable on recovery. The first record stands.

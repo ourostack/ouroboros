@@ -1008,6 +1008,85 @@ fn two_requests_waiting_in_one_chat_are_each_answered_by_their_own_numbers() {
     stop(rig, client);
 }
 
+const WHICH_BUT_PUBLISH: &str = "I can't tell which request you mean, so I did nothing. \
+     Still waiting:\n\n- Run `publish`: reply 3 to approve or 4 to deny";
+
+#[test]
+fn an_approve_sent_again_while_the_first_is_acted_on_never_answers_the_other_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let mut runner = asking_runner(&clock);
+    let held = gate.clone();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |d: &ApprovalDecision| {
+        if d.checkpoint_id == "cp-deploy" {
+            held.pass();
+        }
+        TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    for (key, text) in [("m1", "/ask deploy"), ("m2", "/ask publish")] {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    client.send_inbound(&dm("m3", "1")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("m4", "approve")).unwrap();
+    wait_for("the second word is in", || {
+        rig.store.turn_attempt(&turn_key("m4")).unwrap().is_some()
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(
+        rec.texts()[2..],
+        ["cp-deploy approved=true", WHICH_BUT_PUBLISH]
+    );
+
+    // With the first settled, the word can only mean the one that waits.
+    client.send_inbound(&dm("m5", "approve")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(rec.texts().last().unwrap(), "cp-publish approved=true");
+    stop(rig, client);
+}
+
+#[test]
+fn an_approve_sent_again_between_two_attempts_never_answers_the_other_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut runner = asking_runner(&clock);
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|d: &ApprovalDecision| {
+        if d.checkpoint_id == "cp-deploy" {
+            return TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "provider unreachable".into(),
+            };
+        }
+        TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    said("m2", "/ask publish");
+    assert_eq!(said("m3", "1"), OUTAGE_NOTICE);
+    assert_eq!(turn(&rig, "m3"), (TurnStatus::Pending, 1));
+    assert_eq!(said("m4", "approve"), WHICH_BUT_PUBLISH);
+    // A number still means the card it is on.
+    assert_eq!(said("m5", "3"), "cp-publish approved=true");
+
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(turn(&rig, "m3"), (TurnStatus::Completed, 2));
+    stop(rig, client);
+}
+
 #[test]
 fn a_word_for_a_request_that_expired_never_answers_the_one_still_waiting() {
     let dir = tempfile::tempdir().unwrap();

@@ -40,15 +40,23 @@ pub fn text_fallback(ui: &ComposedUi, first: usize) -> String {
     out
 }
 
+fn reply_word(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c: char| c.is_ascii_punctuation())
+        .to_lowercase()
+}
+
+/// The number a typed reply picks an action by, when it is one.
+pub fn reply_number(text: &str) -> Option<usize> {
+    reply_word(text).parse().ok()
+}
+
 /// Maps a typed reply ("1", "approve") onto one of the card's actions, numbered from `first`.
 pub fn match_reply<'a>(ui: &'a ComposedUi, first: usize, text: &str) -> Option<&'a UiAction> {
-    let t = text
-        .trim()
-        .trim_matches(|c: char| c.is_ascii_punctuation())
-        .to_lowercase();
-    if let Ok(n) = t.parse::<usize>() {
+    if let Some(n) = reply_number(text) {
         return n.checked_sub(first).and_then(|i| ui.actions.get(i));
     }
+    let t = reply_word(text);
     ui.actions
         .iter()
         .find(|a| a.label.to_lowercase() == t || a.id.to_lowercase() == t)

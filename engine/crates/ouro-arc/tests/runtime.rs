@@ -31,6 +31,33 @@ fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
 }
 
 #[test]
+fn unsettled_turns_with_lists_only_that_chats_open_turns_that_saved_one() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let said = |chat: &str| json!({"params": {"conversation_id": chat}});
+    for (key, chat) in [("a", "c1"), ("b", "c1"), ("c", "c1"), ("d", "c2")] {
+        s.record_inbound(&inbound(key, &said(chat)), 1).unwrap();
+        s.begin_turn(key, 3, 2).unwrap();
+        if key != "c" {
+            let fact = format!("decisions:turn:{key}");
+            s.save_side_effect_payload(&fact, &json!({"of": key}))
+                .unwrap();
+        }
+    }
+    let open = |chat| {
+        s.unsettled_turns_with("test", chat, "decisions:turn:")
+            .unwrap()
+    };
+    let one = |key: &str| (key.to_string(), json!({"of": key}));
+    assert_eq!(open("c1"), [one("a"), one("b")]);
+    assert_eq!(open("c2"), [one("d")]);
+    // One waiting to run again isn't settled; one that is done is.
+    s.fail_turn("a", "cut off", 3).unwrap();
+    s.complete_turn("b").unwrap();
+    assert_eq!(open("c1"), [one("a")]);
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());

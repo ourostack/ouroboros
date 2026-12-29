@@ -358,7 +358,7 @@ impl Host {
         // A card can wait while they talk of other things, so only words that fit it answer it.
         let answers_card = said.as_ref().is_some_and(|said| {
             let cards = job.bound_approval.cards();
-            (cards.iter()).any(|card| is_typed_approval_reply(card.first, &said.text))
+            (cards.iter()).any(|card| card.may_mean(&said.text))
         });
         typed
             && (said.is_some() || !job.files.is_empty())
