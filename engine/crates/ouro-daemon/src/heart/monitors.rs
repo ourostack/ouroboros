@@ -305,7 +305,12 @@ pub(super) fn pause(
                     task.id
                 ));
             }
-            Ok(job) if job.status == JobStatus::Exited && !jobs.ended_by_restart(&job) => {
+            // One waiting to be started again hasn't finished: it still is after the pause.
+            Ok(job)
+                if job.status == JobStatus::Exited
+                    && watch.next_start_ms.is_none()
+                    && !jobs.ended_by_restart(&job) =>
+            {
                 watch.ended = Some(MonitorEnd {
                     reason: "exited".into(),
                     exit_code: job.exit_code,
