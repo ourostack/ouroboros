@@ -1725,15 +1725,21 @@ fn crash_after_checkpoint_consumed(how: Approve) {
 
 #[test]
 fn a_refusal_survives_retirement_before_the_host_records_resume() {
-    check_retired_refusal(false);
+    check_retired_refusal(None);
 }
 
 #[test]
 fn a_retired_refusal_that_cannot_be_read_is_looked_at_again() {
-    check_retired_refusal(true);
+    check_retired_refusal(Some("retired_refusal"));
 }
 
-fn check_retired_refusal(unreadable: bool) {
+#[test]
+fn a_retired_refusal_that_cannot_be_saved_is_looked_at_again() {
+    check_retired_refusal(Some("refusal_not_recorded"));
+}
+
+/// `fails` names what the store can't do the first time the restarted host needs it.
+fn check_retired_refusal(fails: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1810,26 +1816,37 @@ fn check_retired_refusal(unreadable: bool) {
     let after = runner(ResumeCrash::None);
     let second = host_on(dir.path(), &clock, after.clone());
     let refusal = format!("approval_refusal:{id}");
-    let save = |payload: &str| {
-        let db = rusqlite::Connection::open(second.store.path()).unwrap();
+    let db = rusqlite::Connection::open(second.store.path()).unwrap();
+    let write = |payload: &str| {
         let sql = "UPDATE side_effect_payloads SET payload = ?2 WHERE idempotency_key = ?1";
         assert_eq!(db.execute(sql, [&*refusal, payload]).unwrap(), 1);
     };
-    if unreadable {
-        save("7");
+    match fails {
+        Some("retired_refusal") => write("7"),
+        Some(_) => db
+            .execute_batch(
+                "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+                 WHEN NEW.name LIKE 'turn-refused:%' \
+                 BEGIN SELECT RAISE(ABORT, 'busy'); END",
+            )
+            .unwrap(),
+        None => {}
     }
     let (client, rec) = connected(&second);
-    if unreadable {
-        wait_for("the refusal can't be read", || {
-            host_events(&second, "decision_store_failed")
-                .iter()
-                .any(|e| attr(e, "step") == "retired_refusal")
+    if let Some(what) = fails {
+        wait_for("the store to fail", || {
+            let failed = |event, name| {
+                let events = host_events(&second, event);
+                events.iter().any(|e| attr(e, name) == what)
+            };
+            failed("decision_store_failed", "step") || failed("alert", "kind")
         });
         assert!(second.host.wait_idle(T));
         assert_eq!(turn(&second, "m2"), (TurnStatus::Running, 2));
         assert!(rec.texts().is_empty());
         // The sense stays connected, so only the booked replay looks again.
-        save("\"safety\"");
+        write("\"safety\"");
+        db.execute_batch("DROP TRIGGER IF EXISTS unsaved").unwrap();
         clock.advance(3_600_000);
         second.host.poll_outage_replays();
     }

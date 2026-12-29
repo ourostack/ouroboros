@@ -4606,9 +4606,6 @@ impl Host {
             && !still_in_store
             && let Some(settled) = self.finish_retired_refusal(ctx, ck, approved)
         {
-            if !settled {
-                self.book_replay(ctx.job, attempt);
-            }
             return settled;
         }
         // Concurrent retirement / live-owner reconciliation for BOTH `Unknown` and
@@ -4696,7 +4693,7 @@ impl Host {
 
     /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
     /// Never ask the model to carry on when that decision is recorded or cannot be read. One
-    /// that cannot be read is looked at again later.
+    /// that cannot be read, or whose refusal cannot be saved, is looked at again later.
     fn finish_retired_refusal(
         &self,
         ctx: &mut Ctx<'_>,
@@ -4728,7 +4725,7 @@ impl Host {
                 }
             }
         };
-        Some(self.finish_reply(
+        let settled = self.finish_reply(
             ctx,
             ck,
             &approved.session_id,
@@ -4737,7 +4734,11 @@ impl Host {
                 already_sent,
             },
             None,
-        ))
+        );
+        if !settled {
+            self.book_replay(ctx.job, ctx.attempt);
+        }
+        Some(settled)
     }
 
     /// A replay of a turn that answered an approval. If its session never resumed (or crashed
