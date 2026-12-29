@@ -1307,7 +1307,7 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     speech_model_readback(false);
 }
 
-fn speech_model_readback(late_observation: bool) {
+fn speech_model_readback(wait_for_stop_before_receipt: bool) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut cfg = bridge_config(addr);
@@ -1413,25 +1413,28 @@ fn speech_model_readback(late_observation: bool) {
     let (arrived, arrivals) = mpsc::channel();
     *cloud.speech_arrivals.lock().unwrap() = Some(arrived);
     let (go_on, rest) = mpsc::channel();
-    say(
-        8,
-        "dropped",
-        "One more thing.",
-        vec![Said::LateOutage(rest)],
-    );
-    if late_observation {
-        arrivals.recv_timeout(WAIT).unwrap();
-        arrivals.recv_timeout(2 * WAIT).unwrap();
-    }
-    assert!(
-        wait_until(WAIT, || asked() == before + 1),
-        "before={before}; requests={:?}; events={:?}",
-        cloud.speech.lock().unwrap(),
-        telemetry.events()
-    );
+    cloud
+        .speech_answers
+        .lock()
+        .unwrap()
+        .push_back(Said::LateOutage(rest));
+    let reply = outbound(&host, "CA-TTS", "dropped", "One more thing.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(8)));
+    // The receipt can arrive after the speech model's retry deadline. Observe the request and
+    // interrupt it first, while its held answer still belongs to that one request.
+    arrivals.recv_timeout(WAIT).unwrap();
     cloud.speech_arrivals.lock().unwrap().take();
+    assert_eq!(asked(), before + 1);
     cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
+    if wait_for_stop_before_receipt {
+        assert!(wait_until(WAIT, || telemetry.events().iter().any(|e| {
+            e.name == "reply_stopped" && e.attrs["response_id"] == "resp:dropped"
+        })));
+    }
+    // Unlike the support helper, this keeps a barge-in that precedes the receipt.
+    assert!(host.recv_response(8, WAIT).unwrap().is_ok());
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    assert_eq!(asked(), before + 1);
     go_on.send(()).unwrap();
     cloud.push(
         json!({"type": "conversation.item.input_audio_transcription.completed",
@@ -1443,6 +1446,7 @@ fn speech_model_readback(late_observation: bool) {
     say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
     assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), before + 2);
+    assert!(!heard_mark(&caller.heard, "resp:dropped"));
     caller.acknowledge_mark(&host);
 
     // A longer reply is asked for a sentence at a time, and is one reply to the caller. One that
@@ -1515,18 +1519,7 @@ fn speech_model_readback(late_observation: bool) {
 }
 
 #[test]
-#[ignore = "Bounded synthetic Windows investigation for #4786"]
-fn speech_request_windows_investigation() {
-    // 16: this investigation's author, 2026-12-29, a bounded first sample, not a reliability claim.
-    for trial in 1..=16 {
-        eprintln!("speech request trial {trial}");
-        a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to();
-    }
-}
-
-#[test]
-#[ignore = "Controlled late-observer reproduction for #4786"]
-fn speech_request_windows_late_observation() {
+fn a_late_host_receipt_does_not_delay_stopping_an_unheard_speech_reply() {
     speech_model_readback(true);
 }
 
