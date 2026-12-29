@@ -1657,7 +1657,19 @@ impl Repo<'_> {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .filter(|entry| {
+                // Not whole yet, and never if whoever was writing it died.
+                let part = entry.file_name().to_string_lossy().starts_with('.');
+                let about = entry.metadata().and_then(|about| about.modified()).ok();
+                if part
+                    && about
+                        .and_then(|at| at.elapsed().ok())
+                        .is_some_and(|age| age > DEAD_LOCK)
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+                !part
+            })
             .map(|entry| entry.path())
             .collect();
         saves.sort();
@@ -2396,6 +2408,20 @@ git rev-parse HEAD > state/writer"#;
         saving.made(second.as_bytes());
         repo.settle_saved().unwrap();
         assert_eq!(kept(&w, "n.md"), [second]);
+
+        // What a crash left, half written and half removed.
+        let saved = bundle.join(SAVED);
+        fs::create_dir_all(saved.join(".1-1-1/now")).unwrap();
+        fs::create_dir_all(saved.join("1-1-1/was")).unwrap();
+        repo.settle_saved().unwrap();
+        assert!(saved.join(".1-1-1").exists(), "it may still be written");
+        if cfg!(unix) {
+            w.sh("touch -t 202001010000 twin.ouro/state/bundle-sync-saved/.1-1-1");
+            repo.settle_saved().unwrap();
+            assert!(!saved.join(".1-1-1").exists());
+        }
+        let _ = fs::remove_dir_all(saved.join(".1-1-1"));
+        assert_eq!(left(&bundle), 0);
 
         // A stop leaves them for the next pass.
         begin();
