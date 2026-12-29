@@ -556,47 +556,31 @@ impl A2AHandler {
     }
 }
 
-/// Whether `at`, where this machine's resolver sends `host`, is only the public address Tailscale
-/// Funnel gives a tailnet name, on a `port` Funnel can't carry. Turning Funnel on for another
-/// service publishes the machine's name, so a machine without MagicDNS goes from not resolving
-/// its own name to an address that never answers here, while peers on the tailnet reach it.
-fn behind_funnel(host: &str, port: u16, at: &[std::net::IpAddr]) -> bool {
+/// Why this machine can't stand in for a peer at `host` and `port`, which its resolver sends to
+/// `at` (nothing: it can't resolve the name), or `None` when it can.
+fn unchecked(host: &str, port: u16, at: &[std::net::IpAddr]) -> Option<String> {
     // The ports Funnel can listen on: https://tailscale.com/kb/1223/funnel, read 2026-12-29.
     const FUNNEL_PORTS: [u16; 3] = [443, 8443, 10000];
+    // A machine whose own resolver can't see its public name: Tailscale in userspace networking
+    // has no MagicDNS.
+    if at.is_empty() {
+        return Some(format!(
+            "peers' view unchecked: this machine can't resolve {host}, so it can't fetch its own card the way a peer does"
+        ));
+    }
     // Tailscale's own ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
-    let tailnet = |ip: &std::net::IpAddr| match ip {
+    let tailnet = |ip: &std::net::IpAddr| match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64,
         std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     };
-    host.ends_with(".ts.net")
-        && !FUNNEL_PORTS.contains(&port)
-        && !at.is_empty()
-        && !at.iter().any(tailnet)
-}
-
-#[cfg(test)]
-mod funnel_tests {
-    use super::behind_funnel;
-
-    #[test]
-    fn only_a_tailnet_name_at_a_public_address_and_a_port_funnel_cant_carry_is_unchecked() {
-        let at = |ips: &[&str]| ips.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<_>>();
-        let public = at(&["203.0.113.7", "2001:db8::7"]);
-        let host = "studio.tail-net.ts.net";
-        assert!(behind_funnel(host, 18921, &public));
-        for port in [443, 8443, 10000] {
-            assert!(
-                !behind_funnel(host, port, &public),
-                "Funnel can carry {port}"
-            );
-        }
-        for tailnet in ["100.74.1.2", "100.127.255.254", "fd7a:115c:a1e0::1"] {
-            assert!(!behind_funnel(host, 18921, &at(&["203.0.113.7", tailnet])));
-        }
-        assert!(behind_funnel(host, 18921, &at(&["100.128.0.1"])));
-        assert!(!behind_funnel("agent.example.test", 18921, &public));
-        assert!(!behind_funnel(host, 18921, &[]));
-    }
+    // Turning Funnel on for another service publishes the machine's name, so that machine then
+    // finds Funnel's public address, which never answers on a port Funnel doesn't carry, while
+    // peers on the tailnet still reach the sense.
+    let public_only =
+        host.ends_with(".ts.net") && !FUNNEL_PORTS.contains(&port) && !at.iter().any(tailnet);
+    public_only.then(|| format!(
+        "peers' view unchecked: this machine finds only a public address for {host}, and Tailscale Funnel doesn't carry port {port}, so it can't fetch its own card the way a peer on the tailnet does"
+    ))
 }
 
 impl SenseHandler for A2AHandler {
@@ -627,20 +611,14 @@ impl SenseHandler for A2AHandler {
         let url = url::Url::parse(public).map_err(|e| {
             RpcError::new(code::TERMINAL, format!("bad public URL `{public}`: {e}"))
         })?;
-        // A machine whose own resolver can't see its public name (Tailscale in userspace
-        // networking has no MagicDNS) can't stand in for a peer; say so instead of failing.
+        // This machine may not see its public address the way a peer does; say so, not that it fails.
         let host = url.host_str().unwrap_or_default();
         let port = url.port_or_known_default().unwrap_or(443);
-        let Ok(at) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
-            return Ok(format!(
-                "peers' view unchecked: this machine can't resolve {host}, so it can't fetch its own card the way a peer does"
-            ));
-        };
-        let at: Vec<std::net::IpAddr> = at.map(|a| a.ip()).collect();
-        if behind_funnel(host, port, &at) {
-            return Ok(format!(
-                "peers' view unchecked: this machine sees only the public Tailscale Funnel address of {host}, and Funnel doesn't carry port {port}, so it can't fetch its own card the way a peer on the tailnet does"
-            ));
+        let at: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+            .map(|found| found.map(|a| a.ip()).collect())
+            .unwrap_or_default();
+        if let Some(why) = unchecked(host, port, &at) {
+            return Ok(why);
         }
         let did = match crate::server::discover_peer_card(&self.agent, &url) {
             Ok((did, _)) => did,
@@ -1114,5 +1092,43 @@ impl A2ASense {
         if let Ok(client) = Arc::try_unwrap(self.client) {
             client.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unchecked;
+
+    #[test]
+    fn a_peers_view_is_unchecked_only_where_this_machine_cant_have_it() {
+        let at = |ips: &[&str]| -> Vec<std::net::IpAddr> {
+            ips.iter().map(|ip| ip.parse().unwrap()).collect()
+        };
+        let public = at(&["203.0.113.7", "2001:db8::7"]);
+        let host = "studio.tail-net.ts.net";
+        assert!(
+            unchecked(host, 18921, &[])
+                .unwrap()
+                .contains("can't resolve")
+        );
+        let funnel = unchecked(host, 18921, &public).unwrap();
+        assert!(
+            funnel.contains("Funnel doesn't carry port 18921"),
+            "{funnel}"
+        );
+        assert!(unchecked(host, 18921, &at(&["100.128.0.1"])).is_some());
+        // Funnel can carry these, so an address that doesn't answer there is a real failure.
+        for port in [443, 8443, 10000] {
+            assert_eq!(unchecked(host, port, &public), None, "{port}");
+        }
+        for tailnet in [
+            "100.64.0.0",
+            "100.127.255.255",
+            "::ffff:100.74.1.2",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert_eq!(unchecked(host, 18921, &at(&["203.0.113.7", tailnet])), None);
+        }
+        assert_eq!(unchecked("agent.example.test", 18921, &public), None);
     }
 }
