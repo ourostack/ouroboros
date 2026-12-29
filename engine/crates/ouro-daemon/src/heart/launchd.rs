@@ -15,8 +15,8 @@ use std::process::Command;
 use std::time::Duration;
 
 mod sense;
-pub(crate) use sense::recover_silent;
 pub use sense::restart_sense;
+pub(crate) use sense::{recover_missing, recover_silent};
 
 /// Tries at each launchd step: a `bootstrap` right after a `bootout` often fails once.
 pub const TRIES: u32 = 30;

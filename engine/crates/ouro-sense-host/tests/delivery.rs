@@ -235,6 +235,8 @@ fn an_answer_that_may_already_be_there_is_not_sent_again_and_the_agent_hears_so(
         _ => Ok(()),
     });
     let client = connect_scripted(&rig, sense.clone());
+    // Or the end of connecting could answer t1 again, and that turn hear it instead of t2's.
+    assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "tell me")).unwrap();
     assert!(rig.host.wait_idle(T));
     let finals = sense.whole(OutboundKind::StreamFinal);
@@ -292,6 +294,8 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
         _ => Ok(()),
     });
     let client = connect_scripted(&rig, sense.clone());
+    // Connecting ends by answering what is owed. Run late, that would answer t1 a second time.
+    assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "tell me")).unwrap();
     assert!(rig.host.wait_idle(T));
 

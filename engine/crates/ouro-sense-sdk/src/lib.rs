@@ -16,6 +16,7 @@ pub mod protocol;
 mod retired;
 pub mod testing;
 pub mod transport;
+pub mod waiting;
 
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
 pub use health_publisher::HealthPublisher;

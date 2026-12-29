@@ -1,7 +1,9 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, onTestFinished, vi } from "vitest"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { claimPending, getPrivateRuntimePendingDir, hasPendingMessages, queuePendingMessage } from "../../mind/pending"
+import { tryAcquireSyncLockSync } from "../../heart/sync-lock"
 import {
   checkBundleSyncHealth,
   describeSkippedFiles,
@@ -11,7 +13,10 @@ import {
   parseBundleSyncSkippedFiles,
   readBundleSyncHealth,
   summarizeSyncError,
+  syncNoticeDir,
+  type BundleSyncHealthRow,
 } from "../../heart/sync-health"
+import { queueBundleSyncNotices } from "../../heart/sync"
 
 function makeBundles(records: Record<string, { pending?: unknown; skipped?: unknown }>): string {
   const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sync-health-"))
@@ -83,6 +88,13 @@ describe("parseBundleSyncFailure", () => {
     expect(parseBundleSyncFailure({ sync: { enabled: true } })).toBeNull()
   })
 
+  it("does not accept arbitrary stored text as a push diagnosis", () => {
+    const error = "git push failed: unknown"
+    const push = { firstFailedAt: "2026-12-25T08:12:00Z", consecutiveFailures: 2, cause: "unknown" }
+    expect(parseBundleSyncFailure({ error, push: { ...push, cause: "untrusted remote text" } })?.push).toBeUndefined()
+    expect(parseBundleSyncFailure({ error, push: { ...push, exitCode: "untrusted remote text" } })?.push).toEqual(push)
+  })
+
   it("accepts the status shape with lastFailedAt", () => {
     expect(parseBundleSyncFailure({
       error: "e",
@@ -149,6 +161,146 @@ describe("checkBundleSyncHealth", () => {
       { agent: "slugger", enabled: true, skippedFiles: [] },
       { agent: "off", enabled: false, failure: { error: "x", classification: "unknown", firstFailedAt: "t", lastFailedAt: "t", consecutiveFailures: 1 } },
     ])).toEqual({ name: "bundle-sync", status: "ok", message: "bundle sync healthy" })
+  })
+
+  describe("private bundle sync notices", () => {
+    const now = Date.parse("2026-12-25T10:26:00.000Z")
+    const refusal = "git push failed: Permission denied (publickey).\nremote: do not quote this"
+
+    function fixture() {
+      const root = makeBundles({ agent: {}, other: {} })
+      vi.setSystemTime(now)
+      onTestFinished(() => {
+        vi.useRealTimers()
+        fs.rmSync(root, { recursive: true, force: true })
+      })
+      const agentRoot = path.join(root, "agent.ouro")
+      const state = path.join(agentRoot, "state")
+      const pending = syncNoticeDir(getPrivateRuntimePendingDir("agent", agentRoot))
+      for (const agent of ["agent", "other"]) fs.mkdirSync(path.join(root, `${agent}.ouro`, ".git"))
+      const row = { agent: "agent", enabled: true, gitInitialized: true, remoteUrl: "fake" }
+      const failure = (error: string, age = 60_000, classification = "unknown") => ({
+        error, classification, firstFailedAt: new Date(now - age).toISOString(),
+        lastFailedAt: new Date(now).toISOString(), consecutiveFailures: 2,
+      })
+      const read = () => {
+        const claim = claimPending(pending)
+        claim.settle()
+        return claim.messages.map((message) => message.content)
+      }
+      const check = (...rows: BundleSyncHealthRow[]) => {
+        for (const current of rows) {
+          if (current.failure) fs.writeFileSync(path.join(root, `${current.agent}.ouro`, "state", "pending-sync.json"), JSON.stringify(current.failure))
+        }
+        queueBundleSyncNotices(rows, root)
+        return checkBundleSyncHealth(rows)
+      }
+      return { root, state, pending, row, failure, read, check }
+    }
+
+    it("waits out a transient outage but flags a repeated key refusal, once, without quoting stderr", () => {
+      const { root, state, row, failure, read, check } = fixture()
+      const refused = failure(refusal, 10_000)
+      check(
+        { ...row, failure: { ...refused, consecutiveFailures: 1 } },
+        { ...row, agent: "other", enabled: false, failure: refused },
+      )
+      check({ ...row, failure: failure("git push failed: Connection refused") })
+      fs.renameSync(path.join(state, "pending-sync.json"), path.join(state, "cleared"))
+      check(row)
+      expect(read()).toEqual([])
+      check({ ...row, failure: refused })
+      const notices = read()
+      expect(notices).toEqual([expect.stringMatching(/less than a minute.*refused my SSH key/)])
+      expect(notices[0]).not.toContain("do not quote")
+      check({ ...row, failure: { ...refused, error: "git push timed out" } })
+      expect(read()).toEqual([])
+      expect(fs.existsSync(path.join(root, "other.ouro", "state", "pending"))).toBe(false)
+    })
+
+    it("keeps a prolonged outage distinct from a new incident and never infers recovery from an unreadable record", () => {
+      const { state, row, failure, read, check } = fixture()
+      const network = failure("git push failed: Could not resolve host", 15 * 60_000)
+      check({ ...row, failure: network })
+      expect(read()).toEqual([expect.stringMatching(/15 min.*couldn't reach the remote/)])
+      fs.writeFileSync(path.join(state, "pending-sync.json"), "{")
+      check(row)
+      check({ ...row, failure: { ...network, firstFailedAt: "unknown" } })
+      fs.unlinkSync(path.join(state, "pending-sync.json"))
+      check({ ...row, remoteUrl: undefined })
+      expect(read()).toEqual([])
+      check({ ...row, failure: failure(refusal) })
+      expect(read()).toEqual([expect.stringContaining("recovered"), expect.stringContaining("SSH key")])
+    })
+
+    it.each([
+      ["push_rejected", "non-fast-forward", "branch moved ahead"],
+      ["auth-failed", "Authentication failed", "refused authentication"],
+      ["unknown", "remote: do not quote this", "ouro status"],
+    ])("gives a safe reason for a persistent %s push while another agent's notice state is broken", (kind, reason, expected) => {
+      const { root, row, failure, read, check } = fixture()
+      fs.writeFileSync(path.join(root, "other.ouro", "state", "bundle-sync-notice.json"), "{}")
+      const down = { ...row, failure: failure(`git push failed: ${reason}`, 60 * 60_000, kind) }
+      check({ ...down, agent: "other" }, down)
+      const notices = read()
+      expect(notices).toEqual([expect.stringContaining(expected)])
+      expect(notices[0]).not.toContain("do not quote")
+    })
+
+    it("does not treat sync advisories as heartbeat or continuation work", () => {
+      const { root, row, failure, read, check } = fixture()
+      const dir = getPrivateRuntimePendingDir("agent", path.join(root, "agent.ouro"))
+      check({ ...row, failure: failure(refusal) })
+      expect(hasPendingMessages(dir)).toBe(false)
+      expect(read()).toEqual([expect.stringContaining("SSH key")])
+      queuePendingMessage(dir, { from: "other", content: "work", timestamp: now })
+      expect(hasPendingMessages(dir)).toBe(true)
+    })
+
+    it("skips an active writer and rechecks the record rather than publishing a stale discovery row", () => {
+      const { root, state, row, failure, read, check } = fixture()
+      const stale = { ...row, failure: failure(refusal) }
+      const lock = tryAcquireSyncLockSync(path.dirname(state))
+      if ("busy" in lock) throw new Error("unexpected sync lock")
+      try {
+        expect(check(stale).status).toBe("warn")
+        expect(read()).toEqual([])
+        fs.writeFileSync(path.join(state, "pending-sync.json"), JSON.stringify(failure("git commit failed")))
+      } finally {
+        lock.release()
+      }
+      queueBundleSyncNotices([stale], root)
+      expect(read()).toEqual([])
+    })
+
+    it("resumes an interrupted publication and a crashed claim without repeating either edge after restart", async () => {
+      const { root, state, pending, row, failure, read, check } = fixture()
+      const down = { ...row, failure: failure(refusal) }
+      // Fail after staging but before the cursor can be committed.
+      fs.mkdirSync(path.dirname(pending), { recursive: true })
+      fs.writeFileSync(pending, "unavailable")
+      expect(check(down).status).toBe("warn")
+      fs.unlinkSync(pending)
+      vi.resetModules()
+      const restarted = await import("../../heart/sync")
+      restarted.queueBundleSyncNotices([down], root)
+      const [file] = fs.readdirSync(pending)
+      fs.renameSync(path.join(pending, file), path.join(pending, `${file}.claimed`))
+      restarted.queueBundleSyncNotices([down], root)
+      expect(read()).toEqual([expect.stringContaining("SSH key")])
+      // A directory in the queue prevents only the final rename, after the recovery cursor is durable.
+      const blocked = path.join(pending, `${now + 1}-bundle-sync.json`)
+      fs.mkdirSync(blocked)
+      fs.renameSync(path.join(state, "pending-sync.json"), path.join(state, "cleared"))
+      restarted.queueBundleSyncNotices([row], root)
+      fs.rmdirSync(blocked)
+      vi.resetModules()
+      const again = await import("../../heart/sync")
+      again.queueBundleSyncNotices([row], root)
+      expect(read()).toEqual([expect.stringContaining("recovered")])
+      again.queueBundleSyncNotices([row], root)
+      expect(read()).toEqual([])
+    })
   })
 
   it("warns, naming each agent, when a sync is failing or files are skipped", () => {

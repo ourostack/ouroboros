@@ -130,7 +130,7 @@ describe("CodingSessionRouter", () => {
     })
     const { router: r } = router({ local: fakeManager(), orca })
 
-    expect(await r.sendInput("late", "hi")).toEqual({ ok: true, message: "sent late" })
+    expect(await r.sendInput("late", "hi", () => null)).toEqual({ ok: true, message: "sent late" })
     expect(orca.refreshSessions).toHaveBeenCalledTimes(1)
   })
 
@@ -147,11 +147,12 @@ describe("CodingSessionRouter", () => {
     const orca = fakeManager([session("orca-1")])
     const { router: r } = router({ local, orca })
 
-    expect(await r.sendInput("orca-1", "go")).toEqual({ ok: true, message: "sent orca-1" })
-    expect(orca.sendInput).toHaveBeenCalledWith("orca-1", "go")
+    const guard = () => null
+    expect(await r.sendInput("orca-1", "go", guard)).toEqual({ ok: true, message: "sent orca-1" })
+    expect(orca.sendInput).toHaveBeenCalledWith("orca-1", "go", guard)
     expect(await r.killSession("coding-001")).toEqual({ ok: true, message: "killed coding-001" })
     expect(local.killSession).toHaveBeenCalledWith("coding-001")
-    expect(await r.sendInput("missing", "go")).toEqual({ ok: false, message: "session not found: missing" })
+    expect(await r.sendInput("missing", "go", guard)).toEqual({ ok: false, message: "session not found: missing" })
     expect(await r.killSession("missing")).toEqual({ ok: false, message: "session not found: missing" })
   })
 

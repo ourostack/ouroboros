@@ -4,13 +4,14 @@
 //! play exactly as sent, and a barge-in stops playback at once.
 
 use crate::support::{
-    RecordingCallControl, media_frame, recv_response, twiml_token, voiced_frames, wait_until,
+    RecordingCallControl, RefusingAddress, media_frame, recv_response, twiml_token, voiced_frames,
+    wait_until,
 };
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionName, ActionRequest, ActionStatus, Decision, Frame, HealthStatus,
-    Limits, MemorySink, NullSink, OutboundKind, OutboundParams, RpcError, SenseHandler,
-    TelemetrySink, code, method, now_ms,
+    InboundParams, Limits, MemorySink, NullSink, OutboundKind, OutboundParams, RpcError,
+    SenseHandler, TelemetrySink, code, method, now_ms,
 };
 use ouro_voice_sense::auth::{CallDirection, CallTokenClaims, CallTokenPurpose, mint_call_token};
 use ouro_voice_sense::control::voice_action_capabilities;
@@ -26,7 +27,7 @@ use sense_voice::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,26 +138,9 @@ fn signed_incoming(listen: SocketAddr, call_sid: &str, from: &str) -> String {
         .unwrap()
 }
 
-#[test]
-fn a_caller_turn_the_host_refuses_is_logged_not_dropped() {
-    let audio_dir = tempfile::tempdir().unwrap();
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
-    let doors = connector.share();
-    let telemetry = Arc::new(MemorySink::default());
-    let sense = VoiceSense::start(
-        config(audio_dir.path()),
-        "tok-voice",
-        Arc::new(connector),
-        Arc::new(UnconfiguredCallControl::default()),
-        Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
-    )
-    .unwrap();
-    assert!(sense.client().wait_connected(WAIT));
-    // The host goes away and won't take the sense back: the caller's turn has nowhere to go.
-    MockHost::refuse_next(&doors, 1000);
-    host.drop_connection();
-    let lost = ouro_sense_sdk::InboundParams {
-        idempotency_key: "voice:connected:CA-LOST".into(),
+fn caller_words(key: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: key.into(),
         transport: TRANSPORT_PSTN.into(),
         conversation_id: "CA-LOST".into(),
         thread_id: None,
@@ -165,26 +149,96 @@ fn a_caller_turn_the_host_refuses_is_logged_not_dropped() {
         content_blocks: vec![],
         attachments: vec![],
         transport_meta: json!({}),
+    }
+}
+
+/// A sense with no actuator, its log, and how many times a name is in it.
+fn sense_on(
+    host: MockConnector,
+    audio_root: &Path,
+) -> (VoiceSense, Arc<MemorySink>, impl Fn(&str) -> usize + use<>) {
+    let telemetry = Arc::new(MemorySink::default());
+    let sense = VoiceSense::start(
+        config(audio_root),
+        "tok-voice",
+        Arc::new(host),
+        Arc::new(UnconfiguredCallControl::default()),
+        Arc::clone(&telemetry) as Arc<dyn TelemetrySink>,
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(WAIT));
+    let log = Arc::clone(&telemetry);
+    let logged = move |name: &str| log.names().iter().filter(|n| *n == name).count();
+    (sense, telemetry, logged)
+}
+
+/// The connection drops while the host has a caller's words but hasn't answered, and takes a
+/// moment to come back. What they said before and during that arrives once it does, in order.
+#[test]
+fn a_callers_words_outlast_a_dropped_connection() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), false);
+    let doors = connector.share();
+    let (sense, _telemetry, logged) = sense_on(connector, audio_dir.path());
+    let next = || {
+        let Some(Frame::Request { id, params, .. }) = host.recv_method(method::INBOUND, WAIT)
+        else {
+            panic!("the words must reach the host");
+        };
+        (id, params["idempotency_key"].as_str().unwrap().to_string())
     };
-    let deadline = std::time::Instant::now() + WAIT;
-    let refused = loop {
-        sense.handler().deliver(sense.client(), &lost);
-        if let Some(e) = telemetry
-            .events()
-            .into_iter()
-            .find(|e| e.name == "inbound_refused")
-        {
-            break e;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a refused caller turn is logged"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+    let deliver = |key: &str| {
+        sense.handler().deliver(sense.client(), &caller_words(key));
     };
+
+    deliver("one");
+    assert_eq!(next().1, "one");
+    MockHost::refuse_next(&doors, 1);
+    host.drop_connection();
+    deliver("two");
+    deliver("three");
+    for key in ["one", "two", "three"] {
+        let (id, got) = next();
+        assert_eq!(got, key);
+        assert!(host.answer(id, &json!({"accepted": true, "duplicate": false, "seq": 1})));
+    }
+    // Once unanswered, then each one answered.
+    let sent = || sense.client().counters().get("inbound_sent").copied();
+    assert!(wait_until(WAIT, || sent() >= Some(4)));
+    sense.stop();
+    assert!(
+        host.recv_method(method::INBOUND, Duration::from_millis(100))
+            .is_none()
+    );
+    assert_eq!(logged("inbound_refused"), 0);
+}
+
+#[test]
+fn a_callers_words_the_host_never_takes_are_logged_not_dropped() {
+    let audio_dir = tempfile::tempdir().unwrap();
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let doors = connector.share();
+    let (sense, telemetry, logged) = sense_on(connector, audio_dir.path());
+    // The host goes away and won't take the sense back: the caller's words have nowhere to go.
+    MockHost::refuse_next(&doors, 1000);
+    host.drop_connection();
+    assert!(wait_until(WAIT, || !sense
+        .client()
+        .wait_connected(Duration::ZERO)));
+    sense
+        .handler()
+        .deliver(sense.client(), &caller_words("one"));
+    sense
+        .handler()
+        .deliver(sense.client(), &caller_words("two"));
+    assert!(wait_until(WAIT, || logged("inbound_waiting") > 0));
+    assert_eq!(logged("inbound_refused"), 0);
+    sense.stop();
+    assert_eq!(logged("inbound_refused"), 2);
+    let events = telemetry.events();
+    let refused = events.iter().find(|e| e.name == "inbound_refused").unwrap();
     assert_eq!(refused.attrs["call_id"], json!("CA-LOST"));
     assert_eq!(refused.attrs["transport"], json!("voice_pstn"));
-    sense.stop();
 }
 
 #[test]
@@ -826,15 +880,10 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
 #[test]
 fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     let audio_dir = tempfile::tempdir().unwrap();
-    let free = || {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let start = |listen: SocketAddr, public: SocketAddr| {
+    let start = |public: SocketAddr| {
         let (_host, connector) = MockHost::new("tok-voice", Limits::default(), true);
         VoiceSense::start(
             VoiceConfig {
-                listen: listen.to_string(),
                 public_base_url: format!("http://{public}"),
                 ..config(audio_dir.path())
             },
@@ -845,15 +894,34 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
         )
         .unwrap()
     };
-    let (ours, dead) = (free(), free());
-    let reached = start(ours, ours);
+    // A tunnel to the first line, asked once by that line and once by another.
+    let tunnel = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = tunnel.local_addr().unwrap();
+    let reached = start(ours);
+    let line = reached.local_addr().unwrap();
+    let carried = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut asked, _) = tunnel.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                asked.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let mut answer = TcpStream::connect(line).unwrap();
+            answer.write_all(&request).unwrap();
+            std::io::copy(&mut answer, &mut asked).unwrap();
+        }
+    });
     let says = reached.handler().probe().unwrap();
     assert_eq!(
         says,
         format!("calls get in: http://{ours} reaches this phone line")
     );
 
-    let unreached = start(free(), dead);
+    let nobody = RefusingAddress::hold();
+    let dead = nobody.addr();
+    let unreached = start(dead);
     let listen = unreached.local_addr().unwrap();
     let why = unreached.handler().probe().unwrap_err().message;
     assert!(why.contains("this Mac gets no answer there"), "{why}");
@@ -862,13 +930,14 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     );
     assert!(why.contains(&fix), "{why}");
 
-    let elsewhere = start(free(), ours);
+    let elsewhere = start(ours);
     let why = elsewhere.handler().probe().unwrap_err().message;
     assert!(why.contains("another agent or another Mac"), "{why}");
+    carried.join().unwrap();
 
     // Twilio's calls don't follow a redirect, so neither does the probe.
-    let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let redirected = start(free(), moved.local_addr().unwrap());
+    let moved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirected = start(moved.local_addr().unwrap());
     let home = redirected.local_addr().unwrap();
     let answers = std::thread::spawn(move || {
         let (mut asked, _) = moved.accept().unwrap();

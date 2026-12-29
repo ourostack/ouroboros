@@ -13,12 +13,14 @@
 //! it is told of a message read after the agent wrote or rested there, though sent before, without
 //! its time ([`LastWords`]).
 //!
-//! Before the agent speaks, friends' `perceive` adds the social picture of the room to the turn's
-//! context: who's here and their local time, whose turn it is, how the agent's last messages
-//! landed, the room's norms and the agent's impressions of each person. friends writes no friend
-//! record, so none of this touches trust. Without a `friends` server, nothing here runs.
+//! Before the agent speaks, friends is told everyone who is in an iMessage group, and its
+//! `perceive` adds the social picture of the room to the turn's context: who's here and their
+//! local time, whose turn it is, how the agent's last messages landed, the room's norms and the
+//! agent's impressions of each person. friends writes no friend record, so none of this touches
+//! trust. Without a `friends` server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
+use ouro_sense_host::friends::FriendRecord;
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
@@ -317,6 +319,35 @@ pub fn outbound_observation(
         _ => {}
     }
     Some(room_args(req, room, events))
+}
+
+/// `upsert_group`'s arguments for everyone in the group `req` came from. Only iMessage says who is in
+/// a group; an empty list means it couldn't say. friends finds someone only by the exact handle on
+/// their record, so a friend goes by that one. If a friend's record has none it can look up, it
+/// isn't told, because it would call them a stranger; a roster it already has stays.
+pub fn roster(req: &TurnRequest, room: &str, friends: &[FriendRecord]) -> Option<Value> {
+    const PROVIDER: &str = "imessage-handle";
+    let people = &req.group.as_ref()?.participants;
+    if req.reply_to.as_ref()?.sense != "imessage" || people.is_empty() {
+        return None;
+    }
+    let people: Vec<Value> = people
+        .iter()
+        .map(|p| {
+            let handle = match &p.friend {
+                None => &p.handle,
+                Some((_, id)) => {
+                    let known = friends.iter().find(|f| f.id == *id)?.external_ids.iter();
+                    let mut known = known.filter(|e| e.provider == PROVIDER);
+                    &known
+                        .find(|e| e.matches("imessage", &p.handle, None))?
+                        .external_id
+                }
+            };
+            Some(json!({ "provider": PROVIDER, "externalId": handle }))
+        })
+        .collect::<Option<_>>()?;
+    Some(json!({ "groupExternalId": room, "participants": people, "replaceMembers": true }))
 }
 
 /// `perceive`'s picture, as the lines that go into the turn's context.

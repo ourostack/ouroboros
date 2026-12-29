@@ -1,0 +1,1 @@
+- `ouro down` now ends the command a habit is running and everything it started, and a habit cut off by a stop or a crash no longer has two copies of its command running: its next run stops what the last one left behind before it starts. An `ouro up` or `ouro down` that a habit's command runs still does its job.

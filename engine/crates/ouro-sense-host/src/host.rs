@@ -1463,6 +1463,26 @@ impl Host {
             "params": params,
             "bound_approval": Option::<InboundApprovalBinding>::None,
         });
+        let reminder = if handed.from.starts_with("scheduled:")
+            && handed.from.ends_with(" on another machine")
+        {
+            // The requesting copy knows the occurrence. This one knows the exact send.
+            Some(format!("forwarded:{}", handed.key))
+        } else if let Some(id) = handed.from.strip_prefix("scheduled:") {
+            let source = store.get_scheduled_task(id).map_err(unread)?;
+            source.and_then(|rec| {
+                let task = rec.body;
+                let target = task.target_conversation_id.as_deref()?.trim();
+                let due = task.next_run_ms?;
+                (task.one_shot
+                    && task.status == "running"
+                    && task.target_sense.as_deref()?.trim() == sense_id
+                    && self.address_now(&transport, target) == *conversation_id)
+                    .then(|| format!("{}:{due}", handed.from))
+            })
+        } else {
+            None
+        };
         let job = Job {
             sense_id: sense_id.to_string(),
             key: key.clone(),
@@ -1495,7 +1515,11 @@ impl Host {
             idempotency_key: &key,
             payload: &payload,
         };
-        let recorded = store.record_inbound(&event, self.now());
+        let recorded = store.record_inbound_for_reminder(
+            &event,
+            self.now(),
+            reminder.as_deref().map(|run| (run, handed.key)),
+        );
         if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
             lock(&self.inner.active_keys).remove(&key);
             return recorded
@@ -1663,6 +1687,14 @@ impl Host {
             .is_some(),
         };
         if said {
+            if handed.from.starts_with("scheduled:")
+                && let Err(error) = store.confirm_relay(&job.key, self.now())
+            {
+                self.alert("relay_receipt_failed", &job.key, &error.to_string());
+                let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+                self.book_replay(job, ctx.attempt);
+                return false;
+            }
             return true;
         }
         let tries_again = |turn: &String| {
@@ -2296,6 +2328,24 @@ impl Host {
             Level::Info,
             &[("sense_id", json!(hello.sense_id))],
         );
+    }
+
+    /// Has the runner bring back each of `senses` unless it connects first. A plugin that was
+    /// already hung when this host started never makes a link whose silence could be noticed.
+    /// Call it before anything can connect.
+    pub fn expect(&self, senses: impl IntoIterator<Item = String>) {
+        for sense in senses {
+            let (stop, cancel) = std::sync::mpsc::channel();
+            {
+                let mut watches = lock(&self.inner.silent);
+                if self.inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                watches.insert(sense.clone(), stop);
+            }
+            let host = self.clone();
+            std::thread::spawn(move || host.inner.runner.recover_missing(&host, &sense, cancel));
+        }
     }
 
     /// Drops a link whose plugin has sent nothing, not even a heartbeat, for [`SILENT_BEATS`]

@@ -74,7 +74,7 @@ import type { HabitRunTrigger } from "../../arc/flight-recorder"
 import { consumeSchedulerFire, schedulerCrontabPath, verifySchedulerFireCommand } from "./scheduler-attestation"
 import { readOrCreateTelegramIdentityKey } from "../../senses/telegram-identity-key"
 import { checkBundleSyncHealth } from "../sync-health"
-import { abortInFlightSync, syncNow } from "../sync"
+import { abortInFlightSync, queueBundleSyncNotices, syncNow } from "../sync"
 import { PresenceTicker } from "./presence-daemon"
 import { leavePresence, readLocalPresenceSettings } from "./presence"
 import { clearOwnStaleSyncLock } from "../sync-lock"
@@ -524,9 +524,12 @@ const healthMonitor = new HealthMonitor({
     await senseManager.reconcilePresence?.()
     return [...sentinels, homes.health]
   },
-  bundleSyncChecker: () => [checkBundleSyncHealth(
-    listBundleSyncRows({ bundlesRoot: getAgentBundlesRoot() }).filter((row) => managedAgents.includes(row.agent)),
-  )],
+  bundleSyncChecker: () => {
+    const bundlesRoot = getAgentBundlesRoot()
+    const rows = listBundleSyncRows({ bundlesRoot }).filter((row) => managedAgents.includes(row.agent))
+    queueBundleSyncNotices(rows, bundlesRoot)
+    return [checkBundleSyncHealth(rows)]
+  },
   senseProbeProvider: () => [
     ...senseManager.listHealthProbes(),
     ...mcpCanaryProbes,

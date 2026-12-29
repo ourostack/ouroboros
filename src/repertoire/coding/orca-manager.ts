@@ -8,6 +8,7 @@ import { OrcaCli, type OrcaAgent, type OrcaLaunch, type OrcaTerminal } from "./o
 import { buildCodingPrompt } from "./spawner"
 import type {
   CodingActionResult,
+  CodingInputGuard,
   CodingSession,
   CodingSessionRequest,
   CodingSessionStatus,
@@ -316,12 +317,14 @@ export class OrcaCodingSessionManager implements RefreshableCodingSessionManager
     }
   }
 
-  async sendInput(sessionId: string, input: string): Promise<CodingActionResult> {
+  async sendInput(sessionId: string, input: string, guard: CodingInputGuard): Promise<CodingActionResult> {
     const record = this.records.get(sessionId)
     if (!record) return { ok: false, message: `session not found: ${sessionId}` }
     if (isClosed(record.session)) {
       return { ok: false, message: `session ${sessionId} has ended (${record.session.status}); its Orca terminal is closed` }
     }
+    const refused = guard(record.request?.turn)
+    if (refused) return refused
     try {
       await this.cli.sendText(record.session.orca!.terminalHandle, input)
     } catch (error) {

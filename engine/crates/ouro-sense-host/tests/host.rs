@@ -2732,6 +2732,55 @@ fn a_hung_chat_answers_again_without_an_operator() {
 }
 
 #[test]
+fn a_sense_missing_since_the_host_started_is_brought_back_until_it_connects() {
+    use ouro_sense_host::host::Host;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+
+    struct Jobs(Mutex<Sender<(String, Receiver<()>)>>);
+    impl TurnRunner for Jobs {
+        fn run(&self, _: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+            unreachable!()
+        }
+
+        fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+            unreachable!()
+        }
+
+        fn recover_missing(&self, _: &Host, sense: &str, cancel: Receiver<()>) {
+            let watch = (sense.to_string(), cancel);
+            self.0.lock().unwrap().send(watch).unwrap();
+        }
+    }
+
+    let (jobs, watching) = channel();
+    let clock = Arc::new(ouro_core::exec::ManualClock::new(1));
+    let rig = rig_on(clock, Arc::new(Jobs(Mutex::new(jobs))), |_| {});
+    rig.host.expect(["chat".to_string(), "voice".to_string()]);
+    let mut watches: Vec<_> = (0..2).map(|_| watching.recv_timeout(T).unwrap()).collect();
+    watches.sort_by(|a, b| a.0.cmp(&b.0));
+    let [(chat, chat_over), (voice, voice_over)] = &watches[..] else {
+        panic!("{watches:?}");
+    };
+    assert_eq!((chat.as_str(), voice.as_str()), ("chat", "voice"));
+
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let gone = Err(RecvTimeoutError::Disconnected);
+    assert_eq!(chat_over.recv_timeout(T), gone);
+    let still = Err(RecvTimeoutError::Timeout);
+    assert_eq!(voice_over.recv_timeout(Duration::ZERO), still);
+    client.shutdown();
+    rig.host.shutdown();
+    assert_eq!(voice_over.recv_timeout(T), gone);
+    rig.host.expect(["chat".to_string()]);
+    let late = watching.recv_timeout(Duration::from_millis(50));
+    assert!(
+        late.is_err(),
+        "nothing is brought back after the host stopped"
+    );
+}
+
+#[test]
 fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
     use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
     // 100 ms beats: a silent sense drops after 400 ms, slack enough that a loaded CI runner

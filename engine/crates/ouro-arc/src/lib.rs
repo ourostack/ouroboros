@@ -70,10 +70,10 @@ pub use jobs::{
     NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, InboundEvent, InboundOutcome, RecentTurn, ReconcileResult,
-    RecoveryDecision, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt, SideEffectRecord,
-    SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery,
-    TurnStart, TurnStatus,
+    ApprovalStop, AttemptOutcome, ForwardedReminder, InboundEvent, InboundOutcome, RecentTurn,
+    ReconcileResult, RecoveryDecision, ReminderHandoffs, ReminderRelay, ReplayTurn, SENT_ELSEWHERE,
+    SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
+    SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
 pub use now::{Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
 pub use owed::{
@@ -106,4 +106,5 @@ pub use store::{
     KIND_PRESENCE, KIND_SCHEDULED_TASKS, Lane, Record, Records, TYPED_KINDS, Tx, bundle_db_path,
     not_live_db,
 };
+pub use store::{PRIVATE_STATE, close_state};
 pub use util::day_from_ms;

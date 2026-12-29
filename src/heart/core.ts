@@ -72,8 +72,8 @@ import {
   assessRequiredPromptEvidenceBudget,
   type RequiredPromptEvidence,
 } from "../mind/prompt-budget";
-import { buildSystem, flattenSystemPrompt } from "../mind/prompt";
-import type { SystemPrompt } from "../mind/prompt";
+import { buildSystem, flattenSystemPrompt, pendingMessageLine } from "../mind/prompt";
+import type { BuildSystemOptions, SystemPrompt } from "../mind/prompt";
 import type { McpTurnView } from "../repertoire/mcp-manager";
 import { TurnToolServers } from "./turn-tool-servers";
 import type { Channel } from "../mind/prompt";
@@ -539,7 +539,9 @@ export interface RunAgentOptions {
    *  Used for reaction/feedback signals where silence is natural even in DMs. */
   isReactionSignal?: boolean;
   /** Pending messages from other sessions/private runtime, rendered in system prompt. */
-  pendingMessages?: Array<{ from: string; content: string }>;
+  pendingMessages?: BuildSystemOptions["pendingMessages"];
+  /** Acknowledge only advisories that reached a successful provider request, not a fallback prompt. */
+  onAdvisoriesDelivered?: () => void;
   /** Rendered start-of-turn packet for continuity-aware prompt. */
   startOfTurnPacket?: string;
   /** Skip pre-model kept-note judging for latency-critical live senses. */
@@ -867,7 +869,7 @@ function hasFreshPendingWork(options?: RunAgentOptions): boolean {
   const pendingMessages = options?.pendingMessages
   if (!Array.isArray(pendingMessages)) return false
   return pendingMessages.some((message) =>
-    typeof message?.content === "string"
+    !message?.advisory && typeof message?.content === "string"
     && message.content.trim().length > 0,
   )
 }
@@ -2534,8 +2536,9 @@ async function runCountedTurn(
           emitNervesEvent({ level: "info", component: "engine", event: "engine.request_bytes_fitted", message: "fitted the request under the provider's size limit", meta: { provider: providerRuntime.id, model: providerRuntime.model, budget: byteBudget, bytes: fittedRequest.bytes, imagesDropped: fittedRequest.imagesDropped, messagesDropped: fittedRequest.messagesDropped, resultsShortened: fittedRequest.resultsShortened, scale: requestByteScale } })
         }
         try {
-          return await providerRuntime.streamTurn({
-            messages: joinAdjacentUserMessages(attemptMessages),
+          const requestMessages = joinAdjacentUserMessages(attemptMessages)
+          const result = await providerRuntime.streamTurn({
+            messages: requestMessages,
             activeTools,
             // A step narrowed to one tool (a step report, a forced repeat) sends no held-back doors either.
             ...(deferralPool.length > 0 && activeTools === candidateActiveTools ? { deferredTools: deferralPool } : {}),
@@ -2547,6 +2550,14 @@ async function runCountedTurn(
             eagerSettleStreaming: true,
             systemPrompt: structuredSystemPrompt,
           });
+          if (options?.onAdvisoriesDelivered && structuredSystemPrompt && !signal?.aborted) {
+            const system = requestMessages.find((message) => message.role === "system")?.content
+            const advisories = options.pendingMessages?.filter((message) => message.advisory)
+            if (typeof system === "string" && advisories?.length && advisories.every((message) => system.includes(pendingMessageLine(message)))) {
+              options.onAdvisoriesDelivered()
+            }
+          }
+          return result
         } catch (error) {
           turnCallbackBufferRef.current?.discard();
           turnCallbackBufferRef.current = null;

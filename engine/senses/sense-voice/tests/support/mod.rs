@@ -9,12 +9,33 @@ use ouro_voice_sense::reconnect::AudioChunk;
 use sense_voice::CallControlSink;
 use serde_json::{Value, json};
 use std::f64::consts::TAU;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An address that refuses every connection for as long as this is kept. It is the near end of an
+/// open connection, so no listener is handed its port, as one could be if the port were only found
+/// free and let go. A port that is bound and never listens won't do: macOS leaves callers waiting.
+pub struct RefusingAddress {
+    near: TcpStream,
+    _far: TcpListener,
+}
+
+impl RefusingAddress {
+    pub fn hold() -> Self {
+        let far = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(far.local_addr().unwrap()).unwrap();
+        Self { near, _far: far }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.near.local_addr().unwrap()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

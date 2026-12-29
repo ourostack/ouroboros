@@ -8,6 +8,7 @@ import { spawnCodingProcess, type CodingProcess, type SpawnCodingResult } from "
 import type {
   CodingActionResult,
   CodingFailureDiagnostics,
+  CodingInputGuard,
   CodingSession,
   CodingSessionRequest,
   CodingSessionUpdate,
@@ -328,12 +329,14 @@ export class CodingSessionManager {
     }
   }
 
-  sendInput(sessionId: string, input: string): CodingActionResult {
+  sendInput(sessionId: string, input: string, guard: CodingInputGuard): CodingActionResult {
     const record = this.records.get(sessionId)
     if (!record || !record.process) {
       return { ok: false, message: `session not found: ${sessionId}` }
     }
 
+    const refused = guard(record.request.turn)
+    if (refused) return refused
     record.process.stdin.write(`${input}\n`)
     record.session.lastActivityAt = this.nowIso()
     if (record.session.status === "waiting_input" || record.session.status === "stalled") {

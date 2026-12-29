@@ -601,8 +601,8 @@ impl MemoryTools {
         };
         match keeper(&self.store, &self.bundle_root, by) {
             Keeper::Gone(why) => Err(format!(
-                "`kept_by`: {why}; give a desk card as `track/slug`, or the id of a one-time task \
-                 that sends to a chat, from list_scheduled_tasks"
+                "`kept_by`: {why}; give a desk card as `track/slug`, or the id of a one-time task, \
+                 from list_scheduled_tasks"
             )),
             _ => Ok(Some(by.to_string())),
         }
@@ -1017,7 +1017,7 @@ impl ToolExecutor for MemoryTools {
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step`: its original number, starting at 1, not its place among the steps left. Give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of the one-time scheduled task that tells them."},
+                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. A task that sends to their chat closes it on delivery. One that only wakes you doesn't: tell them, then `close` it."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},

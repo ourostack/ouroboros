@@ -129,6 +129,15 @@ struct Note {
     /// the whole note. A task that isn't here has none there, or its build doesn't say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     task_sources: BTreeMap<String, Value>,
+    /// A busy chat owns this occurrence, even when the sender has stopped making
+    /// progress. For forwarded lines, ask the holding copy about its exact send.
+    #[serde(default)]
+    handed: HashMap<String, Vec<ouro_arc::ForwardedReminder>>,
+    /// The receiver can speak for this occurrence before its caller has said a word.
+    #[serde(default)]
+    holding: HashMap<String, String>,
+    #[serde(default)]
+    relay_answers: HashMap<String, ouro_arc::ReminderRelay>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -966,6 +975,64 @@ impl Copies {
             r.summary.clear();
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
+        let mut handed = HashMap::new();
+        for task in tasks.iter().filter(|t| t.enabled && t.one_shot) {
+            let Some(due) = task.next_run_ms.filter(|due| *due <= now) else {
+                continue;
+            };
+            let run = task_run(&task.id, due);
+            let relays = store.reminder_handoffs(&run).map_err(err)?;
+            if relays.outcome.is_some() {
+                handed.insert(run, relays.forwarded);
+            }
+        }
+        let requested: Vec<_> = lock(&self.state)
+            .peers
+            .values()
+            .flat_map(|p| p.note.handed.values().flatten())
+            .filter(|(machine, ..)| machine == &self.place.machine)
+            .map(|(_, key, until)| (key.clone(), *until))
+            .collect();
+        let mut relay_answers = HashMap::new();
+        for (send, start_before) in requested {
+            // Sample live dispatch first. Once the deadline has passed, nothing
+            // can start between this check and reading the durable result.
+            if self.calls.sending(&send) {
+                relay_answers.insert(send, ouro_arc::ReminderRelay::Waiting);
+                continue;
+            }
+            let relays = store
+                .reminder_handoffs(&format!("forwarded:{send}"))
+                .map_err(err)?;
+            let outcome = match relays.outcome {
+                Some(outcome) => outcome,
+                // A caller that stopped before receiving its answer can ask about a
+                // direct send as well. A reaction or a queued tool result proves nothing.
+                None => match store.get_side_effect(&send).map_err(err)? {
+                    Some(row)
+                        if row.action == ouro_sense_sdk::method::OUTBOUND
+                            && row.receipt.is_some() =>
+                    {
+                        ouro_arc::ReminderRelay::Delivered
+                    }
+                    Some(row) if row.status == ouro_arc::SideEffectStatus::Attempted => {
+                        ouro_arc::ReminderRelay::Waiting
+                    }
+                    // A request recorded before a crash isn't an accepted relay.
+                    None if start_before.is_some_and(|until| now >= until) => {
+                        ouro_arc::ReminderRelay::Unconfirmed
+                    }
+                    None if !store
+                        .flag(&format!("reminder-unsent:{send}"))
+                        .map_err(err)? =>
+                    {
+                        ouro_arc::ReminderRelay::Waiting
+                    }
+                    _ => ouro_arc::ReminderRelay::Unconfirmed,
+                },
+            };
+            relay_answers.insert(send, outcome);
+        }
         let watches = monitors::kept_here(store, &tasks);
         let watching = monitors::watched(
             store,
@@ -1022,6 +1089,9 @@ impl Copies {
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
+            handed,
+            holding: store.held_reminders().map_err(err)?,
+            relay_answers,
             turns_since_ms,
             given_up,
             teams: here.teams,
@@ -1129,6 +1199,7 @@ impl Copies {
         let mut state = lock(&self.state);
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
+        let mut relay_answers = Vec::new();
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
         for note in notes {
             if note.machine == self.place.machine {
@@ -1142,6 +1213,11 @@ impl Copies {
                 continue;
             }
             receipts.extend(note.receipts.iter().cloned());
+            for (send, status) in &note.relay_answers {
+                if *status != ouro_arc::ReminderRelay::Waiting {
+                    relay_answers.push((note.machine.clone(), send.clone(), *status));
+                }
+            }
             let ran = note.turns.iter().filter(|t| t.state == "done");
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
@@ -1210,6 +1286,11 @@ impl Copies {
         state.acts_blind |= blind;
         let last_note = state.peers.values().map(|p| p.note.at_ms).max();
         drop(state);
+        for (machine, send, status) in relay_answers {
+            self.store
+                .settle_forwarded_reminder(&machine, &send, status)
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(at) = last_note.filter(|_| blind) {
             self.log.emit(
                 TelemetryEvent::new("copies", "acting_without_remote", Level::Warn, now)
@@ -1468,6 +1549,15 @@ impl Copies {
         };
         let mut state = lock(&self.state);
         // Decide completion and priority from the same read of the notes.
+        if state.peers.values().any(|p| {
+            p.note.handed.contains_key(key)
+                || p.note
+                    .holding
+                    .get(key)
+                    .is_some_and(|caller| caller != &self.place.machine)
+        }) {
+            return Say::Wait;
+        }
         if state.any_says(key, over) {
             return Say::Done;
         }
@@ -1579,7 +1669,15 @@ impl Copies {
     /// copy's to run.
     pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
-        if self.alone() && lock(&self.state).unread.is_empty() {
+        let holding = self.store.held_reminders()?;
+        if holding.is_empty() && self.alone() && {
+            let state = lock(&self.state);
+            state.unread.is_empty()
+                && state
+                    .peers
+                    .values()
+                    .all(|p| p.note.handed.is_empty() && p.note.holding.is_empty())
+        } {
             return Ok(leave);
         }
         let now = self.clock.now_ms();
@@ -1600,7 +1698,10 @@ impl Copies {
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
             let home = task.machine_id.as_deref();
-            if on.is_some() || self.turn_of(&key, &chat, None, home) == Say::Wait {
+            if holding.contains_key(&key)
+                || on.is_some()
+                || self.turn_of(&key, &chat, None, home) == Say::Wait
+            {
                 leave.push(task.id);
             } else {
                 on = Some(key);

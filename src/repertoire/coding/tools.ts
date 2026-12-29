@@ -3,6 +3,7 @@ import type OpenAI from "openai"
 import { attachCodingSessionFeedback, formatCodingTail, getCodingSessionManager } from "./index"
 import { prepareCodingContextPack } from "./context-pack"
 import type { ToolContext, ToolDefinition } from "../tools-base"
+import { canSendCodingInput } from "../mcp-write-guard"
 import { withCode } from "../tool-error-code"
 import { getAgentRoot } from "../../heart/identity"
 import { advanceObligation, createObligation, findPendingObligationForOrigin } from "../../arc/obligations"
@@ -59,8 +60,17 @@ async function getCodingSession(manager: CodingSessionManagerApi, sessionId: str
   return isRefreshableCodingSessionManager(manager) ? manager.refreshSession(sessionId) : manager.getSession(sessionId)
 }
 
-async function sendCodingInput(manager: CodingSessionManagerApi, sessionId: string, input: string): Promise<CodingActionResult> {
-  return manager.sendInput(sessionId, input)
+async function sendCodingInput(manager: CodingSessionManagerApi, sessionId: string, input: string, ctx?: ToolContext): Promise<CodingActionResult> {
+  return manager.sendInput(sessionId, input, (turn) => {
+    if (canSendCodingInput(ctx, turn)) return null
+    return {
+      ok: false,
+      code: "input-not-allowed",
+      message: turn
+        ? "Nothing was sent. This turn can't use that worker's permissions. Have the person who started it answer with the same access."
+        : "Nothing was sent. This worker has no recorded permissions. Ask the owner to answer in a private chat with full access.",
+    }
+  })
 }
 
 async function killCodingSession(manager: CodingSessionManagerApi, sessionId: string): Promise<CodingActionResult> {
@@ -276,7 +286,7 @@ const codingSendInputTool: OpenAI.ChatCompletionTool = {
   type: "function",
   function: {
     name: "coding_send_input",
-    description: "Send text to an existing coding session, as if typed and submitted (its Orca terminal, or its process's stdin).",
+    description: "Send text to a coding worker, as if typed and submitted. The person who started it can answer later with the same permissions. A worker with no recorded permissions needs a private reply with full access.",
     parameters: {
       type: "object",
       properties: {
@@ -478,7 +488,7 @@ export const codingToolDefinitions: ToolDefinition[] = [
   },
   {
     tool: codingSendInputTool,
-    handler: async (args: Record<string, string>): Promise<string> => {
+    handler: async (args: Record<string, string>, ctx?: ToolContext): Promise<string> => {
       emitCodingToolEvent("coding_send_input")
       const sessionId = requireArg(args, "sessionId")
       if (!sessionId) return withCode("sessionId is required", "missing-argument")
@@ -486,12 +496,13 @@ export const codingToolDefinitions: ToolDefinition[] = [
       const input = requireArg(args, "input")
       if (!input) return withCode("input is required", "missing-argument")
 
-      return actionResultText(await sendCodingInput(getCodingSessionManager(), sessionId, input))
+      return actionResultText(await sendCodingInput(getCodingSessionManager(), sessionId, input, ctx))
     },
     summaryKeys: ["sessionId", "input"],
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "sends input to a live coding process" },
     ax: { id: "tool:coding_send_input", group: "turn-coding", when: "Pick this to answer a coding worker that is waiting on a question, or steer one mid-task; to begin new work, use coding_spawn.", effect: "write", errors: [
       { code: "missing-argument", means: "sessionId or input is missing or blank; the message names which.", fix: "Call coding_send_input again with both the session's id and the text to send." },
+      { code: "input-not-allowed", means: "This turn can't use the worker's permissions. No input was sent.", fix: "Use coding_send_input from the original conversation with the same access, or have the owner answer privately." },
       { code: "session-not-found", means: "The JSON reply's code says no live session has that id, often because it already ended.", fix: "Check it with coding_status; if it ended, read coding_tail or spawn a new session." },
       { code: "orientation-hold", means: "This turn is on a correction hold, so input to a running worker waits.", fix: "Call orientation_get, settle the correction, then send the input if it still fits." },
     ] },

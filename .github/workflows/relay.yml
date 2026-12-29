@@ -1,0 +1,17 @@
+name: the trial's relay, with no real token
+on: { push: { branches: ["probe/4134-newcomers"] } }
+permissions: { contents: read }
+jobs:
+  relay:
+    strategy: { fail-fast: false, matrix: { os: [macos-15, windows-latest] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v6
+        with: { sparse-checkout: newcomers }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: bash newcomers/get.sh v2-2.0.43 "$PWD/dl"
+      - run: |
+          python -m venv v 2>/dev/null || python3 -m venv v; P=v/bin/python; [ -f "$P" ] || P=v/Scripts/python.exe
+          "$P" -m pip -q install cryptography certifi; "$P" -u newcomers/relay_check.py dl/bin

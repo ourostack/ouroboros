@@ -7,17 +7,26 @@ import * as os from "os"
 import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
-import type { ChannelCallbacks, RunAgentOptions } from "../../heart/core"
+import { runAgent, type ChannelCallbacks, type ProviderRuntime, type RunAgentOptions } from "../../heart/core"
 import { getChannelCapabilities } from "@ouro.bot/friends"
 import type { Channel, ChannelCapabilities, FriendRecord, ResolvedContext, FriendStore } from "@ouro.bot/friends"
 import type { UsageData } from "../../mind/context"
-import type { PendingMessage } from "../../mind/pending"
+import { claimPending, getPrivateRuntimePendingDir, hasPendingMessages, queuePendingMessage, type PendingMessage } from "../../mind/pending"
+import { checkBundleSyncHealth } from "../../heart/sync-health"
+import { refreshContextLossSentinel } from "../../heart/context-loss-sentinel"
+import { listBundleSyncRows } from "../../heart/daemon/agent-discovery"
+import * as bundleState from "../../heart/bundle-state"
+import * as turnPacket from "../../heart/start-of-turn-packet"
+import * as turnContext from "../../heart/turn-context"
+import * as promptBuilder from "../../mind/prompt"
+import * as sync from "../../heart/sync"
 import { handleInboundTurn } from "../../senses/pipeline"
 import type { InboundTurnInput } from "../../senses/pipeline"
 import { enforceTrustGate, STRANGER_AUTO_REPLY } from "../../senses/trust-gate"
 import { getToolsForChannel } from "../../repertoire/tools"
+import { restTool } from "../../repertoire/tools-flow"
 import { parseOuroCommand } from "../../heart/daemon/daemon-cli"
-import { getAgentRoot, resetIdentity, setAgentName } from "../../heart/identity"
+import { getAgentName, getAgentRoot, resetIdentity, setAgentName } from "../../heart/identity"
 
 // ── Shared helpers ──────────────────────────────────────────────────
 
@@ -137,6 +146,248 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       process.env.HOME = originalHome
     }
     resetIdentity()
+  })
+
+  it("keeps non-push sync warnings and independent pull failures in the turn packet", async () => {
+    const record = sync.pendingSyncPath(agentRoot)
+    fs.mkdirSync(path.dirname(record), { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+    const pull = vi.spyOn(sync, "preTurnPull").mockResolvedValue({ ok: true })
+    const push = vi.spyOn(sync, "postTurnPush").mockReturnValue({ ok: true })
+    const render = vi.spyOn(turnPacket, "renderStartOfTurnPacket")
+    const warning = async (error?: string) => {
+      fs.writeFileSync(record, JSON.stringify({ error }))
+      await handleInboundTurn(makeIntegrationInput({
+        pendingDir: path.join(agentRoot, "state", "pending", "cli"),
+        sessionLoader: { loadOrCreate: async () => ({ ...makeSession(), sessionPath: path.join(agentRoot, "cli.json") }) },
+      }))
+      return render.mock.calls.at(-1)?.[0].syncFailure
+    }
+    try {
+      expect(await warning("git commit failed: no space")).toContain("no space")
+      expect(await warning()).toContain("unreadable")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
+      expect(await warning("git push timed out")).toContain("git fetch failed")
+      expect(await warning("merge conflict")).toContain("git fetch failed")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: Could not resolve host: fake.invalid" })
+      expect(await warning("git push failed: Could not resolve host: fake.invalid")).toBe("I couldn't reach the remote.")
+      expect(await warning("git push failed: Connection refused")).toContain("Could not resolve host")
+      expect(await warning("git push failed: Could not resolve host: elsewhere.invalid")).toContain("fake.invalid")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: unknown failure" })
+      expect(await warning("git push failed: unknown failure")).toContain("git fetch failed")
+      pull.mockResolvedValue({ ok: false, error: "git merge failed: Connection refused" })
+      expect(await warning("git push failed: Connection refused")).toContain("git merge failed")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: git@one.invalid: Permission denied (publickey)." })
+      expect(await warning("git push failed: git@two.invalid: Permission denied (publickey).")).toContain("one.invalid")
+      pull.mockResolvedValue({ ok: false, error: "git fetch timed out after 10000 ms" })
+      expect(await warning("git push timed out after 60000 ms")).toBe("I couldn't reach the remote.")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: Connection refused" })
+      expect(await warning("git push failed: could not check whether origin is empty before pushing to it: git ls-remote failed: Connection refused")).toBe("I couldn't reach the remote.")
+    } finally {
+      render.mockRestore()
+      pull.mockRestore()
+      push.mockRestore()
+    }
+  })
+
+  it.each([
+    "interrupted", "prompt fallback", "hidden failures", "repeated crash", "daemonless CLI", "stale socket", "heartbeat",
+    "due before health", "due after skipped pull", "matching DNS failures",
+  ])("private bundle sync notice delivery: %s", async (scenario) => {
+    const bundlesRoot = path.dirname(agentRoot)
+    const pendingDir = getPrivateRuntimePendingDir(getAgentName(), agentRoot)
+    const pendingSync = sync.pendingSyncPath(agentRoot)
+    const firstFailedAt = "2026-12-25T08:12:00.000Z"
+    const now = Date.parse("2026-12-25T10:26:00.000Z")
+    fs.mkdirSync(path.join(agentRoot, ".git"))
+    fs.mkdirSync(path.dirname(pendingSync), { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+    fs.writeFileSync(pendingSync, JSON.stringify({
+      firstFailedAt, failedAt: new Date(now).toISOString(), consecutiveFailures: 10,
+      classification: "unknown", error: "git push failed: git@example.invalid: Permission denied (publickey).",
+    }))
+    const git = {
+      existsSync: (file: string) => file === path.join(agentRoot, ".git") || fs.existsSync(file),
+      execFileSync: () => Buffer.from("fake"),
+    }
+    const detect = bundleState.detectBundleState
+    const state = vi.spyOn(bundleState, "detectBundleState").mockImplementation((root) => detect(root, git))
+    const check = () => {
+      const rows = listBundleSyncRows({ bundlesRoot, machineId: null, ...git })
+      sync.queueBundleSyncNotices(rows, bundlesRoot)
+      return checkBundleSyncHealth(rows)
+    }
+    const pull = vi.spyOn(sync, "preTurnPull").mockResolvedValue({ ok: false, error: "git fetch failed: disconnected" })
+    const push = vi.spyOn(sync, "postTurnPush").mockReturnValue({ ok: true })
+    const turn = async (outcome: "aborted" | "rested" | "settled", scoped = false, throwBeforeModel = false) => {
+      const channel = outcome === "settled" ? "cli" : "inner"
+      const capabilities = getChannelCapabilities(channel)
+      const friend = makeFriend({ id: "self", trustLevel: "family" })
+      const controller = new AbortController()
+      const requests: string[][] = []
+      const runtime: ProviderRuntime = {
+        id: "minimax", model: "offline", client: {}, capabilities: new Set(),
+        resetTurnState: vi.fn(), appendToolOutput: vi.fn(), ping: vi.fn(), classifyError: () => "unknown",
+        async streamTurn({ messages }) {
+          const prompt = messages.find((message) => message.role === "system")?.content
+          if (typeof prompt !== "string") throw new Error("missing system prompt")
+          requests.push(prompt.split("\n").filter((line) => /bundle sync:|2 h 14 min|publickey|SSH key|pending sync from a prior turn|could not resolve host|couldn't reach the remote/i.test(line)))
+          if (outcome === "aborted" || requests.length > 1) {
+            controller.abort()
+            throw new Error("interrupted")
+          }
+          const tool = channel === "inner" ? { name: "rest", arguments: "{}" }
+            : { name: "settle", arguments: JSON.stringify({ answer: "ok", intent: "complete" }) }
+          return { content: "", toolCalls: [{ id: "pause", ...tool }], outputItems: [], usage: usageData }
+        },
+      }
+      const result = await handleInboundTurn(makeIntegrationInput({
+        channel, sessionKey: "dialog", capabilities, claimPending, signal: controller.signal,
+        pendingDir: channel === "cli" ? path.join(agentRoot, "state", "pending", "cli") : pendingDir,
+        friendResolver: { resolve: async () => ({ friend, channel: capabilities }) },
+        friendStore: makeStore(friend),
+        sessionLoader: { loadOrCreate: async () => ({ ...makeSession(), sessionPath: path.join(agentRoot, "dialog.json") }) },
+        runAgent: throwBeforeModel ? async () => { throw new Error("before request") } : runAgent,
+        runAgentOptions: {
+          providerRuntimeOverride: runtime, skipKeptNotes: true, tools: [restTool],
+          toolContext: {
+            agentRoot, agentName: getAgentName(), signin: async () => undefined,
+            relationshipAuthorization: scoped ? {
+              authorizedContextScopes: [], advertisedToolNames: ["rest"], authorizeTool: () => ({ allowed: true, receiptId: "test" }),
+            } : undefined,
+          },
+        },
+      }))
+      expect(requests).toHaveLength(1)
+      expect(result.turnOutcome).toBe(outcome)
+      return requests[0]
+    }
+    try {
+      vi.setSystemTime(now)
+      if (scenario.startsWith("due ") || scenario === "matching DNS failures") {
+        const start = now - 16 * 60_000
+        const reason = "Could not resolve host: fake.invalid"
+        fs.writeFileSync(pendingSync, JSON.stringify({
+          firstFailedAt: new Date(start).toISOString(), failedAt: new Date(start + 60_000).toISOString(),
+          consecutiveFailures: 2, error: `git push failed: ${reason}`, classification: "unknown",
+        }))
+        if (scenario === "matching DNS failures") {
+          pull.mockResolvedValue({ ok: false, error: `git fetch failed: ${reason}` })
+          expect(check().status).toBe("warn")
+        } else {
+          pull.mockResolvedValue({ ok: true, busy: scenario === "due after skipped pull" })
+          vi.setSystemTime(start + 60_000)
+          expect(check().status).toBe("warn")
+          expect(await turn("rested")).toEqual([])
+          vi.setSystemTime(now)
+          expect(await turn("rested", true)).toEqual([])
+        }
+        const first = await turn("rested")
+        check()
+        expect(await turn("rested")).toEqual([])
+        expect(first).toEqual([expect.stringMatching(/16 min.*couldn't reach the remote/)])
+        return
+      }
+      if (scenario === "heartbeat") {
+        const { createPrivateRuntimeWorker } = await import("../../senses/private-runtime-worker")
+        fs.mkdirSync(path.join(agentRoot, "habits"), { recursive: true })
+        fs.writeFileSync(path.join(agentRoot, "habits", "heartbeat.md"), "---\ntitle: Heartbeat\ncadence: 30m\nstatus: active\n---\nCheck in.")
+        const run = vi.fn().mockResolvedValue({ turnOutcome: "rested", restStatus: "HEARTBEAT_OK" })
+        const worker = createPrivateRuntimeWorker(run, (dir) => hasPendingMessages(dir ?? pendingDir))
+        await worker.handleMessage({ type: "heartbeat" })
+        check()
+        vi.setSystemTime(now + 60_000)
+        await worker.handleMessage({ type: "heartbeat" })
+        expect(run).toHaveBeenCalledTimes(1)
+        queuePendingMessage(pendingDir, { from: "other", content: "ordinary work", timestamp: Date.now() })
+        vi.setSystemTime(now + 120_000)
+        await worker.handleMessage({ type: "heartbeat" })
+        expect(run).toHaveBeenCalledTimes(2)
+        return
+      }
+      if (scenario === "daemonless CLI" || scenario === "stale socket") {
+        pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
+        const build = turnContext.buildTurnContext
+        const socket = vi.spyOn(turnContext, "buildTurnContext").mockImplementationOnce(async (input) => ({
+          ...await build(input), daemonRunning: scenario === "stale socket",
+        }))
+        try { expect(await turn("settled")).toEqual([expect.stringMatching(/SSH key/)]) } finally { socket.mockRestore() }
+      }
+      expect(check().status).toBe("warn")
+      if (scenario === "repeated crash") {
+        const folder = path.join(pendingDir, "bundle-sync")
+        const file = path.join(folder, fs.readdirSync(folder)[0])
+        const message = JSON.parse(fs.readFileSync(file, "utf-8"))
+        fs.writeFileSync(file, JSON.stringify({ ...message, failedTries: 2 }))
+        fs.renameSync(file, `${file}.claimed`)
+      }
+      if (scenario === "prompt fallback") {
+        const build = vi.spyOn(promptBuilder, "buildSystem").mockRejectedValueOnce(new Error("failed prompt"))
+        try { expect(await turn("rested")).toEqual([]) } finally { build.mockRestore() }
+      }
+      if (scenario === "hidden failures") {
+        for (let i = 0; i < 3; i++) await expect(turn("rested", true, true)).rejects.toThrow("before request")
+      }
+      expect(await turn("rested", true)).toEqual([])
+      const interrupted = await turn("aborted")
+      expect(pull).toHaveBeenCalled()
+      expect(interrupted).toEqual([expect.stringMatching(/2 h 14 min.*SSH.*key/i)])
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
+      const receipt = await refreshContextLossSentinel(getAgentName(), agentRoot, {
+        trigger: "daemon_health", daemonHealthResults: [check()], gitStatus: () => ({ ok: true, porcelain: "" }),
+      })
+      expect(receipt.signals).toContainEqual(expect.objectContaining({ id: "daemon:bundle-sync", verdictImpact: "watch" }))
+      expect(await turn("rested")).toEqual(interrupted)
+      pull.mockResolvedValue({ ok: true })
+      check()
+      expect(await turn("rested")).toEqual([])
+      sync.clearPendingSync(agentRoot)
+      expect(check().status).toBe("ok")
+      const recovered = await turn("aborted")
+      expect(recovered).toEqual([expect.stringMatching(/recovered/i)])
+      check()
+      expect(await turn("rested")).toEqual(recovered)
+      check()
+      expect(await turn("rested")).toEqual([])
+    } finally {
+      vi.useRealTimers()
+      state.mockRestore()
+      pull.mockRestore()
+      push.mockRestore()
+    }
+  })
+
+  it.each([
+    { prompt: "ordinary", scoped: false },
+    { prompt: "scoped", scoped: true },
+  ])("acknowledges an advisory only if the $prompt request carried it", async ({ scoped }) => {
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+    const notice = "synthetic bundle notice\nwith a second line"
+    const prompts: string[] = []
+    const delivered = vi.fn()
+    const runtime: ProviderRuntime = {
+      id: "minimax", model: "offline", client: {}, capabilities: new Set(),
+      resetTurnState: vi.fn(), appendToolOutput: vi.fn(), ping: vi.fn(), classifyError: () => "unknown",
+      async streamTurn({ messages }) {
+        prompts.push(String(messages.find((message) => message.role === "system")?.content))
+        return { content: "", toolCalls: [{ id: "pause", name: "rest", arguments: "{}" }], outputItems: [], usage: usageData }
+      },
+    }
+    const result = await runAgent([{ role: "user", content: "check in" }], makeCallbacks(), "inner", undefined, {
+      providerRuntimeOverride: runtime, skipKeptNotes: true, tools: [restTool],
+      pendingMessages: [{ from: "bundle sync", content: notice, advisory: true }],
+      onAdvisoriesDelivered: delivered,
+      toolContext: {
+        agentRoot, agentName: getAgentName(), signin: async () => undefined,
+        relationshipAuthorization: scoped ? {
+          authorizedContextScopes: [], advertisedToolNames: ["rest"], authorizeTool: () => ({ allowed: true, receiptId: "test" }),
+        } : undefined,
+      },
+    })
+    expect(result.outcome).toBe("rested")
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0].includes("synthetic bundle notice\n  with a second line")).toBe(!scoped)
+    expect(delivered).toHaveBeenCalledTimes(scoped ? 0 : 1)
   })
 
   describe("approval suspension ownership", () => {

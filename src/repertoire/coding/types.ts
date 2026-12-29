@@ -42,6 +42,8 @@ export interface CodingSessionRequest {
   prompt: string
   taskRef?: string
   originSession?: CodingSessionOrigin
+  /** The OURO_TURN of the turn that started the session: `ouro mcp call` from the session has that turn's trust. */
+  turn?: string
   obligationId?: string
   evolutionCaseId?: string
   sessionId?: string
@@ -124,14 +126,18 @@ export interface CodingSessionUpdate {
 export interface CodingActionResult {
   ok: boolean
   message: string
+  code?: "input-not-allowed"
 }
+
+/** Check the private launch request at delivery, without putting its turn in coding_status. */
+export type CodingInputGuard = (turn: string | undefined) => CodingActionResult | null
 
 export interface CodingSessionManagerApi {
   spawnSession(request: CodingSessionRequest): Promise<CodingSession>
   listSessions(): CodingSession[]
   getSession(sessionId: string): CodingSession | null
   subscribe(sessionId: string, listener: (update: CodingSessionUpdate) => void | Promise<void>): () => void
-  sendInput(sessionId: string, input: string): CodingActionResult | Promise<CodingActionResult>
+  sendInput(sessionId: string, input: string, guard: CodingInputGuard): CodingActionResult | Promise<CodingActionResult>
   killSession(sessionId: string): CodingActionResult | Promise<CodingActionResult>
   checkStalls(nowMs?: number): number | Promise<number>
   shutdown(): void | Promise<void>

@@ -20,7 +20,8 @@ const README: &str = "# Habits\n\nEach file here is one habit.\n";
 const WEEKLY: &str =
     "---\ntitle: Weekly review\ncadence: 0 9 * * 1\nstatus: active\n---\nLook back at the week.\n";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
-const REPAIRED: [&str; 3] = [
+const REPAIRED: [&str; 4] = [
+    "state_permissions_loose",
     "state_dir_missing",
     "state_dir_permissions_loose",
     "sense_token_permissions_loose",
@@ -75,6 +76,7 @@ fn untidy_bundle(dir: &Path) -> PathBuf {
     write(&root, "state/sense-tokens/teams.token", TOKEN);
     #[cfg(unix)]
     {
+        set_mode(&root.join("state"), 0o755);
         set_mode(&root.join("state/sense-tokens"), 0o755);
         set_mode(&root.join("state/sense-tokens/teams.token"), 0o644);
     }
@@ -119,7 +121,8 @@ fn dry_run(root: &Path) -> (i32, Value) {
 }
 
 /// What doctor says of these bundles, each an agent on one machine, whatever else it says: one
-/// finding, its copies, because `sync` is off, and nothing else red or in error.
+/// finding, its copies, because `sync` is off, and nothing else red or in error, but for
+/// conversations other accounts may be able to read.
 fn one_machine(exit: i32, v: &Value) {
     assert_eq!(exit, EXIT_FINDINGS, "{v}");
     assert_eq!(v["data"]["copies"], json!({"off": "sync_off"}), "{v}");
@@ -131,7 +134,14 @@ fn one_machine(exit: i32, v: &Value) {
             .filter(|l| l["ok"] == false)
             .map(|l| &l["area"])
             .collect();
-        assert_eq!(red, [&json!("copies")], "{v}");
+        let mut want = vec!["copies"];
+        if diagnostics
+            .iter()
+            .any(|d| d["code"] == "state_permissions_loose")
+        {
+            want.push("privacy");
+        }
+        assert_eq!(red, want, "{v}");
     }
 }
 
@@ -176,7 +186,11 @@ fn paths(report: &Value, list: &str) -> Vec<String> {
 fn expected_repairs() -> Vec<String> {
     let mut want = vec!["habits/daily-inbox.md", "state/media", "state/senses"];
     if cfg!(unix) {
-        want.extend(["state/sense-tokens", "state/sense-tokens/teams.token"]);
+        want.extend([
+            "state",
+            "state/sense-tokens",
+            "state/sense-tokens/teams.token",
+        ]);
     }
     want.sort_unstable();
     want.into_iter().map(str::to_string).collect()
@@ -245,7 +259,6 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
 
     // Plain doctor names every problem `--fix` repairs, with an agent-runnable repair.
     let (exit, report) = doctor(&root);
-    // Info and warnings fail no check: the one finding is the copies.
     one_machine(exit, &report);
     let missing = diagnostics(&report, "state_dir_missing");
     for path in ["state/media", "state/senses"] {
@@ -255,6 +268,11 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
         assert!(d["repair"].as_str().unwrap().contains(" --fix`"), "{d}");
     }
     if cfg!(unix) {
+        let state = diagnostics(&report, "state_permissions_loose");
+        assert_eq!(state.len(), 1, "{report}");
+        assert_eq!(state[0]["severity"], "warning");
+        let message = state[0]["message"].as_str().unwrap();
+        assert!(message.starts_with("state has mode 0755,"), "{report}");
         let loose = diagnostics(&report, "sense_token_permissions_loose");
         assert_eq!(loose.len(), 2, "{report}");
         let token = loose
@@ -356,7 +374,7 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
 fn fix_makes_each_repair_and_doctor_then_reports_none_of_those_findings() {
     let dir = tempfile::tempdir().unwrap();
     let root = untidy_bundle(dir.path());
-    // A real arc store other users can read: `--fix` never touches state/ouro.db.
+    // A real arc store other users can read: `--fix` closes it without opening it.
     let db = ouro_arc::bundle_db_path(&root);
     drop(ouro_arc::ArcStore::open(&db).unwrap());
     #[cfg(unix)]
@@ -369,8 +387,13 @@ fn fix_makes_each_repair_and_doctor_then_reports_none_of_those_findings() {
     assert_eq!(done["postcondition"]["holds"], true, "{done}");
     let fixes = &done["data"]["fix"];
     assert_eq!(fixes["dry_run"], false);
-    assert_eq!(paths(&done, "applied"), expected_repairs());
-    assert_eq!(fixes["writes"], json!(expected_repairs().len()));
+    let mut repairs = expected_repairs();
+    if cfg!(unix) {
+        repairs.push("state/ouro.db".into());
+        repairs.sort_unstable();
+    }
+    assert_eq!(paths(&done, "applied"), repairs);
+    assert_eq!(fixes["writes"], json!(repairs.len()));
     assert!(entries(&done, "planned").is_empty());
     assert!(entries(&done, "failed").is_empty());
     assert_eq!(paths(&done, "skipped_manual"), ["habits/README.md"]);
@@ -386,7 +409,8 @@ fn fix_makes_each_repair_and_doctor_then_reports_none_of_those_findings() {
         assert_eq!(mode(&root.join("state/senses")), 0o700);
         assert_eq!(mode(&root.join("state/sense-tokens")), 0o700);
         assert_eq!(mode(&root.join("state/sense-tokens/teams.token")), 0o600);
-        assert_eq!(mode(&db), 0o644, "ouro.db keeps its mode");
+        assert_eq!(mode(&root.join("state")), 0o700);
+        assert_eq!(mode(&db), 0o600);
     }
     assert_eq!(
         std::fs::read_to_string(root.join("state/sense-tokens/teams.token")).unwrap(),
@@ -745,6 +769,7 @@ fn a_state_folder_linked_from_elsewhere_is_never_followed() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     set_mode(&elsewhere, 0o755);
     std::fs::create_dir_all(root.join("state")).unwrap();
+    set_mode(&root.join("state"), 0o700);
     std::os::unix::fs::symlink(&elsewhere, root.join("state/media")).unwrap();
     std::os::unix::fs::symlink(dir.path().join("gone"), root.join("state/senses")).unwrap();
 
@@ -777,6 +802,86 @@ fn a_state_folder_linked_from_elsewhere_is_never_followed() {
             .file_type()
             .is_symlink()
     );
+}
+
+/// An older daemon that still runs has the files beside its database open to others too.
+#[cfg(unix)]
+#[test]
+fn one_fix_closes_a_database_in_use_and_the_files_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = untidy_bundle(dir.path());
+    let in_use = ouro_arc::ArcStore::open(&ouro_arc::bundle_db_path(&root)).unwrap();
+    let files = ["state/ouro.db", "state/ouro.db-shm", "state/ouro.db-wal"];
+    for file in files {
+        set_mode(&root.join(file), 0o644);
+    }
+
+    let (_, done) = fix(&root);
+    let applied = paths(&done, "applied");
+    for file in files {
+        assert!(applied.iter().any(|a| a == file), "{file}: {applied:?}");
+        assert_eq!(mode(&root.join(file)), 0o600, "{file}");
+    }
+    drop(in_use);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_state_folder_on_another_disk_is_named_and_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("moved.ouro");
+    write(&root, "agent.json", &agent_json("moved"));
+    write(&root, "psyche/SOUL.md", "I keep promises.");
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(disk.join("sessions")).unwrap();
+    set_mode(&disk.join("sessions"), 0o755);
+    set_mode(&disk, 0o755);
+    std::os::unix::fs::symlink(&disk, root.join("state")).unwrap();
+
+    let (_, done) = fix(&root);
+    let skipped = entry(&done, "skipped_manual", "state");
+    assert_eq!(skipped["code"], "state_permissions_loose");
+    assert_eq!(mode(&disk), 0o755, "--fix follows no link");
+    assert_eq!(
+        mode(&disk.join("sessions")),
+        0o755,
+        "nor what is behind one"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_folder_a_private_one_links_to_is_named_and_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = untidy_bundle(dir.path());
+    let disk = dir.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    set_mode(&disk, 0o755);
+    std::os::unix::fs::symlink(&disk, root.join("state/backups")).unwrap();
+    set_mode(&root.join("state"), 0o700);
+
+    let (_, done) = fix(&root);
+    let skipped = entry(&done, "skipped_manual", "state/backups");
+    assert_eq!(skipped["code"], "state_permissions_loose");
+    assert_eq!(mode(&disk), 0o755);
+
+    set_mode(&disk, 0o700);
+    let (_, report) = doctor(&root);
+    assert!(diagnostics(&report, "state_permissions_loose").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_a_closed_state_folder_is_not_called_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = untidy_bundle(dir.path());
+    drop(ouro_arc::ArcStore::open(&ouro_arc::bundle_db_path(&root)).unwrap());
+    set_mode(&root.join("state/ouro.db"), 0o644);
+    set_mode(&root.join("state"), 0o700);
+
+    let (_, report) = doctor(&root);
+    assert!(diagnostics(&report, "state_permissions_loose").is_empty());
 }
 
 #[cfg(unix)]
@@ -891,10 +996,11 @@ fn text_output_names_each_repair_and_what_is_left() {
     // Plain doctor points at `--fix` while there are repairs to make, and only then.
     let plain = call(&["doctor", "--bundle", b]);
     assert_eq!(plain.exit, EXIT_FINDINGS, "{}", plain.stderr);
+    let red = if cfg!(unix) { 2 } else { 1 };
     assert!(
-        plain.stdout.starts_with("untidy: 1 red\n")
-            && plain.stdout.contains("\n  copies  red    `sync` is off"),
-        "the one finding is the copies: {}",
+        plain.stdout.starts_with(&format!("untidy: {red} red\n"))
+            && plain.stdout.contains("red    `sync` is off"),
+        "the findings are the copies and, on Unix, the open state/: {}",
         plain.stdout
     );
     assert!(
@@ -905,6 +1011,14 @@ fn text_output_names_each_repair_and_what_is_left() {
         "{}",
         plain.stdout
     );
+
+    if cfg!(unix) {
+        assert!(
+            plain.stdout.contains("state has mode 0755"),
+            "{}",
+            plain.stdout
+        );
+    }
 
     let plan = call(&["doctor", "--fix", "--dry-run", "--bundle", b]);
     assert_eq!(plan.exit, EXIT_FINDINGS, "{}", plan.stderr);

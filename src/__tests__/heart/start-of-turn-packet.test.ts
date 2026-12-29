@@ -444,12 +444,19 @@ describe("start-of-turn packet", () => {
         activeObligations: [makeObligation({ content: "ship Recovery Sentinel prompt context" })],
       })
       const sentinelView = makeSentinelView()
+      sentinelView.latest.signals.push({
+        id: "daemon:bundle-sync", kind: "daemon", status: "warn", severity: "warn", verdictImpact: "watch",
+        summary: "another agent's push failure", source: { kind: "daemon-health", locator: "bundle-sync" },
+      })
       const packet = buildStartOfTurnPacket(view, { recoverySentinel: sentinelView } as any)
 
       expect((packet as any).recoverySentinel).toEqual(sentinelView)
 
       const rendered = renderStartOfTurnPacket(packet)
       expect(rendered).toContain("**Recovery Sentinel:**")
+      expect(rendered).not.toContain("another agent's push failure")
+      expect(rendered).toContain("outward provider live check failed")
+      expect(sentinelView.latest.signals).toHaveLength(2)
       expect(rendered).toContain("verdict: blocked")
       expect(rendered).toContain("current latest is blocked")
       expect(rendered).toContain("latest-ready: arc/flight-recorder/context-loss-sentinel/latest-ready.json")
@@ -948,6 +955,16 @@ describe("start-of-turn packet", () => {
       const rendered = renderStartOfTurnPacket(packet)
       expect(rendered).toContain("Sync warning")
       expect(rendered).toContain("prior sync push failed: network timeout")
+    })
+
+    it("keeps the warning's first line, and what follows it, when a long earlier request fills the packet", () => {
+      const packet = buildStartOfTurnPacket(makeView({ tempo: "standard" }))
+      packet.arcResume = `last ask: ${"pasted log line ".repeat(400)}`
+      packet.syncFailure = `git fetch failed: refused\n${"remote: more detail\n".repeat(400)}`
+      const rendered = renderStartOfTurnPacket(packet)
+      expect(rendered).toContain("**Sync warning:** git fetch failed: refused")
+      expect(rendered).not.toContain("remote: more detail")
+      expect(rendered).toContain("last ask: pasted log line")
     })
   })
 

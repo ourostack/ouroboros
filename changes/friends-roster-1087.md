@@ -1,0 +1,1 @@
+In an iMessage group, an agent's picture of the room now has everyone who is in it, including people who haven't written yet. It needs Friends 0.1.0-alpha.68 or later, and being listed changes nobody's trust.

@@ -411,7 +411,10 @@ export function pruneOldVersions(
 
   // Node files compiled code by script path, which holds the version, and never removes it (compile-cache.ts). The next
   // command rebuilds what it needs. A command writing there now can make this fail; the next prune gets it.
-  if (deleted.length > 0) try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
+  if (deleted.length > 0) {
+    try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
+    clearChosenCompileCache({ readdirSync, rmSync })
+  }
 
   const kept = installed.filter((v) => !deleted.includes(v))
   pruneDeskCopies(kept.map((v) => path.join(versionsDir, v)), path.dirname(cliHome), { readdirSync, rmSync })
@@ -425,6 +428,28 @@ export function pruneOldVersions(
 
   return { kept, deleted, failed }
 }
+
+/**
+ * NODE_COMPILE_CACHE can name any folder, so only what Node made there goes: a folder named for a Node build, holding
+ * nothing but cached code.
+ */
+function clearChosenCompileCache(deps: Required<Pick<OuroVersionManagerDeps, "readdirSync" | "rmSync">>): void {
+  const chosen = process.env.NODE_COMPILE_CACHE
+  if (!chosen) return
+  try {
+    for (const entry of deps.readdirSync(chosen, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !NODE_CACHE_FOLDER.test(entry.name)) continue
+      const folder = path.join(chosen, entry.name)
+      try {
+        const inside = deps.readdirSync(folder, { withFileTypes: true })
+        if (inside.every((file) => file.isFile() && NODE_CACHE_FILE.test(file.name))) deps.rmSync(folder, { recursive: true, force: true })
+      } catch { /* next prune */ }
+    }
+  } catch { /* Nothing cached yet. */ }
+}
+const NODE_CACHE_FOLDER = /^v\d+\.\d+\.\d+(-[\w.]+)?-(arm|arm64|ia32|loong64|mips|mipsel|ppc|ppc64|riscv64|s390x|x64)-[0-9a-f]{8}(-\d+)?$/
+/** Some Node versions add `.cache`, and one being written ends in six random characters. */
+const NODE_CACHE_FILE = /^[0-9a-f]{8}(\.cache)?(\.\w{6})?$/
 
 /**
  * Removes the Desk copies in `~/.cache/ouroboros/desk` that no kept version runs. Each version runs Desk from a copy named

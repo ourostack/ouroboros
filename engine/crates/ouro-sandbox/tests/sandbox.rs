@@ -131,6 +131,54 @@ fn seatbelt_with_passing_canary_grants_fs_and_network() {
     assert!(r.missing.contains_key(&Guarantee::MemoryCap));
 }
 
+/// A folder a command was given takes turns with a link to another folder while commands start.
+/// Linux opens the folder again after checking it; a Mac's rules are written from the checked path.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_host_grants_the_folder_it_checked() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    let (given, aside, other) = (base.join("given"), base.join("aside"), base.join("other"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("a.txt"), "not yours").unwrap();
+    let spec = net_deny().writes(&given);
+    let Some(sb) = real(&spec) else { return };
+    let cat = CommandSpec::new("/bin/cat", &[other.join("a.txt").to_str().unwrap()], "/");
+    let (done, mut ran) = (AtomicBool::new(false), 0);
+    let mut leaked = None;
+    // Stops the other thread even when this one fails.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+    std::thread::scope(|threads| {
+        let _stop = Stop(&done);
+        threads.spawn(|| {
+            while !done.load(Relaxed) {
+                std::fs::rename(&given, &aside).unwrap();
+                std::os::unix::fs::symlink(&other, &given).unwrap();
+                std::thread::yield_now();
+                std::fs::remove_file(&given).unwrap();
+                std::fs::rename(&aside, &given).unwrap();
+                std::thread::yield_now();
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until && leaked.is_none() {
+            if let Ok(out) = sb.run(&spec, &cat, &CancelToken::new(), None) {
+                ran += 1;
+                leaked = out.stdout.contains("not yours").then_some(out);
+            }
+        }
+    });
+    assert!(leaked.is_none(), "after {ran}: {leaked:?}");
+    assert!(ran > 0, "no command started");
+}
+
 #[test]
 fn seatbelt_with_failing_canary_is_not_trusted() {
     let mut c = good_canary();

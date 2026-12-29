@@ -473,6 +473,45 @@ describe("ouro-version-manager", () => {
       expect(result).toEqual({ kept: ["0.1.0-alpha.2"], deleted: ["0.1.0-alpha.1"], failed: [] })
     })
 
+    it("clears what Node cached in the folder NODE_COMPILE_CACHE names, leaves the rest of it, and goes on when one won't go", async () => {
+      const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-chosen-cache-"))
+      const chosen = path.join(home, "elsewhere")
+      const install = (n: number) => fs.mkdirSync(path.join(home, ".ouro-cli", "versions", `0.1.0-alpha.${n}`), { recursive: true })
+      const cached = ["v22.23.4-arm64-73aff12c-0", "v24.1.0-x64-cd48915c"]
+      const mine = ["my-notes", "v1.4.0-20261201", "v2.0.0-beta-1", "v22-backup", "v24.1.0-x64-20261201"]
+      const fill = () => {
+        [...cached, ...mine].forEach((name) => fs.mkdirSync(path.join(chosen, name), { recursive: true }))
+        ;["02ab19ff", "7c01d2e3.cache", "7c01d2e3.cache.Xy12Zw"].forEach((name) => fs.writeFileSync(path.join(chosen, cached[0], name), ""))
+        fs.writeFileSync(path.join(chosen, "v24.1.0-x64-20261201", "index.js"), "a release, not cached code")
+      }
+      try {
+        vi.stubEnv("NODE_COMPILE_CACHE", chosen)
+        install(1); install(2)
+        expect(pruneOldVersions(1, { homeDir: home }).deleted).toEqual(["0.1.0-alpha.1"])
+
+        fill()
+        fs.writeFileSync(path.join(chosen, "v22.23.4-arm64-7e6acb7d-0"), "a file, not Node's folder")
+        pruneOldVersions(1, { homeDir: home })
+        expect(fs.readdirSync(chosen)).toEqual(expect.arrayContaining(cached))
+
+        install(1)
+        const rmSync = ((target: string, options: fs.RmOptions) => {
+          if (target.endsWith(cached[0])) throw new Error("ENOTEMPTY")
+          fs.rmSync(target, options)
+        }) as typeof fs.rmSync
+        expect(pruneOldVersions(1, { homeDir: home, rmSync }).failed).toEqual([])
+        expect(fs.readdirSync(chosen).sort()).toEqual([...mine, cached[0], "v22.23.4-arm64-7e6acb7d-0"].sort())
+
+        install(1)
+        pruneOldVersions(1, { homeDir: home })
+        expect(fs.readdirSync(chosen).sort()).toEqual([...mine, "v22.23.4-arm64-7e6acb7d-0"].sort())
+      } finally {
+        vi.unstubAllEnvs()
+        fs.rmSync(home, { recursive: true, force: true })
+      }
+    })
+
     it("removes the Desk copies no kept version runs, and none when a kept version does not say which it runs", async () => {
       const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
       const home = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-desk-copies-"))

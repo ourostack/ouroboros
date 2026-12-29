@@ -1,5 +1,5 @@
-"""A pretend https://api.telegram.org on this Mac, and a https://api.anthropic.com that has the live Copilot model answer. The released programs are unchanged but for one trusted certificate's key, so it can answer them; curl is told to trust it too."""
-import certifi, datetime, http.server, json, random, ssl, string, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
+"""A pretend https://api.telegram.org on this machine, and an Anthropic and a GitHub Copilot that have the live model answer. Agents only ever hold made-up tokens: the real one stays in this process, and a request to cancel a token is written down and goes nowhere. The released programs are unchanged but for one trusted certificate's key, so it can answer them; curl is told to trust it too."""
+import certifi, datetime, http.server, json, os, random, socket, ssl, string, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -15,10 +15,16 @@ def p(a,b):
 while 1:
  c,_=s.accept(); u=socket.create_connection(('127.0.0.1',8443)); threading.Thread(target=p,args=(c,u)).start(); threading.Thread(target=p,args=(u,c)).start()"""
 
+WINDOWS, SITES = sys.platform == "win32", ["api.telegram.org", "api.anthropic.com", "api.github.com", "api.githubcopilot.com"]
+# This process still needs the real GitHub, so it keeps the addresses from before the stand-ins take the names.
+_real, _look = {h: socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM) for h in SITES[2:]}, socket.getaddrinfo
+socket.getaddrinfo = lambda host, *a, **k: _real.get(host) or _look(host, *a, **k)
+def github_token(kind="gho_"): return kind + "".join(random.choices(string.ascii_letters + string.digits, k=36 if kind == "gho_" else 82))
 def new_token(): return "7104428193:AA" + "".join(random.choices(string.ascii_letters + string.digits, k=33))
 class Telegram:
     token, person_id, username = new_token(), 512204417, "newcomer_agent_bot"
-    def __init__(self, bin_dir, say, anthropic):
+    def __init__(self, bin_dir, say, anthropic, github):
+        self.cancelled = []
         self.queue, self.sent, self.next = [], [], 501
         now, day = datetime.datetime.now(datetime.timezone.utc), datetime.timedelta(days=1)
         pem = Path(certifi.where()).read_bytes()
@@ -28,19 +34,22 @@ class Telegram:
         old, new = (k.public_numbers().n.to_bytes(256, "big") for k in (root.public_key(), ca.public_key()))
         def cert(subject, key, is_ca): return x509.CertificateBuilder().subject_name(subject).issuer_name(root.subject).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - day).not_valid_after(now + 30 * day).add_extension(x509.BasicConstraints(is_ca, None), True)
         name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "api.telegram.org")])
-        signed = cert(name, leaf, False).add_extension(x509.SubjectAlternativeName([x509.DNSName("api.telegram.org"), x509.DNSName("api.anthropic.com")]), False).sign(ca, hashes.SHA256())
+        signed = cert(name, leaf, False).add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in SITES]), False).sign(ca, hashes.SHA256())
         own = cert(root.subject, ca, True).sign(ca, hashes.SHA256())
         PEM = serialization.Encoding.PEM
         Path("c.pem").write_bytes(signed.public_bytes(PEM)); Path("k.pem").write_bytes(leaf.private_bytes(PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         for n in ("ouro-v2", "sense-telegram"):
-            p = bin_dir / n; b = p.read_bytes(); found = b.count(old); p.unlink(); p.write_bytes(b.replace(old, new)); p.chmod(0o755)
-            subprocess.run(["codesign", "--force", "-s", "-", str(p)], check=True, capture_output=True)
+            p = bin_dir / (n + ".exe" * WINDOWS); b = p.read_bytes(); found = b.count(old); p.unlink(); p.write_bytes(b.replace(old, new)); p.chmod(0o755)
+            if not WINDOWS: subprocess.run(["codesign", "--force", "-s", "-", str(p)], check=True, capture_output=True)
             if not found: raise SystemExit(f"{n}: the certificate isn't in this build, so the pretend phone can't work")
+        if WINDOWS:
+            with open(os.environ["SystemRoot"] + r"\System32\drivers\etc\hosts", "a") as f: f.write("\n127.0.0.1 " + " ".join(SITES) + "\n")
+            subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
         # curl on a Mac reads this file. Ours goes in place of the one it stands in for.
-        kept = [c for c in x509.load_pem_x509_certificates(Path("/etc/ssl/cert.pem").read_bytes()) if c.subject != root.subject]
+        kept = [] if WINDOWS else [c for c in x509.load_pem_x509_certificates(Path("/etc/ssl/cert.pem").read_bytes()) if c.subject != root.subject]
         Path("bundle.pem").write_bytes(b"".join(c.public_bytes(PEM) for c in [own, *kept]))
-        subprocess.run(["sudo", "cp", "bundle.pem", "/etc/ssl/cert.pem"], check=True); subprocess.run(["sudo", "chmod", "644", "/etc/ssl/cert.pem"], check=True)
-        subprocess.run(["sudo", "sh", "-c", "echo '127.0.0.1 api.telegram.org api.anthropic.com' >> /etc/hosts; dscacheutil -flushcache"], check=True)
+        if not WINDOWS: subprocess.run(["sudo", "cp", "bundle.pem", "/etc/ssl/cert.pem"], check=True); subprocess.run(["sudo", "chmod", "644", "/etc/ssl/cert.pem"], check=True)
+        if not WINDOWS: subprocess.run(["sudo", "sh", "-c", f"echo '127.0.0.1 {' '.join(SITES)}' >> /etc/hosts; dscacheutil -flushcache"], check=True)
         me = self
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -59,7 +68,28 @@ class Telegram:
                 try:
                     with urllib.request.urlopen(urllib.request.Request(f"{api}/v1/messages", json.dumps(b).encode(), heads), timeout=600) as r: answer(200, r.headers.get("content-type") or "application/json", iter(lambda: r.read1(65536), b""))
                 except urllib.error.HTTPError as e: say(f"(Anthropic stand-in: HTTP {e.code})"); answer(e.code, "application/json", [e.read()])
+            def github(s, host):
+                raw = s.rfile.read(int(s.headers.get("content-length") or 0)); s.close_connection = True
+                def answer(code, d, kind="application/json"):
+                    s.send_response(code); s.send_header("Content-Type", kind); s.send_header("Connection", "close"); s.end_headers()
+                    for c in d if not isinstance(d, dict) else [json.dumps(d).encode()]: s.wfile.write(c); s.wfile.flush()
+                token = ((s.headers.get("authorization") or "").split() or [""])[-1].removeprefix("exchanged-"); login = github.get(token); path = s.path.split("?")[0]
+                if path == "/credentials/revoke":
+                    gone = [t for t in github if t in raw.decode(errors="ignore")]; me.cancelled += [github.pop(t) for t in gone]
+                    say(f"   (ASKED GITHUB TO CANCEL A TOKEN: {gone and me.cancelled[-len(gone):] or 'one it did not know'})"); return answer(202, {})
+                if not login: return answer(401, {"message": "Bad credentials", "status": "401"})
+                if host == "api.github.com":
+                    if path == "/copilot_internal/v2/token": return answer(200, {"token": "exchanged-" + token, "expires_at": int(time.time()) + 1500, "refresh_in": 1400, "endpoints": {"api": "https://api.githubcopilot.com"}})
+                    if path == "/user": return answer(200, {"login": login, "type": "User"})
+                    return answer(404, {"message": "Not Found", "status": "404"})
+                key, api = anthropic["bearer"](); drop = ("host", "authorization", "content-length", "accept-encoding", "connection")
+                heads = {**{k: v for k, v in s.headers.items() if k.lower() not in drop}, "authorization": f"Bearer {key}"}
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(api + s.path, raw or None, heads, method=s.command), timeout=600) as r: answer(200, iter(lambda: r.read1(65536), b""), r.headers.get("content-type") or "application/json")
+                except urllib.error.HTTPError as e: say(f"(Copilot relay: HTTP {e.code})"); answer(e.code, [e.read()])
             def do_POST(s):
+                host = (s.headers.get("host") or "").split(":")[0]
+                if host in SITES[2:]: return s.github(host)
                 if (s.headers.get("host") or "").startswith("api.anthropic.com"): return s.claude()
                 raw = s.rfile.read(int(s.headers.get("content-length") or 0)); u = urllib.parse.urlparse(s.path); token, _, method = u.path.removeprefix("/bot").partition("/")
                 try: b = json.loads(raw)
@@ -76,13 +106,13 @@ class Telegram:
                     res = {"message_id": 900 + len(me.sent), "date": int(time.time()), "chat": {"id": int(b["chat_id"]), "type": "private"}, "text": b.get("text")}
                 d = json.dumps({"ok": True, "result": res} if code == 200 else {"ok": False, "error_code": 401, "description": "Unauthorized"}).encode()
                 s.send_response(code); s.send_header("Content-Type", "application/json"); s.send_header("Content-Length", str(len(d))); s.end_headers(); s.wfile.write(d)
-            do_GET = do_POST
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 8443), Handler); tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain("c.pem", "k.pem")
+            do_GET = do_PUT = do_PATCH = do_DELETE = do_POST
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 443 if WINDOWS else 8443), Handler); tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain("c.pem", "k.pem")
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False); threading.Thread(target=server.serve_forever, daemon=True).start()
         server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)")
-        self.forward = subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
-        say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))
+        self.forward = None if WINDOWS else subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
+        if not WINDOWS: say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))
     def write(self, name, text):
         i, self.next = self.next, self.next + 1; who = {"id": self.person_id, "first_name": name}
         self.queue.append({"update_id": i, "message": {"message_id": i, "date": int(time.time()), "chat": {**who, "type": "private"}, "from": {**who, "is_bot": False}, "text": text}})
-    def stop(self): self.forward.terminate()
+    def stop(self): self.forward and self.forward.terminate()

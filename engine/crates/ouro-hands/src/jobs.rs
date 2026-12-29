@@ -194,13 +194,14 @@ impl JobManager {
     ) -> Result<String, JobError> {
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
+        ouro_core::private_files::create_dir(&self.dir).map_err(|e| JobError::Io(e.to_string()))?;
         let log = job_dir.join("out.log");
         let exit = exit_file(&self.dir, &id);
         let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
         std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
         let mut spec = spec.clone();
         for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {
-            std::fs::File::create(file).map_err(|e| JobError::Io(e.to_string()))?;
+            ouro_core::private_files::create_file(file).map_err(|e| JobError::Io(e.to_string()))?;
             if writes {
                 spec = spec.writes(file);
             }

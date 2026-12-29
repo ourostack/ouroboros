@@ -1,6 +1,6 @@
 //! The DIDs an agent signed with before it changed its key, which its friend record keeps.
 
-use serde_json::Value;
+use ouro_core::friend_files::read_friends;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -13,13 +13,8 @@ pub const RETIRED_DIDS: &str = "retiredDids";
 fn changes(friends: &Path) -> (BTreeMap<String, String>, Vec<String>) {
     let mut next = BTreeMap::new();
     let mut held = Vec::new();
-    for entry in std::fs::read_dir(friends).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let record: Value = serde_json::from_str(&text).unwrap_or_default();
+    for (_, record) in read_friends(friends) {
+        let record = record.unwrap_or_default();
         let ids = record["externalIds"].as_array().into_iter().flatten();
         held.extend(ids.filter_map(|id| id["externalId"].as_str().map(str::to_owned)));
         let retired = record[RETIRED_DIDS].as_object().into_iter().flatten();

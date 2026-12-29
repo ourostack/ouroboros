@@ -539,25 +539,45 @@ public struct OuroObligation: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// The page Ouro keeps of what it cares about, its `cares.md` (`cares_page` in `GET /v1/obligations`).
+public struct OuroCaresPage: Equatable, Sendable {
+    /// What Ouro wrote, in Markdown; `nil` when Ouro didn't send it.
+    public let text: String?
+    /// Why Ouro couldn't read its own page.
+    public let error: String?
+
+    public init(text: String? = nil, error: String? = nil) {
+        self.text = text
+        self.error = error
+    }
+
+    /// What to say instead of the page when there's nothing to read.
+    public var note: String? {
+        if let error { return "Ouro couldn't read this page: \(error)" }
+        guard let text else { return "This version of Ouro doesn't share this page. Update Ouro to read it here." }
+        return text.isEmpty ? "Ouro hasn't written anything here yet." : nil
+    }
+}
+
 public struct OuroContinuitySnapshot: Equatable, Sendable {
     public let obligations: [OuroObligation]
     public let habits: [OuroContinuityItem]
     public let scheduledTasks: [OuroContinuityItem]
     public let episodes: [OuroContinuityItem]
-    public let cares: [OuroContinuityItem]
+    public let caresPage: OuroCaresPage
 
     public init(
         obligations: [OuroObligation] = [],
         habits: [OuroContinuityItem] = [],
         scheduledTasks: [OuroContinuityItem] = [],
         episodes: [OuroContinuityItem] = [],
-        cares: [OuroContinuityItem] = []
+        caresPage: OuroCaresPage = OuroCaresPage()
     ) {
         self.obligations = obligations
         self.habits = habits
         self.scheduledTasks = scheduledTasks
         self.episodes = episodes
-        self.cares = cares
+        self.caresPage = caresPage
     }
 }
 
@@ -1148,13 +1168,16 @@ public struct OuroDaemonClient: Sendable {
             let habits = Self.parseContinuityList(obj["habits"], kind: "habit")
             let scheduled = Self.parseContinuityList(obj["scheduled_tasks"] ?? obj["scheduledTasks"], kind: "scheduled_task")
             let episodes = Self.parseContinuityList(obj["episodes"], kind: "episode")
-            let cares = Self.parseContinuityList(obj["cares"], kind: "care")
+            var caresPage = OuroCaresPage()
+            if case .object(let page)? = obj["cares_page"] {
+                caresPage = OuroCaresPage(text: Self.string(page, "text"), error: Self.string(page, "error"))
+            }
             return OuroContinuitySnapshot(
                 obligations: obligations,
                 habits: habits,
                 scheduledTasks: scheduled,
                 episodes: episodes,
-                cares: cares
+                caresPage: caresPage
             )
         }
         if case .array(let array) = raw {

@@ -2634,11 +2634,20 @@ mod tests {
         const COUNT: u16 = 10_000;
         // Test runs side by side start apart.
         let start = (std::process::id() % u32::from(COUNT)) as u16;
-        (0..COUNT)
+        let at = (0..COUNT)
             .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed) % COUNT) % COUNT)
             .map(|port| format!("127.0.0.1:{port}"))
             .find(|at| !answers(at.parse().unwrap()) && std::net::TcpListener::bind(at).is_ok())
-            .unwrap()
+            .unwrap();
+        // A process another test is starting holds a copy of the listener just tried until it runs
+        // its program, and the port answers until then.
+        // 10 s: Claude 2026-12-28, far longer than starting a program takes; guess.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while answers(at.parse().unwrap()) {
+            assert!(Instant::now() < deadline, "{at} still answers");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        at
     }
 
     #[test]

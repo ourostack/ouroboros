@@ -9,6 +9,16 @@ pub(crate) enum McpEdit<'a> {
     Package(&'a str),
 }
 
+/// A held file lock, released when dropped. Closing the file isn't enough: a process being started
+/// meanwhile has a copy of it, and would keep the lock until it runs its program.
+struct Held<'a>(&'a std::fs::File);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Change only the choice or the package token, preserving the rest of the launch verbatim.
 pub(crate) fn edit_mcp(
     root: &Path,
@@ -55,6 +65,7 @@ pub(crate) fn edit_mcp(
         .map_err(|e| format!("cannot open the MCP update lock: {e}"))?;
     lock.try_lock()
         .map_err(|e| format!("cannot lock MCP updates: {e}"))?;
+    let _held = Held(&lock);
     let read =
         || std::fs::read_to_string(&path).map_err(|e| format!("cannot read agent.json: {e}"));
     let save = |before: &str, after: &str| -> Result<(), String> {

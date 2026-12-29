@@ -2,7 +2,7 @@
 //! bridges the call to a fake OpenAI Realtime server, and the host (MockHost) hears the caller
 //! and speaks through the model. Hang-up and transfer reach a fake Twilio REST API.
 
-use crate::support::{recv_response, voiced_frames, wait_until};
+use crate::support::{RefusingAddress, recv_response, voiced_frames, wait_until};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::polled::PolledStream;
@@ -718,12 +718,9 @@ fn credentials_are_checked_against_twilio_and_openai_before_the_sense_takes_call
     assert!(why.starts_with("Twilio rejected"), "{why}");
     assert!(why.contains("auth token (HTTP 401)"), "{why}");
 
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = RefusingAddress::hold();
     let mut offline = bridge_config(addr);
-    offline.twilio_api_base = format!("http://{closed}");
+    offline.twilio_api_base = format!("http://{}", closed.addr());
     assert!(matches!(
         verify_credentials(&offline),
         Err(CredentialProblem::Unreachable(why)) if why.starts_with("could not reach Twilio")
@@ -1776,11 +1773,8 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
 
     // A fresh sense whose model endpoint is down cannot hold a call: the stream closes at
     // `start` and Twilio's fallback tells the caller.
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    cfg.openai_api_base = format!("http://{closed}");
+    let closed = RefusingAddress::hold();
+    cfg.openai_api_base = format!("http://{}", closed.addr());
     let bridge = Arc::new(TwilioRealtimeBridge::new(cfg, Arc::clone(&telemetry) as _));
     let (_host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
     let mut caller = dial_in(sense.local_addr().unwrap(), "CA4");
@@ -1945,12 +1939,9 @@ fn the_bridge_refuses_effects_on_calls_it_does_not_hold_and_reports_twilio_failu
         "Twilio refused the hang-up (HTTP 404): The requested resource was not found"
     );
 
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = RefusingAddress::hold();
     let mut offline = bridge_config(cloud_addr);
-    offline.twilio_api_base = format!("http://{closed}");
+    offline.twilio_api_base = format!("http://{}", closed.addr());
     let offline = TwilioRealtimeBridge::new(offline, Arc::new(NullSink));
     let err = offline
         .transfer_call("CA1", "+15550155", false)

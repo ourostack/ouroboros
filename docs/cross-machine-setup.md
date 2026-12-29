@@ -152,6 +152,10 @@ If `ouro vault status --agent <agent>` says the vault locator is not configured 
 
 When bundle sync is enabled, vault setup and guided connectors that edit `agent.json` run the existing bundle sync path after the change. Watch for the `bundle sync:` line in the command output; if it reports a push failure, the local vault action still succeeded, but the bundle change needs sync repair before another machine can see it.
 
+On v1, `ouro status` shows a pending failure right away. Sync queues one private notice for the agent with the reason and elapsed time, and one when sync recovers, even between daemon checks. A refused SSH key is flagged on the second failed push, including refusals while checking the remote before a first push. Other repeated push failures get 15 minutes to clear. Local commit errors and waiting for first-push approval don't count toward that clock. The first recorded failure time survives restarts.
+
+The first eligible private turn checks for a notice even if the grace period ended between daemon checks. A matching fetch failure doesn't repeat the warning on every turn. Unrelated errors remain visible. Notices don't wake the agent, block rest, message anyone or repair access. The agent decides whether to investigate or ask for help. A direct CLI turn still gets a short status hint without consuming the private notice, even if a stopped daemon left its socket behind.
+
 Then refresh and verify the credentials this machine can use:
 
 ```bash
@@ -261,7 +265,7 @@ The daemon rotates its own `~/.ouro-cli/daemon/logs/ouro-daemon-stdout.log` and 
 
 `ouro doctor` has a Memory section on Linux: it reports `MemAvailable` from `/proc/meminfo` and warns below the installed SysV service's `--min-mem-available-mb` floor, or 250 MB when no floor is set.
 
-`ouro` commands keep Node's compile cache in `~/.ouro-cli/cache/node-compile` (not the OS temp directory, which is RAM-backed on small devices), so a command does not recompile the harness on every run. Node never removes old entries, so each Ouro update clears it and the next command rebuilds it. Set `NODE_COMPILE_CACHE` to put it elsewhere or `NODE_DISABLE_COMPILE_CACHE=1` to turn it off. The daemon and agent processes don't use it: they start once, and a code cache would cost them more resident memory than it saves.
+`ouro` commands keep Node's compile cache in `~/.ouro-cli/cache/node-compile` (not the OS temp directory, which is RAM-backed on small devices), so a command does not recompile the harness on every run. Node never removes old entries, so each Ouro update clears it and the next command rebuilds it. Set `NODE_COMPILE_CACHE` to put it elsewhere (an update clears what Node cached there too, and nothing else in that folder) or `NODE_DISABLE_COMPILE_CACHE=1` to turn it off. The daemon and agent processes don't use it: they start once, and a code cache would cost them more resident memory than it saves.
 
 Unattended updates are off on Linux until you turn them on for the machine. On a 1 GB device that also runs other work, for example: `ouro self-update enable --min-mem-available-mb 250 --reserve-mb 128 --keep-versions 2`. The update then installs lean, at the lowest CPU and I/O priority, and only when memory and disk allow. Linux runs the installed `ouro up` entry directly, without a second launcher. Before the smoke test and again before switching a running daemon, the updater waits up to three minutes in total for the floor plus 80 MiB, using the smaller of host memory and what a cgroup limit leaves, not counting file cache the kernel can drop. If that won't fit, it leaves the daemon alone and tries again next pass.
 

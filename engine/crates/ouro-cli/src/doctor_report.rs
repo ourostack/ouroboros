@@ -7,6 +7,7 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
+use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
@@ -2707,6 +2708,18 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    // `state/` comes first when it is open, since it is the way to the rest.
+    let mut open = diagnostics
+        .iter()
+        .filter(|d| d["code"] == STATE_PERMISSIONS_LOOSE);
+    if let Some(first) = open.next() {
+        let mut line = Line::red("privacy", first);
+        if let (Some(fix), more @ 1..) = (&mut line.fix, open.count()) {
+            fix.push_str(&format!(" {more} more open: `--json` names each."));
+        }
+        out.push(line);
+    }
+
     let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
@@ -2715,6 +2728,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && !code.starts_with("imessage_")
             && !RUNTIME_CODES.contains(&code.as_str())
             && code != "outbound_send_unresolved"
+            && code != STATE_PERMISSIONS_LOOSE
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
             && !cannot_run(d)

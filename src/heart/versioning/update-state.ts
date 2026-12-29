@@ -15,10 +15,15 @@ export type SelfUpdateOutcome =
   | "pinned"
   | "unreachable"
   | "install-failed"
+  | "check-timed-out"
   | "rejected"
   | "rolled-back"
   /** The release isn't served yet or memory stayed too low for a restart. The next pass tries again. */
   | "deferred"
+
+export const SELF_UPDATE_FAILURE_OUTCOMES: ReadonlySet<SelfUpdateOutcome | "busy"> = new Set<SelfUpdateOutcome>([
+  "unreachable", "install-failed", "check-timed-out", "rejected", "rolled-back",
+])
 
 export interface SelfUpdateState {
   schemaVersion: 1
@@ -37,7 +42,7 @@ export interface SelfUpdateState {
   noticeWoken?: boolean
   wakeFailures?: number
   noticeError?: string
-  /** Versions that failed their smoke test or health check; never retried. */
+  /** Versions that failed validation, a completed smoke test or a health check; never retried. */
   failedVersions: string[]
   consecutiveFailures: number
 }
@@ -151,6 +156,7 @@ export function formatUpdateStatusLine(
       break
     default:
       line = `Updates: needs attention: ${state.outcome} ${age} on ${version}${state.latestVersion ? ` (latest ${state.latestVersion})` : ""}: ${state.detail ?? "no detail"}`
+      if (state.outcome === "check-timed-out") line += `; retry: \`${retryUpdate(state)}\``
   }
   if (state.noticeError) line += state.notifiedAgent
     ? `; note queued for ${state.notifiedAgent}, wake failed: ${state.noticeError}; retrying the wake next pass`

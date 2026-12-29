@@ -1254,14 +1254,14 @@ pub(crate) fn write_session_history_raw(
         .ok_or("missing session directory")?;
     let _writer = ouro_arc::history_writer(state).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        ouro_core::private_files::create_dir(dir).map_err(|e| e.to_string())?;
     }
     #[cfg(test)]
     if take_test_fail_next_history_write() {
         return Err("simulated session history write failure".to_string());
     }
     let tmp = unique_temp_path(path);
-    if let Err(e) = std::fs::write(&tmp, text) {
+    if let Err(e) = ouro_core::private_files::write(&tmp, text) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
@@ -1411,10 +1411,10 @@ fn store_session_media(
     let path = session_media_path(bundle_root, &digest);
     if !path.is_file() {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot store: {e}"))?;
+            ouro_core::private_files::create_dir(dir).map_err(|e| format!("cannot store: {e}"))?;
         }
         let tmp = path.with_extension(format!("tmp-{}", random_hex(&OsRng, 4)));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot store: {e}"))?;
+        ouro_core::private_files::write(&tmp, &bytes).map_err(|e| format!("cannot store: {e}"))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("cannot store: {e}"))?;
     }
     Ok((format!("{SESSION_MEDIA_SCHEME}{digest}"), mime.to_string()))
@@ -3467,6 +3467,19 @@ impl Daemon {
                 "wait if it is downloading; otherwise fix what it names",
             )
         }));
+        // Doctor's own finding, and never the bundle's: an error there stops every turn.
+        let friends = ouro_core::friend_files::read_friends(&self.bundle().root().join("friends"));
+        diagnostics.extend(friends.iter().filter_map(|(path, record)| {
+            let why = record.as_ref().err()?;
+            let file = path.file_name()?.to_string_lossy();
+            Some(Diagnostic::new(
+                Severity::Error,
+                "friend_file_unusable",
+                format!("the agent can't tell who friends/{file} is, so that person counts as a stranger: {why}"),
+                RepairActor::AgentRunnable,
+                format!("read friends/{file} and its git history, and write it back as one whole record; where the copies disagree, keep the lower access and leave the key out"),
+            ))
+        }));
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
@@ -4203,6 +4216,21 @@ impl Daemon {
             .collect();
         let total = outward.len() + inner.len();
         Ok(json!({"outward": outward, "inner": inner, "total": total}))
+    }
+
+    /// What the agent cares about, as it wrote it in `cares.md`, for the companions: `{"text"}`
+    /// without the settings at the top (empty when it has written nothing), or `{"error"}` when
+    /// the page is there but can't be read.
+    pub(crate) fn cares_page(&self) -> Value {
+        match std::fs::read_to_string(self.bundle().root().join("cares.md")) {
+            Ok(page) => {
+                let text =
+                    ouro_mind::bundle::split_frontmatter(&page).map_or(page, |(_, body)| body);
+                json!({"text": self.redactor.redact(text.trim())})
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"text": ""}),
+            Err(e) => json!({"error": e.to_string()}),
+        }
     }
 
     pub fn approvals_snapshot(&self) -> Result<Value> {
@@ -5810,6 +5838,9 @@ impl Daemon {
             "source per message".into()
         };
         lines.push(format!("trust: {} ({source})", format_trust(req.trust)));
+        if req.trust == Trust::Family && req.lane == LaneName::Outward {
+            lines.push("When asked to check a charge, purchase or account, first call `shared_login` with no arguments, even if you can't see transactions. Check before answering or asking for access. Keep the list private: don't name or describe any items unless asked which ones are shared. Say what you could verify and what's missing. A login isn't proof of a charge.".into());
+        }
         lines.join("\n")
     }
 
@@ -5964,12 +5995,36 @@ impl Daemon {
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
     fn social_picture(&self, req: &TurnRequest) -> Option<String> {
         let room = friends_living::room_of(req)?;
+        self.tell_roster(req, &room);
         let args = json!({ "room": room, "self": self.bundle().agent.name });
         let result = self
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
         friends_living::picture(&result)
+    }
+
+    /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
+    /// haven't spoken. A friends from before 0.1.0-alpha.68 has no way to hear it without raising
+    /// strangers' trust, so it isn't told.
+    fn tell_roster(&self, req: &TurnRequest, room: &str) {
+        use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+        let friends = BundleFriends::new(self.bundle().root()).records();
+        let Some(args) = friends_living::roster(req, room, &friends) else {
+            return;
+        };
+        let replaces = self.mcp_tools.listed_tools().iter().any(|tool| {
+            tool.server == friends_living::FRIENDS_SERVER
+                && tool.name == "upsert_group"
+                && tool.input_schema["properties"]
+                    .get("replaceMembers")
+                    .is_some()
+        });
+        if replaces {
+            let _ = self
+                .mcp_tools
+                .call(friends_living::FRIENDS_SERVER, "upsert_group", args);
+        }
     }
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.

@@ -395,7 +395,7 @@ fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_to
     card("done");
     assert_eq!(
         h.ok("track_promise", link(id))["next"],
-        "card site/launch done, updated 2026-12-10: tell them, then `close` it"
+        "card site/launch done, updated 2026-12-10: tell them if you haven't, then `close` it"
     );
     assert_eq!(stored(id)["status"], "pending");
     h.ok(
@@ -413,6 +413,45 @@ fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_to
         .call("track_promise", open(json!("site/launch")))
         .unwrap_err();
     assert!(late.contains("before this promise was made"), "{late}");
+}
+
+#[test]
+fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let reminder = |status: &str| {
+        let task = json!({"id": "task-noon", "title": "Noon", "prompt": "Text Jordan",
+            "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
+            "last_run_ms": 1_000, "next_run_ms": null});
+        let kind = "scheduled_tasks";
+        match h.store.get_record(kind, "task-noon").unwrap() {
+            Some(old) => h.store.cas_update(kind, "task-noon", old.generation, &task),
+            None => h.store.put_record(kind, "task-noon", &task),
+        }
+        .unwrap();
+    };
+    reminder("active");
+    let id = h.promise("Jordan", "Text Jordan the flight options", None);
+    let link = json!({"action": "link", "id": id, "kept_by": "task-noon"});
+    let linked = h.ok("track_promise", link.clone());
+    assert_eq!(linked["kept_by"], "task-noon");
+    assert_eq!(linked["next"], Value::Null);
+
+    reminder("completed");
+    let next = h.ok("track_promise", link)["next"].clone();
+    assert!(
+        next.as_str()
+            .unwrap()
+            .ends_with("tell them if you haven't, then `close` it"),
+        "{next}"
+    );
+    let id = id
+        .trim_start_matches("[obligation:")
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let stored = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+    assert_eq!(stored.body["status"], "pending");
 }
 
 #[test]

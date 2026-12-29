@@ -1,7 +1,7 @@
 import { emitNervesEvent } from "../../nerves/runtime"
 import { cliVersionAtLeast, compareCliVersions } from "./ouro-version-manager"
 import { isTarballNotServedYet, ReleaseInstallError, type ReleaseLookup, type ReleaseSourceName } from "./release-sources"
-import { retryUpdate, updateOverdue, type SelfUpdateOutcome, type SelfUpdateState } from "./update-state"
+import { retryUpdate, SELF_UPDATE_FAILURE_OUTCOMES, updateOverdue, type SelfUpdateOutcome, type SelfUpdateState } from "./update-state"
 import type { VersionIntent } from "./version-intent"
 
 export { isTarballNotServedYet }
@@ -19,7 +19,8 @@ export { isTarballNotServedYet }
  *     but a running daemon still reports an older version (a pass was killed
  *     between activation and restart), restart it on CurrentVersion.
  *  3. Unless the disk is too full for another version, install it, validate the
- *     payload and run its `--version` smoke test.
+ *     payload and run its `--version` smoke test. If the check times out,
+ *     the next pass checks the installed copy again.
  *  4. Activate it. If the daemon was running, restart it on the new version
  *     and check that it answers; otherwise leave the daemon stopped.
  *  5. On a failed check, reactivate the previous version, pin it with reason
@@ -39,6 +40,8 @@ export function pinHoldsUntil(intent: VersionIntent | null, now: number): number
   return now < expiresAt ? expiresAt : null
 }
 
+type SmokeTestResult = { ok: true } | { ok: false; detail?: string; timedOutAfterMs?: number }
+
 export interface SelfUpdateDeps {
   now: () => number
   getCurrentVersion: () => string | null
@@ -55,7 +58,7 @@ export interface SelfUpdateDeps {
   /** Calls `beforeNpm`, which throws when there is no room, only when it has to start npm. */
   install: (version: string, lookup: ReleaseLookup, beforeNpm: () => void) => Promise<ReleaseSourceName>
   validate: (version: string) => { ok: boolean; message?: string }
-  smokeTest: (version: string) => Promise<{ ok: boolean; detail?: string }>
+  smokeTest: (version: string) => Promise<SmokeTestResult>
   activate: (version: string) => void
   pruneAfterUpdate?: (preserve: string[]) => void
   /** A busy daemon may still be using the previous release when it can't report its version. */
@@ -130,10 +133,8 @@ function installNotServedYet(error: unknown, text: string, version: string): boo
   return isTarballNotServedYet(text, version)
 }
 
-const FAILURE_OUTCOMES: SelfUpdateOutcome[] = ["unreachable", "install-failed", "rejected", "rolled-back"]
-
 async function trackWait(deps: SelfUpdateDeps, previous: SelfUpdateState | null, state: SelfUpdateState, summary: string, now: number): Promise<void> {
-  const waiting = state.outcome === "deferred" || state.outcome === "install-failed"
+  const waiting = state.outcome === "deferred" || state.outcome === "install-failed" || state.outcome === "check-timed-out"
   if (!waiting && !(state.outcome === "unreachable" && previous?.deferredSince)) return
 
   // A different download or a transient lookup failure isn't progress. Older records only
@@ -151,7 +152,7 @@ async function trackWait(deps: SelfUpdateDeps, previous: SelfUpdateState | null,
   try {
     const running = await deps.runningDaemonVersion()
     // Don't forward npm output or URLs from an installer into an agent's private turn.
-    const reason = state.outcome === "deferred"
+    const reason = state.outcome === "deferred" || state.outcome === "check-timed-out"
       ? (state.waitingInstalled ? state.detail : "release not served yet")
       : (summary.startsWith("not enough free") ? summary : "installation failed; see `ouro status`")
     state.notifiedAgent = deps.notifyDeferred(
@@ -224,21 +225,25 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
 
   const finish = async (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): Promise<SelfUpdateResult> => {
     const { summary, ...rest } = fields
+    const failed = SELF_UPDATE_FAILURE_OUTCOMES.has(outcome)
     const state: SelfUpdateState = {
       schemaVersion: 1,
       lastRunAt: new Date(now).toISOString(),
       outcome,
       currentVersion: deps.getCurrentVersion(),
       failedVersions,
-      consecutiveFailures: FAILURE_OUTCOMES.includes(outcome) ? (previous?.consecutiveFailures ?? 0) + 1 : 0,
+      consecutiveFailures: failed ? (previous?.consecutiveFailures ?? 0) + 1 : 0,
       ...rest,
       detail: rest.detail ?? summary,
+    }
+    if (state.waitingInstalled && state.latestVersion && state.latestVersion !== currentVersion) {
+      deps.pruneWaiting?.(state.latestVersion, preserve)
     }
     await trackWait(deps, previous, state, summary, now)
     deps.writeState(state)
     if (outcome === "updated") deps.pruneAfterUpdate?.(preserve)
     emitNervesEvent({
-      level: FAILURE_OUTCOMES.includes(outcome) || state.noticeError ? "warn" : "info",
+      level: failed || state.noticeError ? "warn" : "info",
       component: "daemon",
       event: "daemon.self_update_result",
       message: summary,
@@ -323,7 +328,6 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const waitForRoom = async (target: string, source?: ReleaseSourceName): Promise<SelfUpdateResult | null> => {
     const low = await memoryShortfall()
     if (!low) return null
-    if (target !== currentVersion) deps.pruneWaiting?.(target, preserve)
     // A person's pin holds the hourly passes, so only they can try this again.
     const held = deps.readIntent()
     const pinned = held?.mode === "pinned" && held.reason !== "auto-rollback"
@@ -489,8 +493,20 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
     if (wait) return wait
   }
   const validation = deps.validate(latest)
-  const smoke = validation.ok ? await deps.smokeTest(latest) : { ok: false, detail: validation.message }
+  const smoke: SmokeTestResult = validation.ok ? await deps.smokeTest(latest) : { ok: false, detail: validation.message }
   if (!smoke.ok) {
+    if (smoke.timedOutAfterMs !== undefined) {
+      const stayed = currentVersion ? `staying on ${currentVersion}` : "no version was activated"
+      const detail = `${latest} is installed, but its --version check timed out after ${smoke.timedOutAfterMs / 1000} s; ${stayed}`
+      const retry = installedVersion ? `run \`ouro update ${latest}\` again` : "checking again next pass"
+      return finish("check-timed-out", {
+        summary: `${detail}; ${retry}`,
+        detail,
+        waitingInstalled: true,
+        latestVersion: latest,
+        source: installSource,
+      })
+    }
     failedVersions.push(latest)
     return finish("rejected", {
       summary: `${latest} failed its pre-activation check: ${smoke.detail ?? "no detail"}; staying on ${currentVersion}`,

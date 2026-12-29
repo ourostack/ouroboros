@@ -547,7 +547,9 @@ public sealed class ClientAndStateTests
         Assert.Equal(3, viewModel.HabitsCount);
         Assert.Equal(2, viewModel.ScheduledTasksCount);
         Assert.Equal(5, viewModel.EpisodesCount);
-        Assert.Equal(2, viewModel.CaresCount);
+        // Old care records are closed; what Ouro cares about is its page, which this Ouro doesn't send.
+        Assert.Equal(12, viewModel.ContinuityTotalCount);
+        Assert.Equal(new OuroCaresPage(), viewModel.CaresPage);
         Assert.Empty(viewModel.Habits);
         // Ouro doesn't report its model, and this view model has no bundle to read it from.
         Assert.Null(viewModel.EffectiveLanes);
@@ -556,6 +558,21 @@ public sealed class ClientAndStateTests
         Assert.NotNull(viewModel.LastRefreshedAt);
         // No findings and no iMessage sense, so no doctor run; and no route the daemon doesn't have.
         Assert.DoesNotContain(ouro.Requests, request => request.Path is "/v1/actions/doctor" or "/v1/bundle");
+    }
+
+    [Theory]
+    [InlineData("""{"text":"# Bikes\n\n- The blue one"}""", "# Bikes\n\n- The blue one", null)]
+    [InlineData("""{"text":""}""", "", "Ouro hasn't written anything here yet.")]
+    [InlineData("""{"error":"permission denied"}""", null, "Ouro couldn't read this page: permission denied")]
+    [InlineData("null", null, "This version of Ouro doesn't share this page. Update Ouro to read it here.")]
+    public async Task Cares_page_shows_what_Ouro_wrote_or_says_why_not(string page, string? text, string? note)
+    {
+        var ouro = new FakeOuro(new() { ["/v1/obligations"] = $$"""{"outward":[],"inner":[],"total":0,"cares_page":{{page}}}""" });
+
+        var cares = (await CreateClient(ouro).GetContinuityAsync()).CaresPage;
+
+        Assert.Equal(text, cares.Text);
+        Assert.Equal(note, cares.Note);
     }
 
     [Fact]

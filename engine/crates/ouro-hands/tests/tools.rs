@@ -147,6 +147,156 @@ fn fs_tools_refuse_paths_outside_the_workspace() {
     }
 }
 
+/// A folder of the workspace takes turns with a link to a folder elsewhere while the tools run.
+#[cfg(unix)]
+#[test]
+fn file_tools_stay_in_the_workspace_while_its_folders_change() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    let (open, other) = (base.join("open"), base.join("other"));
+    let dir = open.join("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let gif = |tail: &str| [b"GIF89a".as_slice(), tail.as_bytes()].concat();
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    std::fs::write(dir.join("a.gif"), gif("mine")).unwrap();
+    std::fs::write(other.join("a.txt"), "not yours\n").unwrap();
+    std::fs::write(other.join("a.gif"), gif("not yours")).unwrap();
+    std::fs::write(other.join("theirs.txt"), "not yours\n").unwrap();
+    let before = std::fs::read_dir(&other).unwrap().count();
+
+    let files = FsTools::new(open.as_path());
+    let patches = PatchTools::new(open.as_path());
+    let images = VisionTools::new(open.as_path());
+    let patch = |body: &str| json!({"patch": format!("*** Begin Patch\n{body}\n*** End Patch")});
+    let calls: Vec<(&dyn ToolExecutor, &str, Value)> = vec![
+        (&files, "read_file", json!({"path": "dir/a.txt"})),
+        (
+            &files,
+            "grep",
+            json!({"pattern": "yours|mine", "path": "."}),
+        ),
+        (
+            &files,
+            "grep",
+            json!({"pattern": "yours|mine", "path": "dir/a.txt"}),
+        ),
+        (&files, "glob", json!({"pattern": "**/*"})),
+        (
+            &files,
+            "write_file",
+            json!({"path": "dir/a.txt", "content": "mine\n"}),
+        ),
+        (
+            &files,
+            "write_file",
+            json!({"path": "dir/new/b.txt", "content": "x"}),
+        ),
+        (
+            &files,
+            "append_file",
+            json!({"path": "dir/a.txt", "content": "mine\n"}),
+        ),
+        (
+            &files,
+            "edit_file",
+            json!({"path": "dir/a.txt", "old": "yours", "new": "changed"}),
+        ),
+        (
+            &patches,
+            "apply_patch",
+            patch("*** Add File: dir/c.txt\n+x"),
+        ),
+        (
+            &patches,
+            "apply_patch",
+            patch("*** Delete File: dir/theirs.txt"),
+        ),
+        (&images, "view_image", json!({"path": "dir/a.gif"})),
+    ];
+    let own = ToolContext {
+        trust: Trust::Own,
+        ..ctx()
+    };
+    let make = |name: &str, input: &Value| ToolCall {
+        id: "c1".into(),
+        name: name.into(),
+        input: input.clone(),
+    };
+    // While nothing changes, every call reaches the files. Two look for what only the other folder has.
+    for (tool, name, input) in &calls {
+        let said = tool.execute(&make(name, input), &own);
+        let (fails, says) = match *name {
+            "edit_file" => (true, "was not found in"),
+            "apply_patch" if input.to_string().contains("Delete File") => (true, "does not exist"),
+            "read_file" | "grep" => (false, "mine"),
+            "glob" => (false, "dir/a.txt"),
+            _ => (false, ""),
+        };
+        let as_expected = said.is_error == fails && said.content.contains(says);
+        assert!(as_expected, "{name} {input}: {}", said.content);
+    }
+    std::fs::remove_file(dir.join("c.txt")).unwrap();
+    std::fs::remove_dir_all(dir.join("new")).unwrap();
+
+    let done = AtomicBool::new(false);
+    let mut wrong: Vec<String> = Vec::new();
+    // Stops the other thread even when this one fails.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+    std::thread::scope(|threads| {
+        let _stop = Stop(&done);
+        threads.spawn(|| {
+            let aside = open.join("aside");
+            while !done.load(Relaxed) {
+                // On a Mac, a tool that looked `dir` up as it moved has it by this name, and can make it again.
+                while std::fs::rename(&dir, &aside).is_err() {
+                    assert!(dir.is_dir());
+                    let _ = std::fs::remove_dir_all(&aside);
+                }
+                let _ = std::os::unix::fs::symlink(&other, &dir);
+                std::thread::yield_now();
+                // The link, or a folder a tool made while there was nothing here.
+                while std::fs::rename(&aside, &dir).is_err() {
+                    let _ = std::fs::remove_file(&dir);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                // So that adding it is a new file each time.
+                let _ = std::fs::remove_file(dir.join("c.txt"));
+                std::thread::yield_now();
+            }
+        });
+        for (tool, name, input) in calls {
+            let call = make(name, &input);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
+            while std::time::Instant::now() < until {
+                let said = tool.execute(&call, &own);
+                let image = said
+                    .media
+                    .iter()
+                    .any(|m| format!("{m:?}").contains("R0lGODlhbm90"));
+                let intact = std::fs::read(other.join("a.txt")).is_ok_and(|t| t == b"not yours\n")
+                    && std::fs::read_dir(&other).unwrap().count() == before;
+                let listed = said.content.contains("theirs.txt") && name == "glob";
+                if image || !intact || listed || said.content.contains("not yours") {
+                    wrong.push(format!("{} {}: {}", name, call.input, said.content));
+                    let _ = std::fs::remove_dir_all(other.join("new"));
+                    let _ = std::fs::remove_file(other.join("c.txt"));
+                    std::fs::write(other.join("a.txt"), "not yours\n").unwrap();
+                    std::fs::write(other.join("theirs.txt"), "not yours\n").unwrap();
+                    break;
+                }
+            }
+        }
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
 fn manager(dir: &Path, sandbox: Arc<Sandbox>) -> Arc<JobManager> {
     let store = Arc::new(ArcStore::open(&dir.join("state/ouro.db")).unwrap());
     Arc::new(JobManager::new(store, sandbox, dir.join("jobs")))

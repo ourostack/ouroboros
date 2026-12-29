@@ -49,11 +49,23 @@ jobs:
     outputs:
       engine: ${{ steps.detect.outputs.engine }}
     steps:
-      - name: Checkout git metadata
+      # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
+      - name: Checkout
+        id: checkout
+        timeout-minutes: 1
+        continue-on-error: true
         if: github.event_name != 'workflow_dispatch'
         uses: actions/checkout@v6
         with:
           # The path diff needs trees and parents only. Selecting a file adds a lazy blob fetch.
+          sparse-checkout: '!/*'
+          sparse-checkout-cone-mode: false
+          fetch-depth: 2
+      - name: Checkout again after a hang
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 1
+        uses: actions/checkout@v6
+        with:
           sparse-checkout: '!/*'
           sparse-checkout-cone-mode: false
           fetch-depth: 2
@@ -153,7 +165,16 @@ jobs:
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@v6
+      - &checkout-again
+        name: Checkout again after a hang
+        if: steps.checkout.outcome == 'failure'
+        timeout-minutes: 2
         uses: actions/checkout@v6
 
       - name: Install pinned toolchain
@@ -209,8 +230,8 @@ jobs:
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - *checkout
+      - *checkout-again
 
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install

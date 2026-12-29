@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
+import { runOuroCli } from "../../../heart/daemon/daemon-cli"
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
 import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
 import { sendDaemonCommand } from "../../../heart/daemon/socket-client"
@@ -19,6 +20,10 @@ vi.mock("../../../heart/daemon/socket-client", async importOriginal => ({
 }))
 
 const NOW = Date.parse("2026-10-11T12:00:00.000Z")
+
+type CommandDone = (error: Error | null, stdout: string, stderr: string) => void
+const runCommand = vi.hoisted(() => vi.fn<(file: string, args: string[], options: { timeout: number }, done: CommandDone) => void>())
+vi.mock("child_process", async (original) => ({ ...await original<typeof import("child_process")>(), execFile: runCommand }))
 
 function lookup(latest: string | null, extra: Partial<ReleaseLookup> = {}): ReleaseLookup {
   return {
@@ -55,7 +60,7 @@ function machine(options: {
     lookupLatest: vi.fn(async () => lookup(options.latest === undefined ? "0.1.0-alpha.896" : options.latest)),
     install: vi.fn(async () => "github" as const),
     validate: vi.fn(() => ({ ok: true })),
-    smokeTest: vi.fn(async () => ({ ok: true })),
+    smokeTest: vi.fn(async () => ({ ok: true as const })),
     activate: vi.fn((version: string) => { current = version }),
     isDaemonRunning: vi.fn(async () => options.daemonRunning ?? Boolean(options.daemonVersion)),
     runningDaemonVersion: vi.fn(async () => options.daemonVersion ?? null),
@@ -434,6 +439,16 @@ describe("runSelfUpdate", () => {
       const result = await runSelfUpdate(m.deps)
       expect(result.outcome).toBe("deferred")
       expect(fs.readdirSync(versions).sort()).toEqual([live, recorded, linked, waiting])
+
+      m.deps.memory = () => null
+      vi.mocked(m.deps.smokeTest).mockResolvedValue({ ok: false, timedOutAfterMs: 60_000 })
+      for (const next of ["0.1.0-alpha.806", "0.1.0-alpha.807"]) {
+        fs.mkdirSync(path.join(versions, next))
+        vi.mocked(m.deps.lookupLatest).mockResolvedValueOnce(lookup(next))
+        expect((await runSelfUpdate(m.deps)).outcome).toBe("check-timed-out")
+        expect(fs.readdirSync(versions).sort()).toEqual([live, recorded, linked, next])
+      }
+      expect(m.state?.failedVersions).toEqual([])
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true })
     }
@@ -572,6 +587,96 @@ describe("runSelfUpdate", () => {
     expect(m.deps.restartDaemon).toHaveBeenCalledTimes(2)
   })
 
+  it("checks the installed release again next hour when --version ran out of time", async () => {
+    const latest = "0.1.0-alpha.896"
+    const m = machine({ latest, daemonRunning: true })
+    const installed = new Set<string>()
+    m.deps.isInstalled = (version) => installed.has(version)
+    vi.mocked(m.deps.install).mockImplementation(async (version) => { installed.add(version); return "github" as const })
+    m.deps.smokeTest = createDefaultSelfUpdateDeps({ homeDir: "/fake" }).smokeTest
+    runCommand.mockImplementationOnce((_file, _args, { timeout }, done) => {
+      setTimeout(() => done(Object.assign(new Error("Command failed"), { killed: true, code: null, signal: "SIGTERM" }), "", ""), timeout)
+    }).mockImplementationOnce((_file, _args, _options, done) => done(null, latest, ""))
+
+    const output: string[] = []
+    const pass = () => runOuroCli(["self-update", "--unattended"], {
+      socketPath: "/fake/daemon.sock", sendCommand: vi.fn(), startDaemonProcess: vi.fn(),
+      checkSocketAlive: vi.fn(), cleanupStaleSocket: vi.fn(), fallbackPendingMessage: vi.fn(),
+      runSelfUpdate: () => runSelfUpdate(m.deps),
+      writeStdout: (line) => output.push(line),
+    })
+    vi.useFakeTimers({ now: NOW })
+    try {
+      m.deps.now = () => Date.now()
+      const first = pass()
+      await vi.advanceTimersByTimeAsync(60_000)
+      await first
+      expect(output).toEqual([expect.stringMatching(/^self-update: check-timed-out: .*next pass/)])
+      expect(m.state).toMatchObject({ outcome: "check-timed-out", currentVersion: "0.1.0-alpha.805", latestVersion: latest, waitingInstalled: true, failedVersions: [], consecutiveFailures: 1 })
+      expect(m.deps.activate).not.toHaveBeenCalled()
+      expect(m.deps.restartDaemon).not.toHaveBeenCalled()
+      expect(m.intent).toBeNull()
+
+      vi.setSystemTime(NOW + 3_600_000)
+      await pass()
+      expect(output[1]).toMatch(/^self-update: updated: /)
+      expect(m.deps.install).toHaveBeenCalledTimes(1)
+      expect(m.deps.validate).toHaveBeenCalledTimes(2)
+      expect(m.deps.restartDaemon).toHaveBeenCalledWith(latest)
+      expect(m.state).toMatchObject({ outcome: "updated", currentVersion: latest, failedVersions: [], consecutiveFailures: 0 })
+      if (process.env.GITHUB_ACTIONS) process.stdout.write(`${output.join("\n")}\n`)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("does not select a first release when its check times out", async () => {
+    const m = machine({ current: null })
+    vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, timedOutAfterMs: 60_000 })
+    const result = await runSelfUpdate(m.deps)
+    expect(result.summary).toContain("no version was activated")
+    expect(m.current).toBeNull()
+    expect(m.intent).toBeNull()
+  })
+
+  it("preserves an existing wait through a timeout and names the retry for a pinned machine", async () => {
+    const target = "0.1.0-alpha.896"
+    const since = new Date(NOW - 86_400_000).toISOString()
+    const m = machine({
+      intent: { schemaVersion: 1, mode: "pinned", targetVersion: "0.1.0-alpha.805", pinnedAt: new Date(NOW).toISOString() },
+      state: { schemaVersion: 1, lastRunAt: since, outcome: "deferred", currentVersion: "0.1.0-alpha.805", deferredSince: since, failedVersions: [], consecutiveFailures: 0 },
+    })
+    m.deps.isInstalled = () => true
+    m.deps.notifyDeferred = vi.fn(() => "caretaker")
+    vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, timedOutAfterMs: 60_000 })
+    const { summary } = await runSelfUpdate(m.deps, target)
+    expect(summary).toContain(`ouro update ${target}`)
+    expect(summary).not.toContain("next pass")
+    expect(m.intent?.mode).toBe("pinned")
+    expect(m.state).toMatchObject({ deferredSince: since, notifiedAgent: "caretaker", failedVersions: [] })
+    expect(formatUpdateStatusLine(m.state, { now: NOW, macUpdates: null })).toContain(`retry: \`ouro update ${target}\``)
+    expect(m.deps.notifyDeferred).toHaveBeenCalledWith(expect.stringContaining("--version check timed out"), since)
+    expect(m.deps.install).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { killed: false, code: 1 },
+    { killed: true, code: 1 },
+    { killed: false, code: null, signal: "SIGTERM" },
+  ])("does not mistake an exit or an external stop for a deadline (%j)", async (exit) => {
+    const m = machine()
+    m.deps.smokeTest = createDefaultSelfUpdateDeps({ homeDir: "/fake" }).smokeTest
+    runCommand.mockImplementationOnce((_file, _args, _options, done) => {
+      done(Object.assign(new Error("Command failed"), exit), "", "was stopped after 60 s without finishing")
+    })
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("rejected")
+    expect(m.state?.failedVersions).toEqual(["0.1.0-alpha.896"])
+    expect((await runSelfUpdate(m.deps)).summary).toContain("until a newer release")
+    expect(m.deps.install).toHaveBeenCalledTimes(1)
+    expect(m.deps.validate).toHaveBeenCalledTimes(1)
+    expect(m.deps.activate).not.toHaveBeenCalled()
+  })
+
   it("rejects a release that fails its smoke test without activating it", async () => {
     const m = machine()
     vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, detail: "--version printed \"boom\"" })
@@ -582,6 +687,8 @@ describe("runSelfUpdate", () => {
     expect(result.summary).toBe("0.1.0-alpha.896 failed its pre-activation check: --version printed \"boom\"; staying on 0.1.0-alpha.805")
     expect(m.deps.activate).not.toHaveBeenCalled()
     expect(m.state?.failedVersions).toEqual(["0.1.0-alpha.896"])
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("rejected")
+    expect(m.deps.smokeTest).toHaveBeenCalledTimes(1)
   })
 
   it("rejects a release that fails payload validation without running it", async () => {
