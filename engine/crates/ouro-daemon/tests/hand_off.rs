@@ -5,7 +5,9 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
-use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
+use ouro_core::{
+    Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
+};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
@@ -292,6 +294,86 @@ fn one_that_goes_quiet_wakes_it() {
     let quiet = "no step finished for 16 minutes";
     assert!(sent.iter().any(|t| t.contains(quiet)), "{sent:#?}");
     assert!(sent.iter().any(|t| t.contains("Here at last.")));
+}
+
+/// What the asker is told of a job that goes quiet with `history` as its saved history.
+fn told_of_quiet(history: &[Message]) -> String {
+    let w = world(model(|_, _| Ok(say("Not run here."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let scan = || {
+        w.clock.advance(1_000);
+        let found = scan(&w.daemon, w.clock.now_ms());
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+        found.fired
+    };
+    scan();
+    let arc = w.arc();
+    let claimed = arc.claim_due_scheduled_task(w.clock.now_ms(), "test", true, &[]);
+    assert_eq!(claimed.unwrap().unwrap().task.id, id);
+    let saved = serde_json::to_string(history).unwrap();
+    let session = format!("scheduled:{id}");
+    let put = arc.put_session_history_blob_cas(&session, &saved, 0);
+    assert!(put.unwrap().is_some());
+    scan();
+    w.clock.advance(16 * MINUTE);
+    let wake = scan().remove(0);
+    arc.get_scheduled_task(&wake).unwrap().unwrap().body.prompt
+}
+
+fn shell(id: &str, command: &str) -> ContentBlock {
+    ContentBlock::tool_use(id, "shell", json!({"command": command}))
+}
+
+#[test]
+fn a_quiet_one_names_the_call_it_is_in() {
+    let told = told_of_quiet(&[
+        Message::user_text("Compare the trams."),
+        Message::assistant(vec![shell("a", "ls fares")]),
+        Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
+        Message::assistant(vec![
+            ContentBlock::text("Restarting it properly."),
+            shell("b", "sleep 591; grep -c done batch.log"),
+        ]),
+    ]);
+    assert!(
+        told.contains("`shell`: sleep 591; grep -c done batch.log"),
+        "{told}"
+    );
+    assert!(told.contains("Restarting it properly."), "{told}");
+    assert!(!told.contains("ls fares"), "{told}");
+    assert!(!told.contains("waiting for the model"), "{told}");
+}
+
+#[test]
+fn a_quiet_one_lists_its_open_calls_short_and_without_secrets() {
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let long = format!("curl -H 'Authorization: {secret}' {}", "x".repeat(400));
+    let told = told_of_quiet(&[
+        Message::user_text("Compare the trams."),
+        Message::assistant(vec![
+            shell("a", "sleep 60"),
+            shell("b", &long),
+            ContentBlock::tool_use("c", "read_file", json!({"limit": 9, "path": "fares/b.csv"})),
+        ]),
+        Message::user(vec![ContentBlock::tool_result("a", "", false)]),
+    ]);
+    assert!(told.contains("`shell`: curl"), "{told}");
+    assert!(told.contains("`read_file`: fares/b.csv"), "{told}");
+    assert!(told.contains("can't tell which"), "{told}");
+    assert!(!told.contains("sleep 60"), "{told}");
+    assert!(!told.contains(&secret[..12]), "{told}");
+    assert!(!told.contains(&"x".repeat(200)), "{told}");
+}
+
+#[test]
+fn a_quiet_one_with_no_open_call_waits_for_the_model() {
+    let told = told_of_quiet(&[
+        Message::user_text("Compare the trams."),
+        Message::assistant(vec![shell("a", "ls fares")]),
+        Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
+    ]);
+    assert!(told.contains("waiting for the model"), "{told}");
+    assert!(!told.contains("ls fares"), "{told}");
 }
 
 #[test]
