@@ -1464,11 +1464,14 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool) {
         });
         (arrivals, resume)
     });
+    let heard_before = played(&caller.heard);
     say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
     if let Some((arrivals, resume_next)) = next {
         arrivals.recv_timeout(WAIT).unwrap();
-        resume.send(()).unwrap();
         resume_next.send(()).unwrap();
+        assert!(caller.hear_until(|h| played(h) > heard_before));
+        assert_eq!(asked(), before + 2);
+        resume.send(()).unwrap();
     }
     assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), before + 2);
