@@ -100,12 +100,10 @@ export class TuiStore {
     // Before showing tool in-progress, commit any buffered streaming text
     // so it doesn't disappear when the live area switches to tool display.
     // A settle's text is the reply itself: it can still be turned down and cleared, so it waits for toolEnd.
-    const isReply = name === "settle"
-    if (!isReply) this.commitAssistantMessage()
+    if (name !== "settle") this.keepStreamedText()
     this._live = {
       ...this._live,
       loading: true,
-      streamingText: isReply ? this._live.streamingText : "",
       activeTool: { name, args },
       spinnerPhrase: pickPhrase(getPhrases().tool),
       spinnerPhrasePool: getPhrases().tool,
@@ -115,10 +113,7 @@ export class TuiStore {
   }
 
   toolEnd(name: string, argSummary: string, success: boolean): void {
-    if (name === "settle" && success) {
-      this.commitAssistantMessage()
-      this._live = { ...this._live, streamingText: "" }
-    }
+    if (name === "settle" && success) this.keepStreamedText()
     // Move tool result to completed messages (so it renders via Static)
     this._completed = [...this._completed, {
       id: `tool-${this._turnId}-${Date.now()}`,
@@ -164,8 +159,8 @@ export class TuiStore {
     this.notify()
   }
 
-  /** Commit current streaming text as a completed assistant message */
-  commitAssistantMessage(): void {
+  /** Moves the streaming text to completed messages, clearing it at once so it never shows twice. The caller notifies. */
+  private keepStreamedText(): void {
     if (this._live.streamingText.trim()) {
       this._completed = [...this._completed, {
         id: `asst-${this._turnId}-${Date.now()}`,
@@ -173,11 +168,15 @@ export class TuiStore {
         content: this._live.streamingText.trim(),
       }]
     }
-    // Clear streaming text immediately — prevents double display
+    this._live = { ...this._live, streamingText: "" }
+  }
+
+  /** Commit current streaming text as a completed assistant message */
+  commitAssistantMessage(): void {
+    this.keepStreamedText()
     this._live = {
       ...this._live,
       loading: false,
-      streamingText: "",
       activeTool: null,
       errorMessage: null,
       kickMessage: null,
