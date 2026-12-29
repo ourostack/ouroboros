@@ -334,7 +334,9 @@ fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_r
         let label = |target: &str| target.rsplit('/').next().unwrap_or_default().to_string();
         let mut loaded = loaded.lock().unwrap();
         match (program, args[0]) {
-            ("plutil", "-convert") => drop(std::fs::copy(args[4], args[3]).unwrap()),
+            ("plutil", "-convert") => {
+                std::fs::copy(args[4], args[3]).unwrap();
+            }
             ("launchctl", "bootstrap") => loaded.push(label(args[2]).replace(".plist", "")),
             ("launchctl", "bootout") => loaded.retain(|l| *l != label(args[1])),
             ("launchctl", "print")

@@ -23,7 +23,7 @@ fn answer(args: &[String]) -> Result<(), String> {
     };
     let named = door::Named {
         login: login.into(),
-        uid: uid.parse().map_err(|e| format!("`--uid`: {e}"))?,
+        uid: uid.parse::<u32>().map_err(|e| format!("`--uid`: {e}"))?,
     };
     let home = crate::user_home_dir().ok_or("this login has no home folder")?;
     let stdin = std::io::stdin();
