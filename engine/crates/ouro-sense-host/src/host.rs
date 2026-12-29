@@ -24,7 +24,7 @@ use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
-use crate::outage_replay::{Booking, OutageReplayPolicy, Replays};
+use crate::outage_replay::{Booking, OutageReplayPolicy, Replays, Retry};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
@@ -167,6 +167,26 @@ enum IngressApprovalContext {
     NoneOpen,
     /// This exact approval card was outstanding when this inbound message arrived.
     Open(InboundApprovalBinding),
+}
+
+/// Whether a stored send carries no approval.
+fn is_plain(stored: Option<&StoredSideEffectPayload>) -> bool {
+    stored.is_some_and(|stored| {
+        matches!(stored.kind, SideEffectPayloadKind::NonApproval)
+            && !payload_carries_approval_digest(&stored.payload)
+    })
+}
+
+/// What is left to do for a turn that recovery handed back.
+enum Next {
+    /// Run it, in the burst of this turn.
+    Run(String),
+    /// Something it sent may be an approval card that is still in doubt.
+    InDoubt,
+    /// It had its answer already.
+    Answered,
+    /// It went on under another key.
+    Settled,
 }
 
 struct PlannedRetry {
@@ -777,8 +797,8 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
-    /// Senses whose reconnect recovery could not read the turn journal.
-    recovery_retries: Mutex<HashMap<String, (u32, u64)>>,
+    /// Unfinished turns whose row can't be read, once an alert has said so.
+    unreadable: Mutex<HashSet<String>>,
     /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
     /// agent reads them at the top of its next turn there.
     undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
@@ -1050,7 +1070,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
-                recovery_retries: Mutex::default(),
+                unreadable: Mutex::default(),
                 undelivered: Mutex::new(HashMap::new()),
             }),
         };
@@ -1118,7 +1138,7 @@ impl Host {
         ctx.refusal_settled
     }
 
-    /// Ends an attempt that couldn't read what its turn decided on a card. Nothing has run yet,
+    /// Ends an attempt that couldn't read or save what its turn decided on a card. Nothing has run yet,
     /// so it is tried again like any failed attempt, and given up with the last one.
     fn decision_unread(&self, ctx: &mut Ctx<'_>, e: &ouro_arc::ArcError) -> bool {
         self.decision_store_failed("replay", e);
@@ -1140,7 +1160,7 @@ impl Host {
                 ctx.asked.push_str(&note);
             }
         }
-        let detail = format!("failed to read this turn's decision: {e}");
+        let detail = format!("the store failed on this turn's decision: {e}");
         self.on_failure(ctx, true, false, &detail)
     }
 
@@ -1723,7 +1743,9 @@ impl Host {
         let lost = sent("j.status = 'unknown'");
         let mut unsure = says(&lost);
         // It may have said it in other words, in a message that may not have arrived.
-        let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
+        let wrote = |turn: &String| {
+            !landed.is_empty() || !lost.is_empty() || self.landed(turn).unwrap_or(false)
+        };
         if !unsure && !turn.as_ref().is_some_and(wrote) {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
@@ -2258,9 +2280,10 @@ impl Host {
         ));
         // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
         // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
-        let (retries, replays) = self.plan_recovery(&hello.sense_id);
+        let retries = self.plan_resends(&hello.sense_id);
+        let replays = self.plan_turns(&hello.sense_id, false);
         // Claim recovery BEFORE answering the handshake so a caller that sees the sense
-        // connected and calls `wait_idle` waits for `execute_recovery` (including non-enqueued
+        // connected and calls `wait_idle` waits for the recovery below (including non-enqueued
         // settlements like `turn_already_answered` and their telemetry) to finish.
         // The same holds for the turns that answer owed messages, which follow it.
         let recovery = self.begin_recovery();
@@ -2313,9 +2336,8 @@ impl Host {
         let recovering = Arc::clone(&link);
         std::thread::spawn(move || {
             let _guard = recovery;
-            if !retries.is_empty() || !replays.is_empty() {
-                host.execute_recovery(&recovering, retries, replays);
-            }
+            host.resend(&recovering, retries);
+            host.replay_recovered(replays);
             // After the replays, so a chat a replay holds answers its owed messages there.
             host.replay_owed(&recovering.sense_id);
         });
@@ -2872,7 +2894,11 @@ impl Host {
         if !job.is_control() && !self.inner.runner.wait_ready() {
             return false;
         }
-        let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
+        let started = self.inner.store.begin_turn(&job.key, max, self.now());
+        if started.is_ok() {
+            self.inner.replays.recovered(&job.key);
+        }
+        let attempt = match started {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
                 self.gave_up(&job.key, &format!("gave up after {attempts} attempts"));
@@ -2881,7 +2907,7 @@ impl Host {
             Ok(_) => return false,
             Err(e) => {
                 self.alert("turn_not_started", &job.key, &e.to_string());
-                self.book_replay(job, 1);
+                self.book_after_store_failure(&job.sense_id, &job.key);
                 return false;
             }
         };
@@ -2921,14 +2947,9 @@ impl Host {
                 && let Ok(Some(turn)) = self.inner.store.turn_attempt(&job.key)
                 && turn.fruitless < max
             {
-                if self
-                    .inner
-                    .store
-                    .fail_turn(&job.key, &why.message, max)
-                    .is_ok()
-                {
-                    self.book_replay(job, attempt);
-                }
+                // Saved or not, it is tried again.
+                let _ = self.inner.store.fail_turn(&job.key, &why.message, max);
+                self.book_replay(job, attempt);
                 return false;
             }
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
@@ -3817,13 +3838,15 @@ impl Host {
                 ("detail", json!(detail)),
             ],
         );
-        let clean_start_after_failed_save =
-            retryable && !outage && max > 0 && ctx.attempt >= max && matches!(status, Some(Err(_)));
-        if matches!(status, Some(Err(_))) && !clean_start_after_failed_save {
+        // The next claim would give up a turn whose last attempt couldn't be saved, so its clean
+        // start comes now.
+        let unsaved = matches!(status, Some(Err(_)));
+        let spent =
+            unsaved && !outage && matches!(store.attempts_spent(&ctx.job.key, max), Ok(true));
+        if unsaved && !spent {
             self.book_replay(ctx.job, ctx.attempt);
         }
-        let abandoned =
-            matches!(status, Some(Ok(TurnStatus::Abandoned))) || clean_start_after_failed_save;
+        let abandoned = spent || matches!(status, Some(Ok(TurnStatus::Abandoned)));
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
         if matches!(status, Some(Ok(TurnStatus::Pending))) {
@@ -3860,7 +3883,10 @@ impl Host {
             self.recover(ctx, &detail, streak);
             if abandoned {
                 // A bound of no attempts abandons it now, unless the clean start was refused.
-                let _ = store.fail_turn(&ctx.job.key, &detail, 0);
+                if store.fail_turn(&ctx.job.key, &detail, 0).is_err() {
+                    // Only to be closed: it has had its clean start.
+                    self.book_replay(ctx.job, ctx.attempt);
+                }
             }
             return finished;
         }
@@ -4393,7 +4419,7 @@ impl Host {
         if self
             .has_unresolved_approval_outbound(&job.key)
             .unwrap_or(true)
-            || self.answered(&job.key)
+            || self.landed(&job.key).unwrap_or(true)
         {
             return false;
         }
@@ -4405,11 +4431,20 @@ impl Host {
 
     /// Books the turn to be replayed once the wait after this attempt is over.
     fn book_replay(&self, job: &Job, attempt: u32) {
+        self.book_after(&job.sense_id, &job.key, attempt);
+    }
+
+    /// Books a turn the store failed on before it could start, waiting longer each time in a row.
+    fn book_after_store_failure(&self, sense_id: &str, key: &str) {
+        self.book_after(sense_id, key, self.inner.replays.failed(key));
+    }
+
+    fn book_after(&self, sense_id: &str, key: &str, attempt: u32) {
         let Some(wait_ms) = self.inner.config.outage_replay.wait_after(attempt) else {
             return;
         };
         let due_ms = self.now().saturating_add(wait_ms);
-        self.inner.replays.book(&job.key, &job.sense_id, due_ms);
+        self.inner.replays.book(key, sense_id, due_ms);
         self.emit(
             "outage_replay_booked",
             Level::Info,
@@ -4431,9 +4466,6 @@ impl Host {
                     let host = Host { inner };
                     host.sweep_stuck_outbound();
                     host.poll_outage_replays();
-                    if !lock(&host.inner.recovery_retries).is_empty() {
-                        host.inner.replays.request_sweep();
-                    }
                 })
                 .is_some()
         });
@@ -4447,61 +4479,44 @@ impl Host {
         }
     }
 
+    /// Lists a sense's unfinished turns again later: the sense may stay connected, so no
+    /// reconnect would.
     fn book_recovery_retry(&self, sense_id: &str) {
-        let now = self.now();
-        let (attempt, due_ms) = {
-            let mut retries = lock(&self.inner.recovery_retries);
-            let attempt = retries
-                .get(sense_id)
-                .map_or(1, |(attempt, _)| attempt.saturating_add(1));
-            let wait_ms = self.recovery_wait_ms(attempt);
-            let due_ms = now.saturating_add(wait_ms);
-            retries.insert(sense_id.to_string(), (attempt, due_ms));
-            (attempt, due_ms)
+        let failures = self.inner.replays.recovery(sense_id).failures + 1;
+        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(failures) else {
+            return;
         };
+        let due_ms = self.now().saturating_add(wait_ms);
+        (self.inner.replays).book_recovery(sense_id, Retry { failures, due_ms });
         self.emit(
             "turn_recovery_retry_booked",
             Level::Info,
             &[
                 ("sense_id", json!(sense_id)),
-                ("attempt", json!(attempt)),
-                ("wait_ms", json!(due_ms.saturating_sub(now))),
+                ("attempt", json!(failures)),
+                ("wait_ms", json!(wait_ms)),
             ],
         );
-        self.inner.replays.request_sweep();
         self.start_replay_thread();
     }
 
-    fn recovery_wait_ms(&self, attempt: u32) -> u64 {
-        self.inner
-            .config
-            .outage_replay
-            .wait_after(attempt)
-            .or_else(|| OutageReplayPolicy::default().wait_after(attempt))
-            .unwrap_or(0)
-    }
-
-    fn poll_recovery_retries(&self) -> usize {
-        let due = {
-            let mut retries = lock(&self.inner.recovery_retries);
-            let due: Vec<_> = retries
-                .iter()
-                .filter(|(_, (_, due_ms))| *due_ms <= self.now())
-                .map(|(sense_id, _)| sense_id.clone())
-                .collect();
-            for sense_id in &due {
-                retries.remove(sense_id);
+    /// Takes up the turns a connected sense's own recovery couldn't list. Its sends are left
+    /// alone: they may be on their way by now.
+    fn poll_recovery_retries(&self) {
+        for (sense_id, retry) in self.inner.replays.recoveries() {
+            // Not before it is due: a handshake books this before its link is registered.
+            if retry.due_ms > self.now() {
+                continue;
             }
-            due
-        };
-        let mut retried = 0;
-        for sense_id in due {
-            if let Ok(link) = self.link_for(&sense_id) {
-                self.recover_for(&link);
-                retried += 1;
+            if !self.is_connected(&sense_id) {
+                // Its reconnect lists them.
+                self.inner.replays.drop_recovery(&sense_id);
+            } else if !self.holds_replays(&sense_id) {
+                let _guard = self.begin_recovery();
+                self.replay_recovered(self.plan_turns(&sense_id, true));
+                self.replay_owed(&sense_id);
             }
         }
-        retried
     }
 
     /// Whether the person already heard, on an earlier attempt of this turn, that it failed:
@@ -4630,8 +4645,7 @@ impl Host {
         // instead of finding the approval gone.
         let decided = Decided::Approval(approved.clone());
         if let Err(e) = self.decisions().decide(&ctx.job.key, &decided) {
-            self.decision_store_failed("decide", &e);
-            return false;
+            return self.decision_unread(ctx, &e);
         }
         lock(&self.inner.approvals).remove(ck);
         self.settle_cards(&[pending.id], "answered");
@@ -4656,8 +4670,7 @@ impl Host {
                 .filter(|cp| cp.session_id == approved.session_id)
                 .collect::<Vec<_>>(),
             Err(e) => {
-                self.decision_store_failed("resuming_inspect", &e);
-                return false;
+                return self.decision_unread(ctx, &e);
             }
         };
         let current_cp = session_approvals
@@ -4690,12 +4703,10 @@ impl Host {
                 prior_approvals: prior_approvals.clone(),
             },
         ) {
-            self.decision_store_failed("resuming", &e);
-            return false;
+            return self.decision_unread(ctx, &e);
         }
         if recovering_interrupted && let Err(e) = self.decisions().mark_interrupted(&ctx.job.key) {
-            self.decision_store_failed("interrupted", &e);
-            return false;
+            return self.decision_unread(ctx, &e);
         }
         // A resumed turn runs on like any other, so it can be steered and barged in on too.
         let host = Arc::downgrade(&self.inner);
@@ -6046,11 +6057,8 @@ impl Host {
 
     /// Whether `key`'s stored payload is known to carry no approval.
     fn plain_answer(&self, key: &str) -> bool {
-        matches!(
-            self.inner.store.get_side_effect_and_payload(key),
-            Ok((_, Some(stored))) if matches!(stored.kind, SideEffectPayloadKind::NonApproval)
-                && !payload_carries_approval_digest(&stored.payload)
-        )
+        let read = self.inner.store.get_side_effect_and_payload(key);
+        read.is_ok_and(|(_, stored)| is_plain(stored.as_ref()))
     }
 
     fn send_journaled(
@@ -6926,8 +6934,10 @@ impl Host {
     /// the rest, never send something twice on a guess.
     pub fn recover_for(&self, link: &Arc<SenseLink>) {
         let _guard = self.begin_recovery();
-        let (retries, replays) = self.plan_recovery(&link.sense_id);
-        self.execute_recovery(link, retries, replays);
+        let retries = self.plan_resends(&link.sense_id);
+        let replays = self.plan_turns(&link.sense_id, false);
+        self.resend(link, retries);
+        self.replay_recovered(replays);
         self.replay_owed(&link.sense_id);
     }
 
@@ -7183,15 +7193,20 @@ impl Host {
         handled
     }
 
-    fn plan_recovery(&self, sense_id: &str) -> (Vec<PlannedRetry>, Vec<Job>) {
+    /// The sends to make again now that `sense_id` is back.
+    fn plan_resends(&self, sense_id: &str) -> Vec<PlannedRetry> {
         let store = &self.inner.store;
         let now = self.now();
         let mut retries = Vec::new();
-        let mut replays = Vec::new();
         let effects = {
             let live = lock(&self.inner.idle.0);
             store.recover_side_effects_where(now, |key| !live.contains(key))
         };
+        if effects.is_err() {
+            // The sweep looks again.
+            self.inner.replays.request_sweep();
+            self.start_replay_thread();
+        }
         if let Ok(effects) = effects {
             // A phone call is never made again, and it may be ringing now.
             for eff in effects.into_iter().filter(|e| e.action != "voice_call") {
@@ -7312,6 +7327,14 @@ impl Host {
                 }
             }
         }
+        retries
+    }
+
+    /// The unfinished turns of `sense_id` to run again. `later` says its connection couldn't list
+    /// them, and that this is another try: a turn booked meanwhile keeps its own wait.
+    fn plan_turns(&self, sense_id: &str, later: bool) -> Vec<Job> {
+        let store = &self.inner.store;
+        let mut replays = Vec::new();
         // Only this sense's turns, and never one a worker holds: another sense's live turn, or
         // one of this sense's still queued or running, is left exactly as it is. The live set
         // stays locked across the recovery, so no turn can start between check and reset.
@@ -7320,17 +7343,16 @@ impl Host {
             store.recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
                 !active.contains(&t.inbound_key)
                     && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
+                    && !(later && self.inner.replays.booking(&t.inbound_key).is_some())
             })
         };
         match turns {
             Ok(turns) => {
-                lock(&self.inner.recovery_retries).remove(sense_id);
+                self.inner.replays.drop_recovery(sense_id);
                 for key in turns.abandoned {
                     self.gave_up(&key, "too many failed attempts");
                 }
-                for (key, detail) in turns.unreadable {
-                    self.alert("turn_recovery_unreadable", &key, &detail);
-                }
+                self.tell_unreadable(turns.unreadable);
                 let stale_before = self
                     .now()
                     .saturating_sub(self.inner.config.turn_replay_window_ms);
@@ -7361,28 +7383,36 @@ impl Host {
             }
         }
         self.close_spent_approvals(None);
-        (retries, replays)
+        replays
     }
 
-    fn abandon_stale_turn(&self, sense_id: &str, key: &str) {
-        if let Err(error) = self.inner.store.fail_turn(key, STALE_TURN_REASON, 0) {
-            self.alert(
-                "turn_recovery_failed",
-                sense_id,
-                &format!("could not save stale-turn disposition: {error}"),
-            );
-            self.book_recovery_retry(sense_id);
-        } else {
-            self.gave_up(key, STALE_TURN_REASON);
+    /// Says once of each unfinished turn that its row can't be read. It is left as it is, for
+    /// someone to look at.
+    fn tell_unreadable(&self, turns: Vec<(String, String)>) {
+        for (key, detail) in turns {
+            if lock(&self.inner.unreadable).insert(key.clone()) {
+                self.alert("turn_unreadable", &key, &detail);
+            }
         }
     }
 
-    fn execute_recovery(
-        &self,
-        link: &Arc<SenseLink>,
-        retries: Vec<PlannedRetry>,
-        replays: Vec<Job>,
-    ) {
+    fn abandon_stale_turn(&self, sense_id: &str, key: &str) {
+        match self.inner.store.fail_turn(key, STALE_TURN_REASON, 0) {
+            Ok(_) => {
+                self.inner.replays.recovered(key);
+                self.gave_up(key, STALE_TURN_REASON);
+            }
+            Err(e) => self.replay_failed(sense_id, key, &e),
+        }
+    }
+
+    /// The store failed on a turn before it could run again: it is looked at again later.
+    fn replay_failed(&self, sense_id: &str, key: &str, e: &ouro_arc::ArcError) {
+        self.alert("turn_replay_failed", key, &e.to_string());
+        self.book_after_store_failure(sense_id, key);
+    }
+
+    fn resend(&self, link: &Arc<SenseLink>, retries: Vec<PlannedRetry>) {
         let store = &self.inner.store;
         let now = self.now();
         for retry in retries {
@@ -7428,6 +7458,9 @@ impl Host {
                 self.send_and_settle(link, &params, approval, Some(attempt));
             }
         }
+    }
+
+    fn replay_recovered(&self, replays: Vec<Job>) {
         for job in replays {
             if owed::is_owed_replay(&job.key) && self.held_by_pause(&job.key, &job.sense_id) {
                 continue;
@@ -7504,48 +7537,57 @@ impl Host {
     /// under an occupied outbound key. A turn whose answer already landed (perhaps through a
     /// same-key retry) is completed instead.
     fn replay(&self, mut job: Job) -> bool {
-        match self.has_unresolved_approval_outbound(&job.key) {
-            Ok(true) => {
-                self.emit(
-                    "turn_replay_deferred_approval_outbound",
-                    Level::Info,
-                    &[("key", json!(job.key))],
-                );
+        let next = match self.next_for(&job) {
+            Ok(next) => next,
+            Err(e) => {
+                self.replay_failed(&job.sense_id, &job.key, &e);
                 return false;
             }
-            Err(error) => {
-                self.alert(
-                    "turn_recovery_failed",
-                    &job.sense_id,
-                    &format!("could not check approval delivery: {error}"),
-                );
-                self.book_recovery_retry(&job.sense_id);
-                return false;
+        };
+        match next {
+            Next::Run(turn) => {
+                job.burst = Some(turn);
+                self.enqueue(job);
+                return true;
             }
-            Ok(false) => {}
+            Next::Settled => {}
+            Next::InDoubt => self.emit(
+                "turn_replay_deferred_approval_outbound",
+                Level::Info,
+                &[("key", json!(job.key))],
+            ),
+            Next::Answered => self.emit(
+                "turn_already_answered",
+                Level::Info,
+                &[("key", json!(job.key)), ("completed", json!(true))],
+            ),
+        }
+        self.inner.replays.recovered(&job.key);
+        false
+    }
+
+    /// What is left to do for a turn recovery handed back. One that is over is completed here.
+    /// Nothing is guessed when the store can't say: a guess could answer someone twice.
+    fn next_for(&self, job: &Job) -> ouro_arc::Result<Next> {
+        let store = &self.inner.store;
+        if self.has_unresolved_approval_outbound(&job.key)? {
+            return Ok(Next::InDoubt);
         }
         // One a side turn took goes on under the key it comes in again with.
-        if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
-            let _ = self.inner.store.complete_turn(&job.key);
-            return false;
+        if store.turn_attempt(&side::back_key(&job.key))?.is_some() {
+            store.complete_turn(&job.key)?;
+            return Ok(Next::Settled);
         }
         // A message that joined a turn was answered by that turn's answer. A handed one is
         // settled on what the answer said.
-        let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
+        let joined = store.joined_turn(&job.key)?;
         let joined = joined.filter(|_| !job.is_handed());
         let turn = joined.unwrap_or_else(|| job.key.clone());
-        if self.answered(&job.key) || self.answered(&turn) {
-            let completed = self.inner.store.complete_turn(&job.key).is_ok();
-            self.emit(
-                "turn_already_answered",
-                Level::Info,
-                &[("key", json!(job.key)), ("completed", json!(completed))],
-            );
-            return false;
+        if self.landed(&job.key)? || self.landed(&turn)? {
+            store.complete_turn(&job.key)?;
+            return Ok(Next::Answered);
         }
-        job.burst = Some(turn);
-        self.enqueue(job);
-        true
+        Ok(Next::Run(turn))
     }
 
     /// Whether any answer key `out:<turn>:<n>` for `turn_key` holds an unsettled outbound
@@ -7615,7 +7657,7 @@ impl Host {
         self.poll_recovery_retries();
         let now = self.now();
         let due = self.inner.replays.due(now);
-        if due.is_empty() {
+        if due.is_empty() || self.inner.replays.claim().due_ms > now {
             return 0;
         }
         // Unreadable counts as paused: holding a reply is safe, sending one into a pause is not.
@@ -7643,22 +7685,22 @@ impl Host {
         let turns = match turns {
             Ok(turns) => turns,
             Err(e) => {
-                for (key, booking) in &claimed {
-                    let attempt = booking.retry_attempt.saturating_add(1);
-                    let wait_ms = self.recovery_wait_ms(attempt);
-                    let due_ms = now.saturating_add(wait_ms);
-                    self.inner
-                        .replays
-                        .book_retry(key, &booking.sense_id, due_ms, attempt);
-                    self.alert(
-                        "outage_replay_failed",
-                        key,
-                        &format!("could not read the turn to replay it: {e}"),
-                    );
-                }
+                let failures = self.inner.replays.claim().failures + 1;
+                let policy = &self.inner.config.outage_replay;
+                // A pause books turns even where the policy has no waits.
+                let wait_ms = (policy.wait_after(failures))
+                    .or_else(|| OutageReplayPolicy::default().wait_after(failures))
+                    .unwrap_or_default();
+                let due_ms = now.saturating_add(wait_ms);
+                self.inner.replays.set_claim(Retry { failures, due_ms });
+                let turns = claimed.len();
+                let detail = format!("could not claim {turns} waiting turn(s): {e}");
+                self.alert("outage_replay_failed", "replays", &detail);
                 return 0;
             }
         };
+        self.inner.replays.set_claim(Retry::default());
+        self.tell_unreadable(turns.unreadable);
         for key in turns.abandoned {
             self.gave_up(&key, "too many failed attempts");
         }
@@ -7699,7 +7741,7 @@ impl Host {
     }
 
     /// Claims the due turns of the `ready` senses that no worker holds, in arrival order, and
-    /// drops their bookings. The live set stays locked across both, as in [`Self::plan_recovery`],
+    /// drops their bookings unless that fails. The live set stays locked across both, as in [`Self::plan_turns`],
     /// so no turn can start between check and claim and two polls never claim one turn.
     fn claim_replays(
         &self,
@@ -7724,8 +7766,10 @@ impl Host {
                 claimed.contains_key(&t.inbound_key)
             });
         // Claimed now, or settled since it was booked: either way nothing waits on it.
-        for (key, booking) in &claimed {
-            self.inner.replays.remove_if_unchanged(key, booking);
+        if turns.is_ok() {
+            for (key, booking) in &claimed {
+                self.inner.replays.remove_if_unchanged(key, booking);
+            }
         }
         (claimed, turns)
     }
@@ -7744,7 +7788,7 @@ impl Host {
                 .store
                 .get_side_effect(&format!("rest:{}", t.inbound_key))
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
-            && !self.answered(&t.inbound_key)
+            && !self.landed(&t.inbound_key).unwrap_or(true)
             && !self
                 .has_unresolved_approval_outbound(&t.inbound_key)
                 .unwrap_or(true)
@@ -7755,17 +7799,20 @@ impl Host {
 
     /// Whether some `out:<turn>:<n>` holds an answer the turn is over with ([`Self::deliver`]):
     /// it reached the person, or the journal is still resending it or gave it up as unconfirmed.
-    fn answered(&self, turn_key: &str) -> bool {
-        (1u32..)
-            .map(|n| answer_key(turn_key, n))
-            .map_while(|key| {
-                let rec = self.inner.store.get_side_effect(&key).ok().flatten()?;
-                Some((key, rec))
-            })
-            .any(|(key, rec)| {
-                rec.receipt.is_some()
-                    || (rec.status != SideEffectStatus::Cleared && self.plain_answer(&key))
-            })
+    fn landed(&self, turn_key: &str) -> ouro_arc::Result<bool> {
+        for n in 1u32.. {
+            let key = answer_key(turn_key, n);
+            let (rec, stored) = self.inner.store.get_side_effect_and_payload(&key)?;
+            let Some(rec) = rec else {
+                break;
+            };
+            if rec.receipt.is_some()
+                || (rec.status != SideEffectStatus::Cleared && is_plain(stored.as_ref()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair

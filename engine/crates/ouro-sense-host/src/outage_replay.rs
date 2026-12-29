@@ -64,8 +64,6 @@ pub(crate) struct Booking {
     pub sense_id: String,
     /// When its wait is over, on the host's clock.
     pub due_ms: u64,
-    /// Consecutive store failures while claiming this replay.
-    pub retry_attempt: u32,
     /// Tells this booking from a later one for the same turn.
     seq: u64,
 }
@@ -82,9 +80,24 @@ struct Shared {
     wake: Condvar,
 }
 
+/// Something the store failed at, to be tried again.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Retry {
+    /// Failures in a row.
+    pub failures: u32,
+    /// Not before this, on the host's clock.
+    pub due_ms: u64,
+}
+
 #[derive(Default)]
 struct State {
     booked: HashMap<String, Booking>,
+    /// The claim of the turns that are due. One claim takes them all, so they wait together.
+    claim: Retry,
+    /// Senses whose unfinished turns couldn't be listed when they connected.
+    recoveries: HashMap<String, Retry>,
+    /// How often in a row the store failed on a turn waiting to run again, before it started.
+    failures: HashMap<String, u32>,
     seq: u64,
     stopped: bool,
     /// An answer may be left unconfirmed: keep looking even while no turn waits.
@@ -104,7 +117,9 @@ impl Shared {
         let state = lock(&self.state);
         let state = self
             .wake
-            .wait_while(state, |s| !s.stopped && s.booked.is_empty() && !s.sweeping)
+            .wait_while(state, |s| {
+                !s.stopped && s.booked.is_empty() && s.recoveries.is_empty() && !s.sweeping
+            })
             .unwrap_or_else(PoisonError::into_inner);
         if state.stopped {
             return false;
@@ -180,21 +195,11 @@ impl Replays {
     /// Books `key` to replay through `sense_id` once `due_ms` has passed, in place of any
     /// booking it had.
     pub(crate) fn book(&self, key: &str, sense_id: &str, due_ms: u64) {
-        self.book_with_retry(key, sense_id, due_ms, 0);
-    }
-
-    /// Rebooks after a failed claim without resetting the widening store-failure backoff.
-    pub(crate) fn book_retry(&self, key: &str, sense_id: &str, due_ms: u64, retry_attempt: u32) {
-        self.book_with_retry(key, sense_id, due_ms, retry_attempt);
-    }
-
-    fn book_with_retry(&self, key: &str, sense_id: &str, due_ms: u64, retry_attempt: u32) {
         let mut state = lock(&self.shared.state);
         state.seq += 1;
         let booking = Booking {
             sense_id: sense_id.into(),
             due_ms,
-            retry_attempt,
             seq: state.seq,
         };
         let was_idle = state.booked.is_empty();
@@ -202,6 +207,53 @@ impl Replays {
         if was_idle {
             self.shared.wake.notify_all();
         }
+    }
+
+    /// The claim of the turns that are due, as it stands after its last failures.
+    pub(crate) fn claim(&self) -> Retry {
+        lock(&self.shared.state).claim
+    }
+
+    /// Notes how the last claim went: when to try again, or the default once it worked.
+    pub(crate) fn set_claim(&self, claim: Retry) {
+        lock(&self.shared.state).claim = claim;
+    }
+
+    /// The senses whose unfinished turns are still to be listed.
+    pub(crate) fn recoveries(&self) -> Vec<(String, Retry)> {
+        let state = lock(&self.shared.state);
+        (state.recoveries.iter())
+            .map(|(sense, retry)| (sense.clone(), *retry))
+            .collect()
+    }
+
+    pub(crate) fn recovery(&self, sense_id: &str) -> Retry {
+        let state = lock(&self.shared.state);
+        state.recoveries.get(sense_id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn book_recovery(&self, sense_id: &str, retry: Retry) {
+        lock(&self.shared.state)
+            .recoveries
+            .insert(sense_id.into(), retry);
+        self.shared.wake.notify_all();
+    }
+
+    pub(crate) fn drop_recovery(&self, sense_id: &str) {
+        lock(&self.shared.state).recoveries.remove(sense_id);
+    }
+
+    /// Counts a store failure on `key`, and returns how many there have been in a row.
+    pub(crate) fn failed(&self, key: &str) -> u32 {
+        let mut state = lock(&self.shared.state);
+        let failures = state.failures.entry(key.into()).or_default();
+        *failures = failures.saturating_add(1);
+        *failures
+    }
+
+    /// The store works for `key` again.
+    pub(crate) fn recovered(&self, key: &str) {
+        lock(&self.shared.state).failures.remove(key);
     }
 
     pub(crate) fn booking(&self, key: &str) -> Option<Booking> {

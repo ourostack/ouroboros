@@ -119,7 +119,7 @@ pub struct TurnRecovery {
     pub replay: Vec<ReplayTurn>,
     /// Turns that hit the bound; they stay `abandoned` and visible, never silently dropped.
     pub abandoned: Vec<String>,
-    /// Turns whose inbound records were unreadable and could not be replayed.
+    /// Turns whose row can't be read, each with why. They are left as they are.
     pub unreadable: Vec<(String, String)>,
 }
 
@@ -1189,6 +1189,19 @@ impl ArcStore {
         })
     }
 
+    /// Whether this failed attempt of `inbound_key` was its last, for a caller that couldn't save
+    /// the failure. Never so for a turn that is over, or that is only left to tell of a refusal.
+    pub fn attempts_spent(&self, inbound_key: &str, max_attempts: u32) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let Some(turn) = load_turn(tx, inbound_key)? else {
+                return Ok(false);
+            };
+            Ok(turn.status == TurnStatus::Running
+                && !flag_in(tx, &deferred_stop_flag(inbound_key, turn.attempts))?
+                && out_of_attempts(tx, inbound_key, turn.fruitless, max_attempts)?)
+        })
+    }
+
     /// Whether `inbound_key` answered an approval whose turn the model then refused: all that is
     /// left of it is to say so.
     pub fn only_refusal_left(&self, inbound_key: &str) -> Result<bool> {
@@ -1283,7 +1296,8 @@ impl ArcStore {
 
     /// [`Self::recover_incomplete`] over only the turns `claim` accepts, decided before any
     /// state changes. A turn it declines (one still live, or another sense's) is left exactly
-    /// as it is, so the worker running it can still settle it.
+    /// as it is, so the worker running it can still settle it. So is one whose row can't be read:
+    /// nothing says whose it is, and it holds up no other.
     pub fn recover_incomplete_where(
         &self,
         max_attempts: u32,
@@ -1296,53 +1310,38 @@ impl ArcStore {
                  FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  WHERE t.status IN ('pending','running') ORDER BY i.seq",
             )?;
+            let read = |r: &rusqlite::Row<'_>, key: &str| -> Result<ReplayTurn> {
+                let attempts = from_i64(r.get(1)?, "turn_attempts", key, "attempts")?;
+                let last_started_ms: Option<i64> = r.get(4)?;
+                Ok(ReplayTurn {
+                    inbound_key: key.into(),
+                    transport: r.get(2)?,
+                    payload: serde_json::from_str(&r.get::<_, String>(3)?)?,
+                    attempts: u32::try_from(attempts).map_err(|_| {
+                        corrupt("turn_attempts", key, "attempts out of range".into())
+                    })?,
+                    last_started_ms: last_started_ms.and_then(|v| u64::try_from(v).ok()),
+                    last_error: r.get(5)?,
+                    machine_id: r.get(6)?,
+                })
+            };
             let rows = stmt
                 .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<i64>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                    ))
+                    let key: String = r.get(0)?;
+                    Ok((read(r, &key), key))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             let mut out = TurnRecovery::default();
-            for (key, attempts, transport, payload, last_started_ms, last_error, machine_id) in rows
-            {
-                let attempts =
-                    u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
-                        |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
-                    )?;
-                let payload = match serde_json::from_str(&payload) {
-                    Ok(payload) => payload,
+            for (turn, key) in rows {
+                let turn = match turn {
+                    Ok(turn) => turn,
                     Err(error) => {
-                        let detail = format!("unreadable inbound payload: {error}");
-                        set_turn(
-                            tx,
-                            &key,
-                            TurnStatus::Abandoned,
-                            attempts,
-                            None,
-                            Some(&detail),
-                        )?;
-                        hide_given_up(tx, &key, &detail)?;
-                        out.unreadable.push((key, detail));
+                        out.unreadable.push((key, error.to_string()));
                         continue;
                     }
                 };
-                let turn = ReplayTurn {
-                    inbound_key: key,
-                    transport,
-                    payload,
-                    attempts,
-                    last_started_ms: last_started_ms.and_then(|v| u64::try_from(v).ok()),
-                    last_error,
-                    machine_id,
-                };
+                let attempts = turn.attempts;
                 if !claim(&turn) || finish_deferred_stop(tx, &turn.inbound_key, attempts)? {
                     continue;
                 }
@@ -2578,6 +2577,36 @@ mod tests {
         let winner = next.turn_attempt("answer").unwrap().unwrap();
         assert_eq!((winner.status, winner.attempts), (TurnStatus::Running, 3));
         assert!(next.complete_stopped_answer("answer", 3).unwrap());
+    }
+
+    #[test]
+    fn an_attempt_is_the_last_only_for_a_running_turn_that_got_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["stuck", "moving", "refused", "over"] {
+            let inbound = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &json!({}),
+            };
+            store.record_inbound(&inbound, 1).unwrap();
+            store.begin_turn(key, 1, 2).unwrap();
+        }
+        store.note_turn_step("moving").unwrap();
+        store.complete_turn("over").unwrap();
+        let decided = json!({"kind": "approval", "checkpoint_id": "step"});
+        for (key, saved) in [
+            ("decisions:turn:refused", &decided),
+            ("approval_refusal:step", &json!("safety")),
+        ] {
+            store.save_side_effect_payload(key, saved).unwrap();
+        }
+        let spent = |key, bound| store.attempts_spent(key, bound).unwrap();
+        assert!(spent("stuck", 1));
+        assert!(!spent("stuck", 2));
+        for key in ["moving", "refused", "over", "unknown"] {
+            assert!(!spent(key, 1), "{key}");
+        }
     }
 
     #[test]

@@ -1393,6 +1393,40 @@ fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
     }
 }
 
+/// The sense connects while its unconfirmed sends can't be listed, and stays connected.
+#[test]
+fn a_send_a_reconnect_could_not_list_is_made_again_by_the_sweep() {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|_, _| TurnReply::Silent),
+        |c| c.outage_replay.tick = Some(std::time::Duration::from_millis(5)),
+    );
+    let key = "out:chat-dm:recent:1";
+    stuck_answer(&rig, key, 1_700_000_000_000);
+    clock.advance(60_000);
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch(
+        "ALTER TABLE side_effect_journal RENAME TO hidden; \
+         CREATE VIEW side_effect_journal AS SELECT * FROM no_such_table;",
+    )
+    .unwrap();
+    let sense = Scripted::new(|_, _| Ok(()));
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 0);
+    db.execute_batch(
+        "DROP VIEW side_effect_journal; ALTER TABLE hidden RENAME TO side_effect_journal;",
+    )
+    .unwrap();
+    wait_for("the send to be made again", || {
+        let row = rig.store.get_side_effect(key).unwrap().unwrap();
+        row.status == SideEffectStatus::Receipt
+    });
+    assert_eq!(sense.whole(OutboundKind::Message), 1);
+    client.shutdown();
+}
+
 #[test]
 fn the_sweep_resends_a_recent_stuck_answer_and_gives_up_a_stale_one_telling_the_agent() {
     let (rig, turns) = rig_and_turns();

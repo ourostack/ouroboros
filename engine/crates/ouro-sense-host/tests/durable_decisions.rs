@@ -1874,17 +1874,19 @@ fn told_late(ago_ms: u64) -> String {
 /// A retry that can't be claimed, started or put off once is still made without a reconnect.
 #[test]
 fn a_retry_the_store_fails_once_is_made_later() {
-    for (stage, blocked) in [
-        ("claimed", "pending"),
-        ("started", "running"),
-        ("put off", "pending"),
+    // A refused turn's last attempt gets no clean start: the model has had its say.
+    for (stage, blocked, attempts) in [
+        ("claimed", "pending", 3),
+        ("started", "running", 3),
+        ("put off", "pending", 3),
+        ("put off", "pending", 2),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(START_MS));
         let tool = Arc::new(DeployTool::default());
         refused_then_crashed(dir.path(), &clock, &tool);
         let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
-        let host = host_on(dir.path(), &clock, after.clone());
+        let host = host_on_with_attempts(dir.path(), &clock, after.clone(), attempts);
         let db = rusqlite::Connection::open(host.store.path()).unwrap();
         // The store refuses what isn't JSON; a damaged record reads the same.
         db.pragma_update(None, "ignore_check_constraints", true)
@@ -1930,6 +1932,77 @@ fn a_retry_the_store_fails_once_is_made_later() {
         assert_eq!(after.resumes(), 0, "{stage}");
         assert!(after.model.inner.asked.lock().unwrap().is_empty());
         assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{stage}");
+        stop(host, client);
+    }
+}
+
+/// The reconnect can't list the turns, and nothing makes the sense connect again.
+#[test]
+fn a_refusal_a_reconnect_could_not_list_is_told_without_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    refused_then_crashed(dir.path(), &clock, &tool);
+    let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+    let host = host_on(dir.path(), &clock, after.clone());
+    let db = rusqlite::Connection::open(host.store.path()).unwrap();
+    db.execute_batch(
+        "ALTER TABLE turn_attempts RENAME TO hidden; \
+         CREATE VIEW turn_attempts AS SELECT * FROM no_such_table;",
+    )
+    .unwrap();
+    let (client, rec) = connected(&host);
+    wait_for("the listing to fail", || {
+        host_events(&host, "alert")
+            .iter()
+            .any(|e| attr(e, "kind") == "turn_recovery_failed")
+    });
+    assert!(host.host.wait_idle(T));
+    db.execute_batch("DROP VIEW turn_attempts; ALTER TABLE hidden RENAME TO turn_attempts;")
+        .unwrap();
+    for _ in 0..2 {
+        clock.advance(3_600_000);
+        host.host.poll_outage_replays();
+        assert!(host.host.wait_idle(T));
+        assert_eq!(rec.texts(), [told_late(3_600_000)]);
+    }
+    assert!(after.model.inner.asked.lock().unwrap().is_empty());
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    stop(host, client);
+}
+
+/// The answer to an approval is saved twice before its step runs. Either save can fail.
+#[test]
+fn an_approval_answer_the_store_fails_on_is_taken_up_again_and_runs_once() {
+    for fact in ["turn", "resuming"] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        let runner = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+        let host = host_on(dir.path(), &clock, runner);
+        let (client, rec) = connected(&host);
+        client.send_inbound(&dm("m1", "ship v7")).unwrap();
+        assert!(host.host.wait_idle(T));
+        let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER unsaved BEFORE INSERT ON side_effect_payloads \
+             WHEN NEW.idempotency_key LIKE 'decisions:{fact}:%' \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END"
+        ))
+        .unwrap();
+        client.send_inbound(&dm("m2", "1")).unwrap();
+        assert!(host.host.wait_idle(T));
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 0, "{fact}");
+        assert_eq!(rec.texts().len(), 1, "{fact}: {:?}", rec.texts());
+        db.execute_batch("DROP TRIGGER unsaved").unwrap();
+        for _ in 0..2 {
+            clock.advance(60_000);
+            host.host.poll_outage_replays();
+            assert!(host.host.wait_idle(T));
+            assert_eq!(rec.texts()[1..], ["Shipped: deployed v7, run 1"], "{fact}");
+        }
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{fact}");
+        assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{fact}");
         stop(host, client);
     }
 }

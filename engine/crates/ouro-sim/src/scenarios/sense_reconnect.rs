@@ -4,8 +4,8 @@
 //! - While an ordered batch of inbound messages is actively draining on a single conversation
 //!   queue, injecting an abrupt sense disconnect leaves the in-flight and queued turns safely
 //!   journaled in SQLite (`side_effect_journal` / `turn_attempts`) instead of dropping them.
-//! - Reconnecting the sense triggers `Host` crash/reconnect recovery (`plan_recovery` +
-//!   `execute_recovery`), delivering every pre-disconnect message without loss or duplication
+//! - Reconnecting the sense triggers `Host` crash/reconnect recovery (`plan_resends`, `plan_turns`,
+//!   `resend` and `replay_recovered`), delivering every pre-disconnect message without loss or duplication
 //!   at an idempotent sense target, in strict FIFO arrival order.
 //! - Subsequent post-reconnect messages continue appending and delivering in exact order with
 //!   every turn reaching `TurnStatus::Completed` and zero `turn_abandoned` alerts.

@@ -368,265 +368,421 @@ fn a_turn_whose_sense_is_away_is_replayed_by_its_reconnect_instead() {
     client.shutdown();
 }
 
+/// Makes every read of `table` fail, until [`mend`].
+fn hide(db: &rusqlite::Connection, table: &str) {
+    db.execute_batch(&format!(
+        "ALTER TABLE {table} RENAME TO {table}_hidden; \
+         CREATE VIEW {table} AS SELECT * FROM no_such_table;"
+    ))
+    .unwrap();
+}
+
+fn mend(db: &rusqlite::Connection, table: &str) {
+    db.execute_batch(&format!(
+        "DROP VIEW {table}; ALTER TABLE {table}_hidden RENAME TO {table};"
+    ))
+    .unwrap();
+}
+
+/// How many alerts of `kind` there have been.
+fn alerts(rig: &Rig, kind: &str) -> usize {
+    let events = host_events(rig, "alert");
+    events.iter().filter(|e| e.attrs["kind"] == kind).count()
+}
+
+fn answers(rec: &Recorder) -> Vec<String> {
+    let mut texts = rec.texts();
+    texts.retain(|text| text.starts_with("answer: "));
+    texts
+}
+
+fn db_of(rig: &Rig) -> rusqlite::Connection {
+    rusqlite::Connection::open(rig.store.path()).unwrap()
+}
+
+/// Polls every 15 seconds for an hour.
+fn poll_for_an_hour(rig: &Rig, clock: &ManualClock) {
+    for _ in 0..240 {
+        clock.advance(15_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+    }
+}
+
+/// `m1` in chat `c1` and `m2` in chat `c2`, each failed once and booked.
+fn two_waiting(rig: &Rig, client: &SenseClient, provider: &Provider) {
+    fail_first_attempt(rig, client, provider);
+    let other = inbound("chat-dm", "c2", "alice-ext", "m2", "and here?");
+    client.send_inbound(&other).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(rig, KEY2), (TurnStatus::Pending, 1));
+    provider.set_down(false);
+}
+
+/// The sense connects while its unfinished turns can't be listed.
 #[test]
-fn a_reconnect_that_cannot_list_turns_retries_without_another_reconnect() {
+fn a_reconnect_that_cannot_list_turns_tries_again_by_itself_ever_more_slowly() {
+    for hours in [0, 1] {
+        let provider = Arc::new(Provider::default());
+        let (rig, clock) = rig(provider.runner(), |c| c.turn_replay_window_ms = DAY_MS);
+        let (client, _) = connected(&rig, text_caps());
+        two_waiting(&rig, &client, &provider);
+        client.shutdown();
+        wait_for("the sense to go", || !rig.host.is_connected("chat"));
+        clock.advance(15_000);
+        // Its reconnect owns them now.
+        assert_eq!(rig.host.poll_outage_replays(), 0);
+
+        let db = db_of(&rig);
+        hide(&db, "turn_attempts");
+        let (client, rec) = connected(&rig, text_caps());
+        wait_for("the listing to fail", || {
+            alerts(&rig, "turn_recovery_failed") == 1
+        });
+        assert!(rig.host.wait_idle(T));
+        if hours == 1 {
+            poll_for_an_hour(&rig, &clock);
+            // After 0 s, 15 s, 75 s and then every 4 minutes.
+            assert_eq!(alerts(&rig, "turn_recovery_failed"), 17);
+        }
+        mend(&db, "turn_attempts");
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        assert!(answers(&rec).is_empty(), "not before its wait is over");
+        clock.advance(240_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        let mut told = answers(&rec);
+        told.sort();
+        assert_eq!(told, ["answer: and here?", "answer: are you there?"]);
+        clock.advance(240_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(answers(&rec).len(), 2, "each is answered once");
+        assert_eq!(host_events(&rig, "connected").len(), 2);
+        client.shutdown();
+    }
+}
+
+/// The host's own thread does it, with no turn booked to keep it awake.
+#[test]
+fn the_hosts_own_thread_lists_the_turns_again() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |c| {
         c.outage_replay.tick = Some(Duration::from_millis(5));
     });
-    let (client, _rec) = connected(&rig, text_caps());
-    fail_first_attempt(&rig, &client, &provider);
-    client.shutdown();
-    wait_for("the sense to go", || !rig.host.is_connected("chat"));
-    provider.set_down(false);
-    clock.advance(15_000);
-    assert_eq!(rig.host.poll_outage_replays(), 0);
-
-    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
-    db.execute_batch(
-        "ALTER TABLE turn_attempts RENAME TO turn_attempts_hidden; \
-         CREATE VIEW turn_attempts AS SELECT * FROM missing_recovery_table;",
-    )
-    .unwrap();
-    let (client, rec) = connected(&rig, text_caps());
-    wait_for("the reconnect's failed recovery read", || {
-        host_events(&rig, "alert")
-            .iter()
-            .any(|event| event.attrs["kind"] == "turn_recovery_failed")
-    });
-    db.execute_batch(
-        "DROP VIEW turn_attempts; ALTER TABLE turn_attempts_hidden RENAME TO turn_attempts;",
-    )
-    .unwrap();
-    clock.advance(15_000);
-    wait_for("the retried recovery answer", || {
-        turn(&rig, KEY).0 == TurnStatus::Completed
-    });
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.texts().last().unwrap(), "answer: are you there?");
-    assert_eq!(provider.runs(), 2);
-    assert_eq!(host_events(&rig, "connected").len(), 2);
-    client.shutdown();
-}
-
-#[test]
-fn an_unreadable_turn_does_not_block_another_conversations_retry() {
-    let provider = Arc::new(Provider::default());
-    let (rig, _) = rig(provider.runner(), |_| {});
     let (client, _) = connected(&rig, text_caps());
-
-    provider.set_down(true);
-    client
-        .send_inbound(&dm("m1", "this turn will be unreadable"))
-        .unwrap();
-    client
-        .send_inbound(&inbound(
-            "chat-dm",
-            "c2",
-            "alice-ext",
-            "m2",
-            "this turn should still be answered",
-        ))
-        .unwrap();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
-    assert_eq!(turn(&rig, KEY2), (TurnStatus::Pending, 1));
-
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
     client.shutdown();
     wait_for("the sense to go", || !rig.host.is_connected("chat"));
-    provider.set_down(false);
-    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
-    db.execute_batch(
-        "DROP INDEX inbound_chat; DROP INDEX inbound_activity; \
-         PRAGMA ignore_check_constraints = ON;",
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE inbound_journal SET payload = 'not json' WHERE idempotency_key = ?1",
-        [KEY],
-    )
-    .unwrap();
-
-    let (retry_client, rec) = connected(&rig, text_caps());
-    wait_for("the readable sense's turn to complete", || {
-        turn(&rig, KEY2).0 == TurnStatus::Completed
+    let db = db_of(&rig);
+    hide(&db, "turn_attempts");
+    clock.advance(15_000);
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("the listing to fail", || {
+        alerts(&rig, "turn_recovery_failed") == 1
     });
+    mend(&db, "turn_attempts");
+    clock.advance(15_000);
+    wait_for("the answer", || !answers(&rec).is_empty());
     assert!(rig.host.wait_idle(T));
-    let bad_status: String = db
-        .query_row(
-            "SELECT status FROM turn_attempts WHERE inbound_key = ?1",
-            [KEY],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(bad_status, "abandoned");
-    assert_eq!(
-        rec.texts().last().unwrap(),
-        "answer: this turn should still be answered"
-    );
-    assert_eq!(provider.runs(), 3);
-    assert!(
-        host_events(&rig, "alert")
-            .iter()
-            .any(|event| event.attrs["kind"] == "turn_recovery_unreadable")
-    );
-    retry_client.shutdown();
+    assert_eq!(answers(&rec), ["answer: are you there?"]);
+    client.shutdown();
 }
 
+/// While the agent is paused, or once the sense has left, the listing waits too.
 #[test]
-fn a_store_read_failure_while_checking_for_an_approval_rebooks_the_turn() {
+fn listing_turns_again_waits_for_a_pause_and_for_the_sense() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
-    let (client, rec) = connected(&rig, text_caps());
+    let (client, _) = connected(&rig, text_caps());
     fail_first_attempt(&rig, &client, &provider);
     provider.set_down(false);
-
-    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
-    db.execute_batch(
-        "ALTER TABLE side_effect_payloads RENAME TO side_effect_payloads_hidden; \
-         CREATE VIEW side_effect_payloads AS SELECT * FROM missing_recovery_table;",
-    )
-    .unwrap();
-    clock.advance(15_000);
-    assert_eq!(rig.host.poll_outage_replays(), 0);
-    assert!(
-        host_events(&rig, "alert")
-            .iter()
-            .any(|event| event.attrs["kind"] == "turn_recovery_failed")
-    );
-    db.execute_batch(
-        "DROP VIEW side_effect_payloads; \
-         ALTER TABLE side_effect_payloads_hidden RENAME TO side_effect_payloads;",
-    )
-    .unwrap();
-
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    let db = db_of(&rig);
+    hide(&db, "turn_attempts");
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("the listing to fail", || {
+        alerts(&rig, "turn_recovery_failed") == 1
+    });
+    assert!(rig.host.wait_idle(T));
+    mend(&db, "turn_attempts");
+    rig.store.set_flag("paused:chat", true, START_MS).unwrap();
     clock.advance(15_000);
     rig.host.poll_outage_replays();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
-    assert_eq!(
-        rec.texts()
-            .iter()
-            .filter(|text| text.as_str() == "answer: are you there?")
-            .count(),
-        1
-    );
-    assert_eq!(provider.runs(), 2);
+    assert!(answers(&rec).is_empty());
+    rig.store.set_flag("paused:chat", false, START_MS).unwrap();
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    rig.host.poll_outage_replays();
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("the reconnect's own replay", || !answers(&rec).is_empty());
+    rig.host.poll_outage_replays();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(answers(&rec), ["answer: are you there?"]);
     client.shutdown();
 }
 
+/// A damaged row of an unfinished turn, in this sense or another, beside a booked retry.
 #[test]
-fn a_failed_last_attempt_save_still_runs_its_clean_start() {
-    let runs = Arc::new(AtomicUsize::new(0));
-    let clean_starts = Arc::new(AtomicUsize::new(0));
-    let runner = {
-        let (runs, clean_starts) = (Arc::clone(&runs), Arc::clone(&clean_starts));
-        FnRunner::new(move |req, _| {
-            runs.fetch_add(1, Ordering::SeqCst);
-            if req.clean_context {
-                clean_starts.fetch_add(1, Ordering::SeqCst);
-                TurnReply::Text("clean-start answer".into())
-            } else {
+fn an_unreadable_turn_holds_up_no_other_and_is_left_as_it_is() {
+    let damage = [
+        "UPDATE inbound_journal SET payload = '{' WHERE idempotency_key = ?1",
+        "UPDATE turn_attempts SET attempts = -1 WHERE inbound_key = ?1",
+        "UPDATE turn_attempts SET attempts = 5000000000 WHERE inbound_key = ?1",
+        "UPDATE turn_attempts SET last_error = x'ff' WHERE inbound_key = ?1",
+    ];
+    for (sql, bad) in damage.iter().flat_map(|sql| [(sql, KEY), (sql, "other:x")]) {
+        let provider = Arc::new(Provider::default());
+        let (rig, clock) = rig(provider.runner(), |_| {});
+        let payload = json!({"sense_id": "other", "key": "other:x"});
+        let event = ouro_arc::InboundEvent {
+            transport: "other",
+            idempotency_key: "other:x",
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, START_MS).unwrap();
+        let (client, rec) = connected(&rig, text_caps());
+        two_waiting(&rig, &client, &provider);
+        let db = db_of(&rig);
+        // Only damage gets past the store's own checks, so the test must too.
+        db.execute_batch(
+            "DROP INDEX IF EXISTS inbound_chat; DROP INDEX IF EXISTS inbound_activity; \
+             PRAGMA ignore_check_constraints = ON;",
+        )
+        .unwrap();
+        db.execute(sql, [bad]).unwrap();
+        let status = || -> String {
+            let sql = "SELECT status FROM turn_attempts WHERE inbound_key = ?1";
+            db.query_row(sql, [bad], |r| r.get(0)).unwrap()
+        };
+        let before = status();
+        for _ in 0..3 {
+            clock.advance(15_000);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+        }
+        let healthy = match bad {
+            KEY => vec!["answer: and here?"],
+            _ => vec!["answer: are you there?", "answer: and here?"],
+        };
+        let mut told = answers(&rec);
+        told.sort_by_key(|text| text.contains("and here"));
+        assert_eq!(told, healthy, "{sql} {bad}");
+        client.shutdown();
+        wait_for("the sense to go", || !rig.host.is_connected("chat"));
+        let (client, rec) = connected(&rig, text_caps());
+        client
+            .send_inbound(&inbound("chat-dm", "c3", "alice-ext", "m3", "third"))
+            .unwrap();
+        wait_for("a new message's answer", || !answers(&rec).is_empty());
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(answers(&rec), ["answer: third"], "{sql} {bad}");
+        assert_eq!(status(), before, "{sql} {bad}");
+        assert_eq!(alerts(&rig, "turn_unreadable"), 1, "{sql} {bad}");
+        assert_eq!(alerts(&rig, "turn_recovery_failed"), 0);
+        client.shutdown();
+    }
+}
+
+/// What a replay reads before it knows whether the person had an answer already.
+#[test]
+fn a_replay_that_cannot_tell_whether_it_was_answered_looks_again() {
+    for (fact, landed) in [("answer", false), ("answer", true), ("side turn", false)] {
+        let provider = Arc::new(Provider::default());
+        let (rig, clock) = rig(provider.runner(), |_| {});
+        let (client, rec) = connected(&rig, text_caps());
+        fail_first_attempt(&rig, &client, &provider);
+        provider.set_down(false);
+        if landed {
+            let out = format!("out:{KEY}:1");
+            let attempt = SideEffectAttempt {
+                idempotency_key: &out,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            };
+            rig.store.begin_side_effect(&attempt, START_MS).unwrap();
+            let receipt = json!({"external_message_id": "x"});
+            rig.store.record_receipt(&out, &receipt, START_MS).unwrap();
+        }
+        let db = db_of(&rig);
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let back = format!("back:{KEY}");
+        if fact == "answer" {
+            hide(&db, "side_effect_payloads");
+        } else {
+            let event = ouro_arc::InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &back,
+                payload: &json!({"sense_id": "chat"}),
+            };
+            rig.store.record_inbound(&event, START_MS).unwrap();
+            db.execute(
+                "UPDATE turn_attempts SET status = '?' WHERE inbound_key = ?1",
+                [&back],
+            )
+            .unwrap();
+        }
+        clock.advance(15_000);
+        assert_eq!(rig.host.poll_outage_replays(), 0);
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(alerts(&rig, "turn_replay_failed"), 1, "{fact}");
+        assert!(answers(&rec).is_empty(), "{fact}");
+        if fact == "answer" {
+            mend(&db, "side_effect_payloads");
+        } else {
+            db.execute("DELETE FROM turn_attempts WHERE inbound_key = ?1", [&back])
+                .unwrap();
+        }
+        for _ in 0..2 {
+            clock.advance(15_000);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+        }
+        assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed, "{fact}");
+        let expected = usize::from(!landed);
+        assert_eq!(answers(&rec).len(), expected, "{fact}");
+        assert_eq!(provider.runs(), 1 + expected, "{fact}");
+        client.shutdown();
+    }
+}
+
+/// The save of its last failure fails, and then the one that gives it up may too.
+#[test]
+fn a_turn_whose_last_failure_cannot_be_saved_still_gets_its_one_clean_start() {
+    for closing_fails in [false, true] {
+        let clean_starts = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runner = {
+            let (runs, clean_starts) = (Arc::clone(&runs), Arc::clone(&clean_starts));
+            FnRunner::new(move |req, _| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                if req.clean_context {
+                    clean_starts.fetch_add(1, Ordering::SeqCst);
+                    return TurnReply::Text("answer: from a clean start".into());
+                }
                 TurnReply::Failed {
                     retryable: true,
                     outage: false,
                     detail: "transient model failure".into(),
                 }
-            }
-        })
-    };
-    let (rig, _) = rig(runner, |c| c.max_turn_attempts = 1);
-    let (client, rec) = connected(&rig, text_caps());
-    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER fail_clean_start_save BEFORE UPDATE ON turn_attempts \
-         WHEN NEW.status = 'running' AND NEW.last_error IS NOT NULL \
-         BEGIN SELECT RAISE(FAIL, 'injected clean-start save failure'); END;",
-    )
-    .unwrap();
-    client.send_inbound(&dm("m1", "are you there?")).unwrap();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(clean_starts.load(Ordering::SeqCst), 1);
-    assert_eq!(turn(&rig, KEY).0, TurnStatus::Abandoned);
-    assert_eq!(
-        rec.texts()
-            .iter()
-            .filter(|text| text.as_str() == "clean-start answer")
-            .count(),
-        1
-    );
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-    assert_eq!(clean_starts.load(Ordering::SeqCst), 1);
-    db.execute_batch("DROP TRIGGER fail_clean_start_save;")
+            })
+        };
+        let (rig, clock) = rig(runner, |c| c.max_turn_attempts = 2);
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("m1", "are you there?")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+        let db = db_of(&rig);
+        let statuses = if closing_fails {
+            "('running', 'abandoned')"
+        } else {
+            "('running')"
+        };
+        db.execute_batch(&format!(
+            "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
+             WHEN NEW.status IN {statuses} AND NEW.last_error IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END;"
+        ))
         .unwrap();
-    client.shutdown();
-}
-
-#[test]
-fn outage_replay_does_not_answer_a_turn_past_the_replay_window() {
-    let provider = Arc::new(Provider::default());
-    let (rig, clock) = rig(provider.runner(), |c| c.turn_replay_window_ms = 1_000);
-    let (client, rec) = connected(&rig, text_caps());
-    fail_first_attempt(&rig, &client, &provider);
-    provider.set_down(false);
-    clock.advance(16_001);
-
-    assert_eq!(rig.host.poll_outage_replays(), 0);
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(turn(&rig, KEY).0, TurnStatus::Abandoned);
-    assert!(
-        !rec.texts()
-            .iter()
-            .any(|text| text == "answer: are you there?")
-    );
-    client.shutdown();
-}
-
-#[test]
-fn repeated_store_failures_back_off_while_a_replay_claim_is_blocked() {
-    let provider = Arc::new(Provider::default());
-    let (rig, clock) = rig(provider.runner(), |c| {
-        c.turn_replay_window_ms = 2 * 3_600_000;
-    });
-    let (client, rec) = connected(&rig, text_caps());
-    fail_first_attempt(&rig, &client, &provider);
-    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
-    db.execute_batch(
-        "ALTER TABLE turn_attempts RENAME TO turn_attempts_hidden; \
-         CREATE VIEW turn_attempts AS SELECT * FROM missing_recovery_table;",
-    )
-    .unwrap();
-    clock.advance(15_000);
-    rig.host.poll_outage_replays();
-
-    for _ in 0..240 {
         clock.advance(15_000);
-        rig.host.poll_outage_replays();
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(clean_starts.load(Ordering::SeqCst), 1);
+        db.execute_batch("DROP TRIGGER unsaved;").unwrap();
+        for _ in 0..3 {
+            clock.advance(240_000);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+        }
+        assert_eq!(turn(&rig, KEY), (TurnStatus::Abandoned, 2));
+        assert_eq!(answers(&rec), ["answer: from a clean start"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        client.shutdown();
     }
-    let attempts = host_events(&rig, "alert")
-        .iter()
-        .filter(|event| event.attrs["kind"] == "outage_replay_failed")
-        .count();
-    assert_eq!(attempts, 17, "retry attempts during one hour");
+}
 
-    db.execute_batch(
-        "DROP VIEW turn_attempts; \
-         ALTER TABLE turn_attempts_hidden RENAME TO turn_attempts;",
-    )
-    .unwrap();
-    provider.set_down(false);
-    clock.advance(240_000);
-    rig.host.poll_outage_replays();
-    assert!(rig.host.wait_idle(T));
-    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
-    assert_eq!(
-        rec.texts()
-            .iter()
-            .filter(|text| text.as_str() == "answer: are you there?")
-            .count(),
-        1
-    );
-    client.shutdown();
+/// As a reconnect does, also when the store fails on giving it up.
+#[test]
+fn a_booked_turn_past_the_replay_window_is_given_up_unanswered() {
+    for save_fails in [false, true] {
+        let provider = Arc::new(Provider::default());
+        let (rig, clock) = rig(provider.runner(), |c| c.turn_replay_window_ms = 60_000);
+        let (client, rec) = connected(&rig, text_caps());
+        fail_first_attempt(&rig, &client, &provider);
+        provider.set_down(false);
+        let db = db_of(&rig);
+        clock.advance(60_001);
+        if save_fails {
+            db.execute_batch(
+                "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
+                 WHEN NEW.status = 'abandoned' \
+                 BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+            )
+            .unwrap();
+            assert_eq!(rig.host.poll_outage_replays(), 0);
+            assert_eq!(alerts(&rig, "turn_replay_failed"), 1);
+            db.execute_batch("DROP TRIGGER unsaved;").unwrap();
+            clock.advance(15_000);
+        }
+        assert_eq!(rig.host.poll_outage_replays(), 0);
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(turn(&rig, KEY).0, TurnStatus::Abandoned);
+        assert!(answers(&rec).is_empty());
+        assert_eq!(provider.runs(), 1);
+        client.shutdown();
+    }
+}
+
+/// Two turns wait. The claim takes both at once, so it is tried and told of once for the two.
+#[test]
+fn an_hour_of_store_failures_slows_down_and_costs_no_attempt() {
+    for (step, kind, told) in [
+        ("claim", "outage_replay_failed", 17),
+        ("read", "turn_replay_failed", 2 * 17),
+        ("start", "turn_not_started", 2 * 17),
+    ] {
+        let provider = Arc::new(Provider::default());
+        let (rig, clock) = rig(provider.runner(), |c| c.turn_replay_window_ms = DAY_MS);
+        let (client, rec) = connected(&rig, text_caps());
+        two_waiting(&rig, &client, &provider);
+        let db = db_of(&rig);
+        match step {
+            "claim" => hide(&db, "turn_attempts"),
+            "read" => hide(&db, "side_effect_payloads"),
+            _ => db
+                .execute_batch(
+                    "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
+                     WHEN NEW.status = 'running' \
+                     BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                )
+                .unwrap(),
+        }
+        poll_for_an_hour(&rig, &clock);
+        // At 15 s, 30 s, 90 s and then every 4 minutes.
+        assert_eq!(alerts(&rig, kind), told, "{step}");
+        match step {
+            "claim" => mend(&db, "turn_attempts"),
+            "read" => mend(&db, "side_effect_payloads"),
+            _ => db.execute_batch("DROP TRIGGER unsaved;").unwrap(),
+        }
+        clock.advance(240_000);
+        assert_eq!(rig.host.poll_outage_replays(), 2, "{step}");
+        assert!(rig.host.wait_idle(T));
+        for key in [KEY, KEY2] {
+            assert_eq!(turn(&rig, key), (TurnStatus::Completed, 2), "{step}");
+        }
+        assert_eq!(answers(&rec).len(), 2, "{step}");
+        assert_eq!(provider.runs(), 4, "{step}");
+        client.shutdown();
+    }
 }
 
 #[test]
