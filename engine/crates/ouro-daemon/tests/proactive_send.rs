@@ -2654,4 +2654,29 @@ fn a_job_hears_that_nobody_answered_though_its_chat_talks_first() {
     assert!(job.contains("Done with the table."), "it went on: {job}");
 }
 
+#[test]
+fn a_clean_start_hears_that_the_job_has_the_answer() {
+    let (world, clock, _scheduler) = waiting_jobs(&["dinner"]);
+    let host = world.daemon.sense_host().unwrap();
+    // What the message decided can't be read, however often it is tried.
+    let next = world.keys.load(Ordering::SeqCst);
+    let store = world.daemon.arc_store().unwrap();
+    let decision = format!("decisions:turn:imessage:imessage:inbound-{next}");
+    store
+        .save_side_effect_payload(&decision, &json!({"kind": "approval"}))
+        .unwrap();
+    assert!(world.deliver_from(FAMILY_PHONE, "ari", "approve 101"));
+    assert!(host.wait_idle(WAIT));
+    for _ in 1..3 {
+        clock.advance(240_000);
+        assert_eq!(host.poll_outage_replays(), 1);
+        assert!(host.wait_idle(WAIT));
+    }
+    let requests = world.model.requests.lock().unwrap();
+    let told = requests.iter().flat_map(|r| &r.messages).map(|m| m.text());
+    let told: Vec<_> = told.filter(|t| t.contains("> approve 101")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("goes on in its own session"), "{told:?}");
+}
+
 mod handed_sends;

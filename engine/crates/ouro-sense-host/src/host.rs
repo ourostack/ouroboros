@@ -1142,6 +1142,10 @@ impl Host {
         {
             self.read_files(ctx.job);
             ctx.asked = written(&ctx.job.params);
+            // Such as that a job has the answer they wrote, so it isn't done here too.
+            if let Some(waited) = &ctx.job.waited {
+                ctx.asked = format!("{waited}\n{}", ctx.asked);
+            }
             for note in ctx.job.file_notes() {
                 ctx.asked.push('\n');
                 ctx.asked.push_str(&note);
