@@ -17,7 +17,6 @@ use ouro_daemon::control_api::read_descriptor;
 use ouro_daemon::credentials::{KeychainBackend, OsKeychain};
 use ouro_daemon::heart::copies;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
-use ouro_daemon::nerves::sense_checks::copy_with;
 use ouro_daemon::sense_bridge::ensure_sense_token;
 use ouro_daemon::senses::teams_endpoint::{self, Controller, Unready};
 use serde_json::{Value, json};
@@ -305,6 +304,46 @@ struct Connect<'a> {
     holds: Duration,
     /// Set while [`bring`] sets up several channels: what the one restart they share needs.
     bringing: Option<&'a RefCell<Option<Ready>>>,
+}
+
+/// The other machine that has a channel.
+struct Holder {
+    machine: String,
+    /// How long ago it was last heard from, once it has gone quiet without saying that it stopped.
+    silent_s: Option<u64>,
+}
+
+/// Which of the other `copies` has the channel `id`: one that runs, or else the one heard from
+/// last, whose silence is the longest to wait out.
+fn holder(copies: &[Value], id: &str) -> Option<Holder> {
+    let has = |c: &&Value| {
+        let senses = c["senses"].as_array();
+        c["here"] == false
+            && c["stopped"] != true
+            && senses.is_some_and(|all| all.iter().any(|s| s == id))
+    };
+    let seen = |c: &Value| c["seen_s_ago"].as_u64().unwrap_or_default();
+    let found = copies
+        .iter()
+        .filter(has)
+        .min_by_key(|c| (c["alive"] != true, seen(c)))?;
+    Some(Holder {
+        machine: found["name"].as_str()?.into(),
+        silent_s: (found["alive"] != true).then(|| seen(found)),
+    })
+}
+
+/// `2 minutes`, rounded up, so that waiting this long is always enough.
+fn minutes(s: u64) -> String {
+    match s.div_ceil(60).max(1) {
+        1 => "1 minute".into(),
+        n => format!("{n} minutes"),
+    }
+}
+
+/// How long until a machine that has been silent for `s` seconds no longer counts.
+fn minutes_left(s: u64) -> String {
+    minutes(LATELY_S.saturating_sub(s))
 }
 
 /// What holds once nothing stands in the way of setting a channel up.
@@ -968,18 +1007,37 @@ impl Connect<'_> {
     fn no_other_machine(&self) -> Result<(), Stop> {
         match self.elsewhere()? {
             None => Ok(()),
-            Some(machine) => Err((
+            Some(Holder {
+                machine,
+                silent_s: None,
+            }) => Err((
                 format!(
                     "`{}` is on {} from {machine}; nothing was changed",
                     self.agent, self.channel.name
                 ),
                 format!("leave it off here, or run this on {machine} to change it"),
             )),
+            Some(Holder {
+                machine,
+                silent_s: Some(s),
+            }) => Err((
+                format!(
+                    "{machine} had `{}` on {} and may still; it was last heard from {} ago. Nothing was changed",
+                    self.agent,
+                    self.channel.name,
+                    minutes(s)
+                ),
+                format!(
+                    "if `{}` no longer runs there, run this again in {}; or start it there and stop it with `ouro-v2 down`, and run this 3 minutes later",
+                    self.agent,
+                    minutes_left(s)
+                ),
+            )),
         }
     }
 
     /// The other machine that has this channel, when one does.
-    fn elsewhere(&self) -> Result<Option<String>, Stop> {
+    fn elsewhere(&self) -> Result<Option<Holder>, Stop> {
         let word = agent_word(self.bundle);
         let copies = (self.copies)();
         if !copies.is_array() {
@@ -1025,7 +1083,7 @@ impl Connect<'_> {
             all.retain(|c| c["seen_s_ago"].as_u64().is_some_and(|s| s < LATELY_S));
             all
         };
-        let other = || copy_with(&json!(lately()), self.channel.id).map(|(machine, _)| machine);
+        let other = || holder(&lately(), self.channel.id);
         // One that stopped just now may only be restarting, and then has it again.
         let may_return = || {
             lately().iter().any(|c| {
@@ -1046,8 +1104,8 @@ impl Connect<'_> {
             });
             heard = hears();
         }
-        if let Some(machine) = other() {
-            return Ok(Some(machine));
+        if let Some(holder) = other() {
+            return Ok(Some(holder));
         }
         let doctor = format!(
             "run `ouro doctor --agent {word}`, fix what it says about its copies, then run this again"

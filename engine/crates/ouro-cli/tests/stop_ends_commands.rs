@@ -136,6 +136,86 @@ fn a_daemon_told_to_stop_writes_its_last_changes_first() {
     assert!(grep.status.success(), "{reply}");
 }
 
+/// Its other machines wait for one that only went quiet, so launchd's signal has to end in the
+/// same last note as an ordinary stop.
+#[cfg(unix)]
+#[test]
+fn a_daemon_told_to_stop_tells_its_other_machines() {
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    for by_signal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "twin@ouro.local"]);
+        let remote = dir.path().join("remote.git");
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        let mut agent: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
+        agent["sync"] = json!({"enabled": true, "remote": "origin"});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        // The process's own home: the machine's id is made there.
+        let mut daemon = Daemon(
+            Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .args(["up", "--foreground", "--bundle"])
+                .arg(&root)
+                .env("HOME", dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // Another machine of the agent, with the same key. It reads the remote itself.
+        let laptop = dir.path().join("laptop.ouro");
+        std::fs::create_dir_all(laptop.join("state")).unwrap();
+        std::os::unix::fs::symlink(&remote, laptop.join("state/copies.git")).unwrap();
+        let doctor_reads = || {
+            std::fs::copy(
+                root.join("state/copies.key"),
+                laptop.join("state/copies.key"),
+            )
+            .ok()?;
+            let place = ouro_daemon::heart::copies::Place {
+                bundle: laptop.clone(),
+                remote: "origin".into(),
+                machine: "laptop".into(),
+                name: "laptop".into(),
+                host: String::new(),
+                vault: None,
+            };
+            let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+            let said = ouro_daemon::heart::copies::report_at(&place, now.as_millis() as u64);
+            said.as_array()?.first().cloned()
+        };
+        let desc = wait_for("it answers", || read_descriptor(&root));
+        let before = wait_for("its first note", doctor_reads);
+        assert_eq!(
+            (&before["stopped"], &before["alive"]),
+            (&json!(false), &json!(true)),
+            "{before}"
+        );
+
+        if by_signal {
+            assert!(signal("-TERM", &daemon.0.id().to_string()));
+        } else {
+            ControlClient::from_descriptor(&desc).shutdown().unwrap();
+        }
+        let ended = daemon.0.wait().unwrap();
+        assert_eq!(ended.signal(), by_signal.then_some(15));
+        let after = doctor_reads().unwrap();
+        assert_eq!(after["stopped"], true, "{after}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_daemon_after_one_that_was_killed_ends_the_command_it_left() {

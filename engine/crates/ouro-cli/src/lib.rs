@@ -2631,7 +2631,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         }
         // Before anything can arrive or fall due.
         ouro_arc::close_state(&root);
-        let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
+        let mut beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
             .map(PathBuf::from)
@@ -2734,7 +2734,12 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                drop(daemon.flush_snapshots_now());
+                // The signal ends this process, so nothing after this loop runs. Without the last
+                // note, the agent's other machines would wait for this one as if it had gone quiet.
+                drop(beating.take());
+            });
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {

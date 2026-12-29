@@ -444,12 +444,18 @@ impl Connect<'_> {
         let channel = self.channel;
         match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
-            Ok(Some(machine)) => {
-                let text = format!(
-                    "it stays on {machine}, which has it now. Once `{}` no longer runs there, run `{}` again.",
-                    self.agent,
-                    command(self.bundle)
-                );
+            Ok(Some(Holder { machine, silent_s })) => {
+                let (agent, again) = (self.agent, command(self.bundle));
+                let text = match silent_s {
+                    None => format!(
+                        "it stays on {machine}, which has it now. Once `{agent}` no longer runs there, run `{again}` again."
+                    ),
+                    Some(s) => format!(
+                        "{machine} had it and may still: it was last heard from {} ago and never said it stopped. If `{agent}` no longer runs there, run `{again}` again in {}.",
+                        minutes(s),
+                        minutes_left(s)
+                    ),
+                };
                 return Brought::new(channel, "elsewhere", text);
             }
             Ok(None) => {}
