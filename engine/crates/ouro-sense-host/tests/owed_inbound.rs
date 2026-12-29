@@ -685,8 +685,13 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
         &client,
         &in_group("e1", "juno-ext", "Are we on for Thursday?"),
     );
+    // The next question is in another thread. Recovery still covers both.
+    d.clock.advance(1_000);
+    let mut next = in_group("e2", "juno-ext", "Which book?");
+    next.thread_id = Some("reading".into());
+    send(&d, &client, &next);
     // The agent answered by hand, outside any turn.
-    d.clock.advance(HOUR);
+    d.clock.advance(HOUR - 1_000);
     d.rig
         .host
         .send_proactive("chat", GROUP, "Yes, Thursday is on.", "hand-1")
@@ -700,6 +705,10 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     assert!(d.rig.host.wait_idle(T));
     let brief = owed_turns(&seen).remove(0);
     assert!(
+        brief.contains("Which book?") && brief.contains("Are we on for Thursday?"),
+        "{brief}"
+    );
+    assert!(
         brief.contains(
             "Since the oldest of them, you sent this chat (newest first); if that already \
              answered them, reply NO_REPLY:\n- 60 min ago: Yes, Thursday is on."
@@ -709,7 +718,7 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     assert!(sent_to(&rec, GROUP).is_empty());
     assert_eq!(
         owed(&d),
-        vec![(GROUP.into(), 1)],
+        vec![(GROUP.into(), 2)],
         "a proactive send alone does not confirm which question was answered"
     );
     stop(d, client);

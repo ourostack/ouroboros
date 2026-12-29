@@ -1672,11 +1672,13 @@ impl Host {
         let conversation_id = &job.params.conversation_id;
         let sent = |which| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
+            // A hand-off addresses the main session. Recovery, unlike a hand-off,
+            // considers unanswered messages from the whole chat.
+            let thread = same_thread(&job.params.transport, None);
             self.recent_sends(
-                which,
+                &format!("{which} {thread}"),
                 &job.params.transport,
                 conversation_id,
-                None,
                 since,
                 all,
             )
@@ -3824,14 +3826,7 @@ impl Host {
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let recent = self.recent_sends(
-            LANDED,
-            &p.transport,
-            &p.conversation_id,
-            p.thread_id.as_deref(),
-            0,
-            RECENT_SENDS,
-        );
+        let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let heard = match (check_first, ctx.wrote) {
@@ -3962,11 +3957,10 @@ impl Host {
         which: &str,
         transport: &str,
         conversation_id: &str,
-        thread_id: Option<&str>,
         since_ms: u64,
         most: usize,
     ) -> Vec<(u64, String)> {
-        if [transport, conversation_id, thread_id.unwrap_or_default()]
+        if [transport, conversation_id]
             .iter()
             .any(|v| v.contains('\0'))
         {
@@ -3979,13 +3973,11 @@ impl Host {
              WHERE j.action = {action} AND {which} AND j.attempted_at_ms >= {since_ms} \
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') = {conversation} \
-             {thread} \
              AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> '' \
              ORDER BY j.attempted_at_ms DESC LIMIT {limit}",
             action = sql_text(method::OUTBOUND),
             transport = sql_text(transport),
             conversation = sql_text(conversation_id),
-            thread = same_thread(transport, thread_id),
             limit = most,
         );
         let found = self.inner.store.query_readonly(
