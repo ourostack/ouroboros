@@ -2685,20 +2685,26 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             eprintln!("{TOOL_NAME}: {}", minder.trim());
         }
         drop(starting);
-        let syncing = sync::start(daemon.bundle().root());
+        let mut syncing = Some(sync::start(daemon.bundle().root()));
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                if let Some(syncing) = syncing.take() {
+                    syncing.stop();
+                }
+                drop(daemon.flush_snapshots_now());
+            });
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
         }
         let _ = daemon.flush_snapshots_now();
-        // First, so its descriptor is gone before a next daemon writes its own: sync may take a
-        // while to finish its step.
+        if let Some(syncing) = syncing.take() {
+            syncing.stop();
+        }
+        ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
         drop(server);
-        syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));

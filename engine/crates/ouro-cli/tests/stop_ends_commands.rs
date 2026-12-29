@@ -138,6 +138,115 @@ fn a_daemon_told_to_stop_writes_its_last_changes_first() {
 
 #[cfg(unix)]
 #[test]
+fn signal_and_control_shutdown_finish_bundle_maintenance_and_its_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for stop in ["signal", "control", "control-then-signal"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let agent_path = root.join("agent.json");
+        let mut agent: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+        agent["sync"] = json!({"enabled": true});
+        std::fs::write(&agent_path, agent.to_string()).unwrap();
+        let script = r#"set -e
+git init -q --bare -b main remote.git
+cd companion.ouro
+git init -q -b main
+git config user.name synthetic
+git config user.email synthetic@example.invalid
+git remote add origin ../remote.git
+git add -A && git -c commit.gpgsign=false commit -qm first
+git push -q origin main
+echo local > local.md
+cd .. && git clone -q remote.git other && cd other
+echo remote > remote.md && git add -A
+git -c user.name=synthetic -c user.email=synthetic@example.invalid -c commit.gpgsign=false commit -qm remote
+git push -q origin main"#;
+        let setup = Command::new("sh")
+            .args(["-ec", script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(setup.status.success(), "{:?}", setup);
+
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let git = bin.join("git");
+        std::fs::write(
+            &git,
+            r#"#!/bin/sh
+set -e
+export PATH="${PATH#*:}"
+case " $* " in
+  *" maintenance run "*)
+    sh -c 'echo $$ > "$1/state/tidy-child"; sleep 1; touch "$1/state/child-finished"' sh "$2"
+    git "$@"
+    touch "$2/state/tidy-finished"
+    exit 0 ;;
+esac
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut daemon = Daemon(
+            Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .args(["up", "--foreground", "--synthetic", "--bundle"])
+                .arg(&root)
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let child = wait_for("maintenance's child runs", || {
+            assert!(daemon.0.try_wait().unwrap().is_none());
+            std::fs::read_to_string(root.join("state/tidy-child")).ok()
+        });
+        assert!(signal("-0", child.trim()));
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("state/bundle-sync.json")).unwrap())
+                .unwrap();
+        assert!(state["problem"].is_null(), "{state}");
+        assert_eq!(state["maintenance"], json!(true));
+        let proof = Command::new("sh")
+            .args([
+                "-ec",
+                "git -C remote.git show main:local.md; git -C remote.git show main:remote.md",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(proof.status.success(), "{:?}", proof);
+        assert_eq!(String::from_utf8_lossy(&proof.stdout), "local\nremote\n");
+        if stop == "signal" {
+            assert!(signal("-TERM", &daemon.0.id().to_string()));
+        } else {
+            ControlClient::from_descriptor(&read_descriptor(&root).unwrap())
+                .shutdown()
+                .unwrap();
+            if stop == "control-then-signal" {
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(signal("-TERM", &daemon.0.id().to_string()));
+            }
+        }
+        let ended = wait_for("the daemon finishes maintenance and stops", || {
+            daemon.0.try_wait().unwrap()
+        });
+        assert_eq!(ended.signal(), (stop != "control").then_some(15));
+        assert!(root.join("state/child-finished").exists());
+        assert!(root.join("state/tidy-finished").exists());
+        assert!(!signal("-0", child.trim()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn the_daemon_after_one_that_was_killed_ends_the_command_it_left() {
     let ended = stopped_by(|daemon, _| assert!(signal("-KILL", daemon)));
     assert_eq!(ended, Some(9));

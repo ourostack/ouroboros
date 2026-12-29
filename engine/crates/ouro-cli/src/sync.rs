@@ -198,7 +198,11 @@ impl Repo<'_> {
 
     /// A step that may take minutes, and that a stopping daemon ends.
     fn long(&self, args: &[&str]) -> Result<String, String> {
-        self.run(args, None, LONG, self.stopped)
+        #[cfg(test)]
+        let limit = tests::NETWORK_LIMIT.with(Cell::get);
+        #[cfg(not(test))]
+        let limit = LONG;
+        self.run(args, None, limit, self.stopped)
             .map(|s| s.trim().to_string())
     }
 
@@ -1203,21 +1207,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
             "the remote has no `{branch}` yet, and a first push puts the whole bundle there. Once its owner agrees, run `git push {remote} {branch}` in the bundle"
         ));
     }
-    // The one step that also tidies the repository, and not behind this process's back.
-    repo.long(&[
-        "-c",
-        "gc.auto=6700",
-        "-c",
-        "maintenance.auto=true",
-        "-c",
-        "gc.autoDetach=false",
-        "-c",
-        "maintenance.autoDetach=false",
-        "fetch",
-        "--quiet",
-        remote,
-        &format!("+{head}:{theirs}"),
-    ])?;
+    repo.long(&["fetch", "--quiet", remote, &format!("+{head}:{theirs}")])?;
     let behind = format!("{head}..{theirs}");
     if repo.count(&behind)? > 0 {
         let ours = repo.git(&["rev-parse", &head])?;
@@ -1270,10 +1260,83 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn lock_path(root: &Path) -> PathBuf {
+    root.join("state/bundle-sync.lock")
+}
+
+fn lock(root: &Path, stopped: &AtomicBool) -> Result<fs::File, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path(root))
+        .map_err(|e| format!("could not open the bundle sync lock: {e}"))?;
+    loop {
+        if stopped.load(Ordering::SeqCst) {
+            return Err("the daemon stopped before this was done".into());
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("could not take the bundle sync lock: {e}")),
+        }
+    }
+}
+
+fn record(root: &Path, now: &Value) {
+    let pending = record_path(root).with_extension("json.new");
+    if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
+        .and_then(|()| fs::rename(&pending, record_path(root)))
+    {
+        eprintln!("bundle sync: could not record what happened: {e}");
+    }
+}
+
+/// Let tidying finish: interrupting a repack wastes its work and can leave its children running.
+/// The sync thread waits here, so neither another tidy nor the next sync overlaps it.
+fn tidy(root: &Path, to: &Settings, stopped: &AtomicBool) {
+    let repo = Repo {
+        root,
+        to,
+        stopped,
+        email: None,
+    };
+    if let Err(why) = repo.run(
+        &[
+            "-c",
+            "gc.auto=6700",
+            "-c",
+            "maintenance.auto=true",
+            "-c",
+            "gc.autoDetach=false",
+            "-c",
+            "maintenance.autoDetach=false",
+            "maintenance",
+            "run",
+            "--auto",
+        ],
+        None,
+        Duration::MAX,
+        &AtomicBool::new(false),
+    ) {
+        eprintln!("bundle sync: repository maintenance failed after sync: {why}");
+    }
+}
+
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
-    let before = last(root);
-    let done = cycle(root, to, stopped, 3);
+    // A replacement daemon may start while this one's foreground maintenance finishes.
+    let locked = lock(root, stopped);
+    let mut before = last(root);
+    if locked.is_ok() && before["maintenance"] == json!(true) {
+        before["maintenance"] = json!(false);
+        record(root, &before);
+    }
+    let done = locked
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|_| cycle(root, to, stopped, 3));
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -1292,11 +1355,14 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         now["pushed"] = before["pushed"].clone();
     }
     now["at_ms"] = json!(SystemClock.now_ms());
-    let pending = record_path(root).with_extension("json.new");
-    if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
-        .and_then(|()| fs::rename(&pending, record_path(root)))
-    {
-        eprintln!("bundle sync: could not record what happened: {e}");
+    let maintaining = ok && !stopped.load(Ordering::SeqCst);
+    now["maintenance"] = json!(maintaining);
+    record(root, &now);
+    if maintaining {
+        tidy(root, to, stopped);
+        now["maintenance"] = json!(false);
+        now["at_ms"] = json!(SystemClock.now_ms());
+        record(root, &now);
     }
     ok
 }
@@ -1319,8 +1385,15 @@ pub(crate) fn start(root: &Path) -> Syncing {
 pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     settings(root)?;
     let mut last = last(root);
+    let maintaining = last["maintenance"] == json!(true)
+        && fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path(root))
+            .is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    last["maintenance"] = json!(maintaining);
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
-    if age.is_none_or(|age| age > SYNC_STALE_MS) {
+    if !maintaining && age.is_none_or(|age| age > SYNC_STALE_MS) {
         last = json!({"pushed": last["pushed"], "problem": match age {
             None => "it has not run yet: the daemon syncs when it starts and every 15 minutes".to_string(),
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
@@ -1368,6 +1441,9 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         ),
     };
     let mut fix = None;
+    if report["maintenance"] == json!(true) {
+        said.push_str(". Repository maintenance is running");
+    }
     if pushed["bytes"].as_u64().is_some_and(|b| b > BIG_PUSH) {
         said.push_str(". Warning: that push was over 200 MB, and GitHub refuses one over 2 GB");
         fix = Some("find what grew and add it to the bundle's `.gitignore` if it needn't be kept off this machine".to_string());
@@ -1402,6 +1478,261 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static NETWORK_LIMIT: Cell<Duration> = const { Cell::new(LONG) };
+    }
+
+    #[cfg(unix)]
+    mod maintenance {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        // A child test alone sees this git. Its two copies, commits, remote and repack are real.
+        fn with_git(mode: &str) -> bool {
+            if std::env::var_os("OURO_TEST_TIDY").is_some() {
+                NETWORK_LIMIT.with(|limit| limit.set(Duration::from_millis(200)));
+                return true;
+            }
+            let bin = tempfile::tempdir().unwrap();
+            let git = bin.path().join("git");
+            fs::write(
+                &git,
+                r#"#!/bin/sh
+set -e
+export PATH="${PATH#*:}"
+case " $* " in
+  *" -C "*" fetch "*|*" -C "*" push "*)
+    case " $* " in
+      *" $OURO_TEST_TIDY "*)
+        touch "$2/state/transfer"
+        exec sleep 30 ;;
+    esac ;;
+esac
+tidy() {
+    root=$2
+    test ! -e "$root/state/tidying"
+    touch "$root/state/tidying"
+    echo start >> "$root/state/tidy-tries"
+    if test "$OURO_TEST_TIDY" = failed; then
+        rm "$root/state/tidying"
+        echo 'controlled maintenance failure' >&2
+        exit 1
+    fi
+    sleep 0.4
+    export GIT_TRACE2_EVENT="$root/state/maintenance-trace"
+    git "$@"
+    echo end >> "$root/state/tidy-tries"
+    rm "$root/state/tidying"
+}
+case " $* " in
+  *" fetch "*" maintenance.auto=true "*|*" maintenance.auto=true "*" fetch "*)
+    git "$@"
+    tidy "$@"
+    exit 0 ;;
+  *" maintenance run "*)
+    test -f "$2/state/bundle-sync.json"
+    ! grep -q '"problem"' "$2/state/bundle-sync.json"
+    tidy "$@"
+    exit 0 ;;
+esac
+exec git "$@"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .env("OURO_TEST_TIDY", mode)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.path().display(),
+                        std::env::var("PATH").unwrap()
+                    ),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success());
+            false
+        }
+
+        fn copies() -> World {
+            let w = World::new();
+            w.sh("echo local > twin.ouro/diary.md
+                  cd other && echo remote > remote.md && git add -A && git commit -qm remote && git push -q");
+            w
+        }
+
+        fn both_reached(w: &World) {
+            assert!(last(&w.bundle()).get("problem").is_none());
+            assert!(w.line().0, "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C remote.git show main:remote.md"), "remote");
+            w.sh("git -C remote.git merge-base --is-ancestor \"$(git -C other rev-parse HEAD)\" main
+                  git -C remote.git merge-base --is-ancestor \"$(git -C twin.ouro rev-parse HEAD)\" main");
+        }
+
+        #[test]
+        fn slow_maintenance_finishes_after_both_copies_are_saved_without_restarting() {
+            if !with_git("slow") {
+                return;
+            }
+            let w = copies();
+            w.sh("cd twin.ouro && mkdir state/objects
+                  i=0; while test $i -lt 32768; do
+                    echo \"synthetic object $i\" > state/objects/$i
+                    echo state/objects/$i
+                    i=$((i + 1))
+                  done > state/objects/list
+                  git hash-object -w --stdin-paths < state/objects/list > /dev/null");
+            let started = Instant::now();
+            assert!(w.sync(), "{:?}", w.line());
+            assert!(started.elapsed() > Duration::from_millis(400));
+            both_reached(&w);
+            assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start\nend");
+            assert!(!w.bundle().join("state/tidying").exists());
+            w.sh("git -C twin.ouro fsck --no-dangling");
+            assert!(!w.sh("ls twin.ouro/.git/objects/pack/*.pack").is_empty());
+            let trace = fs::read_to_string(w.bundle().join("state/maintenance-trace")).unwrap();
+            assert!(trace.contains("\"repack\""), "{trace}");
+            assert!(!trace.contains("\"--detach\""), "{trace}");
+            assert!(w.sync(), "{:?}", w.line());
+            both_reached(&w);
+            assert_eq!(
+                w.sh("cat twin.ouro/state/tidy-tries"),
+                "start\nend\nstart\nend"
+            );
+        }
+
+        #[test]
+        fn failed_maintenance_does_not_turn_a_saved_sync_red() {
+            if !with_git("failed") {
+                return;
+            }
+            let w = copies();
+            assert!(w.sync(), "{:?}", w.line());
+            both_reached(&w);
+            assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start");
+            assert!(!w.bundle().join("state/tidying").exists());
+        }
+
+        fn hung_transfer(step: &str) {
+            if !with_git(step) {
+                return;
+            }
+            let w = copies();
+            let remote = w.sh("git -C remote.git rev-parse main");
+            let started = Instant::now();
+            assert!(!w.sync());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(w.line().1.contains("no answer"), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+            assert!(!w.bundle().join("state/tidy-tries").exists());
+        }
+
+        #[test]
+        fn a_hung_fetch_still_times_out_and_is_reported() {
+            hung_transfer("fetch");
+        }
+
+        #[test]
+        fn a_hung_push_still_times_out_and_is_reported() {
+            hung_transfer("push");
+        }
+
+        #[test]
+        fn a_replacement_fetch_does_not_revive_abandoned_maintenance() {
+            if !with_git("fetch") {
+                return;
+            }
+            let w = copies();
+            let root = w.bundle();
+            record(&root, &json!({"at_ms": 1, "maintenance": true}));
+            let to = settings(&root).unwrap();
+            thread::scope(|scope| {
+                let replacing = scope.spawn(|| {
+                    NETWORK_LIMIT.with(|limit| limit.set(Duration::from_millis(200)));
+                    sync(&root, &to, &AtomicBool::new(false))
+                });
+                let started = Instant::now();
+                while !root.join("state/transfer").exists() {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let stale = report(&root, SystemClock.now_ms()).unwrap();
+                assert_eq!(stale["stopped"], json!(true), "{stale}");
+                assert!(!says(&stale).1.contains("maintenance is running"));
+                assert!(!replacing.join().unwrap());
+            });
+        }
+
+        #[test]
+        fn stopping_waits_for_foreground_maintenance_without_starting_another_sync() {
+            if !with_git("slow") {
+                return;
+            }
+            let w = copies();
+            let syncing = start(&w.bundle());
+            let started = Instant::now();
+            while !w.bundle().join("state/tidying").exists() {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(5));
+            }
+            both_reached(&w);
+            let later = SystemClock.now_ms() + SYNC_STALE_MS + 1;
+            let active = report(&w.bundle(), later).unwrap();
+            assert!(active["problem"].is_null(), "{active}");
+            assert!(says(&active).1.contains("maintenance is running"));
+            syncing.stop();
+            assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start\nend");
+            assert!(!w.bundle().join("state/tidying").exists());
+            both_reached(&w);
+            assert_eq!(last(&w.bundle())["maintenance"], json!(false));
+            assert!(!says(&report(&w.bundle(), later).unwrap()).0);
+        }
+
+        #[test]
+        fn automatic_maintenance_leaves_a_small_repository_unpacked() {
+            if !with_git("slow") {
+                return;
+            }
+            let w = copies();
+            assert!(w.sync(), "{:?}", w.line());
+            both_reached(&w);
+            let trace = fs::read_to_string(w.bundle().join("state/maintenance-trace")).unwrap();
+            assert!(!trace.contains("\"repack\""), "{trace}");
+            assert_eq!(w.sh("ls twin.ouro/.git/objects/pack | wc -l"), "0");
+        }
+
+        #[test]
+        fn another_sync_waits_for_maintenance_and_can_stop_while_waiting() {
+            if !with_git("slow") {
+                return;
+            }
+            let w = copies();
+            let root = w.bundle();
+            let to = settings(&root).unwrap();
+            let stopped = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let first = scope.spawn(|| sync(&root, &to, &AtomicBool::new(false)));
+                let started = Instant::now();
+                while !root.join("state/tidying").exists() {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let second = scope.spawn(|| sync(&root, &to, &stopped));
+                thread::sleep(Duration::from_millis(50));
+                assert!(!second.is_finished());
+                stopped.store(true, Ordering::SeqCst);
+                assert!(!second.join().unwrap());
+                assert!(first.join().unwrap());
+            });
+            both_reached(&w);
+            assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start\nend");
+        }
+    }
 
     struct World {
         dir: tempfile::TempDir,

@@ -1,0 +1,1 @@
+Bundle sync saves both copies' work to the remote before tidying the repository. Foreground maintenance can finish a slow repack without using the fetch deadline or reporting a failed sync; it finishes before the next sync starts. Hung fetches and pushes still time out.
