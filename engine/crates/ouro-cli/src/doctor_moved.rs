@@ -691,7 +691,7 @@ mod tests {
         let mut data = report();
         data["diagnostics"] = json!([
             {"code": "waiting_for_machine", "severity": "error", "actor": "human-choice",
-                "message": "Waiting for old-mac (id-1): watch `build`", "repair": "Reconnect it"},
+                "message": "Waiting for id-1: watch `build`", "repair": "Reconnect old-mac"},
             {"code": "other", "severity": "error", "message": "something else"},
         ]);
         let facts = facts(false, true);
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(left.state, State::Not);
         let text = rendered(&all, &facts.elsewhere);
         assert!(
-            text.contains("watch `build`") && text.contains("Fix: Reconnect it"),
+            text.contains("watch `build`") && text.contains("Fix: Reconnect old-mac"),
             "{text}"
         );
         assert!(!text.contains("something else"), "{text}");

@@ -1068,12 +1068,14 @@ impl Copies {
         state.worked.clone()
     }
 
-    /// Takes over what this machine's last note said worked, which a restart would forget.
-    fn recall_working(&self) {
+    /// Takes over what this machine's last note said worked, which a restart would forget. `fetched`
+    /// says that the notes were just brought from the remote.
+    fn recall_working(&self, fetched: bool) {
         let (notes, _) = read_notes(&self.place).unwrap_or_default();
         let own = notes.into_iter().find(|n| n.machine == self.place.machine);
         let mut state = lock(&self.state);
-        state.recalled = true;
+        // Unless the remote was read, it may have a later note than the one here.
+        state.recalled |= fetched || state.read_ms > 0;
         let Some(own) = own else {
             return;
         };
@@ -1314,11 +1316,11 @@ impl Copies {
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-        // A note can go out before the first beat, as when a machine is declared lost while the
-        // vault is asked for the key. It replaces the last one, so it says what that one did.
+        // This replaces the last note, so it says what that one did, also before the first beat has
+        // read it, as when a machine is declared lost while the vault is asked for the key.
         if !lock(&self.state).recalled {
             self.fetch_notes()?;
-            self.recall_working();
+            self.recall_working(true);
         }
         let now = self.clock.now_ms();
         let note = self.note(now, stopped)?;
@@ -2035,7 +2037,7 @@ impl Copies {
             if !self.first_read() {
                 return;
             }
-            self.recall_working();
+            self.recall_working(false);
         } else {
             let _ = self.have_key();
         }

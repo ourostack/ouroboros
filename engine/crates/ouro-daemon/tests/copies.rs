@@ -1730,6 +1730,36 @@ fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
     assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
 }
 
+/// The network may come up between the first look at the notes and this copy's own.
+#[test]
+fn a_first_note_waits_until_the_last_one_was_read() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    std::fs::remove_dir_all(w.root("studio").join("state/copies.git")).unwrap();
+    let reads = |by: &str| {
+        let config = ["config", "remote.origin.uploadpack", by];
+        git(&w.root("studio"), &config);
+    };
+    reads("false");
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+    reads("git-upload-pack");
+    again.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+}
+
 /// A copy on its own seldom writes a note, and its machine may stop without a last one.
 #[test]
 fn a_copy_on_its_own_says_at_once_what_newly_works() {
@@ -2068,7 +2098,7 @@ mod machine_loss {
             .status
     }
 
-    /// As while a restarted daemon still waits for its vault.
+    /// As when a restarted daemon hasn't read the notes yet.
     #[test]
     fn a_loss_declared_before_the_first_beat_keeps_what_last_worked_here() {
         let w = World::new();

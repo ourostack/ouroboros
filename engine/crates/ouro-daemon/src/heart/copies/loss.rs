@@ -168,10 +168,12 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
             continue;
         }
         let machine = label(&id);
-        let named = if group.name.is_empty() || group.name == machine {
-            machine.to_string()
+        // Its name goes in the advice: doctor tells a problem from another by the message, and a
+        // name that is only sometimes known would make it a new one.
+        let named = if group.name.is_empty() {
+            "it"
         } else {
-            format!("{} ({machine})", group.name)
+            &group.name
         };
         let mut items = Vec::new();
         for (id, watch) in group.watches {
@@ -184,9 +186,9 @@ pub(crate) fn diagnostics(daemon: &Daemon) -> ouro_arc::Result<Vec<Diagnostic>> 
         items.extend(group.turns.iter().map(|key| format!("turn `{key}`")));
         out.push(Diagnostic::new(
             Severity::Error, WAITING,
-            daemon.redactor().redact(&format!("Waiting for {named}: {}", items.join("; "))),
+            daemon.redactor().redact(&format!("Waiting for {machine}: {}", items.join("; "))),
             RepairActor::HumanChoice,
-            format!("Reconnect it. Only if permanently lost, ask in a Family turn: `declare_machine_lost` with machine `{machine}`. Silence alone does not mean it is lost"),
+            format!("Reconnect {named}. Only if permanently lost, ask in a Family turn: `declare_machine_lost` with machine `{machine}`. Silence alone does not mean it is lost"),
         ));
     }
     Ok(out)
