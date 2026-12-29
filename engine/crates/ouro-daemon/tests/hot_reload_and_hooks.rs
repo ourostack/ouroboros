@@ -660,3 +660,37 @@ fn doctor_names_friend_files_that_claim_one_sender() {
     );
     assert!(!says.contains("0004"), "{says}");
 }
+
+/// friends' `upsert_group` puts a group chat's own id on everyone in it, as if it were theirs.
+#[test]
+fn doctor_says_nothing_of_friends_who_are_in_one_group_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let groups = [
+        ("imessage-handle", "group:any;+;g1"),
+        ("imessage-handle", "imessage:any;+;chat123456789"),
+        ("imessage-handle", "book club"),
+        ("aad", "group:team-chat"),
+        ("aad", "19:abc123@thread.v2"),
+        ("aad", "teams:19:meeting_abc@thread.v2"),
+        ("telegram-user", "-1001234567890"),
+        ("email-address", "group:book-club@example.com"),
+        ("a2a-agent", "group:any;+;g1"),
+        ("local", "group:family"),
+    ];
+    for (name, trust) in [
+        ("ana", "family"),
+        ("ben", "acquaintance"),
+        ("cy", "stranger"),
+    ] {
+        let ids: Vec<serde_json::Value> = (groups.iter())
+            .map(|(provider, id)| json!({"provider": provider, "externalId": id}))
+            .collect();
+        let file = json!({"id": name, "name": name, "trustLevel": trust, "externalIds": ids});
+        write(&root, &format!("friends/{name}.json"), &file.to_string());
+    }
+    let doctor = Daemon::open(&root).unwrap().doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let shared = found.iter().any(|x| x["code"] == "friends_share_a_sender");
+    assert!(!shared, "{found:?}");
+}
