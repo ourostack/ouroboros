@@ -17,6 +17,7 @@ use ouro_core::turn::TurnError;
 use ouro_core::{ModelError, OsRng, random_hex};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::PoisonError;
 
 /// The conversation `ouro-v2 doctor` tells the agent its news in.
@@ -32,9 +33,22 @@ const TRY_AGAIN_MS: u64 = 300_000;
 /// 8 KB: Slugger's session on ouroboros#4893 2026-12-29, several alerts fit and it is a small part of any model's window; guess, not measured
 const MAX_SHOWN_BYTES: usize = 8_000;
 
-/// How long until failed messages are looked at again whose sender is in a turn that shows them.
+/// How many failed messages one wake lists. The rest come in the next, five minutes later.
+/// 50: Slugger's session on ouroboros#4893 2026-12-29, more than one incident has left so far and a short read; guess, not measured
+const MAX_LISTED: usize = 50;
+
+/// How long until failed messages are looked at again whose sender is in a turn, which may show them.
 /// Slugger's session on ouroboros#4893, 2026-12-29: a guess; a look costs a query and no model.
 const LOOK_AGAIN_MS: u64 = 60_000;
+
+/// What the wake for failed messages has done so far.
+#[derive(Default)]
+pub(crate) struct UnansweredWake {
+    /// The keys its latest run lists.
+    telling: Vec<String>,
+    /// The keys in lists the model refused. Listed again, they could have the others refused too.
+    refused: HashSet<String>,
+}
 
 /// Whether whoever could be told that a turn failed with `why` knows: they ran the command, or
 /// stopped the turn, or it stood still and the agent was told then.
@@ -47,7 +61,7 @@ pub(crate) fn sender_sees_to_it(turn: &Value, why: &str) -> bool {
     known(turn, why) || turn["session"] == DOCTOR
 }
 
-/// Whether a turn failed with `why` because no model could be reached. Any other failure can come
+/// Whether a turn failed with `why` because no model could be reached. Another failure may come
 /// from the message itself, and would then fail each turn that shows it.
 fn in_an_outage(why: &str) -> bool {
     let why = why.strip_prefix("turn failed: ").unwrap_or(why);
@@ -205,10 +219,10 @@ impl Daemon {
                 && turn.payload["sense_id"].is_null()
                 && turn.inbound_key != key
                 && !is_occurrence(&turn.inbound_key)
-                && turn
-                    .last_error
-                    .as_ref()
-                    .is_some_and(|why| in_an_outage(why) && !known(&turn.payload, why))
+                && turn.last_error.as_ref().is_some_and(|why| {
+                    let same = turn.payload["message"] == req.message.as_str();
+                    (same || in_an_outage(why)) && !known(&turn.payload, why)
+                })
                 && request(turn)
                     .and_then(|earlier| asked_by(&earlier))
                     .as_ref()
@@ -222,10 +236,12 @@ impl Daemon {
         for turn in failed.iter().rev() {
             let said = turn.payload["message"].as_str().unwrap_or_default();
             if !shown.iter().any(|(other, _)| *other == said) {
-                if bytes + said.len() > MAX_SHOWN_BYTES {
+                // The new message itself isn't repeated.
+                let adds = if said == req.message { 0 } else { said.len() };
+                if bytes + adds > MAX_SHOWN_BYTES {
                     continue;
                 }
-                bytes += said.len();
+                bytes += adds;
                 shown.push((said, turn));
             }
             keys.push(turn.inbound_key.clone());
@@ -261,12 +277,16 @@ impl Daemon {
 
     /// The failed messages that a wake running on this machine lists.
     fn telling(&self, arc: &ArcStore) -> Result<Vec<String>> {
-        let told = self
+        let wake = self
             .unanswered_wake
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let running = !told.is_empty() && Self::unanswered_wake_is(arc, &["running"])?;
-        Ok(if running { told.clone() } else { Vec::new() })
+        let running = !wake.telling.is_empty() && Self::unanswered_wake_is(arc, &["running"])?;
+        Ok(if running {
+            wake.telling.clone()
+        } else {
+            Vec::new()
+        })
     }
 
     /// Settles the failed messages `seen` accepts, because the agent has now seen them. One that
@@ -341,12 +361,13 @@ impl Daemon {
         id: &str,
         claim: &str,
     ) -> Result<Option<String>> {
-        let mut telling = self
+        let mut wake = self
             .unanswered_wake
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        telling.clear();
-        let failed = Self::unanswered(arc)?;
+        wake.telling.clear();
+        let mut failed = Self::unanswered(arc)?;
+        failed.retain(|t| !wake.refused.contains(&t.inbound_key));
         // A running turn of the same sender shows them, and settles them when it ends well.
         let boot = crate::hands::tools::child_registry::owner()["boot"].clone();
         let running = Self::unfinished(arc, |turn| {
@@ -362,6 +383,7 @@ impl Daemon {
                 let by = request(turn).and_then(|req| asked_by(&req));
                 !by.is_some_and(|by| shown_by.contains(&by))
             })
+            .take(MAX_LISTED)
             .map(|t| {
                 (
                     t.inbound_key.clone(),
@@ -370,7 +392,8 @@ impl Daemon {
             })
             .collect();
         if !untold.is_empty() {
-            telling.extend(untold.iter().map(|(key, _)| key.clone()));
+            wake.telling
+                .extend(untold.iter().map(|(key, _)| key.clone()));
             return Ok(Some(self.unanswered_list(arc, &untold)?));
         }
         let again = (!failed.is_empty()).then_some(LOOK_AGAIN_MS);
@@ -401,11 +424,18 @@ impl Daemon {
         if !refused {
             Self::saw_failed(arc, told)?;
         }
-        let _one_wake = self.unanswered_wake.lock();
+        let mut wake = self
+            .unanswered_wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let left = Self::unanswered(arc)?;
+        if refused {
+            let keys = left.iter().map(|t| &t.inbound_key);
+            wake.refused.extend(keys.filter(|key| told(key)).cloned());
+        }
         let again = left
             .iter()
-            .any(|t| !told(&t.inbound_key))
+            .any(|t| !told(&t.inbound_key) && !wake.refused.contains(&t.inbound_key))
             .then_some(TRY_AGAIN_MS);
         self.look_again(arc, id, claim, again)
     }

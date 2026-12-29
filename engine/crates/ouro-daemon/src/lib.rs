@@ -1054,8 +1054,7 @@ pub struct Daemon {
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
     /// Held while the one task that wakes the agent for failed messages is made, listed or settled.
-    /// Holds the keys its latest run lists.
-    unanswered_wake: Mutex<Vec<String>>,
+    unanswered_wake: Mutex<waiting::UnansweredWake>,
     #[cfg(windows)]
     foreground_exits: ouro_sandbox::ForegroundExits,
     #[cfg(windows)]
