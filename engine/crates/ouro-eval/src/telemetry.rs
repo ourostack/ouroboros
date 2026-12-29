@@ -171,7 +171,7 @@ impl HealingAction {
 
 /// The doctor codes the runtime self-healing checks raise at `Warning`, and the signature each
 /// counts under.
-const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 13] = [
+const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 14] = [
     (codes::TURN_STUCK, FailureDomain::Turn, None),
     (codes::OUTBOUND_SEND_UNRESOLVED, FailureDomain::Sense, None),
     (codes::HABIT_FAILING_REPEATEDLY, FailureDomain::Habit, None),
