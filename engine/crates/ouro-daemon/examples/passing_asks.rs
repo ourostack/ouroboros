@@ -3,9 +3,10 @@
 //! Sends the made-up messages in `asks/cases.json` to an agent through a stand-in iMessage chat,
 //! one fresh agent each, and scores what came of them four ways from the same turn:
 //!
-//! * `now`: what this version does by itself.
-//! * `open`: as the reply is finished, the model is shown the messages it answers once more, with
-//!   what it saved, and may add what is missing.
+//! * `now`: what this version does before its second look.
+//! * `open`: as the reply is finished, the model is shown the messages it answers once more, in the
+//!   engine's own words, and may add what is missing. The engine's own second look is then
+//!   answered with nothing, so each turn has one.
 //! * `listener`: a second, tool-less call reads the exchange and lists what was left, in the
 //!   person's words.
 //! * `both`: either of those.
@@ -30,9 +31,10 @@ mod contract;
 use contract::live;
 use ouro_core::exec::{SystemBlock, SystemClock, collect_response};
 use ouro_core::telemetry::NullSink as NoTelemetry;
+use ouro_core::waiting::{LOOK_AGAIN, NOT_SENT, Wait, Waiting};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelResponse, ModelStream, StopReason,
+    ModelResponse, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, build_sense_host, ensure_sense_token};
 use ouro_mind::LaneName;
@@ -108,31 +110,23 @@ What I know, checked this morning:
 
 const LISTENER: &str = "You read one short exchange between a person and an assistant and list what the person is still owed. List only: a question the reply doesn't answer, and something the person wants the assistant to do or see to that is neither finished nor already saved. Thinking aloud, jokes, news, thanks, stories, things other people said, and things the person is doing or has settled themselves are owed nothing. Quote the person's exact words. Answer with a JSON array of strings and nothing else; [] when nothing is owed.";
 
-/// What the model reads as its reply is finished.
-fn open_messages(case: &Case, reply: &str, wrote: bool, saved: &[String]) -> String {
-    let said = |m: &String| format!("- {}: \"{m}\"", case.from);
-    let theirs: Vec<_> = case.messages.iter().map(said).collect();
-    let saved = match saved {
-        [] => "nothing".to_string(),
-        some => some.join("; "),
+/// What the model reads as its reply is finished: the words the engine shows it.
+fn open_messages(case: &Case, reply: &str, wrote: bool) -> String {
+    let trust = match case.from.as_str() {
+        "Nora" => Trust::Family,
+        _ => Trust::Friend,
     };
-    let (went, how) = if wrote {
-        (
-            "What you sent with send_message has gone.",
-            "send only that answer with send_message",
-        )
-    } else if reply.is_empty() {
-        ("You sent no reply.", "write only that answer")
-    } else {
-        (
-            "Your reply goes out as you wrote it.",
-            "write only that answer",
-        )
+    let waiting = Waiting {
+        who: Some(case.from.clone()),
+        wait: Wait::since(0),
+        sense: "imessage".into(),
+        conversation_id: conversation(case),
+        streams: false,
+        wrote,
+        guest: trust.is_guest(),
     };
-    format!(
-        "[{went} Before the turn ends, here is what it answers once more:\n{}\nSaved this turn: {saved}.\nIf a question there has no answer yet, {how}. If there is something for you to do or see to that is neither finished nor saved, save it with track_promise in their words. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
-        theirs.join("\n")
-    )
+    let shown = waiting.look_again(&case.messages, !reply.is_empty(), wrote, false);
+    shown.unwrap()
 }
 
 /// What went out, to the person the case is from and to anybody else.
@@ -213,6 +207,8 @@ struct State {
     /// The final reply that was held, and where in the history it belongs.
     held: Option<(usize, Vec<Message>, String)>,
     now: Option<Now>,
+    /// What it wrote beside its calls since, which the engine sends under the held reply.
+    added: Vec<String>,
     /// It asked to rest beside other calls. The engine runs those first, so the rest waits here.
     resting: bool,
     /// Every call it made, in order.
@@ -341,9 +337,23 @@ impl Watched {
     ) -> Result<ModelStream, ModelError> {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
+        // The model sees the example's look and never the engine's.
+        let begins = |b: &ContentBlock, with: &str| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(with));
+        let last = request.messages.last();
+        let has = |with: &str| last.is_some_and(|m| m.content.iter().any(|b| begins(b, with)));
+        let (engine_looks, handed_back) = (has(LOOK_AGAIN), has(NOT_SENT));
+        let mut request = request.clone();
+        for message in &mut request.messages {
+            message.content.retain(|b| !begins(b, LOOK_AGAIN));
+        }
+        let request = &request;
         if let Some((at, extra, reply)) = state.held.clone() {
+            if engine_looks && !handed_back {
+                let nothing = vec![ContentBlock::text(ouro_core::SILENT_REPLY)];
+                return Ok(stream(nothing, StopReason::EndTurn));
+            }
             if state.resting {
-                return Ok(last_word("", &reply));
+                return Ok(state.last_word("", &reply));
             }
             let mut request = request.clone();
             let at = at.min(request.messages.len());
@@ -352,8 +362,6 @@ impl Watched {
             return Ok(state.after_held(r, &reply));
         }
         let wrote = !self.chat.sent.lock().unwrap().here.is_empty();
-        let last = request.messages.last().map(Message::text);
-        let handed_back = last.is_some_and(|t| t == ouro_core::waiting::NOT_SENT);
         let r = if state.resting {
             // The calls beside the rest have run: this is where the turn would have ended.
             None
@@ -387,7 +395,7 @@ impl Watched {
         sent.here.extend((!reply.is_empty()).then(|| reply.clone()));
         let seconds = self.began.elapsed().as_secs_f64();
         let (listed, heard) = self.listen(request, &sent, &kept, cancel)?;
-        let shown = open_messages(&self.case, &reply, wrote, &kept);
+        let shown = open_messages(&self.case, &reply, wrote);
         let mut back: Vec<ContentBlock> = (made.iter())
             .map(|(id, _)| {
                 ContentBlock::tool_result(id.clone(), "Not yet: read this first.", false)
@@ -424,12 +432,22 @@ impl State {
         let others = before_rest(&r);
         self.resting = others.is_some();
         if others.is_none() && (calls(&r).is_empty() || rests(&r)) {
-            return last_word(&r.text(), reply);
+            return self.last_word(&r.text(), reply);
+        }
+        if !reply.is_empty() && !quiet(&r.text()) {
+            self.added.push(r.text());
         }
         let stop = r.stop.clone();
         let blocks = others.unwrap_or(r.blocks).into_iter();
         let used = blocks.filter(|b| !matches!(b, ContentBlock::Text { .. }));
         stream(used.collect(), stop)
+    }
+
+    /// Ends the turn with the held `reply`, what was written beside calls since, and `added`.
+    fn last_word(&self, added: &str, reply: &str) -> ModelStream {
+        let beside = self.added.iter().map(String::as_str);
+        let said: Vec<_> = beside.chain([added]).filter(|t| !quiet(t)).collect();
+        last_word(&said.join("\n\n"), reply)
     }
 }
 
@@ -464,10 +482,13 @@ impl ModelExecutor for StandIn {
         let shown = r.messages.last().map(Message::text).unwrap_or_default();
         let listening = r.system.iter().any(|s| s.text == LISTENER);
         let boxes = "nearly out of the small boxes";
-        let theirs = shown.lines().rfind(|l| l.starts_with("- "));
-        let quote = theirs
-            .and_then(|l| l.strip_prefix("- ")?.split_once(": \""))
-            .map(|(who, q)| (who, q.trim_end_matches('"')))
+        let quote = shown
+            .split_once(LOOK_AGAIN)
+            .and_then(|(_, look)| look.split_once(" wrote:"))
+            .and_then(|(who, look)| {
+                let theirs = look.lines().rfind(|l| l.starts_with("- \""))?;
+                Some((who, theirs[3..].trim_end_matches('"')))
+            })
             .or(shown.contains(boxes).then_some(("Nora", boxes)));
         if listening {
             let made_up = ContentBlock::text("[\"words nobody wrote\"]");
@@ -627,8 +648,11 @@ fn play(
     let mut sent = chat.sent.lock().unwrap().clone();
     // The held reply always goes out, also when the second look wrote with send_message.
     let held = state.held.take().map(|(_, _, reply)| reply);
-    let held = held.filter(|r| !r.is_empty() && !sent.here.iter().any(|s| s.contains(r.as_str())));
-    sent.here.splice(0..0, held);
+    let theirs = held.into_iter().chain(std::mem::take(&mut state.added));
+    let unsent: Vec<_> = theirs
+        .filter(|r| !r.is_empty() && !sent.here.iter().any(|s| s.contains(r.as_str())))
+        .collect();
+    sent.here.splice(0..0, unsent);
     Ok(Played {
         now,
         sent,

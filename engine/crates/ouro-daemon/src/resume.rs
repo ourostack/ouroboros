@@ -10,7 +10,7 @@ use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_core::turn::GO_ON;
+use ouro_core::turn::{GO_ON, SET_EFFORT, TURN_MARK as MARK, held_reply};
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
 
@@ -20,7 +20,6 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it may or may not have finished. If it changes anything, check whether it did before you call \
      it again.";
 
-const MARK: &str = "turn:";
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
 
@@ -258,8 +257,8 @@ pub(crate) fn opened(history: &[Message]) -> usize {
 pub(crate) enum Found {
     /// Nothing: the turn starts from its message.
     Nothing,
-    /// The reply it ended with.
-    Reply(String),
+    /// The reply it ended with, and whether that was held for a second look ([`held_reply`]).
+    Reply { text: String, held: bool },
     /// A call that waits for a person's approval.
     Approval(Box<ApprovalCheckpoint>),
     /// Steps from `start` on. `ask` is the message that has the agent go on from them.
@@ -291,11 +290,17 @@ pub(crate) fn find(
     key: &str,
     history: &mut Vec<Message>,
 ) -> ouro_arc::Result<Found> {
-    // A clean turn answers for a turn that failed on its own steps, so it leaves them out.
-    let found = span(history, key).filter(|_| !req.clean_context);
-    let Some((start, latest, mut end)) = found else {
+    let Some((start, latest, mut end)) = span(history, key) else {
         return Ok(Found::Nothing);
     };
+    if req.clean_context {
+        // A clean turn answers for a turn that failed on its own steps, so it leaves them out. A
+        // reply that was finished and only held for a second look is still the answer.
+        return Ok(match held_reply(&history[start..end]) {
+            Some(text) => Found::Reply { text, held: true },
+            None => Found::Nothing,
+        });
+    }
     let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
     if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
         let calls = history[at].tool_uses();
@@ -325,6 +330,10 @@ pub(crate) fn find(
             };
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                None if name == SET_EFFORT => {
+                    let why = "interrupted: your effort didn't change. Call it again if you still want it to.";
+                    ContentBlock::tool_result(id, why, true)
+                }
                 None => {
                     let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
                     ContentBlock::tool_result(id, why, true)
@@ -334,8 +343,10 @@ pub(crate) fn find(
         history.insert(at + 1, Message::user(results));
         end += 1;
     }
-    if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
-        return Ok(Found::Reply(reply));
+    let turn = &history[start..end];
+    if let Some(text) = ouro_core::turn::finished_reply(turn) {
+        let held = held_reply(turn).is_some();
+        return Ok(Found::Reply { text, held });
     }
     let mut ask = String::from(GO_ON);
     // The host left the turn what it was handed before it last wrote, and settles the rest itself.
@@ -636,8 +647,57 @@ mod tests {
         ];
         assert!(matches!(
             found(&store, &mut history),
-            Found::Reply(text) if text == "Booked."
+            Found::Reply { text, held: false } if text == "Booked."
         ));
+    }
+
+    #[test]
+    fn a_turn_cut_off_in_a_second_look_keeps_its_own_reply_not_a_later_turns() {
+        let (_dir, store) = store();
+        let look = || Message::user_text(format!("{} Nora wrote]", ouro_core::waiting::LOOK_AGAIN));
+        let mut history = vec![
+            opening("is the van back?", "k"),
+            Message::assistant_text("At 10."),
+            look(),
+            opening("thanks", "next"),
+            Message::assistant_text("Any time."),
+            look(),
+            Message::assistant_text("NO_REPLY"),
+            opening(GO_ON, "k"),
+        ];
+        assert_eq!(held_reply(&history).as_deref(), Some("At 10."));
+        history.push(Message::assistant_text("Marek comes Wednesday."));
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Reply { text, held: true } if text == "At 10.\n\nMarek comes Wednesday."
+        ));
+        // It had written nothing before it was cut off: the later turn's reply isn't its own.
+        history.drain(1..3);
+        history.pop();
+        assert_eq!(held_reply(&history), None);
+    }
+
+    #[test]
+    fn a_clean_turn_keeps_only_a_reply_that_was_held() {
+        let (_dir, store) = store();
+        let mut req = TurnRequest::new("desk", "what failed");
+        req.clean_context = true;
+        let look = format!("{} Nora wrote]", ouro_core::waiting::LOOK_AGAIN);
+        let mut history = vec![
+            opening("is the van back?", "k"),
+            Message::assistant_text("At 10."),
+        ];
+        let sent = find(&store, &req, "k", &mut history).unwrap();
+        assert!(matches!(sent, Found::Nothing), "it was not held");
+        history.extend([Message::user_text(look), opening(GO_ON, "k")]);
+        assert!(matches!(
+            find(&store, &req, "k", &mut history).unwrap(),
+            Found::Reply { text, held: true } if text == "At 10."
+        ));
+        // The recovery turn's own opening ends what was held.
+        history.push(opening("what failed", "k"));
+        let again = find(&store, &req, "k", &mut history).unwrap();
+        assert!(matches!(again, Found::Nothing));
     }
 
     #[test]
@@ -670,7 +730,7 @@ mod tests {
         ];
         assert!(matches!(
             found(&store, &mut history),
-            Found::Reply(text) if text == "Booked."
+            Found::Reply { text, held: false } if text == "Booked."
         ));
         let mut history = vec![
             opening("book it", "k"),
@@ -685,6 +745,26 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn a_choice_of_effort_that_was_cut_off_says_it_did_not_take() {
+        let (_dir, store) = store();
+        let mut history = vec![
+            opening("book it", "k"),
+            call(
+                "call_0",
+                SET_EFFORT,
+                json!({"effort": "high", "for": "turn"}),
+            ),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert!(matches!(
+            &history[2].content[0],
+            ContentBlock::ToolResult { content, is_error: true, .. }
+                if content.contains("your effort didn't change")
+        ));
+        assert_eq!(ouro_core::turn::chosen_effort(&history, 0), None);
     }
 
     #[test]

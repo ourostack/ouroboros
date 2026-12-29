@@ -2250,8 +2250,15 @@ impl HabitRunner for LiveHabitRunner {
             self.redactor.clone(),
             format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12)),
         );
-        let tools: Arc<dyn ToolExecutor> =
-            Arc::new(ouro_hands::CompositeTools::new(vec![Arc::new(rest), tools]));
+        let tools: Arc<dyn ToolExecutor> = Arc::new(ouro_hands::CompositeTools::new(vec![
+            Arc::new(rest),
+            Arc::new(crate::hands::effort::EffortTool::new(
+                lane_cfg.provider.as_deref(),
+                &model_name,
+                lane_cfg.effort,
+            )),
+            tools,
+        ]));
         let lock = self.lock_for(&session);
         let Ok(_guard) = lock.try_lock() else {
             return Err(format!("habit `{habit_id}` is already running"));
@@ -2436,6 +2443,7 @@ impl HabitRunner for LiveHabitRunner {
             on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
+            their_words: None,
         };
         let outcome = run_turn_observed(
             &deps,

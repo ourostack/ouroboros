@@ -4,14 +4,12 @@
 //! with an in-memory TTL cache (never written to disk).
 
 use crate::anthropic::{self, AnthropicOptions};
-use crate::catalog::{
-    DiscoveryConfig, EndpointFamily, FieldSource, ModelCatalog, ModelInfo, negotiate_effort,
-};
+use crate::catalog::{DiscoveryConfig, EndpointFamily, FieldSource, ModelCatalog, ModelInfo};
 use crate::chat::{self, ChatOptions, MaxTokensField};
 use crate::media::has_media;
 use crate::responses;
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::{anthropic_effort, effort_for, join_url, openai_effort, send_checked};
+use crate::wire::{effort_for, join_url, send_checked};
 use ouro_core::exec::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use serde_json::Value;
 use std::fmt;
@@ -384,7 +382,7 @@ impl CopilotProvider {
             CopilotAuth::GitHubToken { .. } => None,
         };
         let catalog = ModelCatalog::new(
-            "copilot",
+            crate::catalog::COPILOT,
             initial_discovery,
             EndpointFamily::ChatCompletions,
             transport.clone(),
@@ -598,17 +596,7 @@ impl CopilotProvider {
         let effort: Option<String> = if !info.reasoning_effort.value {
             None
         } else if let Some(desired) = request.effort {
-            match info.supported_reasoning_efforts.as_deref() {
-                Some(supported) => negotiate_effort(desired, supported),
-                None => Some(match info.endpoint.value {
-                    EndpointFamily::Messages => {
-                        anthropic_effort(desired, &request.model).to_string()
-                    }
-                    EndpointFamily::ChatCompletions | EndpointFamily::Responses => {
-                        openai_effort(desired, &request.model).to_string()
-                    }
-                }),
-            }
+            info.effort(desired)
         } else {
             request.thinking.as_ref().map(|t| effort_for(t).to_string())
         };

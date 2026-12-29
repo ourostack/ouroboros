@@ -2,6 +2,8 @@
 //!
 //! - `/tool <name> <json>` in the latest user message makes it call that tool once.
 //! - After a tool result it reports the result.
+//! - Shown the person's words again before the turn ends, it adds nothing: it calls `rest` again,
+//!   or answers `NO_REPLY`.
 //! - A `beforeTrim` flush request is acknowledged without writing.
 //! - Anything else is echoed back (clipped).
 
@@ -29,7 +31,26 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
         output_tokens: 1,
         ..Usage::default()
     };
-    let text = if let Some(result) = last.and_then(|m| {
+    let looks = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(ouro_core::waiting::LOOK_AGAIN));
+    let text = if last.is_some_and(|m| m.content.iter().any(looks)) {
+        let before = request.messages.iter().rev().nth(1);
+        let rest = before.and_then(|m| {
+            m.tool_uses()
+                .into_iter()
+                .find(|(_, name, _)| *name == "rest")
+        });
+        if let Some((_, name, input)) = rest {
+            events.push(ModelEvent::Block(ContentBlock::tool_use(
+                format!("syn-tool-{}", request.messages.len()),
+                name,
+                input.clone(),
+            )));
+            events.push(ModelEvent::Usage(usage));
+            events.push(ModelEvent::Stop(StopReason::ToolUse));
+            return events;
+        }
+        ouro_core::SILENT_REPLY.into()
+    } else if let Some(result) = last.and_then(|m| {
         m.content.iter().find_map(|b| match b {
             ContentBlock::ToolResult { content, .. } if m.role == Role::User => Some(content),
             _ => None,

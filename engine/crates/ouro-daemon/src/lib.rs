@@ -29,6 +29,7 @@ mod signed_in;
 pub mod synthetic;
 mod waiting;
 
+use hands::effort::EffortTool;
 use hands::{chat_history, outbound_record};
 use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
@@ -63,7 +64,7 @@ use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
-    TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
+    TurnError, TurnObserver, TurnOutcome, held_reply, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
@@ -225,6 +226,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         conversation_id: to.conversation_id.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
+        guest: req.trust.is_guest(),
     })
 }
 
@@ -494,6 +496,8 @@ pub struct TurnReport {
     pub events: Vec<String>,
     /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
     pub delivered: Vec<Delivered>,
+    /// Whether `text` was finished before a second look, so it goes out whatever the look sent.
+    pub(crate) held: bool,
     /// Present only for a deliberate, recorded rest, including the legacy marker.
     pub rest: Option<RestDecision>,
     /// Guidance [`Daemon::steer_turn`] queued after the turn's last step, so the turn never saw
@@ -1373,6 +1377,7 @@ fn spoken_text(message: &Message) -> String {
             _ => None,
         })
         .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
+        .filter(|text| message.role != Role::User || !ouro_core::waiting::is_line(text))
         .collect::<Vec<_>>()
         // Each of a user turn's blocks is a message of its own.
         .join(if message.role == Role::User { "\n" } else { "" })
@@ -2375,6 +2380,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         inbound_key: key.into(),
         events: Vec::new(),
         delivered: Vec::new(),
+        held: false,
         rest: None,
         undelivered_guidance: 0,
     }
@@ -6709,7 +6715,11 @@ impl Daemon {
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, &by, &mut history)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
-            Found::Reply(text) => report(key, "completed", &text),
+            Found::Reply { text, held } => {
+                let mut done = report(key, "completed", &text);
+                done.held = held;
+                done
+            }
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
         ended.delivered = resume::delivered(&history, &by);
@@ -6872,13 +6882,24 @@ impl Daemon {
                 }
             }
         }
-        let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
+        let mut found = resume::find(&shared.arc, req, key, &mut history)?;
+        let mut ran_as = Cow::Borrowed(key);
+        // An answer to an approval goes on with the turn that asked, and its reply may be there.
+        if req.clean_context
+            && matches!(found, Found::Nothing)
+            && let Some(asked) = self.sense_host().and_then(|host| host.answered_for(key))
+        {
+            found = resume::find(&shared.arc, req, &asked, &mut history)?;
+            ran_as = Cow::Owned(asked);
+        }
+        let cut_off = match found {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),
-            Found::Reply(text) => {
+            Found::Reply { text, held } => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
-                done.delivered = resume::delivered(&history, key);
+                done.held = held;
+                done.delivered = resume::delivered(&history, &ran_as);
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
@@ -7281,11 +7302,15 @@ impl Daemon {
             news.extend(own_jobs.news(history));
             Ok(news)
         };
+        let their_words = |history: &[Message]| {
+            recent_exchange::their_words(history.get(mine..).unwrap_or_default(), Some(key), req)
+        };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
+            their_words: Some(&their_words),
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
@@ -7334,6 +7359,7 @@ impl Daemon {
         let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
+        report.held = held_reply(&history).is_some();
         looped.annotate(&mut report);
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
@@ -7505,6 +7531,19 @@ impl Daemon {
         let base = self.live_tools(shared);
         let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let bundle = self.bundle();
+        let lane = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .find(|lane| lane.as_str() == cfg_preview.lane)
+            .map(|lane| bundle.agent.lane(lane));
+        let base: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(EffortTool::new(
+                lane.and_then(|lane| lane.provider.as_deref()),
+                &cfg_preview.model,
+                cfg_preview.effort,
+            )),
+            base,
+        ]));
         let Some(model) = child_model else {
             return base;
         };
@@ -7798,6 +7837,10 @@ impl Daemon {
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
+        // An approval's answer may not say that its chat is a group, where no one person waits.
+        if let Some(waiting) = cfg.waiting.as_mut().filter(|_| group) {
+            waiting.who = None;
+        }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -7945,9 +7988,15 @@ impl Daemon {
                 self.tell_wrote(req, key, &deliveries(turn), &wrote, false);
             }
         };
+        let their_words = |history: &[Message]| {
+            let key = original_key.as_deref();
+            let from = if key.is_some() { 0 } else { opened };
+            recent_exchange::their_words(history.get(from..).unwrap_or_default(), key, req)
+        };
         let observer = TurnObserver {
             on_step_complete: Some(&mut saved_step),
             news: Some(&mut news),
+            their_words: Some(&their_words),
             ..TurnObserver::default()
         };
         // Approval can execute a tool before the first model call observes cancellation.
@@ -8037,6 +8086,7 @@ impl Daemon {
             deliveries,
         );
         let mut report = self.render("resume", outcome, 0);
+        report.held = held_reply(&history).is_some();
         looped.annotate(&mut report);
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
