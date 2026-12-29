@@ -9693,8 +9693,14 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     throw Object.assign(new Error("No agent on this machine is run by v1's daemon, whose event receipts this repairs. ouro-v2 keeps none, so there is nothing to repair. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
   }
 
-  if (command.kind === "daemon.logs" && agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot()).length > 0) {
-    throw Object.assign(new Error("No agent on this machine is run by v1's daemon, and ouro-v2 writes no daemon log. Doctor says what is wrong and how to fix it. Run: ouro doctor"), { code: "runs-on-v2" })
+  if (command.kind === "daemon.logs") {
+    const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
+    const onV2 = agentsOnV2OnlyMachine(bundlesRoot)
+    if (onV2.length > 0) {
+      const logs = onV2.map((agent) => path.join(bundlesRoot, `${agent}.ouro`, "state", "daemon.log")).filter((log) => fs.existsSync(log))
+      const where = logs.length > 0 ? `What ouro-v2's daemon printed is in ${logs.join(" and ")}.` : "ouro-v2 has written no daemon log file here either."
+      throw Object.assign(new Error(`No agent on this machine is run by v1's daemon, whose log this shows. ${where} Doctor says what is wrong and how to fix it. Run: ouro doctor`), { code: "runs-on-v2" })
+    }
   }
 
   if (command.kind === "daemon.logs" && deps.tailLogs) {

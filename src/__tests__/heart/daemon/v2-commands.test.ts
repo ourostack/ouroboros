@@ -644,4 +644,20 @@ describe("commands that find the agent, and v1's own ones asked of an agent on o
     await cli(home({ slugger: "v2", butler: "v1" }), { tailLogs }).run("logs")
     expect(tailLogs).toHaveBeenCalledTimes(1)
   })
+
+  it("says in `ouro logs` where each ouro-v2 daemon's log is, and that there is none only when there is none", async () => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2", quiet: "v2" })
+    const said = async () => ((await cli(bundlesRoot).run("logs").catch((error: Error) => error)) as Error).message
+    expect(await said()).toContain("ouro-v2 has written no daemon log file here either.")
+    const logs = ["other", "slugger"].map((agent) => path.join(bundlesRoot, `${agent}.ouro`, "state", "daemon.log"))
+    for (const log of logs) {
+      fs.mkdirSync(path.dirname(log))
+      fs.writeFileSync(log, "stopped\n")
+    }
+    const message = await said()
+    for (const log of logs) expect(message).toContain(log)
+    expect(message).not.toContain("quiet.ouro")
+    expect(message).not.toContain("written no daemon log")
+    expect(message).toContain("Run: ouro doctor")
+  })
 })
