@@ -61,7 +61,38 @@ fn handles_match_phone_or_ci(stored: &str, incoming: &str) -> bool {
     stored_t.eq_ignore_ascii_case(incoming_t)
 }
 
+fn is_email(id: &str) -> bool {
+    let plain = |s: &str| !s.is_empty() && !s.contains([':', ';', '/', '@']);
+    !id.contains(char::is_whitespace)
+        && (id.split_once('@')).is_some_and(|(who, at)| plain(who) && plain(at) && at.contains('.'))
+}
+
+fn is_guid(id: &str) -> bool {
+    id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
 impl ExternalId {
+    /// Whether this looks like one person's or agent's id. friends' `upsert_group` puts a group
+    /// chat's own id, which can be any text, on everyone in it, and nothing marks it as a group's.
+    fn is_one_persons(&self) -> bool {
+        let id = self.external_id.trim();
+        match self.provider.as_str() {
+            "teams" | "aad" => id.starts_with("29:") || is_guid(id),
+            "mail" | "email" | "email-address" => is_email(id),
+            "a2a" | "a2a-agent" => ["did:", "https://", "http://"]
+                .iter()
+                .any(|start| id.starts_with(start)),
+            // Telegram gives groups negative ids.
+            "telegram" | "telegram-user" => {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+            }
+            "imessage" | "imessage-handle" | "bluebubbles" | "voice" | "voice_pstn" | "pstn"
+            | "phone" => normalize_phone_handle(id).is_some() || is_email(id),
+            _ => false,
+        }
+    }
+
     /// Whether this stored identity matches the inbound sender.
     ///
     /// Supports migrated v1 provider aliases strictly per transport (never matching across
@@ -188,13 +219,22 @@ pub fn sender_among(
     })
 }
 
-/// The channels whose names for an id [`ExternalId::matches`] knows, as well as a provider's own.
-const CHANNELS: [&str; 6] = ["teams", "imessage", "mail", "a2a", "telegram", "voice"];
+/// The channels a sender is looked up on.
+const CHANNELS: [&str; 7] = [
+    "teams",
+    "imessage",
+    "mail",
+    "a2a",
+    "telegram",
+    "voice",
+    "voice_pstn",
+];
 
 /// Where a caller's number is looked up.
 const CALLER: [&str; 3] = ["voice", "voice_pstn", "imessage"];
 
-/// The kinds of id with which `a` and `b` both claim one sender.
+/// The kinds of id with which `a` and `b` both claim one sender. A group chat they are both in is
+/// none.
 pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
     let matches = |id: &ExternalId, channel: &str, other: &ExternalId| {
         id.matches(channel, &other.external_id, other.tenant_id.as_deref())
@@ -202,11 +242,10 @@ pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
     let mut kinds = BTreeSet::new();
     for (from, to) in [(a, b), (b, a)] {
         for id in &from.external_ids {
-            if id.external_id.trim().is_empty() {
+            if !id.is_one_persons() {
                 continue;
             }
-            let own = id.provider.as_str();
-            for channel in CHANNELS.into_iter().chain([own]) {
+            for channel in CHANNELS {
                 let calls = matches!(channel, "voice" | "voice_pstn");
                 let also: &[&str] = if calls { &CALLER } else { &[] };
                 if matches(id, channel, id)

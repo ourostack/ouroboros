@@ -729,8 +729,11 @@ fn doctor_names_friend_files_that_claim_one_sender() {
     let phone = |provider: &str, number: &str| {
         format!(r#"{{"provider":"{provider}","externalId":"{number}"}}"#)
     };
-    let in_tenant =
-        |t: &str| format!(r#"{{"provider":"aad","externalId":"oid-1","tenantId":"{t}"}}"#);
+    let in_tenant = |t: &str| {
+        format!(
+            r#"{{"provider":"aad","externalId":"0f8fad5b-d9cb-469f-a165-70867728950e","tenantId":"{t}"}}"#
+        )
+    };
     for (file, ids) in [
         ("max", phone("imessage-handle", "+1 (555) 010-0004")),
         ("noa", phone("imessage", "+15550100004")),
@@ -749,8 +752,9 @@ fn doctor_names_friend_files_that_claim_one_sender() {
         .filter(|x| x["code"] == "friends_share_a_sender")
         .collect();
     assert_eq!(named.len(), 2, "{found:?}");
+    // The lower access already applies, and an error would have an update put back.
     let severity = [&named[0]["severity"], &named[1]["severity"]];
-    assert_eq!(severity, ["error", "warning"], "{found:?}");
+    assert_eq!(severity, ["warning", "warning"], "{found:?}");
     let calls = named[1]["message"].as_str().unwrap();
     assert!(calls.contains("the same voice id"), "{calls}");
     let says = named[0]["message"].as_str().unwrap();
