@@ -1,11 +1,11 @@
 use super::{FAMILY_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
 use ouro_arc::QueryOptions;
 use ouro_core::message::sendable_messages;
-use ouro_core::policy::ApprovalAnswer;
+use ouro_core::policy::{ApprovalAnswer, ApprovalDisposition};
 use ouro_core::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust, Usage,
+    CancelToken, Clock, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust, Usage,
 };
 use ouro_daemon::hands::outbound_record::SessionRecord;
 use ouro_daemon::recent_exchange::recent_exchange;
@@ -431,7 +431,10 @@ impl TelemetrySink for BeforeCleanStart {
 /// `drain` has somebody else put the chat's waiting sends into its history: the turn can still be
 /// refused, so this one keeps waiting.
 fn standing_still(drain: fn(&Arc<Daemon>)) -> World {
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    standing_still_until(Arc::new(ManualClock::new(1_700_000_000_000)), drain)
+}
+
+fn standing_still_until(clock: Arc<ManualClock>, drain: fn(&Arc<Daemon>)) -> World {
     let dir = tempfile::tempdir().unwrap();
     World::hosted(dir, clock, |daemon, model| {
         let mut config = host_config_from_daemon(&daemon, vec![]);
@@ -698,6 +701,61 @@ fn interrupted_approval_recovery_keeps_the_delivered_send() {
 }
 
 #[test]
+fn an_approval_that_stands_still_and_is_refused_lets_its_chat_record_sends_again() {
+    check_approval_that_stands_still(true);
+}
+
+#[test]
+fn an_approval_that_stands_still_and_is_answered_lets_its_chat_record_sends_again() {
+    check_approval_that_stands_still(false);
+}
+
+fn check_approval_that_stands_still(refused: bool) {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let world = standing_still_until(clock.clone(), a_note);
+    let host = world.daemon.sense_host().unwrap();
+    let script = ScriptedModel::new(Box::new(move |_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use("reserve", "book", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        _ if refused => Err(ModelError::Refused("safety".into())),
+        _ => Ok(reply(0)),
+    }));
+    *world.model.after_hold.lock().unwrap() = Some(script);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "PRIVATE reserve a seat"));
+    assert!(host.wait_idle(WAIT));
+    let store = world.daemon.arc_store().unwrap();
+    let card = store.list_session_approvals(CHAT).unwrap().remove(0).id;
+    assert!(!send(&world.daemon));
+    clock.advance(60_000);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    let said = world.outbox.sent().last().unwrap().1.clone();
+    let asked = world.model.requests.lock().unwrap().clone();
+    assert_eq!(asked.last().unwrap().messages.len(), 1, "a clean start");
+    assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
+    let came_of_it = store.approval_disposition(&card).unwrap();
+    assert_eq!(came_of_it, Some(ApprovalDisposition::Executed));
+    if refused {
+        assert_eq!(said, ouro_sense_host::runner::REFUSAL_REPLY);
+        check_refused_send(&world);
+    } else {
+        assert_eq!(said, "Noted.");
+    }
+    let sends = world.daemon.outbound_recorder("send_message");
+    let later = "The ferry is running.";
+    let sent = sends.send(&host, "imessage", "bridge", later, "ferry-1", Some("cli:w"));
+    assert_eq!(sent.unwrap().record, SessionRecord::Recorded);
+    assert_eq!(waiting(&world), 0);
+    let now = clock.now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
+    for line in [LINE, later] {
+        assert_eq!(exchange.matches(line).count(), 1, "{line}: {exchange}");
+    }
+}
+
+#[test]
 fn a_delayed_live_push_cannot_duplicate_a_checkpoint_in_clean_recovery() {
     let (world, _) = World::at_send_time();
     let host = world.daemon.sense_host().unwrap();
@@ -864,4 +922,58 @@ fn check_trim(overflow: bool) {
         turn(&world, "When?", Trust::Friend, &next);
         check_send(&world, &next.requests()[step]);
     }
+}
+
+/// The store can't save the refusal when it comes, and they write again before it can.
+#[test]
+fn a_refusal_after_an_approval_is_told_once_it_can_be_saved_and_never_read_before() {
+    const ASK: &str = "Get us a table by the harbour";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("book", "book", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            _ => Err(ModelError::Refused("safety".into())),
+        })));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", ASK));
+    assert!(host.wait_idle(WAIT));
+    let path = world.daemon.arc_store().unwrap().path().to_owned();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+         WHEN NEW.name LIKE 'refusal-member:%' \
+         BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    )
+    .unwrap();
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    let told = || {
+        let sent = world.outbox.sent();
+        let notices = sent
+            .iter()
+            .filter(|(_, text)| text == ouro_sense_host::runner::REFUSAL_REPLY);
+        notices.count()
+    };
+    assert_eq!(told(), 0);
+    let asked = world.model.requests.lock().unwrap().len();
+
+    let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Are you there?", Trust::Family, &later);
+    let request = later.requests().pop().unwrap();
+    let shown = sendable_messages(&request.messages);
+    assert!(!shown.iter().any(|m| m.text().contains(ASK)), "{shown:?}");
+    assert!(!shown.iter().any(|m| !m.tool_uses().is_empty()));
+
+    db.execute_batch("DROP TRIGGER unsaved").unwrap();
+    for _ in 0..2 {
+        clock.advance(3_600_000);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(WAIT));
+        assert_eq!(told(), 1);
+    }
+    // The step isn't taken again, nor the model asked.
+    assert_eq!(world.model.requests.lock().unwrap().len(), asked);
 }
