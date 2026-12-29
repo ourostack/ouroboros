@@ -1,0 +1,21 @@
+name: probe-linux
+on:
+  push:
+    branches: ["probe/one-chat-6"]
+permissions:
+  contents: read
+jobs:
+  without:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash {0}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          H=crates/ouro-sense-host/src/host.rs
+          t() { cargo test --locked -p ouro-sense-host --test ouro-sense-host -- a_dead_turn > "$RUNNER_TEMP/b.log" 2>&1; echo "RESULT $1 exit $?"; grep -E -A6 "^test .*(ok|FAILED)$|panicked at|^error|^test result" "$RUNNER_TEMP/b.log" | head -60; }
+          t with
+          sed -i 's/convs.wait_first(ck/convs.wait(ck/' $H; git diff --stat; t queued-behind-the-others
