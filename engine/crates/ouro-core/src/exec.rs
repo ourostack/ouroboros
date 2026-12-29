@@ -73,6 +73,73 @@ pub fn find_program(cmd: &mut std::process::Command) {
     *cmd = by_path;
 }
 
+/// [`std::process::Command::output`] for a program that may run beside others.
+pub trait OutputOnceEnded {
+    /// The program's exit status and all it wrote. It reads until the program ends, not until its
+    /// output closes: macOS can't make a pipe or socket that new processes never inherit, so an
+    /// unrelated process started at that moment can hold it open for as long as it lives. What
+    /// something the program left running writes later is not read. Standard input is empty.
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output>;
+}
+
+impl OutputOnceEnded for std::process::Command {
+    #[cfg(not(unix))]
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
+        self.stdin(std::process::Stdio::null()).output()
+    }
+
+    #[cfg(unix)]
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::Stdio;
+        let (mut out, its_out) = UnixStream::pair()?;
+        let (mut err, its_err) = UnixStream::pair()?;
+        out.set_nonblocking(true)?;
+        err.set_nonblocking(true)?;
+        self.stdin(Stdio::null())
+            .stdout(OwnedFd::from(its_out))
+            .stderr(OwnedFd::from(its_err));
+        let child = self.spawn();
+        // Lets go of the program's ends, which `self` would keep.
+        self.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = child?;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut pause = Duration::from_millis(1);
+        loop {
+            // Looked at before reading, so all the program wrote is there to read.
+            let ended = child.try_wait()?;
+            let before = stdout.len() + stderr.len();
+            read_waiting(&mut out, &mut stdout)?;
+            read_waiting(&mut err, &mut stderr)?;
+            if let Some(status) = ended {
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if stdout.len() + stderr.len() > before {
+                pause = Duration::from_millis(1);
+                continue;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Adds what waits in `stream` to `kept`.
+#[cfg(unix)]
+fn read_waiting(
+    stream: &mut std::os::unix::net::UnixStream,
+    kept: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    match std::io::Read::read_to_end(stream, kept) {
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 fn runs(program: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -112,6 +179,30 @@ mod tool_path_tests {
         for dir in ["/usr/sbin", "/sbin"] {
             assert!(dirs.contains(&dir.into()), "{dir} is not in {dirs:?}");
         }
+    }
+
+    /// The process the command leaves behind stands in for one macOS let inherit the output: both
+    /// hold it open without being the command.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_finished_programs_output_waits_for_no_other_process() {
+        use super::OutputOnceEnded;
+        let began = std::time::Instant::now();
+        let mut long = std::process::Command::new("/bin/sh");
+        // More than a socket holds, so it is read while the program runs too.
+        long.args([
+            "-c",
+            "sleep 30 & printf '%0300000d' 7; echo why >&2; exit 3",
+        ]);
+        let said = long.output_once_ended().unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(said.status.code(), Some(3));
+        assert_eq!(said.stdout.len(), 300_000);
+        assert!(said.stdout.ends_with(b"07"));
+        assert_eq!(said.stderr, b"why\n");
+        let missing = std::process::Command::new("/no/such/program").output_once_ended();
+        assert!(missing.is_err());
     }
 
     #[cfg(unix)]

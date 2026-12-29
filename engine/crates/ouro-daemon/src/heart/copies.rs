@@ -642,9 +642,10 @@ pub fn host_id() -> &'static str {
 
 #[cfg(target_os = "macos")]
 fn os_machine_id() -> Option<String> {
+    use ouro_core::exec::OutputOnceEnded;
     let out = std::process::Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output()
+        .output_once_ended()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // `    "IOPlatformUUID" = "0A1B…"`

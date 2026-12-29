@@ -10,6 +10,8 @@ use serde::Serialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -77,16 +79,29 @@ pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
     }
 }
 
+/// Reads one stream of a command until it closes, or until `ended` is set and what was written
+/// by then is read. macOS can't make a pipe that new processes never inherit, so an unrelated one
+/// started at that moment can hold it open for as long as it lives.
 fn capture(
-    mut stream: impl Read + Send + 'static,
+    #[cfg(unix)] mut stream: impl Read + std::os::fd::AsRawFd + Send + 'static,
+    #[cfg(not(unix))] mut stream: impl Read + Send + 'static,
     cap: usize,
     turn: CancelToken,
+    ended: Arc<AtomicBool>,
 ) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
+        #[cfg(unix)]
+        let mut left = None;
+        #[cfg(not(unix))]
+        let _ = ended;
         loop {
-            match stream.read(&mut buf) {
+            #[cfg(unix)]
+            let read = read_until_ended(&mut stream, &mut buf, &ended, &mut left);
+            #[cfg(not(unix))]
+            let read = stream.read(&mut buf);
+            match read {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     turn.beat();
@@ -98,6 +113,48 @@ fn capture(
         }
         kept
     })
+}
+
+/// Reads from `stream`, or answers 0 once `ended` is set and all written by then was read. `left`
+/// is how much of that there still is.
+#[cfg(unix)]
+fn read_until_ended(
+    stream: &mut (impl Read + std::os::fd::AsRawFd),
+    buf: &mut [u8],
+    ended: &AtomicBool,
+    left: &mut Option<usize>,
+) -> std::io::Result<usize> {
+    let fd = stream.as_raw_fd();
+    loop {
+        if left.is_none() && ended.load(Ordering::SeqCst) {
+            let mut waiting: libc::c_int = 0;
+            // SAFETY: `stream` keeps `fd` open, and FIONREAD writes one int.
+            #[allow(unsafe_code)]
+            if unsafe { libc::ioctl(fd, libc::FIONREAD as _, &raw mut waiting) } == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            *left = Some(usize::try_from(waiting).unwrap_or(0));
+        }
+        if let Some(left) = left {
+            let room = buf.len().min(*left);
+            // No other thread reads it, so this much is there and the read can't wait.
+            let n = stream.read(&mut buf[..room])?;
+            *left -= n;
+            return Ok(n);
+        }
+        let mut look = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Woken at once by output or its end. 20 ms is only how soon it sees `ended`, an estimate
+        // from slugger-mini-ouroboros-3590 on 2026-12-29: short beside any command.
+        // SAFETY: `look` is one valid pollfd that outlives the call.
+        #[allow(unsafe_code)]
+        if unsafe { libc::poll(&raw mut look, 1, 20) } > 0 {
+            return stream.read(buf);
+        }
+    }
 }
 
 fn clip(text: &str, max_chars: usize) -> (String, bool) {
@@ -157,14 +214,16 @@ pub fn run(
     )?;
     #[cfg(windows)]
     let mut foreground = foreground;
+    let ended = Arc::new(AtomicBool::new(false));
+    let cap = limits.max_capture_bytes;
     let out = child
         .stdout
         .take()
-        .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
+        .map(|s| capture(s, cap, cancel.clone(), Arc::clone(&ended)));
     let err = child
         .stderr
         .take()
-        .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
+        .map(|s| capture(s, cap, cancel.clone(), Arc::clone(&ended)));
     let _within = cancel.within(limit, Alive::Command);
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
@@ -201,6 +260,8 @@ pub fn run(
     let status = child.wait().ok();
     #[cfg(windows)]
     foreground.finish()?;
+    // It and all it started are gone, so whoever still holds its output isn't part of it.
+    ended.store(true, Ordering::SeqCst);
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (out_bytes, err_bytes) = (join(out), join(err));
     let out_full = String::from_utf8_lossy(&out_bytes).into_owned();
@@ -391,6 +452,35 @@ mod tests {
         assert_eq!(out.exit_code, Some(3), "{out:?}");
         assert!(out.stderr.lines().any(|l| l == "cleaned"), "{out:?}");
         assert!(ends(&out.stdout), "{out:?}");
+    }
+
+    /// The process that leaves the command's session stands in for one macOS let inherit its
+    /// output: both hold it open, and stopping the command misses both.
+    #[test]
+    fn a_finished_commands_output_waits_for_no_other_process() {
+        let script = "use POSIX; $|=1; print 'x' x 300000; if (!fork) { POSIX::setsid(); \
+                      print STDERR $$; sleep 60; exit } sleep 1; print 'last'; exit 3";
+        let mut command = Command::new("/usr/bin/perl");
+        command.args(["-e", script]);
+        let launch = Launch {
+            command,
+            backend: BackendKind::Unsandboxed,
+            container: None,
+        };
+        let start = Instant::now();
+        let limits = Limits {
+            max_output_chars: 400_000,
+            ..Limits::default()
+        };
+        let out = run(launch, false, &limits, &CancelToken::new(), None).unwrap();
+        let took = start.elapsed();
+        let left = out.stderr.parse().unwrap();
+        assert!(crate::is_alive(left), "nothing held the output open");
+        procinfo::kill_group(left);
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        assert_eq!(out.exit_code, Some(3));
+        assert_eq!(out.stdout.len(), 300_004);
+        assert!(out.stdout.ends_with("last"));
     }
 
     #[test]
