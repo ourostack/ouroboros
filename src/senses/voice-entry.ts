@@ -14,11 +14,13 @@ if (!agentName) {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import { endCommandsOnTerm } from "../repertoire/running-commands"
 import { exitSense } from "./entry-failure"
 
 import { installVoiceProcessGuards } from "./voice/process-guards"
 
 configureDaemonRuntimeLogger("voice")
+endCommandsOnTerm()
 installVoiceProcessGuards(process)
 emitNervesEvent({
   component: "senses",

@@ -23,8 +23,18 @@ export function parsePsRow(line: string): ProcessRow {
   return { pid: Number(pid), parent: Number(parent), group: Number(group), ended: state.startsWith("Z") }
 }
 
+/** One row of the Windows list. Windows has no process groups, and doesn't list what has ended. */
+export function parseWindowsRow(line: string): ProcessRow {
+  const [pid, parent] = line.trim().split(" ")
+  return { pid: Number(pid), parent: Number(parent), group: 0, ended: false }
+}
+
 /** Every process on this machine. Linux is read from /proc, because a small container has no `ps`. */
 export function listProcesses(): ProcessRow[] {
+  if (process.platform === "win32") {
+    const list = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'
+    return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", list], { encoding: "utf8", windowsHide: true }).trim().split("\n").map(parseWindowsRow)
+  }
   if (process.platform !== "linux") {
     return execFileSync("/bin/ps", ["-A", "-o", "pid=,ppid=,pgid=,stat="], { encoding: "utf8" }).trim().split("\n").map(parsePsRow)
   }
@@ -48,7 +58,7 @@ function refusal(target: number, signal: NodeJS.Signals): unknown {
 }
 
 /** Whether a process, or anything in a group when negative, is still there. */
-function remains(target: number): boolean {
+export function remains(target: number): boolean {
   try {
     return process.kill(target, 0)
   } catch (error) {
@@ -61,14 +71,9 @@ export function groupRemains(group: number): boolean {
   return remains(-group)
 }
 
-let hostStopping = false
-/** Called as this process shuts down, because a command that is running may be the `ouro up` replacing it. */
-export function leaveCommandsRunning(): void {
-  hostStopping = true
-}
-/** Whether turns now end because this process does, rather than because somebody stopped them. */
-export function commandsAreLeftRunning(): boolean {
-  return hostStopping
+/** Kills what `pid` leads, with no time to tidy up. For a process that is itself exiting. */
+export function killAtOnce(pid: number): void {
+  for (const target of [-pid, pid]) refusal(target, "SIGKILL")
 }
 
 const groups = new Set<number>()

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { spawn, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
 
-import { commandsAreLeftRunning, endWithUs, groupRemains, leaveCommandsRunning, listProcesses, parseProcStat, parsePsRow, processTree, stopProcessTree } from "../../repertoire/stop-process-tree"
+import { endWithUs, groupRemains, listProcesses, parseProcStat, parsePsRow, processTree, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const started: ChildProcess[] = []
 afterEach(() => {
@@ -100,12 +100,6 @@ describe.skipIf(process.platform === "win32")("stopping a command and what it st
     expect(process.listenerCount("exit")).toBe(before)
   })
 
-  it("knows when this process is shutting down", () => {
-    expect(commandsAreLeftRunning()).toBe(false)
-    leaveCommandsRunning()
-    expect(commandsAreLeftRunning()).toBe(true)
-  })
-
   it("under launchd, ends a running command when this process exits, and forgets it once it has ended", () => {
     vi.stubEnv("XPC_SERVICE_NAME", "bot.ouro.daemon")
     const kill = vi.spyOn(process, "kill").mockReturnValue(true)
@@ -139,13 +133,14 @@ describe("reading the process list", () => {
     expect(parsePsRow("812 40 41 Z+").ended).toBe(true)
   })
 
-  it.skipIf(process.platform === "win32")("lists this process on this machine", () => {
+  it("lists this process on this machine", () => {
     expect(listProcesses()).toContainEqual(expect.objectContaining({ pid: process.pid, parent: process.ppid, ended: false }))
   })
 
   it.each([
     ["linux", "/proc"],
     ["darwin", "ps"],
+    ["win32", "PowerShell"],
   ])("reads %s from %s", async (platform) => {
     const real = Object.getOwnPropertyDescriptor(process, "platform")!
     vi.resetModules()
@@ -156,11 +151,11 @@ describe("reading the process list", () => {
         return "812 (sh) S 40 41 42 0"
       },
     }))
-    vi.doMock("child_process", () => ({ execFileSync: () => "  812 40 41 S\n" }))
+    vi.doMock("child_process", () => ({ execFileSync: () => platform === "win32" ? "812 40\r\n" : "  812 40 41 S\n" }))
     Object.defineProperty(process, "platform", { value: platform })
     try {
       const { listProcesses: list } = await import("../../repertoire/stop-process-tree")
-      expect(list()).toEqual([{ pid: 812, parent: 40, group: 41, ended: false }])
+      expect(list()).toEqual([{ pid: 812, parent: 40, group: platform === "win32" ? 0 : 41, ended: false }])
     } finally {
       Object.defineProperty(process, "platform", real)
       vi.doUnmock("fs")
