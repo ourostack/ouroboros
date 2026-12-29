@@ -30,7 +30,7 @@ pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient};
+use ouro_sense_sdk::{Capabilities, ClientConfig, HealthPublisher, SenseClient};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -206,6 +206,8 @@ impl IMessageSense {
             let mut catch_up = CatchUp::new(webhook);
             let shutdown = Arc::clone(&shutdown);
             let health = Arc::clone(&send_health);
+            let publisher = HealthPublisher::new();
+            publisher.attach(&client);
             std::thread::spawn(move || {
                 let mut delay = cfg.catch_up_every;
                 while !shutdown.wait(delay) {
@@ -214,6 +216,7 @@ impl IMessageSense {
                         cfg.catch_up_every,
                         health.apple_push() == Some("retrying"),
                     );
+                    publisher.publish(|| catch_up.problem());
                 }
             })
         };
@@ -226,7 +229,10 @@ impl IMessageSense {
                 while !shutdown.wait(Duration::from_millis(500)) {
                     if let Some(c) = client_weak.upgrade() {
                         let reconnects = c.counters().get("reconnects").copied().unwrap_or(0);
-                        if c.health().0 == HealthStatus::Error || reconnects > last_reconnects {
+                        // Not `health()`: a BlueBubbles problem is an error there too, and says
+                        // nothing about the turn that is typing.
+                        let connected = c.wait_connected(Duration::ZERO);
+                        if !connected || reconnects > last_reconnects {
                             last_reconnects = reconnects;
                             handler.stop_all_typing();
                         }
