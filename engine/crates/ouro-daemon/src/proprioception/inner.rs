@@ -850,6 +850,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("nora.ouro");
         std::fs::create_dir_all(root.join("state")).unwrap();
+        no_own_beats(&root);
         let arc = ArcStore::open_bundle(&root).unwrap();
         let read = |quiet: Option<&str>, now| {
             let mut told = serde_json::json!({"says": "s", "at_ms": 1, "probe": true, "ends_ms": 20 * HOUR_MS});
@@ -863,6 +864,7 @@ mod tests {
                 &root,
                 &[],
                 "habit:heartbeat",
+                None,
                 None,
                 None,
                 &Vec::new,
