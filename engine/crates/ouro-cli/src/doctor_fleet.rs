@@ -537,7 +537,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let daemon = daemon.with_desk(home.map(Path::to_path_buf));
-                let data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
+                let mut data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
+                crate::doctor_fix::extend_doctor(&daemon, &mut data);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(

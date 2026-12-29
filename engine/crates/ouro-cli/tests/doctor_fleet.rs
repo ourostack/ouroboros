@@ -98,6 +98,64 @@ fn all_checks_each_agent_where_it_lives() {
     assert!(text.contains("created state/media"), "and says so: {text}");
 }
 
+#[cfg(unix)]
+#[test]
+fn all_reports_the_same_local_state_privacy_finding_as_plain_doctor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let root = h.join("AgentBundles/here.ouro");
+    write(
+        &root.join("agent.json"),
+        &json!({"name": "here", "outward": {"provider": "synthetic", "model": "m1"},
+                "inner": {"provider": "synthetic", "model": "m1"},
+                "senses": {"cli": {"enabled": true}}})
+        .to_string(),
+    );
+    write(&root.join("psyche/SOUL.md"), "I answer.");
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::set_permissions(root.join("state"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        &h.join(".ouro-cli/fleet.json"),
+        r#"{"agents": [{"agent": "here"}]}"#,
+    );
+
+    let bundle = root.to_str().unwrap();
+    let (_, plain) = doctor(h, &["--bundle", bundle, "--json"]);
+    let plain: Value = serde_json::from_str(plain.trim()).unwrap();
+    let plain_line = plain["data"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["area"] == "privacy")
+        .expect("plain doctor reports open state/");
+    assert_eq!(plain_line["ok"], false);
+
+    let (_, fleet) = doctor(h, &["--all", "--json"]);
+    let fleet: Value = serde_json::from_str(fleet.trim()).unwrap();
+    let fleet_line = fleet["data"]["agents"][0]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["area"] == "privacy")
+        .expect("fleet doctor reports open state/");
+    assert_eq!(fleet_line["ok"], plain_line["ok"]);
+    assert_eq!(fleet_line["says"], plain_line["says"]);
+
+    std::fs::set_permissions(root.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, private) = doctor(h, &["--all", "--json"]);
+    let private: Value = serde_json::from_str(private.trim()).unwrap();
+    assert!(
+        private["data"]["agents"][0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|line| line["area"] != "privacy"),
+        "{private}"
+    );
+}
+
 #[test]
 fn a_fleet_owner_is_visible_without_hiding_the_finding_or_changing_its_fix() {
     let home = tempfile::tempdir().unwrap();
