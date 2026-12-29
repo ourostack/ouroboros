@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs::File;
@@ -299,6 +300,7 @@ impl Book {
             plan,
             reply_to: None,
             receipt: None,
+            in_doubt: Cell::new(false),
         };
         if let Some(saved) = receipt {
             if saved.proof != delivery.validate(&saved.receipt)? {
@@ -319,6 +321,8 @@ pub(super) struct Delivery<'a> {
     plan: Option<String>,
     pub reply_to: Option<ReplyTarget>,
     pub receipt: Option<DeliveryReceipt>,
+    /// Accepted, but not known to have arrived.
+    pub in_doubt: Cell<bool>,
 }
 
 impl Delivery<'_> {
@@ -542,7 +546,10 @@ impl Delivery<'_> {
         Ok(())
     }
 
-    pub fn finish(&self, receipt: DeliveryReceipt) -> Result<DeliveryReceipt, RpcError> {
+    pub fn finish(&self, mut receipt: DeliveryReceipt) -> Result<DeliveryReceipt, RpcError> {
+        if self.in_doubt.get() {
+            receipt.delivered_at = DELIVERY_UNCONFIRMED;
+        }
         let saved = SavedReceipt {
             proof: self.validate(&receipt)?,
             receipt,

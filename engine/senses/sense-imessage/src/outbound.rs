@@ -17,9 +17,9 @@ use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
-    ActionName, ActionRequest, ActionResult, AttachmentRef, DELIVERY_UNCONFIRMED, DeliveryReceipt,
-    OutboundKind, OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams,
-    TypingState, code, now_ms,
+    ActionName, ActionRequest, ActionResult, AttachmentRef, DeliveryReceipt, OutboundKind,
+    OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams, TypingState, code,
+    now_ms,
 };
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -533,14 +533,10 @@ impl IMessageHandler {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
         let mut guids = self.post_parts(p, &mut delivery, &parts, started, mode)?;
-        let in_doubt = self.check_none_failed(p, &delivery, &parts, &guids, started)?;
+        self.check_none_failed(p, &delivery, &parts, &guids, started)?;
         delivery.finish(DeliveryReceipt {
             external_message_id: guids.remove(primary),
-            delivered_at: if in_doubt {
-                DELIVERY_UNCONFIRMED
-            } else {
-                now_ms()
-            },
+            delivered_at: now_ms(),
             other_message_ids: guids,
         })
     }
@@ -548,7 +544,7 @@ impl IMessageHandler {
     /// BlueBubbles accepts a text before Messages has sent it, and seldom posts that one failed,
     /// so each is looked up until Messages delivers or fails it. Those it fails are forgotten, so
     /// a retry sends them again and not the rest, and the agent hears what didn't go out.
-    /// Whether one may not have arrived: on a very busy Mac a text can wait there for minutes.
+    /// Notes when one may not have arrived: on a very busy Mac a text can wait there for minutes.
     fn check_none_failed(
         &self,
         p: &OutboundParams,
@@ -556,7 +552,7 @@ impl IMessageHandler {
         parts: &[Part],
         guids: &[String],
         started: Instant,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<(), RpcError> {
         // Messages gives no receipts in a group, so there none is missing.
         let direct = p.conversation_id.contains(";-;");
         let wait = VERDICT_BY
@@ -565,7 +561,8 @@ impl IMessageHandler {
         let until = Instant::now() + wait;
         let imessage = self.api.known_imessage(&p.conversation_id, Some(wait));
         if wait.is_zero() || imessage != Some(true) {
-            return Ok(direct && imessage != Some(false));
+            delivery.in_doubt.set(direct && imessage != Some(false));
+            return Ok(());
         }
         let mut waiting: Vec<usize> = (0..parts.len()).collect();
         let sent = waiting.len();
@@ -600,7 +597,8 @@ impl IMessageHandler {
             );
         }
         let Some(mut why) = why else {
-            return Ok(direct && delivered.len() < sent);
+            delivery.in_doubt.set(direct && delivered.len() < sent);
+            return Ok(());
         };
         if sent > 1 {
             unknown.extend(waiting.into_iter().map(|slot| parts[slot].label()));
@@ -1209,6 +1207,7 @@ fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
 mod tests {
     use super::*;
     use crate::api::BlueBubblesConfig;
+    use ouro_sense_sdk::DELIVERY_UNCONFIRMED;
     use ouro_sense_sdk::{ComposedUi, HostMeta, NullSink, UiAction, UiFact, UiStyle};
 
     const CHAT: &str = "iMessage;-;+15550100000";
