@@ -1,0 +1,55 @@
+name: habit-5033 baseline proof
+
+on:
+  push:
+    branches: [probe/habit-fairness-5033-baseline-1]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    # #5033, 2026-12-29: one cached Rust integration build and a 20-second bounded hold;
+    # use the existing Rust lane's 30-minute ceiling, not an unbounded synthetic process.
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify unchanged baseline production
+        run: |
+          test "$(git rev-parse HEAD^)" = 79ba3f11d03b2adf781653aa1dcc1165e0f5b0aa
+          git diff --exit-code HEAD^ -- ':(glob)**/src/**' Cargo.toml Cargo.lock rust-toolchain.toml
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Observe regression fail on unchanged main production
+        run: |
+          set +e
+          cargo test --locked -p ouro-daemon --test ouro-daemon \
+            scheduled_turns_side_by_side::two_due_habits_start_together_and_neither_runs_beside_itself \
+            -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/habit-5033-baseline.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" = 101
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$RUNNER_TEMP/habit-5033-baseline.log"
+          grep -F '"long started"' "$RUNNER_TEMP/habit-5033-baseline.log"
+          printf '%s\n' \
+            '| Production | Regression | Observed |' \
+            '| --- | --- | --- |' \
+            '| `79ba3f11d03b2adf781653aa1dcc1165e0f5b0aa` | two due habits while the first is held | Runtime assertion failed as expected; the second habit did not start while the first was held. |' \
+            | tee -a "$GITHUB_STEP_SUMMARY"

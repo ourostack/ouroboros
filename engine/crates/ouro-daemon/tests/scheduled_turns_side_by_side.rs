@@ -112,6 +112,10 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::with_clock(Arc::new(ouro_core::SystemClock))
+    }
+
+    fn with_clock(clock: Arc<dyn ouro_core::Clock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("busy.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -124,7 +128,7 @@ impl World {
             "senses": {"cli": {"enabled": true}},
         });
         std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
         let store = daemon.arc_store().unwrap();
         Self {
             _dir: dir,
@@ -283,6 +287,87 @@ fn two_tasks_due_at_once_start_together_without_waiting_for_the_next_tick() {
     w.due("next", 0);
     let handle = w.start_with_long_going(SchedulerConfig::default().tick_interval);
     w.next_starts_beside_long(handle, "next");
+}
+
+#[test]
+fn two_due_habits_start_together_and_neither_runs_beside_itself() {
+    let w = World::new();
+    w.habit("long");
+    w.habit("next");
+    let handle = w.scheduler().spawn();
+    let long_started = w.model.sees("long started");
+    let next_finished = w.model.sees("next ended");
+    std::thread::sleep(TICK * 5);
+    let held = w.model.seen();
+    w.model.let_go();
+    drop(handle);
+    assert!(long_started && next_finished, "{held:?}");
+    assert!(!held.contains(&"long ended".into()), "{held:?}");
+    assert_eq!(
+        held.iter().filter(|s| *s == "long started").count(),
+        1,
+        "{held:?}"
+    );
+    assert_eq!(w.runs("long").len(), 1);
+    assert_eq!(w.runs("next").len(), 1);
+}
+
+#[test]
+fn a_habit_added_during_a_long_habit_starts_before_the_long_one_ends() {
+    let w = World::new();
+    w.habit("long");
+    let handle = w.scheduler().spawn();
+    let started = w.model.sees("long started");
+    w.habit("next");
+    let progressed = w.model.sees("next ended");
+    let held = w.model.seen();
+    w.model.let_go();
+    drop(handle);
+    assert!(started && progressed, "{held:?}");
+    assert!(!held.contains(&"long ended".into()), "{held:?}");
+    assert_eq!(w.runs("long").len(), 1);
+    assert_eq!(w.runs("next").len(), 1);
+}
+
+#[test]
+fn an_already_loaded_habit_and_a_task_become_due_during_a_long_habit() {
+    let now = ouro_arc::parse_iso8601_utc_ms("2026-12-10T08:30:00Z").unwrap();
+    let clock = Arc::new(ouro_core::ManualClock::new(now));
+    let w = World::with_clock(clock.clone());
+    w.habit("long");
+    w.habit("next");
+    std::fs::write(
+        w.root.join("habits/next.md"),
+        "---\ncadence: 1h\nlastRun: 2026-12-10T08:00:00Z\n---\nRun next.\n",
+    )
+    .unwrap();
+    let handle = w.scheduler().spawn();
+    let started = w.model.sees("long started");
+    let before_due = w.model.seen();
+    clock.advance(31 * 60_000);
+    w.due("next", 0);
+    w.model.sees("next ended");
+    let until = Instant::now() + PATIENCE;
+    while (w.runs("next").is_empty() || w.status("next") != "completed") && Instant::now() < until {
+        std::thread::sleep(TICK);
+    }
+    let held = w.model.seen();
+    let completed = w.status("next");
+    w.model.let_go();
+    drop(handle);
+    assert!(
+        started && !before_due.contains(&"next started".into()),
+        "{before_due:?}"
+    );
+    assert_eq!(completed, "completed", "{held:?}");
+    assert!(!held.contains(&"long ended".into()), "{held:?}");
+    assert_eq!(
+        held.iter().filter(|s| *s == "next started").count(),
+        2,
+        "{held:?}"
+    );
+    assert_eq!(w.runs("long").len(), 1);
+    assert_eq!(w.runs("next").len(), 2);
 }
 
 #[test]
