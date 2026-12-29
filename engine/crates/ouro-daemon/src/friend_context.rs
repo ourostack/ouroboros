@@ -13,8 +13,8 @@
 //! a transport display name never links anything.
 
 use ouro_arc::{
-    KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit, day_from_ms,
+    Calendar, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit,
 };
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
@@ -89,13 +89,14 @@ pub(crate) fn kind_from_label(label: &str) -> Option<&'static str> {
 
 /// The provenance tag for a hit: `[obligation:<id> status=pending]` for lifecycle records,
 /// `[episode:<id> 2026-12-01]` for everything dated, `[note:<id>]` otherwise.
-pub(crate) fn cite(hit: &MemoryHit) -> String {
+pub(crate) fn cite(hit: &MemoryHit, calendar: &Calendar) -> String {
+    let day = (hit.updated_at_ms > 0).then(|| calendar.day(hit.updated_at_ms));
     cite_tag(
         &hit.kind,
         &hit.id,
         hit.status.as_deref(),
         hit.open,
-        hit.updated_at_ms,
+        day.as_deref(),
     )
 }
 
@@ -105,7 +106,7 @@ pub(crate) fn cite_tag(
     id: &str,
     status: Option<&str>,
     open: Option<bool>,
-    updated_at_ms: u64,
+    day: Option<&str>,
 ) -> String {
     let label = kind_label(kind);
     match open {
@@ -116,8 +117,10 @@ pub(crate) fn cite_tag(
                 .unwrap_or_else(|| if open { "open" } else { "closed" }.to_string());
             format!("[{label}:{id} status={status}]")
         }
-        None if updated_at_ms > 0 => format!("[{label}:{id} {}]", day_from_ms(updated_at_ms)),
-        None => format!("[{label}:{id}]"),
+        None => match day {
+            Some(day) => format!("[{label}:{id} {day}]"),
+            None => format!("[{label}:{id}]"),
+        },
     }
 }
 
@@ -547,7 +550,10 @@ mod tests {
             newer_entry: None,
             found_as: None,
         };
-        assert_eq!(cite(&hit), "[obligation:o-1 status=waiting_for_merge]");
+        assert_eq!(
+            cite(&hit, &Calendar::default()),
+            "[obligation:o-1 status=waiting_for_merge]"
+        );
         let note = MemoryHit {
             kind: KIND_NOTES.into(),
             id: "friend-jordan.md".into(),
@@ -555,6 +561,6 @@ mod tests {
             open: None,
             ..hit
         };
-        assert_eq!(cite(&note), "[note:friend-jordan.md]");
+        assert_eq!(cite(&note, &Calendar::default()), "[note:friend-jordan.md]");
     }
 }

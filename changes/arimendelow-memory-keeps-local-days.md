@@ -1,0 +1,1 @@
+- What your agent writes in the evening is now filed under that evening's day where you are, instead of the next day's. Searching its memory for "today", "tomorrow" or a range of days goes by your days too, following your time zone and its clock changes. What it wrote before stays under the day it was filed, and is still found.

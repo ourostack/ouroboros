@@ -1,7 +1,7 @@
 //! 20,000 made-up diary lines with 70 that matter, searched the way the model calls the search.
 //! The people, the lines and the calls were written by agents that never saw the ranker.
 
-use ouro_arc::{ArcStore, MAX_MEMORY_LIMIT, MemorySearchOptions, day_from_ms};
+use ouro_arc::{ArcStore, Calendar, MAX_MEMORY_LIMIT, MemorySearchOptions, day_from_ms};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,12 +70,15 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
         std::fs::write(diary.join(format!("{day}.md")), lines.concat().join("\n")).unwrap();
     }
     let store = ArcStore::open_bundle(dir.path()).unwrap();
-    store.sync_memory_index(Some(dir.path()), today).unwrap();
+    store
+        .sync_memory_index(Some(dir.path()), today, &Calendar::default())
+        .unwrap();
 
     let options = MemorySearchOptions {
         kinds: Vec::new(),
         limit: MAX_MEMORY_LIMIT,
         now_ms: today,
+        ..MemorySearchOptions::default()
     };
     let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut found: BTreeMap<(&str, bool), (usize, usize)> = BTreeMap::new();

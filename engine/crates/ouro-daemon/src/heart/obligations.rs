@@ -12,8 +12,8 @@
 
 use crate::heart::hand_off;
 use ouro_arc::{
-    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
-    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
+    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, format_iso8601_utc,
+    lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -331,7 +331,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
         // the lines, which the records' `latestNote` also says.
         let _ = DeskRecord::new(bundle_root).append(
             DeskKind::Diary,
-            &day_from_ms(now_ms),
+            &crate::local_time::owner_calendar(bundle_root).day(now_ms),
             &swept.kept.join("\n"),
         );
     }

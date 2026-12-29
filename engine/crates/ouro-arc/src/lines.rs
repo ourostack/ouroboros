@@ -10,11 +10,12 @@
 //! It reads English, Spanish and Hebrew dates and warnings; every other language is matched by its
 //! words. It needs no network, model or index, and costs one pass over the text.
 
-use crate::util::day_from_ms;
+use crate::calendar::Calendar;
+use jiff::ToSpan;
+use jiff::civil::Date;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-const DAY_MS: u64 = 86_400_000;
 /// How many lines above a line may say who or what it is about.
 const LINES_ABOVE: usize = 3;
 /// What a word counts for when it is in a line above, for a line that says "him", and for any other.
@@ -398,10 +399,10 @@ fn day_number(word: &Word) -> Option<(u32, bool)> {
     ((1..=31).contains(&day)).then_some((day, ordinal || text.len() < word.text.len()))
 }
 
-/// The month and day, as `06-14`, `days` after (or before) `at_ms`.
-fn day_from(at_ms: u64, days: i64) -> String {
-    let ms = at_ms.saturating_add_signed(days * 86_400_000);
-    day_from_ms(ms).split_off(5)
+/// The month and day, as `06-14`, `days` after (or before) `day`.
+fn day_from(day: Date, days: i64) -> String {
+    let day = day.saturating_add(days.days());
+    format!("{:02}-{:02}", day.month(), day.day())
 }
 
 /// "a week today", "in three days", "dentro de dos semanas": how many days away the unit at `i` is.
@@ -438,8 +439,8 @@ fn days_away(words: &[Word], i: usize) -> Option<i64> {
 const NEXT: [&str; 4] = ["next", "this", "este", "proximo"];
 
 /// The days a text names, as `06-14`. A day without its month, or without its week, is the one
-/// nearest `at_ms` on each side.
-fn days_named(words: &[Word], at_ms: u64, asking: bool) -> Vec<String> {
+/// nearest `said_on` on each side.
+fn days_named(words: &[Word], said_on: Date, asking: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let number = |i: usize| words.get(i).and_then(|w| w.text.parse::<u32>().ok());
     let mut add = |month: u32, day: u32| {
@@ -492,7 +493,7 @@ fn days_named(words: &[Word], at_ms: u64, asking: bool) -> Vec<String> {
             let the = before.is_some_and(|w| matches!(w.text.as_str(), "el" | "dia" | "ב" | "ה"));
             if alone || the {
                 let same_day = |days: &i64| {
-                    day_from(at_ms, *days).get(3..) == Some(format!("{day:02}").as_str())
+                    day_from(said_on, *days).get(3..) == Some(format!("{day:02}").as_str())
                 };
                 nearby.extend((0..62).find(same_day));
                 nearby.extend((-62..0).rev().find(same_day));
@@ -517,8 +518,8 @@ fn days_named(words: &[Word], at_ms: u64, asking: bool) -> Vec<String> {
                 };
                 if let Some(weekday) = named.or_else(hebrew)
                     && let Ok(weekday) = i64::try_from(weekday)
-                    && let Ok(today) = i64::try_from((at_ms / DAY_MS + 4) % 7)
                 {
+                    let today = i64::from(said_on.weekday().to_sunday_zero_offset());
                     let ahead = (weekday - today).rem_euclid(7);
                     let last = matches!(previous, "last" | "pasado");
                     if !last {
@@ -532,7 +533,7 @@ fn days_named(words: &[Word], at_ms: u64, asking: bool) -> Vec<String> {
             }
         }
     }
-    out.extend(nearby.into_iter().map(|days| day_from(at_ms, days)));
+    out.extend(nearby.into_iter().map(|days| day_from(said_on, days)));
     out.sort();
     out.dedup();
     out
@@ -545,7 +546,7 @@ struct Term {
     day: bool,
 }
 
-fn terms(query: &str, also: &[String], now_ms: u64) -> Vec<Term> {
+fn terms(query: &str, also: &[String], today: Date) -> Vec<Term> {
     let mut out: Vec<Term> = Vec::new();
     let mut add = |text: String, weight: f64, day: bool| {
         if !out.iter().any(|t| t.text == text) {
@@ -555,7 +556,7 @@ fn terms(query: &str, also: &[String], now_ms: u64) -> Vec<Term> {
     let asked = std::iter::once((query, 1.0)).chain(also.iter().map(|a| (a.as_str(), OFFERED)));
     for (text, weight) in asked {
         let found = words(text);
-        for day in days_named(&found, now_ms, true) {
+        for day in days_named(&found, today, true) {
             add(day, weight, true);
         }
         let telling = |w: &&Word| !listed(FILLER, &w.text) && w.text.chars().count() > 1;
@@ -588,6 +589,7 @@ struct Written {
 
 fn read(
     line: &Line<'_>,
+    calendar: &Calendar,
     terms: &[Term],
     pronouns: &HashSet<&str>,
     written: &mut [Written],
@@ -630,8 +632,9 @@ fn read(
     };
     in_title(line.title);
     if terms.iter().any(|t| t.day) {
-        let named = days_named(&found, line.at_ms, false);
-        let that_day = day_from(line.at_ms, 0);
+        let said_on = calendar.date(line.at_ms);
+        let named = days_named(&found, said_on, false);
+        let that_day = day_from(said_on, 0);
         for (i, term) in terms.iter().enumerate().filter(|(_, t)| t.day) {
             if named.contains(&term.text) {
                 own[i] = 1.0;
@@ -682,13 +685,19 @@ fn alarm(word: &Word) -> Option<String> {
 }
 
 /// Every line that shares something with the question, the closest first.
-pub(crate) fn rank(lines: &[Line<'_>], query: &str, also: &[String], now_ms: u64) -> Ranked {
-    let terms = terms(query, also, now_ms);
+pub(crate) fn rank(
+    lines: &[Line<'_>],
+    query: &str,
+    also: &[String],
+    now_ms: u64,
+    calendar: &Calendar,
+) -> Ranked {
+    let terms = terms(query, also, calendar.date(now_ms));
     let pronouns: HashSet<&str> = PRONOUNS.split_whitespace().collect();
     let mut written = vec![Written::default(); terms.len()];
     let said: Vec<Said> = lines
         .iter()
-        .map(|line| read(line, &terms, &pronouns, &mut written))
+        .map(|line| read(line, calendar, &terms, &pronouns, &mut written))
         .collect();
     let total_words: usize = said.iter().map(|s| s.length).sum();
     let usual_length = (count(total_words) / count(lines.len().max(1))).max(1.0);

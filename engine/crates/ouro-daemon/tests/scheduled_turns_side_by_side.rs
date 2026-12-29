@@ -7,7 +7,8 @@
 //! The turn of a task or habit named `boom` panics instead: that run fails, and nothing else does.
 
 use ouro_arc::{
-    ArcStore, KIND_EPISODES, KIND_JOB_MONITORS, MemorySearchOptions, ScheduledTask, TASK_WATCHING,
+    ArcStore, Calendar, KIND_EPISODES, KIND_JOB_MONITORS, MemorySearchOptions, ScheduledTask,
+    TASK_WATCHING,
 };
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust};
 use ouro_daemon::senses::events::append;
@@ -430,7 +431,9 @@ fn a_long_read_of_the_store_holds_up_neither_status_nor_a_due_task() {
     w.store
         .put_record(KIND_EPISODES, "bulbs", &episode)
         .unwrap();
-    w.store.sync_memory_index(None, 1).unwrap();
+    w.store
+        .sync_memory_index(None, 1, &Calendar::default())
+        .unwrap();
     w.due("next", 0);
     let (reading, read_began) = mpsc::channel();
     let (others, others_done) = mpsc::channel::<()>();

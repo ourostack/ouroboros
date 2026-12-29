@@ -3,7 +3,7 @@
 
 use crate::common::{bundle, store_in};
 use ouro_arc::{
-    ArcError, ArcStore, BACKUPS_DIR, DEFAULT_BACKUP_KEEP, KIND_CARES, KIND_OBLIGATIONS,
+    ArcError, ArcStore, BACKUPS_DIR, Calendar, DEFAULT_BACKUP_KEEP, KIND_CARES, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, MAX_BACKUP_KEEP, MemorySearchOptions, SCHEMA_VERSION, bundle_db_path,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -103,7 +103,9 @@ fn populate(store: &ArcStore) {
     store
         .append_flight_event("2026-12-14", &json!({"event": "turn", "n": 1}))
         .unwrap();
-    store.sync_memory_index(None, T0).unwrap();
+    store
+        .sync_memory_index(None, T0, &Calendar::default())
+        .unwrap();
 }
 
 /// Everything `populate` wrote, as the store reads it back, plus a full-text recall.

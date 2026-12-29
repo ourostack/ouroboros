@@ -18,6 +18,7 @@
 //! that provenance *before* ranking and truncation, so narrow questions ("what did I promise
 //! Jordan?") never lose matches that rank below the limit.
 
+use crate::calendar::Calendar;
 use crate::error::{ArcError, Result};
 use crate::lines::{self, Line, Match};
 use crate::schedule::format_iso8601_utc;
@@ -25,7 +26,7 @@ use crate::store::{
     ArcStore, KIND_CARES, KIND_EPISODES, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     KIND_PACKETS, Tx,
 };
-use crate::util::{day_from_ms, sha256_hex, to_i64};
+use crate::util::{is_day, sha256_hex, to_i64};
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
@@ -267,6 +268,8 @@ pub struct MemorySearchOptions {
     pub kinds: Vec<String>,
     pub limit: usize,
     pub now_ms: u64,
+    /// Whose days the search goes by: the ones [`ArcStore::sync_memory_index`] was given.
+    pub calendar: Calendar,
 }
 
 impl Default for MemorySearchOptions {
@@ -275,6 +278,7 @@ impl Default for MemorySearchOptions {
             kinds: Vec::new(),
             limit: DEFAULT_MEMORY_LIMIT,
             now_ms: 0,
+            calendar: Calendar::default(),
         }
     }
 }
@@ -466,6 +470,10 @@ fn extract_timestamp_ms(body: &Value) -> Option<u64> {
         if let Some(val) = obj.get(key)
             && let Some(ts) = extract_timestamp_value(val)
         {
+            // A day alone is its noon in UTC, which is that day for nearly everybody.
+            if val.as_str().is_some_and(|day| is_day(day.trim())) {
+                return Some(ts + 12 * 3_600_000);
+            }
             return Some(ts);
         }
     }
@@ -583,46 +591,44 @@ fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
         .to_string()
 }
 
-/// When a diary or notes file was written: the day its name starts with, else its mtime.
-pub fn record_file_ms(rel_path: &str, full_path: &Path) -> Option<u64> {
+/// When a diary or notes file was written: the day its name starts with, else its mtime. The time
+/// always falls on the day in the name, so a day keeps its entries wherever the owner goes.
+pub fn record_file_ms(rel_path: &str, full_path: &Path, calendar: &Calendar) -> Option<u64> {
     let stem = Path::new(rel_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(rel_path);
     let mtime = file_mtime_ms(full_path);
-    if let Some(day) = stem.get(..10)
-        && let Some(day_start_ms) = parse_iso_timestamp_ms(day)
-    {
-        // If mtime falls on the exact same UTC calendar day as the filename, preserve intra-day
-        // mtime ordering; otherwise anchor at 12:00Z of the diary's date so copied historical
-        // diary files retain their real date instead of today's copy mtime.
-        if let Some(mt) = mtime
-            && day_from_ms(mt) == day
-        {
-            return Some(mt);
-        }
-        return Some(day_start_ms + 12 * 3_600_000);
-    }
+    let Some(noon) = calendar.noon(stem) else {
+        return mtime;
+    };
+    // An mtime on another day is a copy's, or from before the owner travelled.
     mtime
+        .filter(|ms| stem.starts_with(&calendar.day(*ms)))
+        .or(Some(noon))
 }
 
 /// Each line of a diary or notes file with when it was written. A file named for a day was written
-/// that day. Any other is dated by the ISO day that starts a line, or a JSON line's `createdAt`, at
-/// or above this one, never later than the file itself, so an old line in a note I still add to
-/// keeps its age.
+/// that day. Any other is dated by the ISO day or time that starts a line, or a JSON line's
+/// `createdAt`, at or above this one, never later than the file itself, so an old line in a note I
+/// still add to keeps its age.
 pub fn dated_lines<'a>(
     rel_path: &str,
     text: &'a str,
     file_ms: u64,
+    calendar: &Calendar,
 ) -> impl Iterator<Item = (u64, &'a str)> {
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    let day = |s: &str| parse_iso_timestamp_ms(s.get(..10)?);
-    let by_name = day(name).is_some();
+    let by_name = calendar.start(name).is_some();
     let line_ms = move |line: &str| {
         let stamp = line
             .split_once("\"createdAt\":\"")
             .map_or(line, |(_, stamp)| stamp);
-        let ms = day(stamp.trim_start_matches(['-', '*', '#', '[', '(', ' ']))?;
+        let stamp = stamp.trim_start_matches(['-', '*', '#', '[', '(', ' ']);
+        let start = calendar.start(stamp)?;
+        let time = stamp.split([' ', '"', ')', ']']).next();
+        let time = time.filter(|time| time.len() >= 19 && time.get(10..11) == Some("T"));
+        let ms = time.and_then(parse_iso_timestamp_ms).unwrap_or(start);
         (!by_name).then_some(ms.min(file_ms))
     };
     let mut at_ms = text.lines().find_map(line_ms).unwrap_or(file_ms);
@@ -745,7 +751,7 @@ fn friend_world(friends_dir: &Path, id: &str) -> String {
     lines.collect()
 }
 
-fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
+fn collect_bundle_docs(bundle_root: &Path, calendar: &Calendar) -> Vec<PendingDoc> {
     let mut docs = Vec::new();
 
     // 1. desk/_record/diary/*.md
@@ -757,7 +763,7 @@ fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
             && !text.trim().is_empty()
         {
             let title = extract_markdown_title(&text, &rel);
-            let ts = record_file_ms(&rel, &path);
+            let ts = record_file_ms(&rel, &path, calendar);
             docs.push(PendingDoc::new(KIND_DIARY, &rel, title, text, ts));
         }
     }
@@ -1359,13 +1365,19 @@ fn ranked_rows(
 /// first. A line counts when it matches more than half as well as the best one, and longer words
 /// weigh more, so "Gatefold is live" outlasts an earlier "watching the Gatefold review". `None`
 /// when only word stems match.
-fn latest_line(fts_query: &str, name: &str, body: &str, file_ms: u64) -> Option<(u64, String)> {
+fn latest_line(
+    fts_query: &str,
+    name: &str,
+    body: &str,
+    file_ms: u64,
+    calendar: &Calendar,
+) -> Option<(u64, String)> {
     let words: Vec<String> = extract_alnum_tokens(fts_query)
         .into_iter()
         .filter(|w| w != "OR")
         .map(|w| w.to_lowercase())
         .collect();
-    let weighed: Vec<(usize, u64, &str)> = dated_lines(name, body, file_ms)
+    let weighed: Vec<(usize, u64, &str)> = dated_lines(name, body, file_ms, calendar)
         .map(|(at_ms, line)| {
             let lower = line.to_lowercase();
             let matched = words.iter().filter(|w| lower.contains(w.as_str()));
@@ -1475,6 +1487,7 @@ fn fill_ranked_snippet(
     words: &[String],
     rowid: i64,
     hit: &mut MemoryHit,
+    calendar: &Calendar,
 ) -> bool {
     let body: String = conn
         .query_row(
@@ -1496,7 +1509,7 @@ fn fill_ranked_snippet(
         return false;
     }
     let line = is_file(&hit.kind)
-        .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms))
+        .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms, calendar))
         .flatten();
     (hit.updated_at_ms, hit.snippet) = line.unwrap_or_else(|| {
         // Not FTS5's own `snippet`, which cuts at a hyphen and so inside a key.
@@ -1597,7 +1610,7 @@ fn worded_recall(
     also: &[String],
     kinds: &[String],
     places: Places,
-    now_ms: u64,
+    options: &MemorySearchOptions,
     keep: &dyn Fn(&MemoryHit) -> bool,
 ) -> Result<Candidates> {
     let limit = places.limit;
@@ -1608,7 +1621,7 @@ fn worded_recall(
         let title = text.title.as_str();
         if is_file(&text.kind) {
             let mut last_ms = None;
-            for (at_ms, line) in dated_lines(&text.id, &text.body, text.at_ms) {
+            for (at_ms, line) in dated_lines(&text.id, &text.body, text.at_ms, &options.calendar) {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -1673,7 +1686,7 @@ fn worded_recall(
         Ok(Some(hit))
     };
 
-    let ranked = lines::rank(&lines, query, also, now_ms);
+    let ranked = lines::rank(&lines, query, also, options.now_ms, &options.calendar);
     let mut warnings: Vec<(usize, MemoryHit)> = Vec::new();
     for found in &ranked.warnings {
         if warnings.len() >= places.warnings {
@@ -1684,7 +1697,7 @@ fn worded_recall(
         }
     }
     let room = limit - warnings.len();
-    let mut hits = every_word_recall(tx, query, kinds, room, now_ms, keep)?;
+    let mut hits = every_word_recall(tx, query, kinds, room, options, keep)?;
     // A record is one hit; a file has one for each line worth showing.
     let same = |shown: &MemoryHit, hit: &MemoryHit, line: usize| {
         shown.kind == hit.kind
@@ -1731,7 +1744,7 @@ fn worded_recall(
     }
     // The index also matches the start of a word, which the ranker may not.
     if !more && every_word >= room {
-        let wider = every_word_recall(tx, query, kinds, limit + 1, now_ms, keep)?;
+        let wider = every_word_recall(tx, query, kinds, limit + 1, options, keep)?;
         let shown = |hit: &MemoryHit| hits.iter().any(|h| h.kind == hit.kind && h.id == hit.id);
         more = !wider.iter().all(shown);
     }
@@ -1753,14 +1766,15 @@ fn every_word_recall(
     query: &str,
     kinds: &[String],
     limit: usize,
-    now_ms: u64,
+    options: &MemorySearchOptions,
     keep: &dyn Fn(&MemoryHit) -> bool,
 ) -> Result<Vec<MemoryHit>> {
+    let calendar = &options.calendar;
     let conn = tx.conn();
     let words = query_words(query);
     let all_words = build_fts_query_candidates(query);
     for fts_query in all_words.iter().filter(|q| !q.contains("* OR \"")) {
-        let Some(rows) = ranked_rows(conn, fts_query, kinds, now_ms) else {
+        let Some(rows) = ranked_rows(conn, fts_query, kinds, options.now_ms) else {
             continue;
         };
         let mut hits: Vec<MemoryHit> = Vec::new();
@@ -1786,7 +1800,7 @@ fn every_word_recall(
                 continue;
             }
             // A day that has the words in different lines isn't about them together.
-            if !fill_ranked_snippet(conn, fts_query, &words, row.rowid, &mut hit) {
+            if !fill_ranked_snippet(conn, fts_query, &words, row.rowid, &mut hit, calendar) {
                 continue;
             }
             if !keep(&hit) || (full && hit.updated_at_ms <= newest_ms) {
@@ -1801,9 +1815,9 @@ fn every_word_recall(
             hits.push(hit);
         }
         hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated_at_ms));
-        let newest = day_from_ms(newest_ms);
+        let newest = calendar.day(newest_ms);
         for hit in &mut hits {
-            hit.newer_entry = (day_from_ms(hit.updated_at_ms) < newest).then(|| newest.clone());
+            hit.newer_entry = (calendar.day(hit.updated_at_ms) < newest).then(|| newest.clone());
         }
         if !hits.is_empty() {
             return Ok(hits);
@@ -1926,14 +1940,16 @@ impl ArcStore {
 
     /// Incrementally synchronizes `memory_fts` across SQLite continuity tables and (when
     /// `bundle_root` is provided) `desk/_record/diary/*.md`, `desk/_record/notes/*.md`, and
-    /// `friends/*.json`. Unchanged documents incur zero FTS writes.
+    /// `friends/*.json`, whose days are `calendar`'s. Unchanged documents incur zero FTS writes.
     pub fn sync_memory_index(
         &self,
         bundle_root: Option<&Path>,
         now_ms: u64,
+        calendar: &Calendar,
     ) -> Result<MemorySyncReceipt> {
         // Perform filesystem reads before acquiring the SQLite write lock.
-        let bundle_docs = bundle_root.map(collect_bundle_docs).unwrap_or_default();
+        let bundle_docs = bundle_root.map(|root| collect_bundle_docs(root, calendar));
+        let bundle_docs = bundle_docs.unwrap_or_default();
         let sync_bundle = bundle_root.is_some();
 
         self.transaction(|tx| {
@@ -2116,9 +2132,7 @@ impl ArcStore {
         let limit = effective_limit(options.limit);
         let warnings = warning_places(limit);
         let places = Places { limit, warnings };
-        self.read_transaction(|tx| {
-            worded_recall(tx, query, also, &kinds, places, options.now_ms, keep)
-        })
+        self.read_transaction(|tx| worded_recall(tx, query, also, &kinds, places, options, keep))
     }
 
     /// The hits [`ArcStore::recall_memory_worded`] would choose from, in its order: far more than
@@ -2132,7 +2146,7 @@ impl ArcStore {
     ) -> Result<Candidates> {
         let kinds = normalize_kinds(&options.kinds)?;
         self.read_transaction(|tx| {
-            worded_recall(tx, query, also, &kinds, CANDIDATES, options.now_ms, keep)
+            worded_recall(tx, query, also, &kinds, CANDIDATES, options, keep)
         })
     }
 }
@@ -2243,6 +2257,7 @@ mod tests {
             kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
             limit,
             now_ms: NOW,
+            calendar: Calendar::default(),
         }
     }
 
@@ -2378,7 +2393,9 @@ mod tests {
                 }),
             )
             .unwrap();
-        store.sync_memory_index(None, NOW).unwrap();
+        store
+            .sync_memory_index(None, NOW, &Calendar::default())
+            .unwrap();
 
         let for_jordan = |h: &MemoryHit| h.friend_ids.iter().any(|f| f == "friend-jordan");
         let hits = store
@@ -2431,7 +2448,9 @@ mod tests {
                 &json!({"summary": "Kayak trip planning"}),
             )
             .unwrap();
-        store.sync_memory_index(None, NOW).unwrap();
+        store
+            .sync_memory_index(None, NOW, &Calendar::default())
+            .unwrap();
         assert_eq!(
             store
                 .search_memory("kayak", &options(&[], 5))
