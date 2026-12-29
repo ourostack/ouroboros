@@ -126,6 +126,8 @@ impl Host {
                         &[("key", json!(job.key))],
                     );
                 }
+                // A reconnect may have planned to bring it back in too.
+                lock(&self.inner.returning).settled(&job.key);
                 lock(&self.inner.held).retain(|held| held.key != job.key);
             }
             // Checked and left under one lock, so a message held now starts its own round.
