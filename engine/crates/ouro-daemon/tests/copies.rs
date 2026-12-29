@@ -861,9 +861,14 @@ mod promises {
 
     /// What `send_message` answered when a turn in `session` sent `text` to the guest chat `to`.
     fn send_from(c: &Copy, session: &str, to: &str, text: &str) -> Result<Value, String> {
+        let input = json!({"sense": "teams", "conversation_id": to, "text": text});
+        send_input(c, session, &input)
+    }
+
+    /// [`send_from`], with the whole of what `send_message` is given.
+    fn send_input(c: &Copy, session: &str, input: &Value) -> Result<Value, String> {
         use std::sync::atomic::AtomicUsize;
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let input = json!({"sense": "teams", "conversation_id": to, "text": text});
         let mut req = TurnRequest::new(session, &format!("/tool send_message {input}"));
         req.trust = Trust::Family;
         req.friend_id = Some("asker".into());
@@ -1265,6 +1270,198 @@ mod promises {
         assert_eq!(heard.0.lock().unwrap().len(), 2);
         send_from(&b, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
         assert_eq!(heard.0.lock().unwrap().len(), 3);
+    }
+
+    /// Takes every message and can't say whether it arrived.
+    struct Unsure;
+
+    impl SenseHandler for Unsure {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Err(RpcError::new(code::INTERNAL_ERROR, "the answer was lost"))
+        }
+    }
+
+    #[test]
+    fn every_earlier_send_that_may_have_arrived_is_pointed_out() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let heard = Arc::new(Heard::default());
+        let _lost = w.connect(&a, Capabilities::default(), Arc::new(Unsure));
+        let _guests = w.connect(&b, Capabilities::default(), heard.clone());
+        exchange(&w, &a, &b);
+        let send = |c: &Copy, text: &str| send_from(c, "imessage:requester", "guest-01", text);
+        send(&a, "Shuttle at four").unwrap_err();
+        exchange(&w, &a, &b);
+        let said = send(&b, "Bring a coat").unwrap_err();
+        assert!(said.contains("may already have sent"), "{said}");
+        // Another one since is news, though the first is still unsettled.
+        send(&a, "The shuttle is blue").unwrap_err();
+        exchange(&w, &a, &b);
+        let said = send(&b, "Bring a coat").unwrap_err();
+        assert!(said.contains("2 times, the last"), "{said}");
+        assert!(heard.0.lock().unwrap().is_empty());
+        send(&b, "Bring a coat").unwrap();
+        assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
+    }
+
+    /// Another agent that takes the text of a message and not its files.
+    struct TextOnly;
+
+    impl SenseHandler for TextOnly {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: "a2a-text-only:1".into(),
+                delivered_at: T0,
+                other_message_ids: vec![],
+            })
+        }
+    }
+
+    /// The files are still to send, and the words aren't, on a copy that restarted too.
+    #[test]
+    fn a_message_whose_files_were_left_behind_is_told_as_its_words_alone() {
+        for restarts in [false, true] {
+            let w = World::new();
+            let (mut a, b) = (w.start("mini"), w.start("studio"));
+            let media = || Capabilities {
+                media_upload: true,
+                ..Capabilities::default()
+            };
+            let mut senses = Vec::new();
+            for c in [&a, &b] {
+                senses.push(w.connect_as("a2a", c, media(), Arc::new(TextOnly)));
+            }
+            exchange(&w, &a, &b);
+            let path = w.dir.path().join("plan.txt");
+            std::fs::write(&path, "the plan").unwrap();
+            let send = |c: &Copy, files: bool| {
+                let mut input = json!({
+                    "sense": "a2a", "conversation_id": "did:key:friend", "text": "Here it is",
+                });
+                if files {
+                    input["attachments"] = json!([{"path": path}]);
+                }
+                send_input(c, "imessage:requester", &input)
+            };
+            send(&a, true).unwrap();
+            if restarts {
+                drop(a);
+                a = w.start("mini");
+            }
+            exchange(&w, &a, &b);
+            let words = send(&b, false).unwrap_err();
+            assert!(words.contains("already sent this"), "{restarts}: {words}");
+            send(&b, true).unwrap();
+        }
+    }
+
+    /// Through another machine, and with a restart before a note says how it went. What the journal
+    /// then has is the receipt, and not what was sent.
+    #[test]
+    fn files_left_behind_by_a_send_through_another_machine_are_told_too() {
+        for restarts in [false, true] {
+            let w = World::new();
+            w.bundle("air");
+            let (mut a, b, c) = (w.start("mini"), w.start("studio"), w.start("air"));
+            let media = || Capabilities {
+                media_upload: true,
+                ..Capabilities::default()
+            };
+            let _friend = w.connect_as("a2a", &b, media(), Arc::new(TextOnly));
+            w.pass(MINUTE, &[&a, &b, &c]);
+            let path = w.dir.path().join("plan.txt");
+            std::fs::write(&path, "the plan").unwrap();
+            let words = json!({
+                "sense": "a2a", "conversation_id": "did:key:friend", "text": "Here it is",
+            });
+            let mut both = words.clone();
+            both["attachments"] = json!([{"path": path}]);
+            std::thread::scope(|s| {
+                let sent = s.spawn(|| send_input(&a, "imessage:requester", &both));
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while !sent.is_finished() {
+                    assert!(std::time::Instant::now() < until, "it still waits");
+                    w.clock.advance(SECOND);
+                    b.copies.make_calls();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                sent.join().unwrap().unwrap();
+            });
+            if restarts {
+                drop(a);
+                a = w.start("mini");
+            }
+            exchange(&w, &a, &c);
+            let _friend_there = w.connect_as("a2a", &c, media(), Arc::new(TextOnly));
+            let said = send_input(&c, "imessage:requester", &words).unwrap_err();
+            assert!(said.contains("already sent this"), "{restarts}: {said}");
+            send_input(&c, "imessage:requester", &both).unwrap();
+        }
+    }
+
+    #[test]
+    fn another_message_that_differs_only_in_its_files_is_told_too() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let media = || Capabilities {
+            media_upload: true,
+            ..Capabilities::default()
+        };
+        let heard = Arc::new(Heard::default());
+        let _lost = w.connect(&a, media(), Arc::new(Unsure));
+        let _guests = w.connect(&b, media(), heard.clone());
+        exchange(&w, &a, &b);
+        send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap_err();
+        exchange(&w, &a, &b);
+        let send = |held: &str| {
+            let path = w.dir.path().join("image.txt");
+            std::fs::write(&path, held).unwrap();
+            let input = json!({
+                "sense": "teams", "conversation_id": "guest-01", "attachments": [{"path": path}],
+            });
+            send_input(&b, "imessage:requester", &input)
+        };
+        for held in ["the map", "the menu"] {
+            let said = send(held).unwrap_err();
+            assert!(said.contains("may already have sent"), "{held}: {said}");
+        }
+        assert!(heard.0.lock().unwrap().is_empty());
+        for held in ["the map", "the menu"] {
+            send(held).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_sent_before_a_restart_is_told_as_that_file_alone() {
+        let w = World::new();
+        let media = || Capabilities {
+            media_upload: true,
+            ..Capabilities::default()
+        };
+        let heard = Arc::new(Heard::default());
+        let path = w.dir.path().join("image.txt");
+        let send = |c: &Copy, held: &str| {
+            std::fs::write(&path, held).unwrap();
+            let input = json!({
+                "sense": "teams", "conversation_id": "guest-01", "text": "Here it is",
+                "attachments": [{"path": path}],
+            });
+            send_input(c, "imessage:requester", &input)
+        };
+        // Alone, it publishes no note of the send.
+        let a = w.start("mini");
+        let first = w.connect(&a, media(), heard.clone());
+        a.copies.beat();
+        send(&a, "the map").unwrap();
+        first.shutdown();
+        drop(a);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let _guests = w.connect(&b, media(), heard.clone());
+        exchange(&w, &a, &b);
+        send_from(&b, "imessage:requester", "guest-01", "Bring a coat").unwrap();
+        send(&b, "the menu").unwrap();
+        let said = send(&b, "the map").unwrap_err();
+        assert!(said.contains("already sent this"), "{said}");
     }
 
     #[test]
@@ -6285,21 +6482,44 @@ fn a_message_whose_receipt_was_lost_goes_out_once_though_its_line_is_reworded() 
 #[cfg(unix)]
 #[test]
 fn a_copy_that_takes_over_a_turn_gets_the_receipt_of_what_it_had_sent_elsewhere() {
+    takes_over_a_send(&[]);
+}
+
+/// The same when that wasn't the last thing the machine that died had sent there.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_takes_over_a_turn_gets_its_receipt_though_another_send_there_is_unsettled() {
+    takes_over_a_send(&["message-0"]);
+}
+
+/// The first machine has the sense and sends "ready" for the second, which dies before it hears so
+/// and before it hears of the `others`, sent after it. A third takes over.
+#[cfg(unix)]
+fn takes_over_a_send(others: &[&'static str]) {
     let (w, first, second, teams) = teams_on_the_first();
-    let send = |copy: &Copy, key: &'static str| {
+    let send_text = |copy: &Copy, key: &'static str, text: &str| {
         let daemon = Arc::clone(&copy.daemon);
-        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": "ready"});
+        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": text});
         std::thread::spawn(move || tool_for(&daemon, key, "send_message", &input))
     };
+    let send = |copy: &Copy, key| send_text(copy, key, "ready");
     let hook = refusing(&w, "answers");
+    let goes_out = |lost: JoinHandle<Result<Value, String>>, before: usize| {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while sent_by(&teams) == before {
+            assert!(std::time::Instant::now() < until, "it never went out");
+            first.copies.make_calls();
+        }
+        until_sent(&w, &[&second], lost).unwrap_err();
+    };
     let lost = send(&second, "message-1");
     let left = until_left(&w);
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while sent_by(&teams) == 0 {
-        assert!(std::time::Instant::now() < until, "it never went out");
-        first.copies.make_calls();
+    goes_out(lost, 0);
+    for (n, other) in others.iter().enumerate() {
+        // The first said nothing while the second waited, and must be heard to be asked again.
+        w.pass(MINUTE, &[&first, &second]);
+        goes_out(send_text(&second, other, other), n + 1);
     }
-    until_sent(&w, &[&second], lost).unwrap_err();
     drop(second);
     std::fs::remove_file(&hook).unwrap();
     // It never got to take its call back.
@@ -6312,8 +6532,9 @@ fn a_copy_that_takes_over_a_turn_gets_the_receipt_of_what_it_had_sent_elsewhere(
     let third = w.start("air");
     let up = [&first, &third];
     w.pass(MINUTE, &up);
-    // Another message there is another call, and is told of the first.
-    let said = until_sent(&w, &up, send(&third, "message-2")).unwrap_err();
+    // Another message there is another call, and is told of the first. In other words, or the call
+    // below would count as told already.
+    let said = until_sent(&w, &up, send_text(&third, "message-2", "later")).unwrap_err();
     assert!(said.contains("not sent yet: your copy on studio"), "{said}");
     // The remote is out of reach when it first looks.
     let (remote, away) = (
@@ -6330,6 +6551,36 @@ fn a_copy_that_takes_over_a_turn_gets_the_receipt_of_what_it_had_sent_elsewhere(
         (&receipt["delivered"], &receipt["via"]),
         (&json!(true), &json!("mini"))
     );
+    let all: Vec<&str> = [&["ready"][..], others].concat();
+    assert_eq!(*teams.sent.lock().unwrap(), all);
+}
+
+/// The one that takes over is the machine that sent it, and the one that asked had already taken
+/// its call back.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_takes_over_a_turn_has_the_receipt_of_what_it_sent_for_it() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = |copy: &Copy| {
+        let daemon = Arc::clone(&copy.daemon);
+        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": "ready"});
+        std::thread::spawn(move || tool_for(&daemon, "message-1", "send_message", &input))
+    };
+    let hook = refusing(&w, "answers");
+    let lost = send(&second);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "it never went out");
+        first.copies.make_calls();
+    }
+    until_sent(&w, &[&second], lost).unwrap_err();
+    second.copies.beat();
+    drop(second);
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(calls_left(&w), "");
+    w.pass(MINUTE, &[&first]);
+    let receipt = until_sent(&w, &[&first], send(&first)).unwrap();
+    assert_eq!(receipt["delivered"], true, "{receipt}");
     assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
 }
 

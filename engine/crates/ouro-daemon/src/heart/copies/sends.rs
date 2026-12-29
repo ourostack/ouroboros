@@ -13,7 +13,7 @@
 use super::calls::is_abroad;
 use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat};
 use crate::hands::outbound_record::sent_text;
-use crate::hands::tools::in_chat;
+use crate::hands::tools::{in_chat, sent_whole, text_only};
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
 use ouro_arc::{SideEffectRecord, SideEffectStatus, TurnStatus};
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -47,6 +47,10 @@ pub(super) struct Sent {
     /// The [`digest`] of its words, when they are known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     said: Option<String>,
+    /// The [`digest`] of its text alone, while its files may still be left behind. In the note
+    /// too, for this copy may restart before it hears that they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     /// The journal key of the turn running in that chat that was given it to say.
     #[serde(skip)]
     given_to: Option<String>,
@@ -79,6 +83,16 @@ impl Sent {
         &self.key
     }
 
+    /// Another agent may take only the text of a message with files. They then have the words
+    /// alone, so the files are still to send and the words aren't.
+    fn left_files(&mut self, message_id: &Value) {
+        if text_only(&self.sense, message_id.as_str().unwrap_or_default())
+            && let Some(text) = self.text.take()
+        {
+            self.said = Some(text);
+        }
+    }
+
     /// It may have reached them, and nothing says so yet.
     fn open(&self) -> bool {
         matches!(self.state.as_str(), PLANNED | TRYING | UNKNOWN)
@@ -94,19 +108,21 @@ fn ago(now: u64, at: u64) -> String {
 }
 
 impl Copies {
-    /// Puts a send of `said` to `sense` conversation `to`, made by a turn in session `from`, in this copy's
-    /// note, and publishes the note before the send goes out. With no other copy around it only
-    /// keeps the plan. An error says why the other copies don't know of it yet; the send goes
-    /// anyway.
+    /// Puts a send of `text` to `sense` conversation `to`, made by a turn in session `from`, in
+    /// this copy's note, and publishes the note before the send goes out. `said` is the text with
+    /// its files. With no other copy around it only keeps the plan. An error says why the other
+    /// copies don't know of it yet; the send goes anyway.
     pub(crate) fn before_send(
         &self,
         key: &str,
         sense: &str,
         to: &str,
         from: &str,
+        text: &str,
         said: &str,
     ) -> Result<(), String> {
         let now = self.clock.now_ms();
+        let words = sent_text(text, &[]);
         let alone = {
             let mut state = lock(&self.state);
             state.sending.entry(key.into()).or_insert_with(|| Sent {
@@ -117,6 +133,7 @@ impl Copies {
                 state: PLANNED.into(),
                 at_ms: now,
                 said: Some(digest(said)),
+                text: (words != said).then(|| digest(&words)),
                 given_to: None,
             });
             let first = state.noted_ms == 0;
@@ -158,16 +175,15 @@ impl Copies {
 
     /// The send `key`, announced here, was left to another machine, which answered `said`.
     pub(crate) fn after_send_elsewhere(&self, key: &str, said: &Result<String, NoReceipt>) {
-        let how = match said {
-            Ok(receipt) => match serde_json::from_str(receipt) {
-                Ok(receipt) if !only_handed(&receipt) => SENT,
-                _ => UNKNOWN,
-            },
+        let receipt: Value = match said {
+            Ok(receipt) => serde_json::from_str(receipt).unwrap_or_default(),
             Err(e) if e.never_sent => return self.after_send(key, true),
-            Err(_) => UNKNOWN,
+            Err(_) => Value::Null,
         };
         if let Some(send) = lock(&self.state).sending.get_mut(key) {
-            send.state = how.into();
+            let sent = !receipt.is_null() && !only_handed(&receipt);
+            send.state = if sent { SENT } else { UNKNOWN }.into();
+            send.left_files(&receipt["message_id"]);
         }
         self.kick();
     }
@@ -209,7 +225,12 @@ impl Copies {
                     // Whatever was sending it before a restart isn't any more.
                     Ok(Some(r))
                         if r.status == SideEffectStatus::Attempted && s.state == UNKNOWN => {}
-                    Ok(Some(r)) => s.state = went(&r).into(),
+                    Ok(Some(r)) => {
+                        s.state = went(&r).into();
+                        if let Some(receipt) = &r.receipt {
+                            s.left_files(&receipt["external_message_id"]);
+                        }
+                    }
                     // Unread, it may have gone.
                     Err(_) => s.state = UNKNOWN.into(),
                 }
@@ -243,7 +264,7 @@ impl Copies {
             let (sense, to) = (word("transport")?, word("conversation_id")?);
             let from = sender_of(&row.idempotency_key)?;
             let files = payload["attachments"].as_array();
-            let files = files.is_some_and(|files| !files.is_empty());
+            let files = files.map(Vec::as_slice).unwrap_or_default();
             let text = word("text").unwrap_or_default();
             let text = text.split(RAN_MARK).next().unwrap_or_default();
             (!is_abroad(from) && !in_chat(from, sense, to)).then(|| Sent {
@@ -253,7 +274,8 @@ impl Copies {
                 from: from.into(),
                 state: went(&row).into(),
                 at_ms: row.attempted_at_ms,
-                said: (!files).then(|| digest(&sent_text(text, &[]))),
+                said: Some(digest(&sent_whole(text, files))),
+                text: (!files.is_empty()).then(|| digest(&sent_text(text, &[]))),
                 given_to: None,
             })
         }));
@@ -319,61 +341,89 @@ impl Copies {
         (!out.is_empty()).then(|| out.join("\n"))
     }
 
-    /// When another copy sent `said` to `sense` conversation `to` lately, or may have sent anything
-    /// there: that send's key and what to tell the agent before it sends there too.
+    /// The sends another copy made to `sense` conversation `to` lately that had these words
+    /// (`said`), or may have arrived: their keys, and what to tell the agent before it sends
+    /// there too. `None` when there are none.
     pub(crate) fn sent_elsewhere(
         &self,
         sense: &str,
         to: &str,
         said: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(Vec<String>, String)> {
         let now = self.clock.now_ms();
         let said = digest(said);
         let state = lock(&self.state);
-        let mut found = None;
+        let (mut keys, mut told) = (Vec::new(), Vec::new());
+        let (mut look, mut wait) = (false, false);
         for peer in state.peers.values() {
-            let sends = peer.note.sends.iter().flatten();
-            let mut there = sends.filter(|s| {
-                s.sense == sense
-                    && same_chat(&s.to) == same_chat(to)
-                    && now.saturating_sub(s.at_ms) < NOTE_WINDOW
-                    && (s.open()
-                        || s.state == SENT && s.said.as_ref().is_none_or(|there| *there == said))
-            });
-            let Some(s) = there.next_back() else {
-                continue;
-            };
+            let there: Vec<&Sent> = (peer.note.sends.iter().flatten())
+                .filter(|s| {
+                    s.sense == sense
+                        && same_chat(&s.to) == same_chat(to)
+                        && now.saturating_sub(s.at_ms) < NOTE_WINDOW
+                        && (s.open()
+                            || s.state == SENT
+                                && s.said.as_ref().is_none_or(|there| *there == said))
+                })
+                .collect();
+            keys.extend(there.iter().map(|s| s.key.clone()));
             let name = &peer.note.name;
-            let when = ago(now, s.at_ms);
-            let note = if s.state == SENT {
-                format!(
-                    "not sent yet: your copy on {name} already sent this to this chat {when}, and \
-                     it arrived. To send it anyway, make the same call again."
-                )
-            } else if s.state == UNKNOWN && peer.alive(now) {
-                format!(
-                    "not sent yet: your copy on {name} may already have sent to this chat {when}, \
-                     and can't tell. Look in the chat first. To send anyway, make the same call \
-                     again, and if it may be a repeat, say so."
-                )
-            } else if peer.alive(now) {
-                format!(
-                    "not sent yet: your copy on {name} is sending to this chat now; leave it to \
-                     that copy. To send anyway, make the same call again."
-                )
-            } else {
-                format!(
-                    "not sent yet: your copy on {name} may already have sent to this chat \
-                     {when}; it went quiet before it said how that went. Look in the chat first. \
-                     To send anyway, make the same call again, and if it may be a repeat, say so."
-                )
+            let alive = peer.alive(now);
+            // When those in one of `states` went, if any did.
+            let when = |states: &[&str]| {
+                let mut at = there.iter().filter(|s| states.contains(&s.state.as_str()));
+                let last = ago(now, at.next_back()?.at_ms);
+                Some(match at.count() {
+                    0 => last,
+                    before => format!("{} times, the last {last}", before + 1),
+                })
             };
-            found = Some((s.key.clone(), note));
-            if s.state == SENT {
-                break;
+            if let Some(when) = when(&[SENT]) {
+                told.push(format!(
+                    "your copy on {name} already sent this to this chat {when}, and it arrived."
+                ));
+            }
+            let unsure: &[&str] = if alive {
+                &[UNKNOWN]
+            } else {
+                &[PLANNED, TRYING, UNKNOWN]
+            };
+            if let Some(when) = when(unsure) {
+                look = true;
+                told.push(if alive {
+                    format!(
+                        "your copy on {name} may already have sent to this chat {when}, and can't \
+                         tell."
+                    )
+                } else {
+                    format!(
+                        "your copy on {name} may already have sent to this chat {when}; it went \
+                         quiet before it said how that went."
+                    )
+                });
+            }
+            if alive && when(&[PLANNED, TRYING]).is_some() {
+                wait = true;
+                told.push(format!(
+                    "your copy on {name} is sending to this chat now; leave it to that copy."
+                ));
             }
         }
-        found
+        if keys.is_empty() {
+            return None;
+        }
+        let next = if look {
+            "Look in the chat first. To send anyway, make the same call again, and if it may be a \
+             repeat, say so."
+        } else if wait {
+            "To send anyway, make the same call again."
+        } else {
+            "To send it anyway, make the same call again."
+        };
+        Some((
+            keys,
+            format!("not sent yet: {} {next}", told.join(" Also, ")),
+        ))
     }
 }
 
@@ -395,6 +445,7 @@ mod tests {
             state: PLANNED.into(),
             at_ms: at,
             said: None,
+            text: None,
             given_to: None,
         }]);
         #[derive(Deserialize)]
