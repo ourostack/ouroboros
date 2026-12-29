@@ -2566,7 +2566,9 @@ git rev-parse HEAD > state/writer"#;
                 fs::rename(bundle.join("state/new"), &file).unwrap();
                 saving.made(saved.as_bytes());
             });
-            assert_eq!(fs::read_to_string(w.bundle().join(name)).unwrap(), theirs);
+            let file = fs::read_to_string(w.bundle().join(name)).unwrap();
+            // Git on Windows writes its own line endings.
+            assert_eq!(file.replace("\r\n", "\n"), theirs);
             assert_eq!(kept(&w, name), [saved]);
             assert!(w.line().1.contains("bundle-sync-kept"), "{:?}", w.line());
         }
@@ -2591,6 +2593,8 @@ git rev-parse HEAD > state/writer"#;
         let (first, mine) = (text("2", "4", "6"), text("mine", "4", "6"));
         let merged = text("2", "theirs", "6");
         let w = World::new();
+        // The files below are as git writes them then, on Windows too.
+        w.sh("git -C twin.ouro config core.autocrlf false");
         let bundle = w.bundle();
         let file = bundle.join("n.md");
         let commit = |text: &str| {
