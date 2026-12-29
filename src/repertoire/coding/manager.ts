@@ -340,7 +340,7 @@ export class CodingSessionManager {
     // `claude -p` and `codex exec` read all their input before they start, so the spawner closed it after the prompt.
     return {
       ok: false,
-      code: "input-closed",
+      inputClosed: true,
       message: `Nothing was sent. ${sessionId} is a local worker, which reads only the prompt it starts with. Read what it did with coding_tail, stop it with coding_kill if it is still running, then start another with coding_spawn whose prompt includes your answer and what this one did.`,
     }
   }

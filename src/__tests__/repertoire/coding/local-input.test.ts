@@ -40,7 +40,7 @@ describe("input for a local coding worker", () => {
 
     expect(manager.sendInput(id, "blue", () => null)).toEqual({
       ok: false,
-      code: "input-closed",
+      inputClosed: true,
       message: expect.stringMatching(/^Nothing was sent\. .*coding_tail.*coding_kill.*coding_spawn/),
     })
     expect(manager.getSession(id)?.status).toBe(stays ? "waiting_input" : "completed")
