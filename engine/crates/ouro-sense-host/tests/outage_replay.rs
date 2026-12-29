@@ -474,6 +474,48 @@ fn an_unreadable_turn_does_not_block_another_conversations_retry() {
 }
 
 #[test]
+fn a_store_read_failure_while_checking_for_an_approval_rebooks_the_turn() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
+
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch(
+        "ALTER TABLE side_effect_payloads RENAME TO side_effect_payloads_hidden; \
+         CREATE VIEW side_effect_payloads AS SELECT * FROM missing_recovery_table;",
+    )
+    .unwrap();
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert!(
+        host_events(&rig, "alert")
+            .iter()
+            .any(|event| event.attrs["kind"] == "turn_recovery_failed")
+    );
+    db.execute_batch(
+        "DROP VIEW side_effect_payloads; \
+         ALTER TABLE side_effect_payloads_hidden RENAME TO side_effect_payloads;",
+    )
+    .unwrap();
+
+    clock.advance(15_000);
+    rig.host.poll_outage_replays();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(
+        rec.texts()
+            .iter()
+            .filter(|text| text.as_str() == "answer: are you there?")
+            .count(),
+        1
+    );
+    assert_eq!(provider.runs(), 2);
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});

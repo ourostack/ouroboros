@@ -4329,7 +4329,11 @@ impl Host {
     /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
     /// recover first. Says whether it does, which it can't while an answer it sent is in doubt.
     fn goes_on_at_once(&self, job: &Job) -> bool {
-        if self.has_unresolved_approval_outbound(&job.key) || self.answered(&job.key) {
+        if self
+            .has_unresolved_approval_outbound(&job.key)
+            .unwrap_or(true)
+            || self.answered(&job.key)
+        {
             return false;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
@@ -7425,13 +7429,25 @@ impl Host {
     /// under an occupied outbound key. A turn whose answer already landed (perhaps through a
     /// same-key retry) is completed instead.
     fn replay(&self, mut job: Job) -> bool {
-        if self.has_unresolved_approval_outbound(&job.key) {
-            self.emit(
-                "turn_replay_deferred_approval_outbound",
-                Level::Info,
-                &[("key", json!(job.key))],
-            );
-            return false;
+        match self.has_unresolved_approval_outbound(&job.key) {
+            Ok(true) => {
+                self.emit(
+                    "turn_replay_deferred_approval_outbound",
+                    Level::Info,
+                    &[("key", json!(job.key))],
+                );
+                return false;
+            }
+            Err(error) => {
+                self.alert(
+                    "turn_recovery_failed",
+                    &job.sense_id,
+                    &format!("could not check approval delivery: {error}"),
+                );
+                self.book_recovery_retry(&job.sense_id);
+                return false;
+            }
+            Ok(false) => {}
         }
         // One a side turn took goes on under the key it comes in again with.
         if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
@@ -7463,16 +7479,13 @@ impl Host {
     /// `LegacyUnknown` payload row with no journal row, an approval payload whose receipt
     /// digest does not match the stored payload, an unsettled journal row lacking a payload
     /// row, or any store read failure).
-    fn has_unresolved_approval_outbound(&self, turn_key: &str) -> bool {
+    fn has_unresolved_approval_outbound(&self, turn_key: &str) -> ouro_arc::Result<bool> {
         let store = &self.inner.store;
         for n in 1u32.. {
             let key = answer_key(turn_key, n);
-            let (journal, payload) = match store.get_side_effect_and_payload(&key) {
-                Ok(pair) => pair,
-                Err(_) => return true,
-            };
+            let (journal, payload) = store.get_side_effect_and_payload(&key)?;
             match (journal, payload) {
-                (None, None) => break,
+                (None, None) => return Ok(false),
                 (None, Some(stored)) => {
                     // Orphan payload row (e.g. legacy DB or interrupted write before the
                     // journal row existed): fail closed and defer replay unless the row is
@@ -7480,7 +7493,7 @@ impl Host {
                     let is_non_approval = matches!(stored.kind, SideEffectPayloadKind::NonApproval)
                         && !payload_carries_approval_digest(&stored.payload);
                     if !is_non_approval {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 (Some(rec), Some(stored)) => {
@@ -7491,7 +7504,7 @@ impl Host {
                         if matches!(stored.kind, SideEffectPayloadKind::Approval(_)) {
                             let stored_digest = digest_of(&stored.payload);
                             if !ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes()) {
-                                return true;
+                                return Ok(true);
                             }
                         }
                         continue;
@@ -7499,18 +7512,18 @@ impl Host {
                     let is_non_approval = matches!(stored.kind, SideEffectPayloadKind::NonApproval)
                         && !payload_carries_approval_digest(&stored.payload);
                     if !is_non_approval {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 (Some(rec), None) => {
                     if rec.receipt.is_some() || rec.status == SideEffectStatus::Cleared {
                         continue;
                     }
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Replays the turns whose outage wait is over, through the senses that brought them, and
@@ -7647,7 +7660,9 @@ impl Host {
                 .get_side_effect(&format!("rest:{}", t.inbound_key))
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
-            && !self.has_unresolved_approval_outbound(&t.inbound_key)
+            && !self
+                .has_unresolved_approval_outbound(&t.inbound_key)
+                .unwrap_or(true)
             // However late, they hear that the model refused. While that can't be read, a late
             // answer is better than a refusal nobody hears of.
             && matches!(self.inner.store.only_refusal_left(&t.inbound_key), Ok(false))
