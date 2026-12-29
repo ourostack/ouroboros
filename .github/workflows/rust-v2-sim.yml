@@ -45,7 +45,7 @@ env:
 jobs:
   changes:
     name: rust-v2-sim changes
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
@@ -165,7 +165,7 @@ jobs:
     name: ouro-sim & ouro-eval
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -244,7 +244,7 @@ jobs:
     name: lived-in gate
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -311,7 +311,7 @@ jobs:
     name: rust-v2-sim
     needs: [changes, sim-and-eval, lived-in]
     if: always()
-    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 3
     defaults:
       run:
