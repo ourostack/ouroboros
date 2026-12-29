@@ -188,7 +188,17 @@ impl Part {
 pub(super) struct Book {
     db: Connection,
     // The SDK serializes requests. A replacement process must not race its predecessor.
-    _owner: Option<File>,
+    _owner: Option<Owner>,
+}
+
+/// The lock that makes one process the book's owner, freed when dropped. Closing the file isn't
+/// enough: a program being started holds a copy until it runs.
+struct Owner(File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -208,6 +218,7 @@ impl Book {
                 .truncate(false)
                 .open(dir.join("deliveries.lock"))?;
             owner.try_lock()?;
+            let owner = Owner(owner);
             (Connection::open(dir.join("deliveries.db"))?, Some(owner))
         } else {
             (Connection::open_in_memory()?, None)
@@ -556,5 +567,21 @@ impl Delivery<'_> {
             return Err(uncertain("could not save the final receipt"));
         }
         Ok(saved.receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Book;
+
+    #[test]
+    fn a_dropped_book_opens_again_while_a_starting_program_still_has_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::open(Some(dir.path())).unwrap();
+        assert!(Book::open(Some(dir.path())).is_err(), "it has one owner");
+        let copy = book._owner.as_ref().unwrap().0.try_clone().unwrap();
+        drop(book);
+        assert!(Book::open(Some(dir.path())).is_ok());
+        drop(copy);
     }
 }
