@@ -1429,13 +1429,14 @@ fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_do
 fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
     for after_cut in [usage(10_000, 10, 0, 0), Usage::default()] {
         let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
-        seed_history(&root, "ledger", &earlier_turns(12_000));
+        let context = json!({"maxTokens": 60_000, "contextMargin": 20});
+        let root = bundle(dir.path(), json!({"context": context}));
+        seed_history(&root, "ledger", &earlier_turns(40_000));
         let (d, _) = daemon(&root);
         let d = d.with_tools(Box::new(ReportTool { len: 200 }));
         let model = Scripted::new(move |n, _| match n {
-            // Past the 20,000 by a little, so the cut leaves messages a second one could take.
-            0 => reply("Noted.", usage(24_000, 10, 0, 0)),
+            // A little past maxTokens, so the cut leaves long messages a second one would take.
+            0 => reply("Noted.", usage(65_000, 10, 0, 0)),
             1 => tool_call("call-1", "fetch_report", after_cut),
             2 | 3 => Err(ModelError::Unavailable("synthetic outage".into())),
             _ => reply("Here.", usage(10_000, 10, 0, 0)),
@@ -1450,7 +1451,10 @@ fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
             assert_eq!(events(&d, "context_trimmed").len(), 1);
         }
         let dropped = attr(&events(&d, "context_trimmed")[0], "messages_dropped");
-        assert!(dropped.as_u64().unwrap() < 6, "the cut took all: {dropped}");
+        assert!(
+            dropped.as_u64().unwrap() < 4,
+            "no long message left: {dropped}"
+        );
 
         let third = d
             .run_turn(&turn("ledger", "Third?", "k3"), model.as_ref())
