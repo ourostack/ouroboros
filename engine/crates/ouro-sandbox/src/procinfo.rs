@@ -479,7 +479,8 @@ mod tests {
         assert!(booted_at().unwrap() < std::time::SystemTime::now());
     }
 
-    /// A command's output pipe can be held open by any process started beside it, so on macOS a
+    /// macOS can't make a pipe that other new processes never inherit: it is marked just after it is
+    /// made. A process started in between holds a command's output open until it ends itself, so a
     /// look at a process or the boot time must need no command at all.
     #[cfg(target_os = "macos")]
     #[test]
