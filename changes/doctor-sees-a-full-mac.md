@@ -1,1 +1,1 @@
-When iMessages came in late, `ouro-v2 doctor` now also checks whether the Mac is too full for the macOS helpers that unlock and send texts. If so it says that, instead of blaming the connection to Apple.
+When iMessages came in late, `ouro-v2 doctor` now also checks whether macOS is slow right now at the step every iMessage needs to be unlocked and sent, as it can be on a very full Mac. If so it says that first, before the connection to Apple.
