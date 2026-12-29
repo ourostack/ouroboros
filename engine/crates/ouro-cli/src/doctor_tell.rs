@@ -9,7 +9,8 @@
 //! agent's own [`peers::doctor_said`], so neither repeats the other. A line is written there just
 //! before it is sent and taken out if the send fails, so the next run tries again. Each red line is
 //! read again just before it is sent. What a `--probe` run told, only a `--probe` run can clear,
-//! since the others don't look at all it did. Nor does a green read before the telling.
+//! since the others don't look at all it did. Nor does a green read before the telling. A `--probe`
+//! run that told what it had also marks [`peers::doctor_probed`], which the daemon's own run goes by.
 //!
 //! The first run after this Mac restarted finds services that haven't started yet. It names them
 //! in one line, and the next run sends the ones still red. A restart is one since that file was
@@ -415,7 +416,7 @@ pub(crate) fn tell(
             || !results
                 .iter()
                 .any(|(m, lines)| m == own_member && lines.iter().any(|l| l.probed))
-            || std::fs::write(peers::doctor_probed(&own), []).is_ok()
+            || std::fs::write(peers::doctor_probed(&own), now_ms().to_string()).is_ok()
     };
     // Another run told the agent while this one read: the next one looks at what is left.
     if modified(&path) != recorded_at {
@@ -444,7 +445,7 @@ pub(crate) fn tell(
     let now = now_ms();
     for (k, m, l) in &fresh {
         at.insert(k.clone(), now);
-        probed.insert(k.clone(), run.probe);
+        probed.insert(k.clone(), run.probe || probed.get(k) == Some(&true));
         next.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
         if let Some(date) = l.ends_ms {
             ends.insert(k.clone(), (date, None));
@@ -1458,6 +1459,27 @@ mod tests {
             assert_eq!(runs.sent.borrow().len(), 1);
             assert!(runs.sent.borrow()[0].contains("made-up/model"));
         }
+    }
+
+    #[test]
+    fn repeating_what_a_probe_told_does_not_let_an_unprobed_run_clear_it() {
+        let runs = runs();
+        let red = vec![(
+            member("slugger"),
+            vec![
+                line("lanes", true, "ok"),
+                line("telegram", false, "no answer"),
+            ],
+        )];
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        runs.probe.set(true);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        age(&runs, 2 * peers::SAY_AGAIN.as_millis() as u64);
+        runs.probe.set(false);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
+        runs.probe.set(true);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
     }
 
     #[test]
