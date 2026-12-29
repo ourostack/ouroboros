@@ -799,18 +799,18 @@ mod tests {
                 .contains("sense-imessage doesn't say")
         );
 
-        let waiting = report(Some(&status(Value::Null)), None);
+        let waiting = report(Some(&status(Value::Null)), None, None);
         assert_eq!(waiting["ok"], true, "{waiting}");
         assert_eq!(waiting["unread"], true, "an earlier fault has not cleared");
         let says = waiting["says"].to_string();
         assert!(says.contains("sense-imessage has just connected"), "{says}");
-        let reported = report(Some(&status(json!({"commit": MAIN}))), None);
+        let reported = report(Some(&status(json!({"commit": MAIN}))), None, None);
         assert_ne!(reported["unread"], true, "{reported}");
 
         // A fault GitHub has nothing to do with is still told while a sense is waited for.
         let mut stray = status(Value::Null);
         stray["engine"]["on_main"] = json!(false);
-        let stray = report(Some(&stray), None);
+        let stray = report(Some(&stray), None, None);
         assert_eq!(stray["ok"], false, "{stray}");
         assert_eq!(stray["fix"], RELEASE_REPAIR);
     }
