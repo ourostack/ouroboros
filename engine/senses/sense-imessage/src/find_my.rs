@@ -28,6 +28,10 @@ const DRAWN: Duration = Duration::from_secs(5);
 /// outlast the slowest read measured (22 s, at `LOOK`).
 const REOPEN: Duration = Duration::from_secs(10);
 
+/// How long BlueBubbles gets to say where someone is. 10 s: Claude 2026-12-29; judgment, so that a
+/// read that used all its time still answers `whereabouts` within its 80 s.
+const BRIDGE: Duration = Duration::from_secs(10);
+
 /// One thing Find My shows. Those inside it follow it, at a greater `depth`.
 #[derive(Clone, Default)]
 pub struct Shown {
@@ -44,10 +48,13 @@ pub struct Shown {
 pub enum Blank {
     #[error("Find My isn't running, even after it was opened")]
     NotRunning,
-    #[error("Find My has no window open")]
+    /// macOS may leave out a window that is in another Space; Apple's documentation doesn't say.
+    #[error("macOS lists no window for Find My: it has none open, or has it in another Space")]
     NoWindow,
     #[error("Find My is running but isn't answering; trying again in a few minutes may work")]
     NotAnswering,
+    #[error("Find My took too long to open or answer; trying again in a few minutes may work")]
+    Late,
     /// Which of those it is couldn't be told.
     #[error("{0}")]
     Unknown(String),
@@ -55,10 +62,10 @@ pub enum Blank {
 
 /// The Find My app of the account this runs in.
 pub trait App {
-    /// Opens `link` in it, or just the app, behind the other windows.
-    fn open(&self, link: Option<&str>) -> Result<(), String>;
-    /// All it shows now, or why that is nothing.
-    fn shown(&self) -> Result<Vec<Shown>, Blank>;
+    /// Opens `link` in it, or just the app, behind the other windows. It gives up at `until`.
+    fn open(&self, link: Option<&str>, until: Duration) -> Result<(), String>;
+    /// All it shows now, or why that is nothing. It asks nothing more after `until`.
+    fn shown(&self, until: Duration) -> Result<Vec<Shown>, Blank>;
     /// Has the thing at this place in the last [`App::shown`] do `action`.
     fn act(&self, at: usize, action: &str);
     fn quit(&self);
@@ -79,7 +86,7 @@ pub fn locate(
         Ok(found) => return Ok(found),
         Err(why) => why,
     };
-    let bridge = match api.find_my_friends() {
+    let bridge = match api.find_my_friends(BRIDGE) {
         Ok(friends) => match friends.iter().find_map(|f| from_bridge(f, handles)) {
             Some(found) => return Ok(found),
             None => "has no location for them".to_string(),
@@ -156,23 +163,26 @@ fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Resul
     let is_name = |shown: &str| !name.is_empty() && same(name, shown);
     let mut tries = handles.iter().cycle();
     let (mut place_since, mut listed) = ((String::new(), app.now()), None);
-    let mut why =
-        "Find My took too long to open; trying again in a few minutes may work".to_string();
-    app.open(None)?;
+    let mut why = Blank::Late.to_string();
+    app.open(None, until)?;
     let (opened, mut reopened) = (app.now(), false);
     while app.now() < until {
         app.wait(Duration::from_millis(500));
-        let shown = app.shown();
+        let shown = app.shown(until);
         let now = app.now();
         let shown = match shown {
             Ok(shown) => shown,
+            // What it said before its time was up says more.
+            Err(Blank::Late) => break,
             Err(blank) => {
                 why = blank.to_string();
+                // Its list may load anew.
+                listed = None;
                 let closed = matches!(blank, Blank::NotRunning | Blank::NoWindow);
                 if closed && !reopened && now - opened > REOPEN {
-                    // Should this fail, the first opening may still bring it up. Its list loads anew.
-                    let _ = app.open(None);
-                    (reopened, listed) = (true, None);
+                    // Should this fail, the first opening may still bring it up.
+                    let _ = app.open(None, until);
+                    reopened = true;
                 }
                 continue;
             }
@@ -251,7 +261,7 @@ fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Resul
         } else if let Some(handle) = tries.next() {
             // A row offers its details only once picked, and the link picks it by the handle they
             // share from.
-            app.open(Some(&format!("findmyfriends://friend/{handle}")))?;
+            app.open(Some(&format!("findmyfriends://friend/{handle}")), until)?;
         }
         app.wait(Duration::from_secs(1));
     }

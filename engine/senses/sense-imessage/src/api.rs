@@ -700,10 +700,9 @@ impl BlueBubblesApi {
     /// Who shares their location in Find My, as BlueBubbles last heard
     /// (`GET api/v1/icloud/findmy/friends`). Empty on macOS 14 and later until BlueBubbles
     /// ships server #824. Never its `refresh`, which quits and reopens Find My.
-    pub fn find_my_friends(&self) -> Result<Vec<Value>, RpcError> {
+    pub fn find_my_friends(&self, limit: Duration) -> Result<Vec<Value>, RpcError> {
         let path = "api/v1/icloud/findmy/friends";
-        let resp = self.agent.get(&self.endpoint(path)?).call();
-        let mut body = handle_json_response(path, resp, &self.password)?;
+        let mut body = self.get_json(path, &self.endpoint(path)?, Some(limit))?;
         Ok(match body["data"].take() {
             Value::Array(friends) => friends,
             _ => Vec::new(),
