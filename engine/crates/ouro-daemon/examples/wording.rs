@@ -305,12 +305,9 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
             message.clone()
         };
         let user = attach_turn_context(&Message::user_text(&prompt), &context);
-        let outcome = run_turn(&deps, &cfg, &mut history, user).map_err(|e| {
-            match e {
-                ouro_core::turn::TurnError::Model(ModelError::RateLimited { .. }) => "rate limited",
-                _ => "subject turn failed",
-            }
-            .to_string()
+        let outcome = run_turn(&deps, &cfg, &mut history, user).map_err(|e| match e {
+            ouro_core::turn::TurnError::Model(error) => format!("subject: {}", category(&error)),
+            _ => "subject turn failed outside the model".into(),
         })?;
         let mut state = world.lock().map_err(|_| "world unavailable")?;
         let TurnOutcome::Completed { text, .. } = outcome else {
@@ -333,6 +330,24 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
         serde_json::from_slice(&std::fs::read(store).map_err(|_| "could not read saved records")?)
             .map_err(|_| "invalid saved records")?;
     Ok(state)
+}
+
+// Provider details may be private. Only these fixed categories go into the job summary.
+fn category(error: &ModelError) -> &'static str {
+    match error {
+        ModelError::RateLimited { .. } => "rate limited",
+        ModelError::SignInRefused { .. } => "sign-in refused",
+        ModelError::SignInMissing { .. } => "sign-in missing",
+        ModelError::QuotaExhausted(_) => "quota exhausted",
+        ModelError::Unavailable(_) => "provider unavailable",
+        ModelError::Unreachable(_) => "provider unreachable",
+        ModelError::UnsupportedModel(_) => "model unsupported",
+        ModelError::InvalidRequest(_) => "invalid request",
+        ModelError::Invalid(_) => "invalid request or response",
+        ModelError::Refused(_) => "turn refused",
+        ModelError::ContextOverflow(_) => "context overflow",
+        ModelError::Cancelled => "cancelled",
+    }
 }
 
 fn observed(scene: &Scene, world: &World) -> bool {
@@ -440,15 +455,16 @@ fn grade(
             judge
                 .complete(&request, &CancelToken::new())
                 .and_then(collect_response)
-                .map_err(|e| {
-                    if matches!(e, ModelError::RateLimited { .. }) {
-                        "rate limited".into()
-                    } else {
-                        "judge request failed".into()
-                    }
-                })
+                .map_err(|e| category(&e).to_string())
         })
-        .map_err(|_| "judge unavailable; round unscored")?;
+        .map_err(|reason| {
+            // Do not repeat the subject after an exhausted judge retry.
+            if reason == "rate limited" {
+                "judge retry exhausted; round unscored".to_string()
+            } else {
+                format!("judge: {reason}; round unscored")
+            }
+        })?;
         if views {
             if let Ok(values) = serde_json::from_str::<BTreeMap<String, bool>>(&answer.text())
                 && values.len() == 3

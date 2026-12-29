@@ -65,6 +65,15 @@ def variant(arm, before, combined):
 def prepare(arm, selected, before, combined):
     if selected == "filing":
         return filing(arm)
+    if selected == "repair-gaps":
+        if arm != "omit:14":
+            raise ValueError("these missing rounds belong to omit:14")
+        # Job 162376289340 graded seven releases and none of the other three scenes.
+        packet = prepare(arm, "14", before, combined)
+        missing = {"release": 3, "peer-release": 10, "button": 10, "muddle": 10}
+        for scene in packet["scenes"]:
+            scene["rounds"] = missing[scene["id"]]
+        return packet
     cases = {row["id"]: row for row in CASES}
     numbers = {case["issue"] for case in cases.values() if "issue" in case}
     protections = selected == "protections"
