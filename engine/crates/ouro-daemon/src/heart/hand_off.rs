@@ -387,8 +387,10 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         }
         prompt.push_str(
             "\nYour final text goes back to that conversation, which tells the person, so don't \
-             write to them yourself. Make it the whole result. When you can't go on without an \
-             answer, call `hand_off` with `ask` and end your turn: the answer starts you again \
+             write to them yourself. Make it the whole result. If one of your own tools failed, or \
+             left out something this needed, report it with report_friction even if you found a \
+             way round it, and say so in the result. When you can't go on without an answer, \
+             call `hand_off` with `ask` and end your turn: the answer starts you again \
              here. If you have to stop early, end with why, what is done and which parts are left.",
         );
         let trust = ctx.trust.as_str();

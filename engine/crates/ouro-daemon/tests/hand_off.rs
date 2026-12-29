@@ -211,6 +211,20 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
 }
 
 #[test]
+fn a_job_is_told_to_report_what_a_tool_of_its_own_let_it_down_on() {
+    let w = world(model(|prompt, _| {
+        assert!(
+            prompt.contains("report it with report_friction"),
+            "{prompt}"
+        );
+        Ok(say("Tram A is 2 euros cheaper."))
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    assert!(w.sent()[0].contains("It finished"), "{:#?}", w.sent());
+}
+
+#[test]
 fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
