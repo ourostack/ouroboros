@@ -6,9 +6,9 @@
 //!   later turn resends every earlier one exactly as it was cached.
 //! - A turn reports the prompt-cache reads and writes of all its steps, in its report and in
 //!   its `turn_usage` telemetry.
-//! - Before a turn, once the session measures over `maxTokens`, old tool output leaves and then the oldest messages, and after a provider `ContextOverflow` the
-//!   same goes once more and the step is sent again; nothing is summarized
-//!   (docs/design/context.md).
+//! - Before a turn, once the session measures over `maxTokens`, old tool output leaves and then
+//!   the oldest messages. After a provider `ContextOverflow` more goes and the step is sent
+//!   again, twice at most; nothing is summarized (docs/design/context.md).
 //! - Images leave a request before any message does: the oldest go once they outgrow it, and
 //!   more go when a provider still refuses its size, each leaving a note that says how to see
 //!   it again.
@@ -1094,7 +1094,7 @@ fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
 }
 
 #[test]
-fn a_second_overflow_fails_the_turn_without_another_retry() {
+fn an_overflow_after_the_hard_cut_fails_the_turn_and_saves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let earlier = earlier_turns(6_000);
@@ -1110,6 +1110,7 @@ fn a_second_overflow_fails_the_turn_without_another_retry() {
         error.to_string().contains("context window exceeded"),
         "{error}"
     );
+    // The provider has reported no size yet, so the first cut is the hard one.
     assert_eq!(model.requests(Call::Loop).len(), 2, "one retry, no more");
     assert_eq!(events(&d, "context_overflow_retry").len(), 1);
     // Nothing was saved over the earlier turns.
@@ -1560,9 +1561,36 @@ fn a_refused_chat_is_cut_by_its_known_size_and_then_hard() {
         assert_eq!(report.overflow_retries as usize, refusals);
         report.trimmed_messages
     });
-    // About half of the chat stays, and then about a quarter of that.
+    // About half of the chat stays, or then about a quarter of that.
     assert!((1..=8).contains(&dropped[0]), "{dropped:?}");
     assert!((10..14).contains(&dropped[1]), "{dropped:?}");
+}
+
+/// With a known size the step is sent again twice, and a provider that refuses both has the last
+/// word. The chat is left as it was.
+#[test]
+fn a_chat_of_known_size_refused_three_times_fails_the_turn_and_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    seed_history(&root, "ledger", &earlier_turns(100_000));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|n, _| match n {
+        0 => reply("Noted.", usage(130_000, 10, 0, 0)),
+        _ => Err(overflow()),
+    });
+    d.run_turn(&turn("ledger", "First?", "k1"), model.as_ref())
+        .unwrap();
+    let before = unmarked(&saved_history(&root, "ledger"));
+    let error = d
+        .run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("context window exceeded"),
+        "{error}"
+    );
+    assert_eq!(model.requests(Call::Loop).len(), 1 + 3);
+    assert_eq!(events(&d, "context_overflow_retry").len(), 2);
+    assert_eq!(unmarked(&saved_history(&root, "ledger")), before);
 }
 
 /// The measure from before a cut describes messages that have left. A turn that dies after its cut
