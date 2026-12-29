@@ -5590,7 +5590,7 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
             "command": f"touch '{began}'; while [ ! -e '{sorted_}' ]; do sleep 0.2; done; "
                        f"echo {result}", "timeout_ms": 600_000}))
         w.model.add_rule("job-done", when_tool_returns(result), Reply(text="412 photos sorted."))
-        w.model.add_rule("news", when_user_says("a job you handed off has news"), Reply(
+        w.model.add_rule("news", when_user_says("A job you handed off is over"), Reply(
             tool_name="send_message", tool_args={**to, "text": last}))
         w.model.add_rule("told", when_tool_returns('"delivered"'), Reply(text="Told them."))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(tool_name="hand_off", tool_args={
