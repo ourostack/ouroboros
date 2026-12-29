@@ -1687,19 +1687,42 @@ git rev-parse HEAD > state/writer"#;
         w
     }
 
-    /// Commits `file` through another index while git writes `a.md`.
+    /// Commits `file` through another index after sync's last look and before it replaces a file.
     fn race_on_a(w: &World, file: &str) {
+        before_replacing(w, &format!("file={file}\n{WRITER}"));
+    }
+
+    /// Runs `script`, which writes state/writer, once: after sync's last look and before it
+    /// replaces a file. What git runs then is the filter of a file sync still holds, which `a.md`'s
+    /// own filter leaves there.
+    fn before_replacing(w: &World, script: &str) {
+        let once = |script: &str| {
+            format!("set -e\nif ! test -e state/writer; then\n{script}\nfi\nexec cat\n")
+        };
+        let late = format!("mkdir -p {HOLD} && echo base > {HOLD}/late.md");
+        fs::write(w.bundle().join("state/start.sh"), once(&late)).unwrap();
+        fs::write(w.bundle().join("state/write.sh"), once(script)).unwrap();
+        w.sh(
+            "cd twin.ouro && printf 'a.md filter=race\\nlate.md filter=late\\n' > .git/info/attributes
+              git config filter.late.clean 'sh state/write.sh'
+              git config filter.race.smudge 'sh state/start.sh'
+              git config filter.race.clean cat && git config filter.race.required true",
+        );
+    }
+
+    /// Edits `a.md` once it was replaced, before sync finds that the branch moved: git then runs
+    /// the filter of the `b.md` that sync took away.
+    fn edits_a_after_replacing(w: &World) {
         fs::write(
-            w.bundle().join("state/write.sh"),
+            w.bundle().join("state/edit.sh"),
             format!(
-                "set -e\nif ! test -e state/writer; then\nfile={file}\n{WRITER}\nfi\nexec cat\n"
+                "if test -e {HOLD}/b.md && ! test -e state/edited; then\ntouch state/edited; echo unsaved >> a.md\nfi\nexec cat\n"
             ),
         )
         .unwrap();
         w.sh(
-            "cd twin.ouro && echo 'a.md filter=race' > .git/info/attributes
-              git config filter.race.smudge 'sh state/write.sh'
-              git config filter.race.clean cat && git config filter.race.required true",
+            "cd twin.ouro && echo 'b.md filter=edit' >> .git/info/attributes
+              git config filter.edit.clean 'sh state/edit.sh'",
         );
     }
 
@@ -1712,7 +1735,7 @@ git rev-parse HEAD > state/writer"#;
 
     #[test]
     fn a_failed_checkout_never_commits_over_the_writer_it_displaced() {
-        // Git has checked both files when it writes a.md, then replaces the writer's b.md.
+        // Sync has checked both files, then replaces the writer's b.md.
         let w = while_checking_out("b.md");
         let remote = w.sh("git -C remote.git rev-parse main");
         for _ in 0..2 {
@@ -1737,11 +1760,8 @@ git rev-parse HEAD > state/writer"#;
         let w = while_checking_out("b.md");
         // This writer is also available when Git checks out the merge away
         // from the working files. The next test covers a worktree-only filter.
-        w.sh(r#"cd twin.ouro && git config filter.race.smudge "cd '$(pwd)' && sh state/write.sh""#);
-        w.sh(
-            "cd twin.ouro && echo 'b.md filter=edit' >> .git/info/attributes
-              git config filter.edit.smudge 'echo unsaved >> a.md; cat'",
-        );
+        w.sh(r#"cd twin.ouro && git config filter.race.smudge "cd '$(pwd)' && sh state/start.sh""#);
+        edits_a_after_replacing(&w);
         let remote = w.sh("git -C remote.git rev-parse main");
         for _ in 0..2 {
             assert!(!w.sync(), "{:?}", w.line());
@@ -1775,30 +1795,19 @@ git rev-parse HEAD > state/writer"#;
                 cd ../twin.ouro && git pull -q origin main && echo local > diary.md
                 cd ../other && echo remote > a.md && echo remote > b.md
                 printf 'top\nmiddle\nremote\n' > d.md && git commit -qam remote && git push -q"#);
-        fs::write(
-            w.bundle().join("state/write.sh"),
-            r#"set -e
-if ! test -e state/writer; then
-    export GIT_INDEX_FILE="$PWD/.git/writer-index"
-    git read-tree HEAD
-    echo writer > b.md
-    printf 'writer\nmiddle\nbottom\n' > d.md
-    echo writer > extra.md
-    git add b.md d.md extra.md
-    git -c user.name=w -c user.email=w@x commit -qm writer
-    git rev-parse HEAD > state/writer
-fi
-exec cat
-"#,
-        )
-        .unwrap();
-        w.sh(
-            r#"cd twin.ouro && echo 'a.md filter=race' > .git/info/attributes
-                echo 'b.md filter=edit' >> .git/info/attributes
-                git config filter.race.smudge "cd '$(pwd)' && sh state/write.sh"
-                git config filter.race.clean cat && git config filter.race.required true
-                git config filter.edit.smudge 'echo unsaved >> a.md; cat'"#,
+        before_replacing(
+            &w,
+            r#"export GIT_INDEX_FILE="$PWD/.git/writer-index"
+git read-tree HEAD
+echo writer > b.md
+printf 'writer\nmiddle\nbottom\n' > d.md
+echo writer > extra.md
+git add b.md d.md extra.md
+git -c user.name=w -c user.email=w@x commit -qm writer
+git rev-parse HEAD > state/writer"#,
         );
+        w.sh(r#"cd twin.ouro && git config filter.race.smudge "cd '$(pwd)' && sh state/start.sh""#);
+        edits_a_after_replacing(&w);
         let remote = w.sh("git -C remote.git rev-parse main");
         assert!(!w.sync(), "{:?}", w.line());
         let writer = w.sh("cat twin.ouro/state/writer");
@@ -1823,12 +1832,10 @@ exec cat
             assert!(!w.sync());
         }
         // Save the late edit and start a normal merge from the writer's files.
-        w.sh(
-            "cd twin.ouro && cp a.md state/saved && git config filter.edit.smudge cat
+        w.sh("cd twin.ouro && cp a.md state/saved
                   git restore --source=HEAD --staged --worktree -- a.md b.md d.md extra.md
                   git -c user.name=w -c user.email=w@x merge origin/main || test -f .git/MERGE_HEAD
-                  cp state/saved a.md",
-        );
+                  cp state/saved a.md");
         let index = w.sh("git -C twin.ouro show :d.md");
         let work = w.sh("cat twin.ouro/d.md");
         w.sh("cd twin.ouro && echo resolved > b.md && git add -A && git -c user.name=w -c user.email=w@x commit -qm resolved");
@@ -1852,10 +1859,7 @@ exec cat
     #[test]
     fn a_required_filter_that_refuses_the_merge_preserves_the_index_and_edits() {
         let w = while_checking_out("b.md");
-        w.sh(
-            "cd twin.ouro && echo 'b.md filter=edit' >> .git/info/attributes
-              git config filter.edit.smudge 'echo unsaved >> a.md; cat'",
-        );
+        edits_a_after_replacing(&w);
         let remote = w.sh("git -C remote.git rev-parse main");
         for _ in 0..2 {
             assert!(!w.sync(), "{:?}", w.line());
@@ -1872,16 +1876,17 @@ exec cat
 
     #[test]
     fn a_partial_checkout_is_not_local_work_on_the_next_pass() {
-        let w = while_checking_out("b.md");
-        w.sh(
-            "cd other && echo last > z.md && git add z.md && git commit -qm last && git push -q
-              cd ../twin.ouro && echo 'z.md filter=fail' >> .git/info/attributes
-              git config filter.fail.clean cat && git config filter.fail.smudge 'exit 1' && git config filter.fail.required true",
-        );
+        let w = World::new();
+        w.diverge();
+        w.sh("cd other && echo last > z.md && git commit -qam last && git push -q");
+        // The last file can't be replaced: a folder with something in it has its name.
+        let folder = "rm z.md && mkdir z.md && echo inside > z.md/x";
+        before_replacing(&w, &format!("{folder}\nfile=b.md\n{WRITER}"));
         let remote = w.sh("git -C remote.git rev-parse main");
         assert!(!w.sync());
         assert_eq!(w.sh("cat twin.ouro/b.md"), "remote");
-        w.sh("git -C twin.ouro config filter.fail.smudge cat");
+        assert_eq!(w.sh("cat twin.ouro/z.md/x"), "inside");
+        w.sh("rm -r twin.ouro/z.md");
         assert!(!w.sync(), "{:?}", w.line());
         assert!(w.line().1.contains(INTERRUPTED), "{:?}", w.line());
         assert_eq!(w.sh("git -C twin.ouro show HEAD:b.md"), "base\nwriter");
@@ -2174,7 +2179,7 @@ exec cat
 set -e
 export PATH="${{PATH#*:}}"
 case " $* " in
-  *" merge --quiet "*) for target do :; done; echo "$target" > "$2/state/target" ;;
+  *" read-tree --index-output="*) for target do :; done; echo "$target" > "$2/state/target" ;;
 esac
 case " $* " in
   *" {step} "*)
@@ -2523,7 +2528,7 @@ exec git "$@"
         #[test]
         fn unrelated_staging_survives_a_displaced_writer_and_the_next_pass() {
             if !with_git(
-                "merge --quiet",
+                "--diff-filter=D",
                 "echo staged > note.md; git add note.md; echo later > note.md",
             ) {
                 return;
@@ -2568,7 +2573,7 @@ exec git "$@"
             w.diverge();
             assert!(w.sync(), "{:?}", w.line());
             w.assert_synced();
-            assert_eq!(w.sh("cat twin.ouro/state/tries"), "x\nx");
+            assert_eq!(w.sh("cat twin.ouro/state/tries"), "x");
         }
 
         /// The first `times` that sync is about to take the remote's work in, the daemon rewrites
@@ -2582,7 +2587,7 @@ exec git "$@"
      mv state/a.new a.md
      echo same > new.md"#
             );
-            if !with_git("merge --quiet", &action) {
+            if !with_git("--diff-filter=D", &action) {
                 return None;
             }
             let w = World::new();
@@ -2618,7 +2623,7 @@ exec git "$@"
                 return;
             };
             assert!(!w.sync());
-            assert!(w.line().1.contains("overwritten"), "{:?}", w.line());
+            assert!(w.line().1.contains("a.md"), "{:?}", w.line());
             assert!(w.sync(), "{:?}", w.line());
             assert_both_edits_synced(&w, 5);
         }
@@ -2787,7 +2792,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             let action = format!(
                 "test -e state/writer && test $(($(wc -l < state/tries))) -le {times} || exit 0\n{WRITER}"
             );
-            if !with_git("update-index --refresh", &action) {
+            if !with_git("update-index -z --index-info", &action) {
                 return None;
             }
             let w = World::new();
@@ -2918,7 +2923,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         #[test]
         fn the_same_merge_made_by_someone_else_does_not_stop_sync() {
             goes_on_after(
-                "merge --quiet",
+                "--diff-filter=D",
                 "git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main
                  echo daemon > z.md",
             );
@@ -2999,19 +3004,18 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         }
 
         #[test]
-        fn repeated_fast_forward_refusals_stop_without_git_hints() {
-            if !with_git("merge --quiet", WRITER) {
+        fn a_commit_at_every_try_of_the_merge_syncs_in_a_later_pass() {
+            let action = format!("test $(($(wc -l < state/tries))) -le 4 || exit 0\n{WRITER}");
+            if !with_git("--diff-filter=D", &action) {
                 return;
             }
             let w = World::new();
             w.diverge();
             assert!(!w.sync());
             assert_eq!(w.sh("cat twin.ouro/state/tries"), "x\nx\nx\nx");
-            let (ok, said, _) = w.line();
-            assert!(
-                !ok && said.contains("fast-forward") && !said.contains("hint:"),
-                "{said}"
-            );
+            assert_eq!(w.sh("cat twin.ouro/b.md"), "base");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
         }
     }
 
