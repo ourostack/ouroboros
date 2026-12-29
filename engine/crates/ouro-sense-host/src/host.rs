@@ -197,7 +197,8 @@ struct Job {
     at: Instant,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
-    /// The machine that took it in, when it was another one and came with its database.
+    /// The machine that took it in, when it was another one and came with its database, or this
+    /// one for an old line it was handed.
     came_from: Option<String>,
     /// The side turn that had it, when it came in again after one.
     side_turn: Option<String>,
