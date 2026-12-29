@@ -1,12 +1,18 @@
 //! Priority comes from GitHub's merged PRs and closing-issue links, not release-note prose.
 
-use super::{DEFAULT_REPO, HttpsReleaseTransport, MAX_API_BYTES, ReleaseTransport, validate_tag};
+use super::{
+    DEFAULT_REPO, HttpsReleaseTransport, MAX_API_BYTES, PAGE, ReleaseTransport, validate_tag,
+};
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::process::Command;
 use std::time::Duration;
 
 const INCOMPLETE: &str = "GitHub priority metadata is incomplete";
+// 60 s: worker for #4858 12-29, four times the 15.6 s a batch took through `gh` on a busy Mac;
+// guess, not measured beyond that Mac.
+const QUERY_LIMIT: Duration = Duration::from_secs(60);
 
 fn sha(value: &Value) -> Result<&str, String> {
     value
@@ -28,32 +34,57 @@ fn labelled(value: &Value) -> Result<bool, String> {
         .any(|label| label["name"] == "priority"))
 }
 
-/// Only commits actually added to this install can make the candidate urgent. An incomplete
-/// comparison or connection is unknown, never evidence that a release may interrupt work.
+/// Every commit after `base` up to `tag`, oldest first. GitHub answers a page at a time.
+fn added(transport: &dyn ReleaseTransport, base: &str, tag: &str) -> Result<Vec<String>, String> {
+    let mut commits: Vec<String> = Vec::new();
+    let mut total = None;
+    for page in 1.. {
+        let comparison = transport.get_json(&format!(
+            "https://api.github.com/repos/{DEFAULT_REPO}/compare/{base}...{tag}{PAGE}{page}"
+        ))?;
+        let says = comparison["total_commits"].as_u64().ok_or(INCOMPLETE)?;
+        let found = comparison["commits"].as_array().ok_or(INCOMPLETE)?;
+        if comparison["status"] != "ahead"
+            || comparison["merge_base_commit"]["sha"] != base
+            || *total.get_or_insert(says) != says
+            || found.is_empty()
+        {
+            return Err(INCOMPLETE.into());
+        }
+        for commit in found {
+            commits.push(sha(&commit["sha"])?.to_owned());
+        }
+        match (commits.len() as u64).cmp(&says) {
+            Ordering::Less => {}
+            Ordering::Equal => break,
+            Ordering::Greater => return Err(INCOMPLETE.into()),
+        }
+    }
+    Ok(commits)
+}
+
+/// Only commits added after `base` can make the candidate urgent. An incomplete comparison or
+/// connection is unknown, never evidence that a release may interrupt work.
 pub(super) fn check(
     transport: &dyn ReleaseTransport,
     query: &dyn Fn(&str) -> Result<Value, String>,
-    installed: &str,
+    base: &str,
     tag: &str,
 ) -> Result<Option<String>, String> {
-    sha(&json!(installed))?;
+    sha(&json!(base))?;
     validate_tag(tag)?;
-    let comparison = transport.get_json(&format!(
-        "https://api.github.com/repos/{DEFAULT_REPO}/compare/{installed}...{tag}"
-    ))?;
-    let commits = comparison["commits"].as_array().ok_or(INCOMPLETE)?;
-    if comparison["status"] != "ahead"
-        || comparison["merge_base_commit"]["sha"] != installed
-        || comparison["total_commits"].as_u64() != Some(commits.len() as u64)
-        || commits.is_empty()
-    {
-        return Err(INCOMPLETE.into());
-    }
-    let candidate = sha(&commits.last().ok_or(INCOMPLETE)?["sha"])?.to_owned();
-    let commits: BTreeSet<&str> = commits
-        .iter()
-        .map(|commit| sha(&commit["sha"]))
-        .collect::<Result<_, _>>()?;
+    let commits = added(transport, base, tag)?;
+    let candidate = commits.last().ok_or(INCOMPLETE)?.clone();
+    let commits: BTreeSet<&str> = commits.iter().map(String::as_str).collect();
+    let ask = |text: &str| {
+        let answer = query(text)?;
+        match answer.get("errors") {
+            Some(errors) => Err(format!(
+                "GitHub could not answer the priority query: {errors}"
+            )),
+            None => Ok(answer),
+        }
+    };
     // #4858 worker, 2026-12-29: ten commits per query keeps nested GitHub connections below
     // its node budget. Conservative fan-out estimate; a truncated connection stays unknown.
     let commits: Vec<&str> = commits.into_iter().collect();
@@ -73,15 +104,9 @@ pub(super) fn check(
                 )
             })
             .collect();
-        let answer = query(&format!(
-            "{{repository(owner:\"ourostack\",name:\"ouroboros\"){{{fields}}}}}"
-        ))?;
-        if answer.get("errors").is_some() {
-            return Err(format!(
-                "GitHub could not answer the priority query: {}",
-                answer["errors"]
-            ));
-        }
+        let text = format!("{{repository(owner:\"ourostack\",name:\"ouroboros\"){{{fields}}}}}");
+        // One slow or failed answer among many would otherwise cost the whole check.
+        let answer = ask(&text).or_else(|_| ask(&text))?;
         for (i, commit) in batch.iter().enumerate() {
             let object = &answer["data"]["repository"][format!("c{i}")];
             if object["oid"] != *commit {
@@ -113,14 +138,9 @@ pub(super) fn check(
 
 /// Reuse the updater's credential custody and bounded JSON reads. A machine without GitHub
 /// access still gets ordinary quiet updates and the existing daily fallback.
-pub(crate) fn released(installed: &str, tag: &str) -> Result<Option<String>, String> {
+pub(crate) fn released(base: &str, tag: &str) -> Result<Option<String>, String> {
     let transport = HttpsReleaseTransport::new(crate::cli_version());
-    check(
-        &transport,
-        &|query| graphql(&transport, query),
-        installed,
-        tag,
-    )
+    check(&transport, &|query| graphql(&transport, query), base, tag)
 }
 
 fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, String> {
@@ -147,7 +167,7 @@ fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, Stri
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
     ouro_core::exec::find_program(&mut command);
-    HttpsReleaseTransport::gh_json(command, Duration::from_secs(10))
+    HttpsReleaseTransport::gh_json(command, QUERY_LIMIT)
         .ok_or_else(|| "GitHub priority metadata is unavailable; check `gh auth status`".into())
 }
 
@@ -163,11 +183,18 @@ mod tests {
 
     impl ReleaseTransport for Metadata {
         fn get_json(&self, url: &str) -> Result<Value, String> {
-            assert_eq!(
-                url,
-                format!("https://api.github.com/repos/{DEFAULT_REPO}/compare/{OLD}...{TAG}")
-            );
-            Ok(self.0.clone())
+            let range =
+                format!("https://api.github.com/repos/{DEFAULT_REPO}/compare/{OLD}...{TAG}");
+            let page = url
+                .strip_prefix(&format!("{range}?per_page=100&page="))
+                .unwrap();
+            let page: usize = page.parse().unwrap();
+            let mut answer = self.0.clone();
+            if let Some(commits) = self.0["commits"].as_array() {
+                let page = commits.chunks(100).nth(page - 1).unwrap_or_default();
+                answer["commits"] = json!(page);
+            }
+            Ok(answer)
         }
 
         fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
@@ -241,6 +268,58 @@ mod tests {
             check(&Metadata(range), &|_| Ok(metadata.clone()), OLD, TAG),
             Ok(Some(head.into()))
         );
+    }
+
+    #[test]
+    fn a_priority_fix_late_in_a_long_range_is_found() {
+        let mut shas: Vec<String> = (0..339).map(|n| format!("{n:040x}")).collect();
+        shas[330] = NEW.into();
+        let mut range = comparison();
+        range["total_commits"] = json!(shas.len());
+        range["commits"] = shas.iter().map(|sha| json!({"sha": sha})).collect();
+        let metadata = |text: &str| {
+            let asked = text.split("oid:\"").skip(1).map(|rest| &rest[..40]);
+            let objects: serde_json::Map<String, Value> = asked
+                .enumerate()
+                .map(|(i, sha)| {
+                    let prs = if sha == NEW {
+                        vec![pr(true, false)]
+                    } else {
+                        vec![]
+                    };
+                    let found = json!({"oid": sha, "associatedPullRequests": connection(prs)});
+                    (format!("c{i}"), found)
+                })
+                .collect();
+            Ok(json!({"data": {"repository": objects}}))
+        };
+        assert_eq!(
+            check(&Metadata(range), &metadata, OLD, TAG),
+            Ok(Some(shas[338].clone()))
+        );
+    }
+
+    #[test]
+    fn one_failed_answer_is_asked_again_and_a_second_is_unknown() {
+        for (failures, found) in [(1, true), (2, false)] {
+            for body in [None, Some(json!({"errors": [{"message": "timeout"}]}))] {
+                let asked = std::cell::Cell::new(0);
+                let result = check(
+                    &Metadata(comparison()),
+                    &|_| {
+                        asked.set(asked.get() + 1);
+                        if asked.get() <= failures {
+                            return body.clone().ok_or_else(|| "too slow".into());
+                        }
+                        Ok(answer(pr(true, false)))
+                    },
+                    OLD,
+                    TAG,
+                );
+                assert_eq!(result.is_ok(), found, "{result:?}");
+                assert_eq!(asked.get(), 2);
+            }
+        }
     }
 
     #[test]
