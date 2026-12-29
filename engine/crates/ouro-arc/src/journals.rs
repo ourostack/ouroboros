@@ -1057,20 +1057,18 @@ impl ArcStore {
     ) -> Result<()> {
         let reason = ouro_core::ModelError::refusal_category(reason).unwrap_or("refusal");
         let now = to_i64(now_ms, "now_ms")?;
-        let mark = |name: String| -> Result<()> {
-            tx.conn().execute(
-                "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
-                params![name, now],
-            )?;
-            Ok(())
-        };
+        let hidden = tx.conn().execute(
+            "DELETE FROM control_flags WHERE name = ?1",
+            [unsettled_refusal_flag(key)],
+        )? > 0;
         Self::record_refused_notes(tx, notes, now_ms)?;
         for id in std::iter::once(key).chain(absorbed.iter().map(String::as_str)) {
             let turn = load_turn(tx, id)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: id.into(),
             })?;
-            if refused_in(tx, id)? || (id != key && turn.status == TurnStatus::Completed) {
+            let settled = refused_in(tx, id)? && !(id == key && hidden);
+            if settled || (id != key && turn.status == TurnStatus::Completed) {
                 continue;
             }
             // An approval paused a completed turn; a final recovery can answer an
@@ -1083,39 +1081,17 @@ impl ArcStore {
                 None,
                 Some(reason),
             )?;
-            mark(format!("turn-refused:{id}"))?;
+            set_flag_in(tx, &format!("turn-refused:{id}"), now)?;
             if id != key {
-                mark(format!("refusal-member:{id}"))?;
+                set_flag_in(tx, &format!("refusal-member:{id}"), now)?;
             }
             if id == key {
-                // wait_together completed these rows before the reader ran. Their
-                // individual timeline entries must not expose what it just refused.
-                if tx.conn().query_row(
-                    "SELECT json_type(payload, '$.waited') IS 'array' FROM inbound_journal WHERE idempotency_key = ?1",
-                    [key], |r| r.get::<_, bool>(0),
-                )? {
-                    for member in Self::joined_to_in(tx, key)? {
-                        mark(format!("turn-refused:{member}"))?;
-                        mark(format!("refusal-member:{member}"))?;
-                    }
-                }
-                let original = crate::answers(key);
-                // A caller-supplied key that merely resembles a replay must not settle another turn.
-                if original != key
-                    && tx.conn().query_row(
-                        "SELECT json_extract(payload, '$.sense_id') IS NOT NULL \
-                     FROM inbound_journal WHERE idempotency_key = ?1",
-                        [key],
-                        |r| r.get::<_, bool>(0),
-                    )?
-                {
+                if let Some(original) = mark_refused_with(tx, key, now)? {
                     tx.conn().execute(
                         "UPDATE turn_attempts SET status = 'completed', last_error = ?2, \
                          generation = generation + 1 WHERE inbound_key = ?1 AND status IN ('completed','abandoned')",
                         params![original, reason],
                     )?;
-                    mark(format!("turn-refused:{original}"))?;
-                    mark(format!("refusal-member:{original}"))?;
                 }
                 if let Some(task) = notice {
                     tx.put_record(
@@ -1155,7 +1131,9 @@ impl ArcStore {
                 TurnStatus::Pending if finish_deferred_stop(tx, inbound_key, turn.attempts)? => {
                     Ok(TurnStart::AlreadyCompleted)
                 }
-                TurnStatus::Pending if turn.fruitless >= max_attempts => {
+                TurnStatus::Pending
+                    if out_of_attempts(tx, inbound_key, turn.fruitless, max_attempts)? =>
+                {
                     set_turn(
                         tx,
                         inbound_key,
@@ -1395,7 +1373,7 @@ impl ArcStore {
             if finish_deferred_stop(tx, inbound_key, turn.attempts)? {
                 return Ok(TurnStatus::Completed);
             }
-            let (kept, next) = if turn.fruitless >= max_attempts {
+            let (kept, next) = if out_of_attempts(tx, inbound_key, turn.fruitless, max_attempts)? {
                 (at_bound, TurnStatus::Abandoned)
             } else {
                 (TurnStatus::Pending, TurnStatus::Pending)
@@ -1541,7 +1519,7 @@ impl ArcStore {
                 if !claim(&turn) || finish_deferred_stop(tx, &turn.inbound_key, attempts)? {
                     continue;
                 }
-                if turn.fruitless() >= max_attempts {
+                if out_of_attempts(tx, &turn.inbound_key, turn.fruitless(), max_attempts)? {
                     set_turn(
                         tx,
                         &turn.inbound_key,
@@ -2411,6 +2389,95 @@ fn finish_deferred_stop(tx: &Tx<'_>, key: &str, attempt: u32) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a turn may not be tried again. One whose approval the model refused still may: all
+/// that is left is to say so, which asks the model nothing. A bound of none ends that too.
+fn out_of_attempts(tx: &Tx<'_>, key: &str, fruitless: u32, max_attempts: u32) -> Result<bool> {
+    Ok(fruitless >= max_attempts && (max_attempts == 0 || !approval_refused(tx, key)?))
+}
+
+/// Whether the model refused after the step that turn `answer` approved.
+fn approval_refused(tx: &Tx<'_>, answer: &str) -> Result<bool> {
+    Ok(tx.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM side_effect_payloads p JOIN side_effect_payloads r \
+         ON r.idempotency_key = 'approval_refusal:' || CASE WHEN json_valid(p.payload) \
+            THEN json_extract(p.payload, '$.checkpoint_id') END \
+         WHERE p.idempotency_key = 'decisions:turn:' || ?1)",
+        [answer],
+        |r| r.get(0),
+    )?)
+}
+
+/// Hides what a refused approval's original turn read, before the host settles the refusal.
+pub(crate) fn hide_refused_approval(tx: &Tx<'_>, checkpoint: &str, now: i64) -> Result<()> {
+    let mut query = tx.conn().prepare(
+        "SELECT DISTINCT json_extract(payload, '$.origin.key') FROM side_effect_payloads \
+         WHERE idempotency_key GLOB 'decisions:turn:*' AND CASE WHEN json_valid(payload) \
+           THEN json_extract(payload, '$.kind') = 'approval' \
+            AND json_extract(payload, '$.checkpoint_id') = ?1 \
+            AND json_extract(payload, '$.origin.key') IS NOT NULL END",
+    )?;
+    let origins = query
+        .query_map([checkpoint], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in origins {
+        if !refused_in(tx, &key)? {
+            set_flag_in(tx, &format!("turn-refused:{key}"), now)?;
+            mark_refused_with(tx, &key, now)?;
+            set_flag_in(tx, &unsettled_refusal_flag(&key), now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks what a refused turn read as its own: the messages it waited to read together, and the
+/// message it answers when it replays an owed one, which is returned.
+fn mark_refused_with(tx: &Tx<'_>, key: &str, now: i64) -> Result<Option<String>> {
+    let read = tx
+        .conn()
+        .query_row(
+            "SELECT json_type(payload, '$.waited') IS 'array', \
+             json_extract(payload, '$.sense_id') IS NOT NULL \
+             FROM inbound_journal WHERE idempotency_key = ?1",
+            [key],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((waited, sensed)) = read else {
+        return Ok(None);
+    };
+    let mark = |id: &str| -> Result<()> {
+        set_flag_in(tx, &format!("turn-refused:{id}"), now)?;
+        set_flag_in(tx, &format!("refusal-member:{id}"), now)
+    };
+    // wait_together completed these rows before the reader ran. Their individual timeline
+    // entries must not expose what it just refused.
+    if waited {
+        for member in ArcStore::joined_to_in(tx, key)? {
+            mark(&member)?;
+        }
+    }
+    let original = crate::answers(key);
+    // A caller-supplied key that merely resembles a replay must not settle another turn.
+    if original == key || !sensed {
+        return Ok(None);
+    }
+    mark(&original)?;
+    Ok(Some(original.to_string()))
+}
+
+fn set_flag_in(tx: &Tx<'_>, name: &str, now: i64) -> Result<()> {
+    tx.conn().execute(
+        "INSERT OR IGNORE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+        params![name, now],
+    )?;
+    Ok(())
+}
+
+/// Marks a turn that [`hide_refused_approval`] hid and whose refusal is still to be settled.
+fn unsettled_refusal_flag(key: &str) -> String {
+    format!("refusal-unsettled:{key}")
+}
+
 fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
     Ok(tx.conn().query_row(
         "SELECT EXISTS (SELECT 1 FROM turn_attempts t JOIN control_flags f \
@@ -2638,6 +2705,49 @@ mod tests {
         let winner = next.turn_attempt("answer").unwrap().unwrap();
         assert_eq!((winner.status, winner.attempts), (TurnStatus::Running, 3));
         assert!(next.complete_stopped_answer("answer", 3).unwrap());
+    }
+
+    #[test]
+    fn an_answer_whose_refusal_is_not_told_yet_has_no_last_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["refused", "failing", "unreadable"] {
+            let inbound = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &json!({}),
+            };
+            store.record_inbound(&inbound, 1).unwrap();
+            store.begin_turn(key, 1, 2).unwrap();
+            let decided = json!({"kind": "approval", "checkpoint_id": format!("{key}-step")});
+            store
+                .save_side_effect_payload(&format!("decisions:turn:{key}"), &decided)
+                .unwrap();
+        }
+        store
+            .save_side_effect_payload("approval_refusal:refused-step", &json!("safety"))
+            .unwrap();
+        store
+            .transaction(|tx| {
+                let sql =
+                    "UPDATE side_effect_payloads SET payload = '?' WHERE idempotency_key = ?1";
+                Ok(tx.conn().execute(sql, ["decisions:turn:unreadable"])?)
+            })
+            .unwrap();
+        for key in ["failing", "unreadable"] {
+            let failed = store.fail_turn(key, "busy", 1).unwrap();
+            assert_eq!(failed, TurnStatus::Abandoned, "{key}");
+        }
+        // However it ended: a restart, a failure, or neither.
+        assert_eq!(store.recover_incomplete(1).unwrap().replay.len(), 1);
+        assert_eq!(
+            store.begin_turn("refused", 1, 3).unwrap(),
+            TurnStart::Started { attempt: 2 }
+        );
+        let fail = |bound| store.fail_turn("refused", "busy", bound).unwrap();
+        assert_eq!(fail(1), TurnStatus::Pending);
+        // A bound of none still ends it, as for a message nobody waits for any more.
+        assert_eq!(fail(0), TurnStatus::Abandoned);
     }
 
     #[test]

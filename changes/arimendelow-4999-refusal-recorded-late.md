@@ -1,0 +1,1 @@
+- When a model refuses after a step someone approved and the agent can't save that at once, it now tries again while the chat stays connected, even on its last attempt, and then says so once. Until then, what the model refused stays out of the chat's later turns.

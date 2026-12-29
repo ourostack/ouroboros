@@ -1141,6 +1141,7 @@ impl ArcStore {
                         // A restarted sense host has a new mailbox. Keep just the IDs
                         // and their disposition here, before its recovery can run.
                         Self::record_refused_notes(tx, notes, now)?;
+                        crate::journals::hide_refused_approval(tx, id, to_i64(now, "now_ms")?)?;
                     }
                     tx.conn().execute(
                         "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2)",

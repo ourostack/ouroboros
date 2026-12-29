@@ -3640,6 +3640,7 @@ impl Host {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
                 }) {
                     self.alert("refusal_not_recorded", &key, &e.to_string());
+                    self.book_replay(ctx.job, ctx.attempt);
                     return false;
                 }
                 ctx.refusal_settled = true;
@@ -4907,7 +4908,7 @@ impl Host {
                 }
             }
         };
-        let settled = self.finish_reply(
+        Some(self.finish_reply(
             ctx,
             ck,
             &approved.session_id,
@@ -4916,11 +4917,7 @@ impl Host {
                 already_sent,
             },
             None,
-        );
-        if !settled {
-            self.book_replay(ctx.job, ctx.attempt);
-        }
-        Some(settled)
+        ))
     }
 
     /// A replay of a turn that answered an approval. If its session never resumed (or crashed
