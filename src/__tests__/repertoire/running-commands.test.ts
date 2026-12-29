@@ -26,6 +26,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
   for (const end of ends.splice(0)) await end()
   vi.doUnmock("../../repertoire/stop-process-tree")
+  vi.doUnmock("../../heart/habits/habit-lifecycle")
   vi.unstubAllEnvs()
   fs.rmSync(home, { recursive: true, force: true })
 })
@@ -109,6 +110,16 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await endCommands()
     expect(pids.filter(alive)).toEqual([])
   }, 40_000)
+
+  it("a background command that can't be stopped doesn't keep the process from ending", async () => {
+    const stopProcessTree = vi.fn().mockRejectedValue(new Error("not permitted"))
+    vi.doMock("../../repertoire/stop-process-tree", async (importOriginal) => ({ ...await importOriginal<object>(), stopProcessTree }))
+    const { shell, endCommands } = await fresh()
+    const { pids } = await run(shell, "back", { background: true })
+    await endCommands()
+    expect(stopProcessTree).toHaveBeenCalledOnce()
+    expect(pids.every(alive)).toBe(true)
+  }, 30_000)
 
   it("a background command stays in the group launchd clears when the daemon runs as its job", async () => {
     vi.stubEnv("XPC_SERVICE_NAME", "bot.ouro.daemon")
@@ -204,6 +215,21 @@ describe("an ouro that replaces the daemon", () => {
     added[0](0)
     expect(fs.readdirSync(folder)).toEqual([])
     process.removeListener("exit", added[0])
+  })
+
+  it("still says so when it can't read when it started", async () => {
+    vi.doMock("../../heart/habits/habit-lifecycle", async (importOriginal) => ({ ...await importOriginal<object>(), probeHabitProcessStartedAt: () => null }))
+    const { markReplacingOuro } = await fresh()
+    const platform = process.platform
+    const before = process.listeners("exit")
+    Object.defineProperty(process, "platform", { value: "linux" })
+    try {
+      markReplacingOuro()
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform })
+    }
+    expect(fs.readFileSync(path.join(folder, String(process.pid)), "utf8")).toBe("")
+    for (const each of process.listeners("exit")) if (!before.includes(each)) process.removeListener("exit", each)
   })
 
   it("carries on when it can't say so", async () => {
