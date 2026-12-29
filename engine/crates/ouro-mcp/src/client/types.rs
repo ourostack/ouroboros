@@ -39,8 +39,8 @@ impl Tool {
         self.hint("destructiveHint")
     }
 
-    /// It says that it only writes something down: it destroys nothing, and doesn't reach
-    /// outside. A tool that says neither may do anything.
+    /// It says that it destroys nothing, and doesn't say that it reaches outside. MCP reads a
+    /// missing `openWorldHint` as true, but Desk's tools for notes and tasks leave it out.
     pub fn only_records(&self) -> bool {
         let says_no = |a: &Value| a.get("destructiveHint").and_then(Value::as_bool) == Some(false);
         self.annotations.as_ref().is_some_and(says_no) && !self.hint("openWorldHint")
