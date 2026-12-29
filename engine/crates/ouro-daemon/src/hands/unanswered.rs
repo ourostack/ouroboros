@@ -233,13 +233,11 @@ pub(super) struct Unanswered {
     /// one that is the same reader.
     #[serde(default)]
     kept: Option<String>,
-    /// That turn completed, but the sub-agent that placed it never reported.
+    /// The conversations where a later turn was shown it answered and completed. Whoever orders
+    /// the same thing there is still shown it, since nobody may have been told, but it no longer
+    /// holds up orders of other things.
     #[serde(default)]
-    over: bool,
-    /// A later turn of the conversation was shown it answered and completed, so only a turn on the
-    /// messages it was answered to may still not know.
-    #[serde(default)]
-    passed_on: bool,
+    passed_in: Vec<String>,
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
@@ -269,19 +267,25 @@ impl Unanswered {
     fn heard_by_another(&self, message: &Answering, session: &str) -> bool {
         self.heard.as_ref().is_some_and(|by| {
             let apart = message.is_afresh() || top(&by.session) != top(session);
-            let mut on = by.message.iter().chain(&self.with);
-            on.any(|key| message.is_on(key))
-                || (apart && !self.passed_on && self.is_known_in(home(session, Some(message))))
+            // An older build didn't write down the conversation.
+            let place = match self.heard_for.as_str() {
+                "" => top(&by.session),
+                place => place,
+            };
+            self.was_for(message) || (apart && place == home(session, Some(message)))
         })
     }
 
-    /// The turn that got its answer was part of the conversation `home`.
-    fn is_known_in(&self, home: &str) -> bool {
-        // An older build didn't write down the conversation.
-        match (self.heard_for.as_str(), &self.heard) {
-            ("", Some(by)) => top(&by.session) == home,
-            (place, _) => place == home,
-        }
+    /// The turn that got its answer was on one of the messages `message` is on.
+    fn was_for(&self, message: &Answering) -> bool {
+        let own = self.heard.iter().filter_map(|by| by.message.as_ref());
+        own.chain(&self.with).any(|key| message.is_on(key))
+    }
+
+    /// It holds up no order of another thing by a turn in `session` on `message`.
+    fn passed(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        self.passed_in.iter().any(|s| s == top(session))
+            && !message.is_some_and(|message| self.was_for(message))
     }
 
     /// Nobody has its answer now.
@@ -291,8 +295,7 @@ impl Unanswered {
         self.heard_for.clear();
         self.seen.clear();
         self.kept = None;
-        self.over = false;
-        self.passed_on = false;
+        self.passed_in.clear();
     }
 }
 
@@ -464,8 +467,7 @@ impl Book {
                 (true, true) => call.unhear(),
                 (true, false) => call.kept = Some(reader),
                 // One of a sub-agent that never reported is still to be told.
-                (false, true) => call.over = true,
-                (false, false) => continue,
+                (false, _) => continue,
             }
             self.keep_answered(&call);
         }
@@ -492,13 +494,14 @@ impl Book {
             let knows = |s: &Shown| !ending.awaits(&s.session) && ending.told("", &s.session);
             let its = |s: &Shown| s.message.as_deref() == Some(reader);
             let seen = call.seen.iter().any(|s| its(s) && knows(s));
-            let here = |s: &Shown| call.is_known_in(home(&s.session, Some(turn.as_ref())));
-            let passes_on = call.seen.iter().any(|s| its(s) && knows(s) && here(s));
-            if ending.completed() && (kept || (seen && (own || call.over))) {
+            if ending.completed() && (kept || (seen && own)) {
                 call.unhear();
                 self.keep_answered(&call);
-            } else if ending.completed() && passes_on {
-                call.passed_on = true;
+            } else if ending.completed() && seen {
+                let mine = call.seen.iter().filter(|s| its(s) && knows(s));
+                for session in mine.map(|s| top(&s.session).to_owned()).collect::<Vec<_>>() {
+                    add(&mut call.passed_in, &session);
+                }
                 self.keep_answered(&call);
             } else if ending.paused() && call.seen.iter().any(|s| its(s) && !knows(s)) {
                 call.seen.retain(|s| !its(s) || knows(s));
@@ -535,7 +538,6 @@ impl Book {
         let sub_agent_of = by.session.rsplit_once("/sub-").map(|(parent, _)| parent);
         sub_agent_of.is_some_and(|parent| within(session, parent))
             && call.kept.is_none()
-            && !call.passed_on
             && !known(&|_| true)
     }
 
@@ -560,7 +562,9 @@ impl Book {
             .filter(|u| !guest || u.placed_for(session, message))
             .filter(|u| self.concerns(u, session, message))
             .partition(|u| u.thing == thing);
-        others.retain(|u| !u.answered() || self.lost_on(u, session, message));
+        others.retain(|u| {
+            !u.answered() || (self.lost_on(u, session, message) && !u.passed(session, message))
+        });
         (same, others)
     }
 
@@ -704,8 +708,7 @@ impl Book {
             heard_for: String::new(),
             seen: Vec::new(),
             kept: None,
-            over: false,
-            passed_on: false,
+            passed_in: Vec::new(),
             under_way: false,
             path: self.dir.join(format!("{name}.json")),
         };
