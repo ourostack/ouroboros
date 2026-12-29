@@ -24,9 +24,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct HandOff {
+    requester: Option<ouro_sense_sdk::InboundParams>,
     /// The session to wake: the chat the job was handed off in.
     asker: String,
     /// The `send_message` arguments that reach the person where they asked.
@@ -195,6 +196,35 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     serde_json::from_value(rec.body).ok()
 }
 
+pub(crate) fn left(arc: &ArcStore, source: &str, handoff: &str, why: &str) -> Result<(), String> {
+    let id = source.strip_prefix("scheduled:").ok_or("the handoff source is not a job")?;
+    arc.transaction(|tx| {
+        if tx.get_record("handoff_left", handoff)?.is_some() { return Ok(()); }
+        tx.put_record("handoff_left", handoff, &json!({"why":why}))?;
+        let (Some(rec), Some(task)) = (
+            tx.get_record(KIND_HAND_OFFS, id)?, tx.get_record(KIND_SCHEDULED_TASKS, id)?,
+        ) else { return Ok(()); };
+        let mut job: HandOff = serde_json::from_value(rec.body)?;
+        let task: ScheduledTask = serde_json::from_value(task.body)?;
+        if task.status == "cancelled" || job.done && job.question.is_none() {
+            return Ok(());
+        }
+        if job.question.is_none() && !matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING) {
+            return Ok(());
+        }
+        job.said_n += 1;
+        job.said.push(Said {
+            n: job.said_n, text: format!("Handoff {handoff} was not asked or passed on: {why}"),
+            tried: false,
+        });
+        if handoff == format!("handoff-news:{id}:{}", job.news_n) {
+            job.question = None;
+        }
+        tx.cas_update(KIND_HAND_OFFS, id, rec.generation, &serde_json::to_value(job)?)?;
+        Ok(())
+    }).map_err(|e| e.to_string())
+}
+
 /// Whether task `id` is a handed-off job or the wake that tells of one.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
@@ -251,11 +281,12 @@ pub(crate) fn call(
     now_ms: u64,
     input: &Value,
     ctx: &ToolContext,
+    requester: Option<ouro_sense_sdk::InboundParams>,
 ) -> Result<Value, String> {
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, now_ms, input, ctx),
+        (true, false, false) => start(store, now_ms, input, ctx, requester),
         (false, true, false) => say(store, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
@@ -266,7 +297,7 @@ pub(crate) fn call(
     }
 }
 
-fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext, requester: Option<ouro_sense_sdk::InboundParams>) -> Result<Value, String> {
     if job_in(&ctx.session_id).is_some_and(|id| of(store, id).is_some()) {
         return Err(
             "you are in a job that was handed off, and nothing would come back to it from another; \
@@ -337,6 +368,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         // The scan starts it. A build that doesn't know this kind of job leaves it alone.
         task.status = TASK_WATCHING.into();
         let record = HandOff {
+            requester: requester.clone(),
             asker: asker.clone(),
             answer_to: answer_to.clone(),
             job: job.into(),
@@ -552,6 +584,7 @@ pub(crate) fn scan(
     now_ms: u64,
     quiet_after_ms: u64,
     scan: &mut Scan,
+    host: Option<&ouro_sense_host::host::Host>,
 ) -> ouro_arc::Result<()> {
     let elsewhere = arc.elsewhere();
     let mut rows = Vec::new();
@@ -641,10 +674,10 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, now_ms, quiet_after_ms, scan);
+        return self::scan(arc, now_ms, quiet_after_ms, scan, host);
     }
     for row in &mut rows {
-        if let Err(e) = wake(arc, row, now_ms, scan) {
+        if let Err(e) = wake(arc, row, now_ms, scan, host) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -788,11 +821,61 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
 
 /// Makes the reminder that tells the asker the job's news, unless a turn of theirs is running,
 /// which reads it itself.
-fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc::Result<()> {
+fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan, host: Option<&ouro_sense_host::host::Host>) -> ouro_arc::Result<()> {
     let (Some(news), Some(task)) = (row.job.news.clone(), &row.task) else {
         return Ok(());
     };
     let trust = resolve_task_trust(&task.body);
+    if let Some(to) = &row.job.answer_to {
+        let Some(host) = host else {
+            scan.errors.push(format!("job `{}` has news but its chat relay is not attached", row.id));
+            return Ok(());
+        };
+        let (Some(sense), Some(chat)) = (text(to, "sense"), text(to, "conversation_id")) else {
+            scan.errors.push(format!("job `{}` has no valid answer destination", row.id));
+            return Ok(());
+        };
+        let from = format!("scheduled:{}", row.id);
+        let key = format!("handoff-news:{}:{}", row.id, row.job.news_n);
+        let history = saved_history(arc, &from);
+        let ran = crate::proprioception::receipts::ran(&history);
+        let body = row.job.body(&row.id, trust, news.kind, &news.text);
+        let body = crate::proprioception::receipts::with(&body, &ran);
+        let handed = ouro_sense_host::relay::Handed {
+            from: &from, text: &body, in_reply_to: text(to, "in_reply_to"), key: &key,
+        };
+        let requester = match text(to, "for") {
+            Some(who) => match host.requester_in_chat(sense, chat, who) {
+                Ok(person) => Some(person),
+                Err(why) => {
+                    scan.errors.push(format!("job `{}` has an invalid requester: {why}", row.id));
+                    return Ok(());
+                }
+            },
+            None => {
+                let (transport, address) = host.goes_to(sense, chat);
+                row.job.requester.clone().filter(|p| p.transport == transport && p.conversation_id == address)
+            }
+        };
+        let context = ouro_sense_host::relay::RelayContext {
+            thread_id: requester.as_ref().and_then(|p| p.thread_id.clone()),
+            requester,
+            origin: row.job.requester.clone(),
+            ran,
+            ..Default::default()
+        };
+        match host.relay_with(sense, chat, &handed, trust, &context) {
+            Ok(ouro_sense_host::relay::Relayed::Handed | ouro_sense_host::relay::Relayed::AlreadyHanded) => {
+                row.job.told();
+                save(arc, &[row], None)?;
+            }
+            Ok(ouro_sense_host::relay::Relayed::NoRunningTurn) => {
+                scan.errors.push(format!("job `{}` unexpectedly targeted its own session", row.id));
+            }
+            Err(why) => scan.errors.push(format!("job `{}` could not hand its news to the chat: {why}", row.id)),
+        }
+        return Ok(());
+    }
     if turn_that_may_hear(arc, &row.job.asker, trust) {
         return Ok(());
     }
@@ -980,7 +1063,7 @@ fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandO
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
-        if job.done || job.asker != session {
+        if job.done || job.asker != session || job.answer_to.is_some() {
             return None;
         }
         let task = arc.get_scheduled_task(&rec.id).ok()??.body;

@@ -13,6 +13,7 @@ use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
+use serde_json::Value;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -188,6 +189,43 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+    /// A reminder is finished when its message was durably given to the target chat.
+    pub(crate) fn handed(
+        store: &ArcStore,
+        mut history: &[Message],
+        session: &str,
+        key: &str,
+        sense: &str,
+        chat: &str,
+    ) -> ouro_arc::Result<bool> {
+        while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
+            let this = &history[start..];
+            let end = this.iter().skip(1).position(|m| turn_key(m).is_some())
+                .map_or(this.len(), |i| i + 1);
+            for message in &this[..end] {
+                for (id, name, input) in message.tool_uses() {
+                    if name != "send_message" { continue; }
+                    let Ok(to) = tools::destination(input) else { continue; };
+                    if to.sense != sense || to.conversation_id != chat { continue; }
+                    let saved = tools::sent_receipt(store, session, key, message.id.as_deref(), id, input)?;
+                    if saved.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .is_some_and(|r| r["handed"] == true) {
+                        return Ok(true);
+                    }
+                    for block in this[..end].iter().flat_map(|m| &m.content) {
+                        if let ContentBlock::ToolResult { tool_use_id, content, is_error, .. } = block
+                            && tool_use_id == id && !is_error
+                            && serde_json::from_str::<Value>(content).ok().is_some_and(|r| r["handed"] == true) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            history = &this[end..];
+        }
+        Ok(false)
+    }
+
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
 /// holds until the turn goes on.
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
@@ -302,7 +340,11 @@ pub(crate) fn find(
         ContentBlock::Text { text, .. } if relay::holds_handed(text) => Some(text),
         _ => None,
     });
-    if let Some(last) = handed.next()
+    let chat_owned = store.find_payload(
+        "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1", &[key],
+    )?.is_some_and(|p| p["params"]["transport_meta"]["relay"]["version"] == 2);
+    if !chat_owned
+        && let Some(last) = handed.next()
         && !left_with(store, key)?
             .iter()
             .any(|kept| last.contains(kept))

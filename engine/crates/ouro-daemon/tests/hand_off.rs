@@ -10,7 +10,7 @@ use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
@@ -30,6 +30,10 @@ struct World {
 fn model(job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static) -> Arc<ScriptedModel> {
     ScriptedModel::new(move |_, request| {
         let prompt = newest_prompt(request);
+        if let Some((_, body)) = prompt.split_once("[from your session scheduled:") {
+            let text = body.split_once('\n').map_or(body, |(_, text)| text);
+            return Ok(say(text));
+        }
         let Some((_, told)) = prompt.split_once("[Scheduled Task: A job you handed off") else {
             return job(&prompt, request);
         };
@@ -61,11 +65,20 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
+    world_with_agent(model, json!({}))
+}
+
+fn world_with_agent(model: Arc<ScriptedModel>, agent: Value) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "handy", json!({}));
+    let root = make_bundle(dir.path(), "handy", agent);
+    std::fs::create_dir_all(root.join("friends")).unwrap();
+    std::fs::write(root.join("friends/nora.json"), json!({
+        "id":"nora", "name":"Nora", "kind":"human", "trustLevel":"family",
+        "externalIds":[{"provider":"teams","externalId":"nora-ext"}],
+    }).to_string()).unwrap();
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open(&root, &clock, &model);
-    let teams = Some(TeamsSense::connect(&daemon, &root));
+    let teams = Some(TeamsSense::connect_with_model(&daemon, &root, model.clone()));
     World {
         teams,
         scheduler,
@@ -96,7 +109,7 @@ fn comparison() -> Value {
         "job": "Compare tram A and tram B.",
         "done_when": "Every fare is in the table.",
         "words": WORDS,
-        "answer_to": {"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"},
+        "answer_to": {"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7", "for":"nora-ext"},
     })
 }
 
@@ -155,6 +168,7 @@ impl World {
                 "{:?}",
                 report.errors
             );
+            assert!(self.daemon.sense_host().unwrap().wait_idle(std::time::Duration::from_secs(30)));
         }
     }
 
@@ -208,18 +222,138 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
     }
 }
 
+    pub(crate) fn prove_a_reminder_is_handed_once() {
+        let model = model(|prompt, request| {
+            if has_result(request) {
+                Ok(say("Given to the chat, not a second notification."))
+            } else if prompt.contains("Synthetic reminder") {
+                Ok(call("reminder-send", "send_message", json!({
+                    "sense":"teams", "conversation_id":"conv-nora", "for":"nora-ext",
+                    "in_reply_to":"msg-7", "text":"Synthetic reminder news.",
+                })))
+            } else {
+                Ok(say("Synthetic idle."))
+            }
+        });
+        let w = world(model);
+        let (result, failed) = w.tool(Trust::Family, "schedule_task", &json!({
+            "title":"Synthetic reminder", "prompt":"Synthetic reminder",
+            "in_minutes":1, "target_sense":"teams", "target_conversation_id":"conv-nora",
+        }));
+        assert!(!failed, "{result}");
+        let id = w.arc().list_scheduled_tasks().unwrap().iter().find(|task| task.title == "Synthetic reminder").unwrap().id.clone();
+        w.clock.advance(60_000);
+        w.settle();
+        assert_eq!(w.status(&id), "completed");
+        assert_eq!(w.sent().len(), 1);
+        assert!(w.sent()[0].contains("Synthetic reminder news."), "{:?}", w.sent());
+        w.clock.advance(60_000);
+        w.settle();
+        assert_eq!(w.sent().len(), 1);
+    }
+
+    pub(crate) fn prove_left_reaches_only_an_open_job() {
+        let model = ScriptedModel::new(|_, request| {
+            let prompt = newest_prompt(request);
+            if let Some((_, handoff)) = prompt.split_once("handoff id ") {
+                let key = handoff.split(';').next().unwrap();
+                return Ok(call("leave-news", "rest", json!({
+                    "reason":"The synthetic question is no longer needed.",
+                    "left":[{"id":key,"why":"The synthetic question is no longer needed."}],
+                })));
+            }
+            if prompt.contains("was not asked or passed on") {
+                return Ok(say("Nothing else to ask."));
+            }
+            if has_result(request) {
+                return Ok(say("Waiting for the synthetic answer."));
+            }
+            Ok(call("ask-job", "hand_off", json!({"ask":"Which synthetic tram?"})))
+        });
+        let w = world(model);
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        assert_eq!(w.status(&id), "completed");
+        assert!(w.sent().is_empty());
+        assert!(w.arc().list_scheduled_tasks().unwrap().iter().all(|task| !task.id.starts_with("wake-")));
+        let record = w.arc().get_record(ouro_arc::KIND_HAND_OFFS, &id).unwrap().unwrap();
+        assert_eq!(record.body["said_n"], 1, "{record:?}");
+        let before = w.arc().list_habit_receipts(Some(&id)).unwrap().len();
+        w.clock.advance(60_000);
+        w.settle();
+        assert_eq!(w.arc().list_habit_receipts(Some(&id)).unwrap().len(), before);
+    }
+
 #[test]
-fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
+fn a_finished_job_never_makes_a_second_notification_task() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
-    let wake = json!({"id": format!("wake-{id}-1")});
     w.settle();
-    let (text, _) = w.tool(Trust::Family, "list_scheduled_tasks", &wake);
-    assert!(text.contains("Tram A."), "{text}");
-    let (text, _) = w.tool(Trust::Friend, "list_scheduled_tasks", &wake);
-    assert!(!text.contains("Tram A."), "{text}");
-    let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &wake);
-    assert!(is_error, "{text}");
+    assert!(w.arc().list_scheduled_tasks().unwrap().iter().all(|r| !r.id.starts_with("wake-")));
+    assert_eq!(w.sent().len(), 1);
+    assert_eq!(w.status(&id), "completed");
+}
+
+pub(crate) fn prove_a_peer_gets_the_jobs_work() {
+    let file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let lookup = file.clone();
+    let model = model(move |_, request| {
+        if has_result(request) {
+            Ok(say("Synthetic job result."))
+        } else {
+            Ok(call("lookup", "read_file", json!({"path":lookup.lock().unwrap().as_ref().unwrap()})))
+        }
+    });
+    let w = world_with_agent(model, json!({"senses":{"cli":{"enabled":true},"teams":{"enabled":true},"a2a":{"enabled":true}}}));
+    let path = w.root.join("synthetic-fares.txt");
+    std::fs::write(&path, "synthetic_fare_lookup_succeeded: tram A is 2 euros cheaper.").unwrap();
+    *file.lock().unwrap() = Some(path);
+    let peer = "did:key:zSyntheticPeer";
+    std::fs::write(w.root.join("friends").join("synthetic-peer.json"), json!({
+        "id":"synthetic-peer","name":"Synthetic peer","kind":"agent","trustLevel":"friend",
+        "externalIds":[{"provider":"a2a","externalId":peer}],
+    }).to_string()).unwrap();
+    let captured = TeamsSense::connect_as(&w.daemon, &w.root, w.model.clone(), "a2a");
+    let mut input = comparison();
+    input["answer_to"] = json!({"sense":"a2a","conversation_id":peer,"for":peer});
+    let id = w.hand_off(&input).remove(0);
+    w.settle();
+    assert_eq!(w.status(&id), "completed");
+    let sent = captured.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].conversation_id, peer);
+    assert!(sent[0].text.contains("read_file"), "{sent:?}");
+    assert!(w.model.requests().iter().flat_map(|r| &r.messages).flat_map(|m| &m.content).any(|block| matches!(block, ouro_core::ContentBlock::ToolResult {content,is_error:false,..} if content.contains("synthetic_fare_lookup_succeeded"))));
+    w.clock.advance(60_000);
+    w.settle();
+    assert_eq!(captured.sent().len(), 1);
+    captured.close(&w.daemon);
+}
+
+pub(crate) fn prove_a_saved_source_does_not_override_the_destination() {
+    let model = model(|prompt, request| {
+        if has_result(request) {
+            Ok(say("The synthetic job was started."))
+        } else if prompt.contains("Hand a synthetic job to Nora") {
+            Ok(call("start-job", "hand_off", comparison()))
+        } else {
+            Ok(say("Synthetic destination result."))
+        }
+    });
+    let w = world(model);
+    w.teams.as_ref().unwrap().inbound(&serde_json::from_value(json!({
+        "idempotency_key":"source-ask","transport":"teams","conversation_id":"conv-source",
+        "thread_id":"source-thread","sender_external_id":"nora-ext","sent_at":0,
+        "content_blocks":[{"type":"text","text":"Hand a synthetic job to Nora"}],
+        "attachments":[],"transport_meta":{"message_id":"source-message"},
+    })).unwrap());
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    let target = sent.iter().filter(|p| p.conversation_id == "conv-nora").collect::<Vec<_>>();
+    assert_eq!(target.len(), 1, "{sent:?}");
+    assert_eq!(target[0].in_reply_to.as_deref(), Some("msg-7"));
+    assert!(target[0].text.contains("Synthetic destination result."), "{sent:?}");
+    assert!(w.arc().list_scheduled_tasks().unwrap().iter().all(|task| !task.id.starts_with("wake-")));
 }
 
 #[test]
@@ -446,7 +580,7 @@ fn a_handed_off_job_survives_a_restart() {
     assert!(claimed.is_some());
     w.teams.take().unwrap().close(&w.daemon);
     (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
-    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.teams = Some(TeamsSense::connect_with_model(&w.daemon, &w.root, w.model.clone()));
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 1, "{sent:#?}");
@@ -496,10 +630,10 @@ fn a_job_that_cannot_take_in_what_it_is_told_says_so_and_does_not_start_over() {
     w.settle();
     let ran = w.arc().list_habit_receipts(Some(&id)).unwrap().len();
     assert_eq!(ran, 3, "once at first, then twice for what it was told");
-    let tasks = w.arc().list_scheduled_tasks().unwrap();
     let lost = "it didn't get to \"Fares in kronor\"";
-    let wakes = tasks.iter().filter(|t| t.prompt.contains(lost)).count();
-    assert_eq!(wakes, 1, "{tasks:#?}");
+    let sent = w.sent();
+    let answers = sent.iter().filter(|t| t.contains(lost)).count();
+    assert_eq!(answers, 1, "{sent:#?}");
 }
 
 #[test]

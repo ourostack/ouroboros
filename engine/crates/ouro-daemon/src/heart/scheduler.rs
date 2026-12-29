@@ -659,6 +659,8 @@ fn reminder_attempt(
 enum ReminderVerdict {
     /// Delivered to its target.
     Delivered,
+    /// Saved for the chat's own turn, not yet claimed as delivered to its person.
+    Handed,
     /// The turn chose to send nothing, for this reason: a decision, so it is not run again.
     Rested(String),
     /// Cancelled (or taken over) while it ran: an explicit skip, so it is not run again.
@@ -1381,6 +1383,16 @@ impl BackgroundScheduler {
             if delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;
             }
+            let handed = (|| -> ouro_arc::Result<bool> {
+                let Some(blob) = arc.session_history_blob(&run_session)? else { return Ok(false); };
+                let history: Vec<ouro_core::Message> = serde_json::from_str(&blob)?;
+                crate::resume::handed(arc, &history, &run_session, &key, sense, conv)
+            })();
+            match handed {
+                Ok(true) => return ReminderVerdict::Handed,
+                Ok(false) => {}
+                Err(e) => report.errors.push(format!("could not verify the reminder's handoff: {e}")),
+            }
             let current = arc
                 .get_scheduled_task(&claimed.task.id)
                 .ok()
@@ -1461,7 +1473,7 @@ impl BackgroundScheduler {
 
         // A reminder's state follows its delivery, not just how the turn ended.
         let task_outcome = match verdict {
-            Some(ReminderVerdict::Delivered) => "completed".to_string(),
+            Some(ReminderVerdict::Delivered | ReminderVerdict::Handed) => "completed".to_string(),
             Some(ReminderVerdict::Rested(_)) => "rested".to_string(),
             _ => outcome_str.clone(),
         };
@@ -1477,6 +1489,9 @@ impl BackgroundScheduler {
             outcome_str = "rested".into();
             let why = Some(reason.as_str()).filter(|why| !why.is_empty());
             summary = truncate_summary(&format!("Not sent: {}", why.unwrap_or("no reason given")));
+        }
+        if matches!(&verdict, Some(ReminderVerdict::Handed)) {
+            summary = "Given to the chat; its own turn will answer.".into();
         }
 
         let out_wait_ms = no_model.then(|| wait_for_a_model(arc, &claimed.task.id));
@@ -1566,7 +1581,7 @@ impl BackgroundScheduler {
                 report.errors.push(text.clone());
                 diagnostic = Some(text.clone());
             }
-            None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
+            None | Some(ReminderVerdict::Delivered | ReminderVerdict::Handed | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
                 let again = (task_outcome == "failed" && claimed.task.one_shot)

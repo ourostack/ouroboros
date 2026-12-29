@@ -441,9 +441,20 @@ impl DaemonTurnRunner {
     fn reply(&self, report: crate::TurnReport, req: &TurnRequest) -> TurnReply {
         let to = req.reply_to.as_ref();
         let session = self.daemon.canonical_session(&req.session);
-        let ran = to
+        let mut ran = to
             .filter(|to| to.sense == receipts::PEERS)
             .and_then(|_| self.daemon.steering.ran(&session));
+        if to.is_some_and(|to| to.sense == receipts::PEERS) {
+            let ran = ran.get_or_insert_with(Vec::new);
+            if let Some(host) = self.daemon.sense_host() {
+                match host.handed_ran(&session) {
+                    Ok(handed) => for name in handed {
+                        if !ran.contains(&name) { ran.push(name); }
+                    },
+                    Err(why) => return TurnReply::Failed { retryable:true, outage:false, detail:why },
+                }
+            }
+        }
         match (reply_from_report(report, to), ran) {
             (TurnReply::Text(text), Some(ran)) => TurnReply::Text(receipts::with(&text, &ran)),
             (reply, _) => reply,
@@ -616,6 +627,12 @@ impl TurnRunner for DaemonTurnRunner {
     }
 
     /// Sends it as `send_message` would have, recorded in the chat it went to.
+    fn handoff_left(&self, source: &str, id: &str, why: &str) -> Result<(), String> {
+        let arc = self.daemon.arc_store().map_err(|e| e.to_string())?;
+        crate::heart::hand_off::left(&arc, source, id, why)
+    }
+
+    /// Sends legacy handoffs saved by older releases.
     fn send_handed(
         &self,
         host: &Host,

@@ -30,6 +30,26 @@ const MIN: u64 = 60_000;
 const OWNER: &str = "+15550100100";
 const SAM: &str = "+15550100200";
 const GROUP: &str = "chat-book-club";
+
+#[test]
+fn a_reminder_is_done_once_it_is_handed_over() {
+    crate::hand_off::prove_a_reminder_is_handed_once();
+}
+
+#[test]
+fn what_was_left_goes_back_to_an_open_job_and_wakes_nobody_else() {
+    crate::hand_off::prove_left_reaches_only_an_open_job();
+}
+
+#[test]
+fn a_peer_is_told_what_the_job_ran() {
+    crate::hand_off::prove_a_peer_gets_the_jobs_work();
+}
+
+#[test]
+fn a_saved_source_does_not_override_the_named_destination() {
+    crate::hand_off::prove_a_saved_source_does_not_override_the_destination();
+}
 const OWNER_CHAT: &str = "chat-owner";
 const APOLOGY: &str = "sam!! sorry i went quiet, a cable came loose on my end";
 

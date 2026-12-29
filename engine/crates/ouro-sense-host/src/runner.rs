@@ -283,6 +283,11 @@ pub trait OmissionBatcher {
 /// still queued on the token when the runner returns is the host's to settle; a runner leaves it
 /// there.
 pub trait TurnRunner: Send + Sync {
+    /// Returns a handoff to an open job, durably and once. Ended jobs are not woken.
+    fn handoff_left(&self, _source: &str, _id: &str, _why: &str) -> Result<(), String> {
+        Err("this runner cannot return a handoff to a job".into())
+    }
+
     /// Runs on the expired heartbeat watch, never on ordinary disconnect. A successful
     /// handshake for this sense, or shutdown, disconnects `cancel` even during backoff.
     fn recover_silent(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}

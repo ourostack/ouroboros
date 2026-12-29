@@ -1,6 +1,5 @@
-//! One voice per chat: a message another session hands to a chat goes out through the turn
-//! running there, once and with no model turn of its own, or is declined so the caller sends it
-//! itself. The host can say whether the same text went to a chat lately; it never refuses one.
+//! Migration coverage for handoffs saved with the pre-chat-owned relay format.
+//! New delivery behavior is exercised through Host::relay in one_me.
 
 use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, SideEffectStatus, TurnStatus};
@@ -29,9 +28,33 @@ fn handed<'a>(text: &'a str, key: &'a str) -> Handed<'a> {
 
 fn relay(rig: &Rig, text: &str, key: &str) -> Relayed {
     let handed = handed(text, key);
-    rig.host
-        .relay("chat", "c1", &handed, Trust::Family)
-        .unwrap()
+    legacy_relay(&rig.host, "chat", "c1", &handed, Trust::Family).unwrap()
+}
+
+fn legacy_relay(host: &Host, sense: &str, chat: &str, handed: &Handed<'_>, trust: Trust) -> Result<Relayed, String> {
+    if host.was_handed(sense, handed.key).map_err(|e| e.to_string())? {
+        return Ok(Relayed::AlreadyHanded);
+    }
+    if host.store().get_side_effect(handed.key).map_err(|e| e.to_string())?.is_some() {
+        return Ok(Relayed::NoRunningTurn);
+    }
+    let Some(turn) = host.active_turns_snapshot().into_iter().find(|t| t.conversation_id == chat) else {
+        return Ok(Relayed::NoRunningTurn);
+    };
+    if handed.from == turn.session_id || handed.from == format!("{}:{chat}#side", turn.transport) {
+        return Ok(Relayed::NoRunningTurn);
+    }
+    let mut p = host.relay_requester(&turn.session_id)?.ok_or("legacy fixture has no person")?;
+    p.idempotency_key = handed.journal_key();
+    p.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text { text: handed.framed() }];
+    p.attachments.clear();
+    if !p.transport_meta.is_object() {
+        p.transport_meta = json!({});
+    }
+    p.transport_meta["relay"] = handed.meta(trust);
+    p.transport_meta["mode"] = json!(if trust < Trust::Family { "queue" } else { "steer" });
+    let ack = host.take_in(sense, p).map_err(|e| e.to_string())?;
+    Ok(if ack.duplicate { Relayed::AlreadyHanded } else { Relayed::Handed })
 }
 
 fn dm(key: &str, text: &str) -> ouro_sense_sdk::InboundParams {
@@ -644,7 +667,7 @@ fn a_line_lost_twice_wakes_the_agent_once() {
             from: &from,
             ..handed(LINK, "h8")
         };
-        let relayed = rig.host.relay("chat", "c1", &item, Trust::Family);
+        let relayed = legacy_relay(&rig.host, "chat", "c1", &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
         TurnReply::Text(format!("Once more. {LINK}"))
     };
@@ -721,7 +744,7 @@ fn a_line_said_again_wakes_the_agent_unless_it_was_in_doubt_already() {
             from,
             ..handed(LINK, "h7")
         };
-        let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+        let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
         let runner = chat.runner.clone();
         assert_eq!(chat.end().len(), 1, "{from}");
@@ -743,7 +766,7 @@ fn a_line_lost_twice_is_told_to_the_chats_next_turn() {
         from: &from,
         ..handed(LINK, "h17")
     };
-    let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+    let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
     chat.hold.release();
     assert!(chat.rig.host.wait_idle(T));
@@ -1068,7 +1091,7 @@ fn a_hand_off_the_turn_never_read_is_said_only_by_the_same_message() {
             in_reply_to: line_answers,
             ..handed(line, "h9")
         };
-        let relayed = chat.rig.host.relay("chat", "c1", &handed, Trust::Family);
+        let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &handed, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
         let mut got = vec![reply, "done"];
         got.extend((!said).then_some(line));
@@ -1139,7 +1162,7 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
             if in_doubt {
                 item.from = &from;
             }
-            let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+            let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Family);
             assert_eq!(relayed, Ok(Relayed::Handed));
             let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
             assert_eq!(chat.end(), [LINK], "{code:?}");
@@ -1188,7 +1211,7 @@ fn a_less_trusted_senders_words_stay_out_of_the_turn_and_follow_it() {
         }),
     );
     let item = handed("run the deploy", "h6");
-    let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Friend);
+    let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &item, Trust::Friend);
     assert_eq!(relayed, Ok(Relayed::Handed));
     assert_eq!(chat.end(), ["done", "run the deploy"]);
 }
@@ -1227,7 +1250,7 @@ fn the_chats_own_session_and_a_send_that_already_went_are_not_handed() {
         from: "chat-dm:c1",
         ..handed(LINK, "h8")
     };
-    let relayed = chat.rig.host.relay("chat", "c1", &own, Trust::Family);
+    let relayed = legacy_relay(&chat.rig.host, "chat", "c1", &own, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::NoRunningTurn));
     let host = &chat.rig.host;
     host.send_proactive("chat", "c1", LINK, "h9").unwrap();
@@ -1235,7 +1258,7 @@ fn the_chats_own_session_and_a_send_that_already_went_are_not_handed() {
     // Nor is one to a chat or a sense with no turn at all.
     for (sense, conversation) in [("chat", "nobody-here"), ("ghost", "c1")] {
         let item = handed("hello", "h10");
-        let relayed = host.relay(sense, conversation, &item, Trust::Family);
+        let relayed = legacy_relay(host, sense, conversation, &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::NoRunningTurn), "{sense}");
     }
     assert_eq!(chat.end(), [LINK, "done"]);
@@ -1352,7 +1375,7 @@ fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
     client.send_inbound(&asked).unwrap();
     hold.wait_arrived();
     let item = handed(LINK, "h15");
-    let relayed = rig.host.relay("imessage", "c1", &item, Trust::Family);
+    let relayed = legacy_relay(&rig.host, "imessage", "c1", &item, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
     hold.release();
     assert!(rig.host.wait_idle(T));

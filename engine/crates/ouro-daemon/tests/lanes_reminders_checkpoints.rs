@@ -285,17 +285,25 @@ pub(crate) struct TeamsSense {
 
 impl TeamsSense {
     pub(crate) fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
+        Self::connect_with_model(daemon, root, Arc::new(SyntheticModel))
+    }
+
+    pub(crate) fn connect_with_model(daemon: &Arc<Daemon>, root: &Path, model: Arc<dyn ModelExecutor>) -> Self {
+        Self::connect_as(daemon, root, model, "teams")
+    }
+
+    pub(crate) fn connect_as(daemon: &Arc<Daemon>, root: &Path, model: Arc<dyn ModelExecutor>, sense: &str) -> Self {
         let host = build_sense_host(
             Arc::clone(daemon),
-            Arc::new(SyntheticModel),
+            model,
             LaneName::Outward,
             vec![],
         )
         .unwrap();
-        let (_path, token) = ensure_sense_token(root, "teams").unwrap();
+        let (_path, token) = ensure_sense_token(root, sense).unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(sense, token.trim(), Capabilities::default()),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
@@ -311,6 +319,11 @@ impl TeamsSense {
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
+    }
+
+    pub(crate) fn inbound(&self, params: &ouro_sense_sdk::InboundParams) {
+        self.client.send_inbound(params).unwrap();
+        assert!(self.host.wait_idle(Duration::from_secs(30)));
     }
 
     pub(crate) fn close(self, daemon: &Daemon) {

@@ -382,6 +382,7 @@ struct Turn {
     tell: Option<Sender<Told>>,
     /// A normal omission is grouped only after this job has finished judging it.
     left_out: Option<LeftOut>,
+    trust: Option<Trust>,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -447,6 +448,7 @@ impl Turn {
             opening: job.clone(),
             tell: None,
             left_out: None,
+            trust: None,
         }
     }
 
@@ -479,6 +481,12 @@ impl Turn {
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
+            && (!relay::chat_owned(&job.params)
+                || self.trust == Some(Handed::trust_of(&job.params)))
+            && (!relay::chat_owned(&self.opening.params)
+                || job.is_handed()
+                || self.opening.params.transport_meta[relay::RELAY_META]["person_trust"]
+                    == self.trust.map(|t| json!(t.as_str())).unwrap_or(Value::Null))
     }
 
     /// The mailbox, while guidance can still reach the turn.
@@ -492,7 +500,10 @@ impl Mailbox {
         // The person's words can change what the turn does next; a handed message only adds to
         // what it says, so it costs the turn no step.
         if let Some(words) = job.steer.as_ref().filter(|_| job.is_handed()) {
-            self.token.note(words.clone());
+            let lines = std::iter::once(words.clone()).chain(job.file_notes()).collect::<Vec<_>>();
+            let pictures = job.read().filter_map(|file| file.picture.as_ref());
+            let pictures = pictures.map(|(_, block)| block.clone()).collect();
+            self.token.note_with_media(lines.join("\n"), pictures);
         } else if let Some(words) = &job.steer {
             let words = (!words.is_empty()).then(|| words.clone());
             let lines: Vec<String> = words.into_iter().chain(job.file_notes()).collect();
@@ -1343,41 +1354,80 @@ impl Host {
         handed: &Handed<'_>,
         trust: Trust,
     ) -> Result<Relayed, String> {
-        self.check_unprompted(sense_id)?;
+        self.relay_with(sense_id, conversation_id, handed, trust, &Default::default())
+    }
+
+    /// Supplies a saved requester, thread, files and fact times for the same relay path.
+    pub fn relay_with(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        handed: &Handed<'_>,
+        trust: Trust,
+        context: &relay::RelayContext,
+    ) -> Result<Relayed, String> {
+        if matches!(sense_id, "voice" | "cli" | "ahp" | "mcp") {
+            return Ok(Relayed::NoRunningTurn);
+        }
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
-        let key = relay::turn_key(sense_id, &transport, handed.key);
         let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
         if self.was_handed(sense_id, handed.key).map_err(unread)? {
             return Ok(Relayed::AlreadyHanded);
         }
-        // Sent before a turn started here: the caller's send says so.
-        if store.get_side_effect(handed.key).map_err(unread)?.is_some()
-            || !lock(&self.inner.convs).contains_key(&ck)
-            || self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns
-        {
+        if store.get_side_effect(handed.key).map_err(unread)?.is_some() {
             return Ok(Relayed::NoRunningTurn);
         }
-        let (Some(binding), Some(person)) = (
-            self.inner.config.binding(sense_id),
-            self.chat_person(&transport, conversation_id),
-        ) else {
+        let thread = context.thread_id.as_deref();
+        let session = match thread {
+            Some(t) if !unified_threads(&transport) => format!("{ck}#{t}"),
+            _ => ck.clone(),
+        };
+        if handed.from == session || handed.from == side::session(&ck) {
             return Ok(Relayed::NoRunningTurn);
+        }
+        let binding = self.inner.config.binding(sense_id)
+            .ok_or("the destination sense is not configured")?;
+        let mut context = context.clone();
+        if context.origin.is_none() {
+            context.origin = self.relay_requester(handed.from)?;
+        }
+        let person = match context.requester.clone() {
+            Some(person) => person,
+            None => self.relay_requester(handed.from)?
+                .filter(|p| p.transport == transport && p.conversation_id == *conversation_id)
+                .or_else(|| self.chat_person(&transport, conversation_id)
+                    .filter(|p| !identity::is_group(&transport, &p.transport_meta)))
+                .ok_or("the handoff needs its requesting person's saved chat context; do not use the last group speaker")?,
         };
-        let vouched = || self.sense_vouches(sense_id, &person).unwrap_or(false);
-        let friends = self.inner.friends.as_ref();
-        let Ok(bound) = identity::bind_inbound(binding, friends, &person, vouched) else {
+        if person.transport != transport || person.conversation_id != *conversation_id {
+            return Err("the handoff requester belongs to another chat".into());
+        }
+        let bound = identity::bind_inbound(binding, self.inner.friends.as_ref(), &person, || false)
+            .map_err(|e| e.to_string())?;
+        if bound.effective == Trust::Stranger {
+            return Err("the handoff requester is not admitted to this chat".into());
+        }
+        let effective = trust.min(bound.effective);
+        context.thread_id = context.thread_id.or_else(|| person.thread_id.clone());
+        context.requester = Some(person.clone());
+        let actual_session = match context.thread_id.as_deref() {
+            Some(t) if !unified_threads(&transport) => format!("{ck}#{t}"),
+            _ => ck.clone(),
+        };
+        if handed.from == actual_session {
             return Ok(Relayed::NoRunningTurn);
-        };
-        // A running turn has the person's trust, so only a sender trusted as much speaks into it.
-        let mode = if trust < bound.effective {
-            steer::QUEUE_MODE
-        } else {
-            steer::STEER_MODE
-        };
-        let mut transport_meta = json!({relay::RELAY_META: handed.meta(trust), "mode": mode});
+        }
+        let mut transport_meta = json!({
+            relay::RELAY_META: {
+                "version": 2, "from": handed.from, "in_reply_to": handed.in_reply_to,
+                "trust": effective.as_str(), "person_trust": bound.effective.as_str(),
+                "source_trust": trust.as_str(), "context": context,
+            },
+            "mode": steer::STEER_MODE,
+        });
         for field in [
             "tenant_id",
             "tenantId",
@@ -1388,80 +1438,153 @@ impl Host {
             "admitted",
             "conversation_type",
             "member_id",
+            "chat_type",
+            "channel_type",
         ] {
             if let Some(v) = person.transport_meta.get(field) {
                 transport_meta[field] = v.clone();
             }
         }
+        if let Some(id) = handed.in_reply_to {
+            transport_meta["in_reply_to"] = json!(id);
+            transport_meta["message_id"] = json!(id);
+            transport_meta["reply_to"] = json!({"message_id":id});
+        }
         let params = InboundParams {
             idempotency_key: handed.journal_key(),
             transport: transport.clone(),
             conversation_id: conversation_id.to_string(),
-            thread_id: None,
+            thread_id: context.thread_id.clone(),
             sender_external_id: person.sender_external_id,
             sent_at: self.now(),
             content_blocks: vec![ContentBlock::Text {
-                text: handed.framed(),
+                text: relay::framed(handed, &context),
             }],
-            attachments: Vec::new(),
+            attachments: context.files.clone(),
             transport_meta,
         };
-        let payload = json!({
-            "sense_id": sense_id,
-            "key": key,
-            "params": params,
-            "bound_approval": Option::<InboundApprovalBinding>::None,
-        });
-        let job = Job {
-            sense_id: sense_id.to_string(),
-            key: key.clone(),
-            steer: self.steer_guidance(sense_id, &params),
-            waited: None,
-            saved: false,
-            told: false,
-            files: unread_files(&params),
-            burst: None,
-            at: Instant::now(),
-            params,
-            bound_approval: IngressApprovalContext::NoneOpen,
-            ask: None,
-            came_from: None,
-            side_turn: None,
-        };
-        // The turn can't end between this look and the hand-off: ending takes the same lock.
-        let mut convs = lock(&self.inner.convs);
-        let Some(conv) = convs
-            .get_mut(&ck)
-            .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
-            .filter(|_| handed.from != side::session(&ck))
-        else {
-            return Ok(Relayed::NoRunningTurn);
-        };
-        if !lock(&self.inner.active_keys).insert(key.clone()) {
-            return Ok(Relayed::AlreadyHanded);
-        }
-        let event = InboundEvent {
-            transport: &transport,
-            idempotency_key: &key,
-            payload: &payload,
-        };
-        let recorded = store.record_inbound(&event, self.now());
-        if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
-            lock(&self.inner.active_keys).remove(&key);
-            return recorded
-                .map(|_| Relayed::AlreadyHanded)
-                .map_err(|e| format!("could not journal the hand-off: {e}"));
-        }
-        self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let joined = conv.admit(job, &ck);
-        drop(convs);
-        self.emit_steered(&transport, joined);
+        let recorded = self.admit(sense_id, params, None)?;
         self.emit(
             "relay_handed",
             Level::Info,
-            &[("sense_id", json!(sense_id)), ("joined", json!(joined > 0))],
+            &[("sense_id", json!(sense_id)), ("fresh", json!(recorded.is_some()))],
         );
-        Ok(Relayed::Handed)
+        Ok(if recorded.is_some() { Relayed::Handed } else { Relayed::AlreadyHanded })
+    }
+
+    /// The person who started a session, from its own inbound journal, never another chat's last speaker.
+    pub fn relay_requester(&self, session: &str) -> Result<Option<InboundParams>, String> {
+        if let Some(person) = lock(&self.inner.convs).values()
+            .find(|c| c.turn.session_id == session)
+            .map(|c| c.turn.opening.params.clone()) {
+            return Ok(Some(person));
+        }
+
+        let sql = "SELECT payload FROM inbound_journal WHERE \
+            (transport || ':' || json_extract(payload, '$.params.conversation_id') = ?1 \
+             OR transport || ':' || json_extract(payload, '$.params.conversation_id') || '#' || \
+                json_extract(payload, '$.params.thread_id') = ?1) \
+            AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
+            ORDER BY seq DESC LIMIT 1";
+        let payload = self.inner.store.find_payload(sql, &[session])
+            .map_err(|e| format!("could not read the requesting session: {e}"))?;
+        let Some(payload) = payload else { return Ok(None); };
+        serde_json::from_value(payload["params"].clone()).map(Some)
+            .map_err(|e| format!("could not read the saved requester: {e}"))
+    }
+
+    /// Binds an explicitly named recipient even in a chat with no prior inbound message.
+    pub fn requester_in_chat(&self, sense: &str, chat: &str, who: &str) -> Result<InboundParams, String> {
+        if who.trim().is_empty() { return Err("for must name the requesting person".into()); }
+        let (transport, chat) = self.goes_to(sense, chat);
+        let sql = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
+            AND json_extract(payload, '$.params.conversation_id') = ?2 \
+            AND json_extract(payload, '$.params.sender_external_id') = ?3 \
+            AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
+            ORDER BY seq DESC LIMIT 1";
+        let payload = self.inner.store.find_payload(sql, &[&transport, &chat, who]).map_err(|e| e.to_string())?;
+        if let Some(payload) = payload {
+            return serde_json::from_value(payload["params"].clone()).map_err(|e| e.to_string());
+        }
+        let mut person = self.chat_person(&transport, &chat).unwrap_or_else(|| InboundParams {
+            idempotency_key: String::new(), transport, conversation_id: chat,
+            thread_id: None, sender_external_id: who.into(), sent_at: self.now(),
+            content_blocks: Vec::new(), attachments: Vec::new(), transport_meta: json!({}),
+        });
+        person.sender_external_id = who.into();
+        person.idempotency_key.clear();
+        person.thread_id = None;
+        person.content_blocks.clear();
+        person.attachments.clear();
+        let previous = std::mem::replace(&mut person.transport_meta, json!({}));
+        for field in ["tenant_id", "tenantId", "is_group", "participants", "chat_name", "conversation_type", "chat_type", "channel_type"] {
+            if let Some(value) = previous.get(field) {
+                person.transport_meta[field] = value.clone();
+            }
+        }
+        Ok(person)
+    }
+
+    /// Work receipts of handoffs this turn has actually read.
+    pub fn handed_ran(&self, session: &str) -> Result<Vec<String>, String> {
+        let mut convs = lock(&self.inner.convs);
+        let Some(turn) = convs.values_mut().find(|c| c.turn.session_id == session)
+            .map(|c| &mut c.turn) else { return Ok(Vec::new()); };
+        let opening = turn.opening.params.clone();
+        let read = std::iter::once(opening).chain(turn.read().map(|j| j.params.clone()));
+        let mut ran = Vec::new();
+        for p in read.filter(relay::chat_owned) {
+            for name in relay::context_of(&p)?.ran {
+                if !ran.contains(&name) { ran.push(name); }
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Explicitly returns only handoffs the current turn has read.
+    pub fn leave_handed(&self, turn_key: &str, left: &[relay::Left]) -> Result<(), String> {
+        let read = self.on_turn(turn_key, |turn| {
+            let from = turn.session_id.clone();
+            let opening = turn.opening.params.clone();
+            let read = std::iter::once(opening).chain(turn.read().map(|j| j.params.clone()))
+                .filter(relay::chat_owned).collect::<Vec<_>>();
+            (from, read)
+        }).ok_or("this turn is not running in a chat")?;
+        let mut returns = Vec::new();
+        for item in left {
+            if item.id.trim().is_empty() || item.why.trim().is_empty() {
+                return Err("each left handoff needs its id and a non-empty why".into());
+            }
+            let p = read.1.iter().find(|p| Handed::of(p).is_some_and(|h| h.key == item.id))
+                .ok_or("left names a handoff this turn has not read")?;
+            returns.push((item, p, relay::context_of(p)?));
+        }
+        for (item, p, context) in returns {
+            let handed = Handed::of(p).ok_or("the saved handoff is invalid")?;
+            if context.returned { continue; }
+            if handed.from.starts_with("scheduled:") {
+                self.inner.runner.handoff_left(handed.from, &item.id, &item.why)?;
+            } else if let Some(origin) = context.origin {
+                let sense = self.inner.config.senses.iter()
+                    .find(|s| s.ceiling_for(&origin.transport).is_some())
+                    .ok_or("the originating chat sense is no longer configured")?;
+                let key = format!("left:{}", item.id);
+                let text = format!("Handoff {} was not passed on: {}", item.id, item.why);
+                let returned = Handed {
+                    from: &read.0, text: &text, in_reply_to: None, key: &key,
+                };
+                let context = relay::RelayContext {
+                    requester: Some(origin.clone()), thread_id: origin.thread_id.clone(),
+                    returned: true, ..Default::default()
+                };
+                let result = self.relay_with(&sense.sense_id, &origin.conversation_id,
+                    &returned, Handed::trust_of(p), &context)?;
+                if result == Relayed::NoRunningTurn {
+                    return Err("a returned handoff unexpectedly targeted its own session".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
@@ -1513,7 +1636,7 @@ impl Host {
     /// in by then: after a restart it goes on from them, and isn't given those messages again.
     pub fn turn_saved(&self, turn_key: &str) {
         let read = self.on_turn(turn_key, |turn| {
-            let new = (turn.read()).filter(|job| !job.saved && !job.is_handed());
+            let new = (turn.read()).filter(|job| !job.saved && (!job.is_handed() || relay::chat_owned(&job.params)));
             let new = new.map(|job| {
                 job.saved = true;
                 job.key.clone()
@@ -1800,7 +1923,10 @@ impl Host {
     }
 
     fn read_file(&self, job: &Job, att: &AttachmentRef) -> FileRead {
-        let m = match media::validate(&self.inner.config.media, &job.params.transport, att) {
+        let source = if relay::chat_owned(&job.params) {
+            att.handle.split(':').nth(1).unwrap_or(&job.params.transport)
+        } else { &job.params.transport };
+        let m = match media::validate(&self.inner.config.media, source, att) {
             Ok(m) => m,
             Err(e) => {
                 let error = json!(e.to_string());
@@ -2722,6 +2848,10 @@ impl Host {
 
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
+        if relay::chat_owned(&job.params) && self.holds_replays(&job.sense_id) {
+            self.book_replay(job, 0);
+            return false;
+        }
         #[cfg(windows)]
         let (link, decided) = {
             let session = session_of(ck, &job.params);
@@ -2803,9 +2933,15 @@ impl Host {
             }
         };
         let friends = self.inner.friends.as_ref();
-        let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
+        let Ok(mut sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
+        if relay::chat_owned(p) {
+            sender.effective = sender.effective.min(Handed::trust_of(p));
+        }
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            conv.turn.trust = Some(sender.effective);
+        }
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() {
             // They may be a colleague, so a check that failed in passing is made again.
@@ -2942,7 +3078,23 @@ impl Host {
     fn run_job(&self, ctx: &mut Ctx<'_>, #[cfg(windows)] decided: Option<Decided>) -> bool {
         let p = &ctx.job.params;
         if let Some(handed) = Handed::of(p) {
-            return self.send_handed(ctx, &handed);
+            if !relay::chat_owned(p) {
+                return self.send_handed(ctx, &handed);
+            }
+            let ck = conv_key(&p.transport, &p.conversation_id);
+            let session = ctx.session_id.clone();
+            self.read_files(ctx.job);
+            let mut text = p.content_blocks.iter().filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n");
+            for note in ctx.job.file_notes() {
+                text.push('\n');
+                text.push_str(&note);
+            }
+            let media = ctx.job.read().filter_map(|f| f.picture.as_ref())
+                .map(|(staged, _)| staged.clone()).collect();
+            return self.run_model(ctx, &ck, &session, text, media);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
         if owed::is_owed_replay(&ctx.job.key) {
@@ -4824,6 +4976,7 @@ impl Host {
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
+                _ if relay::chat_owned(&job.params) => heard && !unconfirmed && !matches!(reply, TurnReply::Failed { .. }),
                 _ if job.is_handed() => false,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
@@ -5140,7 +5293,7 @@ impl Host {
             transport: p.transport.clone(),
             conversation_id: p.conversation_id.clone(),
             thread_id: p.thread_id.clone(),
-            in_reply_to: None,
+            in_reply_to: relay::chat_owned(p).then(|| Handed::of(p).and_then(|h| h.in_reply_to.map(str::to_owned))).flatten(),
             kind,
             stream_id,
             text: text.into(),
@@ -5817,6 +5970,67 @@ impl Host {
                 })
             })
             .collect()
+    }
+
+    /// Resolves a previously staged attachment's capability id, never an arbitrary file path.
+    pub fn prepare_attachment_id(&self, id: &str, session: &str, trust: Trust) -> Result<OutboundMedia, String> {
+                        let policy = &self.inner.config.media;
+                        let visible = if trust < Trust::Family {
+                            Some(self.inner.store.files_sent_in(session).map_err(|e| format!("could not read this turn's visible files: {e}"))?)
+                        } else { None };
+                        let paths = visible.as_ref().map(serde_json::to_string).transpose()
+                            .map_err(|e| format!("could not describe this turn's visible files: {e}"))?.unwrap_or_default();
+                        let file = if let Some(prefix) = id.strip_prefix("attachment:outbound:") {
+                            if prefix.len() != 16 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+                                return Err("the outbound attachment id is invalid".into());
+                            }
+                            let paths = std::fs::read_dir(media::outbound_dir(policy))
+                                .map_err(|e| format!("could not read staged attachments: {e}"))?
+                                .map(|e| e.map(|e| e.path()))
+                                .collect::<std::io::Result<Vec<_>>>()
+                                .map_err(|e| format!("could not read staged attachments: {e}"))?;
+                            let mut matches = paths.into_iter().filter(|p| p.file_stem()
+                                .and_then(|s| s.to_str()).is_some_and(|s| s.starts_with(prefix)));
+                            let path = matches.next().ok_or("that attachment id is not staged here")?;
+                            if matches.next().is_some() {
+                                return Err("the attachment id is ambiguous; use its original id".into());
+                            }
+                            OutboundFile { path: path.to_string_lossy().into_owned(), name: None, mime: None }
+                        } else {
+                            let sql = "SELECT i.payload FROM inbound_journal i, \
+                                json_each(i.payload, '$.params.attachments') a \
+                                WHERE json_extract(a.value, '$.handle') = ?1 \
+                                AND (?2 = '' OR json_extract(a.value, '$.path') IN (SELECT value FROM json_each(?2))) \
+                                ORDER BY i.seq DESC LIMIT 1";
+                            let payload = self.inner.store.find_payload(sql, &[id, &paths]).map_err(|e| e.to_string())?
+                                .ok_or(if visible.is_some() { "that attachment is not visible in this turn's chat" } else { "that attachment id is not in this journal" })?;
+                            let p: InboundParams = serde_json::from_value(payload["params"].clone())
+                                .map_err(|e| format!("could not read the attachment's journal: {e}"))?;
+                            let att = p.attachments.iter().find(|a| a.handle == id
+                                && visible.as_ref().is_none_or(|paths| a.path.as_ref().is_some_and(|path| paths.contains(&PathBuf::from(path)))))
+                                .ok_or("the saved attachment does not match its id")?;
+                            let staged = media::validate(policy, &p.transport, att).map_err(|e| e.to_string())?;
+                            OutboundFile {
+                                path: staged.original.to_string_lossy().into_owned(),
+                                name: att.name.clone(), mime: Some(att.mime.clone()),
+                            }
+                        };
+                        if let Some(visible) = visible {
+                            let actual = std::fs::canonicalize(&file.path).map_err(|e| format!("could not resolve the attachment: {e}"))?;
+                            let mut allowed = false;
+                            for path in visible {
+                                match path.canonicalize() {
+                                    Ok(path) if path == actual => { allowed = true; break; }
+                                    Ok(_) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => return Err(format!("could not resolve a file visible in this chat: {e}")),
+                                }
+                            }
+                            if !allowed {
+                                return Err("that attachment is not visible in this turn's chat".into());
+                            }
+                        }
+                        media::prepare_outbound(policy, &file).map_err(|e| e.to_string())
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
@@ -7073,7 +7287,7 @@ impl Host {
         // A message that joined a turn was answered by that turn's answer. A handed one is
         // settled on what the answer said.
         let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
-        let joined = joined.filter(|_| !job.is_handed());
+        let joined = joined.filter(|_| !job.is_handed() || relay::chat_owned(&job.params));
         let turn = joined.unwrap_or_else(|| job.key.clone());
         if self.answered(&job.key) || self.answered(&turn) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
