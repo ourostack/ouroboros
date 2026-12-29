@@ -154,6 +154,14 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
 }
 
+/// How much of the front of `history` earlier trims left out of requests.
+pub(crate) fn left_out(history: &[Message]) -> usize {
+    history
+        .iter()
+        .rposition(|m| m.left_out)
+        .map_or(0, |i| i + 1)
+}
+
 /// How much of `history` before `own` a trim may take out of the saved chat: what came before the
 /// first turn that may still go on. It needs its message, who wrote it and every step it took, or
 /// it would do them again.
@@ -170,7 +178,7 @@ pub(crate) fn before_waiting(
     let mut waiting = store.waiting(&names, now_ms)?;
     for (i, m) in older.iter().enumerate() {
         if m.id.as_ref().is_some_and(|id| waiting.contains(id))
-            && let Some(key) = turn_key(&older[opened(&older[..=i])])
+            && let Some(key) = older.get(opened(&older[..=i])).and_then(turn_key)
         {
             waiting.insert(key.to_owned());
         }

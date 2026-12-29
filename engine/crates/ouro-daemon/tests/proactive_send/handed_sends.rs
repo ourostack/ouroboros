@@ -1081,17 +1081,19 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
         turn(&world, "Anything new?", Trust::Family, &long);
         let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
         let trimmed = turn(&world, "And now?", Trust::Family, &later);
-        assert!(trimmed.trimmed_messages > 4);
+        assert!(trimmed.trimmed_messages > 0);
         let request = later.requests().pop().unwrap();
         assert!(!request.messages.iter().any(|m| m.text().contains(ASK)));
     };
     assert!(world.deliver_from(FAMILY_PHONE, "bridge", ASK));
     assert!(host.wait_idle(WAIT));
-    trim();
     // The approval, whose own first try then loses the provider.
     assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
     assert!(host.wait_idle(WAIT));
     trim();
+    // The chat is over its limit when the answer is tried again, too.
+    let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+    turn(&world, "And later?", Trust::Family, &long);
 
     let calls = |request: &ModelRequest, id: &str| {
         let calls = request.messages.iter().flat_map(|m| m.tool_uses());
@@ -1119,6 +1121,12 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
     let retried = &requests[before];
     assert!(retried.messages[0].text().contains(ASK));
     assert_eq!((calls(retried, "tell"), calls(retried, "book")), (1, 1));
+    let booked = |block: &ContentBlock| {
+        matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
+            if tool_use_id == "book" && content == "booked")
+    };
+    let mut blocks = retried.messages.iter().flat_map(|m| &m.content);
+    assert!(blocks.any(booked));
 }
 
 /// A turn takes two steps and loses its provider. Then the chat has grown to `tokens`, or a
@@ -1191,6 +1199,21 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
     assert_eq!(shown(&request, "tell"), usize::from(cut < 3));
     assert_eq!(shown(&request, "look"), usize::from(cut < 5));
 
+    // The cut stays where it is while the turn waits.
+    let still = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    let next = turn(&world, "And now?", Trust::Family, &still);
+    assert_eq!(next.trimmed_messages, 0);
+    let next = still.requests().pop().unwrap();
+    assert_eq!(next.messages[0].text(), request.messages[0].text());
+    assert!(
+        !next
+            .messages
+            .last()
+            .unwrap()
+            .text()
+            .contains("Older messages left")
+    );
+
     // The provider is back. A turn that doesn't see what it did does it again.
     let again = tell();
     *world.model.after_hold.lock().unwrap() =
@@ -1219,4 +1242,12 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
     });
     assert_eq!(pictures.count(), 1);
     assert_eq!((shown(retried, "tell"), shown(retried, "look")), (1, 1));
+    drop(requests);
+
+    // It is over, so the next turn takes what was left out from the saved chat.
+    let last = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    let next = turn(&world, "Thanks", Trust::Family, &last);
+    assert_eq!(next.trimmed_messages, 0);
+    let history = world.history(CHAT);
+    assert!(!history.iter().any(|(_, text)| text.contains(ASK)));
 }

@@ -797,10 +797,17 @@ impl ArcStore {
         })
     }
 
+    /// The turn that `key` goes on with, when it answers that turn's approval.
+    pub fn answered_turn(&self, key: &str) -> Result<Option<String>> {
+        let decided = self.side_effect_payload(&format!("decisions:turn:{key}"))?;
+        let decided = decided.filter(|d| d["kind"] == "approval");
+        Ok(decided.and_then(|d| d["origin"]["key"].as_str().map(str::to_owned)))
+    }
+
     /// Which of `names`, turn keys and the ids of steps, may still go on: a turn that isn't over,
-    /// one whose approval was answered and isn't over, and a step that waits for an approval. One
-    /// that was last tried, or whose approval ran out, over [`WAITS_MS`] ago doesn't count, since
-    /// nothing may ever try it again.
+    /// one whose approval was answered and isn't over, and a step whose approval can
+    /// still be given. One last tried over [`WAITS_MS`] ago doesn't count, since nothing may ever
+    /// try it again.
     pub fn waiting(
         &self,
         names: &[&str],
@@ -818,9 +825,10 @@ impl ArcStore {
                  WHERE json_extract(p.payload,'$.kind') = 'approval' \
                      AND name IN (SELECT name FROM names) \
                  UNION SELECT json_extract(body,'$.assistant_message_id') AS name FROM approvals \
-                 WHERE expires_at_ms >= ?2 AND name IN (SELECT name FROM names)",
+                 WHERE expires_at_ms > ?3 AND name IN (SELECT name FROM names)",
             )?;
-            let bind = params![serde_json::to_string(names)?, since];
+            let now = to_i64(now_ms, "now_ms")?;
+            let bind = params![serde_json::to_string(names)?, since, now];
             let rows = query.query_map(bind, |r| r.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
