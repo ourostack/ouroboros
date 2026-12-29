@@ -53,6 +53,7 @@ vi.mock("../../../heart/daemon/daemon-health", () => ({
     writeHealth = vi.fn()
   },
   createHealthNervesSink: vi.fn(() => () => {}),
+  markLastRunDown: vi.fn(),
   getDefaultHealthPath: vi.fn(() => "/tmp/mock-daemon-health.json"),
   startDaemonHealthHeartbeat: vi.fn(() => () => {}),
 }))

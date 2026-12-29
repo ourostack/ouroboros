@@ -14,7 +14,7 @@ const unreachable: ConfigCheckResult = { ok: false, error: "vault request to /id
 const rejected: ConfigCheckResult = {
   ok: false,
   error: "wrong master password",
-  issue: { summary: "slugger: vault rejected the credentials", actions: [{ actor: "human-required", command: "ouro vault unlock --agent slugger" }] } as never,
+  issue: { summary: "slugger: vault rejected the credentials", detail: "private path", actions: [{ actor: "human-required", command: "ouro vault unlock --agent slugger" }] } as never,
 }
 
 function harness(check: (agent: string) => Promise<ConfigCheckResult>) {
@@ -79,6 +79,7 @@ describe("daemon startup during a vault outage", () => {
     const failures = await prepareProviderRuntimeTolerantOfVaultOutage(["a", "b"], deps)
     expect(failures).toHaveLength(1)
     expect(failures[0]!.summary).toContain("rejected")
+    expect(createProviderReadinessPreparationFailure(failures).message).not.toContain("private path")
   })
 
   it("reports a generic failure when a rejection carries no repair issue", async () => {
