@@ -288,7 +288,8 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && ![NEEDS_FAMILY, BROWSER, BROWSER_META].contains(&change.as_str()) {
+    let tools = if version == 1 && ![NEEDS_FAMILY, BROWSER, BROWSER_META].contains(&change.as_str())
+    {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -1094,7 +1095,9 @@ fn restricted_browser_calls_need_family_before_dispatch_but_ordinary_calls_still
                 assert!(denied.is_error, "{}", denied.content);
                 assert_eq!(
                     denied.content,
-                    format!("`{restricted}` needs Family trust, and this turn has Own trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you.")
+                    format!(
+                        "`{restricted}` needs Family trust, and this turn has Own trust, so Ouro did not send it. Someone with Family trust can ask for it in their own chat with you."
+                    )
                 );
                 assert!(calls(dir.path()).is_empty());
             }
@@ -1108,7 +1111,8 @@ fn restricted_browser_calls_need_family_before_dispatch_but_ordinary_calls_still
 
             let allowed = call_as(Trust::Family, &mcp, &restricted, input.clone(), false);
             assert!(!allowed.is_error, "{}", allowed.content);
-            let mut expected = vec![r#"1 browser_run_code_unsafe {"label":"synthetic"}"#.to_string()];
+            let mut expected =
+                vec![r#"1 browser_run_code_unsafe {"label":"synthetic"}"#.to_string()];
             assert_eq!(calls(dir.path()), expected);
             for trust in [Trust::Own, Trust::Family] {
                 let allowed = call_as(trust, &mcp, &ordinary, json!({}), false);
@@ -1136,7 +1140,12 @@ fn a_reconnected_browser_keeps_the_same_family_boundary() {
     assert!(!call(&mcp, "mcp__browser__ping", json!({}), false).is_error);
     wait_until_exited(&mcp, "browser");
     let input = json!({"label": "synthetic"});
-    let denied = call(&mcp, "mcp__browser__browser_run_code_unsafe", input.clone(), true);
+    let denied = call(
+        &mcp,
+        "mcp__browser__browser_run_code_unsafe",
+        input.clone(),
+        true,
+    );
     assert!(denied.is_error, "{}", denied.content);
     assert!(denied.content.contains("needs Family trust"));
     assert_eq!(calls(dir.path()), ["1 ping {}"]);
@@ -1152,7 +1161,10 @@ fn a_reconnected_browser_keeps_the_same_family_boundary() {
     assert_eq!(starts(dir.path()), 2);
     assert_eq!(
         calls(dir.path()),
-        ["1 ping {}", r#"2 browser_run_code_unsafe {"label":"synthetic"}"#]
+        [
+            "1 ping {}",
+            r#"2 browser_run_code_unsafe {"label":"synthetic"}"#
+        ]
     );
     assert!(!call(&mcp, "mcp__browser__browser_navigate", json!({}), false).is_error);
     assert_eq!(
