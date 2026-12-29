@@ -69,7 +69,7 @@ Try a branch from its build directory. For a shared binary, [install a published
 ./engine/target/release/ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "what do I owe people this week?"
 ```
 
-Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offline with no API key, and `--json` to any command for machine-readable output. `ouro-v2 help --json` lists every command. Measured budgets, the full CLI and release packaging are in [`engine/README.md`](engine/README.md).
+Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offline with no API key; its turns are still kept in the agent's record, so time the engine with `ouro-v2 time-turns`, which makes a throwaway agent. Add `--json` to any command for machine-readable output. `ouro-v2 help --json` lists every command. Measured budgets, the full CLI and release packaging are in [`engine/README.md`](engine/README.md).
 
 ## What v2 is good at
 

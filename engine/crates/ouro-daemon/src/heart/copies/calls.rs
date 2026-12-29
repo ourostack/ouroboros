@@ -1900,16 +1900,16 @@ mod tests {
     }
 
     #[test]
-    fn aging_out_a_lost_reply_does_not_authorize_another_copy_to_send() {
+    fn a_lost_reply_does_not_authorize_another_copy_to_send_even_once_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let copy = copy(dir.path());
         let call = message();
         let derived = sent_key(&call.session, &call.id, &call.input).unwrap();
         begin(&copy, &derived);
         copy.store.quarantine_side_effect(&derived, 11).unwrap();
-        for expired in [false, true] {
-            if expired {
-                assert_eq!(copy.store.give_up_unknown(12, 13).unwrap(), 1);
+        for cleared in [false, true] {
+            if cleared {
+                copy.store.clear_side_effect(&derived, 13).unwrap();
             }
             assert!(copy.carries(true, "cli:test", &call.key, &call.input));
             assert!(matches!(
@@ -2060,13 +2060,17 @@ mod tests {
     }
 
     #[test]
-    fn a_send_given_up_here_may_start_again_here() {
+    fn only_a_send_that_never_happened_may_start_again_here() {
         let dir = tempfile::tempdir().unwrap();
         let copy = copy(dir.path());
         let call = message();
         begin(&copy, &call.key);
         copy.store.quarantine_side_effect(&call.key, 11).unwrap();
-        assert_eq!(copy.store.give_up_unknown(12, 13).unwrap(), 1);
+        assert!(matches!(
+            begin(&copy, &call.key),
+            SideEffectWithPayloadOutcome::Existing { .. }
+        ));
+        copy.store.clear_side_effect(&call.key, 13).unwrap();
         assert!(!copy.carries(true, "cli:test", &call.key, &call.input));
         assert!(matches!(
             begin(&copy, &call.key),

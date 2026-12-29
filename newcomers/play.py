@@ -36,7 +36,12 @@ def ask(messages):
     for wait in (20, 40, 60, 90, 0):
         try:
             key, api = bearer()
-            return post(f"{api}/chat/completions", {**HEAD, "authorization": f"Bearer {key}"}, {"model": MODEL, "messages": messages, "max_tokens": 500})["choices"][0]["message"]["content"]
+            got = post(f"{api}/chat/completions", {**HEAD, "authorization": f"Bearer {key}"}, {"model": MODEL, "messages": messages, "max_tokens": 500})
+            text = ((got.get("choices") or [{}])[0].get("message") or {}).get("content")
+            if text and text.strip(): return text
+            say("(player's model: an empty answer)")
+            if not wait: sys.exit("The trial's own model keeps answering with nothing, so the trial stops here. That is no fault of Ouroboros.")
+            time.sleep(wait)
         except urllib.error.HTTPError as e:
             say(f"(player's model: HTTP {e.code} {e.read()[:200]!r})")
             if e.code not in (429, 500, 502, 503, 529) or not wait: raise
@@ -81,15 +86,15 @@ ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent 
 {NAME} asks you things. Reply with exactly two lines:
 JUNIPER: <what you type to Juniper in your own chat, or - if nothing is needed>
 {NAME.upper()}: <what you say back to {NAME}, including anything Juniper told you that they need to know>"""
-rosas = [{"role": "system", "content": ROSA}]
+rosas, heard = [{"role": "system", "content": ROSA}], []
 def rosa(text):
-    rosas.append({"role": "user", "content": f"{NAME}: {text}"}); got = ask(rosas) or ""; rosas.append({"role": "assistant", "content": got})
+    rosas.append({"role": "user", "content": "".join(heard) + f"{NAME}: {text}"}); heard.clear(); got = ask(rosas) or ""; rosas.append({"role": "assistant", "content": got})
     line = lambda who: next((l.split(":", 1)[1].strip() for l in got.splitlines() if l.upper().startswith(who.upper() + ":")), "")
     say("   Rosa: " + got.replace("\n", "\n   "))
     if line("JUNIPER") not in ("", "-"):
         code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", "rosa", "--trust", "family", "--from", "Rosa", "--why", "Rosa is Juniper's own person, in her own chat.", "--message", line("JUNIPER"), t=900)
         say(f"   Juniper to Rosa (exit {code}): " + clean(out).replace("\n", "\n   "))
-        rosas.append({"role": "user", "content": f"Juniper answered you: {clean(out)}\n(Nothing to write now. Use it when {NAME} next asks.)"}); rosas.append({"role": "assistant", "content": "JUNIPER: -"})
+        heard.append(f"(Juniper answered what you typed: {clean(out)})\n\n")
     return line(NAME) or "Rosa nods."
 
 def juniper(text):
@@ -98,6 +103,19 @@ def juniper(text):
     if out.split("\n")[0].endswith("NO_REPLY"): out = "(Juniper read it and has nothing to add.)"
     return code, clean(out), round(time.time() - at)
 
+def looked():
+    for f in sorted((BUNDLES / "Juniper.ouro/state/sessions").glob("*.history.json")):
+        say(f"\n== what Juniper did in {f.name}")
+        found = []
+        def walk(x):
+            if isinstance(x, dict):
+                if "name" in x and "input" in x: found.append(f"  {x['name']} {json.dumps(x['input'])[:400]}")
+                elif "content" in x and any(k in x for k in ("tool_use_id", "call_id", "id")) and isinstance(x["content"], str): found.append("    -> " + x["content"][:900].replace("\n", " "))
+                else: [walk(v) for v in x.values()]
+            elif isinstance(x, list): [walk(v) for v in x]
+        try: walk(json.loads(f.read_text())); say("\n".join(found) or "  no tool calls")
+        except Exception as e: say("  couldn't be read:", type(e).__name__)
+import atexit; atexit.register(looked)
 # Walt's PC is played too. What the real programs answer there comes from the check of the published build on Windows.
 PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 v2-2.0.45. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
 def pc(text):

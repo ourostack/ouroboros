@@ -6,8 +6,9 @@
 use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{ManualClock, Trust};
+use ouro_sense_host::host::Said;
 use ouro_sense_host::relay::{Handed, Relayed};
-use ouro_sense_host::runner::{TurnReply, TurnRequest};
+use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ struct Chat {
     side: Arc<Mutex<Vec<String>>>,
     /// Where a side turn waits, when the test holds them.
     beside: Arc<Gate>,
+    runner: Arc<FnRunner>,
 }
 
 /// Only a sense whose people type is answered from the side.
@@ -60,7 +62,7 @@ impl Chat {
             TurnReply::Text(format!("side: {nth}"))
         });
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-        let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+        let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
         let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
         assert!(client.wait_connected(T));
         Self {
@@ -70,7 +72,14 @@ impl Chat {
             rec,
             side,
             beside,
+            runner,
         }
+    }
+
+    /// The words the host said arrived in the chat.
+    fn arrived(&self) -> Vec<String> {
+        let told = self.runner.arrived.lock().unwrap();
+        told.iter().map(|(_, said)| said.text.clone()).collect()
     }
 
     /// A chat whose own turns wait at `gate`, then say nothing.
@@ -131,7 +140,34 @@ fn a_side_strand_answers_after_30_seconds_of_silence() {
     assert!(chat.side(1).contains("what time's the van?"));
     // The first turn is still held.
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    let said = Said {
+        message_id: Some("ext-1".into()),
+        text: "side: 1".into(),
+        at_ms: Some(1),
+    };
+    let told = chat.runner.arrived.lock().unwrap().clone();
+    assert_eq!(told, [("c1".to_string(), said)]);
     chat.end(&gate);
+}
+
+/// The host's own words answer nothing the agent was asked.
+#[test]
+fn only_the_agents_words_are_told_as_arrived() {
+    let chat = Chat::new(typing(), false, |req, _| match req.text.contains("van") {
+        true => TurnReply::Text("At two.".into()),
+        false => TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: false,
+        },
+    });
+    for (key, text) in [("k1", "hello"), ("k2", "what time's the van?")] {
+        chat.nora(key, text);
+        assert!(chat.rig.host.wait_idle(T));
+    }
+    assert_eq!(chat.rec.texts(), [REFUSAL_REPLY, "At two."]);
+    assert_eq!(chat.arrived(), ["At two."]);
+    chat.end(&Gate::default());
 }
 
 #[test]
@@ -504,6 +540,35 @@ fn a_side_answer_the_busy_turn_overtook_is_dropped() {
     chat.beside.release();
     wait_for("the side turn's end", || ended(&chat.rig) == ["overtaken"]);
     assert_eq!(chat.rec.texts(), ["At two."]);
+    assert!(chat.arrived().is_empty(), "{:?}", chat.arrived());
+    chat.end(&gate);
+}
+
+/// A side turn answers messages the busy turn has read too, and none that came after it started.
+#[test]
+fn a_side_answer_is_told_with_every_message_it_answers_and_none_that_came_since() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    let write = |key: &str, text: &str| {
+        chat.send("alice-ext", key, text, json!({ "message_id": key }));
+    };
+    write("m1", "what time's the van?");
+    gate.wait_reached(1);
+    write("m2", "and who's driving?");
+    chat.pass(60);
+    let asked = chat.side(1);
+    assert!(asked.contains("who's driving"), "{asked}");
+    write("m3", "never mind the driver");
+    std::thread::sleep(Duration::from_millis(500));
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    let read = chat.runner.arrived_read.lock().unwrap().clone();
+    assert_eq!(read, [Some(vec!["m1".to_string(), "m2".to_string()])]);
+    chat.beside.release();
     chat.end(&gate);
 }
 
@@ -816,6 +881,7 @@ fn a_side_answer_that_may_have_arrived_is_not_called_unsaid() {
     wait_for("the side turn's end", || {
         ended(&chat.rig) == ["not delivered"]
     });
+    assert!(chat.arrived().is_empty(), "{:?}", chat.arrived());
     chat.end(&gate);
     let read = read.lock().unwrap().join("\n");
     assert!(!read.contains("without a word"), "{read}");
@@ -921,6 +987,45 @@ fn a_promise_the_busy_turn_never_gets_to_is_followed_up() {
     }
     let all = ["On it.", "side: 1", "side: 2", "side: 3", "side: 4"];
     assert_eq!(chat.rec.texts(), all);
+    chat.end(&gate);
+}
+
+/// Bob's message waits unread when a side turn answers hers, whether he wrote before her or after.
+/// What she is told settles only hers, the first time and when it follows up.
+#[test]
+fn a_side_answer_does_not_settle_what_someone_else_wrote() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    let write = |from: &str, key: &str, text: &str| {
+        chat.send(from, key, text, json!({ "message_id": key }));
+    };
+    write("alice-ext", "m1", "make the album");
+    gate.wait_reached(1);
+    write("bob-ext", "m2", "is the van here?");
+    chat.pass(1);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    // The host has seen that go out, so he isn't waiting for a word any more.
+    chat.pass(30);
+    assert!(chat.asked().is_empty());
+    write("alice-ext", "m3", "book a table for two");
+    chat.pass(10);
+    write("alice-ext", "m4", "for eight o'clock");
+    write("bob-ext", "m5", "never mind");
+    chat.pass(30);
+    let read = |nth: usize| {
+        wait_for("the side turn's end", || ended(&chat.rig).len() == nth);
+        chat.runner.arrived_read.lock().unwrap()[nth - 1].clone()
+    };
+    let hers = Some(vec!["m3".to_string(), "m4".to_string()]);
+    assert!(chat.side(1).contains("book a table for two"));
+    assert_eq!(read(1), hers);
+    chat.pass(31);
+    assert!(wrote(&chat.side(2)).contains("never mind"));
+    assert_eq!(read(2), Some(vec!["m5".to_string()]));
+    chat.pass(601);
+    assert!(wrote(&chat.side(3)).contains("book a table for two"));
+    assert_eq!(read(3), hers);
     chat.end(&gate);
 }
 

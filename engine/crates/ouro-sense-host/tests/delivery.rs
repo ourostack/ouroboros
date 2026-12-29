@@ -770,6 +770,69 @@ fn imessage(c: &mut ouro_sense_host::config::HostConfig) {
     );
 }
 
+/// A phone that says nothing when a message goes, and finds it once `found` is set.
+#[derive(Default)]
+struct FoundLater {
+    found: AtomicBool,
+}
+
+impl SenseHandler for FoundLater {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::UNCONFIRMED, "no answer"))
+    }
+
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if !self.found.load(Ordering::SeqCst) {
+            return Err(RpcError::new(code::UNCONFIRMED, "still no answer"));
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "late-1".into(),
+            delivered_at: 1,
+            other_message_ids: Vec::new(),
+        })
+    }
+}
+
+/// A look at the chat can find a side turn's answer long after it went. It answers what that
+/// turn had read, and not what the person has written since (ouroboros#4314).
+#[test]
+fn an_answer_found_by_a_later_look_is_told_with_what_it_had_read() {
+    let own = "side:imessage:imessage:q1";
+    // One that follows up adds when it began.
+    let again = "side:imessage:imessage:q1@1800000000000";
+    for (key, wrote_again) in [(own, false), (own, true), (again, true)] {
+        let runner = FnRunner::new(|_, _| TurnReply::Silent);
+        let rig = rig_with(runner.clone(), imessage);
+        let phone = Arc::new(FoundLater::default());
+        let client = connect_as(&rig, "imessage", phone.clone());
+        let write = |key: &str, id: &str, text: &str| {
+            let mut said = inbound("imessage", "room", "dana-ext", key, text);
+            said.transport_meta = serde_json::json!({ "message_id": id });
+            client.send_inbound(&said).unwrap();
+            assert!(rig.host.wait_idle(T));
+        };
+        write("q1", "m1", "When?");
+        let sent = rig.host.send_proactive("imessage", "room", ANSWER, key);
+        assert!(sent.unwrap_err().contains("unconfirmed"));
+        if wrote_again {
+            write("q2", "m2", "And where?");
+        }
+        let told = || runner.arrived.lock().unwrap().clone();
+        assert!(told().is_empty(), "{:?}", told());
+
+        phone.found.store(true, Ordering::SeqCst);
+        rig.host.check_imessage_sends("imessage:room").unwrap();
+        let told = told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].1.text, ANSWER);
+        assert_eq!(told[0].1.message_id.as_deref(), Some("late-1"));
+        let read = runner.arrived_read.lock().unwrap().clone();
+        assert_eq!(read, [wrote_again.then(|| vec!["m1".to_string()])]);
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
 fn imessage_rig() -> (Rig, Arc<ouro_core::ManualClock>) {
     let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
     let rig = rig_on(

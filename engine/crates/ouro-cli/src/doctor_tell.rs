@@ -296,10 +296,14 @@ pub(crate) fn tell(
         .collect();
     for (k, m, l) in news(results, &BTreeMap::new()).0 {
         let Some(date) = l.ends_ms else { continue };
-        let was = ends.get(&k).filter(|(told, _)| *told == date);
+        let was = ends
+            .get(&k)
+            .filter(|(told, _)| peers::same_end(*told, date));
         if let Some((_, None)) = was {
             continue;
         }
+        // The date it was told with, so that small steps don't add up unseen.
+        let date = was.map_or(date, |(told, _)| *told);
         let held = was.is_some_and(|(_, quiet)| quiet.as_deref() == Some(peers::HELD));
         // The copy before this one in line has had its turn to be told.
         let waited = held
@@ -917,6 +921,8 @@ mod tests {
         assert_eq!(new_red(ends), 1);
         age(&runs, 2 * peers::SAY_AGAIN.as_millis() as u64);
         assert_eq!(new_red(ends), 0);
+        // Worked out afresh at each look.
+        assert_eq!(new_red(ends + 900), 0);
         // Its replacement ends too.
         assert_eq!(new_red(ends + day), 1);
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
@@ -1219,6 +1225,25 @@ mod tests {
         // One that can't say holds back only itself.
         let said = json!({"odd": {"error": "timed out"}, "web": {"authenticated": true}});
         assert_eq!(cleared("connected", said), [key("web").0]);
+    }
+
+    #[test]
+    fn a_tool_servers_end_date_clears_only_when_the_server_answers_without_it() {
+        let key = "slugger mcp: sign_in_ends web".to_string();
+        let told = BTreeMap::from([(key.clone(), String::from("ends soon"))]);
+        let cleared = |status: &str, sign_ins: Value| {
+            let servers = json!([{"name": "web", "status": status}]);
+            let mut data = json!({"lanes": {}, "mcp": {"servers": servers, "sign_ins": sign_ins}});
+            crate::doctor_report::add_sign_in_ends(&mut data, vec![], vec![], "slugger", 0);
+            let lines = crate::doctor_report::lines(&data);
+            news(&[(member("slugger"), lines)], &told).1
+        };
+        assert!(cleared("pending", json!({})).is_empty());
+        assert!(cleared("connected", Value::Null).is_empty());
+        assert!(cleared("connected", json!({"web": {"error": "timed out"}})).is_empty());
+        assert!(cleared("connected", json!({"web": {"authenticated": false}})).is_empty());
+        let renewed = json!({"web": {"authenticated": true, "ends_at": null}});
+        assert_eq!(cleared("connected", renewed), [key]);
     }
 
     #[test]

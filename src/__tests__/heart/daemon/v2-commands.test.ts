@@ -125,6 +125,12 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command.mock.calls.map(([, args]) => args)).toEqual([["sessions", "--bundle", "/x/a.ouro"], ["sessions", "--bundle=/x/a.ouro"]])
   })
 
+  it("times the engine without asking for an agent", async () => {
+    const { deps, run } = cli(home({ a: "v2", b: "v2" }))
+    await run("time-turns", "--count", "5")
+    expect(deps.runV2Command.mock.calls).toEqual([["time-turns", ["time-turns", "--count", "5"]]])
+  })
+
   it("sets up this Mac's messages without asking for an agent", async () => {
     const { deps, run } = cli(home({ a: "v2", b: "v2" }))
     await run("connect-messages", "--json")
@@ -416,7 +422,7 @@ describe("commands ouro-v2 does", () => {
       expect(start, `ouro-v2 has no ${name}`).toBeGreaterThan(-1)
       const entry = table.slice(start, table.indexOf("\n    },\n", start))
       if (name !== "approvals") expect(entry, name).toContain(`read_only: ${readOnly === true}`)
-      if (v2 === "machine") expect(entry, name).toContain("flags: &[],")
+      if (v2 === "machine") expect(entry, name).not.toMatch(/\bBUNDLE\b|\bAGENT\b/)
       else expect(entry, name).toMatch(/flags: &\[\s*BUNDLE/)
       if (name === "approvals") continue
       const flags = entry.slice(entry.indexOf("flags: &["), entry.indexOf("refusals:"))

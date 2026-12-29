@@ -260,6 +260,9 @@ describe("ouro msg for an ouro-v2 agent", () => {
     v2Agent(bundlesRoot)
     const say = async (printed: string) => (await msg(bundlesRoot, turn(printed), "--to", "slugger", "hi")).result
     expect(await say("completed: one\ntwo: three\n")).toBe("one\ntwo: three")
+    // ouro-v2 says beside the reply that the turn is kept.
+    const beside = { ...turn("completed: one\n"), stderr: "This turn is kept in slugger's record.\n" }
+    expect((await msg(bundlesRoot, beside, "--to", "slugger", "hi")).result).toBe("one")
     expect(await say("completed: \n")).toBe("slugger finished and had nothing to say.")
     expect(await say("loop_broken: same call five times\n")).toBe("slugger's turn ended early (loop_broken).\nsame call five times")
     expect(await say("timed_out: \n")).toBe("slugger's turn ended early (timed_out).")

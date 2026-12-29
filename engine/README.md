@@ -82,17 +82,19 @@ cargo build --release --locked --bin ouro-v2
 
 ### Install a release
 
-On a computer without Rust, unpack a release into `~/.local/bin`. This gets the newest one for a Mac with Apple silicon. On another computer, set `TARGET` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
+On a computer without Rust, download one release and let it install the newest into `~/.local/bin`. This is for a Mac with Apple silicon. On another computer, set `TARGET` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```bash
 TARGET=aarch64-apple-darwin
-URL=$(curl -fsSL "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100" |
-  grep -o "https://[^\"]*/ouro-v2-v2-[^\"]*-$TARGET.tar.gz" | head -n 1)
-mkdir -p "$HOME/.local/bin"
-curl -fsSL "${URL:?GitHub did not list the releases. Try again in an hour}" |
-  tar -xz --strip-components=1 -C "$HOME/.local/bin"
-"$HOME/.local/bin/ouro-v2" --version
+TAG=v2-2.0.33
+DIR=$(mktemp -d) &&
+  curl -fsSL -o "$DIR/release.tar.gz" "https://github.com/ourostack/ouroboros/releases/download/$TAG/ouro-v2-$TAG-$TARGET.tar.gz" &&
+  tar -xz --strip-components=1 -C "$DIR" -f "$DIR/release.tar.gz" &&
+  "$DIR/ouro-v2" update --install-dir "$HOME/.local/bin" &&
+  rm -rf "$DIR"
 ```
+
+`TAG` is only the copy that does the installing, so it doesn't need to be the newest.
 
 If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
 
@@ -204,16 +206,19 @@ With no `--bundle` or `--agent`, a command is about the agent whose folder you'r
 
 For one message use `ouro msg --to <agent> --why "<who asked and what they said>" "<message>"`. Scripts using `run-turn` can pass `--why` too. Both accept `--from <name>` as a label. The receiving turn quotes these values as unverified text. They do not bind a friend or change access. The trust line distinguishes the default, an explicit `--trust`, a known sender and an unknown source, such as a message saved by an older engine.
 
+When no daemon runs, `run-turn` runs the turn itself and says so on stderr. With `--json`, `data.mode` says who ran it: `daemon` or `local`, as `chat` does.
+
 ```bash
 ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --export --json
 ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic --check --json
-ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json   # for a test's throwaway agent, see tools/lived-in/README.md
 ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 sessions --agent <agent> --json
 ouro-v2 sessions --agent <agent> --show <session-id>
-ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --synthetic --message "status check" --json
+ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "status check" --json   # one real turn on the live model, kept in the agent's record
+ouro-v2 time-turns --count 100 --json   # time the engine on a throwaway agent; no real agent, no paid model
 ouro-v2 restart --agent <agent> --json   # restart the daemon and its senses
 ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
 ouro-v2 flight XY123 2027-03-04 --agent <agent>   # where a flight stands, and the call that watches it
@@ -221,6 +226,8 @@ ouro-v2 models --agent <agent> --json   # models the agent's credential can use,
 ouro-v2 models --agent <agent> --test --json   # ask each model the lanes have, live, and say how to fix one that doesn't answer
 ouro-v2 models --agent <agent> --use <model> --json   # test a model on each lane it moves, then switch; nothing changes if the test fails
 ```
+
+To time the engine, idle or while the machine is busy, use `ouro-v2 time-turns`. It times the build you run it from, so to time a change run your branch's `target/release/ouro-v2`. It sends `--count` messages, one after another, to an agent it makes and deletes, with the offline model, so what it shows is the engine's own part of a reply. A run that is interrupted leaves its folder, `ouro-time-turns-…`, among the machine's temporary files. `run-turn` uses the agent's live model and keeps every turn in its record. With `--synthetic` the model is offline, and the turn is kept all the same.
 
 After restoring `state/ouro.db`, you can list and read conversations without starting the daemon or recreating `state/sessions`. The list uses the database history where one exists and includes histories saved only on disk. It orders stored conversations by their latest journal entry and disk-only conversations by file time. Conversations with no known time come last, in session ID order. Counts and previews exclude refused turns. If a history needs the journal to check for refusals and the journal is unavailable, the command reports an error rather than showing unchecked messages.
 
@@ -252,7 +259,7 @@ Keep answered A2A messages' `transport_meta` whole. The [peer board](crates/ouro
 
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
-For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
+For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-daemon-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
 
 Run `up` again after an interruption. It finishes setup without replacing a running daemon. `ouro-v2 down` stops the service until the next `up` or automatic start. Flags that ask for a different setup, such as `--addr`, `--lane` or `--credential-stdin`, don't install a daemon service. Synthetic agents get no jobs.
 

@@ -555,7 +555,7 @@ pub struct SendCounters {
     pub stuck: u64,
     /// When the oldest unresolved send was attempted.
     pub oldest_attempted_ms: Option<u64>,
-    /// Sends recovery parked as `unknown`: nobody can tell whether they arrived.
+    /// Sends that became `unknown` within the recent-failure window: nobody can tell whether they arrived.
     pub unconfirmed: u64,
 }
 
@@ -766,7 +766,15 @@ fn read_counters(
 
     if has("side_effect_journal") {
         let cutoff = now_ms.saturating_sub(thresholds.stuck_send_after_ms);
-        if let Some(row) = run_query(db, &send_counts_sql(cutoff))?.first() {
+        if let Some(row) = run_query(
+            db,
+            &send_counts_sql(
+                cutoff,
+                now_ms.saturating_sub(thresholds.recent_failure_window_ms),
+            ),
+        )?
+        .first()
+        {
             out.sends = SendCounters {
                 unresolved: count(row, "unresolved"),
                 stuck: count(row, "stuck"),
@@ -974,8 +982,8 @@ fn shown_elsewhere_sql(since_ms: u64, now_ms: u64, late_after_ms: u64) -> String
     )
 }
 
-/// Counts of outbound sends with no receipt: `attempted` ones, and `unknown` ones recovery parked.
-fn send_counts_sql(stuck_cutoff_ms: u64) -> String {
+/// Counts of outbound sends with no receipt: `attempted` ones, and those `unknown` since `day_ago`.
+fn send_counts_sql(stuck_cutoff_ms: u64, day_ago: u64) -> String {
     format!(
         "SELECT \
            COALESCE(SUM(CASE WHEN status = 'attempted' AND receipt IS NULL THEN 1 ELSE 0 END), 0) \
@@ -984,7 +992,7 @@ fn send_counts_sql(stuck_cutoff_ms: u64) -> String {
              AND attempted_at_ms <= {stuck_cutoff_ms} THEN 1 ELSE 0 END), 0) AS stuck, \
            MIN(CASE WHEN status = 'attempted' AND receipt IS NULL THEN attempted_at_ms END) \
              AS oldest_ms, \
-           COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0) AS unconfirmed \
+           COALESCE(SUM(CASE WHEN status = 'unknown' AND resolved_at_ms >= {day_ago} THEN 1 ELSE 0 END), 0) AS unconfirmed \
          FROM side_effect_journal WHERE status IN ('attempted', 'unknown')"
     )
 }
@@ -2144,8 +2152,10 @@ mod tests {
             .unwrap();
         arc.complete_turn("imessage:imessage:done").unwrap();
 
-        // Sends: one parked unconfirmed by recovery, then a stuck one, a fresh one, and one
+        // Sends: one left unconfirmed days ago, one parked by recovery just now, then a stuck one, a fresh one, and one
         // that got its receipt.
+        send(&arc, "out:old:1", false, NOW - 3000 * MIN);
+        arc.recover_side_effects(NOW - 2999 * MIN).unwrap();
         send(&arc, "out:parked:1", false, NOW - 30 * MIN);
         arc.recover_side_effects(NOW - 25 * MIN).unwrap();
         send(&arc, "out:stuck:1", true, NOW - 10 * MIN);

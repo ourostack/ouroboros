@@ -442,6 +442,13 @@ fn unwired(source: &str) -> (u16, Value) {
     (404, json!({"ok": false, "error": error}))
 }
 
+fn sources(repositories: Value) -> (u16, Value) {
+    (
+        200,
+        json!({"agent": "watcher", "github": {"configured": true, "repositories": repositories}}),
+    )
+}
+
 #[test]
 fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,6 +462,7 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     });
     let (url, seen) = relay_server(vec![
         wired("github"),
+        sources(json!(["Example/Project"])),
         (200, json!({"events": [closed], "cursor": 1})),
     ]);
     let w = world(Some(
@@ -464,7 +472,7 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     let reply = watch(&w, "^github example/project#42 pull_request closed");
     assert!(reply.get("warning").is_none(), "{reply}");
     assert!(
-        reply["note"]
+        !reply["note"]
             .as_str()
             .unwrap()
             .contains("doesn't say which repositories"),
@@ -484,10 +492,13 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
         1
     );
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    // The check carries neither a signature nor the pull token.
+    assert_eq!(requests.len(), 3);
     assert_eq!(requests[0], "POST /v1/hooks/watcher/github HTTP/1.1 | ");
-    assert!(requests[1].starts_with("GET /v1/events/watcher?after=0&wait=0 "));
+    assert_eq!(
+        requests[1],
+        "GET /v1/agents/watcher/sources HTTP/1.1 | Authorization: Bearer test"
+    );
+    assert!(requests[2].starts_with("GET /v1/events/watcher?after=0&wait=0 "));
     assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
     assert_eq!(
         w.record(id).wake.unwrap().lines,
@@ -501,6 +512,134 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     .tick();
     assert_eq!(ran.tasks_ran, [id]);
     assert_eq!(w.status(id), "completed");
+}
+
+#[test]
+fn an_unlisted_repository_warns_but_a_local_event_can_still_wake_the_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    let (url, _) = relay_server(vec![
+        wired("github"),
+        sources(json!(["another/project", "example/project-tools"])),
+        wired("github"),
+        sources(json!([])),
+        wired("github"),
+        sources(json!([])),
+        wired("github"),
+        sources(json!([])),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    pulled(&w);
+    for (pattern, line) in [
+        (
+            r"(?i)^github example/project#(7|8) issue_comment",
+            "github example/project#7 issue_comment edited",
+        ),
+        (
+            r"github example/project@main push",
+            "github example/project@main push",
+        ),
+        (
+            r"^github\s+example/project#42\s+pull_request closed",
+            "github example/project#42 pull_request closed",
+        ),
+        (
+            r"^github(\s+)example/project#43",
+            "github example/project#43 issues opened",
+        ),
+    ] {
+        let reply = watch(&w, pattern);
+        let warning = reply["warning"].as_str().unwrap();
+        for part in [
+            "example/project",
+            "won't fire",
+            "relayed",
+            "`shell`",
+            "wake_on: line",
+        ] {
+            assert!(warning.contains(part), "{reply}");
+        }
+        assert!(!reply.to_string().contains("doesn't say which repositories"));
+        let id = reply["watch_id"].as_str().unwrap();
+        assert_eq!(w.status(id), TASK_WATCHING);
+        w.hear(&[line]);
+        assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    }
+}
+
+#[test]
+fn an_unknown_repository_list_keeps_the_note_without_claiming_delivery_will_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    for answer in [
+        sources(Value::Null),
+        (404, json!({"error": "not found"})),
+        (401, json!({"error": "private diagnostic"})),
+        (500, json!({"error": "private diagnostic"})),
+        (
+            200,
+            json!({"agent": "another", "github": {"configured": true, "repositories": []}}),
+        ),
+        sources(json!(["not a repository"])),
+        sources(json!([false])),
+    ] {
+        let (url, seen) = relay_server(vec![wired("github"), answer]);
+        let w = world(Some(
+            json!({"enabled": true, "relay": url, "tokenFile": token}),
+        ));
+        pulled(&w);
+        let reply = watch(&w, r"^github example/project\s+ping$");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!(
+            reply["note"]
+                .as_str()
+                .unwrap()
+                .contains("doesn't say which repositories"),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("private diagnostic"));
+    }
+}
+
+#[test]
+fn a_pattern_covering_multiple_repositories_does_not_ask_for_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    let patterns = [
+        "^github example/project#7|^github example/other#8",
+        "^github example/project.*#7",
+        "^github example/project",
+        r"^github example/project\s*.*",
+        r"^github(\s+)example/project#7|^github(\s+)example/other#7",
+    ];
+    let (url, seen) = relay_server(vec![wired("github"); patterns.len()]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    pulled(&w);
+    for pattern in patterns {
+        let reply = watch(&w, pattern);
+        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!(
+            reply["note"]
+                .as_str()
+                .unwrap()
+                .contains("doesn't say which repositories"),
+            "{reply}"
+        );
+    }
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.starts_with("POST /v1/hooks/"))
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The one turn runner every sense shares. The pipeline hands it a normalized request; it
 //! never learns which transport the words came from beyond the bound sender.
 
-use crate::host::Host;
+use crate::host::{Host, Said};
 use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
 use crate::relay::Handed;
@@ -366,6 +366,19 @@ pub trait TurnRunner: Send + Sync {
 
     /// `sense` is about to be handed a message to send; what goes with it can be readied here.
     fn sending(&self, _sense: &str) {}
+
+    /// `said`, the words a turn ended with, reached the chat at `to`. Called once a receipt says
+    /// so, which can be after a restart, and never for words that were dropped or never confirmed.
+    /// When the chat has had messages since that the turn hadn't read, `read` has the ids of those
+    /// it had.
+    fn arrived(
+        &self,
+        _to: &ReplyTo,
+        _group: Option<&GroupChat>,
+        _said: &Said,
+        _read: Option<&[String]>,
+    ) {
+    }
 
     /// Sends a message another session handed to a chat whose turn ended without saying it. A
     /// runner that keeps histories records it there too.

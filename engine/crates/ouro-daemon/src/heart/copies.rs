@@ -25,6 +25,7 @@
 use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
+use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until};
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
@@ -1519,6 +1520,9 @@ impl Copies {
                     now.machine_id = machine_id;
                     if known.body.status != "running" && now != known.body {
                         let (id, gen_) = (&known.id, known.generation);
+                        if now.status == "cancelled" && known.body.status != "cancelled" {
+                            asks::note_cancel(&self.store, id, &self.place.machine)?;
+                        }
                         let body = serde_json::to_value(&now)?;
                         self.store
                             .cas_update(KIND_SCHEDULED_TASKS, id, gen_, &body)?;
@@ -2036,7 +2040,10 @@ pub fn end_left_to_another(
         .iter()
         .filter_map(|copy| copy["ends_told"].as_array())
         .flatten()
-        .filter(|end| end["key"] == key && end["ends_ms"] == ends_ms)
+        .filter(|end| {
+            let same = |at| peers::same_end(at, ends_ms);
+            end["key"] == key && end["ends_ms"].as_u64().is_some_and(same)
+        })
         .map(|end| end["cut_off"] != true)
         .peekable();
     if (left && told.peek().is_none()) || told.any(|asked| asked) {

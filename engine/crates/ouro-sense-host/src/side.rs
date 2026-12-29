@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
+use ouro_arc::SIDE_TURN_PREFIX as SIDE;
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -68,6 +69,23 @@ const BACK: &str = "back:";
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
+}
+
+/// The key a side turn that starts from message `key` sends under. One that follows up, `again_at`
+/// a time, sends a message of its own.
+fn side_key(key: &str, again_at: Option<u64>) -> String {
+    match again_at {
+        Some(at) => format!("{SIDE}{key}@{at}"),
+        None => format!("{SIDE}{key}"),
+    }
+}
+
+/// The key of the message that the side turn sending as `key` starts from.
+pub(super) fn answered_beside(key: &str) -> Option<&str> {
+    let first = key.strip_prefix(SIDE)?;
+    let digits = |at: &str| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit());
+    let again = first.rsplit_once('@').filter(|(_, at)| digits(at));
+    Some(again.map_or(first, |(first, _)| first))
 }
 
 /// The session a chat's side turns run in.
@@ -282,7 +300,7 @@ impl Conv {
         for job in &jobs[taken..] {
             (self.unheard).follow(job.clone(), ANSWER_AFTER_MS, now_ms);
         }
-        let mut key = format!("side:{}", first.key);
+        let key = side_key(&first.key, again.then_some(now_ms));
         let (mut sides, stop) = (Vec::new(), CancelToken::new());
         if again {
             self.unheard.following = Some((first.key.clone(), stop.clone()));
@@ -298,7 +316,6 @@ impl Conv {
                     }
                 }
             }
-            key += &format!("@{now_ms}");
         }
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
@@ -518,17 +535,30 @@ impl Host {
             key: &errand.key,
         };
         let runner = &self.inner.runner;
-        match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
-            Ok(()) => "said",
-            // It arrived, and only its record failed.
-            Err(_) if self.side_words(&errand.key).is_some_and(|(at, _)| at) => "said",
-            Err(_) => "not delivered",
+        let sent = runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed);
+        let kept = self.inner.store.get_side_effect(&errand.key);
+        let receipt = kept.ok().flatten().and_then(|kept| kept.receipt);
+        // With a receipt it arrived, and only its record failed.
+        if sent.is_err() && receipt.is_none() {
+            return "not delivered";
         }
+        if let Some(to) = &request.reply_to {
+            let receipt = receipt.unwrap_or_default();
+            let read = self.read_by(&errand.key, &first.key);
+            self.told_arrived(to, request.group.as_ref(), &text, &receipt, read.as_deref());
+        }
+        "said"
     }
 
-    /// Journals what `errand` took, to come in again once its side turn ends. Active until then,
-    /// so a sense that reconnects leaves it alone.
+    /// Journals what `errand` answers, and what it took to come in again once its side turn ends.
+    /// The latter is active until then, so a sense that reconnects leaves it alone.
     fn keep_back(&self, errand: &Errand) {
+        for job in &errand.jobs {
+            let kept = (self.inner.store).answer_beside(&errand.key, &job.key, self.now());
+            if let Err(e) = kept {
+                self.alert("side_turn_unrecorded", &job.key, &e.to_string());
+            }
+        }
         for job in &errand.jobs[..errand.taken] {
             let key = back_key(&job.key);
             let payload = json!({
@@ -536,6 +566,7 @@ impl Host {
                 "key": key,
                 "params": job.params,
                 "bound_approval": Option::<InboundApprovalBinding>::None,
+                "ask": job.ask,
                 "side_turn": errand.key,
             });
             let event = InboundEvent {
@@ -557,7 +588,12 @@ impl Host {
         let turn = ReplayTurn {
             inbound_key: key.clone(),
             transport: job.params.transport.clone(),
-            payload: json!({"params": job.params, "bound_approval": null, "side_turn": side_turn}),
+            payload: json!({
+                "params": job.params,
+                "bound_approval": null,
+                "ask": job.ask,
+                "side_turn": side_turn,
+            }),
             attempts: 0,
             last_started_ms: None,
             last_error: None,

@@ -1,0 +1,1 @@
+`ouro-v2 doctor`'s `memory` line on macOS now counts pages swapped out each second, so a Mac that is swapping hard no longer reads as "0 pages written out a second", and at "warning" the line then says to start no builds. In `--json` the field is `data.memory.swapouts_per_sec`, in place of `pageouts_per_sec`.

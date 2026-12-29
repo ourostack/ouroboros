@@ -46,11 +46,17 @@ A cancelled merge queue run is handled separately, because the queue rebuilds an
 
 Recovery executes only trusted default-branch code, never the triggering PR's code or artifacts. Its dependency-free regression tests run with `node --test .github/scripts/recover-cancelled-checks.node-test.cjs`; the workflow enforces complete coverage for the recovery module. The `node-test` filename keeps Vitest from discovering a suite that belongs to a different runner.
 
+## The npm Audit
+
+Release preflight audits the root packages and fails a pull request only for a moderate or higher advisory it adds. An advisory is already on the base branch when the base's lockfile installs a version it covers and the pull request adds no further one. Preflight names those and passes, because a new advisory is `main`'s to fix and every open pull request would otherwise fail at once. When npm's audit service is down, preflight says the dependencies were not checked and doesn't fail.
+
+Once an hour, the [npm advisories](https://github.com/ourostack/.github/blob/main/tools/npm-advisories/npm-advisories.mjs) job in ourostack/.github audits `main` and opens the pull request that fixes what it finds, raising the entry in `package.json`'s `overrides` where one holds the version. It lists an advisory no release fixes in an issue here.
+
 ## Dated npm Audit Exceptions
 
 The existing release-preflight policy permits reviewed entries in `docs/audit-exceptions.json` when no patched release exists. A normal repository-reviewed PR and required-check merge authorize an entry; the policy does not name a separate approval role. General `intentional-debt.json` records do not accept npm advisories.
 
-Each audit entry covers exactly its advisory URL and source dependency, with a reason and a valid UTC due date. Preflight stops accepting it on that date, so the release gate reopens without automatic renewal. Other advisories still fail unless independently covered.
+Each audit entry covers exactly its advisory URL and source dependency, with a reason and a valid UTC due date. It stops counting on that date, without automatic renewal: the npm advisories job then opens a pull request or an issue for it. Another advisory a pull request adds still fails unless independently covered.
 
 ## TDD Rule
 

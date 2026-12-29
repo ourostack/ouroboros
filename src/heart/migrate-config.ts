@@ -18,6 +18,13 @@ function isAgentProvider(value: unknown): value is AgentProvider {
     value === "github-copilot"
 }
 
+/** Whether loading this agent.json gives it both lanes. A file with lanes is already current. ouro-v2 doesn't need
+ * `version`, and migrating would replace its lanes with defaults, or hide from ouro-v2 that they are missing. */
+export function willMigrateToV2(config: Record<string, unknown>, agentRoot: string): boolean {
+  const version = typeof config.version === "number" ? config.version : 1
+  return version < 2 && !hasLanes(config) && !isV2Bundle(agentRoot)
+}
+
 export function migrateAgentConfigV1ToV2(agentRoot: string): void {
   const configPath = path.join(agentRoot, "agent.json")
 
@@ -35,10 +42,7 @@ export function migrateAgentConfigV1ToV2(agentRoot: string): void {
     throw new Error(`Cannot parse agent.json at ${configPath} — invalid JSON`)
   }
 
-  const version = typeof config.version === "number" ? config.version : 1
-  // A file with lanes is already current. ouro-v2 doesn't need `version`, and migrating would replace its lanes with
-  // defaults, or hide from ouro-v2 that they are missing.
-  if (version >= 2 || hasLanes(config) || isV2Bundle(agentRoot)) {
+  if (!willMigrateToV2(config, agentRoot)) {
     emitNervesEvent({
       component: "config/identity",
       event: "config_identity.migrate_skip",

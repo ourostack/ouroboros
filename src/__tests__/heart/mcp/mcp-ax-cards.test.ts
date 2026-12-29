@@ -216,9 +216,19 @@ describe("isError results carry the card's text and fix", () => {
     expect(errorOf("ask", "turn-timed-out").fix).not.toContain("check_response")
   })
 
-  it("a turn the agent reports as failed carries its reason", async () => {
-    runtime.send.mockResolvedValue({ ok: false, message: "provider anthropic is unreachable" })
-    expectCardError(await call("send_message", { message: "hi" }), "send_message", "turn-failed", "provider anthropic is unreachable")
+  it.each([
+    ["error", { ok: false, error: "sense turn failed: agent.json must include humanFacing" }, "sense turn failed: agent.json must include humanFacing"],
+    ["message", { ok: false, message: "provider anthropic is unreachable" }, "provider anthropic is unreachable"],
+    ["neither", { ok: false }, "The daemon gave no reason."],
+  ])("a turn the agent reports as failed carries its reason (%s)", async (_from, response, reason) => {
+    runtime.send.mockResolvedValue(response)
+    expectCardError(await call("send_message", { message: "hi" }), "send_message", "turn-failed", reason)
+  })
+
+  it("a turn that worked and said nothing is an empty response, not a failure", async () => {
+    runtime.send.mockResolvedValue({ ok: true })
+    const frame = await call("send_message", { message: "hi" })
+    expect(frame.result).toMatchObject({ isError: false, content: [{ text: "(empty response)" }] })
   })
 
   it("a turn that fails another way carries the error", async () => {

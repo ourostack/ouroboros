@@ -143,6 +143,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "mcp-serve",
         "acp-serve",
         "run-turn",
+        "time-turns",
         "chat",
         "update",
         "rollback",
@@ -679,6 +680,9 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
         turn_json["data"]["text"],
         "synthetic reply: via live daemon"
     );
+    assert_eq!(turn_json["data"]["mode"], "daemon");
+    let said = String::from_utf8_lossy(&turn.stderr);
+    assert!(!said.contains("isn't running"), "{said}");
 
     // `chat` pipes cleanly through the live daemon Control API in non-TTY mode!
     let mut chat_child = Command::new(exe)

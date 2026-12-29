@@ -7,9 +7,9 @@
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
-use crate::heart::monitors;
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
+use crate::heart::{asks, monitors};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -902,6 +902,7 @@ impl ScheduleTools {
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
+        let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -909,6 +910,11 @@ impl ScheduleTools {
             "cancelled": true,
             "task": task,
         });
+        if let Err(e) = noted {
+            payload["warning"] = json!(format!(
+                "If it waits for a yes, that question stays open: {e}"
+            ));
+        }
         if let Some(job) = job {
             payload["job"] = json!(job);
         } else if let Some(copies) = copies {
@@ -1066,24 +1072,27 @@ impl ScheduleTools {
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
     fn report_source(&self, pattern: &str, payload: &mut Value) {
-        let Some(source) = crate::senses::events::relay_source(pattern) else {
+        use crate::senses::events::{self, Coverage};
+        let Some((source, repository)) = events::relay_source(pattern) else {
             return;
         };
         let reason = match self
             .event_relay
             .as_ref()
-            .map(|r| crate::senses::events::takes(r, &self.store, source))
+            .map(|r| events::coverage(r, &self.store, source, repository))
         {
-            Some(Ok(true)) => {
-                if source == "github"
-                    && let Value::String(note) = &mut payload["note"]
-                {
+            Some(Ok(Coverage::Ready)) => return,
+            Some(Ok(Coverage::UnknownRepositories)) => {
+                if let Value::String(note) = &mut payload["note"] {
                     note.push_str(" The relay accepts GitHub events for this agent, but this check doesn't say which repositories send them. If you need certainty, poll the repository directly with `shell` and `wake_on: line`.");
                 }
                 return;
             }
+            Some(Ok(Coverage::MissingRepository(name))) => format!(
+                "The relay doesn't list `{name}` for this agent. This watch won't fire on relayed GitHub events from `{name}`."
+            ),
             Some(Err(why)) => format!("I couldn't verify `{source}` for this agent: {why}."),
-            Some(Ok(false)) => format!(
+            Some(Ok(Coverage::MissingSource)) => format!(
                 "The relay doesn't accept `{source}` for this agent. This watch won't fire on relayed `{source}` events."
             ),
             None => format!(

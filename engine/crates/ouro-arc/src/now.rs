@@ -98,7 +98,7 @@ pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
 
 /// Every moment in the span `?1` (session) `?2`-`?5` (since, until) `?6` (own); `?8` is
 /// [`UNIFIED_THREAD_TRANSPORTS`] as JSON. A `cleared` send reached nobody only if its target refused
-/// it: `give_up_unknown` clears one that may have arrived.
+/// it: older builds cleared one that may have arrived, once it was a day old.
 const MOMENTS_SQL: &str = "\
 WITH moments AS (
   SELECT CASE WHEN j.status = 'cleared' AND refused.name IS NOT NULL THEN 'not_sent'

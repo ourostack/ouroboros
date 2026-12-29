@@ -1085,7 +1085,7 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
 }
 
 #[test]
-fn an_imessage_given_up_on_after_a_day_is_still_unconfirmed() {
+fn an_imessage_an_older_build_gave_up_on_is_still_unconfirmed() {
     live_send(Some(History::MissingLast), 2, |daemon, _, error, _, _| {
         assert!(error);
         let before = peek(daemon, "before");
@@ -1093,12 +1093,13 @@ fn an_imessage_given_up_on_after_a_day_is_still_unconfirmed() {
         next_turn_as(daemon, "family", Trust::Family);
 
         let store = daemon.arc_store().unwrap();
-        let tomorrow = std::time::SystemTime::now() + Duration::from_secs(25 * 60 * 60);
-        let tomorrow = tomorrow
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        assert_eq!(store.give_up_unknown(tomorrow, tomorrow).unwrap(), 1);
+        let unknown = store
+            .list_side_effects(Some(SideEffectStatus::Unknown))
+            .unwrap();
+        assert_eq!(unknown.len(), 1);
+        store
+            .clear_side_effect(&unknown[0].idempotency_key, now_ms())
+            .unwrap();
 
         assert_eq!(peek(daemon, "after"), before);
         // One turn was told while it was still being checked; the other never was.

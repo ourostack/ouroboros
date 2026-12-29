@@ -58,8 +58,19 @@ function words(text: string): string[] {
   return (text.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 1);
 }
 
-function isOneLine(text: unknown, min = 1, max = 200): boolean {
-  return typeof text === "string" && !/[\r\n]/.test(text) && text.trim().length >= min && text.length <= max;
+/** Why a text isn't one line of `min` to `max` characters, with its own length and the limit; null when it is one. */
+function lineProblem(text: unknown, min = 1, max = 200): string | null {
+  const limit = `the limit is one line of ${min} to ${max} characters`;
+  if (typeof text !== "string") return `missing or not text; ${limit}`;
+  const problems = [];
+  if (/[\r\n]/.test(text)) problems.push("more than one line");
+  if (text.length > max) problems.push(`${text.length} characters, ${text.length - max} too many`);
+  else if (text.trim().length < min) problems.push(`${text.trim().length} characters, too short`);
+  return problems.length > 0 ? `${problems.join(" and ")}; ${limit}` : null;
+}
+
+function isOneLine(text: unknown): boolean {
+  return lineProblem(text) === null;
 }
 
 /** The words left in a `when` line after removing stop words and the given words. */
@@ -69,7 +80,8 @@ function contentWords(when: string, own: readonly string[]): Set<string> {
 }
 
 function whenReasons(when: unknown, own: readonly string[], label: string): string[] {
-  if (!isOneLine(when, 6, 200)) return [`${label}: not one line of 6 to 200 characters`];
+  const problem = lineProblem(when, 6);
+  if (problem) return [`${label}: ${problem}`];
   if (contentWords(when as string, own).size < 3) return [`${label}: fewer than 3 words beyond the door's own name and description`];
   return [];
 }
@@ -98,8 +110,10 @@ function errorReasons(door: Door, others: readonly Door[]): string[] {
   const reasons: string[] = [];
   errors.forEach((error, i) => {
     if (typeof error.code !== "string" || !KEBAB.test(error.code)) reasons.push(`errors[${i}]: code is not kebab-case`);
-    if (!isOneLine(error.means)) reasons.push(`errors[${i}]: means is not one line`);
-    if (!isOneLine(error.fix)) reasons.push(`errors[${i}]: fix is not one line`);
+    for (const field of ["means", "fix"] as const) {
+      const problem = lineProblem(error[field]);
+      if (problem) reasons.push(`errors[${i}].${field}: ${problem}`);
+    }
     if (typeof error.means === "string" && typeof error.fix === "string" && error.means.trim().toLowerCase() === error.fix.trim().toLowerCase()) {
       reasons.push(`errors[${i}]: fix repeats means`);
     }

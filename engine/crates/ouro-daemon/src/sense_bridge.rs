@@ -23,6 +23,7 @@ use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
@@ -415,7 +416,12 @@ impl DaemonTurnRunner {
                             // friends knows a message it has by its id. Without one it would
                             // count it twice.
                             if !earlier || said.message_id.is_some() {
-                                (self.daemon).observe_wrote(turn, &said, last_read.as_deref());
+                                (self.daemon).observe_wrote(
+                                    turn,
+                                    &said,
+                                    last_read.as_deref(),
+                                    None,
+                                );
                             }
                             so_far.wrote += 1;
                             so_far.read_since &= earlier;
@@ -630,6 +636,25 @@ impl TurnRunner for DaemonTurnRunner {
             let board = self.daemon.peer_board();
             crate::proprioception::peer_board::leave(self.daemon.bundle().root(), &board);
         }
+    }
+
+    fn arrived(
+        &self,
+        to: &ReplyTo,
+        group: Option<&GroupChat>,
+        said: &Said,
+        read: Option<&[String]>,
+    ) {
+        let mut turn = TurnRequest::new(&format!("{}:{}", to.sense, to.conversation_id), "");
+        turn.reply_to = Some(to.clone());
+        turn.group = group.cloned();
+        let said = Said {
+            // friends keeps what was said, without what the harness added for another agent.
+            text: receipts::own_words(&said.text).to_string(),
+            ..said.clone()
+        };
+        self.daemon
+            .observe_wrote(&turn, &said, to.message_id.as_deref(), read);
     }
 
     /// Sends it as `send_message` would have, recorded in the chat it went to.

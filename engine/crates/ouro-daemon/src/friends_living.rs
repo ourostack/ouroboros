@@ -231,14 +231,18 @@ fn wrote(said: &Said, reply_to: Option<&str>, now_ms: u64) -> Value {
 }
 
 /// `observe` arguments for a message the turn just wrote in its room, answering `reply_to`, the
-/// last message it had read.
+/// last message it had read. Without `read`, friends takes it to have read all it was told so far.
 pub fn wrote_observation(
     req: &TurnRequest,
     said: &Said,
     reply_to: Option<&str>,
+    read: Option<&[String]>,
     now_ms: u64,
 ) -> Option<Value> {
-    let event = wrote(said, reply_to, now_ms);
+    let mut event = wrote(said, reply_to, now_ms);
+    if let Some(read) = read {
+        event["read"] = json!(read);
+    }
     Some(room_args(req, room_of(req)?, vec![event]))
 }
 
@@ -265,8 +269,8 @@ pub fn sent_observation(
 }
 
 /// `observe` arguments for how the agent answered in this turn's room, less what friends was `told`
-/// while the turn ran: each `send_message` it delivered there, or else its reply (the turn's own
-/// text, which the sense sends). A finished turn that said nothing there is `rest`, the agent
+/// while the turn ran: each `send_message` it delivered there. Its reply, the turn's own text, is
+/// told only once the sense says it arrived. A finished turn that said nothing there is `rest`, the agent
 /// choosing to stay quiet, with the reason it gave the `rest` tool; a tapback it confirmed sending
 /// is also a `reaction` on the message it went on. A turn that didn't
 /// finish has no answer (see [`sent_observation`]).
@@ -299,11 +303,7 @@ pub fn outbound_observation(
         }
     }
     match TurnReply::from_text(text.to_string()) {
-        TurnReply::Text(said) if events.is_empty() && told.wrote == 0 => {
-            events.push(answering(
-                json!({ "type": "message", "from": "agent", "text": said }),
-            ));
-        }
+        TurnReply::Text(_) if events.is_empty() && told.wrote == 0 => return None,
         _ if events.is_empty() => {
             if let Some((reaction, on)) =
                 rest.and_then(|r| r.react.as_ref().zip(r.react_to.as_ref()))
@@ -396,7 +396,7 @@ mod tests {
                 at_ms,
                 ..sent("chat1", Some("a1"))
             };
-            let args = wrote_observation(&turn(true), &wrote.said(), None, NOW).unwrap();
+            let args = wrote_observation(&turn(true), &wrote.said(), None, None, NOW).unwrap();
             assert_eq!(args["events"][0]["at"], at);
             let said = Said {
                 at_ms,
@@ -463,7 +463,7 @@ mod tests {
             at_ms: ago(2),
             ..opening(&turn(true))
         };
-        let wrote = wrote_observation(&turn(true), &wrote, None, NOW).unwrap();
+        let wrote = wrote_observation(&turn(true), &wrote, None, None, NOW).unwrap();
         told.note(&wrote, NOW);
         let last = told.in_room(room, || None);
         assert_eq!(times(&last, [ago(2), ago(1)]), [true, true]);
@@ -544,21 +544,10 @@ mod tests {
     }
 
     #[test]
-    fn the_agents_reply_is_observed_as_its_message_in_the_room() {
-        let args = outbound_observation(
-            &turn(true),
-            "completed",
-            "on it",
-            &[],
-            None,
-            &ToldSoFar::default(),
-            NOW,
-        )
-        .unwrap();
-        assert_eq!(
-            args["events"],
-            json!([{ "type": "message", "from": "agent", "text": "on it", "replyTo": "m1" }])
-        );
+    fn the_agents_reply_is_not_observed_before_it_arrives() {
+        let told = ToldSoFar::default();
+        let args = outbound_observation(&turn(true), "completed", "on it", &[], None, &told, NOW);
+        assert_eq!(args, None);
     }
 
     #[test]

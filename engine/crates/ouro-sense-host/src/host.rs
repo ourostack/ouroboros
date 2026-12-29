@@ -67,6 +67,10 @@ use std::time::{Duration, Instant};
 mod copies;
 pub use copies::{Copies, Say};
 
+#[path = "asks.rs"]
+mod asks;
+pub use asks::{Ask, AskAnswer, ask_send_key};
+
 #[path = "decisions.rs"]
 mod decisions;
 
@@ -197,6 +201,8 @@ struct Job {
     at: Instant,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
+    /// What it did about the questions open in its chat; `waited` holds its line.
+    ask: Option<asks::AskReading>,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
     /// The side turn that had it, when it came in again after one.
@@ -986,6 +992,14 @@ fn short_reason(detail: &str, outage: bool) -> String {
 /// The longest reason a failure notice to the owner quotes.
 const SHORT_REASON_CHARS: usize = 80;
 
+/// `words` under the line code wrote about them, if it wrote one.
+fn under(line: Option<&str>, words: String) -> String {
+    match line {
+        Some(line) => format!("{line}\n{words}"),
+        None => words,
+    }
+}
+
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
@@ -1491,6 +1505,7 @@ impl Host {
             at: Instant::now(),
             params,
             bound_approval: IngressApprovalContext::NoneOpen,
+            ask: None,
             came_from: None,
             side_turn: None,
         };
@@ -2485,11 +2500,14 @@ impl Host {
         bound_approval: Option<InboundApprovalBinding>,
     ) -> Result<Option<u64>, String> {
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
+        // Read once, as it comes in, and journaled with it: a replay answers what was open then.
+        let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
         let payload = json!({
             "sense_id": sense_id,
             "key": key,
             "params": p,
             "bound_approval": bound_approval,
+            "ask": ask,
         });
         let outcome = self
             .inner
@@ -2506,16 +2524,22 @@ impl Host {
         let InboundOutcome::Fresh { seq } = outcome else {
             return Ok(None);
         };
+        if let Some(ask) = &mut ask {
+            self.keep_answer(&key, ask);
+        }
+        let waited = ask.as_ref().map(|ask| ask.note.clone());
         let steer = self.steer_guidance(sense_id, &p);
+        let steer = steer.map(|words| under(waited.as_deref(), words));
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
+            ask,
             burst: steer.is_some().then(String::new),
             files: unread_files(&p),
             at: Instant::now(),
             params: p,
             steer,
-            waited: None,
+            waited,
             saved: false,
             told: false,
             bound_approval: match bound_approval {
@@ -3122,7 +3146,9 @@ impl Host {
             {
                 return self.handle_control(ctx, intent);
             }
-            let active_approval = lock(&self.inner.approvals).get(&ck).cloned();
+            // What answers a job's question, or could be one, never answers the chat's own card.
+            let active_approval =
+                (lock(&self.inner.approvals).get(&ck).cloned()).filter(|_| ctx.job.ask.is_none());
             let approval_match = active_approval.as_ref().and_then(|pending| {
                 let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
                 Some((pending.clone(), granted))
@@ -3153,13 +3179,7 @@ impl Host {
                     }
                     drop(approvals);
                     self.settle_cards(&[pending.id], "expired");
-                    return self.deliver(
-                        ctx,
-                        OutboundKind::Message,
-                        None,
-                        "That approval expired, so I did nothing.",
-                        None,
-                    );
+                    return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
                 }
                 // The message matches a typed approval reply for the active card, but either
                 // the card was never confirmed delivered, the journal entry lacked an
@@ -3182,28 +3202,20 @@ impl Host {
                     ],
                 );
                 let refusal = if !pending.delivered {
-                    "That approval card hasn't been delivered yet, so I left the request \
-                     waiting."
+                    APPROVAL_NOT_SHOWN
                 } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
-                    "I couldn't verify which approval card your message was replying to, so I \
-                     left the current request waiting. Reply again to approve or deny it."
+                    APPROVAL_UNCLEAR
                 } else {
-                    "A newer approval card appeared after your message was sent, so I left it \
-                     waiting. Reply again to approve or deny the current request."
+                    APPROVAL_NEWER
                 };
                 return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
             }
             if active_approval.is_none()
+                && ctx.job.ask.is_none()
                 && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
                 && is_typed_approval_reply(&text)
             {
-                return self.deliver(
-                    ctx,
-                    OutboundKind::Message,
-                    None,
-                    "That approval isn't current, so I did nothing.",
-                    None,
-                );
+                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -3242,11 +3254,15 @@ impl Host {
 
     /// The group `job` was sent in, if it was one.
     fn group_of(&self, job: &Job) -> Option<identity::GroupChat> {
+        self.group_in(&job.params)
+    }
+
+    fn group_in(&self, p: &InboundParams) -> Option<identity::GroupChat> {
         identity::group_chat(
             self.inner.friends.as_ref(),
-            &job.params.transport,
-            tenant_of(&job.params),
-            &job.params.transport_meta,
+            &p.transport,
+            tenant_of(p),
+            &p.transport_meta,
         )
     }
 
@@ -4341,46 +4357,22 @@ impl Host {
     ) -> bool {
         let pending = lock(&self.inner.approvals).get(ck).cloned();
         let Some(pending) = pending else {
-            return self.deliver(
-                ctx,
-                OutboundKind::Message,
-                None,
-                "That approval isn't current, so I did nothing.",
-                None,
-            );
+            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
         };
         if pending.prompt.expires_at_ms <= self.now() {
             lock(&self.inner.approvals).remove(ck);
             self.settle_cards(&[pending.id], "expired");
-            return self.deliver(
-                ctx,
-                OutboundKind::Message,
-                None,
-                "That approval expired, so I did nothing.",
-                None,
-            );
+            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_EXPIRED, None);
         }
         let id_matches = request_id == pending.prompt.checkpoint_id
             || pending.ui.actions.iter().any(|a| a.id == request_id)
             || request_id == format!("approval-{}", pending.out_key);
         let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
         if !id_matches || !digest_matches {
-            return self.deliver(
-                ctx,
-                OutboundKind::Message,
-                None,
-                "That approval isn't current, so I did nothing.",
-                None,
-            );
+            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
         }
         if ctx.sender.effective < pending.prompt.min_trust {
-            return self.deliver(
-                ctx,
-                OutboundKind::Message,
-                None,
-                "That needs someone with higher trust to approve it; I left it waiting.",
-                None,
-            );
+            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
         }
         let approved = Approved {
             origin: pending.origin.or_else(|| {
@@ -5185,7 +5177,8 @@ impl Host {
         }
         // An edit is journaled again with the first wording's time, so the later row wins.
         // A send is in the thread when it answers a message that is. Its `thread_id` says nothing:
-        // a turn's final answer copies it, but goes to the main chat.
+        // a turn's final answer copies it, but goes to the main chat. Two sends can share a
+        // millisecond, so the later row wins there too.
         let sql = format!(
             "WITH RECURSIVE heard(id, at, seq, payload) AS MATERIALIZED ( \
              SELECT CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'), \
@@ -5196,9 +5189,9 @@ impl Host {
              AND trim(json_extract(payload, '$.params.thread_id')) = ?3 \
              AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL), \
-             sent(id, main, answers, at, payload) AS MATERIALIZED ( \
+             sent(id, main, answers, at, nth, payload) AS MATERIALIZED ( \
              SELECT CAST(part.value AS TEXT), json_extract(j.receipt, '$.external_message_id'), \
-             json_extract(p.payload, '$.in_reply_to'), j.attempted_at_ms, p.payload \
+             json_extract(p.payload, '$.in_reply_to'), j.attempted_at_ms, j.rowid, p.payload \
              FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
              JOIN json_each(json_insert(coalesce(json_extract(j.receipt, '$.other_message_ids'), \
@@ -5210,10 +5203,10 @@ impl Host {
              thread(id) AS (SELECT ?3 UNION SELECT id FROM heard \
              UNION SELECT sent.id FROM sent JOIN thread ON sent.answers = thread.id) \
              SELECT json_object('id', id, 'at', at, 'message', json(payload)) FROM ( \
-             SELECT id, at, seq, payload FROM heard UNION ALL \
-             SELECT main, at, 0, payload FROM sent WHERE answers IN (SELECT id FROM thread)) \
+             SELECT id, at, seq, 0 AS nth, payload FROM heard UNION ALL \
+             SELECT main, at, 0, nth, payload FROM sent WHERE answers IN (SELECT id FROM thread)) \
              WHERE id NOT IN (?3, ?5) AND at > 0 AND at < CAST(?4 AS INTEGER) \
-             ORDER BY at DESC, seq DESC LIMIT 1",
+             ORDER BY at DESC, seq DESC, nth DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
         );
         let found = self.recall_payload(&sql, &bind)?;
@@ -5792,6 +5785,7 @@ impl Host {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
+        let own_words = approval.is_none() && params.composed_ui.is_none();
         let recovery = retry.filter(|_| link.sense_id == "imessage");
         let method = if recovery.is_some() {
             method::RECOVER_OUTBOUND
@@ -5832,7 +5826,63 @@ impl Host {
             }
             other => other,
         })
-        .map(|_| ())
+        .map(|receipt| {
+            if own_words {
+                self.answer_arrived(&link.sense_id, params, &receipt);
+            }
+        })
+    }
+
+    /// Tells the runner that a turn's own words reached their chat. Goes by what the journal keeps
+    /// of the message they answer, since a receipt can come after a restart.
+    fn answer_arrived(&self, sense_id: &str, params: &OutboundParams, receipt: &Value) {
+        if hosts_words(&params.text) {
+            return;
+        }
+        let Some((turn, answered)) = answered_by(&params.idempotency_key) else {
+            return;
+        };
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let row = (self.recall_payload(sql, &[answered]))
+            .and_then(|mut row| serde_json::from_value(row["params"].take()).ok());
+        let Some(p): Option<InboundParams> = row else {
+            return;
+        };
+        let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
+        if let Some(to) = self.address(sense_id, &p, &session) {
+            let read = self.read_by(turn, answered);
+            let group = self.group_in(&p);
+            self.told_arrived(&to, group.as_ref(), &params.text, receipt, read.as_deref());
+        }
+    }
+
+    /// The messages that `turn`, answering `answered`, had read, when its chat has had others.
+    pub(crate) fn read_by(&self, turn: &str, answered: &str) -> Option<Vec<String>> {
+        let since = self.now().saturating_sub(OWED_WINDOW_MS);
+        let read = self.inner.store.read_by_answer(turn, answered, since);
+        read.unwrap_or_default()
+    }
+
+    /// Tells the runner that `text`, a turn's own words, reached `to` with `receipt`, and which
+    /// messages it had `read` when the chat has had others since.
+    pub(crate) fn told_arrived(
+        &self,
+        to: &ReplyTo,
+        group: Option<&identity::GroupChat>,
+        text: &str,
+        receipt: &Value,
+        read: Option<&[String]>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let id = receipt["external_message_id"].as_str();
+        let said = Said {
+            message_id: id.filter(|id| !id.trim().is_empty()).map(str::to_string),
+            text: text.to_string(),
+            at_ms: receipt["delivered_at"].as_u64(),
+        };
+        self.inner.runner.arrived(to, group, &said, read);
     }
 
     /// Settles an answer that will not be sent again as `unknown`: it may have partly landed.
@@ -6618,6 +6668,9 @@ impl Host {
             match link.imessage_receipt(&params, left) {
                 Ok(receipt) => {
                     store.record_receipt(key, &receipt, self.now())?;
+                    if params.composed_ui.is_none() {
+                        self.answer_arrived("imessage", &params, &receipt);
+                    }
                     changed = true;
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
@@ -7178,13 +7231,20 @@ impl Host {
             (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
             (back, waited) => back.or(waited),
         };
+        let mut ask = (t.payload.get("ask"))
+            .and_then(|ask| serde_json::from_value::<asks::AskReading>(ask.clone()).ok());
+        if let Some(ask) = &mut ask {
+            self.keep_answer(&t.inbound_key, ask);
+        }
+        let waited = match (&ask, waited) {
+            (Some(ask), Some(waited)) => Some(format!("{waited}\n{}", ask.note)),
+            (Some(ask), None) => Some(ask.note.clone()),
+            (None, waited) => waited,
+        };
         let steer = joins
             .then(|| self.steer_guidance(sense_id, &params))
             .flatten();
-        let steer = steer.map(|words| match &waited {
-            Some(waited) => format!("{waited}\n{words}"),
-            None => words,
-        });
+        let steer = steer.map(|words| under(waited.as_deref(), words));
         Some(Job {
             sense_id: sense_id.to_string(),
             key: t.inbound_key,
@@ -7198,6 +7258,7 @@ impl Host {
             burst: None,
             at: Instant::now(),
             bound_approval,
+            ask,
             came_from: t.payload["came_from"]
                 .as_str()
                 .map(String::from)
@@ -7717,6 +7778,46 @@ struct StreamState {
 /// notice key, so their count tells them apart.
 fn stream_id(ctx: &Ctx<'_>) -> String {
     format!("s-{}:{}:{}", ctx.job.key, ctx.attempt, ctx.notices)
+}
+
+const APPROVAL_EXPIRED: &str = "That approval expired, so I did nothing.";
+const APPROVAL_NOT_CURRENT: &str = "That approval isn't current, so I did nothing.";
+const APPROVAL_ABOVE_THEM: &str =
+    "That needs someone with higher trust to approve it; I left it waiting.";
+const APPROVAL_NOT_SHOWN: &str =
+    "That approval card hasn't been delivered yet, so I left the request waiting.";
+const APPROVAL_UNCLEAR: &str = "I couldn't verify which approval card your message was replying \
+    to, so I left the current request waiting. Reply again to approve or deny it.";
+const APPROVAL_NEWER: &str = "A newer approval card appeared after your message was sent, so I \
+    left it waiting. Reply again to approve or deny the current request.";
+
+/// Whether an answer is the host's own words. They go out under an answer's key, but the agent
+/// didn't say them, and they answer nothing it was asked.
+fn hosts_words(text: &str) -> bool {
+    [
+        APPROVAL_EXPIRED,
+        APPROVAL_NOT_CURRENT,
+        APPROVAL_ABOVE_THEM,
+        APPROVAL_NOT_SHOWN,
+        APPROVAL_UNCLEAR,
+        APPROVAL_NEWER,
+        crate::runner::REFUSAL_REPLY,
+        control::acknowledgement(ControlIntent::Pause),
+        control::acknowledgement(ControlIntent::Resume),
+    ]
+    .contains(&text)
+}
+
+/// The turn whose own words went out as `key`, and the message it answers.
+fn answered_by(key: &str) -> Option<(&str, &str)> {
+    if let Some(inbound) = side::answered_beside(key) {
+        return Some((key, inbound));
+    }
+    let (turn, _) = key
+        .strip_prefix("out:")?
+        .trim_end_matches(":whole")
+        .rsplit_once(':')?;
+    Some((turn, ouro_arc::answers(turn)))
 }
 
 /// The idempotency key of a turn's `n`th answer message.

@@ -50,7 +50,13 @@ If `heal` can't repair, it says why on the issue and tries again on its next run
 
 Agents don't keep an npm account of their own: npm's signup sits behind GitHub's bot check, and GitHub doesn't allow accounts registered by automated means.
 
-To start a new release line (for example `0.2.0-alpha.0`, or a stable `1.0.0`), a pull request sets that version with `npm run release:bump`; the preflight allows a move to a new, higher line and refuses a move within one. That pull request writes the new version's `changelog.json` entry itself and adds no change note, since its own landing publishes that version from that entry; entries worked out for the old line are kept. A branch made before this scheme that still carries a bump runs `npm run release:drop-bump`, which moves the `changelog.json` entries it added into a change note named after the branch (one name main does not have), keeps any fix it made to an older entry, puts the release files back, merges main and rebuilds the branch as one commit on main, which the author pushes with `git push --force-with-lease`. It ends with that one commit because the preflight also refuses any commit on a branch that changes the version, even one a later commit undoes: a rebase merge would replay it on main. If merging main conflicts, it stops; resolve, commit and run it again to finish.
+To start a new release line (for example `0.2.0-alpha.0`, or a stable `1.0.0`), a pull request sets that version with `npm run release:bump`; the preflight allows a move to a new, higher line and refuses a move within one. That pull request writes the new version's `changelog.json` entry itself and adds no change note, since its own landing publishes that version from that entry; entries worked out for the old line are kept.
+
+### Dropping an old-style bump
+
+`npm run release:drop-bump` rebuilds the local branch. If already published, first [check for other writers](sync-and-merge-conventions.md#conflict-resolution) and create a new unpublished branch from the reviewed PR head with `git switch --no-track -c <new-branch> <reviewed-PR-head-sha>`. Leave the original branch intact.
+
+Run `npm run release:drop-bump`. It moves new `changelog.json` entries into a change note, keeps corrections to older entries, restores release versions and merges `main` locally. If it stops for conflicts, resolve them, commit and run it again. It folds the result into one commit because the queue would replay a version bump even if a later commit undid it. Review the diff, retest and [recheck both refs](sync-and-merge-conventions.md#before-publishing) before publishing a replacement with `gh ouro-pr`.
 
 ## 2. Runtime Metadata
 

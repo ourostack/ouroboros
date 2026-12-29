@@ -2,7 +2,7 @@
 //! said, recalled from the host's own journals (or taken from the sense), else only its id.
 
 use crate::common::*;
-use ouro_core::exec::Trust;
+use ouro_core::exec::{Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::host::{QUOTE_SNIPPET_CHARS, snippet};
@@ -44,10 +44,16 @@ struct Chat {
 impl Chat {
     /// An iMessage sense whose runner answers `reply` and records each turn's text.
     fn open(reply: &'static str) -> Chat {
+        Chat::open_on(Arc::new(SystemClock), reply)
+    }
+
+    /// [`Chat::open`], on the test's own `clock`.
+    fn open_on(clock: Arc<dyn Clock>, reply: &'static str) -> Chat {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let groups: Arc<Mutex<Vec<Option<GroupChat>>>> = Arc::default();
         let (s, g) = (seen.clone(), groups.clone());
-        let rig = rig_with(
+        let rig = rig_on(
+            clock,
             FnRunner::new(move |req, _| {
                 s.lock().unwrap().push(req.text.clone());
                 g.lock().unwrap().push(req.group.clone());
@@ -390,6 +396,26 @@ fn a_reply_in_a_long_thread_quotes_its_newest_message_before_its_first() {
         "{heading}"
     );
     chat.client.shutdown();
+}
+
+#[test]
+fn of_two_answers_sent_in_the_same_millisecond_the_later_is_the_newest() {
+    // Neither the order of their keys nor of their ids says which came later.
+    for (early, late) in [("k-a", "k-b"), ("k-z", "k-y")] {
+        let chat = Chat::open_on(Arc::new(ManualClock::new(at(0))), "NO_REPLY");
+        let first = chat.answer("k-1", "Shall I book the dentist?", None);
+        chat.answer(early, "Your passport form is due.", Some(&first));
+        let photo = chat.answer(late, "It needs a photo.", Some(&first));
+        chat.write("dana-ext", "in-1", 30, "remind me tomorrow", Some(&first));
+        let heading = chat.last();
+        assert!(
+            heading.contains(&format!(
+                "\"It needs a photo.\" (message {photo}). Its first"
+            )),
+            "{heading}"
+        );
+        chat.client.shutdown();
+    }
 }
 
 #[test]

@@ -39,7 +39,8 @@ import type { BlueBubblesWebhookRegistrationState } from "../../senses/bluebubbl
 import { diagnoseOuroPath } from "../versioning/ouro-path-installer"
 import { refreshMachineRuntimeCredentialConfig, refreshRuntimeCredentialConfig } from "../runtime-credentials"
 import { loadOrCreateMachineIdentity } from "../machine-identity"
-import { withV1LaneKeys } from "../lane-keys"
+import { setLaneCommand, withV1LaneKeys } from "../lane-keys"
+import { willMigrateToV2 } from "../migrate-config"
 import { createDegradedHabitFile, parseHabitFile, type HabitFile } from "../habits/habit-parser"
 import { parseCadenceToCron } from "./cadence"
 import { isV2Bundle } from "./v2-daemon"
@@ -499,7 +500,16 @@ export function checkAgents(deps: DoctorDeps): DoctorCategory {
     }
 
     if (missing.length > 0) {
-      checks.push({ label: `${agentDir}/agent.json`, status: "warn", detail: `missing fields: ${missing.join(", ")}` })
+      const agent = agentDir.replace(/\.ouro$/, "")
+      // Every turn needs both lanes, but the next load gives an old file its own. A missing version alone breaks nothing.
+      const fixes = willMigrateToV2(config, agentPath) ? [] : (["humanFacing", "agentFacing"] as const)
+        .filter((lane) => missing.some((field) => field.startsWith(lane)))
+        .map((lane) => setLaneCommand(agent, lane))
+      checks.push({
+        label: `${agentDir}/agent.json`,
+        status: fixes.length > 0 ? "fail" : "warn",
+        detail: `missing fields: ${missing.join(", ")}${fixes.length > 0 ? `; fix: ${fixes.join(" and ")}` : ""}`,
+      })
     } else {
       checks.push({ label: `${agentDir}/agent.json`, status: "pass", detail: "valid" })
     }

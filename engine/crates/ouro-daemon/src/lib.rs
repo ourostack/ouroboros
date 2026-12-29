@@ -2854,6 +2854,8 @@ impl Daemon {
         if let Some(machine) = machine.or_else(|| ouro_core::turn::local_machine_id().ok()) {
             arc.set_machine(&machine)?;
         }
+        // Before any sense connects and asks what may be sent again.
+        arc.restore_given_up()?;
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.
@@ -6086,16 +6088,18 @@ impl Daemon {
         ));
     }
 
-    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`.
+    /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`, and
+    /// which messages it had `read` when that isn't all of them so far.
     pub fn observe_wrote(
         &self,
         req: &TurnRequest,
         said: &ouro_sense_host::host::Said,
         reply_to: Option<&str>,
+        read: Option<&[String]>,
     ) {
         let now_ms = self.clock.now_ms();
         self.observe(friends_living::wrote_observation(
-            req, said, reply_to, now_ms,
+            req, said, reply_to, read, now_ms,
         ));
     }
 
@@ -8782,6 +8786,55 @@ mod approval_durability_tests {
         std::fs::write(path, format!("{waiting}exited\n")).unwrap();
         assert_eq!(decide().unwrap().status, "completed");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// #4247, #4248: an older build cleared the send and logged that it had.
+    #[test]
+    fn a_daemon_starting_on_an_older_builds_database_wont_repeat_a_send_it_gave_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let send = |arc: &ArcStore, key: &str, at| {
+            let attempt = ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            arc.begin_side_effect_with_payload(&attempt, &json!({}), None, at)
+                .unwrap()
+        };
+        {
+            let arc = ArcStore::open_bundle(&root).unwrap();
+            for key in ["given up", "never sent"] {
+                send(&arc, key, 1);
+                arc.clear_side_effect(key, 100_000_000).unwrap();
+            }
+            arc.append_flight_event(
+                "1970-01-02",
+                &json!({"event": "side_effect.given_up", "idempotency_key": "given up",
+                    "at_ms": 100_000_000}),
+            )
+            .unwrap();
+        }
+        let daemon = Daemon::open(&root).unwrap();
+        let arc = &daemon.ensure_state().unwrap().arc;
+        let again = send(arc, "given up", 100_000_001);
+        assert!(
+            matches!(
+                again,
+                ouro_arc::SideEffectWithPayloadOutcome::Existing { .. }
+            ),
+            "{again:?}"
+        );
+        let again = send(arc, "never sent", 100_000_001);
+        assert!(
+            matches!(
+                again,
+                ouro_arc::SideEffectWithPayloadOutcome::Started { .. }
+            ),
+            "{again:?}"
+        );
     }
 
     #[test]

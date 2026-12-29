@@ -7,7 +7,7 @@
 // other merge, and the preflight refuses any commit that changes the version, even one a later commit undoes, because
 // a rebase merge would replay it on main. The single commit carries none.
 //
-//   npm run release:drop-bump                      (then git push --force-with-lease)
+//   npm run release:drop-bump                      (on an unpublished branch)
 //   npm run release:drop-bump -- --no-merge        (skip merging main; one commit on where the branch started)
 //   npm run release:drop-bump -- --base-ref origin/main
 
@@ -16,6 +16,8 @@ const fs = require("fs")
 const path = require("path")
 
 const { CHANGED_FILES, prepareReleaseVersion } = require("./release-bump.cjs")
+
+const PUBLISH_HINT = "Review and retest. If this branch was already pushed, create a new branch here. Recheck the original PR head and base before publishing with `gh ouro-pr`."
 
 function parseArgs(argv) {
   const options = { baseRef: "origin/main", merge: true }
@@ -90,7 +92,7 @@ function dropBump(options, deps) {
   const { root, git, say } = deps
   const branch = git("rev-parse", "--abbrev-ref", "HEAD").trim()
   if (branch === "main" || branch === "HEAD") {
-    throw new Error("refusing to run on main or a detached HEAD; check out your pull request's branch first")
+    throw new Error("refusing to run on main or a detached HEAD; start an unpublished branch from the reviewed PR head first")
   }
   if (git("status", "--porcelain").trim()) {
     throw new Error("the working tree has uncommitted changes; commit or stash them first")
@@ -118,7 +120,7 @@ function dropBump(options, deps) {
     }
     squashOnto(git, mergeBase)
     say(`rebuilt the branch as one commit on ${options.baseRef}, so no commit on it changes the version`)
-    say("done; now git push --force-with-lease")
+    say(PUBLISH_HINT)
     return 0
   }
 
@@ -155,7 +157,7 @@ function dropBump(options, deps) {
   const onto = options.merge ? git("merge-base", options.baseRef, "HEAD").trim() : mergeBase
   squashOnto(git, onto)
   say(`rebuilt the branch as one commit on ${options.merge ? options.baseRef : "where it started"}, so no commit on it changes the version`)
-  say("done; now git push --force-with-lease")
+  say(PUBLISH_HINT)
   return 0
 }
 

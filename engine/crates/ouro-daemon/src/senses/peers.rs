@@ -830,6 +830,17 @@ pub const ELSEWHERE: &str = "elsewhere";
 /// What the [`problem`] of a sign-in that ends starts with, before the sign-in's name.
 pub const SIGN_IN_ENDS: &str = "sign_in_ends ";
 
+/// How far apart two ends of one sign-in may be and still be the same end. A server may work its
+/// end out from the time left at each look, which moves it by as long as the answer took. Chosen by
+/// the writer of #4127 on 28 Dec 2026 as longer than such an answer takes and far shorter than any
+/// renewal; a guess, not measured.
+const SAME_END_MS: u64 = 60_000;
+
+/// Whether `a` and `b`, read at different times or by different copies, are one end of a sign-in.
+pub fn same_end(a: u64, b: u64) -> bool {
+    a.abs_diff(b) < SAME_END_MS
+}
+
 /// The sign-ins of [`doctor_said`] that end after `now_ms`.
 pub fn endings(root: &Path, now_ms: u64) -> Vec<Ending> {
     let said = std::fs::read_to_string(doctor_said(root)).unwrap_or_default();

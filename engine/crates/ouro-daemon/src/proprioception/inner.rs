@@ -223,7 +223,6 @@ fn read_body(
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
-    arc.give_up_unknown(day_ago, now)?;
     let (abandoned, unknown) = arc.failing_counts(day_ago)?;
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
     let streaks = fix::streaks(arc, root, &chats)?;
@@ -271,19 +270,27 @@ fn read_body(
     Ok(changes.render(arc, heartbeat))
 }
 
-/// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and whether
-/// another of its copies was told instead. One that waits for another copy to be told isn't said.
-fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, bool)> {
+/// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and what to
+/// do. One that waits for another copy to be told isn't said.
+fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, &'static str)> {
     let agent = root.file_stem().unwrap_or_default().to_string_lossy();
-    let own = format!("{agent} copilot: {}", peers::SIGN_IN_ENDS);
+    let own = ["copilot", "mcp"].map(|area| format!("{agent} {area}: {}", peers::SIGN_IN_ENDS));
     let ending = |end: peers::Ending| {
-        let name = end.key.strip_prefix(&own)?.to_string();
-        let elsewhere = match end.quiet.as_deref() {
-            None => false,
-            Some(peers::ELSEWHERE) => true,
+        let [copilot, server] = own.each_ref().map(|own| end.key.strip_prefix(own));
+        let todo = match end.quiet.as_deref() {
+            None => {
+                "replace it before then, and ask your person only once; `ouro-v2 doctor --probe` says how"
+            }
+            // Doctor takes a newer Copilot token from the vault by itself; a tool server keeps its own.
+            Some(peers::ELSEWHERE) if server.is_some() => {
+                "another of your copies was told and asks your person if it must, so don't ask too; this machine keeps the old sign-in until you sign in here with what that copy got, and `ouro-v2 doctor --probe` says how"
+            }
+            Some(peers::ELSEWHERE) => {
+                "another of your copies was told and has it, so don't ask your person too"
+            }
             Some(_) => return None,
         };
-        Some((name, end.ends_ms, elsewhere))
+        Some((copilot.or(server)?.to_string(), end.ends_ms, todo))
     };
     peers::endings(root, now)
         .into_iter()
@@ -304,7 +311,7 @@ struct Reading {
     disk: Option<Disk>,
     expires: Option<u64>,
     /// The sign-ins that end soon ([`sign_ins_ending`]).
-    ends: Vec<(String, u64, bool)>,
+    ends: Vec<(String, u64, &'static str)>,
     now: u64,
     heartbeat: bool,
 }
@@ -465,26 +472,21 @@ impl Reading {
                         format!("coming due: inner provider token {when} — check automatic renewal on the next request; use sense_status if it fails"));
             }
         }
-        for (name, at, elsewhere) in &ends {
+        for (name, at, todo) in &ends {
             let what = format!(
                 "the `{}` sign-in ends on {}",
                 label(name),
                 ouro_arc::format_iso8601_utc(*at)
             );
-            let who = if *elsewhere {
-                "another of your copies was told and has it, so don't ask your person too"
-            } else {
-                "replace it while it still works, and ask your person only once; `ouro-v2 doctor` says how"
-            };
             if fresh(key(&["sign_in", name, &at.to_string()])) {
                 changes.add(
                     "sign_in",
                     1,
                     "a sign-in ends soon".into(),
-                    format!("coming due: {what} — {who}"),
+                    format!("coming due: {what} — {todo}"),
                 );
             } else {
-                changes.obligations.push(format!("{what}: {who}"));
+                changes.obligations.push(format!("{what}: {todo}"));
             }
         }
         if let Some(disk) = disk.filter(|d| d.total_bytes > 0) {
@@ -554,6 +556,7 @@ impl Reading {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn reads_df_and_refuses_what_it_cannot_parse() {
@@ -627,47 +630,111 @@ mod tests {
         assert_eq!(arc.counter("inner.noticed.token").unwrap(), 2);
     }
 
-    #[test]
-    fn only_a_send_that_became_unknown_in_the_last_day_shows_and_a_stale_one_is_given_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
-        let blind = |key: &str, at: u64| {
-            let attempt = ouro_arc::SideEffectAttempt {
-                idempotency_key: key,
-                action: "sense.outbound",
-                digest: "d",
-                supports_idempotency: false,
-                can_reconcile: false,
-            };
-            arc.begin_side_effect(&attempt, at).unwrap();
-            arc.recover_side_effects(at).unwrap();
-        };
-        let read = |now| {
-            sense(
-                &arc,
-                dir.path(),
-                &[],
-                "habit:heartbeat",
-                None,
-                None,
-                &Vec::new,
-                now,
-            )
-        };
+    /// A store whose send under each of `keys` became unknown at 1, then read by the agent's body
+    /// more than a day later.
+    fn unconfirmed_for_a_day(root: &Path, keys: &[&str]) -> ArcStore {
+        let arc = ArcStore::open(&root.join("body.db")).unwrap();
+        for key in keys {
+            unconfirmed(&arc, key, 1);
+        }
         let day = 24 * HOUR_MS;
-        blind("stale", 1);
         for now in [day + 2, day + 3] {
-            let body = read(now);
+            let body = body_at(&arc, root, now);
             assert!(!body.contains("unconfirmed sends"), "{body}");
         }
-        assert_eq!(
-            arc.get_side_effect("stale").unwrap().unwrap().status,
-            ouro_arc::SideEffectStatus::Cleared
-        );
-        blind("fresh", day + 4);
-        read(day + 5);
-        let body = read(day + 6);
+        arc
+    }
+
+    fn blind(key: &str) -> ouro_arc::SideEffectAttempt<'_> {
+        ouro_arc::SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: false,
+            can_reconcile: false,
+        }
+    }
+
+    fn unconfirmed(arc: &ArcStore, key: &str, at: u64) {
+        arc.begin_side_effect_with_payload(&blind(key), &json!({}), None, at)
+            .unwrap();
+        arc.recover_side_effects(at).unwrap();
+    }
+
+    fn body_at(arc: &ArcStore, root: &Path, now: u64) -> String {
+        sense(
+            arc,
+            root,
+            &[],
+            "habit:heartbeat",
+            None,
+            None,
+            &Vec::new,
+            now,
+        )
+    }
+
+    #[test]
+    fn an_unconfirmed_send_shows_for_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = unconfirmed_for_a_day(dir.path(), &["stale"]);
+        let day = 24 * HOUR_MS;
+        unconfirmed(&arc, "fresh", day + 4);
+        body_at(&arc, dir.path(), day + 5);
+        let body = body_at(&arc, dir.path(), day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
+    }
+
+    /// #4248: without the warning the agent is only told its turn failed, or nothing at all.
+    #[test]
+    fn a_reply_unconfirmed_for_over_a_day_keeps_its_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = ["out:failed:1", "out:done:1"];
+        let arc = unconfirmed_for_a_day(dir.path(), &replies);
+        for key in ["failed", "done"] {
+            let payload = json!({"params": {"conversation_id": key,
+                "content_blocks": [{"kind": "text", "text": "Hi"}]}});
+            let event = ouro_arc::InboundEvent {
+                transport: "a",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, 1).unwrap();
+            arc.begin_turn(key, 1, 1).unwrap();
+        }
+        arc.fail_turn("failed", "too many failed attempts", 0)
+            .unwrap();
+        arc.complete_turn("done").unwrap();
+
+        let owed = arc.owed_inbound(0).unwrap();
+        let told: Vec<_> = (owed.iter().flat_map(|chat| &chat.messages))
+            .map(|m| (m.inbound_key.as_str(), m.last_error.as_deref()))
+            .collect();
+        let lost = Some(ouro_arc::REPLY_UNCONFIRMED);
+        assert_eq!(told, [("failed", lost), ("done", lost)]);
+    }
+
+    /// #4247: whoever got the first one would get it twice.
+    #[test]
+    fn a_send_unconfirmed_for_over_a_day_is_not_made_again_under_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = unconfirmed_for_a_day(dir.path(), &["plain", "with payload"]);
+        let now = 24 * HOUR_MS + 4;
+        let again = arc.begin_side_effect(&blind("plain"), now).unwrap();
+        assert!(
+            matches!(again, ouro_arc::AttemptOutcome::Existing(_)),
+            "{again:?}"
+        );
+        let again = arc
+            .begin_side_effect_with_payload(&blind("with payload"), &json!({}), None, now)
+            .unwrap();
+        assert!(
+            matches!(
+                again,
+                ouro_arc::SideEffectWithPayloadOutcome::Existing { .. }
+            ),
+            "{again:?}"
+        );
     }
 
     #[test]
@@ -743,6 +810,7 @@ mod tests {
             told["quiet"] = serde_json::json!(quiet);
             let other = serde_json::json!({"says": "s", "ends_ms": 20 * HOUR_MS});
             let said = serde_json::json!({"nora copilot: sign_in_ends github-copilot": told,
+                "nora mcp: sign_in_ends recipes": told,
                 "kit copilot: sign_in_ends github-copilot-second": other});
             std::fs::write(peers::doctor_said(&root), said.to_string()).unwrap();
             sense(
@@ -760,6 +828,7 @@ mod tests {
         let first = read(None, 2);
         assert!(
             first.contains("coming due: the `github-copilot` sign-in ends on 1970-01-01T20:00:00")
+                && first.contains("the `recipes` sign-in ends on 1970-01-01T20:00:00")
                 && first.contains("ask your person only once")
                 && !first.contains("second"),
             "{first}"
@@ -767,7 +836,8 @@ mod tests {
         let again = read(Some(peers::ELSEWHERE), 3);
         assert!(
             again.starts_with("body: steady — the `github-copilot` sign-in ends on")
-                && again.contains("don't ask your person too"),
+                && again.contains("don't ask your person too")
+                && again.contains("this machine keeps the old sign-in"),
             "{again}"
         );
         assert!(read(None, 20 * HOUR_MS).contains("call rest"));

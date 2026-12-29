@@ -819,6 +819,8 @@ pub struct BackgroundScheduler {
     waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
+    /// The jobs that wait for a yes.
+    asks: crate::heart::asks::Asks,
 }
 
 impl BackgroundScheduler {
@@ -847,6 +849,7 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
+            asks: Default::default(),
         }
     }
 
@@ -881,8 +884,23 @@ impl BackgroundScheduler {
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
         let mut report = self.tick_tasks(None);
+        for (arc, due) in self.asks_due() {
+            self.asks.work(&self.daemon, &arc, &self.lanes, &due);
+        }
         self.tick_habits(&mut report);
         report
+    }
+
+    /// The jobs that wait for a yes and have something to do now. None while the agent is paused.
+    fn asks_due(&self) -> Vec<(ArcStore, crate::heart::asks::Due)> {
+        if self.daemon.is_paused() || !bundle_db_path(self.daemon.bundle().root()).exists() {
+            return Vec::new();
+        }
+        let Ok(arc) = self.daemon.arc_store() else {
+            return Vec::new();
+        };
+        let due = self.asks.due(&self.daemon, &arc);
+        due.into_iter().map(|due| (arc.clone(), due)).collect()
     }
 
     /// The half of a tick that keeps the store and runs due scheduled tasks, each with `start`
@@ -1579,9 +1597,16 @@ impl BackgroundScheduler {
                     let id = &claimed.task.id;
                     // A turn held for approval isn't run again: approving it may still send.
                     let diagnostic = if waiting_on.is_some() {
+                        let asked = match crate::heart::asks::chat_of(arc, &claimed.task) {
+                            Some((sense, chat)) => format!(
+                                "The question goes to {sense} conversation `{chat}`, which made \
+                                 it, and it goes on once answered there or with"
+                            ),
+                            None => "Decide it with".into(),
+                        };
                         format!(
                             "Reminder `{title}` ({id}) was not delivered to {sense} \
-                             conversation `{conv}`: {why}. Decide it with `ouro-v2 \
+                             conversation `{conv}`: {why}. {asked} `ouro-v2 \
                              approvals`; the reminder will not run again on its own."
                         )
                     } else {
@@ -2040,6 +2065,18 @@ impl BackgroundScheduler {
                     // doesn't hold them up, and one that fires has its task claimed at once.
                     threads.spawn(|| {
                         while wait(interval.min(MONITOR_SCAN_INTERVAL), &never) {
+                            // Each on a thread of its own: one goes on for as long as its turn.
+                            for (arc, due) in this.asks_due() {
+                                let id = due.id().to_string();
+                                let started = std::thread::Builder::new()
+                                    .name("ouro-job-ask".into())
+                                    .spawn_scoped(threads, move || {
+                                        this.asks.work(&this.daemon, &arc, &this.lanes, &due);
+                                    });
+                                if started.is_err() {
+                                    this.asks.leave(&id);
+                                }
+                            }
                             let now_ms = self.daemon.clock().now_ms();
                             if !crate::heart::monitors::scan(&self.daemon, now_ms)
                                 .fired

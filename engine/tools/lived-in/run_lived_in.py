@@ -48,11 +48,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+from agent_run import AgentRun, Child
 
 ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
@@ -474,9 +477,10 @@ class LoopbackServer:
         self.thread.start()
 
     def stop(self) -> None:
-        self.httpd.shutdown()
+        if self.thread.ident is not None:
+            self.httpd.shutdown()
+            self.thread.join(timeout=5)
         self.httpd.server_close()
-        self.thread.join(timeout=5)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1354,7 +1358,8 @@ def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = (),
 def write_synthetic_bundle(parent: Path, webhook_port: int,
                            habits: Optional[Dict[str, str]] = None,
                            extra_senses: Tuple[str, ...] = (),
-                           a2a_port: Optional[int] = None) -> Path:
+                           a2a_port: Optional[int] = None,
+                           mkdir: Optional[Callable[[Path], None]] = None) -> Path:
     """Writes `synthetic-slugger.ouro`: an authentic bundle layout holding only invented data."""
     root = parent / f"{AGENT_NAME}.ouro"
     friend = {
@@ -1381,7 +1386,10 @@ def write_synthetic_bundle(parent: Path, webhook_port: int,
         files[f"habits/{name}"] = text
     for rel, text in files.items():
         path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if mkdir is not None:
+            mkdir(path.parent)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return root
 
@@ -1550,6 +1558,13 @@ class Context:
     artifacts_dir: Optional[Path] = None
     # The Desk every world starts with, as `ouro-v2` downloaded it (see `fetch_desk`).
     desk: Optional[Path] = None
+    defer_verdict: Optional[Callable[[World], None]] = None
+
+
+def _failed(error: Optional[BaseException]) -> bool:
+    if isinstance(error, SystemExit):
+        return error.code not in (None, 0)
+    return isinstance(error, Exception)
 
 
 def imessage_turn_key(guid: str) -> str:
@@ -1620,22 +1635,12 @@ def _copy_if_there(source: str, dest: str) -> None:
     """`shutil.copytree` copier: a server the daemon just stopped may still be closing its
     database, so a file it removes meanwhile is not an error."""
     try:
-        shutil.copy2(source, dest)
+        with open(source, "rb") as contents, open(dest, "xb") as copy:
+            shutil.copyfileobj(contents, copy)
+            os.fchmod(copy.fileno(), stat.S_IMODE(os.fstat(contents.fileno()).st_mode))
     except FileNotFoundError:
         if os.path.exists(source):
             raise
-
-
-def make_temp_root(label: str) -> Path:
-    """A temp dir short enough that `<bundle>/state/sense.sock` fits a Unix socket path."""
-    bases = [None] + (["/tmp"] if os.path.isdir("/tmp") else [])
-    for base in bases:
-        root = Path(tempfile.mkdtemp(prefix=f"ouro-lived-in-{label}-", dir=base))
-        sock = root / f"{AGENT_NAME}.ouro" / "state" / "sense.sock"
-        if len(str(sock).encode()) <= MAX_SOCKET_PATH_BYTES:
-            return root
-        shutil.rmtree(root, ignore_errors=True)
-    raise HarnessError("no temp directory is short enough for the sense socket path")
 
 
 # Where `ouro-v2` keeps the Desk releases it downloads, under its HOME.
@@ -1786,34 +1791,61 @@ class World:
                  extra_senses: Tuple[str, ...] = (), a2a: bool = False) -> None:
         self.ctx = ctx
         self.label = label
-        self.root = make_temp_root(label.lower())
+        self._settings = edit_fault, habits, extra_senses, a2a
+
+    def __enter__(self) -> World:
+        self._run = AgentRun(self.label, f"{AGENT_NAME}.ouro", MAX_SOCKET_PATH_BYTES,
+                             self.ctx.keep_artifacts, CLI_SECONDS)
+        self.root = self._run.root
+        self._servers = ExitStack()
+        try:
+            if self.ctx.keep_artifacts:
+                log(f"scenario {self.label}: keeping artifacts in {self.root}")
+            self._prepare(*self._settings)
+            self.bb.start()
+            self.model.start()
+            self.teams.start()
+            self.credential_file.write_text(json.dumps(
+                {"token": PROVIDER_TOKEN, "base_url": self.model.url}) + "\n")
+            return self
+        except BaseException as err:
+            try:
+                self._servers.close()
+            finally:
+                self._close(_failed(err))
+            raise
+
+    def _prepare(self, edit_fault: Optional[str], habits: Optional[Dict[str, str]],
+                 extra_senses: Tuple[str, ...], a2a: bool) -> None:
         self.home = self.root / "home"
-        self.home.mkdir()
         self.logs = self.root / "logs"
-        self.logs.mkdir()
         secrets = self.root / "secrets"
-        secrets.mkdir(mode=0o700)
+        for directory in (self.home, self.logs, secrets):
+            self._run.mkdir(directory)
         password = f"bb-pass-{os.urandom(6).hex()}"
         self.webhook_secret = f"hook-{os.urandom(6).hex()}"
         self.password_file = secrets / "bluebubbles-password"
         self.password_file.write_text(password + "\n")
         self.webhook_secret_file = secrets / "webhook-secret"
         self.webhook_secret_file.write_text(self.webhook_secret + "\n")
-        self.bb = BlueBubblesMock(password, edit_fault, ctx.edit_stall_s)
+        self.bb = BlueBubblesMock(password, edit_fault, self.ctx.edit_stall_s)
+        self._servers.callback(self.bb.stop)
         self.model = ModelMock()
+        self._servers.callback(self.model.stop)
         self.webhook_port = free_port()
         # The loopback port sense-a2a listens on, named in agent.json; None without an a2a sense.
         self.a2a_port = free_port() if a2a else None
         self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits, extra_senses,
-                                             self.a2a_port)
+                                             self.a2a_port, self._run.mkdir)
         self.credential_file = secrets / "copilot-credential.json"
-        self.daemon: Optional[subprocess.Popen] = None
-        self.sense: Optional[subprocess.Popen] = None
-        self.second: Optional[subprocess.Popen] = None
-        self.a2a: Optional[subprocess.Popen] = None
+        self.daemon: Optional[Child] = None
+        self.sense: Optional[Child] = None
+        self.second: Optional[Child] = None
+        self.a2a: Optional[Child] = None
         # Teams and `sense-teams`, once `start_teams_sense` has started them.
         self.teams = TeamsMock()
-        self.teams_sense: Optional[subprocess.Popen] = None
+        self._servers.callback(self.teams.stop)
+        self.teams_sense: Optional[Child] = None
         self.teams_port = free_port()
         # sense-a2a's key store in this world: the throwaway keychain (macOS), once made, or
         # the key folder (elsewhere). See `a2a_key_store`.
@@ -1824,52 +1856,94 @@ class World:
         tools = [self.home / ".local" / "bin" / t for t in ("whisper-cli", "ffmpeg", "ffprobe")]
         model = self.state / "tools" / "whisper-cpp" / "models" / "ggml-base.en.bin"
         for path in (*tools, model):
-            path.parent.mkdir(parents=True, exist_ok=True)
+            self._run.mkdir(path.parent)
             path.write_text("#!/bin/sh\n")
             path.chmod(0o755)
-        if ctx.desk is not None:
-            shutil.copytree(ctx.desk, self.home / DESK_CACHE)
+        if self.ctx.desk is not None:
+            shutil.copytree(self.ctx.desk, self.home / DESK_CACHE)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
 
-    def __enter__(self) -> "World":
-        self.bb.start()
-        self.model.start()
-        self.teams.start()
-        self.credential_file.write_text(json.dumps(
-            {"token": PROVIDER_TOKEN, "base_url": self.model.url}) + "\n")
-        return self
+    def _close(self, failed: bool) -> None:
+        self._run.finish(failed)
+        if failed and not self.ctx.keep_artifacts:
+            log(f"scenario {self.label}: run failed; artifacts kept in {self.root}")
+
+    def _check_paths(self) -> None:
+        # Don't read a replacement's daemon descriptor or report it as our evidence.
+        try:
+            self._run.request("check")
+        except OSError:
+            try:
+                self._servers.close()
+            finally:
+                self._run.finish(True)
+            raise
 
     def __exit__(self, *exc: Any) -> None:
-        if self.teams_sense is not None:
-            _terminate(self.teams_sense, 5)
-        self.stop_a2a_sense(wait=False)
-        self.stop_second_sense(wait=False)
-        self.stop_sense(wait=False)
-        self.stop_daemon()
-        self.delete_keychain()
-        self.bb.stop()
-        self.model.stop()
-        self.teams.stop()
-        if self.ctx.keep_artifacts or self.ctx.artifacts_dir:
-            (self.root / "artifacts.json").write_text(json.dumps({
-                "bluebubbles": self.bb.snapshot(),
-                "teams": self.teams.calls,
-                "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
-                                    "body": r.body, "status": r.status, "cut": r.cut}
-                                   for r in self.model.requests],
-            }, indent=2))
+        try:
+            self._leave(*exc)
+        except Exception as err:
+            if exc[1] is None:
+                raise
+            # What went wrong inside is the result; this only adds to it.
+            log(f"scenario {self.label}: could not tidy up: {type(err).__name__}: {err}")
+
+    def _leave(self, *exc: Any) -> None:
+        if isinstance(exc[1], KeyboardInterrupt):
+            # An interrupted command can still have a reply in the pipe.
+            # Let EOF stop the children rather than starting another request.
+            try:
+                self._servers.close()
+            finally:
+                self._close(False)
+            return
+        self._check_paths()
+        try:
+            with self._servers:
+                if self.teams_sense is not None:
+                    self.teams_sense.stop()
+                self.stop_a2a_sense(wait=False)
+                self.stop_second_sense(wait=False)
+                self.stop_sense(wait=False)
+                self.stop_daemon()
+                self.delete_keychain()
+        except BaseException as err:
+            self._close(_failed(err))
+            raise
+        if exc[0] is None and self.ctx.defer_verdict:
+            self.ctx.defer_verdict(self)
+        else:
+            self.finish(_failed(exc[1]))
+
+    def finish(self, failed: bool) -> None:
+        if failed or self.ctx.keep_artifacts or self.ctx.artifacts_dir:
+            self._check_paths()
+            try:
+                self._save_artifacts()
+            except BaseException:
+                self._close(True)
+                raise
+        self._close(failed)
+
+    def _save_artifacts(self) -> None:
+        self._run.write(self.root / "artifacts.json", json.dumps({
+            "bluebubbles": self.bb.snapshot(),
+            "teams": self.teams.calls,
+            "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
+                                "body": r.body, "status": r.status, "cut": r.cut}
+                               for r in self.model.requests],
+        }, indent=2))
         if self.ctx.artifacts_dir:
             dest = self.ctx.artifacts_dir / self.label
-            shutil.rmtree(dest, ignore_errors=True)
-            shutil.copytree(self.root, dest, ignore=_ignore_uncopyable,
-                            copy_function=_copy_if_there)
+            try:
+                dest.mkdir(mode=0o700)
+            except FileExistsError:
+                dest = Path(tempfile.mkdtemp(prefix=f"{self.label}-", dir=self.ctx.artifacts_dir))
+            shutil.copytree(self.root, dest, dirs_exist_ok=True, symlinks=True,
+                            ignore=_ignore_uncopyable, copy_function=_copy_if_there)
             log(f"scenario {self.label}: artifacts copied to {dest}")
-        if self.ctx.keep_artifacts:
-            log(f"scenario {self.label}: artifacts kept in {self.root}")
-        else:
-            shutil.rmtree(self.root, ignore_errors=True)
 
     @property
     def state(self) -> Path:
@@ -1883,15 +1957,9 @@ class World:
         return str(self.ctx.bin_dir / name)
 
     def _spawn(self, name: str, args: List[str],
-               env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
-        log_file = (self.logs / f"{name}.log").open("ab")
-        try:
-            return subprocess.Popen([self._bin(name)] + args, stdin=subprocess.DEVNULL,
-                                    stdout=log_file, stderr=subprocess.STDOUT,
-                                    env=self.env if env is None else env,
-                                    start_new_session=True)
-        finally:
-            log_file.close()
+               env: Optional[Dict[str, str]] = None) -> Child:
+        return self._run.spawn([self._bin(name)] + args, self.env if env is None else env,
+                               self.logs / f"{name}.log")
 
     def log_tail(self, name: str, lines: int = 20) -> str:
         path = self.logs / f"{name}.log"
@@ -1903,9 +1971,20 @@ class World:
         self.start_daemon()
         self.start_sense()
 
+    def shut_down(self) -> None:
+        """Stops the daemon the way a person does, and expects it to end cleanly."""
+        code, _, said = self.run_cli("down")
+        try:
+            ended = self.daemon.wait(timeout=10) if code == 0 else None
+        except subprocess.TimeoutExpired:
+            ended = "still running after 10s"
+        if ended != 0:
+            raise HarnessError(f"`ouro-v2 down` exited {code}, the daemon {ended}: {said}")
+        self.stop_daemon()
+
     def restart(self) -> None:
         self.stop_sense(wait=False)
-        self.stop_daemon()
+        self.shut_down()
         self.start()
 
     def start_daemon(self, timeout: float = START_SECONDS) -> None:
@@ -1924,7 +2003,7 @@ class World:
         if not desc or desc.get("pid") != self.daemon.pid:
             return False
         try:
-            status, body = self.control("GET", "/v1/health", timeout=2)
+            status, body = self._request(desc, "GET", "/v1/health", None, 2)
         except OSError:
             return False
         return status == 200 and isinstance(body, dict) and body.get("ok") is True
@@ -1963,7 +2042,7 @@ class World:
         """Stops `sense-ahp`; with `wait`, also waits until the running daemon counts it gone."""
         if self.second is None:
             return
-        _terminate(self.second, 5)
+        self.second.stop()
         self.second = None
         if wait and self.daemon is not None and self.daemon.poll() is None:
             if not wait_until(lambda: self.sense_connected(SECOND_SENSE) is False, 15):
@@ -1996,7 +2075,7 @@ class World:
         """Stops `sense-a2a`; with `wait`, also waits until the running daemon counts it gone."""
         if self.a2a is None:
             return
-        _terminate(self.a2a, 5)
+        self.a2a.stop()
         self.a2a = None
         if wait and self.daemon is not None and self.daemon.poll() is None:
             if not wait_until(lambda: self.sense_connected(A2A_SENSE) is False, 15):
@@ -2040,7 +2119,8 @@ class World:
             self.make_keychain()
             return ["--keychain-service", A2A_KEYCHAIN_SERVICE], self.env
         no_tools = self.root / "no-keychain-tools"
-        no_tools.mkdir(exist_ok=True)
+        self._run.mkdir(no_tools)
+        self._run.mkdir(self.a2a_key_dir)
         return (["--plaintext-key-dir", str(self.a2a_key_dir)],
                 {**self.env, "PATH": str(no_tools)})
 
@@ -2059,7 +2139,7 @@ class World:
         if self.keychain is not None:
             return
         path = self.home / "Library" / "Keychains" / "login.keychain-db"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self._run.mkdir(path.parent)
         code, _, err = self.security("create-keychain", "-p", os.urandom(16).hex(), str(path))
         if code != 0:
             raise HarnessError(f"could not make the world's keychain (security exit {code}): {err}")
@@ -2102,7 +2182,7 @@ class World:
         """`GET <path>` from sense-a2a's listener, over loopback: (status, parsed body)."""
         return http_request("GET", f"http://127.0.0.1:{self.a2a_port}{path}", None, headers, 5)
 
-    def _alive_and_connected(self, proc: Optional[subprocess.Popen], name: str,
+    def _alive_and_connected(self, proc: Optional[Child], name: str,
                              sense_id: str) -> bool:
         if proc is None or proc.poll() is not None:
             raise HarnessError(f"{name} exited:\n{self.log_tail(name)}")
@@ -2123,7 +2203,7 @@ class World:
         so a `start_sense` after it can't take the old connection for the new one."""
         if self.sense is None:
             return
-        _terminate(self.sense, 5)
+        self.sense.stop()
         self.sense = None
         if wait and self.daemon is not None and self.daemon.poll() is None:
             if not wait_until(lambda: self.sense_connected("imessage") is False, 15):
@@ -2132,16 +2212,9 @@ class World:
     def stop_daemon(self) -> None:
         if self.daemon is None:
             return
-        if self.daemon.poll() is None:
-            try:
-                self.control("POST", "/v1/actions/shutdown", {}, timeout=5)
-            except OSError:
-                pass
-            try:
-                self.daemon.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-        _terminate(self.daemon, 5)
+        # A health response can't prove a mutable descriptor belongs to our
+        # child. Stop only the process group the owner actually launched.
+        self.daemon.stop()
         self.daemon = None
 
     # -- doors into the world ------------------------------------------------------------------
@@ -2157,6 +2230,11 @@ class World:
         desc = self.descriptor()
         if not desc:
             raise OSError("daemon descriptor missing")
+        return self._request(desc, method, path, body, timeout)
+
+    @staticmethod
+    def _request(desc: Dict[str, Any], method: str, path: str, body: Any,
+                 timeout: float) -> Tuple[int, Any]:
         return http_request(method, f"http://{desc['addr']}{path}", body,
                             {"Authorization": f"Bearer {desc['token']}"}, timeout)
 
@@ -2176,13 +2254,11 @@ class World:
         command = [self._bin("ouro-v2"), "--bundle", str(self.bundle), *args]
         shown = " ".join(["ouro-v2", "--bundle", "<bundle>", *args])
         try:
-            out = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                                 encoding="utf-8", errors="replace", env=self.env,
-                                 timeout=timeout, check=False)
+            out = self._run.request("run", command, self.env, timeout)
         except subprocess.TimeoutExpired as err:
             raise HarnessError(f"`{shown}` did not finish within {timeout:g}s") from err
-        with (self.logs / "ouro-v2-cli.log").open("a", encoding="utf-8") as transcript:
-            transcript.write(f"$ {shown}\n{out.stdout}{out.stderr}[exit {out.returncode}]\n")
+        self._run.write(self.logs / "ouro-v2-cli.log",
+                        f"$ {shown}\n{out.stdout}{out.stderr}[exit {out.returncode}]\n")
         try:
             parsed = json.loads(out.stdout)
         except ValueError:
@@ -2432,16 +2508,6 @@ def planted_key() -> str:
 def shown_secrets(text: str, secrets: Dict[str, str]) -> List[str]:
     """The names of the `secrets` whose value appears in `text`."""
     return [name for name, value in secrets.items() if value and value in text]
-
-
-def _terminate(proc: subprocess.Popen, timeout: float) -> None:
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=timeout)
 
 
 # --------------------------------------------------------------------------------------------
@@ -3265,7 +3331,7 @@ def scenario_i(ctx: Context) -> ScenarioResult:
                 "sha256": hashlib.sha256(png).hexdigest()}
     with World("I", ctx) as w:
         shot = w.bundle / "screenshots" / SCREENSHOT_NAME
-        shot.parent.mkdir(parents=True, exist_ok=True)
+        w._run.mkdir(shot.parent)
         shot.write_bytes(png)
         w.model.add_rule("screenshot", when_user_says(owner_ask), Reply(
             tool_name="send_message",
@@ -3333,8 +3399,7 @@ def scenario_i(ctx: Context) -> ScenarioResult:
 
 def _train_world(label: str, ctx: Context) -> World:
     # Carry the run settings, not a shared Desk preload. J and L supply their own pinned copy.
-    isolated = Context(ctx.bin_dir, ctx.keep_artifacts, ctx.edit_stall_s, ctx.artifacts_dir)
-    return World(label, isolated)
+    return World(label, replace(ctx, desk=None))
 
 
 def _with_train_skills(w: World) -> None:
@@ -3662,7 +3727,7 @@ def scenario_l(ctx: Context) -> ScenarioResult:
         before = tacit.read_text(encoding="utf-8")
         tacit.write_text(before + TACIT_EDIT, encoding="utf-8")
         records = w.root / "hook-records"
-        records.mkdir()
+        w._run.mkdir(records)
         (w.bundle / "hooks.json").write_text(json.dumps(lived_in_hooks(records), indent=2) + "\n",
                                              encoding="utf-8")
         w.deliver("li-l-2", m2)
@@ -3846,7 +3911,7 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     first = "Watching it now."
     side = when_user_says("You are answering beside yourself.")
     with World("N", ctx) as w:
-        (w.bundle / "notes").mkdir(exist_ok=True)
+        w._run.mkdir(w.bundle / "notes")
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
         # A look-up that is slow: work this long would be handed off, as in AE.
@@ -4028,6 +4093,7 @@ def scenario_p(ctx: Context) -> ScenarioResult:
     note = f"restarted the `{MCP_SERVER}` MCP server"
     with World("P", ctx) as w:
         server_dir = w.root / "mcp"
+        w._run.mkdir(server_dir)
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(server_dir)})
         for n, (ask, text) in enumerate(zip(asks, answers), start=1):
             w.model.add_rule(f"ping-{n}", when_user_ends_with(ask),
@@ -4153,7 +4219,7 @@ def scenario_r(ctx: Context) -> ScenarioResult:
         # token readable by everyone. The owner had written the habit note by hand. The agent is not
         # running: the owner repairs first.
         for folder in ("senses", "sense-tokens"):
-            (w.state / folder).mkdir(parents=True)
+            w._run.mkdir(w.state / folder)
             (w.state / folder).chmod(0o700)
         w.state.chmod(0o755)
         token = os.urandom(32).hex() + "\n"
@@ -4689,7 +4755,7 @@ def copy_of_the_agent(w: World, remote: Path, key: str, machine: str) -> None:
     agent["sync"] = {"enabled": True}
     agent_path.write_text(json.dumps(agent, indent=2) + "\n", encoding="utf-8")
     machine_file = w.home / ".ouro-cli" / "machine.json"
-    machine_file.parent.mkdir(parents=True, exist_ok=True)
+    w._run.mkdir(machine_file.parent)
     machine_file.write_text(json.dumps({"schemaVersion": 1, "machineId": f"machine_{machine}",
                                         "hostnameAliases": [machine]}) + "\n")
     key_file = w.state / "copies.key"
@@ -4720,22 +4786,24 @@ def scenario_v(ctx: Context) -> ScenarioResult:
     prompt = when_user_says(COPIES_HABIT_PROMPT)
     with World("V-first", ctx) as first, World("V-second", ctx) as second:
         remote = first.root / "copies-remote.git"
+        first._run.mkdir(remote)
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], capture_output=True,
                        timeout=30, check=True)
         key = base64.b64encode(os.urandom(32)).decode()
         copy_of_the_agent(first, remote, key, "first-copy")
         copy_of_the_agent(second, remote, key, "second-copy")
+        for w in (first, second):
+            w._run.mkdir(w.bundle / "habits")
         try:
             # 1. The first copy ran on its machine before, alone, and left its note on the remote.
             first.start_daemon()
             noted = wait_until(lambda: "machine_first-copy" in copies_refs(remote), 30, 0.25)
-            first.stop_daemon()
+            first.shut_down()
             # 2. Both machines' bundles get the habit. Its run writes a file, then says so; the
             # first copy's call to the model is held, so its run is under way when its machine
             # goes down. Each time the model is asked, it names a new file.
             habit = habit_note("Copies pulse", "1h", "active")
             for w, machine in ((first, "first-copy"), (second, "second-copy")):
-                (w.bundle / "habits").mkdir(exist_ok=True)
                 (w.bundle / "habits" / f"{COPIES_HABIT_ID}.md").write_text(habit, encoding="utf-8")
                 w.model.add_sequence("pulse", prompt, [Reply(
                     tool_name="write_file",
@@ -5162,7 +5230,7 @@ def scenario_y(ctx: Context) -> ScenarioResult:
         # torn write would leave it: verify must find it is no backup.
         name = path.name if path else ""
         damaged = w.root / "damaged" / (name or "missing.db")
-        damaged.parent.mkdir()
+        w._run.mkdir(damaged.parent)
         page = table_page(path, "habits") if on_disk and path else None
         if page is not None and path:
             damaged.write_bytes(damage_page(path.read_bytes(), page))
@@ -5854,25 +5922,28 @@ def fetch_desk(ctx: Context, into: Path) -> Optional[str]:
     scenario can't fail because this machine lost GitHub for a minute (ouroboros#3944). Returns why
     there is none. A daemon that won't start is left for the scenarios to report."""
     for attempt in range(1, DESK_FETCH_TRIES + 1):
-        with World(f"desk-{attempt}", ctx) as w:
-            try:
+        started = False
+        try:
+            with World(f"desk-{attempt}", ctx) as w:
                 w.start_daemon(FIRST_START_SECONDS)
-            except (HarnessError, OSError) as err:
-                log(f"no Desk for the scenarios to share: {str(err).splitlines()[0]}")
-                return None
-            releases = w.home / DESK_CACHE
+                started = True
+                releases = w.home / DESK_CACHE
 
-            def came() -> List[Path]:
-                # A release is moved here whole, with its stamp already in it.
-                return list(releases.glob("[!.]*/desk/.ouro-desk.json"))
+                def came() -> List[Path]:
+                    # A release is moved here whole, with its stamp already in it.
+                    return list(releases.glob("[!.]*/desk/.ouro-desk.json"))
 
-            if wait_until(came, DESK_FETCH_SECONDS):
+                if not wait_until(came, DESK_FETCH_SECONDS):
+                    raise HarnessError("it did not download")
                 release = came()[0].parent.parent
-                shutil.copytree(release, into / release.name)
+                shutil.copytree(release, into / release.name, dirs_exist_ok=True)
                 ctx.desk = into
                 log(f"Desk downloaded on try {attempt}")
-                return None
-        log(f"Desk did not download on try {attempt} of {DESK_FETCH_TRIES}")
+        except Exception as err:  # A world that failed is kept; trouble tidying one up is only told.
+            why = str(err).splitlines()[0] if str(err) else type(err).__name__
+            log(f"Desk, try {attempt} of {DESK_FETCH_TRIES}: {why}")
+        if ctx.desk is not None or not started:
+            return None
     return (f"could not download Desk from GitHub in {DESK_FETCH_TRIES} tries of "
             f"{DESK_FETCH_SECONDS:.0f}s, so no scenario ran. {why_no_desk()}")
 
@@ -5902,12 +5973,23 @@ def why_no_desk() -> str:
 def run_one(sid: str, ctx: Context) -> ScenarioResult:
     log(f"scenario {sid}: {TITLES[sid]}")
     started = time.monotonic()
+    # A failed check is a normal return, not an exception, so a world waits for the verdict to
+    # know whether to keep its files. V has two.
+    worlds: List[World] = []
+    result: Optional[ScenarioResult] = None
     try:
-        result = SCENARIOS[sid](ctx)
+        result = SCENARIOS[sid](replace(ctx, defer_verdict=worlds.append))
     except HarnessError as err:
         result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
     except Exception as err:  # report, keep going with the other scenarios
         result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
+    finally:
+        for world in worlds:
+            try:
+                world.finish(result is None or not result.passed)
+            except Exception as err:
+                # Files left behind say nothing about the build this scenario judged.
+                log(f"scenario {sid}: could not tidy up: {type(err).__name__}: {err}")
     result.seconds = round(time.monotonic() - started, 1)
     failed = [c.name for c in result.checks if not c.passed]
     verdict = "PASS" if result.passed else "FAIL"
@@ -5947,10 +6029,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--summary", help="also append the scorecard as Markdown to this file "
                                           "(for example a CI job's step summary)")
     parser.add_argument("--keep-artifacts", action="store_true",
-                        help="keep each scenario's temp bundle, logs, and recorded traffic")
+                        help="keep successful runs too; failed runs already print where to look")
     parser.add_argument("--artifacts-dir",
                         help="copy each scenario's bundle, logs and recorded traffic to "
-                             "DIR/<scenario>/ (for a CI job to upload)")
+                             "DIR/<scenario>/ (a fresh name if it exists)")
     parser.add_argument("--edit-stall-seconds", type=float, default=EDIT_STALL_SECONDS,
                         help="how long scenario A holds each edit before answering 504")
     args = parser.parse_args(argv)
@@ -5965,8 +6047,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds, artifacts_dir)
     first_starts = warm_up(ctx)
-    with tempfile.TemporaryDirectory(prefix="ouro-lived-in-desk-") as kept:
-        no_desk = fetch_desk(ctx, Path(kept))
+    # A private owner holds the shared Desk, so it goes even if this script is killed.
+    shared = AgentRun("desk", "kept", MAX_SOCKET_PATH_BYTES, False, CLI_SECONDS)
+    try:
+        no_desk = fetch_desk(ctx, shared.root / "kept")
         if no_desk:
             log(f"error: {no_desk}")
             if args.summary:
@@ -5974,6 +6058,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     handle.write(f"### Lived-in release gate: did not run\n\nIt {no_desk}.\n")
             return 2
         results = run(ids, ctx)
+    finally:
+        try:
+            shared.finish(False)
+        except Exception as err:
+            log(f"could not tidy up the shared Desk: {type(err).__name__}: {err}")
     build = describe_build(bin_dir)
     build["first_start_seconds"] = first_starts
     card = build_scorecard(results, args.mode, build)
