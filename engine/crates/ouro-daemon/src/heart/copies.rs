@@ -2191,9 +2191,8 @@ impl OtherCopies for Copies {
         if state.any_says(key, |t| t.state == "done" || t.went_out == Some(true)) {
             return Say::Done;
         }
-        // A copy that starts acts after `SETTLE` at the soonest, and an awake one reads the notes
-        // more often than that. So another can have said a line only if this machine was away for
-        // that long since it was handed over, or restarted.
+        // A copy that starts acts after `SETTLE` at the soonest, so another can have said a line
+        // only if this one restarted, or read no notes for that long, since it was handed over.
         let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SETTLE;
         let stale = now.saturating_sub(state.read_ms) >= SETTLE
             && (state.blind_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);

@@ -114,7 +114,7 @@ impl Host {
             let mut chats_waiting = HashSet::new();
             for job in round {
                 let chat = conv_key(&job.params.transport, &job.params.conversation_id);
-                let say = if chats_waiting.contains(&chat) {
+                let mut say = if chats_waiting.contains(&chat) {
                     Say::Wait
                 } else {
                     self.judge(copies, &job, &chat)
@@ -124,8 +124,8 @@ impl Host {
                     continue;
                 }
                 if say == Say::Done && !self.confirm_reminder(&job, copies.given(&job.key)) {
-                    chats_waiting.insert(chat);
-                    continue;
+                    // Its own turn records that later, without holding up the chat.
+                    say = Say::Act;
                 }
                 if say == Say::Act {
                     self.start(job.clone());

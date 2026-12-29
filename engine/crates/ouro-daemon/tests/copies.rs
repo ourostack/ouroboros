@@ -4775,9 +4775,11 @@ fn told_of_the_line(copy: &Copy) -> Option<ReminderRelay> {
 /// last note. Its database is then copied.
 fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
     let (w, first, teams, hangs) = copied_with_teams_up(false);
-    w.clock.advance(quiet);
-    // Alone, it reads far more often than it writes.
-    first.copies.beat();
+    // Alone, it reads each minute and writes a note only every 15.
+    for _ in 0..quiet / MINUTE {
+        w.clock.advance(MINUTE);
+        first.copies.beat();
+    }
     hand_a_line(&first);
     w.copy_database();
     (w, first, teams, hangs)
