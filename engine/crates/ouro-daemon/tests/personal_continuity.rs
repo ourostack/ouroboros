@@ -907,8 +907,8 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
     assert!(!volatile.contains("flight confirmation"), "{volatile}");
 }
 
-/// A model that reads memories: it answers with the numbers of the lines that have `wanted`, or
-/// fails, and keeps what it was asked.
+/// A model that reads memories: it answers with the numbers of the lines that have `wanted`, with
+/// an empty list when that is empty, or fails, and keeps what it was asked.
 struct Reader {
     wanted: Option<&'static str>,
     asked: Mutex<Vec<String>>,
@@ -921,10 +921,13 @@ impl ModelExecutor for Reader {
             .wanted
             .ok_or(ModelError::Unavailable("no network".into()));
         let answer = wanted.map(|wanted| {
+            if wanted.is_empty() {
+                return "Only repeated words.\nPICKS []".to_string();
+            }
             let numbers = asked.lines().filter(|line| line.contains(wanted));
             let numbers: Vec<_> = numbers.filter_map(|l| l.split(' ').next()).collect();
             // Models sometimes repeat a number, or name one that isn't there.
-            format!("[{0}, {0}, 90210]", numbers.join(", "))
+            format!("PICKS [{0}, {0}, 90210]", numbers.join(", "))
         });
         self.asked.lock().unwrap().push(asked);
         Ok(Box::new(
@@ -1027,6 +1030,47 @@ fn a_model_that_names_nothing_leaves_the_order_as_it_was() {
     // The number it made up is not a line, and never becomes one.
     assert!(why.contains("named none of them"), "{why}");
     assert_eq!(found["hit_count"], 5);
+}
+
+#[test]
+fn a_model_that_says_none_matters_is_quoted_with_the_order_it_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = reading(dir.path(), Some(""));
+    write(
+        &h.root,
+        "desk/_record/diary/2026-10-01.md",
+        "- Cedric is allergic to latex",
+    );
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.ok("recall_memory", search);
+    let why = found["searched"].as_str().unwrap();
+    assert!(why.contains("none that matters"), "{why}");
+    let order = found["order"].as_str().unwrap();
+    assert!(order.contains("then warnings, then the rest"), "{order}");
+    assert_eq!(found["hits"][0]["found_as"], Value::Null, "{found}");
+    assert_eq!(found["hits"][1]["found_as"], "warning", "{found}");
+    assert_eq!(found["hits"][2]["found_as"], "close", "{found}");
+}
+
+#[test]
+fn the_lesser_search_is_owned_up_to_whenever_something_was_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), None);
+    let search = |query: &str, limit| {
+        let input = json!({"query": query, "also": ["pet"], "limit": limit});
+        h.ok("recall_memory", input)
+    };
+    // The first fails and the second leaves the model to rest.
+    for _ in 0..2 {
+        let found = search("Cedric interview", 5);
+        let why = found["searched"].as_str().unwrap();
+        assert!(why.contains("matching words alone"), "{why}");
+    }
+    // Shown whole, there was nothing for a model to choose.
+    let whole = search("before ten", 30);
+    assert!(whole["hit_count"].as_u64().unwrap() > 0, "{whole}");
+    assert_eq!(whole["searched"], Value::Null, "{whole}");
+    assert!(!model.asked.lock().unwrap().is_empty());
 }
 
 #[test]

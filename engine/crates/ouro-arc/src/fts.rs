@@ -1559,10 +1559,12 @@ fn has_word(title: &str, text: &str, word: &str) -> bool {
 }
 
 /// Memories to pick from. `newest` is where in `hits` the newest entry that has every word asked
-/// for is, if any has them. A profile or habit is it only when nothing else has them.
+/// for is, if any has them. A profile or habit is it only when nothing else has them. `more` says
+/// that something else matched and had no place.
 pub struct Candidates {
     pub hits: Vec<MemoryHit>,
     pub newest: Option<usize>,
+    pub more: bool,
 }
 
 /// How many hits a search returns, and how many of those warnings may take.
@@ -1572,7 +1574,8 @@ struct Places {
     warnings: usize,
 }
 
-/// How many of `limit` places warnings may take in a word search: a third, and one of any two.
+/// How many of `limit` places a word search keeps for warnings: a third, and one of any two. More
+/// warnings take only places nothing else needs.
 pub fn warning_places(limit: usize) -> usize {
     (limit / 3).max(usize::from(limit > 1))
 }
@@ -1680,7 +1683,8 @@ fn worded_recall(
             warnings.push((found.line, hit));
         }
     }
-    let mut hits = every_word_recall(tx, query, kinds, limit - warnings.len(), now_ms, keep)?;
+    let room = limit - warnings.len();
+    let mut hits = every_word_recall(tx, query, kinds, room, now_ms, keep)?;
     // A record is one hit; a file has one for each line worth showing.
     let same = |shown: &MemoryHit, hit: &MemoryHit, line: usize| {
         shown.kind == hit.kind
@@ -1698,30 +1702,44 @@ fn worded_recall(
         }
     });
     let every_word = hits.len();
-    let warned: HashSet<usize> = warnings.iter().map(|(line, _)| *line).collect();
+    let mut seen: HashSet<usize> = warnings.iter().map(|(line, _)| *line).collect();
     hits.extend(warnings.into_iter().map(|(_, warning)| warning));
-    for found in &ranked.close {
-        if hits.len() >= limit {
-            break;
-        }
-        if warned.contains(&found.line) {
+    let close = ranked.close.iter().map(|found| (found, FoundAs::Close));
+    let warnings = ranked
+        .warnings
+        .iter()
+        .map(|found| (found, FoundAs::Warning));
+    let mut more = false;
+    for (found, found_as) in close.chain(warnings) {
+        if !seen.insert(found.line) {
             continue;
         }
-        let Some(hit) = hit_of(found, FoundAs::Close)? else {
+        let Some(hit) = hit_of(found, found_as)? else {
             continue;
         };
-        if !hits[..every_word]
+        if hits[..every_word]
             .iter()
             .any(|shown| same(shown, &hit, found.line))
         {
-            hits.push(hit);
+            continue;
         }
+        if hits.len() >= limit {
+            more = true;
+            break;
+        }
+        hits.push(hit);
+    }
+    // The index also matches the start of a word, which the ranker may not.
+    if !more && every_word >= room {
+        let wider = every_word_recall(tx, query, kinds, limit + 1, now_ms, keep)?;
+        let shown = |hit: &MemoryHit| hits.iter().any(|h| h.kind == hit.kind && h.id == hit.id);
+        more = !wider.iter().all(shown);
     }
     let newest = hits[..every_word]
         .iter()
         .position(|hit| is_news(&hit.kind))
         .or((every_word > 0).then_some(0));
-    Ok(Candidates { hits, newest })
+    Ok(Candidates { hits, newest, more })
 }
 
 /// A profile's or habit's time is its last touch, not news on the subject.
@@ -2076,17 +2094,30 @@ impl ArcStore {
         options: &MemorySearchOptions,
         keep: &dyn Fn(&MemoryHit) -> bool,
     ) -> Result<Vec<MemoryHit>> {
+        if let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            let found = self.recall_closest(query, also, options, keep)?;
+            return Ok(found.hits);
+        }
         let kinds = normalize_kinds(&options.kinds)?;
         let limit = effective_limit(options.limit);
-        let query = query.map(str::trim).filter(|q| !q.is_empty());
-        self.read_transaction(|tx| match query {
-            Some(q) => {
-                let warnings = warning_places(limit);
-                let places = Places { limit, warnings };
-                worded_recall(tx, q, also, &kinds, places, options.now_ms, keep)
-                    .map(|found| found.hits)
-            }
-            None => listed_recall(tx, &kinds, limit, keep),
+        self.read_transaction(|tx| listed_recall(tx, &kinds, limit, keep))
+    }
+
+    /// [`ArcStore::recall_memory_worded`] for a query, saying whether `options.limit` left any
+    /// match out.
+    pub fn recall_closest(
+        &self,
+        query: &str,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+    ) -> Result<Candidates> {
+        let kinds = normalize_kinds(&options.kinds)?;
+        let limit = effective_limit(options.limit);
+        let warnings = warning_places(limit);
+        let places = Places { limit, warnings };
+        self.read_transaction(|tx| {
+            worded_recall(tx, query, also, &kinds, places, options.now_ms, keep)
         })
     }
 
