@@ -7,9 +7,9 @@
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
-use crate::heart::monitors;
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
+use crate::heart::{asks, monitors};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -902,6 +902,7 @@ impl ScheduleTools {
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
+        let noted = asks::note_cancel(&self.store, id, &ctx.session_id);
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -909,6 +910,11 @@ impl ScheduleTools {
             "cancelled": true,
             "task": task,
         });
+        if let Err(e) = noted {
+            payload["warning"] = json!(format!(
+                "If it waits for a yes, that question stays open: {e}"
+            ));
+        }
         if let Some(job) = job {
             payload["job"] = json!(job);
         } else if let Some(copies) = copies {
