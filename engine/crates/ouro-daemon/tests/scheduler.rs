@@ -1218,6 +1218,20 @@ fn manual_heartbeat(low_disk: bool) {
         .unwrap()
         .unwrap();
     let messages: Vec<ouro_core::Message> = serde_json::from_str(&history).unwrap();
+    let calls = store
+        .query_readonly(
+            "SELECT turn_id FROM model_calls WHERE habit_id = 'heartbeat'",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(calls.row_count, 1);
+    assert!(
+        messages[0]
+            .id
+            .as_deref()
+            .unwrap()
+            .ends_with(calls.rows[0]["turn_id"].as_str().unwrap())
+    );
     if low_disk {
         assert_eq!(messages[1].text(), "Storage needs attention.");
     } else {
