@@ -841,6 +841,15 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
 
 #[test]
 fn private_pictures_do_not_exhaust_a_guests_picture_repair() {
+    check_filtered_picture_repair(true);
+}
+
+#[test]
+fn unavailable_saved_pictures_do_not_exhaust_a_guests_picture_repair() {
+    check_filtered_picture_repair(false);
+}
+
+fn check_filtered_picture_repair(private_results: bool) {
     use base64::Engine as _;
     let w = world();
     let picture = |shade| {
@@ -855,7 +864,15 @@ fn private_pictures_do_not_exhaust_a_guests_picture_repair() {
     };
     let refused = picture(0);
     let good = picture(255);
-    let private: Vec<_> = (1..=8).map(picture).collect();
+    let hidden: Vec<_> = (1..=8)
+        .map(|n| {
+            if private_results {
+                picture(n)
+            } else {
+                format!("session-media:{n:064x}")
+            }
+        })
+        .collect();
     let opening = |trust| {
         ContentBlock::text(
             ouro_mind::prompt::render_turn_context(&format!(
@@ -870,7 +887,10 @@ fn private_pictures_do_not_exhaust_a_guests_picture_repair() {
             ContentBlock::media(&refused, "image/png", None),
         ]),
         Message::assistant_text("The first picture arrived."),
-        Message::user(vec![opening("Family"), ContentBlock::text("Read privately.")]),
+        Message::user(vec![
+            opening(if private_results { "Family" } else { "Friend" }),
+            ContentBlock::text("Read these pictures."),
+        ]),
         Message::assistant(vec![ContentBlock::tool_use(
             "private",
             "view_image",
@@ -878,9 +898,9 @@ fn private_pictures_do_not_exhaust_a_guests_picture_repair() {
         )]),
         Message::user(vec![ContentBlock::tool_result_with_media(
             "private",
-            "private pictures",
+            "earlier pictures",
             false,
-            private
+            hidden
                 .iter()
                 .map(|handle| ContentBlock::media(handle, "image/png", None))
                 .collect(),
@@ -906,8 +926,10 @@ fn private_pictures_do_not_exhaust_a_guests_picture_repair() {
     let model = ScriptedModel::new(Box::new(move |request, _| {
         let handles: Vec<_> = request.messages.iter().flat_map(Message::media_handles).collect();
         assert!(
-            handles.iter().all(|handle| !private.iter().any(|p| p == handle)),
-            "private pictures reached a guest"
+            handles
+                .iter()
+                .all(|handle| !hidden.iter().any(|p| p.as_str() == *handle)),
+            "hidden or unavailable pictures reached the provider"
         );
         if handles.contains(&refused.as_str()) {
             return Err(ModelError::InvalidRequest("one picture was refused".into()));
