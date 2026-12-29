@@ -5,7 +5,8 @@
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
-use ouro_core::exec::{CancelToken, ManualClock, ToolCall, Trust, UnderWay};
+use ouro_core::exec::{Alive, CancelToken, ManualClock, ToolCall, Trust, UnderWay};
+use ouro_sense_host::config::HostConfig;
 use ouro_sense_host::host::Said;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{
@@ -48,6 +49,15 @@ impl Chat {
         held: bool,
         busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
     ) -> Self {
+        Self::with(|c| c.settle_ms = 0, caps, held, busy)
+    }
+
+    fn with(
+        tweak: impl FnOnce(&mut HostConfig),
+        caps: Capabilities,
+        held: bool,
+        busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+    ) -> Self {
         let (side, beside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Gate::default()));
         let (asked, wait) = (side.clone(), beside.clone());
         let runner = FnRunner::new(move |req, on_delta| {
@@ -65,7 +75,7 @@ impl Chat {
             TurnReply::Text(format!("side: {nth}"))
         });
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-        let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
+        let rig = rig_on(clock.clone(), runner.clone(), tweak);
         let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
         assert!(client.wait_connected(T));
         Self {
@@ -1758,6 +1768,34 @@ fn what_was_paused_can_carry_on() {
         wait_for("it to go on", || !turn.is_paused());
     }
     assert!(!turn.is_cancelled());
+    chat.end(&gate);
+}
+
+/// A pause may outlast a command's limit, and the command has the rest of its time afterwards.
+#[test]
+fn a_paused_turn_is_not_taken_for_dead() {
+    let gate = Arc::new(Gate::default());
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let (busy, held) = (gate.clone(), turns.clone());
+    let dies_soon = |c: &mut HostConfig| (c.settle_ms, c.stall_ms) = (0, 500);
+    let chat = Chat::with(dies_soon, typing(), false, move |req, _| {
+        held.lock().unwrap().push(req.cancel.clone());
+        let _limit = req.cancel.within(Duration::from_secs(1), Alive::Command);
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    let turn = turns.lock().unwrap()[0].clone();
+    chat.nora("k2", "wait");
+    wait_for("the pause", || turn.is_paused());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!turn.is_abandoned(), "it died while it was paused");
+    chat.nora("k3", "carry on");
+    wait_for("it to go on", || !turn.is_paused());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!turn.is_abandoned(), "it died once it went on");
+    assert_eq!(turns.lock().unwrap().len(), 1);
     chat.end(&gate);
 }
 
