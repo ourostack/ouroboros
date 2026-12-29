@@ -7724,6 +7724,11 @@ impl Daemon {
         let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
         let req = &TurnRequest {
             trust: req.trust.min(asker.unwrap_or(req.trust)),
+            expects_result: req.expects_result
+                || req
+                    .session
+                    .strip_prefix("scheduled:")
+                    .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some()),
             ..req.clone()
         };
         let origin = checkpoint

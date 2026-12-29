@@ -63,10 +63,17 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
+    world_with_tool(model, None)
+}
+
+fn world_with_tool(
+    model: Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "handy", json!({}));
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
-    let (daemon, scheduler) = open(&root, &clock, &model);
+    let (daemon, scheduler) = open_with_tool(&root, &clock, &model, tool);
     let teams = Some(TeamsSense::connect(&daemon, &root));
     World {
         teams,
@@ -84,7 +91,20 @@ fn open(
     clock: &Arc<ManualClock>,
     model: &Arc<ScriptedModel>,
 ) -> (Arc<Daemon>, BackgroundScheduler) {
-    let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+    open_with_tool(root, clock, model, None)
+}
+
+fn open_with_tool(
+    root: &Path,
+    clock: &Arc<ManualClock>,
+    model: &Arc<ScriptedModel>,
+    tool: Option<Arc<dyn ouro_core::ToolExecutor>>,
+) -> (Arc<Daemon>, BackgroundScheduler) {
+    let mut daemon = Daemon::open(root).unwrap().with_clock(clock.clone());
+    if let Some(tool) = tool {
+        daemon = daemon.with_extra_tools(tool);
+    }
+    let daemon = Arc::new(daemon);
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
         Arc::clone(model) as Arc<dyn ModelExecutor>,
@@ -350,6 +370,81 @@ fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
 }
 
 #[test]
+fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
+    use ouro_core::policy::ApprovalAnswer;
+    use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+    use ouro_mind::LaneName;
+
+    struct Step(Arc<AtomicUsize>);
+
+    impl ToolExecutor for Step {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new(
+                    "synthetic_step",
+                    "Record a fictional approved step",
+                    json!({"type": "object"}),
+                )
+                .with_effect(Effect::Consequential, true),
+            ]
+        }
+
+        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            assert!(ctx.approved);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::ok("The fictional step was recorded.")
+        }
+    }
+
+    for ending in ["blank", "answer", "rest"] {
+        let effects = Arc::new(AtomicUsize::new(0));
+        let w = world_with_tool(
+            model(|_, _| Ok(call("step", "synthetic_step", json!({})))),
+            Some(Arc::new(Step(Arc::clone(&effects)))),
+        );
+        w.hand_off(&comparison());
+        w.settle();
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+        let approvals = w.daemon.approvals_snapshot().unwrap();
+        let approval = &approvals["approvals"][0];
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let resumed = ScriptedModel::new(move |n, request| {
+            assert!(has_result(request), "the approved effect is already in history");
+            Ok(match ending {
+                "rest" => call(
+                    "rest",
+                    "rest",
+                    json!({"reason": "The step is already filed."}),
+                ),
+                "answer" if n > 0 => say("The approved step is complete."),
+                _ => say(" \n "),
+            })
+        });
+        let result = w.daemon.decide_approval_arc(
+            &answer,
+            None,
+            LaneName::Outward,
+            Arc::clone(&resumed) as Arc<dyn ModelExecutor>,
+        );
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        assert_eq!(resumed.requests().len(), if ending == "rest" { 1 } else { 2 });
+        match ending {
+            "blank" => {
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains("no result") && why.contains("EndTurn"), "{why}");
+            }
+            "answer" => assert_eq!(result.unwrap().text, "The approved step is complete."),
+            _ => assert!(result.unwrap().rest.is_some()),
+        }
+    }
+}
+
+#[test]
 fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
@@ -605,6 +700,9 @@ fn a_new_stretch_without_a_reply_does_not_report_the_previous_stretchs_answer() 
         r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
     )
     .unwrap();
+    w.settle();
+    std::fs::remove_file(w.root.join("hooks.json")).unwrap();
+    w.clock.advance(MINUTE);
     w.settle();
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
