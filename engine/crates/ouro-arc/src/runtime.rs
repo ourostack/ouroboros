@@ -2,7 +2,7 @@
 
 use crate::error::{ArcError, Result};
 use crate::retention::{Custody, history_saved};
-use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
+use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT, Tx};
 use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
@@ -29,6 +29,76 @@ const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
+}
+
+impl Tx<'_> {
+    /// Reads approval facts in the caller's snapshot, without opening another transaction.
+    pub fn get_approval_checkpoint_and_disposition(
+        &self,
+        id: &str,
+    ) -> Result<(Option<ApprovalCheckpoint>, Option<ApprovalDisposition>)> {
+        let body: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT body FROM approvals WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let checkpoint = body
+            .map(|raw| {
+                serde_json::from_str::<ApprovalCheckpoint>(&raw).map_err(|e| ArcError::CorruptRow {
+                    table: "approvals".into(),
+                    id: id.into(),
+                    detail: e.to_string(),
+                })
+            })
+            .transpose()?;
+        let disp_raw: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT payload FROM side_effect_payloads WHERE idempotency_key = ?1",
+                params![approval_disposition_key(id)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let disposition = disp_raw
+            .map(|raw| -> Result<Option<ApprovalDisposition>> {
+                let value: serde_json::Value = serde_json::from_str(&raw)?;
+                value
+                    .get("disposition")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(ArcError::from)
+            })
+            .transpose()?
+            .flatten();
+        Ok((checkpoint, disposition))
+    }
+
+    /// Lists checkpoints in the caller's snapshot, including expired ones when no cutoff is given.
+    pub fn list_approvals(&self, now_ms: Option<u64>) -> Result<Vec<ApprovalCheckpoint>> {
+        let cutoff = now_ms.map(|ms| to_i64(ms, "now_ms")).transpose()?;
+        let mut stmt = self.conn().prepare(
+            "SELECT id, body FROM approvals WHERE (?1 IS NULL OR expires_at_ms > ?1) \
+             ORDER BY expires_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, body)| {
+                serde_json::from_str(&body).map_err(|e| ArcError::CorruptRow {
+                    table: "approvals".into(),
+                    id,
+                    detail: e.to_string(),
+                })
+            })
+            .collect()
+    }
 }
 
 fn session_history_blob_key(session_id: &str) -> String {
@@ -359,47 +429,7 @@ impl ArcStore {
                 Some("simulated transient approval snapshot read failure".into()),
             )));
         }
-        let disp_key = approval_disposition_key(id);
-        self.read_transaction(|tx| {
-            let body: Option<String> = tx
-                .conn()
-                .query_row(
-                    "SELECT body FROM approvals WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let checkpoint = body
-                .map(|raw| {
-                    serde_json::from_str::<ApprovalCheckpoint>(&raw).map_err(|e| {
-                        ArcError::CorruptRow {
-                            table: "approvals".into(),
-                            id: id.into(),
-                            detail: e.to_string(),
-                        }
-                    })
-                })
-                .transpose()?;
-            let disp_raw: Option<String> = tx
-                .conn()
-                .query_row(
-                    "SELECT payload FROM side_effect_payloads WHERE idempotency_key = ?1",
-                    params![disp_key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let disposition = disp_raw
-                .map(|raw| -> Result<Option<ApprovalDisposition>> {
-                    let v: serde_json::Value = serde_json::from_str(&raw)?;
-                    let Some(val) = v.get("disposition").cloned() else {
-                        return Ok(None);
-                    };
-                    Ok(Some(serde_json::from_value(val)?))
-                })
-                .transpose()?
-                .flatten();
-            Ok((checkpoint, disposition))
-        })
+        self.read_transaction(|tx| tx.get_approval_checkpoint_and_disposition(id))
     }
 
     /// Atomically persists `disposition` for `id` and deletes the approval checkpoint in a single
@@ -1218,28 +1248,7 @@ impl ArcStore {
     /// Lists pending approval checkpoints, ordered by expiry then id.
     /// When `now_ms` is `Some`, expired checkpoints are excluded.
     pub fn list_approvals(&self, now_ms: Option<u64>) -> Result<Vec<ApprovalCheckpoint>> {
-        let cutoff = now_ms.map(|ms| to_i64(ms, "now_ms")).transpose()?;
-        self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "SELECT id, body FROM approvals WHERE (?1 IS NULL OR expires_at_ms > ?1) \
-                 ORDER BY expires_at_ms ASC, id ASC",
-            )?;
-            let rows = stmt
-                .query_map(params![cutoff], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut out = Vec::with_capacity(rows.len());
-            for (id, body) in rows {
-                let cp = serde_json::from_str(&body).map_err(|e| ArcError::CorruptRow {
-                    table: "approvals".into(),
-                    id,
-                    detail: e.to_string(),
-                })?;
-                out.push(cp);
-            }
-            Ok(out)
-        })
+        self.read_transaction(|tx| tx.list_approvals(now_ms))
     }
 
     /// Drops expired approvals; returns how many.

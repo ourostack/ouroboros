@@ -764,6 +764,132 @@ fn two_copies_start_one_follow_up() {
 }
 
 #[test]
+fn two_copies_start_one_follow_up_but_not_past_a_lost_approval() {
+    for interrupted in [false, true] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(3 * MINUTE, &[&a, &b]);
+        for copy in [&a, &b] {
+            copy.store
+                .put_record(
+                    ouro_arc::KIND_OBLIGATIONS,
+                    "proof",
+                    &json!({
+                        "status":"asked", "words":"Bring the synthetic proofs.",
+                        "origin":{"key":"imessage:synthetic-chat"},
+                        "steps":[{"step":"bring the proofs", "done":null}]
+                    }),
+                )
+                .unwrap();
+        }
+        a.store.record_inbound(&ouro_arc::InboundEvent {
+            transport:"cli", idempotency_key:"begun",
+            payload:&json!({"session":"helper", "message":"Promise-Step: proof#1", "trust":"own"}),
+        }, T0).unwrap();
+        a.store.begin_turn("begun", 3, T0).unwrap();
+        a.store.note_turn_step("begun").unwrap();
+        a.store.complete_turn("begun").unwrap();
+        let mut turn = TurnRequest::new("carry-check", "Check previously begun work.");
+        turn.trust = Trust::Own;
+        a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let task = a
+            .store
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id.starts_with("promise-carry-"))
+            .unwrap();
+        w.clock.advance(8 * MINUTE);
+        assert!(!a.copies.observing());
+        let checkpoint = ouro_core::policy::ApprovalCheckpoint::new(
+            &ouro_core::SeqRng::default(),
+            "synthetic",
+            &format!("scheduled:{}", task.id),
+            &ouro_core::ToolCall {
+                id: "synthetic-call".into(),
+                name: "synthetic_action".into(),
+                input: json!({"private":"synthetic-private-input"}),
+            },
+            w.clock.now_ms(),
+            SECOND,
+            0,
+            vec![],
+        );
+        ouro_core::policy::ApprovalStore::put(&a.store, &checkpoint).unwrap();
+        let mut ending = TurnRequest::new(
+            &format!("scheduled:{}", task.id),
+            "The synthetic action awaits its original approval.",
+        );
+        ending.trust = Trust::Own;
+        a.daemon.run_turn(&ending, &SyntheticModel).unwrap();
+        assert!(
+            a.store
+                .list("promise_carries")
+                .unwrap()
+                .iter()
+                .all(|record| record.body["approvals"].get(&checkpoint.id).is_none())
+        );
+        let record = a
+            .store
+            .get_record(ouro_arc::KIND_SCHEDULED_TASKS, &task.id)
+            .unwrap()
+            .unwrap();
+        let mut body = record.body;
+        body["status"] = json!("failed");
+        body["enabled"] = json!(false);
+        a.store
+            .cas_update(
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &task.id,
+                record.generation,
+                &body,
+            )
+            .unwrap();
+        a.copies.beat();
+        let facts = a.store.list("promise_carries").unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|record| record.body["approvals"].get(&checkpoint.id).is_some())
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|record| !record.body.to_string().contains("synthetic-private-input"))
+        );
+        if interrupted {
+            a.store
+                .retire_approval_with_disposition(
+                    &checkpoint.id,
+                    ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+                )
+                .unwrap();
+            a.copies.beat();
+        }
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        drop(a);
+        for _ in 0..20 {
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+            let report = b.scheduler.tick();
+            assert!(
+                report
+                    .tasks_ran
+                    .iter()
+                    .all(|id| !id.starts_with("promise-carry-")),
+                "{:?}",
+                report.tasks_ran
+            );
+        }
+        assert_eq!(
+            b.asked("The helper for this previously begun part ended"),
+            0
+        );
+    }
+}
+
+#[test]
 fn one_live_copy_is_first_to_do_what_all_of_them_share() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

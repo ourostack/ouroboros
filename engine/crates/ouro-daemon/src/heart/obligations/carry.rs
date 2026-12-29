@@ -144,11 +144,86 @@ pub(crate) struct Shared {
 
 pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
     let _publication = publication_lock()?;
-    arc.transaction(|tx| {
-        tx.list_records(KIND)?
+    let mut contradictory = BTreeSet::new();
+    let shared = arc.transaction(|tx| {
+        let records = tx.list_records(KIND)?;
+        let states: Vec<(String, u64, Carry)> = records
             .into_iter()
             .map(|record| {
-                let state: Carry = serde_json::from_value(record.body)?;
+                Ok((
+                    record.id,
+                    record.generation,
+                    serde_json::from_value(record.body)?,
+                ))
+            })
+            .collect::<ouro_arc::Result<_>>()?;
+        let checkpoints = if states.iter().any(|(_, _, state)| !state.closed) {
+            tx.list_approvals(None)?
+        } else {
+            Vec::new()
+        };
+        states
+            .into_iter()
+            .map(|(id, generation, mut state)| {
+                if !state.closed {
+                    let before = state.clone();
+                    for checkpoint in &checkpoints {
+                        if state.proof.sessions.contains(&checkpoint.session_id)
+                            || checkpoint
+                                .session_id
+                                .starts_with(&format!("scheduled:{id}-"))
+                            || state.approvals.contains_key(&checkpoint.id)
+                            || state.resolved.contains(&checkpoint.id)
+                            || (state.step == 0
+                                && state.report.as_ref().is_some_and(|body| {
+                                    body["origin"]["key"].as_str()
+                                        == Some(checkpoint.session_id.as_str())
+                                }))
+                        {
+                            state
+                                .approvals
+                                .insert(checkpoint.id.clone(), checkpoint_wait(checkpoint));
+                        }
+                    }
+                    let known: BTreeSet<_> = state
+                        .approvals
+                        .keys()
+                        .chain(state.resolved.iter())
+                        .cloned()
+                        .collect();
+                    for id in known {
+                        let (checkpoint, disposition) =
+                            tx.get_approval_checkpoint_and_disposition(&id)?;
+                        match disposition {
+                            Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown) => {
+                                if state.resolved.contains(&id) {
+                                    contradictory.insert(id.clone());
+                                }
+                                state
+                                    .approvals
+                                    .entry(id)
+                                    .or_insert(ApprovalWait {
+                                        until: checkpoint
+                                            .as_ref()
+                                            .map_or(0, |checkpoint| checkpoint.expires_at_ms),
+                                        guarded: true,
+                                    })
+                                    .guarded = true;
+                            }
+                            Some(_) if checkpoint.is_none() => {
+                                state.approvals.remove(&id);
+                                state.resolved.insert(id);
+                            }
+                            _ if checkpoint.is_some() && state.resolved.contains(&id) => {
+                                contradictory.insert(id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if before != state {
+                        save(tx, &id, Some(generation), &state)?;
+                    }
+                }
                 let task = state
                     .task
                     .as_deref()
@@ -157,14 +232,47 @@ pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
                     .flatten()
                     .map(|record| serde_json::from_value(record.body))
                     .transpose()?;
-                Ok(serde_json::to_value(Shared {
-                    id: record.id,
-                    state,
-                    task,
-                })?)
+                Ok(serde_json::to_value(Shared { id, state, task })?)
             })
             .collect()
-    })
+    })?;
+    if !contradictory.is_empty() {
+        return Err(ouro_arc::ArcError::Invalid {
+            what: "promise continuation",
+            detail: format!(
+                "Conflicting approval facts for {}. Agent-runnable: run `ouro-v2 approvals --json` \
+                 and reconcile the original checkpoints and outside outcomes before sharing continuations.",
+                contradictory.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        });
+    }
+    Ok(shared)
+}
+
+fn checkpoint_wait(checkpoint: &ouro_core::policy::ApprovalCheckpoint) -> ApprovalWait {
+    use ouro_core::policy::ApprovalStage;
+    let lease = match &checkpoint.stage {
+        ApprovalStage::Pending => checkpoint
+            .pending_hold
+            .as_ref()
+            .map(|hold| hold.lease_expires_at_ms),
+        ApprovalStage::Executing {
+            lease_expires_at_ms,
+            ..
+        }
+        | ApprovalStage::Executed {
+            lease_expires_at_ms,
+            ..
+        }
+        | ApprovalStage::Expiring {
+            lease_expires_at_ms,
+            ..
+        } => Some(*lease_expires_at_ms),
+    };
+    ApprovalWait {
+        until: checkpoint.expires_at_ms.max(lease.unwrap_or(0)),
+        guarded: lease.is_some(),
+    }
 }
 
 pub(crate) fn read_shared(value: &Value) -> ouro_arc::Result<Shared> {
