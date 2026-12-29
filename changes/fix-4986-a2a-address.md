@@ -1,1 +1,1 @@
-`ouro connect a2a` no longer drops an agent's saved address when its vault can't be read. It stops, says why and changes nothing. To go on without the vault, give all of `--host`, `--port` and `--public-url`.
+`ouro connect a2a` no longer drops an agent's saved address when its vault, or the file with this machine's ID, can't be read. It stops, says why and changes nothing. To go on without the saved address, give all of `--host`, `--port` and `--public-url`.
