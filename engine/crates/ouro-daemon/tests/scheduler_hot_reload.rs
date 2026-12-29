@@ -865,10 +865,18 @@ fn a_never_run_cron_stays_late_across_midnights_and_restart_but_not_a_cadence_ed
         "habits/standup.md",
         "---\ncadence: 0 10 * * *\n---\nDraft the standup notes.\n",
     );
-    scheduler_for(&daemon, &Recorder::new()).tick();
+    let edited = scheduler_for(&daemon, &Recorder::new()).tick();
+    assert!(edited.errors.is_empty(), "{edited:?}");
     assert!(lateness(&daemon).is_none());
     clock.advance(3 * 60 * MINUTE_MS);
     assert!(lateness(&daemon).unwrap().contains("60 min late"));
+    let anchored = daemon
+        .arc_store()
+        .unwrap()
+        .get_record("habit_first_due", "standup")
+        .unwrap()
+        .unwrap();
+    assert_eq!(anchored.body["cadence"], "0 10 * * *");
     daemon.set_paused(false).unwrap();
     let model = Recorder::new();
     assert_eq!(

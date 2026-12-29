@@ -55,7 +55,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -914,7 +914,13 @@ const HABITS: usize = 1;
 /// Starts a claimed task's turn beside the loop that claimed it, given the pass's time.
 type StartRun<'a> = &'a dyn Fn(&ArcStore, &ClaimedScheduledTask, u64) -> std::io::Result<()>;
 type StartHabit<'a> =
-    &'a dyn Fn(&ArcStore, &Record, &TurnRequest, HabitRun, bool) -> std::io::Result<()>;
+    &'a dyn Fn(&ArcStore, &Record, &TurnRequest, HabitRun, Arc<AtomicUsize>) -> std::io::Result<()>;
+
+fn admit_habit_run(remaining: &AtomicUsize) -> bool {
+    remaining
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
 
 struct HabitRun {
     daemon: Arc<Daemon>,
@@ -1964,7 +1970,8 @@ impl BackgroundScheduler {
         // Every copy of the agent has the same habits: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
-        let mut runs = 0usize;
+        let remaining = Arc::new(AtomicUsize::new(max_runs));
+        let mut started_any = false;
         let habit_records = match arc.list(KIND_HABITS) {
             Ok(list) => list,
             Err(e) => {
@@ -1974,7 +1981,7 @@ impl BackgroundScheduler {
         };
 
         for rec in habit_records {
-            if runs >= max_runs {
+            if remaining.load(Ordering::SeqCst) == 0 {
                 break;
             }
             if self.daemon.is_paused() {
@@ -2037,7 +2044,7 @@ impl BackgroundScheduler {
             // A run earlier in this tick can take minutes, and the habit may have been paused,
             // edited or removed on disk meanwhile: run it only as it still stands, and leave a
             // changed one for the next tick to judge afresh.
-            if runs > 0 && !self.habit_unchanged_since_listed(arc, &rec) {
+            if started_any && !self.habit_unchanged_since_listed(arc, &rec) {
                 self.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -2079,9 +2086,11 @@ impl BackgroundScheduler {
             req.lane = scheduler_lane(&self.daemon);
             req.inbound_key = Some(inbound_key);
             self.habit_stage(&rec.id, "its worker to start the turn");
-            let allow_fix = runs + 1 < max_runs;
+            if !admit_habit_run(&remaining) {
+                break;
+            }
             if let Some(start) = start {
-                if let Err(e) = start(arc, &rec, &req, run, allow_fix) {
+                if let Err(e) = start(arc, &rec, &req, run, Arc::clone(&remaining)) {
                     self.emit(
                         TelemetryEvent::new("scheduler", "habit_not_started", Level::Warn, now_ms)
                             .attr("habit_id", rec.id.as_str())
@@ -2090,9 +2099,9 @@ impl BackgroundScheduler {
                     report.errors.push(e.to_string());
                     break;
                 }
-                runs += 1;
+                started_any = true;
             } else {
-                runs += self.run_habit(arc, &rec, &req, allow_fix, report);
+                started_any |= self.run_habit(arc, &rec, &req, &remaining, report) > 0;
             }
         }
         waiting
@@ -2103,7 +2112,7 @@ impl BackgroundScheduler {
         arc: &ArcStore,
         rec: &Record,
         req: &TurnRequest,
-        allow_fix: bool,
+        remaining: &AtomicUsize,
         report: &mut TickReport,
     ) -> usize {
         if self.daemon.is_paused()
@@ -2114,16 +2123,17 @@ impl BackgroundScheduler {
                 .next_ms
                 .is_none_or(|at| at > self.daemon.clock().now_ms())
         {
+            remaining.fetch_add(1, Ordering::SeqCst);
             return 0;
         }
         self.habit_stage(&rec.id, "its habit turn to start");
         let Some(completed) = self.run_habit_turn(arc, rec, req, report) else {
+            remaining.fetch_add(1, Ordering::SeqCst);
             return 0;
         };
         if rec.id == "heartbeat"
             && completed
             && req.trust == Trust::Family
-            && allow_fix
             && self.habit_unchanged_since_listed(arc, rec)
             && !self.daemon.is_paused()
             && scheduler_lane(&self.daemon) == LaneName::Inner
@@ -2133,6 +2143,7 @@ impl BackgroundScheduler {
                 &self.daemon,
                 arc,
                 self.lanes.executor(LaneName::Inner),
+                || admit_habit_run(remaining),
             ) {
                 Ok(true) => return 2,
                 Ok(false) => {}
@@ -2279,7 +2290,7 @@ impl BackgroundScheduler {
                              rec: &Record,
                              req: &TurnRequest,
                              run: HabitRun,
-                             allow_fix: bool| {
+                             remaining: Arc<AtomicUsize>| {
                                 let (arc, rec, req) = (arc.clone(), rec.clone(), req.clone());
                                 let bg_pair = Arc::clone(&bg_pair);
                                 std::thread::Builder::new()
@@ -2295,7 +2306,7 @@ impl BackgroundScheduler {
                                                 &arc,
                                                 &rec,
                                                 &req,
-                                                allow_fix,
+                                                &remaining,
                                                 &mut TickReport::default(),
                                             );
                                         }

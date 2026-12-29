@@ -74,7 +74,7 @@ impl ModelExecutor for HoldsLong {
         // Without the harness's evidence in front, which may name other tasks.
         let evidence = user.and_then(turn_context_of).unwrap_or_default();
         let asked = text.strip_prefix(evidence).unwrap_or(&text);
-        let task = ["long", "next", "next-task", "boom"]
+        let task = ["long", "next", "next-task", "boom", "heartbeat"]
             .into_iter()
             .find(|id| !asked.starts_with("/tool") && asked.contains(&format!("Run {id}.")))
             .unwrap_or("other");
@@ -87,7 +87,7 @@ impl ModelExecutor for HoldsLong {
             drop(turns);
             panic!("boom went off");
         }
-        if task == "long" {
+        if task == "long" || task == "heartbeat" {
             // Longer than a test waits, and not forever: one that panics must still end.
             turns = self
                 .changed
@@ -243,6 +243,51 @@ impl World {
         assert_eq!(starts, 1, "long ran again beside itself: {seen:?}");
         assert_eq!(self.status("long"), "completed");
         assert_eq!(self.status(id), "completed");
+    }
+}
+
+#[test]
+fn background_habits_and_the_heartbeat_followup_share_the_pass_limit() {
+    for (limit, another_habit, expects_fix) in
+        [(1, false, false), (2, false, true), (2, true, false)]
+    {
+        let w = World::new();
+        w.habit("heartbeat");
+        if another_habit {
+            w.habit("next");
+        }
+        std::fs::create_dir_all(w.root.join("desk/_friction")).unwrap();
+        std::fs::write(
+            w.root.join("desk/_friction/send.json"),
+            r#"{"fingerprint":"send","occurrences":3}"#,
+        )
+        .unwrap();
+        let config = SchedulerConfig {
+            tick_interval: Duration::from_secs(60 * 60),
+            max_runs_per_tick: limit,
+            ..SchedulerConfig::default()
+        };
+        let handle = BackgroundScheduler::new(w.daemon.clone(), w.model.clone(), config).spawn();
+        let heartbeat_started = w.model.sees("heartbeat started");
+        let next_finished = !another_habit || (heartbeat_started && w.model.sees("next ended"));
+        let held = w.model.seen();
+        w.model.let_go();
+        drop(handle);
+        assert!(heartbeat_started, "{held:?}");
+        assert!(
+            next_finished,
+            "another due habit waited for heartbeat: {held:?}"
+        );
+        assert!(!held.contains(&"heartbeat ended".to_string()), "{held:?}");
+        let receipts = w.store.list_habit_receipts(None).unwrap();
+        assert!(
+            receipts.iter().all(|r| r.outcome == "completed"),
+            "{receipts:?}"
+        );
+        assert_eq!(w.runs("heartbeat").len(), 1);
+        assert_eq!(w.runs("next").len(), usize::from(another_habit));
+        assert_eq!(w.runs("body-fix").len(), usize::from(expects_fix));
+        assert!(receipts.len() <= limit, "{receipts:?}");
     }
 }
 

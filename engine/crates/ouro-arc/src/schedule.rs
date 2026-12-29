@@ -1557,10 +1557,19 @@ impl ArcStore {
 
     /// Reserve a paid follow-up once, including across overlapping ticks or a restart.
     /// An interrupted dispatch keeps its reservation: it may already have spent the turn.
-    pub fn reserve_habit_turn(&self, receipt: &HabitReceipt) -> Result<Option<u64>> {
+    /// Calls `admit` only for a new paid reservation, inside its write transaction.
+    /// The callback must not reenter the store.
+    pub fn reserve_habit_turn(
+        &self,
+        receipt: &HabitReceipt,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Option<u64>> {
         validate_id("habit receipt id", &receipt.id)?;
         self.transaction(|tx| {
-            if !receipt.paid_turn || tx.get_record(KIND_HABIT_RECEIPTS, &receipt.id)?.is_some() {
+            if !receipt.paid_turn
+                || tx.get_record(KIND_HABIT_RECEIPTS, &receipt.id)?.is_some()
+                || !admit()
+            {
                 return Ok(None);
             }
             tx.put_record(
@@ -1689,17 +1698,29 @@ impl ArcStore {
                 if tx
                     .get_record(KIND_HABITS, id)?
                     .is_none_or(|r| extract_habit_schedule_str(&r.body) != *cadence)
-                    || tx
-                        .get_record("habit_first_due", id)?
-                        .is_some_and(|r| r.body["cadence"].as_str() == cadence.as_deref())
                 {
                     continue;
                 }
-                tx.put_record(
-                    "habit_first_due",
-                    id,
-                    &json!({"at_ms": now_ms, "cadence": cadence}),
-                )?;
+                let body = json!({"at_ms": now_ms, "cadence": cadence});
+                match tx.get_record("habit_first_due", id)? {
+                    Some(previous) => {
+                        if previous.body["cadence"].as_str() == cadence.as_deref()
+                            || (previous.body["cadence"].is_null()
+                                && cadence.as_deref().is_some_and(|c| {
+                                    matches!(
+                                        ScheduleExpr::parse(c),
+                                        Ok(ScheduleExpr::Interval { .. })
+                                    )
+                                }))
+                        {
+                            continue;
+                        }
+                        tx.cas_update("habit_first_due", id, previous.generation, &body)?;
+                    }
+                    None => {
+                        tx.put_record("habit_first_due", id, &body)?;
+                    }
+                }
                 inserted += 1;
             }
             Ok(inserted + removed)
@@ -1742,6 +1763,63 @@ impl ArcStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_habit_due_is_idempotent_under_concurrent_ticks_and_reanchors_an_edited_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        store
+            .put_record(
+                KIND_HABITS,
+                "pulse",
+                &json!({"cadence": "1h", "status": "active"}),
+            )
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let changed = std::thread::scope(|threads| {
+            let barrier = &barrier;
+            let store = &store;
+            let first = threads.spawn(move || {
+                barrier.wait();
+                store.anchor_first_habit_due(1_000).unwrap()
+            });
+            let second = threads.spawn(move || {
+                barrier.wait();
+                store.anchor_first_habit_due(1_001).unwrap()
+            });
+            first.join().unwrap() + second.join().unwrap()
+        });
+        assert_eq!(changed, 1);
+        let first = store
+            .get_record("habit_first_due", "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.anchor_first_habit_due(2_000).unwrap(), 0);
+        assert_eq!(
+            store
+                .get_record("habit_first_due", "pulse")
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        let habit = store.get_record(KIND_HABITS, "pulse").unwrap().unwrap();
+        store
+            .cas_update(
+                KIND_HABITS,
+                "pulse",
+                habit.generation,
+                &json!({"cadence":"0 9 * * *","status":"active"}),
+            )
+            .unwrap();
+        assert_eq!(store.anchor_first_habit_due(3_000).unwrap(), 1);
+        let edited = store
+            .get_record("habit_first_due", "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.body["at_ms"], 3_000);
+        assert_eq!(edited.body["cadence"], "0 9 * * *");
+        assert_eq!(edited.generation, first.generation + 1);
+    }
+
     #[test]
     fn an_older_build_reads_the_agents_own_task_as_friend() {
         let saved = |trust: &str| {

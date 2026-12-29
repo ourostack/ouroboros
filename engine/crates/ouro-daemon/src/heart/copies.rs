@@ -2332,6 +2332,13 @@ fn actual_running_habits_outlive_the_note_journal_and_include_manual_tools() {
         started: mpsc::Sender<()>,
         release: Arc<(Mutex<bool>, Condvar)>,
     }
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *lock(&self.0.0) = true;
+            self.0.1.notify_all();
+        }
+    }
     impl ModelExecutor for Held {
         fn complete(
             &self,
@@ -2353,11 +2360,7 @@ fn actual_running_habits_outlive_the_note_journal_and_include_manual_tools() {
                 let _guard = self
                     .release
                     .1
-                    .wait_timeout_while(
-                        lock(&self.release.0),
-                        Duration::from_secs(60),
-                        |released| !*released,
-                    )
+                    .wait_while(lock(&self.release.0), |released| !*released)
                     .unwrap();
             }
             crate::SyntheticModel.complete(request, cancel)
@@ -2405,71 +2408,77 @@ fn actual_running_habits_outlive_the_note_journal_and_include_manual_tools() {
         });
         daemon.set_model(model.clone());
         let running = daemon.clone();
-        let turn = std::thread::spawn(move || {
-            if manual {
-                let mut req =
-                    crate::TurnRequest::new("cli", r#"/tool run_habit_now {"id":"heartbeat"}"#);
-                req.trust = ouro_core::Trust::Family;
-                running.run_turn_arc(&req, model).unwrap();
-            } else {
-                crate::BackgroundScheduler::new(running, model, crate::SchedulerConfig::default())
+        std::thread::scope(|threads| {
+            let turn = threads.spawn(move || {
+                if manual {
+                    let mut req =
+                        crate::TurnRequest::new("cli", r#"/tool run_habit_now {"id":"heartbeat"}"#);
+                    req.trust = ouro_core::Trust::Family;
+                    running.run_turn_arc(&req, model).unwrap();
+                } else {
+                    crate::BackgroundScheduler::new(
+                        running,
+                        model,
+                        crate::SchedulerConfig::default(),
+                    )
                     .tick();
+                }
+            });
+            let release_on_exit = Release(release);
+            let began = arrived.recv_timeout(Duration::from_secs(20));
+            if began.is_ok() && !manual {
+                for n in 0..=NOTE_TURNS {
+                    clock.advance(1);
+                    let req = crate::TurnRequest::new(&format!("chat-{n}"), "Hello.");
+                    daemon
+                        .run_turn_arc(&req, Arc::new(crate::SyntheticModel))
+                        .unwrap();
+                }
             }
-        });
-        let began = arrived.recv_timeout(Duration::from_secs(20));
-        if began.is_ok() && !manual {
-            for n in 0..=NOTE_TURNS {
-                clock.advance(1);
-                let req = crate::TurnRequest::new(&format!("chat-{n}"), "Hello.");
-                daemon
-                    .run_turn_arc(&req, Arc::new(crate::SyntheticModel))
-                    .unwrap();
+            let note = copies.note(clock.now_ms(), false).unwrap();
+            drop(release_on_exit);
+            turn.join().unwrap();
+            assert!(began.is_ok(), "{began:?}");
+            assert!(
+                !note
+                    .turns
+                    .iter()
+                    .any(|t| t.chat == "habit:heartbeat" && t.key != t.chat),
+                "fixture must exercise execution absent from the journal"
+            );
+            assert_eq!(note.running_habits, Some(vec!["heartbeat".into()]));
+            assert_eq!(
+                copies.note(clock.now_ms(), false).unwrap().running_habits,
+                Some(Vec::new())
+            );
+            let observer = Copies::new(
+                Place {
+                    bundle: root,
+                    machine: "here".into(),
+                    name: "here".into(),
+                    host: "here".into(),
+                    remote: String::new(),
+                    vault: None,
+                },
+                daemon.arc_store().unwrap(),
+                clock.clone(),
+                Box::new(Here::default),
+                Arc::new(ouro_core::telemetry::NullSink),
+            );
+            {
+                let mut state = lock(&observer.state);
+                state.read_ms = clock.now_ms();
+                state
+                    .peers
+                    .insert("other".into(), Peer::new(note, clock.now_ms(), None));
             }
-        }
-        let note = copies.note(clock.now_ms(), false).unwrap();
-        *lock(&release.0) = true;
-        release.1.notify_all();
-        turn.join().unwrap();
-        assert!(began.is_ok(), "{began:?}");
-        assert!(
-            !note
-                .turns
-                .iter()
-                .any(|t| t.chat == "habit:heartbeat" && t.key != t.chat),
-            "fixture must exercise execution absent from the journal"
-        );
-        assert_eq!(note.running_habits, Some(vec!["heartbeat".into()]));
-        assert_eq!(
-            copies.note(clock.now_ms(), false).unwrap().running_habits,
-            Some(Vec::new())
-        );
-        let observer = Copies::new(
-            Place {
-                bundle: root,
-                machine: "here".into(),
-                name: "here".into(),
-                host: "here".into(),
-                remote: String::new(),
-                vault: None,
-            },
-            daemon.arc_store().unwrap(),
-            clock.clone(),
-            Box::new(Here::default),
-            Arc::new(ouro_core::telemetry::NullSink),
-        );
-        {
-            let mut state = lock(&observer.state);
-            state.read_ms = clock.now_ms();
-            state
+            assert_eq!(observer.running_habits(), ["heartbeat"]);
+            let note = copies.note(clock.now_ms(), false).unwrap();
+            lock(&observer.state)
                 .peers
                 .insert("other".into(), Peer::new(note, clock.now_ms(), None));
-        }
-        assert_eq!(observer.running_habits(), ["heartbeat"]);
-        let note = copies.note(clock.now_ms(), false).unwrap();
-        lock(&observer.state)
-            .peers
-            .insert("other".into(), Peer::new(note, clock.now_ms(), None));
-        assert!(observer.running_habits().is_empty());
+            assert!(observer.running_habits().is_empty());
+        });
     }
 }
 
