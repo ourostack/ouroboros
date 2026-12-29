@@ -9,7 +9,8 @@
 //! A daemon starved of processor time or memory is as silent as a frozen one, so a silent look
 //! also reads what the daemon writes of its own progress ([`progress`]). One whose loops still
 //! turn, and that answered somebody and minded its timers in the last five minutes, is slow: the
-//! count starts again. Only stillness, or a record that can't be read, adds up to a stop.
+//! count starts again at that look. Stillness, or a record that can't be read, adds up to a stop,
+//! and one that moves and answers nobody for those five minutes is stopped at once.
 
 use crate::ax::{OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
@@ -51,6 +52,9 @@ pub(crate) struct State {
     pub daemon: u64,
     /// Frozen looks in a row.
     pub silent: u32,
+    /// Looks since it last answered that found it slow. Each starts `silent` again, at 1.
+    #[serde(default)]
+    pub slow: u32,
     pub looked_ms: u64,
     /// How far its record of its progress had come at the last silent look counted.
     #[serde(default)]
@@ -89,48 +93,61 @@ pub(crate) struct Look {
     pub progress: Option<Progress>,
 }
 
-/// The daemon's record of its progress, as old as it was once the look was over.
+/// The daemon's record of its progress. The times are from when it was written, so a record that
+/// can't be written any more never passes for a daemon that answers nobody.
 pub(crate) struct Progress {
     pub moves: u64,
-    /// `None` when the clock was set back since.
-    pub answered_ago: Option<u64>,
+    /// How long before the look's end it was written.
+    pub written_ago: u64,
+    /// `None` when the clock was set back in between.
+    pub answered_before: Option<u64>,
     /// 0 when it has no timers.
-    pub ticked_ago: Option<u64>,
+    pub ticked_before: Option<u64>,
 }
 
-/// Whether a daemon that didn't answer still gets somewhere, and what says so.
-fn gets_somewhere(progress: Option<&Progress>, before: Option<u64>) -> (bool, String) {
+/// What a silent daemon's record shows of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Shows {
+    Moves,
+    /// Nothing moves, its timers stand still, or there is no record.
+    Still,
+    /// It moves, and has answered nobody for [`STUCK_MS`].
+    Mute,
+}
+
+fn shows(progress: Option<&Progress>, before: Option<u64>) -> (Shows, String) {
     let Some(now) = progress else {
-        return (false, "it left no record of its progress".into());
+        return (Shows::Still, "it left no record of its progress".into());
     };
+    let record = format!("its record of {} s ago", now.written_ago / 1000);
+    let moved = before.map(|before| now.moves.abs_diff(before));
+    if moved == Some(0) {
+        let why = format!("{record} shows no move since the look before");
+        return (Shows::Still, why);
+    }
     let long = |ago: Option<u64>| ago.is_none_or(|ms| ms > STUCK_MS);
-    let since = |ago: Option<u64>| {
-        ago.map_or("since the clock was set back".into(), |ms| {
-            format!("for {} s", ms / 1000)
-        })
-    };
-    if long(now.answered_ago) {
-        let why = format!("it has answered nobody {}", since(now.answered_ago));
-        return (false, why);
+    if long(now.answered_before) {
+        let since = now
+            .answered_before
+            .map_or("since the clock was set back".into(), |ms| {
+                format!("for {} s", ms / 1000)
+            });
+        let why = format!("it had answered nobody {since}, by {record}");
+        return (Shows::Mute, why);
     }
-    if long(now.ticked_ago) {
-        let why = match now.ticked_ago {
-            Some(ms) => format!("its timers last moved {} s ago", ms / 1000),
-            None => "its timers haven't moved since the clock was set back".into(),
+    if long(now.ticked_before) {
+        let why = match now.ticked_before {
+            Some(ms) => format!("its timers had last moved {} s before {record}", ms / 1000),
+            None => format!("its timers hadn't moved since the clock was set back, by {record}"),
         };
-        return (false, why);
+        return (Shows::Still, why);
     }
-    let answered = now.answered_ago.unwrap_or_default() / 1000;
-    match before.map(|before| now.moves.abs_diff(before)) {
-        Some(0) => (false, "nothing in it moved since the look before".into()),
-        Some(moved) => (
-            true,
-            format!(
-                "its work moved on {moved} times since the look before, and it last answered {answered} s ago"
-            ),
-        ),
-        None => (true, format!("it last answered {answered} s ago")),
-    }
+    let moved = moved.map_or(String::new(), |times| {
+        format!("moved on {times} times since the look before, and ")
+    });
+    let answered = now.answered_before.unwrap_or_default() / 1000;
+    let why = format!("it {moved}last answered {answered} s ago, by {record}");
+    (Shows::Moves, why)
 }
 
 /// What starts a daemon again once it is stopped.
@@ -207,7 +224,7 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
     // `None` when the clock was set back since.
     let since = now.checked_sub(state.looked_ms);
     if started != state.daemon || since.is_none_or(|ms| ms > GAP_MS) {
-        state.silent = 0;
+        (state.silent, state.slow) = (0, 0);
     } else if let (Some(why), Some(ms)) = (&why, since.filter(|ms| *ms < SPACED_MS))
         && state.silent > 0
     {
@@ -223,19 +240,26 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
         let _ = host.save(&state);
         return None;
     };
-    let (mut why, mut slow) = (why, false);
+    let (mut why, mut slow, mut stop) = (why, false, false);
+    state.silent += 1;
     if silent {
-        let before = state.moves.filter(|_| state.silent > 0);
-        let (moves, by) = gets_somewhere(look.progress.as_ref(), before);
+        let before = state.moves.filter(|_| state.silent > 1);
+        let (shows, by) = shows(look.progress.as_ref(), before);
         // The first silent look has nothing before it to compare with, so it counts either way.
-        slow = moves && before.is_some();
+        slow = shows == Shows::Moves && before.is_some();
+        // The slow looks before it had no answer either, so it has had its three.
+        if shows == Shows::Mute && state.slow + state.silent >= LOOKS {
+            stop = true;
+        }
         why = format!("{why}; {by}");
         state.moves = look.progress.map(|now| now.moves);
     }
-    state.silent = if slow { 1 } else { state.silent + 1 };
-    if state.silent < LOOKS {
+    if slow {
+        (state.silent, state.slow) = (1, state.slow + 1);
+    }
+    if state.silent < LOOKS && !stop {
         let said = if slow {
-            format!("slow, not frozen: {why}")
+            format!("slow, not frozen, so this is look 1 of {LOOKS} again: {why}")
         } else {
             format!("frozen at look {} of {LOOKS}: {why}", state.silent)
         };
@@ -244,8 +268,15 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
             Err(e) => did(format!("{said}; it won't be restarted, because {e}"), true),
         };
     }
-    state.silent = 0;
-    let said = format!("frozen for {LOOKS} looks ({why})");
+    let said = match (state.slow, state.silent - 1) {
+        (0, _) => format!("frozen for {LOOKS} looks ({why})"),
+        (slow, frozen) => {
+            let looks = if frozen == 1 { "look" } else { "looks" };
+            let ones = if slow == 1 { "one" } else { "ones" };
+            format!("frozen for {frozen} {looks} after {slow} slow {ones} ({why})")
+        }
+    };
+    (state.silent, state.slow) = (0, 0);
     match bring_back(host, now, started, &mut state) {
         Ok(done) => did(format!("{said}; {done}"), false),
         Err(why) => did(format!("{said}; {why}"), true),
@@ -386,15 +417,14 @@ impl Here<'_> {
     fn progress(&self, started: u64) -> Option<Progress> {
         let written = progress::read(self.bundle, started)?;
         // The look's wait is over by now, and an answer may have come during it.
-        let now = self.now_ms();
-        let ticked = written.ticked_ms;
+        let (now, at) = (self.now_ms(), written.written_ms);
         Some(Progress {
             moves: written.moves,
-            answered_ago: now.checked_sub(written.answered_ms),
-            ticked_ago: if ticked == 0 {
-                Some(0)
-            } else {
-                now.checked_sub(ticked)
+            written_ago: now.saturating_sub(at),
+            answered_before: at.checked_sub(written.answered_ms),
+            ticked_before: match written.ticked_ms {
+                0 => Some(0),
+                ticked => at.checked_sub(ticked),
             },
         })
     }
@@ -1100,7 +1130,7 @@ mod tests {
         fn wrote(&self, started: u64, moves: u64, answered_s: i64, ticked_s: i64) {
             let at = |s: i64| (self.now.get() + 60_000).saturating_add_signed(-s * 1000);
             let record = json!({"started_at_ms": started, "moves": moves,
-                "answered_ms": at(answered_s), "ticked_ms": at(ticked_s)});
+                "answered_ms": at(answered_s), "ticked_ms": at(ticked_s), "written_ms": at(0)});
             let path = self.bundle().join("state/progress.json");
             std::fs::write(path, record.to_string()).unwrap();
         }
@@ -1164,25 +1194,23 @@ mod tests {
         assert!(agent.ran.borrow().is_empty(), "{:?}", agent.ran.borrow());
         assert_eq!(previous::fixture::tag(&agent.bin()), "v2-alpha.48");
         agent.wrote(7, 20, 90, 100);
-        let said = agent.look().unwrap();
-        assert!(!said.failed, "{said:?}");
-        assert!(
-            said.said.starts_with("slow, not frozen: ")
-                && said
-                    .said
-                    .contains("its work moved on 7 times since the look before")
-                && said.said.contains("it last answered 90 s ago"),
-            "{said:?}"
+        let slow = agent.look().unwrap();
+        assert_eq!(
+            slow.said,
+            "slow, not frozen, so this is look 1 of 3 again: timed out (per read); it moved on 7 \
+             times since the look before, and last answered 90 s ago, by its record of 0 s ago"
         );
+        assert!(!slow.failed);
         // Then it freezes, and is stopped on the second look without a move.
-        let still = agent.look().unwrap().said;
-        assert!(
-            still.starts_with("frozen at look 2 of 3") && still.contains("nothing in it moved"),
-            "{still}"
+        assert_eq!(
+            agent.look().unwrap().said,
+            "frozen at look 2 of 3: timed out (per read); its record of 60 s ago shows no move \
+             since the look before"
         );
         let stopped = agent.look().unwrap().said;
         assert!(
-            stopped.starts_with("frozen for 3 looks") && stopped.contains("nothing in it moved"),
+            stopped.starts_with("frozen for 2 looks after 4 slow ones (timed out")
+                && stopped.contains("its record of 120 s ago shows no move"),
             "{stopped}"
         );
         assert!(agent.ran.borrow()[0].starts_with("kill"));
@@ -1190,25 +1218,43 @@ mod tests {
 
     #[test]
     fn a_daemon_that_moves_without_answering_or_minding_its_timers_is_stopped_in_time() {
-        // Its loops turn, as beside a deadlock or a busy loop, and one of the two is stuck.
-        for (mute, says) in [
-            (true, "it has answered nobody for 301 s"),
-            (false, "its timers last moved 301 s ago"),
+        // Its loops turn, as beside a deadlock or a busy loop, and one of the two is stuck. One
+        // that answers nobody has left as many looks without an answer by then.
+        for (mute, last, says) in [
+            (true, 5, "it had answered nobody for 301 s"),
+            (false, 6, "its timers had last moved 361 s before"),
         ] {
             let agent = Agent::new(Some(PLAIN));
-            for look in 1..=6_i64 {
+            let mut said = String::new();
+            for look in 1..=last {
                 assert!(agent.ran.borrow().is_empty(), "stopped before look {look}");
                 let ago = look * 60 + 1;
                 let (answered, ticked) = if mute { (ago, 1) } else { (1, ago) };
                 agent.wrote(7, u64::try_from(look).unwrap(), answered, ticked);
-                let said = agent.look().unwrap().said;
-                if look == 5 {
-                    assert!(said.starts_with("frozen at look 2 of 3"), "{said}");
-                    assert!(said.contains(says), "{said}");
-                }
+                said = agent.look().unwrap().said;
             }
-            assert!(agent.ran.borrow()[0].starts_with("kill"), "{says}");
+            assert!(agent.ran.borrow()[0].starts_with("kill"), "{said}");
+            let frozen = if mute { "1 look" } else { "2 looks" };
+            assert!(
+                said.starts_with(&format!("frozen for {frozen} after 3 slow ones"))
+                    && said.contains(says),
+                "{said}"
+            );
         }
+    }
+
+    #[test]
+    fn a_record_that_is_not_written_any_more_is_not_called_silence_towards_callers() {
+        let agent = Agent::new(Some(PLAIN));
+        agent.wrote(7, 1, 1, 1);
+        for look in 1..=3 {
+            assert!(agent.ran.borrow().is_empty());
+            let said = agent.look().unwrap().said;
+            let ago = format!("its record of {} s ago", (look - 1) * 60);
+            assert!(said.contains(&ago), "{said}");
+            assert!(!said.contains("answered nobody"), "{said}");
+        }
+        assert!(agent.ran.borrow()[0].starts_with("kill"));
     }
 
     /// What a daemon leaves behind by each look.
@@ -1227,7 +1273,7 @@ mod tests {
             (&none, "no record of its progress"),
             (&garbled, "no record of its progress"),
             (&anothers, "no record of its progress"),
-            (&ahead, "it has answered nobody"),
+            (&ahead, "it had answered nobody"),
         ];
         for (write, says) in records {
             let agent = Agent::new(Some(PLAIN));

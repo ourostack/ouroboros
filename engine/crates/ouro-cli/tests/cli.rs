@@ -2838,16 +2838,17 @@ fn on_a_loaded_machine_a_starved_daemon_is_left_running_and_a_frozen_one_is_not(
                 .status();
             assert!(sent.unwrap().success());
         }
-        fn look(&self) -> String {
-            ouro(&["mind", "--bundle", self.0.to_str().unwrap(), "--wait", "1"])
-        }
-        /// The minder remembers when it last looked; moving that back is a minute going by.
-        fn a_minute_later(&self) {
+        /// One look, which the minder takes for a minute after the last, however long this
+        /// machine took between them.
+        fn look(&self, wait: &str) -> String {
             let path = self.0.join("state/minder.json");
-            let mut state: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            state["looked_ms"] = (state["looked_ms"].as_u64().unwrap() - 60_000).into();
-            std::fs::write(&path, state.to_string()).unwrap();
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let mut state: Value = serde_json::from_str(&text).unwrap();
+                state["looked_ms"] =
+                    (ouro_core::Clock::now_ms(&ouro_core::SystemClock) - 60_000).into();
+                std::fs::write(&path, state.to_string()).unwrap();
+            }
+            ouro(&["mind", "--bundle", self.0.to_str().unwrap(), "--wait", wait])
         }
         /// Lets it run until it has written of its progress twice: the first may be of a moment
         /// before it was held.
@@ -2872,7 +2873,7 @@ fn on_a_loaded_machine_a_starved_daemon_is_left_running_and_a_frozen_one_is_not(
     let starved = Throwaway::new(&dir.path().join("starved"));
     let frozen = Throwaway::new(&dir.path().join("frozen"));
     let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let _load = Load(
+    let load = Load(
         (0..processors)
             .map(|_| {
                 Command::new("sh")
@@ -2889,25 +2890,24 @@ fn on_a_loaded_machine_a_starved_daemon_is_left_running_and_a_frozen_one_is_not(
     let asked = std::thread::spawn(move || client.post_message("desk", &json!({"message": "hi"})));
     let mut said = Vec::new();
     for look in 1..=4 {
-        said.push(starved.look());
+        said.push(starved.look("1"));
         if look <= 3 {
-            said.push(frozen.look());
-            frozen.a_minute_later();
+            said.push(frozen.look("1"));
         }
         assert_eq!(
             starved.pid_now(),
             starved.1.pid,
             "it was stopped: {said:#?}"
         );
-        starved.a_minute_later();
         starved.some_time();
     }
     assert!(said[2].contains("slow, not frozen"), "{said:#?}");
     assert!(said[5].contains("a new daemon answers"), "{said:#?}");
     assert_ne!(frozen.pid_now(), frozen.1.pid);
+    drop(load);
     starved.signal("-CONT");
     let answer = asked.join().unwrap();
     assert!(answer.is_ok(), "{answer:?}");
-    assert_eq!(starved.look(), "", "it answers again");
+    assert_eq!(starved.look("30"), "", "it answers again");
     assert_eq!(starved.pid_now(), starved.1.pid);
 }
