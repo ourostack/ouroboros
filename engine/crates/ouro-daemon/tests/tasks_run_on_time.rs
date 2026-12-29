@@ -251,6 +251,7 @@ fn tasks_are_scheduled_in_a_persons_time_and_run_at_3am_theirs() {
     )
     .unwrap_err();
     assert!(unknown.contains("neither an IANA time zone"), "{unknown}");
+    assert!(!unknown.contains("Sam"), "a guest can read it: {unknown}");
 
     // 3am Sam's time, 11:00Z, to Sam's own chat: it runs at 3am, not a tick earlier or later.
     let three = schedule(

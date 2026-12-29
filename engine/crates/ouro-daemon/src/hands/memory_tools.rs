@@ -419,7 +419,14 @@ impl MemoryTools {
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
         let zone = optional_str(input, "time_zone")?
-            .map(|name| crate::local_time::zone_named(Some(&self.bundle_root), name))
+            .map(|name| {
+                crate::local_time::zone_named(Some(&self.bundle_root), name).map_err(|e| {
+                    match roster.resolve_reference(name) {
+                        Ok(_) => e,
+                        Err(why) => format!("{e}: {why}"),
+                    }
+                })
+            })
             .transpose()?;
         let due = match optional_str(input, "due")? {
             Some(raw) => Some(match &zone {

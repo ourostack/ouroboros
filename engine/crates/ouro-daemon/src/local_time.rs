@@ -6,6 +6,7 @@
 //! layer keeps as it observes them (`timeZone` in IANA form). The owner's zone falls back to this
 //! machine's, which is theirs; anyone else's is shown as not known rather than guessed.
 
+use crate::friend_context::FriendRoster;
 use jiff::Timestamp;
 use jiff::fmt::temporal::Pieces;
 use jiff::tz::TimeZone;
@@ -167,32 +168,21 @@ fn drop_quiet_hours_in(path: &Path) -> std::io::Result<bool> {
 }
 
 /// The zone `name` means: an IANA zone, or a friend (id or name) whose zone is known, so the
-/// agent can say "9am in Sam's time". Returns the zone and whose time it is.
+/// agent can say "9am in Sam's time". A name that could mean two friends is refused. Returns the
+/// zone and whose time it is.
 pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, String), String> {
     if let Ok(tz) = TimeZone::get(name) {
         return Ok((tz, name.to_string()));
     }
-    let mut friends = root.map_or_else(Vec::new, |root| BundleFriends::new(root).records());
-    let friend = match friends.iter().position(|f| f.id == name) {
-        Some(at) => Some(friends.swap_remove(at)),
-        None => {
-            friends.retain(|f| f.name.eq_ignore_ascii_case(name));
-            if friends.len() > 1 {
-                let ids: Vec<&str> = friends.iter().map(|f| f.id.as_str()).collect();
-                return Err(format!(
-                    "more than one friend is called `{name}`: use an id ({}) or an IANA zone",
-                    ids.join(", ")
-                ));
-            }
-            friends.pop()
-        }
-    };
-    let Some(friend) = friend else {
-        return Err(format!(
-            "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor a friend's id \
-             or name"
-        ));
-    };
+    // The lookup's own error lists friends, and a guest's turn can read this one.
+    let friend = root
+        .and_then(|root| FriendRoster::load(root).resolve_reference(name).ok())
+        .ok_or_else(|| {
+            format!(
+                "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor an id or \
+                 name that only one friend has"
+            )
+        })?;
     let zone = root
         .map(|root| rhythm(root, &friend.id))
         .and_then(|r| r.time_zone);
@@ -202,10 +192,10 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
         .ok_or_else(|| {
             format!(
                 "{}'s time zone isn't known yet: set it with set_time_zone, or pass an IANA zone",
-                friend.name
+                friend.display_name()
             )
         })?;
-    Ok((tz, format!("{}'s time", friend.name)))
+    Ok((tz, format!("{}'s time", friend.display_name())))
 }
 
 /// A local time in `tz` as UTC milliseconds: `HH:MM` (24-hour) or `9am`/`9:30pm` is its next
@@ -271,7 +261,7 @@ pub(crate) fn local_time_ms(
 pub(crate) fn end_of_day_ms(tz: &TimeZone, date: jiff::civil::Date) -> Result<u64, String> {
     let next = date.tomorrow().map_err(|e| e.to_string())?;
     let next = next
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .map_err(|e| e.to_string())?
         .timestamp()
         .as_millisecond();
@@ -284,7 +274,7 @@ pub(crate) fn day_in(zone: Option<&str>, at_ms: u64) -> String {
     let at = i64::try_from(at_ms).ok();
     let at = at.and_then(|ms| Timestamp::from_millisecond(ms).ok());
     match (tz, at) {
-        (Some(tz), Some(at)) => at.to_zoned(tz).date().to_string(),
+        (Some(tz), Some(at)) => at.to_zoned_datetime(tz).date().to_string(),
         _ => ouro_arc::day_from_ms(at_ms),
     }
 }
