@@ -927,3 +927,31 @@ fn a_friend_two_copies_changed_is_one_person_with_the_lower_access() {
     assert!(records[0].revoked());
     assert!(friends.lookup("github", "old").is_none());
 }
+
+#[test]
+fn a_sender_two_friend_files_claim_gets_the_lowest_access_whatever_the_files_are_called() {
+    let family = r#"{"id":"max","name":"Max","trustLevel":"family","admissionState":"active","externalIds":[{"provider":"imessage-handle","externalId":"+1 555 010 0004"}]}"#;
+    let revoked = r#"{"id":"noa","name":"Noa","trustLevel":"stranger","admissionState":"revoked","externalIds":[{"provider":"imessage","externalId":"+15550100004"}]}"#;
+    // Trust left high on a record that was shut out gives nothing either.
+    let revoked_high = revoked.replace("stranger", "family");
+    let acquaintance = revoked
+        .replace("stranger", "acquaintance")
+        .replace("revoked", "active");
+    for (other, trust) in [
+        (revoked, Trust::Stranger),
+        (&revoked_high, Trust::Stranger),
+        (&acquaintance, Trust::Acquaintance),
+    ] {
+        for (first, second) in [(family, other), (other, family)] {
+            let dir = tempfile::tempdir().unwrap();
+            let friends = dir.path().join("friends");
+            std::fs::create_dir_all(&friends).unwrap();
+            std::fs::write(friends.join("a.json"), first).unwrap();
+            std::fs::write(friends.join("z.json"), second).unwrap();
+            let found = BundleFriends::new(dir.path())
+                .lookup("imessage", "+15550100004")
+                .unwrap();
+            assert_eq!((found.id.as_str(), found.trust_level), ("noa", trust));
+        }
+    }
+}

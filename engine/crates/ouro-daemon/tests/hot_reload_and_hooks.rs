@@ -616,3 +616,39 @@ fn a_friend_file_nobody_can_read_is_reported_and_stops_no_turn() {
         "{says}"
     );
 }
+
+/// Both files read well, so nothing else says that a message from that number has two senders.
+#[test]
+fn doctor_names_friend_files_that_claim_one_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let friend = |name: &str, ids: &str| {
+        format!(r#"{{"id":"{name}","name":"{name}","trustLevel":"friend","externalIds":[{ids}]}}"#)
+    };
+    let phone = |provider: &str, number: &str| {
+        format!(r#"{{"provider":"{provider}","externalId":"{number}"}}"#)
+    };
+    let in_tenant =
+        |t: &str| format!(r#"{{"provider":"aad","externalId":"oid-1","tenantId":"{t}"}}"#);
+    for (file, ids) in [
+        ("max", phone("imessage-handle", "+1 (555) 010-0004")),
+        ("noa", phone("imessage", "+15550100004")),
+        ("kim", phone("telegram", "15550100004")),
+        ("lee", in_tenant("tenant-a")),
+        ("sam", in_tenant("tenant-b")),
+    ] {
+        write(&root, &format!("friends/{file}.json"), &friend(file, &ids));
+    }
+    let doctor = Daemon::open(&root).unwrap().doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let named: Vec<_> = (found.iter())
+        .filter(|x| x["code"] == "friends_share_a_sender")
+        .collect();
+    assert_eq!(named.len(), 1, "{found:?}");
+    let says = named[0]["message"].as_str().unwrap();
+    assert!(
+        says.contains("friends/max.json") && says.contains("friends/noa.json"),
+        "{says}"
+    );
+    assert!(!says.contains("0004"), "{says}");
+}
