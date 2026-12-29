@@ -230,21 +230,30 @@ const AT_SIGN_IN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(any(windows, test))]
 const LONGEST_COMMAND: usize = 260;
 
+#[cfg(any(windows, test))]
+fn quoted(path: &Path) -> Result<String, String> {
+    let text = path.to_str().ok_or("a path isn't Unicode")?;
+    // cmd replaces %NAME% even inside quotes.
+    if text.contains(['%', '"']) || text.chars().any(char::is_control) {
+        return Err(format!("Windows can't start {text} from its startup list"));
+    }
+    // A backslash before the closing quote would make the quote part of the path.
+    Ok(format!("\"{}\"", text.trim_end_matches(['\\', '/'])))
+}
+
+/// The end of the command, which says whose it is.
+#[cfg(any(windows, test))]
+fn starts_bundle(bundle: &Path) -> Result<String, String> {
+    Ok(format!(" up --bundle {}", quoted(bundle)?))
+}
+
 /// A plain `up`, in a minimized window that closes once the daemon answers.
 #[cfg(any(windows, test))]
 fn sign_in_command(bundle: &Path, exe: &Path) -> Result<String, String> {
-    let quoted = |path: &Path| {
-        let text = path.to_str().ok_or("a path isn't Unicode")?;
-        // cmd replaces %NAME% even inside quotes.
-        if text.contains(['%', '"']) || text.chars().any(char::is_control) {
-            return Err(format!("Windows can't start {text} from its startup list"));
-        }
-        Ok(format!("\"{text}\""))
-    };
     let command = format!(
-        "cmd.exe /d /c start \"\" /min {} up --bundle {}",
+        "cmd.exe /d /c start \"\" /min {}{}",
         quoted(exe)?,
-        quoted(bundle)?
+        starts_bundle(bundle)?
     );
     if command.encode_utf16().count() > LONGEST_COMMAND {
         return Err(format!(
@@ -254,26 +263,56 @@ fn sign_in_command(bundle: &Path, exe: &Path) -> Result<String, String> {
     Ok(command)
 }
 
+/// Windows paths differ only in case when they are the same.
+#[cfg(any(windows, test))]
+fn is_for(command: &str, bundle: &Path) -> Result<bool, String> {
+    let ours = starts_bundle(bundle)?.to_lowercase();
+    Ok(command.to_lowercase().ends_with(&ours))
+}
+
 #[cfg(windows)]
 fn windows_job(key: &str, agent: &str, bundle: &Path, exe: &Path) -> Result<String, String> {
     let name = format!("ouro-v2.{agent}");
     let command = sign_in_command(bundle, exe)?;
-    let key = windows_registry::CURRENT_USER
+    let list = windows_registry::CURRENT_USER
         .create(key)
         .map_err(|e| format!("can't open the startup list: {e}"))?;
-    match key.get_string(&name) {
-        Ok(there) if there == command => return Ok(String::new()),
-        Ok(there) => {
+    if list.get_type(&name).is_ok() {
+        let there = list
+            .get_string(&name)
+            .unwrap_or_else(|_| "something that isn't a command".into());
+        if there.eq_ignore_ascii_case(&command) {
+            return Ok(String::new());
+        }
+        // This agent, started by a program that has moved, is ours to correct.
+        if !is_for(&there, bundle)? {
             return Err(format!(
-                "`{name}` in the startup list already runs something else: {there}"
+                "`{name}` in the startup list holds something else: {there}. If nothing needs that, remove it with `reg delete \"HKCU\\{key}\" /v \"{name}\" /f`"
             ));
         }
-        // Nothing by that name yet. A value that can't be read fails again below.
-        Err(_) => {}
     }
-    key.set_string(&name, &command)
+    list.set_string(&name, &command)
         .map_err(|e| format!("can't add `{name}` to the startup list: {e}"))?;
     Ok(" Windows starts it when you sign in; Task Manager lists it under Startup apps.".into())
+}
+
+#[cfg(windows)]
+fn listed(key: &str, agent: &str, bundle: &Path) -> bool {
+    windows_registry::CURRENT_USER
+        .open(key)
+        .and_then(|list| list.get_string(format!("ouro-v2.{agent}")))
+        .is_ok_and(|there| is_for(&there, bundle).unwrap_or(false))
+}
+
+/// Whether Windows starts this agent when its person signs in.
+#[cfg(windows)]
+pub(crate) fn at_sign_in(agent: &str, bundle: &Path) -> bool {
+    listed(AT_SIGN_IN, agent, bundle)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn at_sign_in(_: &str, _: &Path) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -365,25 +404,54 @@ mod tests {
         assert!(why.contains("longer than 260"), "{why}");
     }
 
+    #[test]
+    fn a_startup_command_names_its_agent_however_the_path_was_typed() {
+        let exe = Path::new(r"C:\bin\ouro-v2.exe");
+        let typed = Path::new(r"C:\Agents\Ada.ouro\");
+        let command = sign_in_command(typed, exe).unwrap();
+        assert!(
+            command.ends_with(r#"up --bundle "C:\Agents\Ada.ouro""#),
+            "{command}"
+        );
+        for same in [r"C:\Agents\Ada.ouro", r"c:\agents\ada.ouro\"] {
+            assert!(is_for(&command, Path::new(same)).unwrap(), "{same}");
+        }
+        for other in [r"D:\Agents\Ada.ouro", r"C:\Agents\Ada.ouro.old"] {
+            assert!(!is_for(&command, Path::new(other)).unwrap(), "{other}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn windows_startup_is_added_once_and_replaces_nothing() {
+    fn windows_startup_follows_its_agent_and_replaces_nothing_else() {
         // A key of this test's own, so nothing here starts at sign-in.
         let key = format!(r"Software\Ouro-test-{}", std::process::id());
         let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("ouro-v2.exe");
+        let (old, exe) = (
+            dir.path().join("ouro-v2.exe"),
+            dir.path().join("b/ouro-v2.exe"),
+        );
         let (ours, other) = (dir.path().join("Ada.ouro"), dir.path().join("b/Ada.ouro"));
+        let typed = PathBuf::from(format!("{}\\", ours.display()));
+        assert!(!listed(&key, "Ada", &ours));
+        let said = windows_job(&key, "Ada", &ours, &old).unwrap();
+        assert!(said.contains("when you sign in"), "{said}");
+        assert_eq!(windows_job(&key, "Ada", &typed, &old).unwrap(), "");
+        assert!(listed(&key, "Ada", &typed) && !listed(&key, "Ada", &other));
+
         let said = windows_job(&key, "Ada", &ours, &exe).unwrap();
         assert!(said.contains("when you sign in"), "{said}");
-        assert_eq!(windows_job(&key, "Ada", &ours, &exe).unwrap(), "");
         let why = windows_job(&key, "Ada", &other, &exe).unwrap_err();
-        assert!(why.contains("already runs something else"), "{why}");
-        let kept = windows_registry::CURRENT_USER.open(&key).unwrap();
-        assert_eq!(
-            kept.get_string("ouro-v2.Ada").unwrap(),
-            sign_in_command(&ours, &exe).unwrap()
-        );
-        drop(kept);
+        assert!(why.contains("reg delete"), "{why}");
+        let list = windows_registry::CURRENT_USER.create(&key).unwrap();
+        let there = list.get_string("ouro-v2.Ada").unwrap();
+        assert_eq!(there, sign_in_command(&ours, &exe).unwrap());
+
+        list.set_u32("ouro-v2.Bo", 7).unwrap();
+        let why = windows_job(&key, "Bo", &dir.path().join("Bo.ouro"), &exe).unwrap_err();
+        assert!(why.contains("isn't a command"), "{why}");
+        assert_eq!(list.get_u32("ouro-v2.Bo").unwrap(), 7);
+        drop(list);
         windows_registry::CURRENT_USER.remove_tree(&key).unwrap();
     }
 }
