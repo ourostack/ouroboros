@@ -105,6 +105,15 @@ fn run_with(
         heard: Mutex::new(heard.iter().copied().collect()),
         steps: Mutex::new(steps.into()),
     };
+    run_model(cfg, streaming, &clock, &model)
+}
+
+fn run_model(
+    cfg: &TurnConfig,
+    streaming: bool,
+    clock: &ManualClock,
+    model: &dyn ModelExecutor,
+) -> (Vec<Message>, Vec<String>) {
     let tools = Tools::default();
     let (hooks, policy, approvals, sink) = (
         Hooks::empty(),
@@ -114,14 +123,14 @@ fn run_with(
     );
     let (redactor, rng, cancel) = (SecretRedactor::new(), SeqRng::default(), CancelToken::new());
     let deps = TurnDeps {
-        model: &model,
+        model,
         tools: &tools,
         hooks: &hooks,
         policy: &policy,
         approvals: &approvals,
         telemetry: &sink,
         redactor: &redactor,
-        clock: clock.as_ref(),
+        clock,
         rng: &rng,
         cancel: &cancel,
     };
@@ -464,5 +473,27 @@ fn an_answer_that_ends_says_whether_it_reached_them() {
         let steps = steps.into_iter().map(|s| (0, s)).collect();
         run_with(&cfg, live, steps, &[]);
         assert_eq!(*teller.0.lock().unwrap(), ended, "{what}");
+    }
+}
+
+/// Its turn is left behind while it answers.
+struct LeftBehind;
+
+impl ModelExecutor for LeftBehind {
+    fn complete(&self, _: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+        turn.abandon();
+        Ok(Box::new(done().into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn a_turn_left_behind_never_says_that_its_answer_reached_them() {
+    for live in [false, true] {
+        let teller = Arc::new(Ended::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(ari(live));
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        run_model(&cfg, live, &ManualClock::new(0), &LeftBehind);
+        assert!(teller.0.lock().unwrap().is_empty(), "live: {live}");
     }
 }

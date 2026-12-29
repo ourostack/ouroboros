@@ -5895,8 +5895,11 @@ fn drive(
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // A turn left behind reaches nobody, so it settles nothing for the one in its place.
     let answer_ended = |reached: crate::Reached| {
-        if let Some(teller) = &cfg.on_backup {
+        if let Some(teller) = &cfg.on_backup
+            && !deps.cancel.is_abandoned()
+        {
             teller.0.answer_ended(reached);
         }
     };
