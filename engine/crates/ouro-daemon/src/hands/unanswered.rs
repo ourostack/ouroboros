@@ -243,15 +243,22 @@ impl Unanswered {
 
     /// `session`, or a sub-agent of the same conversation, placed it.
     fn placed_in(&self, session: &str) -> bool {
-        let conversation = |s: &str| s.split("/sub-").next().map(str::to_owned);
-        conversation(&self.placed) == conversation(session)
+        same_conversation(&self.placed, session)
     }
 
-    /// A turn that answers `message` got its answer.
-    fn heard_for(&self, message: &Answering) -> bool {
-        let heard = self.heard.as_ref().and_then(|h| h.message.as_deref());
-        heard == Some(message.key())
+    /// A turn that answers `message` got its answer. One in `session` that starts afresh knows
+    /// nothing of the conversation, so there it counts whichever message that turn answered.
+    fn heard_for(&self, message: &Answering, session: &str) -> bool {
+        self.heard.as_ref().is_some_and(|by| {
+            by.message.as_deref() == Some(message.key())
+                || (message.is_afresh() && same_conversation(&by.session, session))
+        })
     }
+}
+
+/// Whether `a` and `b` are one conversation, or sub-agents of it.
+fn same_conversation(a: &str, b: &str) -> bool {
+    a.split("/sub-").next() == b.split("/sub-").next()
 }
 
 /// The arguments without the number, so two tries of one thing are the same.
@@ -419,8 +426,9 @@ impl Book {
         !call.answered() || call.answered_elsewhere(session) || self.lost_on(call, session, message)
     }
 
-    /// Whether `call` was answered to an earlier turn on the same message, or to a sub-agent that
-    /// never reported it, and `session` may not know.
+    /// Whether `call` was answered to an earlier turn on the same message, to one that a turn
+    /// starting afresh knows nothing of, or to a sub-agent that never reported it, and `session`
+    /// may not know.
     fn lost_on(&self, call: &Unanswered, session: &str, message: Option<&Arc<Answering>>) -> bool {
         let Some(by) = call.heard.as_ref().filter(|_| call.answered()) else {
             return false;
@@ -430,7 +438,7 @@ impl Book {
             let mut heard = heard.iter().filter(|h| h.path == call.path);
             heard.any(|h| to_this_turn(h) && h.ending.told(session, &by.session))
         };
-        if let Some(message) = message.filter(|m| call.heard_for(m)) {
+        if let Some(message) = message.filter(|m| call.heard_for(m, session)) {
             // One that goes on after an approval has everything its first part saved.
             let goes_on = |h: &Heard| h.ending.paused() && h.reader == message.reader();
             return call.kept.as_deref() != Some(message.reader())
@@ -573,7 +581,7 @@ impl Book {
         // This conversation knows of these now.
         for mut answered in all.into_iter().filter(Unanswered::answered) {
             answered.saw.retain(|s| s != new.session);
-            if new.message.is_some_and(|m| answered.heard_for(m))
+            if (new.message).is_some_and(|m| answered.heard_for(m, new.session))
                 || self.lost_on(&answered, new.session, new.message)
             {
                 answered.heard = None;
