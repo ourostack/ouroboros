@@ -36,12 +36,20 @@ fn helper(dir: &Path, mode: &str, zone: &str, locale: &str) {
     );
 }
 
-struct JobProcess(u32);
+struct JobProcess(u32, ouro_sandbox::ProcInfo);
+
+impl JobProcess {
+    fn new(pid: u32) -> Self {
+        Self(pid, inspect_process(pid).unwrap().unwrap())
+    }
+}
 
 impl Drop for JobProcess {
     fn drop(&mut self) {
-        // This pid was returned by this test's launch, never discovered from a machine's jobs.
-        kill_tree(self.0, None);
+        if inspect_process(self.0).ok().flatten()
+            .is_some_and(|p| p.start_token == self.1.start_token) {
+            kill_tree(self.0, None);
+        }
     }
 }
 
@@ -133,7 +141,7 @@ fn time_zone_restart_keeps_one_job() {
         let dir = tempfile::tempdir().unwrap();
         helper(dir.path(), mode, "UTC", "C");
         let job = manager(dir.path()).list().unwrap().remove(0);
-        let _owned = JobProcess(job.pid);
+        let _owned = JobProcess::new(job.pid);
         helper(dir.path(), "running", "Asia/Tokyo", "fr_FR.UTF-8");
         helper(dir.path(), "running", "America/Los_Angeles", "en_US.UTF-8");
         assert!(inspect_process(job.pid).unwrap().is_some_and(|p| !p.zombie));
@@ -152,7 +160,7 @@ fn legacy_job_rejects_another_process_and_missing_process() {
     helper(dir.path(), "save-legacy", "UTC", "C");
     let jobs = manager(dir.path());
     let job = jobs.list().unwrap().remove(0);
-    let _owned = JobProcess(job.pid);
+    let _owned = JobProcess::new(job.pid);
     let mut other = Command::new("/bin/sleep")
         .arg("30")
         .stdin(Stdio::null())
@@ -174,7 +182,7 @@ fn legacy_job_rejects_another_process_and_missing_process() {
     let dir = tempfile::tempdir().unwrap();
     helper(dir.path(), "save", "UTC", "C");
     let job = manager(dir.path()).list().unwrap().remove(0);
-    let owned = JobProcess(job.pid);
+    let owned = JobProcess::new(job.pid);
     drop(owned);
     wait_until(|| inspect_process(job.pid).unwrap().is_none_or(|p| p.zombie));
     helper(dir.path(), "dead", "Asia/Tokyo", "fr_FR.UTF-8");
