@@ -260,18 +260,12 @@ fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
 
 /// Doctor's notes that are there only while something is unusual, so one that is gone means it is
 /// over: texts that came late, a refused turn, a turn nobody waits for, a task that runs as a
-/// guest, a paused heartbeat. A release that can't read one of these shows it on another line, such
-/// as `imessage` or the daemon's.
+/// guest. None of them is where a release that can't read its own state would show: `work` and the
+/// daemon's own line are.
 ///
-/// `copilot` and `sign-ins` aren't here, though they can also go when all is well: they go too when
-/// the sign-ins can't be read, and no other line has to say so.
-const PASSING_NOTES: &[&str] = &[
-    "imessage arrivals",
-    "refusals",
-    "turns",
-    "saved tasks",
-    "habits",
-];
+/// `habits`, `copilot` and `sign-ins` aren't here, though the last two can also go when all is
+/// well: each goes too when what it is about can't be read, and no other line has to say so.
+const PASSING_NOTES: &[&str] = &["imessage arrivals", "refusals", "turns", "saved tasks"];
 
 /// The areas that were green `before` and are now red or gone, other than a passing note that is
 /// gone. All of them when doctor gave no answer.
@@ -1145,6 +1139,9 @@ mod tests {
         }
     }
 
+    /// Doctor's areas, and whether each is fine.
+    type Areas = Vec<(String, bool)>;
+
     /// A test world: one agent on one install, a release, and every step it was asked for.
     struct World {
         now: Cell<u64>,
@@ -1192,7 +1189,7 @@ mod tests {
         hold: RefCell<Option<Hold>>,
         hold_during_checks: RefCell<Option<Hold>>,
         /// Doctor's lines on the old release and on the new one, instead of the usual ones.
-        line_change: RefCell<Option<[Vec<(String, bool)>; 2]>>,
+        line_change: RefCell<Option<[Areas; 2]>>,
         steps: RefCell<Vec<String>>,
     }
 
@@ -1496,8 +1493,8 @@ mod tests {
         assert_eq!(*world.installed.borrow(), OLD);
         assert!(world.state().failed.unwrap().why.contains("imessage"));
 
-        // The last two are gone when the sign-ins can't be read, as well as when one was replaced.
-        for area in ["lanes", "imessage", "copilot", "sign-ins"] {
+        // The last three are gone when what they are about can't be read.
+        for area in ["lanes", "imessage", "habits", "copilot", "sign-ins"] {
             let (world, done) =
                 update_between(&[("daemon", true), (area, true)], &[("daemon", true)]);
             assert!(matches!(done, Done::RolledBack { .. }), "{area}: {done:?}");
