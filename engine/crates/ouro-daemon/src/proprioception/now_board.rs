@@ -13,7 +13,7 @@
 use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
-use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
+use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, ask, due_ms, title, unkept};
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::related::{Desk, OpenCards, about};
@@ -272,7 +272,7 @@ impl View<'_> {
             .filter_map(|r| {
                 let friend = r.body["origin"]["friendId"].as_str()?;
                 let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                let left: Vec<_> = steps
+                let mut left: Vec<_> = steps
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s["done"].is_null())
@@ -285,13 +285,21 @@ impl View<'_> {
                     })
                     .collect();
                 (self.whole || self.friend_id == Some(friend)).then(|| {
+                    let done = steps.len() - left.len();
+                    let decision = ask::view(&r.body, self.whole);
+                    match ask::Ask::read(&r.body) {
+                        Ok(Some(ask)) => left.retain(|s| ask.ready(&s.text)),
+                        Err(_) => left.clear(),
+                        Ok(None) => {}
+                    }
                     let at = r.body["createdAt"].as_str();
                     let at = at.and_then(|at| ouro_arc::parse_iso8601_utc_ms(at).ok());
                     let asked = Asked {
                         friend_id: friend.to_string(),
                         who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
-                        done: steps.len() - left.len(),
+                        decision: decision["decision"].as_str().map(str::to_string),
+                        done,
                         left,
                         paused: false,
                         kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
@@ -315,7 +323,9 @@ impl View<'_> {
         asked.sort_by_key(|(at, _)| *at);
         let mut since = BTreeMap::new();
         for (at, a) in &asked {
-            if let Ok(on) = &a.kept_by {
+            if let Ok(on) = &a.kept_by
+                && !on.is_empty()
+            {
                 since.entry(on.clone()).or_insert(at.unwrap_or(0));
             }
         }
@@ -329,15 +339,16 @@ impl View<'_> {
         closed.retain(|r| r.body["status"] == "kept" && r.body["told"] == false);
         let untold = closed.iter().filter_map(|r| {
             let friend = r.body["origin"]["friendId"].as_str()?;
+            let words = match r.body["words"].as_str() {
+                Some(words) => words,
+                None if !r.body["ask"].is_null() => return None,
+                None => title(&r.body).unwrap_or_default(),
+            };
             (self.whole || self.friend_id == Some(friend)).then(|| ouro_mind::now::Untold {
                 friend_id: friend.to_string(),
                 id: r.id.clone(),
                 who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
-                words: r.body["words"]
-                    .as_str()
-                    .or_else(|| title(&r.body))
-                    .unwrap_or_default()
-                    .to_string(),
+                words: words.to_string(),
                 left: crate::heart::obligations::steps_left(&r.body),
             })
         });
@@ -850,7 +861,7 @@ fn people_times(
 }
 
 /// The session an inbound journal row's turn runs in.
-fn session_of(transport: &str, payload: &Value) -> Option<String> {
+pub(crate) fn session_of(transport: &str, payload: &Value) -> Option<String> {
     if let Some(session) = payload["session"].as_str() {
         return Some(session.to_string());
     }

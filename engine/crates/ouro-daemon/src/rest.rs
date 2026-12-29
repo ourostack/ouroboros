@@ -463,7 +463,7 @@ impl ToolExecutor for Rest {
             "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
         }});
         let mut about = String::from(
-            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
+            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer or result needs a reply, not rest: no build permission is needed to discuss a proposal. Your reason is not delivered to the person, and a reply you intend to write has not been sent. Send the answer or finish with your final reply instead. Optionally react to a message on a supported chat (Friend trust).",
         );
         if self.call.is_some() {
             about.push_str(

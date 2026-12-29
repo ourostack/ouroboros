@@ -1,0 +1,9 @@
+Saved asks now distinguish a discussion, a go, a deferral and a stop. The next session sees which steps the owners agreed to and where they said it. Unmatched words are labelled as the agent's reading. A task result can't turn a discussion into completed work.
+
+Promise details and the board confirm delivery only from a fresh receipt in the original chat. Unfinished steps stay open even after delivery. Looking up a closed ask shows its outcome and historical agreement, with no current actionable scope. Direct chats keep their remaining-step view, while Family handoffs retain numbered ownership.
+
+Reopening a closed ask in the CLI labels unfinished steps and saved next actions as historical, not withdrawn agreement or work to resume. Unanswered questions remain available as history without asking the agent to start them again.
+
+A saved discussion now explicitly says there is no go to start work, instead of only saying nothing has started. The board, lookup and details share that decision; existing approval and readiness rules are unchanged.
+
+Open, sourced discussions now distinguish answering the question from starting the proposed work. The rest tool makes clear that its reason is not a delivered reply: answer an exploratory question or report a result rather than ending quietly. The saved-ask comparison separates blank replies, deliberate rest, legacy silence and other control outcomes, and checks delivery to an in-memory recipient through the real sense host without sending anything real.

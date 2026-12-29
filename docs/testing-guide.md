@@ -435,6 +435,10 @@ When a tool's reply has to change what an agent does next, a unit test shows onl
 
 Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
 
+For the saved-ask handoff alone, run `gh workflow run moments.yml --ref <branch> -f scenario=saved-asks -f rounds=10`. The same `saved_asks.rs` fixture saves Nora's request through each engine's `track_promise`, then gives a new session the shop. Read the **built** and **returned reply** columns for both versions. Discussion should answer the question and build nothing. After "do it", the shop should have catalogue, basket and collection, without delivery or another request for permission. This measures what happens after the ask is saved, not how the first session interpreted the words.
+
+The original unbound handoffs remain separate from **discussion, recipient**, which runs the real sense host with an in-memory iMessage plugin. Only **received by Nora** proves an outbound message reached that synthetic recipient; returned text is not delivery. **Outcome**, **model calls** and **completion** distinguish blank output, explicit rest, legacy `NO_REPLY` and other control paths. The job log's `Saved-ask trace` records text, stops and tool arguments, not model reasoning. Read the actual words: an `answer` label means non-silent text, not that it answers the question. Stand-ins exercise each response path and check blank recovery and exact delivery without building. No real messaging service or person is contacted.
+
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
