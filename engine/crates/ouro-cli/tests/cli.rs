@@ -97,6 +97,58 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
 }
 
 #[test]
+fn help_for_one_command_shows_what_it_takes() {
+    let up = call(&["up", "--help"]);
+    assert_eq!(up.exit, EXIT_DONE);
+    assert!(up.stdout.contains("Usage: ouro-v2 up "), "{}", up.stdout);
+    assert!(
+        up.stdout
+            .contains("  --synthetic\n      Use the offline synthetic model"),
+        "{}",
+        up.stdout
+    );
+    assert!(!up.stdout.contains("migrate-arc"), "{}", up.stdout);
+    for same in [["help", "up"], ["-h", "up"]] {
+        assert_eq!(call(&same).stdout, up.stdout);
+    }
+    // Flags already typed don't get in the way, and nothing runs.
+    let typed = call(&["up", "--bundle", "/nowhere.ouro", "--help"]);
+    assert_eq!(typed.stdout, up.stdout);
+    assert_eq!(json_of(&call(&["up", "--help", "--json"]))["name"], "up");
+
+    // A word that only begins commands lists those.
+    let bundle = call(&["bundle", "--help"]).stdout;
+    assert!(bundle.contains("bundle inspect"), "{bundle}");
+    assert!(!bundle.contains("migrate-arc"), "{bundle}");
+
+    let wrong = call(&["stauts", "--help", "--json"]);
+    assert_eq!(wrong.exit, EXIT_USAGE);
+    let fix = json_of(&wrong)["error"]["fix"].to_string();
+    assert!(fix.contains("ouro-v2 status"), "{fix}");
+}
+
+#[test]
+fn status_waits_for_a_stopped_daemon_to_let_go_of_its_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    assert_eq!(call(&["migrate-arc", "--bundle", b]).exit, EXIT_DONE);
+    let closing = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    closing
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM cares;")
+        .unwrap();
+    let locked = call(&["status", "--bundle", b]);
+    assert!(locked.stderr.contains("locked"), "{}", locked.stderr);
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(closing);
+    });
+    let status = call(&["status", "--bundle", b]);
+    letting_go.join().unwrap();
+    assert_eq!(status.exit, EXIT_DONE, "{}", status.stderr);
+}
+
+#[test]
 fn usage_errors_name_the_valid_choices_and_exit_2() {
     let out = call(&["frobnicate", "--json"]);
     assert_eq!(out.exit, EXIT_USAGE);
@@ -185,7 +237,24 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert_eq!(after["data"]["state"]["records"]["obligations"], 1);
 
     let text = call(&["status", "--bundle", b]);
-    assert!(text.stdout.starts_with("agent synthetic: ready"));
+    let mut lines = text.stdout.lines();
+    assert_eq!(lines.next(), Some("agent synthetic: stopped"));
+    let start = lines.next().unwrap();
+    assert!(
+        start.starts_with("  start it: `ouro-v2 up --bundle "),
+        "{start}"
+    );
+    assert_eq!(after["data"]["status"], "stopped");
+    let next: Vec<&str> = after["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["command"].as_str().unwrap())
+        .collect();
+    assert!(
+        next.iter().any(|c| c.starts_with("ouro-v2 up ")),
+        "{next:?}"
+    );
 }
 
 pub(super) fn status_process(root: &Path, json: bool) -> (i32, String) {

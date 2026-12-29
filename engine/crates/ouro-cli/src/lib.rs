@@ -50,6 +50,7 @@ mod startup;
 mod sync;
 mod time_turns;
 mod undo;
+mod tryout;
 pub mod updater;
 #[cfg(unix)]
 pub use messages_door::messages_door;
@@ -1346,11 +1347,17 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "help",
         aliases: &[],
-        summary: "Print machine-readable command catalog (--json) or human help",
+        summary: "List every command, or show what one command does and takes (--json for the machine-readable catalog)",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
-        args: &[],
+        args: &[Arg {
+            name: "command",
+            description: "The command to show; leave it out to list them all",
+            required: false,
+            rest: true,
+            listed_by: None,
+        }],
         flags: &[],
         refusals: &[],
         example: "ouro-v2 help --json",
@@ -1415,6 +1422,89 @@ fn args_usage(c: &Command) -> String {
         .join(" ")
 }
 
+fn flag_usage(f: &Flag) -> String {
+    if !f.takes_value {
+        format!("--{}", f.name)
+    } else if !f.values.is_empty() {
+        format!("--{} {}", f.name, f.values.join("|"))
+    } else if f.range.is_some() {
+        format!("--{} <N>", f.name)
+    } else {
+        format!("--{} <{}>", f.name, f.placeholder.unwrap_or(f.name))
+    }
+}
+
+/// `backup list` for `backup`: the commands that begin with `name` and another word.
+fn commands_under(name: &str) -> Vec<&'static Command> {
+    let start = format!("{name} ");
+    COMMANDS
+        .iter()
+        .filter(|c| c.name.starts_with(&start))
+        .collect()
+}
+
+fn command_list<'a>(commands: impl IntoIterator<Item = &'a Command>) -> String {
+    commands
+        .into_iter()
+        .map(|c| format!("{:<18}{}", c.name, c.summary))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What one command does and takes, as `up --help` shows it.
+fn command_help(c: &Command) -> String {
+    let mut takes: Vec<(String, &str)> = c
+        .args
+        .iter()
+        .map(|a| (format!("<{}>", a.name), a.description))
+        .collect();
+    takes.extend(c.flags.iter().map(|f| (flag_usage(f), f.description)));
+    if !c.protocol {
+        takes.push(("--json".into(), "Print one line of JSON instead of text"));
+    }
+    let mut text = format!("{}\n\nUsage: {}\n", c.summary, command_usage(c));
+    for (what, does) in takes {
+        text.push_str(&format!("\n  {what}\n      {does}"));
+    }
+    text.push_str(&format!("\n\nExample: {}", c.example));
+    let under = commands_under(c.name);
+    if !under.is_empty() {
+        text.push_str(&format!("\n\nSee also:\n{}", command_list(under)));
+    }
+    text
+}
+
+fn help(topic: Option<&str>) -> std::result::Result<ExecResult, Usage> {
+    let Some(topic) = topic else {
+        return Ok(ExecResult::Help {
+            text: format!(
+                "{}\n\nFor what one takes: {TOOL_NAME} <command> --help",
+                command_list(COMMANDS)
+            ),
+            json: help_json(),
+        });
+    };
+    let words: Vec<&str> = topic.split_whitespace().collect();
+    // `no_roster` answers v1's commands, so they aren't unknown, but the catalog has no page for them.
+    if matches!(words.first(), Some(&("move" | "presence"))) && lookup(&words).is_none() {
+        return help(None);
+    }
+    if let Some((command, _)) = lookup(&words) {
+        return Ok(ExecResult::Help {
+            text: command_help(command),
+            json: command_manifest(command),
+        });
+    }
+    let under = commands_under(words.first().unwrap_or(&""));
+    if under.is_empty() {
+        return Err(unknown_command(&words));
+    }
+    Ok(ExecResult::Help {
+        json: json!({"commands": under.iter().map(|c| command_manifest(c)).collect::<Vec<_>>()}),
+        text: command_list(under),
+    })
+}
+
 fn command_usage(c: &Command) -> String {
     let mut parts = vec![TOOL_NAME.to_string()];
     parts.extend(c.name.split_whitespace().map(str::to_string));
@@ -1422,15 +1512,7 @@ fn command_usage(c: &Command) -> String {
         parts.push(args_usage(c));
     }
     for f in c.flags {
-        let token = if !f.takes_value {
-            format!("--{}", f.name)
-        } else if !f.values.is_empty() {
-            format!("--{} {}", f.name, f.values.join("|"))
-        } else if f.range.is_some() {
-            format!("--{} <N>", f.name)
-        } else {
-            format!("--{} <{}>", f.name, f.placeholder.unwrap_or(f.name))
-        };
+        let token = flag_usage(f);
         if f.required {
             parts.push(token);
         } else {
@@ -1563,6 +1645,28 @@ fn lookup(words: &[&str]) -> Option<(&'static Command, usize)> {
         .map(|c| (c, 1))
 }
 
+fn unknown_command(words: &[&str]) -> Usage {
+    let bad = words.join(" ");
+    // `memory coffee` reads as `memory search coffee`: the first word names the command.
+    let close = did_you_mean(&bad, &all_command_names()).or_else(|| {
+        words
+            .first()
+            .and_then(|first| did_you_mean(first, &all_command_names()))
+    });
+    let fix = match close {
+        Some(s) => {
+            format!("run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)")
+        }
+        None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
+    };
+    Usage {
+        thing: bad.clone(),
+        problem: format!("unknown command `{bad}`"),
+        fix,
+        valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
+    }
+}
+
 fn any_flag_takes_value(name: &str) -> bool {
     COMMANDS
         .iter()
@@ -1608,12 +1712,16 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
     }
 
     if help_flag {
+        let topic = words.strip_prefix(&["help"]).unwrap_or(&words).join(" ");
         return Ok(Parsed {
             bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
-            args: BTreeMap::new(),
+            args: (!topic.is_empty())
+                .then(|| ("command".to_string(), topic))
+                .into_iter()
+                .collect(),
             flags: BTreeMap::new(),
         });
     }
@@ -1640,25 +1748,8 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
         });
     }
 
-    let valid_cmds: Vec<String> = COMMANDS.iter().map(|c| c.name.to_string()).collect();
     let Some((command, consumed)) = lookup(&words) else {
-        let bad = words.join(" ");
-        // `memory coffee` reads as `memory search coffee`: the first word names the command.
-        let close = did_you_mean(&bad, &all_command_names())
-            .or_else(|| did_you_mean(words[0], &all_command_names()));
-        let fix = match close {
-            Some(s) => {
-                format!("run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)")
-            }
-            None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
-        };
-        let refused = Usage {
-            thing: bad.clone(),
-            problem: format!("unknown command `{bad}`"),
-            fix,
-            valid: valid_cmds,
-        };
-        return Err((refused, UNKNOWN_COMMAND));
+        return Err((unknown_command(&words), UNKNOWN_COMMAND));
     };
     parse_command(command, consumed, &words, raw_flags, json).map_err(|u| (u, command.name))
 }
@@ -4478,7 +4569,8 @@ fn agent_folders(agent_home: Option<&Path>, user_home: Option<&Path>) -> Vec<Pat
 }
 
 /// The agent a command with neither `--bundle` nor `--agent` is about: the one whose folder it
-/// runs in, at any depth, or else the only one on ouro-v2 that is turned on. An agent on v1 is never picked, so
+/// runs in, at any depth, or else the only one on ouro-v2 that is turned on, leaving out those
+/// with no real model when there is one that has. An agent on v1 is never picked, so
 /// `up` typed anywhere can't start one on ouro-v2.
 fn only_agent(
     here: &Path,
@@ -4507,7 +4599,17 @@ fn only_agent(
             agents.entry(name).or_insert(found);
         }
     }
-    let on: Vec<_> = agents.iter().filter(|(_, (_, on))| *on).collect();
+    let mut on: Vec<_> = agents.iter().filter(|(_, (_, on))| *on).collect();
+    // One made to try ouro-v2 gives way to a real one.
+    if on.len() > 1 {
+        let real = |bundle: &Path| {
+            !ouro_update::object(&bundle.join("agent.json"))
+                .is_some_and(|a| tryout::has_no_model(&a))
+        };
+        if on.iter().any(|(_, (bundle, _))| real(bundle)) {
+            on.retain(|(_, (bundle, _))| real(bundle));
+        }
+    }
     if let [(_, (bundle, _))] = on.as_slice() {
         return Ok(bundle.clone());
     }
@@ -4536,7 +4638,9 @@ fn only_agent(
         .map(|name| format!("`--agent {}`", memory_cli::shell_word(name)))
         .collect();
     let fix = if choices.is_empty() {
-        "make an agent with `ouro hatch`, copy one here with `ouro clone`, or add `--bundle <path/to/agent.ouro>`; for an agent on v1, use `ouro`".into()
+        format!(
+            "make an agent with `npx ouro.bot@latest hatch`, copy one here with `npx ouro.bot@latest clone <remote>`, or add `--bundle <path/to/agent.ouro>`; to try {TOOL_NAME} with no account or key, run `{TOOL_NAME} up --synthetic`; for an agent on v1, use `ouro`"
+        )
     } else {
         format!("run it again with {}", choices.join(" or "))
     };
@@ -4790,15 +4894,7 @@ fn execute(
     stdout: Stdout,
 ) -> std::result::Result<ExecResult, Usage> {
     if p.command == "help" {
-        let text = COMMANDS
-            .iter()
-            .map(|c| format!("{:<18}{}", c.name, c.summary))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Ok(ExecResult::Help {
-            text,
-            json: help_json(),
-        });
+        return help(p.args.get("command").map(String::as_str));
     }
 
     if p.command == "version" {
@@ -5190,12 +5286,18 @@ fn execute(
     let bundle_dir = match resolve_bundle_dir(p) {
         Ok(dir) => dir,
         Err(Ok(o)) => {
-            let text = o
+            let nobody = o
                 .error
                 .as_ref()
-                .map(|s| error_line(TOOL_NAME, s))
-                .unwrap_or_default();
-            return Ok(ExecResult::Outcome { outcome: o, text });
+                .is_some_and(|e| e.code == "agent_not_found");
+            let named = flag(p, "agent").is_some() || flag(p, "bundle").is_some();
+            let folder = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+                .pop()
+                .filter(|_| p.command == "up" && has(p, "synthetic") && nobody && !named);
+            return match folder {
+                Some(folder) => up_with_a_tryout(p, stdin, stdout, &folder),
+                None => Ok(refused(o)),
+            };
         }
         Err(Err(usage)) => return Err(usage),
     };
@@ -5241,6 +5343,76 @@ fn execute(
         }
     };
     execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report)
+}
+
+/// `up --synthetic` where there is no agent: makes one to try and starts it.
+fn up_with_a_tryout(
+    p: &Parsed,
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+    folder: &Path,
+) -> std::result::Result<ExecResult, Usage> {
+    if has(p, "check") {
+        let text = format!(
+            "No agent here runs on {TOOL_NAME} yet. `{TOOL_NAME} up --synthetic` would make one to try, `{}`, in {} and start it.",
+            tryout::NAME,
+            folder.display()
+        );
+        return Ok(ExecResult::Outcome {
+            outcome: Box::new(OutcomeBuilder::done("up", &text)),
+            text,
+        });
+    }
+    let opened = tryout::make(folder)
+        .map_err(|e| e.to_string())
+        .and_then(|root| {
+            let root = p.bundle.get_or_init(|| absolute(&root)).clone();
+            Daemon::open(&root)
+                .map(|daemon| (root, daemon))
+                .map_err(|e| e.to_string())
+        });
+    let (root, daemon) = match opened {
+        Ok(opened) => opened,
+        Err(why) => {
+            let place = folder.join(format!("{}.ouro", tryout::NAME));
+            return Ok(refused(Box::new(failure(
+                "up",
+                "bundle_unreadable",
+                format!(
+                    "couldn't make an agent to try in {}: {why}",
+                    place.display()
+                ),
+                format!(
+                    "make sure you can write to {} and that nothing else is at that path, then run `{TOOL_NAME} up --synthetic` again",
+                    folder.display()
+                ),
+            ))));
+        }
+    };
+    if has(p, "foreground") {
+        // Its answer comes only once it has stopped.
+        eprintln!("{}", tryout::about(&root));
+        return execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report);
+    }
+    let mut result = execute_for_bundle(p, stdin, stdout, daemon, &doctor_report::report)?;
+    if let ExecResult::Outcome { outcome, text } = &mut result {
+        tryout::explain(&root, outcome, text);
+    }
+    Ok(result)
+}
+
+/// The status of an agent whose daemon has stopped. The daemon says it has stopped just before it
+/// closes its database, which locks it, so a `status` straight after `down` waits for that.
+fn status_when_stopped(daemon: &Daemon) -> ouro_daemon::Result<Value> {
+    let give_up = Instant::now() + SOON;
+    loop {
+        match daemon.status() {
+            Err(DaemonError::Arc(e)) if e.is_busy() && Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
 }
 
 fn execute_for_bundle(
@@ -5292,13 +5464,18 @@ fn execute_for_bundle(
                     Err(_) => reached = Reached::Gone,
                 }
             }
-            match answer.unwrap_or_else(|| daemon.status()) {
+            match answer.unwrap_or_else(|| match reached {
+                Reached::Gone => status_when_stopped(&daemon),
+                _ => daemon.status(),
+            }) {
                 Ok(mut data) => {
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
                     let live = matches!(reached, Reached::Live(..));
+                    // Starting it here too would run it twice.
+                    let on_v1 = matches!(reached, Reached::Gone) && ouro_update::runs_on_v1(root);
                     let healing =
                         imessage_health::self_healing_scorecard(&daemon, live.then_some(&data));
                     if let Some(obj) = data.as_object_mut() {
@@ -5316,7 +5493,22 @@ fn execute_for_bundle(
                                 );
                                 Some(desc)
                             }
-                            Reached::Gone => None,
+                            Reached::Gone => {
+                                let status = if on_v1 { "on_v1" } else { "stopped" };
+                                obj.insert("status".into(), json!(status));
+                                if on_v1 {
+                                    obj.insert(
+                                        "message".into(),
+                                        json!(format!("Agent `{agent}` is not running on ouro-v2")),
+                                    );
+                                } else if obj["ready"] == json!(true) {
+                                    obj.insert(
+                                        "message".into(),
+                                        json!(format!("Agent `{agent}` is stopped")),
+                                    );
+                                }
+                                None
+                            }
                         };
                         obj.insert("daemon_running".into(), json!(running.is_some()));
                         if let Some(sock) = running.and_then(|desc| desc.sense_socket.as_ref()) {
@@ -5329,10 +5521,17 @@ fn execute_for_bundle(
                         );
                     }
                     let ready = data["ready"] == json!(true);
+                    let stopped = matches!(reached, Reached::Gone);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
-                        if ready { "ready" } else { "not ready" },
+                        match (stopped, ready) {
+                            _ if on_v1 => "not running on ouro-v2",
+                            (true, true) => "stopped",
+                            (true, false) => "stopped, and can't start yet",
+                            (false, true) => "ready",
+                            (false, false) => "not ready",
+                        },
                         match &reached {
                             Reached::Live(desc, _) => format!(" (daemon up at {})", desc.addr),
                             Reached::Silent(desc, _) =>
@@ -5343,6 +5542,17 @@ fn execute_for_bundle(
                     let mut lines = vec![headline.clone()];
                     if let Some(line) = interruption_line(&data) {
                         lines.push(line);
+                    }
+                    if stopped {
+                        lines.push(if on_v1 {
+                            format!(
+                                "  it is an agent on v1; see it with: ouro status --agent {agent}"
+                            )
+                        } else if ready {
+                            format!("  start it: `{TOOL_NAME} up`")
+                        } else {
+                            format!("  see what is wrong: `{TOOL_NAME} doctor`")
+                        });
                     }
                     if live {
                         let restarting = auto_update::restarting_now(user_home_dir().as_deref());
@@ -5421,7 +5631,11 @@ fn execute_for_bundle(
                             "see how to repair the stuck work the self-healing counters found",
                         ));
                     }
-                    if ready {
+                    if stopped && ready && !on_v1 {
+                        out.next
+                            .push(next_step(format!("{TOOL_NAME} up --json"), "start it"));
+                    }
+                    if ready && !on_v1 {
                         out.next.push(next_step(
                             format!("{TOOL_NAME} run-turn --message <text> --json"),
                             "run a turn",

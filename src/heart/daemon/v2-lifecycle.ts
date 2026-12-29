@@ -196,8 +196,9 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
       if (skipped && !starting && !live) return skipped
       return { text: "", json: { ...data, agent: agent.name, running: live, enabled: agent.enabled, here: agent.here || starting || live }, expected: true }
     }
-    // Its first line says "ready" for an agent whose daemon is stopped, because its settings are.
-    const [headline, ...details] = answer.stdout.trimEnd().split("\n")
+    // For a stopped agent, its first line and how to start it are said here in ouro's own words.
+    const [headline, ...rest] = answer.stdout.trimEnd().split("\n")
+    const details = rest.filter((line) => !line.startsWith("  start it: "))
     const reported = running || headline?.endsWith(": daemon is starting") || ((skipped || agent.verifyStartup) && headline?.includes(" (daemon "))
     if (agent.verifyStartup && !reported) return null
     if (skipped && !reported) return skipped

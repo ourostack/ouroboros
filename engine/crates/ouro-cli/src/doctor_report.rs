@@ -248,7 +248,10 @@ pub(super) fn report_with(
     for c in here.filter(|c| c["here"] == true && status.is_none()) {
         c["alive"] = json!(false);
     }
-    if !copies_line(&copies).ok {
+    if !real && agent_cfg.name == crate::tryout::NAME {
+        // Nobody needs a second copy of a throwaway.
+        copies = Value::Null;
+    } else if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
     if teams_bot_line(&copies).is_some_and(|line| !line.ok) {
@@ -1403,7 +1406,7 @@ fn copies_line(copies: &Value) -> Line {
             "agent-runnable",
         ),
         (of::COPIES_TOO_FEW, Some(_)) => (
-            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. If it goes down, the agent goes dark".to_string(),
+            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. One is enough to run it, but if this machine goes down, the agent goes dark".to_string(),
             format!("turn on `sync` with a git remote and {add}"),
             "human-choice",
         ),
@@ -2919,6 +2922,15 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 ..Line::default()
             });
         }
+    }
+    // One copy is normal for somebody's first agent and stops nothing, so what does comes first.
+    let one_copy = Some(ouro_daemon::heart::copies::COPIES_TOO_FEW);
+    if let Some(copies) = out
+        .iter()
+        .position(|l| l.area == "copies" && l.problem.as_deref() == one_copy)
+        && let Some(last) = out.iter().rposition(|l| !l.ok)
+    {
+        out[copies..=last].rotate_left(1);
     }
     out
 }
@@ -4845,6 +4857,18 @@ for line in sys.stdin:
         let mut d = data();
         d["copies"] = json!({"off": "sync_off"});
         assert!(lines(&d).iter().any(|l| l.area == "copies" && !l.ok));
+
+        // It comes after every red line that stops the agent.
+        d["diagnostics"] = json!([{"severity": "error", "code": "agent_name_invalid",
+            "message": "agent.json names no agent", "repair": "name it", "actor": "agent-runnable"}]);
+        let all = lines(&d);
+        let red: Vec<&str> = all
+            .iter()
+            .filter(|l| !l.ok)
+            .map(|l| l.area.as_str())
+            .collect();
+        assert!(red.contains(&"bundle"), "{red:?}");
+        assert_eq!(red.last(), Some(&"copies"), "{red:?}");
     }
 
     #[test]
