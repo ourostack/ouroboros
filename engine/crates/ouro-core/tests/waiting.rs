@@ -423,7 +423,8 @@ fn an_answer_that_ends_says_whether_it_reached_them() {
             ModelEvent::Stop(StopReason::MaxTokens),
         ]
     };
-    let cases: [(Vec<Vec<ModelEvent>>, bool, &[Reached]); 8] = [
+    type Case = (Vec<Vec<ModelEvent>>, bool, &'static [Reached]);
+    let cases: [Case; 8] = [
         (vec![done()], false, &[Text]),
         (vec![says("NO_REPLY")], false, &[Nothing]),
         (
