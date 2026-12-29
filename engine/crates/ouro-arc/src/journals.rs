@@ -1086,13 +1086,7 @@ impl ArcStore {
                 set_flag_in(tx, &format!("refusal-member:{id}"), now)?;
             }
             if id == key {
-                if let Some(original) = mark_refused_with(tx, key, now)? {
-                    tx.conn().execute(
-                        "UPDATE turn_attempts SET status = 'completed', last_error = ?2, \
-                         generation = generation + 1 WHERE inbound_key = ?1 AND status IN ('completed','abandoned')",
-                        params![original, reason],
-                    )?;
-                }
+                mark_refused_with(tx, key, reason, now)?;
                 if let Some(task) = notice {
                     tx.put_record(
                         crate::KIND_SCHEDULED_TASKS,
@@ -2389,10 +2383,18 @@ fn finish_deferred_stop(tx: &Tx<'_>, key: &str, attempt: u32) -> Result<bool> {
     Ok(true)
 }
 
+/// How many more times a turn whose approval the model refused tries to say so: about a day at
+/// the longest wait between tries, four minutes. A store that can't save it by then won't.
+///
+/// Chosen by the agent slugger-mini-ouroboros-4113 on 2026-12-29 for #4999, so a lasting fault
+/// doesn't try for ever. A guess, not measured.
+const REFUSAL_TRIES: u32 = 360;
+
 /// Whether a turn may not be tried again. One whose approval the model refused still may: all
 /// that is left is to say so, which asks the model nothing. A bound of none ends that too.
 fn out_of_attempts(tx: &Tx<'_>, key: &str, fruitless: u32, max_attempts: u32) -> Result<bool> {
-    Ok(fruitless >= max_attempts && (max_attempts == 0 || !approval_refused(tx, key)?))
+    let refusal_waits = max_attempts > 0 && fruitless < max_attempts.saturating_add(REFUSAL_TRIES);
+    Ok(fruitless >= max_attempts && !(refusal_waits && approval_refused(tx, key)?))
 }
 
 /// Whether the model refused after the step that turn `answer` approved.
@@ -2408,7 +2410,12 @@ fn approval_refused(tx: &Tx<'_>, answer: &str) -> Result<bool> {
 }
 
 /// Hides what a refused approval's original turn read, before the host settles the refusal.
-pub(crate) fn hide_refused_approval(tx: &Tx<'_>, checkpoint: &str, now: i64) -> Result<()> {
+pub(crate) fn hide_refused_approval(
+    tx: &Tx<'_>,
+    checkpoint: &str,
+    reason: &str,
+    now: i64,
+) -> Result<()> {
     let mut query = tx.conn().prepare(
         "SELECT DISTINCT json_extract(payload, '$.origin.key') FROM side_effect_payloads \
          WHERE idempotency_key GLOB 'decisions:turn:*' AND CASE WHEN json_valid(payload) \
@@ -2422,16 +2429,28 @@ pub(crate) fn hide_refused_approval(tx: &Tx<'_>, checkpoint: &str, now: i64) -> 
     for key in origins {
         if !refused_in(tx, &key)? {
             set_flag_in(tx, &format!("turn-refused:{key}"), now)?;
-            mark_refused_with(tx, &key, now)?;
+            end_as_refused(tx, &key, reason)?;
+            mark_refused_with(tx, &key, reason, now)?;
             set_flag_in(tx, &unsettled_refusal_flag(&key), now)?;
         }
     }
     Ok(())
 }
 
+/// Ends a turn that is over as refused, also one given up whose clean start went on for it:
+/// only a completed turn's words are hidden.
+fn end_as_refused(tx: &Tx<'_>, key: &str, reason: &str) -> Result<()> {
+    tx.conn().execute(
+        "UPDATE turn_attempts SET status = 'completed', last_error = ?2, \
+         generation = generation + 1 WHERE inbound_key = ?1 AND status IN ('completed','abandoned')",
+        params![key, reason],
+    )?;
+    Ok(())
+}
+
 /// Marks what a refused turn read as its own: the messages it waited to read together, and the
-/// message it answers when it replays an owed one, which is returned.
-fn mark_refused_with(tx: &Tx<'_>, key: &str, now: i64) -> Result<Option<String>> {
+/// message it answers when it replays an owed one.
+fn mark_refused_with(tx: &Tx<'_>, key: &str, reason: &str, now: i64) -> Result<()> {
     let read = tx
         .conn()
         .query_row(
@@ -2443,7 +2462,7 @@ fn mark_refused_with(tx: &Tx<'_>, key: &str, now: i64) -> Result<Option<String>>
         )
         .optional()?;
     let Some((waited, sensed)) = read else {
-        return Ok(None);
+        return Ok(());
     };
     let mark = |id: &str| -> Result<()> {
         set_flag_in(tx, &format!("turn-refused:{id}"), now)?;
@@ -2458,11 +2477,11 @@ fn mark_refused_with(tx: &Tx<'_>, key: &str, now: i64) -> Result<Option<String>>
     }
     let original = crate::answers(key);
     // A caller-supplied key that merely resembles a replay must not settle another turn.
-    if original == key || !sensed {
-        return Ok(None);
+    if original != key && sensed {
+        end_as_refused(tx, original, reason)?;
+        mark(original)?;
     }
-    mark(&original)?;
-    Ok(Some(original.to_string()))
+    Ok(())
 }
 
 fn set_flag_in(tx: &Tx<'_>, name: &str, now: i64) -> Result<()> {
@@ -2748,6 +2767,62 @@ mod tests {
         assert_eq!(fail(1), TurnStatus::Pending);
         // A bound of none still ends it, as for a message nobody waits for any more.
         assert_eq!(fail(0), TurnStatus::Abandoned);
+        // So does a fault that lasts.
+        for (tried, ends) in [(REFUSAL_TRIES, false), (REFUSAL_TRIES + 1, true)] {
+            store
+                .transaction(|tx| set_turn(tx, "refused", TurnStatus::Running, tried, None, None))
+                .unwrap();
+            assert_eq!(fail(1) == TurnStatus::Abandoned, ends, "{tried}");
+        }
+    }
+
+    /// The turn that asked was given up, and its clean start asked for the approval; or it
+    /// answered a message still owed from an earlier build.
+    #[test]
+    fn a_refused_approval_hides_a_given_up_turn_and_an_owed_message_before_it_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let replay = format!("{}build:owed", crate::OWED_REPLAY_PREFIX);
+        for (key, bound) in [("asked", 0), ("owed", 0), (&*replay, 3)] {
+            let inbound = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &json!({"sense_id": "chat"}),
+            };
+            store.record_inbound(&inbound, 1).unwrap();
+            store.begin_turn(key, 1, 2).unwrap();
+            if bound == 0 {
+                store.fail_turn(key, "down", bound).unwrap();
+            } else {
+                store.complete_turn(key).unwrap();
+            }
+        }
+        for (origin, step) in [("asked", "a"), (&*replay, "b")] {
+            let decided = json!({
+                "kind": "approval", "checkpoint_id": step, "origin": {"key": origin}
+            });
+            store
+                .save_side_effect_payload(&format!("decisions:turn:yes-{step}"), &decided)
+                .unwrap();
+        }
+        let refused = |keys: &[&str]| store.refused_keys(keys).unwrap().len();
+        let all = ["asked", "owed", &*replay];
+        assert_eq!(refused(&all), 0);
+        for step in ["a", "b"] {
+            store
+                .transaction(|tx| hide_refused_approval(tx, step, "safety", 3))
+                .unwrap();
+        }
+        assert_eq!(refused(&all), 3);
+        // Settling still counts as the first time, once.
+        let waits = || store.flag(&unsettled_refusal_flag("asked")).unwrap();
+        assert!(waits());
+        let notes = ouro_core::SteerNotes::default();
+        store
+            .refuse_turn("asked", "safety", None, &[], &notes, 4)
+            .unwrap();
+        assert!(!waits());
+        assert_eq!(refused(&all), 3);
     }
 
     #[test]
