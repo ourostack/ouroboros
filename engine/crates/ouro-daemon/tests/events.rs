@@ -369,6 +369,13 @@ fn the_events_log_is_moved_aside_once_long_and_lines_stay_one_per_event() {
 /// A relay on loopback that answers each request with the next of `replies` (status, body),
 /// and records each request's first line and Authorization header.
 fn relay_server(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    relay_server_before_reply(replies, || {})
+}
+
+fn relay_server_before_reply(
+    replies: Vec<(u16, Value)>,
+    before_reply: impl Fn() + Send + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -394,6 +401,7 @@ fn relay_server(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<Vec<String>>>)
                 .unwrap_or_default()
                 .to_string();
             kept.lock().unwrap().push(format!("{first} | {auth}"));
+            before_reply();
             let text = body.to_string();
             let _ = write!(
                 stream,
@@ -435,11 +443,6 @@ fn pulled(w: &World) {
 fn wired(source: &str) -> (u16, Value) {
     let error = format!("the {source} signature does not match this agent's secret");
     (401, json!({"ok": false, "error": error}))
-}
-
-fn unwired(source: &str) -> (u16, Value) {
-    let error = format!("this agent takes no {source} webhooks");
-    (404, json!({"ok": false, "error": error}))
 }
 
 #[test]
@@ -539,13 +542,11 @@ fn an_unverified_watch_still_hears_an_edit_to_an_existing_comment() {
 }
 
 #[test]
-fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
+fn setup_does_not_probe_unnamed_sources_and_distinguishes_unknown_answers() {
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("events-token");
     std::fs::write(&token, "test").unwrap();
     let (url, seen) = relay_server(vec![
-        unwired("github"),
-        unwired("desk"),
         // None of these is the relay saying which sources it takes.
         (401, json!({"error": "private diagnostic"})),
         (404, json!("private diagnostic")),
@@ -569,19 +570,6 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
         assert!(reply.get("warning").is_none(), "{reply}");
     }
     assert!(seen.lock().unwrap().is_empty());
-    w.hear(&["github example/project#1 pull_request closed"]);
-    let reply = watch(&w, r"(?i)^github.*#(42|43)\b.*closed");
-    let warning = reply["warning"].as_str().unwrap();
-    for part in ["github", "won't fire", "`shell`", "wake_on: line"] {
-        assert!(warning.contains(part), "{warning}");
-    }
-    assert_eq!(w.status(reply["watch_id"].as_str().unwrap()), TASK_WATCHING);
-    assert!(
-        watch(&w, r"(?i)^desk\s+news")["warning"]
-            .as_str()
-            .unwrap()
-            .contains("won't fire")
-    );
     for pattern in ["^github ping", "(?i)^AppStore Example", "^desk news"] {
         let reply = watch(&w, pattern);
         let warning = reply["warning"].as_str().unwrap();
@@ -594,7 +582,46 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
             "{warning}"
         );
     }
-    assert_eq!(seen.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn setup_reports_unknown_when_a_refusal_arrives_after_the_check_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let held = Arc::clone(&release);
+    let (url, _) = relay_server_before_reply(
+        vec![(
+            404,
+            json!({"ok": false, "error": "this agent takes no desk webhooks"}),
+        )],
+        move || {
+            let (lock, ready) = &*held;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = ready.wait(released).unwrap();
+            }
+        },
+    );
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    pulled(&w);
+    let reply = watch(&w, r"(?i)^desk\s+news");
+    // The stand-in cannot answer until the real product timeout has returned.
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("couldn't verify") && warning.contains("the relay check failed"),
+        "{warning}"
+    );
+    assert!(!warning.contains("won't fire"), "{warning}");
+    let id = reply["watch_id"].as_str().unwrap();
+    assert_eq!(w.status(id), TASK_WATCHING);
+    w.hear(&["desk news"]);
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
 }
 
 #[test]

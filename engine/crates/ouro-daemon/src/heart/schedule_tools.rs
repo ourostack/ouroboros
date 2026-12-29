@@ -1033,14 +1033,22 @@ impl ScheduleTools {
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
     fn report_source(&self, pattern: &str, payload: &mut Value) {
+        Self::report_source_with(pattern, payload, |source| {
+            self.event_relay
+                .as_ref()
+                .map(|r| crate::senses::events::takes(r, &self.store, source))
+        });
+    }
+
+    fn report_source_with(
+        pattern: &str,
+        payload: &mut Value,
+        check: impl FnOnce(&str) -> Option<Result<bool, &'static str>>,
+    ) {
         let Some(source) = crate::senses::events::relay_source(pattern) else {
             return;
         };
-        let reason = match self
-            .event_relay
-            .as_ref()
-            .map(|r| crate::senses::events::takes(r, &self.store, source))
-        {
+        let reason = match check(source) {
             Some(Ok(true)) => {
                 if source == "github"
                     && let Value::String(note) = &mut payload["note"]
@@ -1277,4 +1285,54 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
         }
     }
     Some(format!("---\n{}{tail}", lines.join("\n")))
+}
+
+#[cfg(test)]
+mod source_warning_tests {
+    use super::*;
+
+    #[test]
+    fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
+        for pattern in [
+            "^a2a ",
+            "^tailscale host online",
+            "pull_request closed",
+            "github-actions",
+            "desk online",
+            "^github x|^desk y",
+        ] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |_| {
+                panic!("unexpected relay check for {pattern}")
+            });
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+        for (pattern, source) in [
+            (r"(?i)^github.*#(42|43)\b.*closed", "github"),
+            (r"(?i)^desk\s+news", "desk"),
+        ] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |asked| {
+                assert_eq!(asked, source);
+                Some(Ok(false))
+            });
+            let warning = reply["warning"].as_str().unwrap();
+            for part in [source, "won't fire", "`shell`", "wake_on: line"] {
+                assert!(warning.contains(part), "{warning}");
+            }
+            assert!(!warning.contains("couldn't verify"), "{warning}");
+        }
+        for pattern in ["^github ping", "(?i)^AppStore Example", "^desk news"] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |_| {
+                Some(Err("the relay check failed"))
+            });
+            let warning = reply["warning"].as_str().unwrap();
+            assert!(
+                warning.contains("couldn't verify") && warning.contains("wake_on: line"),
+                "{warning}"
+            );
+            assert!(!warning.contains("won't fire"), "{warning}");
+        }
+    }
 }

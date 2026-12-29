@@ -324,11 +324,15 @@ pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool,
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .ok_or(unsettled)?;
+    source_reply(source, status, &reply)
+}
+
+fn source_reply(source: &str, status: u16, reply: &Value) -> Result<bool, &'static str> {
     let why = reply["error"].as_str().unwrap_or_default();
     match status {
         401 if why.contains(&format!("{source} signature")) => Ok(true),
         404 if why.contains(&format!("takes no {source} webhooks")) => Ok(false),
-        _ => Err(unsettled),
+        _ => Err("the relay check failed"),
     }
 }
 
@@ -742,4 +746,41 @@ pub(crate) fn wait_stopped(stop: &(Mutex<bool>, Condvar), wait: Duration) -> boo
         .wait_timeout_while(guard, wait, |stopped| !*stopped)
         .unwrap_or_else(PoisonError::into_inner);
     *guard
+}
+
+#[cfg(test)]
+mod source_reply_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_named_source_answer_establishes_acceptance_or_refusal() {
+        assert_eq!(
+            source_reply(
+                "desk",
+                404,
+                &json!({"error": "this agent takes no desk webhooks"})
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            source_reply(
+                "github",
+                401,
+                &json!({"error": "the github signature does not match this agent's secret"})
+            ),
+            Ok(true)
+        );
+        for (status, reply) in [
+            (404, json!({"error": "this agent takes no github webhooks"})),
+            (401, json!({"error": "private diagnostic"})),
+            (404, json!("private diagnostic")),
+            (202, json!({"accepted": true})),
+        ] {
+            assert_eq!(
+                source_reply("desk", status, &reply),
+                Err("the relay check failed"),
+                "{status}: {reply}"
+            );
+        }
+    }
 }

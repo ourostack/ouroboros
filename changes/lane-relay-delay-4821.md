@@ -1,0 +1,1 @@
+Event-watch warning checks no longer depend on a stand-in relay answering before the product's two-second deadline. Deterministic checks distinguish an explicit named-source refusal from an unavailable answer, and failed warning assertions include the actual warning.
