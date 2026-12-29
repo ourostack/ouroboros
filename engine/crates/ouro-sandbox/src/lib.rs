@@ -79,7 +79,7 @@ pub use probe::{
 };
 pub use procinfo::{
     ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, inspect_exactly,
-    is_alive, kill_group, parse_linux_stat, parse_ps,
+    job_argument_matches, is_alive, kill_group, parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
@@ -87,7 +87,7 @@ pub use seccomp::{
 };
 pub use spec::*;
 pub use stop::{
-    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_by_hand,
+    LeftBehind, note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_by_hand,
     told_to_stop, watch_for_stop,
 };
 #[cfg(windows)]
