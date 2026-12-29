@@ -770,6 +770,7 @@ struct Inner {
     action_cv: Condvar,
     action_seq: AtomicU64,
     alerts: Mutex<Vec<Alert>>,
+    receipt_save_failed: AtomicBool,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
 }
@@ -1039,11 +1040,77 @@ impl Host {
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
+                receipt_save_failed: AtomicBool::new(false),
                 replays: Replays::new(),
             }),
         };
+        host.retry_saved_receipts();
         host.restore_decisions();
         host
+    }
+
+    fn record_returned_receipt(&self, key: &str, receipt: &Value) -> ouro_arc::Result<()> {
+        self.inner
+            .store
+            .record_receipt(key, receipt, self.now())
+            .inspect_err(|_| {
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
+            })
+    }
+
+    fn record_returned_receipt_for(
+        &self,
+        record: &SideEffectRecord,
+        receipt: &Value,
+    ) -> ouro_arc::Result<()> {
+        self.inner
+            .store
+            .record_receipt_for(record, receipt, self.now())
+            .inspect_err(|_| {
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
+            })
+    }
+
+    fn retry_saved_receipts(&self) -> bool {
+        let waiting = match self.inner.store.retry_saved_receipts() {
+            Ok(_) => {
+                self.inner
+                    .receipt_save_failed
+                    .store(false, Ordering::SeqCst);
+                false
+            }
+            Err(error) => {
+                if !self.inner.receipt_save_failed.swap(true, Ordering::SeqCst) {
+                    self.alert(
+                        "outbound_receipt_not_saved",
+                        "saved_receipts",
+                        &error.to_string(),
+                    );
+                }
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
+                true
+            }
+        };
+        let approvals: Vec<_> = lock(&self.inner.approvals)
+            .values()
+            .filter(|pending| !pending.delivered)
+            .map(|pending| {
+                (
+                    pending.out_key.clone(),
+                    pending.prompt.checkpoint_id.clone(),
+                    pending.prompt.digest.clone(),
+                )
+            })
+            .collect();
+        for (key, checkpoint, digest) in approvals {
+            if self.verified_delivered_approval_pair(&key, &checkpoint, &digest) {
+                self.confirm_approval_delivered(&checkpoint, &digest);
+            }
+        }
+        waiting
     }
 
     /// Opens again the approvals still open in the store.
@@ -5808,7 +5875,12 @@ impl Host {
                     return;
                 }
             } else {
-                let _ = host.inner.store.record_receipt(&out_key, v, host.now());
+                if let Err(error) = host.record_returned_receipt(&out_key, v) {
+                    host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
+                    host.inner.replays.request_sweep();
+                    host.start_replay_thread();
+                    return;
+                }
             }
             if let Some(identity) = approval
                 && payload_digest
@@ -6200,8 +6272,8 @@ impl Host {
         }
         self.recheck_unprompted(&to.sense, &key)?;
         match link.request(method::REACTION, &p, SEND_TIMEOUT) {
-            Ok(receipt) => store
-                .record_receipt(&key, &receipt, self.now())
+            Ok(receipt) => self
+                .record_returned_receipt(&key, &receipt)
                 .map_err(|e| e.to_string()),
             Err(e) => {
                 let _ = store.quarantine_side_effect(&key, self.now());
@@ -6363,8 +6435,7 @@ impl Host {
                     {
                         match link.imessage_receipt(params, SEND_TIMEOUT) {
                             Ok(v) => {
-                                store
-                                    .record_receipt(idempotency_key, &v, self.now())
+                                self.record_returned_receipt_for(&record, &v)
                                     .map_err(|e| e.to_string())?;
                                 return Ok((receipt_message_id(&v, idempotency_key), true));
                             }
@@ -6412,12 +6483,14 @@ impl Host {
         };
         match result {
             Ok(v) => {
-                if let Err(error) = store.record_receipt(idempotency_key, &v, self.now()) {
+                if let Err(error) = self.record_returned_receipt(idempotency_key, &v) {
                     self.alert(
                         "outbound_receipt_not_saved",
                         idempotency_key,
                         &error.to_string(),
                     );
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
                 }
                 let msg_id = receipt_message_id(&v, idempotency_key);
                 self.emit(
@@ -6617,7 +6690,7 @@ impl Host {
             }
             match link.imessage_receipt(&params, left) {
                 Ok(receipt) => {
-                    store.record_receipt(key, &receipt, self.now())?;
+                    self.record_returned_receipt_for(&record, &receipt)?;
                     changed = true;
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
@@ -6826,6 +6899,7 @@ impl Host {
     /// settled or resent.
     pub fn sweep_stuck_outbound(&self) -> usize {
         let requests = self.inner.replays.sweep_requests();
+        let receipt_waiting = self.retry_saved_receipts();
         let store = &self.inner.store;
         let now = self.now();
         let longest_wait = self.inner.config.outbound_retry_ms.iter().max().copied();
@@ -6833,9 +6907,16 @@ impl Host {
             return 0;
         };
         let links: Vec<Arc<SenseLink>> = lock(&self.inner.links).values().cloned().collect();
-        let (mut handled, mut waiting) = (0, false);
+        let (mut handled, mut waiting) = (0, receipt_waiting);
         for rec in rows.iter().filter(|r| r.action == method::OUTBOUND) {
             let key = rec.idempotency_key.as_str();
+            match store.has_saved_receipt(key) {
+                Ok(false) => {}
+                Ok(true) | Err(_) => {
+                    waiting = true;
+                    continue;
+                }
+            }
             let Ok((_, Some(stored))) = store.get_side_effect_and_payload(key) else {
                 continue;
             };
@@ -6915,6 +6996,7 @@ impl Host {
     }
 
     fn plan_recovery(&self, sense_id: &str) -> (Vec<PlannedRetry>, Vec<Job>) {
+        self.retry_saved_receipts();
         let store = &self.inner.store;
         let now = self.now();
         let mut retries = Vec::new();

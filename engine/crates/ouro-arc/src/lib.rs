@@ -29,6 +29,7 @@ mod owed;
 mod pause;
 mod places;
 mod query;
+mod receipts;
 mod retention;
 mod runtime;
 mod schedule;
