@@ -676,7 +676,8 @@ fn update(host: &dyn Host) -> Done {
             // One that failed here is still not tried again, nor an older one if a mark sends this
             // Mac back. The build it leaves has worked here since.
             let mut failed_before = state.all_failed();
-            let failed = state.failed.filter(|f| updater::is_newer(&tag, &f.tag));
+            let newer = |f: &Failure| f.tag != from && updater::is_newer(&tag, &f.tag);
+            let failed = state.failed.filter(newer);
             let last = failed.as_ref().map(|f| &f.tag);
             failed_before.retain(|one| *one != tag && *one != from && Some(one) != last);
             state = State {
@@ -1944,6 +1945,13 @@ mod tests {
         *world.installed.borrow_mut() = NEW;
         world.release = Some(OLD);
         world.marked = vec![bad(NEW, OLD)];
+        // It failed here once, and worked when someone installed it by hand.
+        world.state.borrow_mut().failed = Some(Failure {
+            tag: NEW.into(),
+            from: OLD.into(),
+            rolled_back: true,
+            ..Failure::default()
+        });
         // Doctor says so before the job has gone back.
         if cfg!(target_os = "macos") {
             let state = State {
