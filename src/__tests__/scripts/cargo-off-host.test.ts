@@ -275,6 +275,26 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(fs.existsSync(path.join(base, "api"))).toBe(false)
   })
 
+  it.each(["separate", "equals"])("refuses invalid %s explicit manifests before sending anything", (form) => {
+    const { base, bare, repo, cargo, calls } = setUp()
+    const before = [git(bare, "count-objects"), git(repo, "status", "--porcelain")]
+    for (const manifest of ["missing/Cargo.toml", `${repo}/missing/Cargo.toml`, "src", ""]) {
+      const options = form === "equals" ? [`--manifest-path=${manifest}`] : ["--manifest-path", manifest]
+      const run = cargo(["--remote-only", "test", ...options])
+      expect(run.status, run.stderr).toBe(1)
+      expect(run.stderr).toContain("--manifest-path")
+      expect(run.stderr).toContain("engine/")
+      expect(run.stderr).toContain("Nothing sent")
+    }
+    if (form === "separate") {
+      expect(cargo(["--remote-only", "test", "--manifest-path"]).status).toBe(1)
+    }
+    expect(calls()).toEqual([])
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
+    expect(git(bare, "for-each-ref", "refs/run")).toBe("")
+    expect([git(bare, "count-objects"), git(repo, "status", "--porcelain")]).toEqual(before)
+  })
+
   it.each(["engine", "engine/src", "engine/crates/example"])("keeps manifest discovery from %s", (dir) => {
     const { repo, cargo, request } = setUp()
     fs.mkdirSync(path.join(repo, "engine/crates/example"), { recursive: true })
