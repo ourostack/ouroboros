@@ -1,0 +1,1 @@
+When a MiniMax model writes a tool call as text instead of making it, nobody sees that text any more in two cases that were left: a call written without MiniMax's own mark, and one inside an answer that is shown while it is being written. The model is asked again, as before. An answer can still talk about such a call or show one in a code block.
