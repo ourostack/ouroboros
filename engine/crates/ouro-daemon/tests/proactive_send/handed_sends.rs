@@ -1044,8 +1044,8 @@ fn check_trim(overflow: bool) {
 
 #[test]
 fn a_turn_waiting_for_its_provider_goes_on_after_another_turn_trimmed_the_chat() {
-    // Its opening, then the message it sent too, then all of it.
-    for (cut, tokens) in [(1, 175_000), (3, 250_000), (5, 400_000)] {
+    // All of it, then its opening and the message it sent, then its opening.
+    for (cut, tokens) in [(5, 400_000), (3, 250_000), (1, 175_000)] {
         check_trimmed_retry(FAMILY_PHONE, cut, tokens, false);
         check_trimmed_retry(GUEST_PHONE, cut, tokens, false);
     }
