@@ -142,6 +142,16 @@ describe("a cold start with the main provider out of credit", { timeout: 20_000 
     })])
   })
 
+  it.each(["auth-failure", "unknown"])("says a refused key failed its check without repeating the provider, which may quote the key: %s", async (classification) => {
+    answers.set("anthropic", { ok: false, classification, message: "401 invalid x-api-key: sk-ant-1234" })
+    await coldStart()
+    expect(exit).toHaveBeenCalledWith(1)
+    const said = (tombstone.mock.calls[0] as unknown as [string, Error])[1].message
+    expect(said).toContain("butler: outward provider anthropic / opus failed live check\n")
+    expect(said + JSON.stringify(health.written)).not.toContain("sk-ant-1234")
+    expect(health.written).toEqual([expect.objectContaining({ status: "down", degraded: [expect.objectContaining({ component: "provider:butler", reason: expect.stringContaining("failed live check") })] })])
+  })
+
   it.each(["healthy", "down"])("a %s file left by a killed run says down, with its reasons, before the provider is asked", async (status) => {
     const left = {
       status, mode: "production", pid: 7, startedAt: "2026-12-27T00:00:00.000Z", uptimeSeconds: 9, safeMode: null,
