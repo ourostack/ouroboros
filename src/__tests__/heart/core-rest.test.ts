@@ -109,7 +109,7 @@ vi.mock("../../arc/obligations", () => ({
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, RunAgentOutcome } from "../../heart/core"
-import { APPROVAL_TERMINAL_TEXT } from "../../heart/session-events"
+import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "../../heart/session-events"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { houseChoreTool, loadSampleProductNow, sampleProduct } from "../test-helpers/sample-product"
 
@@ -934,6 +934,30 @@ describe("rest tool in runAgent", () => {
     { role: "assistant", content: "I couldn't restart flaresolverr." },
     { role: "user", content: restartRequest },
   ]
+
+  it.each([
+    ["failed", "blocked"],
+    ["attempted_indeterminate", "settled"],
+  ] as const)("tracks a materialized MCP %s outcome on a repeated request", async (state, expected) => {
+    const frozen = restartCall("mcp_call")
+    const checkpoint = {
+      frozenAssistantMessage: frozen,
+      suspendedSessionRevision: "revision",
+    } as any
+    const history = materializeApprovalTerminal({
+      messages: [{ role: "user", content: restartRequest }],
+      checkpoint,
+      record: { approvalId: "approval", toolCallId: "mcp_call", state, result: "[mcp error] shop/restart: busy" },
+      currentSessionRevision: "revision",
+    }).messages
+    history.push({ role: "user", content: restartRequest })
+    if (state === "failed") mockCreate.mockImplementation(() => makeStream([makeChunk("It restarted.")]))
+    else mockCreate.mockReturnValueOnce(makeStream(settleChunks("The outcome is unknown.")))
+
+    const result = await runAgent(history, makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
+
+    expect(result.outcome).toBe(expected)
+  })
 
   it.each([
     "permission required (code: guardrail-blocked)",
