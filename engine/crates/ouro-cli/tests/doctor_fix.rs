@@ -134,13 +134,15 @@ fn one_machine(exit: i32, v: &Value) {
             .filter(|l| l["ok"] == false)
             .map(|l| &l["area"])
             .collect();
-        let mut want = vec!["copies"];
+        let mut want = vec![];
         if diagnostics
             .iter()
             .any(|d| d["code"] == "state_permissions_loose")
         {
             want.push("privacy");
         }
+        // The reminder about copies comes after what needs fixing.
+        want.push("copies");
         assert_eq!(red, want, "{v}");
     }
 }

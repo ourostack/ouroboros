@@ -153,7 +153,7 @@ On a Mac with [our two BlueBubbles fixes](https://github.com/ourostack/bluebubbl
 
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
 
-After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready.
+After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready. With no daemon running, `data.status` is `"stopped"` and `data.ready` says whether the bundle can start. For an agent on v1 it is `"on_v1"`: don't start that one here, even when `data.ready` is `true`.
 
 `ouro-v2 status` shows the last unexpected stop (`data.last_interruption` in JSON). On restart the agent gets one private notice of each. Reading the status doesn't dismiss it. A fatal panic records its time and source line; its message goes only to the daemon's log. When `ouro-v2 mind` restarts a frozen daemon, the notice says it froze, why the minder thinks so and when it first saw that. Any other kill or a power cut leaves no reason, and the notice says so, with when the daemon was last seen running (noted every 10 seconds) and the longest it can have been down. A clean stop, restart or update sends no notice and leaves the previous interruption in place.
 
@@ -169,7 +169,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 | --- | --- |
 | `true` | A model answered the last call that says anything about the next one, the lane's own or a `providerFallback` one. |
 | `false` | It can't, and `data.cannot_answer.reason` says why. |
-| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, or the daemon is starting or isn't answering. |
+| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, the daemon is starting or isn't answering, or the agent is on v1. |
 
 | `cannot_answer.reason` | Meaning |
 | --- | --- |
