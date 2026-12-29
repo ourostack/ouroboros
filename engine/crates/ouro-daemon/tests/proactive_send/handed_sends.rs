@@ -336,6 +336,16 @@ fn check_refused_approval(case: Refusal) {
 
 #[test]
 fn a_busy_lock_owner_need_not_drain_for_the_refusal_callback() {
+    check_busy_chat(false);
+}
+
+/// A turn that died keeps the lock it had, so what waits has to notice the chat has a new one.
+#[test]
+fn a_turn_left_behind_does_not_keep_the_send_out_of_its_chat() {
+    check_busy_chat(true);
+}
+
+fn check_busy_chat(left_behind: bool) {
     let (world, _) = World::at_send_time();
     let lock = world.daemon.session_lock(CHAT);
     let guard = lock.lock().unwrap();
@@ -359,7 +369,14 @@ fn a_busy_lock_owner_need_not_drain_for_the_refusal_callback() {
             .count()
     };
     assert_eq!(waiting(), 1);
-    drop(guard);
+    let _held = if left_behind {
+        DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+            .abandon(CHAT);
+        Some(guard)
+    } else {
+        drop(guard);
+        None
+    };
     let give_up = std::time::Instant::now() + WAIT;
     while waiting() > 0 {
         assert!(std::time::Instant::now() < give_up, "never recorded");
