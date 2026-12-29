@@ -418,8 +418,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         install(dir, "v2-alpha.47");
-        let old = build("v2-alpha.47");
-        std::fs::write(dir.join(main_binary()), &old[..old.len() - WAITS.len()]).unwrap();
+        let mut old = build("v2-alpha.47");
+        let at = old
+            .windows(WAITS.len())
+            .position(|part| part == WAITS)
+            .unwrap();
+        old.drain(at..at + WAITS.len());
+        std::fs::write(dir.join(main_binary()), old).unwrap();
         install(dir, "v2-alpha.48");
         let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
