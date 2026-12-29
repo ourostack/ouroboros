@@ -405,6 +405,7 @@ impl State {
         now >= self.settle_until
             && now.saturating_sub(self.read_ms) < SILENT
             && !self.heard_within(now, GONE)
+            && !self.carries_on
     }
 
     /// Whether `what` holds for a turn in another copy's note that answers the message `key` does.
@@ -526,6 +527,10 @@ struct State {
     shown: Vec<texts::ShownText>,
     /// The sends this copy announced lately, by key ([`sends`]).
     sending: HashMap<String, sends::Sent>,
+    /// What this copy's last note before it restarted said it was in the middle of.
+    was_on: Vec<carry_on::Unfinished>,
+    /// A copy that went quiet left something to carry on, so it has to hear of it when it is back.
+    carries_on: bool,
 }
 
 /// Where the notes go.
@@ -1267,6 +1272,7 @@ impl Copies {
                         let since = note.at_ms.min(now).saturating_sub(*ms);
                         state.without_since.entry(sense.clone()).or_insert(since);
                     }
+                    state.was_on = note.unfinished;
                 }
                 continue;
             }
@@ -2016,6 +2022,16 @@ impl OtherCopies for Copies {
 
     fn carried_on(&self, key: &str) -> Say {
         self.goes_on_with(key)
+    }
+
+    fn taken_up(&self, key: &str) -> bool {
+        if lock(&self.state).alone(self.clock.now_ms()) {
+            return false;
+        }
+        if self.may_be_carried(key) {
+            let _ = self.read(&(self.here)().senses);
+        }
+        self.carried(key)
     }
 
     fn given(&self, key: &str) -> Say {

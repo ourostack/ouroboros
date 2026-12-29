@@ -5380,6 +5380,11 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
+            if let Some(id) = stream_id {
+                // Only closes what is shown. Failing that, it stays as it was.
+                let kind = OutboundKind::StreamFinal;
+                let _ = self.send_outbound_unjournaled(ctx, kind, Some(id), "");
+            }
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);

@@ -1093,12 +1093,22 @@ mod promises {
         });
     }
 
+    /// Set when dropped, so that a check that fails leaves nobody waiting.
+    struct SetAtEnd<'a>(&'a AtomicBool);
+
+    impl Drop for SetAtEnd<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
     /// Lets five minutes pass on `b`, and does `then` while it is in the middle of the job it took
     /// over, eight guests told.
     fn halfway(w: &World, b: &Copy, heard: &Heard, then: impl FnOnce(&Arc<AtomicBool>)) {
         let go_on = Arc::new(AtomicBool::new(false));
         stops(w, b.machine, 8, &go_on);
         std::thread::scope(|s| {
+            let _go_on = SetAtEnd(&go_on);
             let passing = s.spawn(|| w.pass(5 * MINUTE, &[b]));
             while !w.power.out.load(SeqCst) && !passing.is_finished() {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1133,15 +1143,30 @@ mod promises {
         turn.join().unwrap();
     }
 
+    /// The turn is still in this process, so its owner has to read as another one.
+    fn cut_off_for_good(a: &Copy) {
+        let owner = json!({"boot": "before the power went", "owner_pid": std::process::id()});
+        a.store.set_turn_owner("asked-for-guests", &owner).unwrap();
+    }
+
     #[test]
     fn a_copy_back_halfway_leaves_its_errand_to_the_one_that_took_it_over() {
+        back_halfway(0);
+    }
+
+    #[test]
+    fn a_copy_back_halfway_after_more_than_an_hour_leaves_its_errand_too() {
+        back_halfway(70 * MINUTE);
+    }
+
+    /// Both machines are off for `away` before the other copy takes the errand over.
+    fn back_halfway(away: u64) {
         let (w, a, b, heard, _senses) = guests();
         b.daemon.interrupted_turns().unwrap();
         let turn = power_lost_after_five(&w, &a, &heard, &w.power.test_over);
-        // The turn is still in this process, so its owner has to read as another one.
-        let owner = json!({"boot": "before the power went", "owner_pid": std::process::id()});
-        a.store.set_turn_owner("asked-for-guests", &owner).unwrap();
+        cut_off_for_good(&a);
         drop(a);
+        w.clock.advance(away);
         let mut back = None;
         halfway(&w, &b, &heard, |_| {
             let a = w.start("mini");
@@ -1165,6 +1190,8 @@ mod promises {
                 std::thread::sleep(Duration::from_millis(50));
             }
             assert!(settled(), "the first copy went on with its turn");
+            let calls = a.model.asked.lock().unwrap().len();
+            assert_eq!(calls, 0, "the first copy worked on it all the same");
             back = Some((a, teams, server));
         });
         each_guest_once(&heard);
@@ -1173,6 +1200,69 @@ mod promises {
         each_guest_once(&heard);
         w.power.test_over.store(true, SeqCst);
         turn.join().unwrap();
+    }
+
+    #[test]
+    fn an_errand_is_finished_when_its_copy_dies_again_before_it_goes_on() {
+        let (w, a, b, heard, _senses) = guests();
+        b.daemon.interrupted_turns().unwrap();
+        let turn = power_lost_after_five(&w, &a, &heard, &w.power.test_over);
+        cut_off_for_good(&a);
+        drop(a);
+        let back = w.start("mini");
+        assert_eq!(back.daemon.interrupted_turns().unwrap().len(), 1);
+        back.copies.beat();
+        drop(back);
+        w.pass(5 * MINUTE, &[&b]);
+        each_guest_once(&heard);
+        w.power.test_over.store(true, SeqCst);
+        turn.join().unwrap();
+    }
+
+    /// The asker, as family, writes in Teams to the first copy, whose answer hangs until the last
+    /// of these is set to `false`. Its note says so.
+    fn asked_in_teams() -> (World, Copy, Copy, Arc<Heard>, SenseClient, Arc<AtomicBool>) {
+        let w = World::new();
+        for machine in ["mini", "studio"] {
+            let file = w.root(machine).join("friends/asker.json");
+            let asker = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, asker.replace("acquaintance", "family")).unwrap();
+        }
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let heard = Arc::new(Heard::default());
+        let teams = w.connect(&a, Capabilities::default(), heard.clone());
+        exchange(&w, &a, &b);
+        let hangs = w.hang_next();
+        assert!(teams.send_inbound(&w.in_teams()).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while a.asked("question one") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        a.copies.beat();
+        (w, a, b, heard, teams, hangs)
+    }
+
+    #[test]
+    fn a_copy_that_slept_leaves_the_answer_to_the_one_that_took_its_chat_turn_up() {
+        let (w, a, b, heard, _teams, hangs) = asked_in_teams();
+        w.pass(5 * MINUTE, &[&b]);
+        assert_eq!(b.asked("question one"), 1, "nobody took it up");
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert!(heard.0.lock().unwrap().is_empty(), "answered twice");
+    }
+
+    #[test]
+    fn a_chat_turn_is_taken_up_when_its_copy_dies_again_before_its_sense_is_back() {
+        let (w, a, b, _heard, teams, hangs) = asked_in_teams();
+        drop((teams, a));
+        let back = w.start("mini");
+        back.copies.beat();
+        drop(back);
+        w.pass(5 * MINUTE, &[&b]);
+        assert_eq!(b.asked("question one"), 1, "nobody took it up");
+        hangs.store(false, SeqCst);
     }
 
     #[test]

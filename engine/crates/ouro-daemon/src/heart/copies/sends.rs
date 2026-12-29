@@ -11,7 +11,7 @@
 //! A plain answer in the chat a turn answers waits for none of this.
 
 use super::calls::is_abroad;
-use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, SILENT, lock, place_in_line, same_chat};
+use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, place_in_line, same_chat};
 use crate::hands::outbound_record::sent_text;
 use crate::hands::tools::{in_chat, sent_whole, text_only};
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
@@ -497,17 +497,15 @@ impl Copies {
         if !matches!(self.store.get_side_effect(key), Ok(None)) {
             return None;
         }
-        let connected = (self.here)().senses;
-        // One that was cut off may not know yet that its job was taken up.
-        let mut read = false;
-        if now.saturating_sub(lock(&self.state).read_ms) >= SILENT {
-            read = self.read(&connected).is_ok();
-        }
-        if !self.shares_job(session) {
+        if !self.may_share_job(session) {
             return None;
         }
-        if !read {
-            let _ = self.read(&connected);
+        // Read after its own word is out: notes read before may not say yet that the job was
+        // taken up.
+        let connected = (self.here)().senses;
+        let _ = self.read(&connected);
+        if !self.shares_job(session) {
+            return None;
         }
         let end = Instant::now() + SETTLES;
         let mut met: Option<(String, String)> = None;

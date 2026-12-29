@@ -47,6 +47,11 @@ pub trait Copies: Send + Sync {
     fn carried_on(&self, _key: &str) -> Say {
         Say::Act
     }
+    /// Whether another copy took up this one's own turn `key` while it was away, as its slept
+    /// machine may not know yet. That copy tells the person how it stands.
+    fn taken_up(&self, _key: &str) -> bool {
+        false
+    }
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
     /// its note can't be known yet, else `Act`.
     fn given(&self, key: &str) -> Say;
@@ -228,6 +233,15 @@ impl Host {
     /// answer is held until the others have said, and no longer than [`HELD_BACK`]. A wrong guess
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
+        let copies = self.inner.copies.get();
+        if copies.is_some_and(|c| !owed::is_owed_replay(&job.key) && c.taken_up(&job.key)) {
+            self.emit(
+                "taken_up_by_another_copy",
+                Level::Info,
+                &[("key", json!(job.key))],
+            );
+            return true;
+        }
         let Some(copies) = self.inner.copies.get().filter(|copies| {
             HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
                 && !owed::is_owed_replay(&job.key)

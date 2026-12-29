@@ -73,6 +73,12 @@ fn task_of(key: &str) -> Option<&str> {
     id.starts_with(CARRY_ON).then_some(id)
 }
 
+/// Whether a turn in `session` carries on another copy's.
+fn carries_on(session: &str) -> bool {
+    let id = session.strip_prefix("scheduled:");
+    id.is_some_and(|id| id.starts_with(CARRY_ON))
+}
+
 /// What was `asked`, with a word on the `count` files that came with it and stay on `name`.
 fn with_files(asked: &str, count: usize, name: &str) -> String {
     match count {
@@ -104,19 +110,29 @@ impl State {
 }
 
 impl Copies {
-    /// Those of `turns` that another copy could finish. A guest's isn't: it could read nothing of
-    /// the chat it was asked in here. Nor is a command, or an answer beside a busy turn.
+    /// Those of `turns` that another copy could finish, one a restart cut off included until it
+    /// goes on. A guest's isn't: it could read nothing of the chat it was asked in here. Nor is a
+    /// command, or an answer beside a busy turn.
     pub(super) fn unfinished(
         &self,
         turns: &[RecentTurn],
         here: &Here,
     ) -> ouro_arc::Result<Vec<Unfinished>> {
         let mut found = Vec::new();
-        let running = turns.iter().filter(|t| t.state == "running");
-        for turn in running.filter(|t| !is_occurrence(&t.key)) {
+        let was_on = lock(&self.state).was_on.clone();
+        for turn in turns.iter().filter(|t| !is_occurrence(&t.key)) {
             let Some(started_ms) = turn.started_ms else {
                 continue;
             };
+            let under_way = match turn.state.as_str() {
+                "running" => true,
+                "open" => (self.store.turn_attempt(&turn.key)?)
+                    .is_some_and(|t| t.attempts > 0 && t.is_in_progress()),
+                _ => false,
+            };
+            if !under_way {
+                continue;
+            }
             let name = &self.place.name;
             let one = if let Some(ask) = here.asks.get(&turn.key) {
                 let session = here.sessions.get(&turn.key).map(|(session, _)| session);
@@ -133,15 +149,27 @@ impl Copies {
                 let payload = self.store.find_payload(sql, &[&turn.key])?;
                 let payload = payload.filter(|p| p["command"] != true && p["sense_id"].is_null());
                 let req = payload.and_then(|p| serde_json::from_value::<TurnRequest>(p).ok());
-                req.filter(|req| req.beside.is_none())
-                    .map(|req| Unfinished {
+                if let Some(req) = req.filter(|req| req.beside.is_none()) {
+                    let together = self.store.waited_together(&turn.key)?;
+                    let together: Vec<String> =
+                        together.into_iter().map(|(said, _)| said).collect();
+                    let asked = if together.is_empty() {
+                        req.message
+                    } else {
+                        together.join("\n\n")
+                    };
+                    Some(Unfinished {
                         key: turn.key.clone(),
                         session: req.session,
                         started_ms,
-                        asked: with_files(&req.message, req.media.len(), name),
+                        asked: with_files(&asked, req.media.len(), name),
                         trust: req.trust,
                         sense: None,
                     })
+                } else {
+                    // A chat's turn goes on only once its sense is back.
+                    was_on.iter().find(|u| u.key == turn.key).cloned()
+                }
             };
             found.extend(one.filter(|u| !u.trust.is_guest() && !u.asked.trim().is_empty()));
         }
@@ -197,6 +225,7 @@ impl Copies {
                 .map(|(name, u)| (name.clone(), u.clone()))
                 .collect()
         };
+        lock(&self.state).carries_on = !left.is_empty();
         for (name, turn) in left {
             let id = format!("{}{}", carries(&turn.key), turn.started_ms);
             let mine = self.store.turn_attempt(&turn.key)?;
@@ -291,13 +320,36 @@ impl Copies {
             .unwrap_or_else(|| session.to_string())
     }
 
+    /// Whether another copy may have carried on the turn `key` of this one: it began long enough
+    /// ago for the others to have called this copy gone since, or a restart cut it off.
+    pub(super) fn may_be_carried(&self, key: &str) -> bool {
+        let since = self.clock.now_ms().saturating_sub(NOTE_WINDOW);
+        let turns = self.store.recent_turns(since, NOTE_TURNS);
+        (turns.unwrap_or_default().iter()).any(|t| t.key == key && self.went_on_long(t))
+    }
+
+    fn went_on_long(&self, turn: &RecentTurn) -> bool {
+        let now = self.clock.now_ms();
+        turn.started_ms
+            .is_none_or(|at| now.saturating_sub(at) >= SILENT)
+            || (self.store.turn_attempt(&turn.key).ok().flatten()).is_none_or(|t| t.attempts > 1)
+    }
+
+    /// Whether a send from `session` may be one another copy makes too, as far as this one can
+    /// tell without reading the notes again.
+    pub(super) fn may_share_job(&self, session: &str) -> bool {
+        let since = self.clock.now_ms().saturating_sub(NOTE_WINDOW);
+        carries_on(session)
+            || (self.store.recent_turns(since, NOTE_TURNS))
+                .unwrap_or_default()
+                .iter()
+                .any(|t| t.state == "running" && self.went_on_long(t))
+    }
+
     /// Whether another copy may be on the same job as a turn in `session`: this one carries on, or
     /// a turn here is one that another copy carried on.
     pub(super) fn shares_job(&self, session: &str) -> bool {
-        if session
-            .strip_prefix("scheduled:")
-            .is_some_and(|id| id.starts_with(CARRY_ON))
-        {
+        if carries_on(session) {
             return true;
         }
         let theirs: Vec<String> = {
