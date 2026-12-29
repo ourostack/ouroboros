@@ -110,6 +110,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1052,7 +1058,7 @@ version = "0.1.0"
 name = "ouro-cli"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "jiff",
  "ouro-arc",
  "ouro-core",
@@ -1069,7 +1075,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tiny_http",
- "ureq",
+ "ureq 2.12.1",
  "windows-spawn",
  "zeroize",
 ]
@@ -1078,7 +1084,7 @@ dependencies = [
 name = "ouro-core"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "getrandom 0.3.4",
  "jiff",
  "regex",
@@ -1095,7 +1101,7 @@ dependencies = [
 name = "ouro-daemon"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "chacha20poly1305",
  "getrandom 0.3.4",
  "jiff",
@@ -1126,7 +1132,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny_http",
  "uds_windows",
- "ureq",
+ "ureq 2.12.1",
+ "ureq 3.6.1",
  "url",
  "zeroize",
 ]
@@ -1162,7 +1169,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
- "ureq",
+ "ureq 2.12.1",
  "url",
 ]
 
@@ -1175,7 +1182,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "ureq",
+ "ureq 2.12.1",
 ]
 
 [[package]]
@@ -1199,7 +1206,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "ureq",
+ "ureq 2.12.1",
 ]
 
 [[package]]
@@ -1221,7 +1228,7 @@ dependencies = [
 name = "ouro-sense-host"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "ouro-arc",
  "ouro-core",
  "ouro-mind",
@@ -1268,7 +1275,7 @@ name = "ouro-vault"
 version = "0.1.0"
 dependencies = [
  "aes",
- "base64",
+ "base64 0.22.1",
  "cbc",
  "getrandom 0.3.4",
  "jiff",
@@ -1281,7 +1288,7 @@ dependencies = [
  "sha1 0.11.0",
  "tempfile",
  "tiny_http",
- "ureq",
+ "ureq 2.12.1",
  "url",
  "zeroize",
 ]
@@ -1290,7 +1297,7 @@ dependencies = [
 name = "ouro-voice-sense"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "ouro-sense-sdk",
  "serde",
  "serde_json",
@@ -1671,7 +1678,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 name = "sense-a2a"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "blake2",
  "chacha20poly1305",
  "ed25519-dalek",
@@ -1687,7 +1694,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiny_http",
- "ureq",
+ "ureq 2.12.1",
  "url",
  "x25519-dalek",
  "zeroize",
@@ -1698,7 +1705,7 @@ name = "sense-ahp"
 version = "0.1.0"
 dependencies = [
  "ahp-types",
- "base64",
+ "base64 0.22.1",
  "ouro-arc",
  "ouro-core",
  "ouro-mind",
@@ -1718,7 +1725,7 @@ version = "0.1.0"
 dependencies = [
  "accessibility",
  "accessibility-sys",
- "base64",
+ "base64 0.22.1",
  "core-foundation",
  "jiff",
  "macos-accessibility-client",
@@ -1733,7 +1740,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiny_http",
- "ureq",
+ "ureq 2.12.1",
  "url",
 ]
 
@@ -1742,7 +1749,7 @@ name = "sense-mail"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "base64",
+ "base64 0.22.1",
  "ouro-sense-sdk",
  "rand 0.10.5",
  "rsa",
@@ -1751,7 +1758,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiny_http",
- "ureq",
+ "ureq 2.12.1",
  "url",
 ]
 
@@ -1759,7 +1766,7 @@ dependencies = [
 name = "sense-teams"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "ouro-arc",
  "ouro-chat-sense",
  "ouro-core",
@@ -1778,7 +1785,7 @@ dependencies = [
  "tiny_http",
  "tiny_http_fork",
  "unicode-segmentation",
- "ureq",
+ "ureq 2.12.1",
 ]
 
 [[package]]
@@ -1794,7 +1801,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tiny_http",
- "ureq",
+ "ureq 2.12.1",
  "url",
 ]
 
@@ -1802,7 +1809,7 @@ dependencies = [
 name = "sense-voice"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "httparse",
  "icu_normalizer",
  "ouro-sense-sdk",
@@ -1814,7 +1821,7 @@ dependencies = [
  "sha1 0.10.7",
  "tempfile",
  "tungstenite",
- "ureq",
+ "ureq 2.12.1",
  "url",
  "webpki-roots 0.26.11",
 ]
@@ -2209,13 +2216,38 @@ version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "log",
  "once_cell",
  "rustls",
  "rustls-pki-types",
  "url",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "ureq"
+version = "3.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b019e091c7f0b7d69ff216293c10bfaffc2073516b55ee4bb38e897fbed17559"
+dependencies = [
+ "base64 0.23.1",
+ "log",
+ "percent-encoding",
+ "ureq-proto",
+ "utf8-zero",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c52bf72dd94070b2931265ffa590a5a6db92a6878e1795ce0c5591196edb0704"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "httparse",
+ "log",
 ]
 
 [[package]]
@@ -2229,6 +2261,12 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"
