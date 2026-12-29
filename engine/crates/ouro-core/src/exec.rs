@@ -882,52 +882,40 @@ impl ModelRequest {
         }
     }
 
-    /// This request with what providers most often refuse taken out, sent once when one refuses
-    /// the request itself ([`ModelError::InvalidRequest`]): no thinking blocks and no thinking
-    /// asked for (a signature from another model or provider, or a tool call it expected
-    /// thinking before), and each image or file as a short note instead.
+    /// Last resort for a provider that accepts neither thinking nor pictures.
     pub fn repaired(&self) -> ModelRequest {
-        let messages = self
-            .messages
-            .iter()
-            .map(|m| Message {
-                content: m.content.iter().filter_map(repaired_block).collect(),
-                ..m.clone()
-            })
-            .collect();
-        ModelRequest {
-            messages,
-            thinking: None,
-            ..self.clone()
-        }
+        let mut repaired = self.without_thinking();
+        repaired.omit_pictures(|_| true);
+        repaired
     }
-}
 
-fn repaired_block(block: &ContentBlock) -> Option<ContentBlock> {
-    match block {
-        b if b.is_thinking() => None,
-        ContentBlock::Media {
-            mime_type,
-            alt_text,
-            ..
-        } => Some(crate::message::media_note(
-            mime_type,
-            alt_text.as_deref(),
-            "the request was refused with it; this model may not take pictures",
-        )),
-        ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            media,
-            ..
-        } => Some(ContentBlock::tool_result_with_media(
-            tool_use_id,
-            content,
-            *is_error,
-            media.iter().filter_map(repaired_block).collect(),
-        )),
-        other => Some(other.clone()),
+    /// Remove thinking a provider may reject (a signature from another model or a tool
+    /// call it expected thinking before). A refusal alone doesn't implicate any picture.
+    pub(crate) fn without_thinking(&self) -> ModelRequest {
+        let mut repaired = self.clone();
+        repaired.thinking = None;
+        for message in &mut repaired.messages {
+            message.content.retain(|b| !b.is_thinking());
+        }
+        repaired
+    }
+
+    pub(crate) fn omit_pictures(&mut self, omit: impl Fn(&str) -> bool) {
+        for block in self.messages.iter_mut().flat_map(Message::media_blocks_mut) {
+            if let ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } = block
+                && omit(handle)
+            {
+                *block = crate::message::media_note(
+                    mime_type,
+                    alt_text.as_deref(),
+                    "the provider refused the request with this picture",
+                );
+            }
+        }
     }
 }
 
@@ -959,8 +947,8 @@ pub enum ModelError {
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
     /// The provider refused this request's content as invalid (HTTP 400 or 422): something in
-    /// what was sent, such as a stored block it no longer accepts. Sending the same request
-    /// again fails the same way; [`ModelRequest::repaired`] is what to send once instead.
+    /// what was sent, such as a stored block it no longer accepts. The turn can repair
+    /// the request before retrying. A policy refusal is a separate, terminal error.
     #[error("provider refused the request: {0}")]
     InvalidRequest(String),
     /// The provider does not offer the requested model (unknown, unsupported or retired): no
