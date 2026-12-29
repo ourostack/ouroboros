@@ -1398,6 +1398,7 @@ impl Copies {
 
     /// Brings this copy's tasks up to date with what the others say of them.
     pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
+        let _publication = super::obligations::carry::publication_lock()?;
         let (theirs, learned, rejected) = {
             let state = lock(&self.state);
             let mut theirs = Vec::new();

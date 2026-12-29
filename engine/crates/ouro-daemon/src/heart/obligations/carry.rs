@@ -19,6 +19,15 @@ const PREFIX: &str = "promise-carry-";
 const FRESH_AFTER: u32 = 3;
 const FAMILY_AFTER: u32 = FRESH_AFTER + 1;
 const STOP_AFTER: u32 = FAMILY_AFTER + 1;
+static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Publish and receive whole lifecycle transitions, not an intermediate approval transfer.
+pub(crate) fn publication_lock() -> ouro_arc::Result<std::sync::MutexGuard<'static, ()>> {
+    PUBLICATION.lock().map_err(|_| ouro_arc::ArcError::Invalid {
+        what: "promise continuation",
+        detail: "Continuation reconciliation stopped unexpectedly. Agent-runnable: restart the daemon and reconcile original approval checkpoints before continuing.".into(),
+    })
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Carry {
@@ -38,6 +47,9 @@ struct Carry {
     resolved: BTreeSet<String>,
     #[serde(default)]
     closed: bool,
+    /// Orientation for tell-only work, never authority to begin another part.
+    #[serde(default)]
+    report: Option<Value>,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
@@ -93,6 +105,14 @@ impl Carry {
         self.proof
             .sessions
             .extend(other.proof.sessions.iter().cloned());
+        if let Some(report) = &other.report
+            && self
+                .report
+                .as_ref()
+                .is_none_or(|known| report.to_string() > known.to_string())
+        {
+            self.report = Some(report.clone());
+        }
         self.ended.extend(&other.ended);
         for (effect, round) in &other.evidence {
             self.evidence
@@ -123,24 +143,28 @@ pub(crate) struct Shared {
 }
 
 pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
-    arc.list(KIND)?
-        .into_iter()
-        .map(|record| {
-            let state: Carry = serde_json::from_value(record.body)?;
-            let task = state
-                .task
-                .as_deref()
-                .map(|id| arc.get_scheduled_task(id))
-                .transpose()?
-                .flatten()
-                .map(|record| record.body);
-            Ok(serde_json::to_value(Shared {
-                id: record.id,
-                state,
-                task,
-            })?)
-        })
-        .collect()
+    let _publication = publication_lock()?;
+    arc.transaction(|tx| {
+        tx.list_records(KIND)?
+            .into_iter()
+            .map(|record| {
+                let state: Carry = serde_json::from_value(record.body)?;
+                let task = state
+                    .task
+                    .as_deref()
+                    .map(|id| tx.get_record(KIND_SCHEDULED_TASKS, id))
+                    .transpose()?
+                    .flatten()
+                    .map(|record| serde_json::from_value(record.body))
+                    .transpose()?;
+                Ok(serde_json::to_value(Shared {
+                    id: record.id,
+                    state,
+                    task,
+                })?)
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn read_shared(value: &Value) -> ouro_arc::Result<Shared> {
@@ -171,6 +195,12 @@ pub(crate) fn read_shared(value: &Value) -> ouro_arc::Result<Shared> {
             .values()
             .any(|round| *round != 0 && !state.ended.contains(round))
         || (!state.closed && state.round > 0 && state.task.is_none() && state.stop_reason.is_none())
+        || (!state.closed
+            && state.step == 0
+            && state
+                .report
+                .as_ref()
+                .is_none_or(|report| report["status"] != "kept" || report["told"] != false))
         || (state.stop_reason.is_some() && state.task.is_some())
         || state.task.as_ref().is_some_and(|id| {
             Some(id) != expected.as_ref() || shared.task.as_ref().is_none_or(|task| task.id != *id)
@@ -216,8 +246,9 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
     if daemon.is_paused() || daemon.copies().is_some_and(|c| !c.observing()) {
         return Ok(0);
     }
+    let _publication = publication_lock()?;
     let arc = daemon.arc_store()?;
-    let asks = arc.list(KIND_OBLIGATIONS)?;
+    let mut asks = arc.list(KIND_OBLIGATIONS)?;
     if asks.is_empty() {
         return Ok(0);
     }
@@ -229,12 +260,25 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
     } else {
         BTreeMap::new()
     };
-    for ask in &asks {
-        if ask.body["status"] == "kept"
-            && ask.body["told"] == false
-            && remember_report(&arc, ask, &begun)?
+    for ask in &mut asks {
+        if ask.body["status"] == ASKED
+            && let Some(record) = arc.get_record(KIND, &stem(&ask.id, 0))?
         {
-            daemon.mark_snapshots_dirty();
+            let report: Carry =
+                serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
+            if report.closed {
+                ask.body["status"] = Value::String("moot".into());
+            } else if let Some(body) = report.report {
+                ask.body = body;
+            }
+        }
+        for ask in &asks {
+            if ask.body["status"] == "kept"
+                && ask.body["told"] == false
+                && remember_report(&arc, ask, &begun)?
+            {
+                daemon.mark_snapshots_dirty();
+            }
         }
     }
     let mut changed = tidy(&arc, &tasks, &asks)?;
@@ -427,6 +471,9 @@ fn remember_report(
             return Ok(false);
         }
         let before = state.clone();
+        if state.report.is_none() {
+            state.report = Some(ask.body.clone());
+        }
         for (key, proof) in begun {
             if key.rsplit_once('#').is_some_and(|(id, _)| id == ask.id) {
                 state.proof.sessions.extend(proof.sessions.iter().cloned());
@@ -537,6 +584,15 @@ fn stem(ask: &str, step: usize) -> String {
     )
 }
 
+fn stop_detail(ask: &str) -> String {
+    format!(
+        "Promise {ask} still needs an issue with a review date or a real live wait. \
+         Five follow-up turns ended without confirmed outside progress. No issue or \
+         acceptance is confirmed. Agent-runnable: inspect the last result and file the \
+         issue, or report its exact failure and unblocker. Do not retry the work."
+    )
+}
+
 /// Actual completed steps and confirmed effects outside the agent's notes. Task receipts,
 /// transcript generations and note edits only prove that a turn ran; they are not progress.
 fn evidence(
@@ -639,13 +695,7 @@ fn carry(
             return Ok(0);
         }
         if state.unchanged >= STOP_AFTER {
-            state.stop_reason = Some(format!(
-                "Promise {} still needs an issue with a review date or a real live wait. \
-                 Five follow-up turns ended without confirmed outside progress. No issue or \
-                 acceptance is confirmed. Agent-runnable: inspect the last result and file the \
-                 issue, or report its exact failure and unblocker. Do not retry the work.",
-                ask.id
-            ));
+            state.stop_reason = Some(stop_detail(&ask.id));
             save(tx, &stem, generation, &state)?;
             return Ok(1);
         }
@@ -676,11 +726,13 @@ fn carry(
         let marker = if step == 0 { String::new() } else { format!("\nPromise-Step: {}#{step}", ask.id) };
         let prompt = format!(
             "{job}\n{handling}\n\nAsk: {}\nTheir words:\n{}\nPart: {}\nOrigin: {}\n\
-             Completed evidence: {}\nUnchanged rounds: {}{marker}",
+             Completed evidence: {}\nFinished result notes: {}\nUnchanged rounds: {}{marker}",
             serde_json::to_string(&ask.id)?,
             serde_json::to_string(ask.body["words"].as_str().or_else(|| title(&ask.body)).unwrap_or_default())?,
             serde_json::to_string(part.and_then(|s| s["step"].as_str()).unwrap_or("report the finished result"))?,
-            ask.body["origin"], serde_json::to_string(&state.evidence)?, state.unchanged,
+            ask.body["origin"], serde_json::to_string(&state.evidence)?,
+            if step == 0 { serde_json::to_string(&ask.body["steps"])? } else { String::new() },
+            state.unchanged,
         );
         let id = format!("{stem}-{}", state.round);
         // The occurrence is identical on every copy, even when they notice the loss at different
@@ -934,6 +986,7 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
     if !is_carry(&task.id) {
         return Ok(true);
     }
+    let _publication = publication_lock()?;
     let arc = daemon.arc_store()?;
     let id = task
         .id
@@ -950,15 +1003,40 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
                 task.id
             ),
         })?;
-    let state: Carry = serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
-    if state.closed || state.task.as_deref() != Some(task.id.as_str()) {
+    let mut state: Carry = serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
+    if state.closed {
         return Ok(false);
     }
     let Some(ask) = arc.get_record(KIND_OBLIGATIONS, &state.ask)? else {
         return Ok(false);
     };
+    state.recount();
+    if state.stop_reason.is_some() || state.unchanged >= STOP_AFTER {
+        let detail = state
+            .stop_reason
+            .clone()
+            .unwrap_or_else(|| stop_detail(&state.ask));
+        state.stop_reason = Some(detail.clone());
+        state.task = None;
+        arc.transaction(|tx| save(tx, id, Some(record.generation), &state))?;
+        arc.cancel_scheduled_task(&task.id)?;
+        daemon.mark_snapshots_dirty();
+        if let Some(session) = ask.body["origin"]["key"].as_str() {
+            arc.record_steer(&format!("{id}:stopped"), session, &detail, now)?;
+        }
+        return Err(ouro_arc::ArcError::Invalid {
+            what: "promise continuation",
+            detail,
+        }
+        .into());
+    }
+    if state.task.as_deref() != Some(task.id.as_str()) {
+        return Ok(false);
+    }
     let open = if state.step == 0 {
-        ask.body["status"] == "kept" && ask.body["told"] == false
+        state.report.is_some()
+            && ask.body["status"] != "moot"
+            && !(ask.body["status"] == "kept" && ask.body["told"] == true)
     } else {
         ask.body["status"] == ASKED
             && ask.body["steps"]
@@ -983,7 +1061,8 @@ fn tidy(
             || asks.iter().any(|ask| {
                 ask.id == state.ask
                     && if state.step == 0 {
-                        ask.body["status"] != "kept" || ask.body["told"] != false
+                        ask.body["status"] == "moot"
+                            || (ask.body["status"] == "kept" && ask.body["told"] == true)
                     } else {
                         ask.body["status"] != ASKED
                             || ask.body["steps"]
@@ -1341,6 +1420,131 @@ mod tests {
                 .unwrap()
                 .body["status"],
             ASKED
+        );
+    }
+
+    #[test]
+    fn a_stale_open_ask_preserves_shared_tell_only_work_and_its_result() {
+        let w = World::new();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("kept");
+        body["told"] = json!(false);
+        body["steps"][0]["done"] = json!("Proof delivered at synthetic://result.");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        let other = World::new();
+        other.began("stale-helper", Trust::Own);
+        other.take_from(&w);
+        scan(&other.daemon).unwrap();
+        let tasks = other.wakes();
+        assert_eq!(tasks.len(), 1);
+        assert!(!tasks[0].prompt.contains("Promise-Step:"));
+        assert!(tasks[0].prompt.contains("synthetic://result"));
+        assert!(ready(&other.daemon, &tasks[0], NOW).unwrap());
+        assert_eq!(
+            other
+                .arc
+                .get_record(KIND, &stem("proof", 0))
+                .unwrap()
+                .unwrap()
+                .body["closed"],
+            false
+        );
+        other.end_wake();
+        scan(&other.daemon).unwrap();
+        assert!(
+            other
+                .wakes()
+                .iter()
+                .all(|task| !task.prompt.contains("Promise-Step:"))
+        );
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["told"] = json!(true);
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        other.take_from(&w);
+        scan(&other.daemon).unwrap();
+        assert!(other.wakes().iter().all(|task| !task.enabled));
+    }
+
+    #[test]
+    fn reconciled_budget_exhaustion_stops_an_already_queued_sixth_turn() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let record = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        let mut early: Carry = serde_json::from_value(record.body).unwrap();
+        early.evidence.insert("delivered synthetic-x".into(), 0);
+        early.recount();
+        let mut late = early.clone();
+        late.round = STOP_AFTER + 1;
+        late.ended = (1..=STOP_AFTER).collect();
+        late.evidence
+            .insert("delivered synthetic-x".into(), STOP_AFTER);
+        late.task = Some(format!("{}-{STOP_AFTER}", stem("proof", 1)));
+        late.recount();
+        w.arc
+            .cancel_scheduled_task(early.task.as_deref().unwrap())
+            .unwrap();
+        let task = w.arc.wake_task(
+            late.task.clone().unwrap(),
+            "sixth".into(),
+            "This must not run.".into(),
+            "own",
+            0,
+        );
+        w.arc.create_scheduled_task(&task).unwrap();
+        w.arc
+            .cas_update(
+                KIND,
+                &stem("proof", 1),
+                record.generation,
+                &serde_json::to_value(&late).unwrap(),
+            )
+            .unwrap();
+        late.merge(&early);
+        let shared = Shared {
+            id: stem("proof", 1),
+            state: late,
+            task: Some(task.clone()),
+        };
+        learn(&w.arc, &shared).unwrap();
+        let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
+            Arc::new(w.daemon),
+            Arc::new(crate::SyntheticModel),
+            Default::default(),
+        );
+        let report = scheduler.tick();
+        assert!(report.tasks_ran.is_empty(), "{:?}", report.tasks_ran);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("Five follow-up turns")),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            !w.arc
+                .get_scheduled_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .enabled
         );
     }
 
@@ -2025,9 +2229,16 @@ mod tests {
         w.arc
             .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
             .unwrap();
-        w.approval("imessage:synthetic-chat");
+        let checkpoint = w.approval("imessage:synthetic-chat");
         assert_eq!(scan(&w.daemon).unwrap(), 0);
         w.clock.advance(1_001);
+        assert!(scan(&w.daemon).is_err());
+        w.arc
+            .retire_approval_with_disposition(
+                &checkpoint.id,
+                ouro_core::policy::ApprovalDisposition::Expired,
+            )
+            .unwrap();
         for unchanged in 0..STOP_AFTER {
             assert_eq!(scan(&w.daemon).unwrap(), 1);
             let prompt = w.wakes().into_iter().find(|t| t.enabled).unwrap().prompt;
