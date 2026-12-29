@@ -1062,7 +1062,9 @@ impl ScheduleTools {
                 .as_ref()
                 .map(|rec| extract_habit_status(&rec.body).to_string())
                 .unwrap_or_else(|| "active".into());
-            if current_status == "cancelled" && requested_status.as_deref() != Some("cancelled") {
+            if current_status.eq_ignore_ascii_case("cancelled")
+                && requested_status.as_deref() != Some("cancelled")
+            {
                 return Err(format!(
                     "habit `{id}` is cancelled and cannot be resumed; create a new habit instead"
                 ));
@@ -1087,7 +1089,9 @@ impl ScheduleTools {
                         "forwarded habit status has an invalid `{HABIT_STATUS_REVISION}`"
                     ));
                 }
-                if !status_revision_is_newer(revision, current_revision) {
+                let newly_cancelled = requested_status.as_deref() == Some("cancelled")
+                    && !current_status.eq_ignore_ascii_case("cancelled");
+                if !newly_cancelled && !status_revision_is_newer(revision, current_revision) {
                     sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
                     if let Some(hook) = &self.on_arc_write {
                         hook();
@@ -1273,7 +1277,7 @@ impl ScheduleTools {
         {
             let habit_trust =
                 resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
-            if extract_habit_status(&rec.body) == "cancelled" {
+            if extract_habit_status(&rec.body).eq_ignore_ascii_case("cancelled") {
                 return Err(format!(
                     "habit `{id}` is cancelled and cannot be run; create a new habit instead"
                 ));
@@ -1512,14 +1516,11 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
     for (key, value) in changes {
         let at = lines
             .iter()
-            .position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key));
-        match (at, value.is_empty()) {
-            (Some(i), true) => {
-                lines.remove(i);
-            }
-            (Some(i), false) => lines[i] = format!("{key}: {value}"),
-            (None, false) => lines.push(format!("{key}: {value}")),
-            (None, true) => {}
+            .position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key))
+            .unwrap_or(lines.len());
+        lines.retain(|l| !l.split_once(':').is_some_and(|(k, _)| k.trim() == *key));
+        if !value.is_empty() {
+            lines.insert(at, format!("{key}: {value}"));
         }
     }
     Some(format!("---\n{}{tail}", lines.join("\n")))
@@ -1528,6 +1529,19 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn habit_status_changes_replace_duplicate_fields() {
+        let file = "---\nstatus: active\ncadence: 1h\nstatus: active\n---\nWork.\n";
+        assert_eq!(
+            set_frontmatter(file, &[("status", "cancelled".into())]).unwrap(),
+            "---\nstatus: cancelled\ncadence: 1h\n---\nWork.\n"
+        );
+        assert_eq!(
+            set_frontmatter(file, &[("status", String::new())]).unwrap(),
+            "---\ncadence: 1h\n---\nWork.\n"
+        );
+    }
 
     #[test]
     fn habit_status_revisions_are_ordered_and_checked() {

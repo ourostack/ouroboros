@@ -381,27 +381,28 @@ pub(crate) fn check_habits(
         const RHYTHM: &[&str] = &["cadence", "schedule", "interval"];
         const QUIET: &[&str] = &["after_activity", "afterActivity"];
         // The setting's names, and what it should have been.
-        let fault: Option<(&[&str], &str, &str)> = if status.eq_ignore_ascii_case("paused") {
-            None
-        } else if !active {
-            Some((&["status"], "a status", "`active` or `paused`"))
-        } else if due.invalid_cadence {
-            Some((
-                RHYTHM,
-                "a rhythm",
-                "an interval like `30m` or a cron like `0 4 * * *`",
-            ))
-        } else if due.after_activity_ms.is_none() && set(QUIET).is_some() {
-            Some((QUIET, "a duration", "one like `10m` or `1h`"))
-        } else if resolve_habit_trust(&rec.body).is_err() {
-            Some((
-                &["trust"],
-                "a trust level",
-                "family, friend, acquaintance or stranger, or delete it for family",
-            ))
-        } else {
-            None
-        };
+        let fault: Option<(&[&str], &str, &str)> =
+            if status.eq_ignore_ascii_case("paused") || status.eq_ignore_ascii_case("cancelled") {
+                None
+            } else if !active {
+                Some((&["status"], "a status", "`active`, `paused` or `cancelled`"))
+            } else if due.invalid_cadence {
+                Some((
+                    RHYTHM,
+                    "a rhythm",
+                    "an interval like `30m` or a cron like `0 4 * * *`",
+                ))
+            } else if due.after_activity_ms.is_none() && set(QUIET).is_some() {
+                Some((QUIET, "a duration", "one like `10m` or `1h`"))
+            } else if resolve_habit_trust(&rec.body).is_err() {
+                Some((
+                    &["trust"],
+                    "a trust level",
+                    "family, friend, acquaintance or stranger, or delete it for family",
+                ))
+            } else {
+                None
+            };
         if let Some((keys, kind, instead)) = fault {
             let value = set(keys).unwrap_or_default();
             let file = format!("habits/{}.md", rec.id);
@@ -439,6 +440,10 @@ pub(crate) fn check_habits(
     }
     let heartbeat = heartbeat.map(|(status, rhythm)| match rhythm {
         Some(rhythm) => format!("the heartbeat's rhythm is {rhythm}"),
+        None if status.eq_ignore_ascii_case("cancelled") => format!(
+            "the heartbeat is cancelled; create a new habit to replace it; other wakes come from \
+             tasks it saved{others}"
+        ),
         None => {
             let (is, start) = if status.eq_ignore_ascii_case("active") {
                 ("has no rhythm", "cadence: 30m")
@@ -758,7 +763,7 @@ pub fn run_habit_now_on_daemon(
     let rec = arc
         .get_record(KIND_HABITS, habit_id)?
         .ok_or_else(|| DaemonError::InvalidActionInput(format!("habit `{habit_id}` not found")))?;
-    if extract_habit_status(&rec.body) == "cancelled" {
+    if extract_habit_status(&rec.body).eq_ignore_ascii_case("cancelled") {
         return Err(DaemonError::InvalidActionInput(format!(
             "habit `{habit_id}` is cancelled and cannot be run; create a new habit instead"
         )));

@@ -556,7 +556,16 @@ impl Copies {
         let mut changed_on = Vec::new();
         for (name, result) in results {
             match result {
-                Ok(Ok(result)) if result["status"] == input["status"] => changed_on.push(name),
+                Ok(Ok(result))
+                    if result["status"]
+                        .as_str()
+                        .zip(input["status"].as_str())
+                        .is_some_and(|(actual, requested)| {
+                            actual.eq_ignore_ascii_case(requested)
+                        }) =>
+                {
+                    changed_on.push(name)
+                }
                 Ok(Ok(result)) => failures.push(format!(
                     "{name} retained status `{}` instead of `{}`",
                     result["status"].as_str().unwrap_or("unknown"),

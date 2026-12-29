@@ -718,6 +718,23 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
 #[cfg(unix)]
 #[test]
 fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
+    cancelling_a_habit(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_overrides_a_newer_active_revision_on_another_copy() {
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "active")));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_an_already_cancelled_copy_is_idempotent() {
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "Cancelled")));
+}
+
+#[cfg(unix)]
+fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
     let w = World::new();
     let first = w.start("mini");
     let second = w.start("studio");
@@ -727,6 +744,15 @@ fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
     w.clock.advance(60 * MINUTE);
     second.copies.beat();
     first.copies.beat();
+    if let Some((revision, status)) = remote_revision {
+        let path = w.root("studio").join("habits/pulse.md");
+        let text = std::fs::read_to_string(&path).unwrap().replacen(
+            "status: active\n",
+            &format!("status: {status}\n_ouro_status_revision: {revision}\n"),
+            1,
+        );
+        std::fs::write(path, text).unwrap();
+    }
     let daemon = Arc::clone(&first.daemon);
     let cancel = std::thread::spawn(move || {
         tool_by(
@@ -754,14 +780,18 @@ fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
             .get_record(ouro_arc::KIND_HABITS, "pulse")
             .unwrap()
             .unwrap();
-        assert_eq!(
-            extract_habit_status(&habit.body),
-            "cancelled",
+        assert!(
+            extract_habit_status(&habit.body).eq_ignore_ascii_case("cancelled"),
             "{}",
             copy.machine
         );
     }
 
+    let path = w.root("mini").join("habits/pulse.md");
+    let mixed_case = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("status: cancelled", "status: Cancelled");
+    std::fs::write(path, mixed_case).unwrap();
     let resume = tool_by(
         &first.daemon,
         "tune_habit",
