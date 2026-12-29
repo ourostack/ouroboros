@@ -545,7 +545,9 @@ impl View<'_> {
             }
         }
         let mut assigned = HashSet::new();
-        for (task, _) in &live {
+        for (task, words) in &live {
+            // One for a paused card has its card, though the board doesn't list that.
+            let mut named_card = open.paused.iter().any(|id| names(words, id));
             let who = match (watches.get(&task.id), task.status.as_str()) {
                 _ if crate::heart::hand_off::is_job(&task.id) => "job",
                 (Some(_), "running") => "running watch",
@@ -557,7 +559,11 @@ impl View<'_> {
             for key in monitors::assigned_steps(task) {
                 if let Some(id) = mark(key, linked(format!("{who} {}", task.id), stopped)) {
                     assigned.insert((&task.id, id));
+                    named_card |= id.contains('/');
                 }
+            }
+            if named_card && let Some(watch) = local.get_mut(&task.id) {
+                watch.may_cover_others = false;
             }
         }
         let mut shown = HashSet::<&String>::new();
