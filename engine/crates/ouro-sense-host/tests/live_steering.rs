@@ -135,6 +135,7 @@ fn turn(
         started_ms: 0,
         still_ms: 0,
         since_progress_ms: 0,
+        waits: false,
         queued_count,
         steerable,
     }
@@ -823,6 +824,7 @@ fn the_snapshot_shows_each_conversations_turn_and_queue_and_empties_when_done() 
         "started_ms",
         "still_ms",
         "since_progress_ms",
+        "waits",
         "queued_count",
         "steerable",
     ] {

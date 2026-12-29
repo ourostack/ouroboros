@@ -34,6 +34,7 @@
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
+use crate::nerves::sense_checks::{NOT_READ_YET, codes};
 use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
@@ -202,11 +203,36 @@ pub fn steady(text: &str) -> String {
 /// A red doctor line's identity across runs: its area and which problem it is, else what it says
 /// without the parts that change on their own.
 pub fn problem(area: &str, problem: Option<&str>, says: &str) -> String {
-    format!(
-        "{area}: {}",
-        problem.map_or_else(|| steady(says), str::to_string)
-    )
+    let words = || match unanswered(says) {
+        true => codes::SENSE_MESSAGE_UNANSWERED.into(),
+        false => steady(says),
+    };
+    format!("{area}: {}", problem.map_or_else(words, str::to_string))
 }
+
+/// Whether `says` is a chat line whose latest message has no reply. Its words change as its turn
+/// gets on, while the same person still waits, so its code is what identifies it. Versions before
+/// 2026-12-29 sent and kept the words alone.
+pub fn unanswered(says: &str) -> bool {
+    says.contains("the latest message came in") && says.contains("has no reply;")
+}
+
+/// A [`problem`] an earlier version kept, as this one names it.
+pub fn renamed(kept: &str) -> String {
+    match kept.split_once(": ") {
+        Some((area, says)) if unanswered(says) => problem(area, None, says),
+        _ => kept.into(),
+    }
+}
+
+/// Whether an unanswered message needs nothing mended, since the turn at work there takes it. When
+/// that stops being so, it is news though the line was red before.
+pub fn mends_itself(says: &str) -> bool {
+    unanswered(says) && says.contains(NOT_READ_YET)
+}
+
+/// Beside a [`Doctor::red`] line that [`mends_itself`].
+const MENDS_ITSELF: &str = " (mends itself)";
 
 /// Whether a peer's red line is news to this agent. Its failed turns are its own to report, and
 /// one a person decides on, such as running on one machine, is known and not a peer's to fix.
@@ -351,6 +377,7 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
     if again || seen.red.is_empty() || seen.said_ms.is_none() {
         seen.said_ms = Some(now_ms);
     }
+    let known: BTreeSet<String> = seen.red.iter().map(|k| renamed(k)).collect();
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -365,7 +392,8 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
             continue;
         }
         let key = problem(area, text("problem"), says);
-        let was = seen.red.contains(&key);
+        let (eased, eases) = (format!("{key}{MENDS_ITSELF}"), mends_itself(says));
+        let was = known.contains(&key) && (eases || !known.contains(&eased));
         let human = needs_person(text("actor"));
         if !was || (again && !human) {
             let fix = text("fix").map_or_else(String::new, |fix| {
@@ -387,11 +415,14 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
             }
         }
         red.insert(key);
+        if eases {
+            red.insert(eased);
+        }
     }
     // An area that couldn't be read in full may still hold what was red in it.
     for area in lines.iter().filter(|l| l["unread"] == true) {
         let area = format!("{}:", area["area"].as_str().unwrap_or_default());
-        red.extend(seen.red.iter().filter(|k| k.starts_with(&area)).cloned());
+        red.extend(known.iter().filter(|k| k.starts_with(&area)).cloned());
     }
     seen.red = red;
     fresh
@@ -1081,6 +1112,30 @@ mod tests {
             [first[0].clone()]
         );
         Ok(())
+    }
+
+    #[test]
+    fn an_unanswered_message_is_said_again_only_when_its_turn_stops() {
+        let line = |turn: &str| {
+            json!({"area": "teams", "ok": false,
+                "says": format!("the latest message came in 12 min ago and has no reply; {turn}")})
+        };
+        let old =
+            "teams: the latest message came in ago and has no reply; its turn is still running";
+        assert_eq!(renamed(old), "teams: sense_message_unanswered");
+        assert_eq!(renamed("mail: it is off"), "mail: it is off");
+        // One an earlier version told of is the same one.
+        let mut seen = Doctor {
+            red: [old.to_string()].into(),
+            said_ms: Some(0),
+            ..Doctor::default()
+        };
+        let mut fresh = |turn: &str| turned_red(&mut seen, &[line(turn)], 1).len();
+        assert_eq!(fresh("no turn started for it"), 0);
+        assert_eq!(fresh(NOT_READ_YET), 0);
+        assert_eq!(fresh(NOT_READ_YET), 0);
+        assert_eq!(fresh("its turn failed and was given up on"), 1);
+        assert_eq!(fresh("its turn is still waiting to run"), 0);
     }
 
     #[test]
