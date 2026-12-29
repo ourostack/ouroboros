@@ -1,0 +1,1 @@
+- When your agent goes to finish one step of something you asked for, it first sees what it has told you about that step since, and the step stays open until it has compared the two. Before, it could tick a step off after giving you less than it had said you'd get, without telling you.
