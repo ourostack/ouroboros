@@ -185,7 +185,7 @@ pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
 /// A lock alone could belong to another program. Its owner's identity lives beside it because
 /// Windows doesn't allow a second process to read an exclusively locked file.
 pub struct Startup {
-    _lock: std::fs::File,
+    lock: std::fs::File,
     owner: PathBuf,
 }
 
@@ -214,7 +214,7 @@ impl Startup {
         let mut stamp = tempfile::NamedTempFile::new_in(state)?;
         serde_json::to_writer(&mut stamp, &(pid, info.start_token))?;
         stamp.persist(&owner)?;
-        Ok(Self { _lock: lock, owner })
+        Ok(Self { lock, owner })
     }
 
     pub fn in_progress(root: &Path) -> bool {
@@ -237,6 +237,8 @@ impl Startup {
 impl Drop for Startup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
+        // Closing isn't enough: a program being started holds a copy until it runs.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -3385,6 +3387,15 @@ mod tests {
         assert_eq!(read_descriptor(dir.path()), Some(desc));
         remove_descriptor(dir.path(), 7);
         assert_eq!(read_descriptor(dir.path()), None);
+    }
+
+    #[test]
+    fn a_start_that_is_over_frees_the_lock_a_new_program_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let starting = Startup::begin(dir.path()).unwrap();
+        let _copied = starting.lock.try_clone().unwrap();
+        drop(starting);
+        assert!(Startup::begin(dir.path()).is_ok());
     }
 
     #[test]
