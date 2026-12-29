@@ -51,6 +51,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+mod promises;
+mod sends;
+
 mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
@@ -124,6 +127,9 @@ struct Note {
     turns: Vec<RecentTurn>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
+    /// None is an old build, not proof that it had no promises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promises: Option<promises::Promises>,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
     /// Where those came from, as it is kept there: a source this build can't read must not cost
@@ -181,6 +187,10 @@ struct Note {
     /// When the texts its person sent the agent showed up there ([`texts`]).
     #[serde(default)]
     shown: Vec<texts::ShownText>,
+    /// Its sends to people outside the chat it answered, each before it went out and then as
+    /// it went ([`sends`]). None is an old build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sends: Option<Vec<sends::Sent>>,
     /// The sign-ins that end soon that the agent was told of there.
     #[serde(default)]
     ends_told: Vec<EndTold>,
@@ -473,6 +483,7 @@ enum Absence {
 
 #[derive(Default)]
 struct State {
+    promises: promises::Progress,
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
@@ -502,6 +513,8 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    /// The sends this copy announced lately, by key ([`sends`]).
+    sending: HashMap<String, sends::Sent>,
 }
 
 /// Where the notes go.
@@ -1088,6 +1101,7 @@ impl Copies {
             asking: here.asking,
             turns,
             receipts,
+            promises: Some(self.promises(now)?),
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
             handed,
@@ -1106,6 +1120,7 @@ impl Copies {
             watching,
             addresses: here.addresses,
             shown: self.shown_lately(now),
+            sends: Some(self.sends_here(now)),
             ends_told: peers::endings(&self.place.bundle, now)
                 .into_iter()
                 .filter(|end| end.quiet.is_none())
@@ -1135,13 +1150,19 @@ impl Copies {
                 state.absences.insert(sense, Absence::Pending(until));
             }
         }
-        let tree = self.git(&["mktree"], Some(""))?;
+        let entry = note
+            .promises
+            .and_then(|p| p.earlier)
+            .map(|id| format!("100644 blob {id}\tpromises\n"))
+            .unwrap_or_default();
+        let tree = self.git(&["mktree"], Some(&entry))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
         self.git(&["push", "-q", &self.place.remote, &to], None)?;
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
+            state.promises.send_all = false;
             state.told_teams = teams;
             let told = self.clock.now_ms();
             state.told_ms.retain(|sense, _| senses.contains(sense));
@@ -1190,6 +1211,21 @@ impl Copies {
         );
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
+        let joined = match &read {
+            Some((notes, unread)) if fetched.is_ok() => self.take_promises(notes, unread),
+            _ => Ok(false),
+        };
+        if let Err(why) = &joined {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "promises_not_loaded",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("message", why.as_str()),
+            );
+        }
         let fetched = fetched.and_then(|_| match read {
             Some(_) => Ok(()),
             None => Err("the notes can't be listed".to_string()),
@@ -1197,10 +1233,16 @@ impl Copies {
         let (notes, mut unread) = read.unwrap_or_default();
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        let first = lock(&self.state).noted_ms == 0;
+        let before = first.then(|| self.sends_before(&notes, now));
         let mut state = lock(&self.state);
+        for send in before.into_iter().flatten() {
+            state.sending.entry(send.key().into()).or_insert(send);
+        }
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
         let mut relay_answers = Vec::new();
+        state.promises.current = matches!(joined, Ok(true));
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
         for note in notes {
             if note.machine == self.place.machine {
@@ -1223,7 +1265,8 @@ impl Copies {
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
             match state.peers.get_mut(&note.machine) {
-                Some(peer) if peer.note.at_ms == note.at_ms => {}
+                // A note published to announce a send may carry the same time as the one before.
+                Some(peer) if peer.note.at_ms == note.at_ms && peer.note.sends == note.sends => {}
                 Some(peer) => {
                     *peer = Peer::new(note, now, Some(peer));
                 }
@@ -1326,7 +1369,7 @@ impl Copies {
                 let _ = self.store.complete_turn(&key);
             }
         }
-        fetched
+        fetched.and(joined.map(drop))
     }
 
     /// Gives up the runs of `session` a restart cut off so long ago that the others' notes can't
@@ -1781,7 +1824,10 @@ impl Copies {
                 .unwrap_or_else(PoisonError::into_inner);
             *kicked = false;
         }
-        let reached = lock(&self.state).blind_since.is_none();
+        let reached = {
+            let state = lock(&self.state);
+            state.noted_ms != 0 && state.blind_since.is_none()
+        };
         if reached {
             self.stop.store(false, Ordering::SeqCst);
             let _ = self.publish(true);
@@ -1798,8 +1844,10 @@ impl Copies {
                 let _ = self.read(&[]);
                 return;
             }
-            // Whether this machine was here before shows only until its first note.
-            let _ = self.read(&[]);
+            // Never replace the only surviving note of a rebuilt machine before reading it.
+            if self.read(&[]).is_err() {
+                return;
+            }
         } else {
             let _ = self.have_key();
         }

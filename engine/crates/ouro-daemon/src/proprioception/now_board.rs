@@ -153,6 +153,7 @@ impl View<'_> {
             untold: self.untold(&labels),
             due: self.promises(now_ms),
             waiting: self.waiting(&labels, now_ms),
+            promises_dated: self.copies.is_some_and(|copies| !copies.promises_current()),
             people: people_times(
                 arc,
                 bundle_root,
