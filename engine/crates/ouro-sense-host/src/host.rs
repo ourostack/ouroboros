@@ -1138,7 +1138,7 @@ impl Host {
         // earlier attempt leaves the files alone: reading one that isn't ready asks for it in a
         // follow-up message, which would then answer beside the next attempt.
         if ctx.attempt >= self.inner.config.max_turn_attempts
-            && !self.only_refusal_left(&ctx.job.key)
+            && !matches!(self.inner.store.only_refusal_left(&ctx.job.key), Ok(true))
         {
             self.read_files(ctx.job);
             ctx.asked = written(&ctx.job.params);
@@ -1157,12 +1157,6 @@ impl Host {
         self.decision_store_failed("refusal_stop", e);
         self.book_replay(ctx.job, ctx.attempt);
         false
-    }
-
-    /// Whether all that is left of this turn is to say the model refused. While that can't be
-    /// read it is taken as so, and looked at again: the other way it would be given up.
-    fn only_refusal_left(&self, key: &str) -> bool {
-        self.inner.store.only_refusal_left(key).unwrap_or(true)
     }
 
     fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
@@ -2949,7 +2943,12 @@ impl Host {
                 self.gave_up(&job.key, &format!("gave up after {attempts} attempts"));
                 return false;
             }
-            Ok(_) | Err(_) => return false,
+            Ok(_) => return false,
+            Err(e) => {
+                self.alert("turn_not_started", &job.key, &e.to_string());
+                self.book_replay(job, 1);
+                return false;
+            }
         };
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             conv.turn.attempt = Some(attempt);
@@ -3818,6 +3817,9 @@ impl Host {
                 ("detail", json!(detail)),
             ],
         );
+        if matches!(status, Some(Err(_))) {
+            self.book_replay(ctx.job, ctx.attempt);
+        }
         let abandoned = matches!(status, Some(Ok(TurnStatus::Abandoned)));
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
@@ -7561,7 +7563,10 @@ impl Host {
         let turns = match turns {
             Ok(turns) => turns,
             Err(e) => {
-                for key in claimed.keys() {
+                let wait_ms = self.inner.config.outage_replay.wait_after(1).unwrap_or(0);
+                for (key, booking) in &claimed {
+                    let due_ms = now.saturating_add(wait_ms);
+                    self.inner.replays.book(key, &booking.sense_id, due_ms);
                     self.alert(
                         "outage_replay_failed",
                         key,
@@ -7651,8 +7656,9 @@ impl Host {
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
-            // However late, they hear that the model refused.
-            && !self.only_refusal_left(&t.inbound_key)
+            // However late, they hear that the model refused. While that can't be read, a late
+            // answer is better than a refusal nobody hears of.
+            && matches!(self.inner.store.only_refusal_left(&t.inbound_key), Ok(false))
     }
 
     /// Whether some `out:<turn>:<n>` holds an answer the turn is over with ([`Self::deliver`]):

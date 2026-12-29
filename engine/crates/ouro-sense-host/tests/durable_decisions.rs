@@ -1777,6 +1777,65 @@ fn a_refusal_that_a_sense_was_away_for_is_told_when_it_comes_back() {
     stop(host, client);
 }
 
+/// A retry that can't be claimed, started or put off once is still made without a reconnect.
+#[test]
+fn a_retry_the_store_fails_once_is_made_later() {
+    for (stage, blocked) in [
+        ("claimed", "pending"),
+        ("started", "running"),
+        ("put off", "pending"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        refused_then_crashed(dir.path(), &clock, &tool);
+        let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+        let host = host_on(dir.path(), &clock, after.clone());
+        let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        let resumed = format!("decisions:resumed:{}", turn_key("m2"));
+        let block = format!(
+            "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
+             WHEN NEW.status = '{blocked}' AND (OLD.status = 'running' OR '{stage}' <> 'put off') \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END"
+        );
+        db.execute(
+            "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, '?')",
+            [&*resumed],
+        )
+        .unwrap();
+        if stage == "put off" {
+            db.execute_batch(&block).unwrap();
+        }
+        let (client, rec) = connected(&host);
+        wait_for("the store to fail", || {
+            !host_events(&host, "decision_store_failed").is_empty()
+        });
+        assert!(host.host.wait_idle(T), "{stage}");
+        if stage != "put off" {
+            db.execute_batch(&block).unwrap();
+            clock.advance(3_600_000);
+            host.host.poll_outage_replays();
+            assert!(host.host.wait_idle(T), "{stage}");
+        }
+        db.execute_batch("DROP TRIGGER unsaved").unwrap();
+        db.execute(
+            "DELETE FROM side_effect_payloads WHERE idempotency_key = ?1",
+            [&*resumed],
+        )
+        .unwrap();
+        assert!(rec.texts().is_empty(), "{stage}: {:?}", rec.texts());
+        clock.advance(3_600_000);
+        assert_eq!(host.host.poll_outage_replays(), 1, "{stage}");
+        assert!(host.host.wait_idle(T), "{stage}");
+        assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{stage}");
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+        assert_eq!(after.resumes(), 0, "{stage}");
+        assert!(after.model.inner.asked.lock().unwrap().is_empty());
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{stage}");
+        stop(host, client);
+    }
+}
+
 /// Each read a replay makes before it gets to the refusal.
 #[test]
 fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
