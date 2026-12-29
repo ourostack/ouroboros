@@ -121,6 +121,12 @@ pub(super) struct Unheard {
     following: Option<(String, CancelToken)>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
+    /// The streamed words that last showed. They are journaled only once they are all written.
+    shown: Option<Reached>,
+    /// The keys side turns sent under, each turn's own first: those are no word from the busy one.
+    side_keys: Vec<String>,
+    /// When a side turn last ended. What came while it ran waits from then.
+    from_ms: u64,
     /// When the turn last started, or last waited for a model that is out.
     held_ms: u64,
 }
@@ -168,8 +174,10 @@ impl Unheard {
 
     fn due(&self) -> Option<u64> {
         let said_all = self.waiting.first().zip(self.waiting.last());
-        let said_all = said_all
-            .map(|((first, _), (last, _))| (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS));
+        let from = |came: &u64| (*came).max(self.from_ms);
+        let said_all = said_all.map(|((first, _), (last, _))| {
+            (from(last) + ANSWER_AFTER_MS).min(from(first) + ONE_THOUGHT_MS)
+        });
         let news = self.followed.iter().map(Followed::due).min();
         let more = if self.writing { A_MOMENT_MS } else { 0 };
         // Whoever wrote just now comes first, once they have said it all.
@@ -302,6 +310,7 @@ impl Conv {
             }
             key += &format!("@{now_ms}");
         }
+        self.unheard.side_keys.push(key.clone());
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -400,10 +409,12 @@ impl Host {
         self.on_conv(&ck, |conv| {
             conv.unheard.writing = writing;
             if let Some(began_ms) = shows {
-                conv.unheard.heard(Reached {
+                let sent = Reached {
                     began_ms,
                     landed_ms: now,
-                });
+                };
+                conv.unheard.shown = Some(sent);
+                conv.unheard.heard(sent);
             }
         });
     }
@@ -429,10 +440,29 @@ impl Host {
         let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
-    /// What reached the chat of `p` since `since_ms`.
+    /// Notes, before it goes out, that the session `from` sends a message under `key`: when that
+    /// is the chat's side turn, it is no word from the busy one.
+    pub fn side_writes(&self, from: &str, sense: &str, conversation_id: &str, key: &str) {
+        let (transport, chat) = self.goes_to(sense, conversation_id);
+        let ck = conv_key(&transport, &chat);
+        if from == session(&ck) {
+            self.on_conv(&ck, |conv| conv.unheard.side_keys.push(key.into()));
+        }
+    }
+
+    /// What reached the chat of `p` since `since_ms`, other than from its side turns.
     fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<Reached> {
-        let sent = self.inner.store.last_reached(&p.conversation_id, since_ms);
-        sent.ok().flatten()
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let seen = |conv: &mut Conv| (conv.unheard.shown, conv.unheard.side_keys.clone());
+        let (shown, but) = self.on_conv(&ck, seen).unwrap_or_default();
+        let store = &self.inner.store;
+        let sent = store.last_reached(&p.conversation_id, since_ms, &but);
+        let shown = shown.filter(|shown| shown.landed_ms >= since_ms);
+        let all = sent.ok().flatten().into_iter().chain(shown);
+        all.reduce(|a, b| Reached {
+            began_ms: a.began_ms.max(b.began_ms),
+            landed_ms: a.landed_ms.max(b.landed_ms),
+        })
     }
 
     fn look_beside(&self, ck: &str) {
@@ -513,13 +543,6 @@ impl Host {
             takes: errand.takes(),
         };
         let reply = self.inner.runner.run_beside(&request, &beside);
-        // Seen before this side turn's own words go out, which answer nothing that came meanwhile.
-        let landed = (reply != TurnReply::Sent)
-            .then(|| self.reached(p, began))
-            .flatten();
-        if let Some(sent) = landed {
-            self.on_conv(&ck, |conv| conv.unheard.heard(sent));
-        }
         let text = match reply {
             TurnReply::Sent => return "said",
             _ if errand.stop.is_cancelled() => return "gave way",
@@ -528,6 +551,7 @@ impl Host {
             _ => return "failed",
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
+        let landed = self.reached(p, began);
         if !errand.takes() && landed.is_some_and(|sent| sent.began_ms >= errand.last_ms) {
             return "overtaken";
         }
@@ -604,8 +628,21 @@ impl Host {
 
     /// Whether the side turn that had `job` before may have told its sender something.
     pub(super) fn side_told(&self, job: &Job) -> bool {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let side = job.side_turn.as_deref();
-        side.is_some_and(|side| self.side_words(side).is_some())
+        side.is_some_and(|side| self.side_went(&ck, side))
+    }
+
+    /// Whether anything the side turn `side`, the last in the chat `ck`, sent there may have
+    /// arrived.
+    fn side_went(&self, ck: &str, side: &str) -> bool {
+        let its = |conv: &mut Conv| {
+            let keys = conv.unheard.side_keys.iter().skip_while(|key| *key != side);
+            keys.skip(1).cloned().collect::<Vec<_>>()
+        };
+        let sent = self.on_conv(ck, its).unwrap_or_default();
+        let mut keys = std::iter::once(side).chain(sent.iter().map(String::as_str));
+        keys.any(|key| self.side_words(key).is_some())
     }
 
     /// What the side turn `key` wrote to the chat, for a turn that may otherwise say it again.
@@ -646,7 +683,9 @@ impl Host {
             self.give_again(job, side);
         }
         // What may have arrived isn't tried again as if nothing had: that could say it twice.
-        let went = || self.side_words(side).is_some() || self.reached(p, errand.since_ms).is_some();
+        let answers = |sent: Reached| sent.began_ms >= errand.since_ms.max(errand.last_ms);
+        let went =
+            || self.side_went(ck, side) || self.reached(p, errand.since_ms).is_some_and(answers);
         let wait_ms = match ended {
             "said" | "said nothing" | "overtaken" => NEWS_AFTER_MS,
             _ if went() => NEWS_AFTER_MS,
@@ -659,8 +698,8 @@ impl Host {
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
             // One that gave way said nothing since they wrote, so they don't wait any longer.
-            for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
-                *came = (*came).max(now + 1);
+            if !gave_way {
+                conv.unheard.from_ms = now + 1;
             }
             for followed in &mut conv.unheard.followed {
                 followed.since_ms = now + 1;

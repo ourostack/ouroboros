@@ -1330,6 +1330,7 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
+        host.side_writes(&ctx.session_id, sense, conversation_id, &idempotency_key);
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
