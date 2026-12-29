@@ -75,6 +75,12 @@ describe("a2aKeySlot", () => {
     }
   })
 
+  it("doesn't save when asking for the default keychain gets no answer, since saving could offer to reset the keychains", () => {
+    const { calls, spawnSync } = tool(() => ({ status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }))
+    expect(() => a2aKeySlot("default", { platform: "darwin", spawnSync }).add(SEED)).toThrow("failed to store A2A signing key in macOS Keychain: the keychain did not respond")
+    expect(calls.map((call) => call.args)).toEqual([["default-keychain"]])
+  })
+
   it("says why a keychain did not answer instead of saying it has no key", () => {
     for (const [ran, says] of [[{ status: 36, stderr: "User interaction is not allowed." }, "User interaction is not allowed."], [{ status: 51 }, "exit 51"], [{ status: null }, "the tool was stopped"], [{ status: null, error: new Error("spawn ENOENT") }, "spawn ENOENT"]] as [Ran, string][]) {
       expect(() => a2aKeySlot("default", { platform: "darwin", spawnSync: tool(() => ran).spawnSync }).read()).toThrow(`failed to read A2A signing key from macOS Keychain: ${says}`)
@@ -95,9 +101,11 @@ describe("a2aKeySlot", () => {
 
   it("bounds a macOS save, and waits long only once until the keychain answers again", () => {
     let answers = true
+    let missing = false
     const waits: unknown[] = []
     const spawnSync = ((_command: string, args: string[], options: { timeout?: number }) => {
       waits.push([args[0], options.timeout])
+      if (missing) return { status: 44, stdout: "", stderr: "" }
       if (args[0] === "default-keychain" || answers) return { status: 0, stdout: "", stderr: "" }
       return { status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }
     }) as unknown as LocalSecretDeps["spawnSync"]
@@ -108,6 +116,11 @@ describe("a2aKeySlot", () => {
     expect(() => slot.add(SEED)).toThrow("failed to store A2A signing key in macOS Keychain: the keychain did not respond; it may be locked")
     expect(() => slot.read()).toThrow("the keychain did not respond")
     expect(() => slot.add(SEED)).toThrow("the keychain did not respond")
+    // A locked keychain still says that another item isn't there.
+    missing = true
+    expect(slot.read()).toBeNull()
+    missing = false
+    expect(() => slot.read()).toThrow("the keychain did not respond")
     answers = true
     slot.read()
     slot.read()
@@ -116,6 +129,7 @@ describe("a2aKeySlot", () => {
       ["default-keychain", 5_000], ["-i", 30_000],
       ["find-generic-password", 5_000],
       ["default-keychain", 5_000], ["-i", 5_000],
+      ["find-generic-password", 5_000], ["find-generic-password", 5_000],
       ["find-generic-password", 5_000], ["find-generic-password", 30_000],
       ["default-keychain", 5_000], ["-i", 5_000],
     ])
