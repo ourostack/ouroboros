@@ -394,14 +394,24 @@ pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
 /// another group. Having nothing left to signal is fine.
 #[cfg(unix)]
 pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
+    signal_group_by(pid, signal, send)
+}
+
+#[cfg(unix)]
+fn signal_group_by(
+    pid: u32,
+    signal: i32,
+    send: impl Fn(i32, i32) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let Ok(pid @ 2..) = i32::try_from(pid) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
-    let group = if signal == libc::SIGKILL {
-        freeze_then_kill(|signal| send(-pid, signal))
-    } else {
-        send(-pid, signal)
-    };
+    if signal == libc::SIGKILL {
+        // The group is signalled one process after another. Frozen first, no shell in it can see
+        // its child killed and write `Killed: 9` in the command's output before its own turn.
+        let _ = send(-pid, libc::SIGSTOP);
+    }
+    let group = send(-pid, signal);
     // Twice would tell a command that is cleaning up to hurry; twice is harmless when it kills.
     // SAFETY: `getpgid` takes and returns plain integers.
     #[allow(unsafe_code)]
@@ -412,15 +422,6 @@ pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
         Ok(())
     };
     group.and(itself)
-}
-
-/// Kills the group that `signal` signals, one process after another. They are all frozen first: a
-/// shell that sees its child killed before its own signal comes would write `Killed: 9` in the
-/// command's output.
-#[cfg(unix)]
-fn freeze_then_kill(signal: impl Fn(i32) -> std::io::Result<()>) -> std::io::Result<()> {
-    let _ = signal(libc::SIGSTOP);
-    signal(libc::SIGKILL)
 }
 
 /// Signals the process `to`, or the group `-to` when it is negative.
@@ -492,10 +493,9 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
         use std::time::{Duration, Instant};
-        type Signal<'a> = &'a dyn Fn(i32) -> std::io::Result<()>;
         // Two shells, each waiting for a child, as in a job.
         let script = "(/bin/sh -c 'echo READY; sleep 60; echo late'); echo late";
-        let said_after = |kill: fn(Signal<'_>) -> std::io::Result<()>| {
+        let said_after_kill = |freezes: bool| {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("log");
             let out = std::fs::File::create(&log).unwrap();
@@ -519,10 +519,15 @@ mod tests {
             }
             let mut youngest_first = members();
             youngest_first.sort_unstable_by(|a, b| b.cmp(a));
-            kill(&|signal| {
+            signal_group_by(shell.id(), libc::SIGKILL, |to, signal| {
+                if to > 0 {
+                    return send(to, signal);
+                }
                 for pid in &youngest_first {
-                    send(*pid, signal)?;
-                    std::thread::sleep(Duration::from_millis(200));
+                    if freezes || signal != libc::SIGSTOP {
+                        send(*pid, signal)?;
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                 }
                 Ok(())
             })
@@ -530,9 +535,23 @@ mod tests {
             shell.wait().unwrap();
             std::fs::read_to_string(&log).unwrap()
         };
-        let unfrozen = said_after(|signal| signal(libc::SIGKILL));
+        let unfrozen = said_after_kill(false);
         assert!(unfrozen.contains("Killed"), "{unfrozen}");
-        assert_eq!(said_after(|signal| freeze_then_kill(signal)), "READY\n");
+        assert_eq!(said_after_kill(true), "READY\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_asked_to_end_is_never_frozen() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        // No process has this id, so it isn't in its own group and is asked by itself too.
+        let ended = signal_group_by(i32::MAX as u32, libc::SIGTERM, |to, signal| {
+            sent.borrow_mut().push((to, signal));
+            Ok(())
+        });
+        assert!(ended.is_ok());
+        let asked = [-i32::MAX, i32::MAX].map(|to| (to, libc::SIGTERM));
+        assert_eq!(sent.into_inner(), asked);
     }
 
     #[test]
