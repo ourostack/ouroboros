@@ -183,7 +183,8 @@ fn a_note_keeps_its_day_when_its_owner_flies_west() {
                 home.saved_now(file);
             }
             let on = |day: &str| {
-                let within = json!({"query": "oboe", "kinds": ["notes"], "since": day, "until": day});
+                let within =
+                    json!({"query": "oboe", "kinds": ["notes"], "since": day, "until": day});
                 home.finds(&within).contains(&day_and("2026-06-10", line))
             };
             assert!(!on("2026-06-09") && on("2026-06-10"), "{old} {later}");
@@ -298,7 +299,10 @@ fn an_owner_who_travels_leaves_every_day_where_it_was() {
 
     let days = |home: &Home| {
         let found = home.finds(&json!({"query": "kite"}));
-        let mut days: Vec<_> = found.into_iter().filter(|(_, s)| s.contains("kite")).collect();
+        let mut days: Vec<_> = found
+            .into_iter()
+            .filter(|(_, s)| s.contains("kite"))
+            .collect();
         days.sort();
         days
     };
