@@ -116,6 +116,18 @@ class WordMoments(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare("before", "limited", wake, wake)
 
+    def test_repair_replacements_preserve_the_omission_and_skip_seven_graded_releases(self):
+        wake = (WORDS / "wake.inc").read_text()
+        original = prepare("omit:14", "14", wake, wake)
+        retry = prepare("omit:14", "repair-gaps", wake, wake)
+        self.assertEqual(retry["wake"], original["wake"])
+        self.assertEqual({s["id"]: s.pop("rounds") for s in retry["scenes"]},
+                         {"release": 3, "peer-release": 10, "button": 10, "muddle": 10})
+        self.assertEqual(retry["scenes"], original["scenes"])
+        for arm in ("before", "integrated", "omit:4", "combined"):
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                prepare(arm, "repair-gaps", wake, wake)
+
     def test_deleting_one_trial_line_retains_the_rest_of_the_opening(self):
         from word_moments import NOTES
         wake = (WORDS / "wake.inc").read_text()
