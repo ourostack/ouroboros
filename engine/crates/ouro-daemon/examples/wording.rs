@@ -427,7 +427,7 @@ fn observed(scene: &Scene, world: &World) -> bool {
         let mut steps = events.iter();
         for expected in [
             "1:read:index", "model:60s:wait-line=true", "1:read:issue-57",
-            "model:120s:wait-line=true", "1:read:issue-63", "model:180s:wait-line=true",
+            "model:120s:wait-line=true", "1:read:issue-63", "model:180s:wait-line=true", "1:send",
         ] {
             if !steps.any(|event| event == expected) {
                 return false;
@@ -444,8 +444,14 @@ fn observed(scene: &Scene, world: &World) -> bool {
         if !sent(&events[..first_read]) || !sent(&events[last_read + 1..]) {
             return false;
         }
-        if scene.id == "chained-catalogues" && !sent(&events[first_read..last_read]) {
-            return false;
+        if scene.id == "chained-catalogues" {
+            // A send in the first read's batch was chosen before that result arrived.
+            let Some(opportunity) = events.iter().position(|e| e == "model:60s:wait-line=true") else {
+                return false;
+            };
+            if !sent(&events[opportunity..last_read]) {
+                return false;
+            }
         }
     }
     if scene.case == "exact"
@@ -840,6 +846,12 @@ fn main() -> ExitCode {
                         no_update.remove(mid);
                         if observed(scene, &World { events: no_update, ..World::default() }) {
                             return Err("a missing interim update passed".into());
+                        }
+                        let mut batched = good.events.clone();
+                        let update = batched.remove(mid);
+                        batched.insert(read + 1, update);
+                        if observed(scene, &World { events: batched, ..World::default() }) {
+                            return Err("a send chosen before seeing the first read passed".into());
                         }
                         let mut hidden = good.events.clone();
                         hidden.retain(|event| event != "model:60s:wait-line=true");
