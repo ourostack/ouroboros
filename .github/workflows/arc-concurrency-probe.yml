@@ -44,6 +44,35 @@ jobs:
           set -e
           printf 'regression_status=%s\nprobe_status=%s\n' "$regression_status" "$probe_status" | tee concurrency-status.txt
           exit $((regression_status != 0 || probe_status != 0))
+      - name: Probe alongside normal arc test I/O
+        run: |
+          set +e
+          # Four suite passes: bounded investigation chosen on 2026-12-29, not a runtime limit.
+          # Match rust-v2: Linux uses 16 test threads; Windows uses the runner default.
+          test_args=()
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            test_args=(-- --test-threads=16)
+          fi
+          (
+            for attempt in 1 2 3 4; do
+              echo "suite_pass=$attempt started_utc=$(date -u +%FT%TZ)"
+              cargo test -p ouro-arc --locked "${test_args[@]}" || exit $?
+            done
+            echo "suite_finished_utc=$(date -u +%FT%TZ)"
+          ) > concurrency-suite-load.log 2>&1 &
+          suite_pid=$!
+          # The isolated pass built it. Run directly so Cargo's build lock cannot serialize the runs.
+          probe=target/debug/examples/concurrency_probe
+          if [ "$RUNNER_OS" = "Windows" ]; then probe="$probe.exe"; fi
+          echo "probe_started_utc=$(date -u +%FT%TZ)" > concurrency-loaded-probe.log
+          "$probe" >> concurrency-loaded-probe.log 2>&1
+          probe_status=$?
+          echo "probe_finished_utc=$(date -u +%FT%TZ)" >> concurrency-loaded-probe.log
+          wait "$suite_pid"
+          suite_status=$?
+          set -e
+          printf 'suite_status=%s\nloaded_probe_status=%s\n' "$suite_status" "$probe_status" | tee concurrency-loaded-status.txt
+          exit $((suite_status != 0 || probe_status != 0))
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -54,3 +83,6 @@ jobs:
             engine/concurrency-probe.log
             engine/concurrency-status.txt
             engine/concurrency-failure.db*
+            engine/concurrency-suite-load.log
+            engine/concurrency-loaded-probe.log
+            engine/concurrency-loaded-status.txt
