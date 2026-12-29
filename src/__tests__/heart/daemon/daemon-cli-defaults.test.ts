@@ -73,6 +73,9 @@ async function countFriendStoreDiskSyncs(onTestFinished: (fn: () => void) => voi
   return counts
 }
 
+// These tests replace all of `net`, which this module calls as it loads.
+vi.mock("../../../heart/connect-time", () => ({}))
+
 describe("daemon CLI default dependency branches", () => {
   it("constructs the Shepherd service lazily and requests quiescence on the configured daemon socket", async () => {
     vi.resetModules()

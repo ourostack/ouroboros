@@ -1,6 +1,7 @@
 // The ouro CLI, which ouro-entry.ts loads and runs for every command but the per-tool hook.
 import { ouroCompileCacheDirectory } from "./compile-cache"
 import { emitNervesEvent } from "../../nerves/runtime"
+import "../connect-time"
 import { redactCliArgs } from "./cli-arg-redaction"
 import { runOuroCli } from "./daemon-cli"
 import { gateCommandArgs } from "./cli-gate"
