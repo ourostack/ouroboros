@@ -46,11 +46,12 @@ def records(a):
 
 def trial(case, third):
     up = pathlib.Path(tempfile.mkdtemp(prefix="friends-", dir="/tmp")) / "up"
-    a = Agent()
-    j = json.loads((a.root / "agent.json").read_text())
-    j["mcpServers"] = {"friends": {"command": "sh", "autoUpdate": False, "args": [
-        "-c", f"[ -e {up} ] || exit 1; exec node {FRIENDS} --dir {a.root}/friends"]}}
-    (a.root / "agent.json").write_text(json.dumps(j, indent=1))
+    # The daemon reads the friends version from this command, so it's the one a real agent has. Only `npx` is ours.
+    a = Agent(friends="0.1.0-alpha.75")
+    npx = up.parent / "npx"
+    npx.write_text(f'#!/bin/sh\n[ -e {up} ] || exit 1\nshift 2\nexec node {FRIENDS} "$@"\n')
+    npx.chmod(0o755)
+    a.env["PATH"] = f"{up.parent}:" + a.env["PATH"]
     began, second, last, stuck, ending = (threading.Event() for _ in range(5))
     back = {"up": False}
     glob = lambda n: {"tool": "glob", "args": {"pattern": f"*.nothing{n}"}}
