@@ -11,11 +11,55 @@ import { classifyHttpError } from "./error-classification";
  */
 export const MINIMAX_PROVIDER_BASE_URL = "https://api.minimaxi.chat/v1"
 
-// MiniMax documents code 1008, "insufficient balance", but not the HTTP status that carries it, so the words decide
-// (https://platform.minimax.io/docs/api-reference/errorcode).
+// MiniMax says a request failed with a code in `base_resp`, and its documentation shows that on an HTTP 200, so the code decides
+// and not the status (https://platform.minimax.io/docs/api-reference/errorcode, read 2026-12-29).
+const CODES: ReadonlyMap<number, ProviderErrorClassification> = new Map([
+  ...[1008, 2053, 2056, 2067].map((code) => [code, "usage-limit"] as const),
+  ...[1004, 2049].map((code) => [code, "auth-failure"] as const),
+  ...[1002, 1039, 1041, 1045, 2045, 2046, 2047, 2062].map((code) => [code, "rate-limit"] as const),
+  ...[1000, 1001, 1024, 1033, 2064, 2066].map((code) => [code, "server-error"] as const),
+])
+// The same failure can come as an `error` object, which has the words and perhaps no code.
 const SPENT_BALANCE = /insufficient[ _](?:account[ _])?(?:balance|credit)/i
 
+/** A failure MiniMax wrote into a reply. `status` and `headers` are the reply's own, and absent when it came as a success. */
+class MinimaxRefusal extends Error {
+  constructor(message: string, readonly refusalCode?: number, readonly status?: number, readonly headers?: Headers) { super(message) }
+}
+
+/** Carries a refusal out of the client, which wraps whatever its fetch throws and reads "timeout" in the words as its own. */
+class RefusedReply extends Error {
+  constructor(readonly refusal: MinimaxRefusal) { super("MiniMax refused the request") }
+}
+
+function throwIfRefused(reply: unknown, response?: Response): void {
+  const { base_resp: base, error } = (reply ?? {}) as { base_resp?: { status_code?: unknown; status_msg?: unknown } | null; error?: { message?: unknown } | string | null }
+  const failed = response && !response.ok ? [response.status, response.headers] as const : []
+  const code = Number(base?.status_code ?? 0)
+  if (code !== 0) throw new MinimaxRefusal(`${base!.status_msg || "MiniMax refused the request"} (${code})`, code, ...failed)
+  // With a failed status the client reads this one itself.
+  if (error && response?.ok) throw new MinimaxRefusal(typeof error === "string" ? error : String(error.message ?? JSON.stringify(error)))
+}
+
+/** The client drops a JSON reply it asked to have streamed, and the body of a failed one with no `error` in it. So read both first. */
+const fetchReply: typeof fetch = async (input, init) => {
+  const response = await fetch(input, init)
+  if (response.ok && String(response.headers.get("content-type")).includes("text/event-stream")) return response
+  let reply: unknown
+  const text = await response.clone().text()
+  try { reply = JSON.parse(text) } catch { return response }
+  try { throwIfRefused(reply, response) } catch (refusal) { throw new RefusedReply(refusal as MinimaxRefusal) }
+  return response
+}
+
+function unwrapRefusal(error: unknown): never {
+  const cause = (error as { cause?: unknown }).cause
+  throw cause instanceof RefusedReply ? cause.refusal : error
+}
+
 export function classifyMinimaxError(error: Error): ProviderErrorClassification {
+  const known = CODES.get((error as MinimaxRefusal).refusalCode ?? 0)
+  if (known) return known
   if (SPENT_BALANCE.test(error.message)) return "usage-limit"
   return classifyHttpError(error)
 }
@@ -52,6 +96,7 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
     apiKey: minimaxConfig.apiKey,
     baseURL: MINIMAX_PROVIDER_BASE_URL,
     maxRetries: 0,
+    fetch: fetchReply,
   });
   return {
     id: "minimax",
@@ -87,7 +132,8 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
         request.signal,
         request.eagerSettleStreaming,
         MINIMAX_CALL_MARKS,
-      ).catch((error: unknown) => {
+        throwIfRefused,
+      ).catch(unwrapRefusal).catch((error: unknown) => {
         // Refused as sent, perhaps for being too long: the retry goes without the thinking.
         if ((error as { status?: unknown }).status === 400) forgetThinking(request.messages);
         throw error;
@@ -104,7 +150,7 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
       await (this.client as OpenAI).chat.completions.create(
         { model: this.model, max_tokens: 1, messages: [{ role: "user", content: "ping" }] },
         { signal },
-      )
+      ).catch(unwrapRefusal)
     },
     /* v8 ignore stop */
     classifyError(error: Error): ProviderErrorClassification {
