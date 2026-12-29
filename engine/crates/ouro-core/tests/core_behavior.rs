@@ -12430,6 +12430,11 @@ fn tool_call_input_is_always_an_object() {
     assert_eq!(sent(json!({"a": 1})), json!({"a": 1}));
 }
 
+// The same synthetic bytes before and after the daemon saves them.
+const INLINE_PICTURE: &str = "data:image/jpeg;base64,YWJj";
+const SAVED_PICTURE: &str =
+    "session-media:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
 #[test]
 fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
     struct RejectOne(Mutex<Vec<Vec<String>>>);
@@ -12442,7 +12447,7 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
                 .flat_map(Message::media_handles)
                 .collect();
             seen.push(images.iter().map(|s| s.to_string()).collect());
-            if images.contains(&"bad") {
+            if images.contains(&INLINE_PICTURE) || images.contains(&SAVED_PICTURE) {
                 return Err(ModelError::InvalidRequest("HTTP 400: bad image".into()));
             }
             let events = if images.contains(&"later") {
@@ -12473,7 +12478,10 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
         ..rig.deps()
     };
     let mut history = vec![
-        Message::user(vec![ContentBlock::media("earlier", "image/png", None)]),
+        Message::user(vec![
+            ContentBlock::media("earlier", "image/png", None),
+            ContentBlock::media(SAVED_PICTURE, "image/jpeg", Some("copy.jpg".into())),
+        ]),
         Message::assistant(vec![ContentBlock::tool_use(
             "first",
             "view_image",
@@ -12486,13 +12494,19 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
         false,
         vec![
             ContentBlock::media("other", "image/jpeg", None),
-            ContentBlock::media("bad", "image/jpeg", Some("first.jpg".into())),
-            ContentBlock::media("bad", "image/jpeg", Some("copy.jpg".into())),
+            ContentBlock::media(INLINE_PICTURE, "image/jpeg", Some("first.jpg".into())),
         ],
     )]);
     let out = run_turn(&deps, &cfg(), &mut history, result).unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }));
     let seen = model.0.lock().unwrap();
+    assert!(
+        seen.iter().all(|request| {
+            request.iter().any(|h| h == INLINE_PICTURE)
+                == request.iter().any(|h| h == SAVED_PICTURE)
+        }),
+        "an inline picture and its saved copy must leave the request together"
+    );
     assert_eq!(seen[seen.len() - 2], ["earlier", "other"]);
     assert_eq!(seen.last().unwrap(), &["earlier", "other", "later"]);
     assert_eq!(history.iter().flat_map(Message::media_handles).count(), 5);
@@ -12532,7 +12546,7 @@ fn two_refused_pictures_stay_out_across_approval() {
         ..rig.deps()
     };
     let user = Message::user(vec![
-        ContentBlock::media("data:image/jpeg;base64,YWJj", "image/jpeg", None),
+        ContentBlock::media(INLINE_PICTURE, "image/jpeg", None),
         ContentBlock::media("good", "image/png", None),
         ContentBlock::media("second", "image/jpeg", None),
     ]);
@@ -12542,11 +12556,7 @@ fn two_refused_pictures_stay_out_across_approval() {
         panic!("expected suspension");
     };
     // The daemon replaces inline data with its content-addressed handle on save.
-    history[0].content[0] = ContentBlock::media(
-        "session-media:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        "image/jpeg",
-        None,
-    );
+    history[0].content[0] = ContentBlock::media(SAVED_PICTURE, "image/jpeg", None);
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),
         digest: cp.digest.clone(),
