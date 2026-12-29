@@ -708,7 +708,7 @@ mod tests {
             ContentBlock::ToolResult { content, is_error: true, .. }
                 if content.contains("your effort didn't change")
         ));
-        assert_eq!(ouro_core::effort::chosen_effort(&history, 0), None);
+        assert_eq!(ouro_core::effort::chosen_effort(&history, 0, None), None);
     }
 
     #[test]
