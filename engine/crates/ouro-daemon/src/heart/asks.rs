@@ -3,8 +3,8 @@
 
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
-use ouro_arc::{ArcStore, ScheduledTask};
-use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalError};
+use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
+use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
 use ouro_sense_host::host::{Host, ask_send_key};
@@ -95,6 +95,8 @@ pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, S
         }
         made_by = arc.get_scheduled_task(id).ok()??.body.created_by_session?;
     }
+    // A side turn speaks in the chat it runs beside.
+    let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(&made_by);
     let (sense, chat) = made_by.split_once(':')?;
     let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&sense);
     (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty() && !thread)
@@ -154,6 +156,7 @@ impl Asks {
                     }
                     Ok(Some(_)) => {
                         expired
+                            || cancelled(arc, &cp.session_id)
                             || !sent(arc, &cp.id)
                             || host.ask_answer(&cp.id).is_ok_and(|a| a.is_some())
                     }
@@ -216,6 +219,27 @@ fn sent(arc: &ArcStore, checkpoint_id: &str) -> bool {
     sent.ok().flatten().is_some_and(|r| r.receipt.is_some())
 }
 
+/// Whether the question may have reached its chat, confirmed or not.
+fn attempted(arc: &ArcStore, checkpoint_id: &str) -> bool {
+    let sent = arc.get_side_effect(&ask_send_key(checkpoint_id));
+    (sent.ok().flatten()).is_some_and(|r| r.status != SideEffectStatus::Cleared)
+}
+
+/// Whether the job that runs in `session` was cancelled.
+fn cancelled(arc: &ArcStore, session: &str) -> bool {
+    let task = (session.strip_prefix(JOB)).and_then(|id| arc.get_scheduled_task(id).ok()?);
+    task.is_some_and(|t| t.body.status == "cancelled")
+}
+
+/// Whether the call behind an approval that is used up never ran.
+fn never_ran(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
+    let how = arc.approval_disposition(checkpoint_id);
+    Ok(matches!(
+        how.map_err(|e| e.to_string())?,
+        Some(ApprovalDisposition::Expired | ApprovalDisposition::Cancelled)
+    ))
+}
+
 fn step(
     daemon: &Daemon,
     arc: &ArcStore,
@@ -229,6 +253,21 @@ fn step(
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
+    if cancelled(arc, &cp.session_id) {
+        let how = match pending {
+            true => ApprovalDisposition::Cancelled,
+            false => ApprovalDisposition::InterruptedUnknown,
+        };
+        let now = arc.get_approval_with_generation(&cp.id);
+        if let Some(now) = now.map_err(|e| e.to_string())? {
+            if now.checkpoint.stage != cp.stage {
+                return Err("its approval was just used".into());
+            }
+            arc.retire_approval_if_generation_with_disposition(&cp.id, now.generation, how)
+                .map_err(|e| e.to_string())?;
+        }
+        return settled(arc, &cp.id);
+    }
     if pending && answer.is_none() {
         let (title, sense, chat) = question_chat(arc, cp).ok_or("its job is gone")?;
         let ask = host.put_question(cp, &title, &sense, &chat)?;
@@ -288,9 +327,12 @@ fn go_on(
     let Some(ask) = host.asked(checkpoint_id)? else {
         return settled(arc, checkpoint_id);
     };
+    if cancelled(arc, &ask.session) {
+        return settled(arc, checkpoint_id);
+    }
     let what = format!("request {} ({})", ask.number, ask.summary);
     let message = match host.ask_answer(checkpoint_id)? {
-        Some(answer) => {
+        Some(answer) if !never_ran(arc, checkpoint_id)? => {
             let did = match answer.approved {
                 true => "approved",
                 false => "denied",
@@ -301,10 +343,11 @@ fn go_on(
                  again if it ran or may have."
             )
         }
-        None => {
-            let why = match sent(arc, checkpoint_id) {
-                true => "Nobody answered in time",
-                false => "Nobody could be asked in time",
+        answer => {
+            let why = match (answer, attempted(arc, checkpoint_id)) {
+                (Some(_), _) => "The answer came too late to use",
+                (None, true) => "Nobody answered in time",
+                (None, false) => "Nobody could be asked in time",
             };
             format!(
                 "[{why}, so {what} didn't run.]\nFinish the job without it. Don't ask for it again \
@@ -335,7 +378,7 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
     emit(daemon, "ask_given_up", checkpoint_id, "every try failed");
     if let Some(ask) = host.asked(checkpoint_id)? {
         let approved = host.ask_answer(checkpoint_id)?.is_some_and(|a| a.approved);
-        let ran = match approved {
+        let ran = match approved && !never_ran(arc, checkpoint_id)? {
             true => " What you approved may already have run.",
             false => "",
         };
@@ -345,9 +388,15 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
             ask.number, ask.summary
         );
         let key = format!("ask_stopped:{checkpoint_id}");
-        daemon
+        let told = daemon
             .outbound_recorder("a job of yours that stopped")
-            .send(host, &ask.sense, &ask.conversation, &text, &key, None)?;
+            .send(host, &ask.sense, &ask.conversation, &text, &key, None);
+        // One that was attempted is never sent again, so waiting for it would never end.
+        if let Err(why) = told
+            && !arc.get_side_effect(&key).is_ok_and(|sent| sent.is_some())
+        {
+            return Err(Again::Slower(why));
+        }
     }
     settled(arc, checkpoint_id)
 }
