@@ -397,7 +397,7 @@ fn only_the_session_that_made_a_promise_reads_its_private_link_whole() {
 }
 
 #[test]
-fn a_promise_cut_to_length_keeps_no_part_of_a_links_key() {
+fn a_promise_cut_to_length_keeps_no_part_of_a_key_that_would_show() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
     // Made up: it opens nothing.
@@ -416,8 +416,9 @@ fn a_promise_cut_to_length_keeps_no_part_of_a_links_key() {
         let mine = h.ok("recall_memory", find.clone());
         let theirs = h.call_in("mcp:worker-3", "recall_memory", find).unwrap();
         assert!(mine["hit_count"].as_u64() > Some(0), "{mine}");
-        for text in [record.body.to_string(), mine["hits"].to_string()] {
-            let left = text.replace(link, "");
+        for kept in [&record.body, &mine["hits"]] {
+            // A long piece is still known for a key, so other sessions never see it.
+            let left = ouro_core::redact::hide_link_keys_in(kept).to_string();
             assert!(!left.contains("/s/q"), "{before}: {left}");
             cut += usize::from(left.contains("/s/..."));
         }

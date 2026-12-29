@@ -868,7 +868,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
     owed.body["steps"] = json!([{"step": format!("read {link}"), "done": null}]);
     owed.body["note"] = json!(format!("it is at {link}, key {secret}"));
     store
-        .put_record("obligations", &owed.id, &owed.body)
+        .cas_update("obligations", &owed.id, owed.generation, &owed.body)
         .unwrap();
     let whole = client.obligations().unwrap();
     assert!(!whole.to_string().contains(&secret), "{whole}");
