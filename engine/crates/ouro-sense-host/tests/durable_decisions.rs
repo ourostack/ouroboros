@@ -1725,6 +1725,15 @@ fn crash_after_checkpoint_consumed(how: Approve) {
 
 #[test]
 fn a_refusal_survives_retirement_before_the_host_records_resume() {
+    check_retired_refusal(false);
+}
+
+#[test]
+fn a_retired_refusal_that_cannot_be_read_is_looked_at_again() {
+    check_retired_refusal(true);
+}
+
+fn check_retired_refusal(unreadable: bool) {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1800,7 +1809,26 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
 
     let after = runner(ResumeCrash::None);
     let second = host_on(dir.path(), &clock, after.clone());
+    let refusal = format!("approval_refusal:{id}");
+    let save = |payload| second.store.save_side_effect_payload(&refusal, &payload);
+    if unreadable {
+        save(json!(7)).unwrap();
+    }
     let (client, rec) = connected(&second);
+    if unreadable {
+        wait_for("the refusal can't be read", || {
+            host_events(&second, "decision_store_failed")
+                .iter()
+                .any(|e| attr(e, "step") == "retired_refusal")
+        });
+        assert!(second.host.wait_idle(T));
+        assert_eq!(turn(&second, "m2"), (TurnStatus::Running, 2));
+        assert!(rec.texts().is_empty());
+        // The sense stays connected, so only the booked replay looks again.
+        save(json!("safety")).unwrap();
+        clock.advance(3_600_000);
+        second.host.poll_outage_replays();
+    }
     wait_for("the approval reply is settled", || {
         turn(&second, "m2").0 == TurnStatus::Completed
     });
