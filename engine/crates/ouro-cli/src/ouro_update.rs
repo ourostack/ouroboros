@@ -378,8 +378,25 @@ fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
             ..start()
         };
     }
-    if kept.ok || (1..TRANSIENT_IS_RED).contains(&kept.streak()) {
+    let streak = kept.streak();
+    if kept.ok || (1..TRANSIENT_IS_RED).contains(&streak) {
         return Line::green(AREA, format!("last update check {when}: {}", kept.says));
+    }
+    if streak >= TRANSIENT_IS_RED {
+        let problem = if kept.says.starts_with("unreachable:") {
+            "updates are still waiting for a release source"
+        } else {
+            "updates keep timing out"
+        };
+        return Line {
+            says: format!(
+                "{problem} ({streak} slow passes in a row); last pass at {when}: {}",
+                kept.says
+            ),
+            ..red(format!(
+                "the hourly job will retry; `{TOOL_NAME} update --at-lull` tries now"
+            ))
+        };
     }
     let fix = if Some(kept.says.as_str()) == ouro_cli::no_node(b"ouro needs Node ") {
         "`brew install node`; the next hourly check then finds it".into()
