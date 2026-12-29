@@ -7,12 +7,8 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::process::Command;
-use std::time::Duration;
 
 const INCOMPLETE: &str = "GitHub priority metadata is incomplete";
-// 60 s: worker for #4858 12-29, four times the 15.6 s a batch took through `gh` on a busy Mac;
-// guess, not measured beyond that Mac.
-const QUERY_LIMIT: Duration = Duration::from_secs(60);
 
 fn sha(value: &Value) -> Result<&str, String> {
     value
@@ -167,7 +163,7 @@ fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, Stri
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
     ouro_core::exec::find_program(&mut command);
-    HttpsReleaseTransport::gh_json(command, QUERY_LIMIT)
+    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT)
         .ok_or_else(|| "GitHub priority metadata is unavailable; check `gh auth status`".into())
 }
 
