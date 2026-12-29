@@ -610,6 +610,18 @@ describe("Ouro ACP server", () => {
       method: "permission.resolve",
       params: { requestId: "approval-2", optionId: "abandoned" },
     })
+
+    // The person put the question away: that is their no, unlike an editor that couldn't ask.
+    client.emit({ event: "permission.requested", sessionKey: sessionId, turnId, requestId: "approval-3" })
+    const dismissed = await waitFor(messages, (message) =>
+      message.method === "session/request_permission" && message.params.toolCall.toolCallId === "approval-3")
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: dismissed.id, result: { outcome: { outcome: "cancelled" } } })}\n`)
+    await waitFor(client.requests, (request) =>
+      request.method === "permission.resolve" && request.params.requestId === "approval-3")
+    expect(client.requests.at(-1)).toEqual({
+      method: "permission.resolve",
+      params: { requestId: "approval-3", optionId: "cancelled" },
+    })
     client.emit({ event: "turn.completed", sessionKey: sessionId, turnId })
     await waitFor(messages, (message) => message.id === 2)
     server.stop()
