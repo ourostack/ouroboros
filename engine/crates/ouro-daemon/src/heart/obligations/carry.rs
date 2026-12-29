@@ -272,13 +272,13 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
                 ask.body = body;
             }
         }
-        for ask in &asks {
-            if ask.body["status"] == "kept"
-                && ask.body["told"] == false
-                && remember_report(&arc, ask, &begun)?
-            {
-                daemon.mark_snapshots_dirty();
-            }
+    }
+    for ask in &asks {
+        if ask.body["status"] == "kept"
+            && ask.body["told"] == false
+            && remember_report(&arc, ask, &begun)?
+        {
+            daemon.mark_snapshots_dirty();
         }
     }
     let mut changed = tidy(&arc, &tasks, &asks)?;
