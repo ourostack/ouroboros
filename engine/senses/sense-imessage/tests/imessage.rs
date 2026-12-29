@@ -2073,6 +2073,24 @@ fn a_failed_text_is_not_sent_only_when_its_chat_shows_that() {
             false,
         ),
         (
+            "a quiet delivery",
+            messages_error(),
+            Box::new(with("wasDeliveredQuietly", json!(true))),
+            false,
+        ),
+        (
+            "a second one from a fast clock",
+            messages_error(),
+            Box::new(|row| {
+                let mut other = row.clone();
+                other["guid"] = json!("sent-2");
+                other["error"] = json!(0);
+                other["dateCreated"] = json!(ouro_sense_sdk::now_ms() + 600_000);
+                json!([row, other])
+            }),
+            false,
+        ),
+        (
             "their text",
             messages_error(),
             Box::new(with("isFromMe", json!(false))),

@@ -36,7 +36,8 @@ pub(crate) struct Sought<'a> {
     pub content: &'a Content,
     pub temp: &'a str,
     pub since: u64,
-    pub until: u64,
+    /// `None` counts messages dated later too, as when the Mac with Messages has a faster clock.
+    pub until: Option<u64>,
 }
 
 impl Sought<'_> {
@@ -53,7 +54,7 @@ impl Sought<'_> {
             .recovery_rows(self.chat, self.since, left()?)
             .map_err(|_| unknown())?;
         let mut found = None;
-        let until = self.until.min(now_ms());
+        let until = self.until.map_or(u64::MAX, |until| until.min(now_ms()));
         for row in rows {
             // Missing or malformed evidence cannot rule out a second matching message.
             if !row["isFromMe"].as_bool().ok_or_else(unknown)? {

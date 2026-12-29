@@ -132,7 +132,7 @@ impl Unanswered {
             content: &self.content,
             temp: &self.temp_guid,
             since: self.since_ms,
-            until: self.until_ms,
+            until: Some(self.until_ms),
         }
     }
 
