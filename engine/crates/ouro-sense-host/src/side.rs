@@ -694,6 +694,7 @@ impl Host {
     /// Counts the side turn, gives back what it took, and starts the clock again for what came
     /// while it ran: its words answered none of that.
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
+        std::thread::sleep(std::time::Duration::from_millis(400));
         let (now, p) = (self.now(), &errand.jobs[0].params);
         let side = &errand.key;
         for job in &errand.jobs[..errand.taken] {
