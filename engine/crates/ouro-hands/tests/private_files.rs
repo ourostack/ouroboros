@@ -103,3 +103,32 @@ fn the_database_and_job_files_are_private_under_an_ordinary_umask() {
         assert_eq!(mode_of(private), 0o700, "{}", private.display());
     }
 }
+
+#[test]
+fn what_an_owners_command_prints_is_private_under_an_ordinary_umask() {
+    if !under_umask(
+        "022",
+        "what_an_owners_command_prints_is_private_under_an_ordinary_umask",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("me.ouro/state");
+    let store = Arc::new(ArcStore::open(&state.join("ouro.db")).unwrap());
+    let sandbox = Arc::new(Sandbox::with_capabilities(ouro_sandbox::Capabilities {
+        os: ouro_sandbox::HostOs::current(),
+        native: None,
+        containers: vec![],
+    }));
+    let kept = state.join("jobs");
+    let jobs = JobManager::new(store, sandbox, kept.clone());
+    // Names what another account may read while it runs, then counts the files.
+    let command = format!(
+        r"find '{0}' \( -perm -040 -o -perm -004 \); find '{0}' -type f | wc -l",
+        kept.display()
+    );
+    let cancel = ouro_core::CancelToken::new();
+    let ran = jobs.run_as_owner(&command, dir.path(), "s", vec![], &cancel);
+    assert_eq!(ran.unwrap().stdout.trim(), "2");
+    assert_eq!(mode_of(&kept), 0o700);
+}

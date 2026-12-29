@@ -1337,7 +1337,7 @@ impl ToolExecutor for ScheduleTools {
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "to": {"type": "string", "description": format!("With job: a coding tool to do it instead of you ({to}). Needs Family trust and cwd.")},
-                        "cwd": {"type": "string", "description": "With to: the full path of the folder it works in, such as its own copy of a repository."},
+                        "cwd": {"type": "string", "description": "With to: the full path of the folder it works in, such as its own copy of a repository. It must exist: if you can't make it in this turn, have a job without `to` make it first."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
                         "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},

@@ -6,8 +6,8 @@ use crate::lanes_reminders_checkpoints::{
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, Role, Trust,
+    Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    Role, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -1966,20 +1966,30 @@ fn cancelling_a_chats_turn_cuts_off_the_start_of_its_coding_tool() {
     }));
     input.set(kit.job()).unwrap();
     kit.set("start", "touch starting; sleep 60; touch finished");
-    let (cancel, folder) = (CancelToken::new(), kit.folder.path().to_path_buf());
+    let (cancel, folder) = (
+        ouro_core::CancelToken::new(),
+        kit.folder.path().to_path_buf(),
+    );
     let turn = cancel.clone();
     let cancels = std::thread::spawn(move || {
-        while !folder.join("starting").exists() {
+        let mut started = false;
+        for _ in 0..1_500 {
+            started = folder.join("starting").exists();
+            if started {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         turn.cancel();
+        started
     });
     // Who asked is known here, so the job keeps it.
     let mut req = text_from_nora("teams", Trust::Family, "compare the trams with kit");
     req.friend_id = Some("friend-nora".into());
     let model = Arc::clone(&kit.w.model) as Arc<dyn ModelExecutor>;
-    let _ = kit.w.daemon.run_turn_unjournaled_arc(&req, model, cancel);
-    cancels.join().unwrap();
+    let turn = kit.w.daemon.run_turn_unjournaled_arc(&req, model, cancel);
+    let turn = turn.map_err(|e| e.to_string());
+    assert!(cancels.join().unwrap(), "`start` never ran: {turn:?}");
     let stopped = || {
         let names = std::fs::read_dir(kit.folder.path()).unwrap();
         names

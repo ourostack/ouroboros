@@ -431,8 +431,14 @@ impl JobManager {
             return Ok(self.sandbox.run(&spec, &cmd, cancel, None)?);
         }
         let kept = self.dir.join(format!("run-{}", random_hex(&OsRng, 6)));
-        std::fs::create_dir_all(&kept).map_err(|e| JobError::Io(e.to_string()))?;
         let (out, err) = (kept.join("out"), kept.join("err"));
+        for dir in [&self.dir, &kept] {
+            ouro_core::private_files::create_dir(dir).map_err(|e| JobError::Io(e.to_string()))?;
+        }
+        // The shell would make them with the daemon's umask.
+        for file in [&out, &err] {
+            ouro_core::private_files::create_file(file).map_err(|e| JobError::Io(e.to_string()))?;
+        }
         let to_files =
             format!("exec >\"$OURO_OUT\" 2>\"$OURO_ERR\"; unset OURO_OUT OURO_ERR\n{command}");
         let ran = self

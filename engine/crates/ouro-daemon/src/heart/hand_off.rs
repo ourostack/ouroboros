@@ -448,7 +448,8 @@ fn tool_for(
     let cwd = std::path::Path::new(cwd);
     if !(cwd.is_absolute() && cwd.is_dir()) {
         return Err(format!(
-            "`cwd` must be the full path of a folder here, and `{}` isn't",
+            "`cwd` must be the full path of a folder here, and `{}` isn't. If you can't make it in \
+             this turn, hand that off as a job without `to`, and start the tool once you are woken",
             cwd.display()
         ));
     }
@@ -721,7 +722,7 @@ fn run_stop(
             true,
             format!(
                 "may still be running: its `start` was cut off, so `stop` could only go by the \
-                 job's id. Check with `{}` itself",
+                 job's id. Check with `{}` itself, in a job if you have no shell here",
                 run.name
             ),
         ),
@@ -766,7 +767,7 @@ pub(crate) fn stopped(arc: &ArcStore, id: &str, now_ms: u64) -> Result<bool, Str
 fn maybe_runs(run: &Run) -> String {
     format!(
         ". `stop` is run for it with the job's id as its name, but it may be running all the same: \
-         check with `{}` itself before you start another",
+         check with `{}` itself before you start another, in a job if you have no shell here",
         run.name
     )
 }

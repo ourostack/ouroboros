@@ -425,7 +425,7 @@ stop) if works; then tmux kill-session -t "=$OURO_JOB"; fi ;;
 esac
 ```
 
-- Every command runs in `cwd` with the job's id in `OURO_JOB`, and has two minutes. It fails by exiting with anything but 0, and what it printed last goes back to the agent as the reason. It gets the daemon's environment, so a program your login shell finds may need its full path.
+- Every command runs in `cwd` with the job's id in `OURO_JOB`, and has two minutes. The turn that hands the job off waits for it, so do slow work, such as installing packages, in what `start` leaves running. It fails by exiting with anything but 0, and what it printed last goes back to the agent as the reason. It gets the daemon's environment, so a program your login shell finds may need its full path.
 - `start` gets the whole brief in `OURO_TEXT`. Pass that on in a file, as above: inside a `tmux` command line it would be run as shell code. The tool is ended with the command unless it runs somewhere that lasts, such as `tmux` or the tool's own service. If the first line `start` prints is a name for the session, the other three get it as `OURO_HANDLE`; without one they get the job's id there.
 - `status` prints `{"state": "working", "text": "..."}` until the tool has replied to what it was told last. `stopped` then puts the reply in `text`, and a `why` when it stopped early. `asking` puts a question there, if your tool can tell one from a result; otherwise the agent reads it in the reply. `turn` is anything that changes with each reply, so the same words twice are told twice.
 - `status` runs about every 10 seconds. The job counts as moving when it prints something new, and any other key may be in there for that.
