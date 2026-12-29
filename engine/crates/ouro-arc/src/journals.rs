@@ -247,6 +247,11 @@ pub struct SideEffectAttempt<'a> {
 /// The action of a message another of the agent's machines sent for this one.
 pub const SENT_ELSEWHERE: &str = "sent_elsewhere";
 
+/// How long after it was last tried an unfinished turn may still go on ([`ArcStore::waiting`]).
+/// 1 day: the agent fixing #4948 12-29, so a chat outlasts a night's outage but a turn nothing will
+/// try again can't keep it growing; guess, not measured.
+const WAITS_MS: u64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideEffectRecord {
     pub idempotency_key: String,
@@ -595,18 +600,31 @@ impl ArcStore {
         })
     }
 
-    /// Which of `keys` are turns a chat service brought that aren't over: each is tried again by
-    /// itself until it is. Another client's failed turn runs again only if that client asks, so it
-    /// can stay unfinished for as long as the daemon runs.
-    pub fn waiting_keys(&self, keys: &[&str]) -> Result<std::collections::HashSet<String>> {
+    /// Which of `names`, turn keys and the ids of steps, may still go on: a turn that isn't over,
+    /// one whose approval was answered and isn't over, and a step that waits for an approval. One
+    /// that was last tried, or whose approval ran out, over [`WAITS_MS`] ago doesn't count, since
+    /// nothing may ever try it again.
+    pub fn waiting(
+        &self,
+        names: &[&str],
+        now_ms: u64,
+    ) -> Result<std::collections::HashSet<String>> {
+        let since = to_i64(now_ms.saturating_sub(WAITS_MS), "now_ms")?;
         self.read_transaction(|tx| {
             let mut query = tx.conn().prepare(
-                "SELECT k.value FROM json_each(?1) k \
-                 JOIN turn_attempts t ON t.inbound_key = k.value AND t.status IN ('pending','running') \
-                 JOIN inbound_journal i ON i.idempotency_key = k.value \
-                 WHERE json_extract(i.payload,'$.sense_id') IS NOT NULL",
+                "WITH names AS (SELECT value AS name FROM json_each(?1)), \
+                 trying AS (SELECT inbound_key FROM turn_attempts \
+                     WHERE status IN ('running','pending') AND last_started_ms >= ?2) \
+                 SELECT name FROM names JOIN trying ON inbound_key = name \
+                 UNION SELECT json_extract(p.payload,'$.origin.key') AS name FROM trying \
+                 JOIN side_effect_payloads p ON p.idempotency_key = 'decisions:turn:' || inbound_key \
+                 WHERE json_extract(p.payload,'$.kind') = 'approval' \
+                     AND name IN (SELECT name FROM names) \
+                 UNION SELECT json_extract(body,'$.assistant_message_id') AS name FROM approvals \
+                 WHERE expires_at_ms >= ?2 AND name IN (SELECT name FROM names)",
             )?;
-            let rows = query.query_map([serde_json::to_string(keys)?], |r| r.get(0))?;
+            let bind = params![serde_json::to_string(names)?, since];
+            let rows = query.query_map(bind, |r| r.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }

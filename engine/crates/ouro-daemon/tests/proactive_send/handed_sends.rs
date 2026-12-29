@@ -1052,6 +1052,75 @@ fn a_turn_waiting_for_its_provider_goes_on_after_another_turn_trimmed_the_chat()
     check_trimmed_retry(FAMILY_PHONE, 5, 0, true);
 }
 
+#[test]
+fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
+    const ASK: &str = "Tell the harbour, then get us a table";
+    const NEWS: &str = "The gate is shut.";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    let step = |id: &str| {
+        let block = if id == "tell" {
+            let to = json!({"sense": "imessage", "conversation_id": "harbour", "text": NEWS});
+            ContentBlock::tool_use(id, "send_message", to)
+        } else {
+            ContentBlock::tool_use(id, "book", json!({}))
+        };
+        Ok(vec![
+            ModelEvent::Block(block),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    };
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |_, n| match n {
+            0 => step("tell"),
+            1 => step("book"),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })));
+    let trim = || {
+        let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+        turn(&world, "Anything new?", Trust::Family, &long);
+        let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+        let trimmed = turn(&world, "And now?", Trust::Family, &later);
+        assert!(trimmed.trimmed_messages > 4);
+        let request = later.requests().pop().unwrap();
+        assert!(!request.messages.iter().any(|m| m.text().contains(ASK)));
+    };
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", ASK));
+    assert!(host.wait_idle(WAIT));
+    trim();
+    // The approval, whose own first try then loses the provider.
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    trim();
+
+    let calls = |request: &ModelRequest, id: &str| {
+        let calls = request.messages.iter().flat_map(|m| m.tool_uses());
+        calls.filter(|call| call.0 == id).count()
+    };
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |request, _| {
+            if calls(request, "tell") == 0 {
+                return step("tell");
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("All done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+    let before = world.model.requests.lock().unwrap().len();
+    clock.advance(3_600_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(WAIT));
+    let sent = world.outbox.sent();
+    assert_eq!(sent.last().unwrap().1, "All done.");
+    assert_eq!(sent.iter().filter(|(_, text)| text == NEWS).count(), 1);
+    let requests = world.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 1);
+    let retried = &requests[before];
+    assert!(retried.messages[0].text().contains(ASK));
+    assert_eq!((calls(retried, "tell"), calls(retried, "book")), (1, 1));
+}
+
 /// A turn takes two steps and loses its provider. Then the chat has grown to `tokens`, or a
 /// request there is refused as too long, so a later turn is sent it without its first `cut`
 /// messages. The first turn's retry still knows its message and what it did.

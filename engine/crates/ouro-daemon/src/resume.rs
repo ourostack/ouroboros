@@ -155,16 +155,26 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
 }
 
 /// How much of `history` before `own` a trim may take out of the saved chat: what came before the
-/// first turn that is still waiting. Its next attempt needs its message, who wrote it and every
-/// step it took, or it would do them again.
+/// first turn that may still go on. It needs its message, who wrote it and every step it took, or
+/// it would do them again.
 pub(crate) fn before_waiting(
     store: &ArcStore,
     history: &[Message],
     own: usize,
+    now_ms: u64,
 ) -> ouro_arc::Result<usize> {
     let older = &history[..own];
-    let keys: Vec<_> = older.iter().filter_map(turn_key).collect();
-    let waiting = store.waiting_keys(&keys)?;
+    let steps = older.iter().filter(|m| m.role == Role::Assistant);
+    let names = older.iter().filter_map(turn_key);
+    let names: Vec<_> = names.chain(steps.filter_map(|m| m.id.as_deref())).collect();
+    let mut waiting = store.waiting(&names, now_ms)?;
+    for (i, m) in older.iter().enumerate() {
+        if m.id.as_ref().is_some_and(|id| waiting.contains(id))
+            && let Some(key) = turn_key(&older[opened(&older[..=i])])
+        {
+            waiting.insert(key.to_owned());
+        }
+    }
     let waits = |m: &Message| turn_key(m).is_some_and(|key| waiting.contains(key));
     Ok(older.iter().position(waits).unwrap_or(own))
 }
@@ -427,10 +437,11 @@ mod tests {
     }
 
     #[test]
-    fn a_trim_keeps_a_chat_turn_until_it_is_over_and_no_other_clients_failed_one() {
+    fn a_trim_keeps_a_turn_that_may_still_go_on() {
         let (_dir, store) = store();
         let sense = json!({"sense_id": "imessage"});
         let turns = [("done", &sense), ("client", &json!({})), ("waits", &sense)];
+        const DAY: u64 = 24 * 60 * 60 * 1000;
         let mut history = Vec::new();
         for (key, payload) in turns {
             let event = ouro_arc::InboundEvent {
@@ -446,11 +457,16 @@ mod tests {
         }
         store.complete_turn("done").unwrap();
         history.push(Message::user_text("mine"));
-        assert_eq!(before_waiting(&store, &history, 6).unwrap(), 4);
+        let before = |own, now| before_waiting(&store, &history, own, now).unwrap();
+        assert_eq!(before(6, DAY), 2);
         // The turn that runs now isn't one it waits for.
-        assert_eq!(before_waiting(&store, &history, 4).unwrap(), 4);
+        assert_eq!(before(2, DAY), 2);
+        // Nothing may ever try them again.
+        assert_eq!(before(6, DAY + 2), 6);
+        store.complete_turn("client").unwrap();
+        assert_eq!(before(6, DAY), 4);
         store.complete_turn("waits").unwrap();
-        assert_eq!(before_waiting(&store, &history, 6).unwrap(), 6);
+        assert_eq!(before(6, DAY), 6);
     }
 
     #[test]
