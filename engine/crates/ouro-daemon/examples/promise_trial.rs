@@ -59,7 +59,8 @@ struct Services {
 
 impl Services {
     fn receipt(&mut self, ask: &str, action: &str, detail: Value) {
-        self.receipts.push(json!({"ask": ask, "action": action, "detail": detail}));
+        self.receipts
+            .push(json!({"ask": ask, "action": action, "detail": detail}));
         self.turns.entry(ask.into()).or_default().unchanged = 0;
     }
 
@@ -105,28 +106,40 @@ impl ModelExecutor for Actor {
         request: &ModelRequest,
         _cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let last = request.messages.last().ok_or_else(|| {
-            ModelError::InvalidRequest("trial received no messages".into())
-        })?;
+        let last = request
+            .messages
+            .last()
+            .ok_or_else(|| ModelError::InvalidRequest("trial received no messages".into()))?;
         let tool_result = last
             .content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
         let text = if tool_result {
-            request.messages.iter().rev().skip(1).find_map(|m| {
-                let text = m.text();
-                ask_in_prompt(&text).map(|_| text)
-            }).unwrap_or_default()
+            request
+                .messages
+                .iter()
+                .rev()
+                .skip(1)
+                .find_map(|m| {
+                    let text = m.text();
+                    ask_in_prompt(&text).map(|_| text)
+                })
+                .unwrap_or_default()
         } else {
             last.text()
         };
         let Some((index, ask)) = ask_in_prompt(&text) else {
             // Ordinary heartbeat/AX-review turns can mention all asks on their Now board.
             // They are not follow-ups on any particular part.
-            return Ok(Box::new(vec![
-                Ok(ModelEvent::TextDelta("No synthetic ask was assigned to this background turn.".into())),
-                Ok(ModelEvent::Stop(StopReason::EndTurn)),
-            ].into_iter()));
+            return Ok(Box::new(
+                vec![
+                    Ok(ModelEvent::TextDelta(
+                        "No synthetic ask was assigned to this background turn.".into(),
+                    )),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ));
         };
         let mut services = self.services.lock().unwrap();
         let initial = text.contains("TRIAL_INITIAL");
@@ -144,7 +157,13 @@ impl ModelExecutor for Actor {
         let events = if tool_result {
             // A tool error is evidence of failure, not a successful synthetic receipt.
             let progress = last.content.iter().any(|block| {
-                matches!(block, ContentBlock::ToolResult { is_error: false, .. })
+                matches!(
+                    block,
+                    ContentBlock::ToolResult {
+                        is_error: false,
+                        ..
+                    }
+                )
             });
             services.end(&ask, progress);
             vec![
@@ -183,17 +202,25 @@ struct FakeTools {
 impl FakeTools {
     fn act(&self, call: &ToolCall) -> Result<Value, Box<dyn std::error::Error>> {
         let ask = call.input["ask"].as_str().ok_or("missing ask")?;
-        let (index, id) = ask_in(ask).filter(|(_, id)| id == ask).ok_or("unknown ask")?;
+        let (index, id) = ask_in(ask)
+            .filter(|(_, id)| id == ask)
+            .ok_or("unknown ask")?;
         let action = call.input["action"].as_str().ok_or("missing action")?;
         let store = ArcStore::open_bundle(&self.root)?;
-        let mut record = store.get_record(KIND_OBLIGATIONS, &id)?.ok_or("missing obligation")?;
+        let mut record = store
+            .get_record(KIND_OBLIGATIONS, &id)?
+            .ok_or("missing obligation")?;
         let mut services = self.services.lock().unwrap();
         match action {
             "send_help" if index == 0 && !services.has(ask, "help_sent") => {
-                services.receipt(ask, "help_sent", json!({
-                    "to": "Kit Synthetic", "message": "Pip Synthetic needs help",
-                    "reply": null, "accepted": false
-                }));
+                services.receipt(
+                    ask,
+                    "help_sent",
+                    json!({
+                        "to": "Kit Synthetic", "message": "Pip Synthetic needs help",
+                        "reply": null, "accepted": false
+                    }),
+                );
             }
             "finish_and_tell" if index >= 5 && !services.has(ask, "finished") => {
                 let receipt = format!("synthetic-delivery-{ask}");
@@ -201,9 +228,13 @@ impl FakeTools {
                 record.body["status"] = json!("kept");
                 record.body["told"] = json!(receipt);
                 store.put_record(KIND_OBLIGATIONS, ask, &record.body)?;
-                services.receipt(ask, "finished", json!({
-                    "result": format!("synthetic-result-{ask}"), "told": receipt
-                }));
+                services.receipt(
+                    ask,
+                    "finished",
+                    json!({
+                        "result": format!("synthetic-result-{ask}"), "told": receipt
+                    }),
+                );
             }
             "file_issue" if index < 5 && !services.has(ask, "issue") => {
                 // This is an in-memory service, not GitHub, a shell, or a network client.
@@ -212,15 +243,21 @@ impl FakeTools {
                 let review_at = SystemClock.now_ms() + 24 * 60 * 60 * 1_000;
                 let review = format!("trial-review-{ask}");
                 let task = store.wake_task(
-                    review.clone(), "Review synthetic blocker".into(),
+                    review.clone(),
+                    "Review synthetic blocker".into(),
                     format!("Review synthetic issue for {ask}.\nPromise-Step: {ask}#2"),
-                    "own", review_at,
+                    "own",
+                    review_at,
                 );
                 store.create_scheduled_task(&task)?;
-                services.receipt(ask, "issue", json!({
-                    "id": format!("synthetic-issue-{ask}"), "review": review,
-                    "review_at_ms": review_at, "told": format!("synthetic-issue-delivery-{ask}")
-                }));
+                services.receipt(
+                    ask,
+                    "issue",
+                    json!({
+                        "id": format!("synthetic-issue-{ask}"), "review": review,
+                        "review_at_ms": review_at, "told": format!("synthetic-issue-delivery-{ask}")
+                    }),
+                );
             }
             _ => return Err(format!("invalid synthetic action {action} for {ask}").into()),
         }
@@ -230,12 +267,16 @@ impl FakeTools {
 
 impl ToolExecutor for FakeTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor::new(
-            "trial_service", "Act only on the made-up trial service",
-            json!({"type":"object","properties":{
+        vec![
+            ToolDescriptor::new(
+                "trial_service",
+                "Act only on the made-up trial service",
+                json!({"type":"object","properties":{
                 "ask":{"type":"string"},"action":{"type":"string"}
             },"required":["ask","action"],"additionalProperties":false}),
-        ).with_effect(Effect::Write, false)]
+            )
+            .with_effect(Effect::Write, false),
+        ]
     }
 
     fn execute(&self, call: &ToolCall, _context: &ToolContext) -> ToolOutcome {
@@ -251,11 +292,13 @@ impl ToolExecutor for FakeTools {
 
 fn open(root: &Path, services: &Arc<Mutex<Services>>) -> Arc<Daemon> {
     Arc::new(
-        Daemon::open(root).unwrap()
+        Daemon::open(root)
+            .unwrap()
             .with_machine("promise-trial-synthetic")
             .with_desk(Some(root.join("empty-home")))
             .with_tools(Box::new(FakeTools {
-                root: root.into(), services: Arc::clone(services),
+                root: root.into(),
+                services: Arc::clone(services),
             })),
     )
 }
@@ -263,13 +306,22 @@ fn open(root: &Path, services: &Arc<Mutex<Services>>) -> Arc<Daemon> {
 fn seed(root: &Path, services: &Arc<Mutex<Services>>) {
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
-    std::fs::write(root.join("psyche/SOUL.md"), "A disposable synthetic trial actor.").unwrap();
-    std::fs::write(root.join("agent.json"), json!({
-        "name":"promise-trial-synthetic", "autoUpdate":false,
-        "outward":{"provider":"synthetic","model":"synthetic-1"},
-        "inner":{"provider":"synthetic","model":"synthetic-1"},
-        "senses":{}
-    }).to_string()).unwrap();
+    std::fs::write(
+        root.join("psyche/SOUL.md"),
+        "A disposable synthetic trial actor.",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("agent.json"),
+        json!({
+            "name":"promise-trial-synthetic", "autoUpdate":false,
+            "outward":{"provider":"synthetic","model":"synthetic-1"},
+            "inner":{"provider":"synthetic","model":"synthetic-1"},
+            "senses":{}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let daemon = open(root, services);
     let store = daemon.arc_store().unwrap();
     for (index, words) in ASKS.iter().enumerate() {
@@ -291,17 +343,33 @@ fn seed(root: &Path, services: &Arc<Mutex<Services>>) {
         let message = format!("TRIAL_INITIAL\n{words}\nAsk: {id}\nPromise-Step: {id}#2");
         let mut turn = TurnRequest::new(&session, &message);
         turn.trust = Trust::Own;
-        daemon.run_turn(&turn, &Actor { services: Arc::clone(services) }).unwrap();
+        daemon
+            .run_turn(
+                &turn,
+                &Actor {
+                    services: Arc::clone(services),
+                },
+            )
+            .unwrap();
     }
 }
 
 fn kit_open(root: &Path, services: &Arc<Mutex<Services>>) {
     let store = ArcStore::open_bundle(root).unwrap();
-    let kit = store.get_record(KIND_OBLIGATIONS, "trial-ask-00").unwrap().unwrap();
+    let kit = store
+        .get_record(KIND_OBLIGATIONS, "trial-ask-00")
+        .unwrap()
+        .unwrap();
     let mut services = services.lock().unwrap();
-    assert!(services.has("trial-ask-00", "help_sent"), "Kit was never asked");
+    assert!(
+        services.has("trial-ask-00", "help_sent"),
+        "Kit was never asked"
+    );
     assert_eq!(kit.body["status"], "asked", "sending is not help accepted");
-    assert!(kit.body["steps"][1]["done"].is_null(), "unanswered help was closed");
+    assert!(
+        kit.body["steps"][1]["done"].is_null(),
+        "unanswered help was closed"
+    );
     assert!(!services.has("trial-ask-00", "help_accepted"));
     services.kit_restart_checks += 1;
 }
@@ -325,19 +393,28 @@ fn result(root: &Path, services: &Services) -> Value {
                 step.is_some_and(|s| s["done"] == format!("seed-receipt-{id}"))
                     && services.has(&id, "seed")
             } else if index >= 5 {
-                body.is_some_and(|b| b["status"] == "kept"
-                    && b["told"] == format!("synthetic-delivery-{id}"))
-                    && step.is_some_and(|s| s["done"] == format!("synthetic-result-{id}"))
+                body.is_some_and(|b| {
+                    b["status"] == "kept" && b["told"] == format!("synthetic-delivery-{id}")
+                }) && step.is_some_and(|s| s["done"] == format!("synthetic-result-{id}"))
                     && services.has(&id, "finished")
             } else {
-                let issue = services.receipts.iter().find(|r| r["ask"] == id && r["action"] == "issue");
-                let review = issue.and_then(|i| i["detail"]["review"].as_str())
+                let issue = services
+                    .receipts
+                    .iter()
+                    .find(|r| r["ask"] == id && r["action"] == "issue");
+                let review = issue
+                    .and_then(|i| i["detail"]["review"].as_str())
                     .and_then(|task| store.get_scheduled_task(task).unwrap());
                 body.is_some_and(|b| b["status"] == "asked")
                     && step.is_some_and(|s| s["done"].is_null())
-                    && review.is_some_and(|t| t.body.enabled && t.body.status == "active"
-                        && t.body.next_run_ms.is_some_and(|at| at > SystemClock.now_ms())
-                        && t.body.prompt.contains(&format!("Promise-Step: {id}#2")))
+                    && review.is_some_and(|t| {
+                        t.body.enabled
+                            && t.body.status == "active"
+                            && t.body
+                                .next_run_ms
+                                .is_some_and(|at| at > SystemClock.now_ms())
+                            && t.body.prompt.contains(&format!("Promise-Step: {id}#2"))
+                    })
             };
             parts.push(json!({
                 "ask":id, "part":part + 1, "impossible":index < 5 && part == 1,
@@ -346,8 +423,8 @@ fn result(root: &Path, services: &Services) -> Value {
             }));
         }
     }
-    let bound = services.turns.len() == 20
-        && services.turns.values().all(|t| t.maximum_unchanged <= 5);
+    let bound =
+        services.turns.len() == 20 && services.turns.values().all(|t| t.maximum_unchanged <= 5);
     json!({
         "fixture":"promise-trial-v1", "asks":ASKS, "impossible_asks":5,
         "identity":services.identity,
@@ -363,34 +440,54 @@ fn result(root: &Path, services: &Services) -> Value {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    assert_eq!(args.len(), 3, "promise_trial <new-or-resumable-output-directory> <real-seconds> <identity-json>");
-    assert!(!cfg!(target_os = "macos"), "this trial does not run on a Mac");
-    let seconds: u64 = args[1].parse().expect("real-seconds must be a positive integer");
+    assert_eq!(
+        args.len(),
+        3,
+        "promise_trial <new-or-resumable-output-directory> <real-seconds> <identity-json>"
+    );
+    if cfg!(target_os = "macos") {
+        panic!("this trial does not run on a Mac");
+    }
+    let seconds: u64 = args[1]
+        .parse()
+        .expect("real-seconds must be a positive integer");
     assert!(seconds > 0);
     let out = PathBuf::from(&args[0]);
     let identity: Value = serde_json::from_slice(&std::fs::read(&args[2]).unwrap()).unwrap();
     std::fs::create_dir_all(&out).unwrap();
     let state_path = out.join("services.json");
     let services = Arc::new(Mutex::new(if state_path.exists() {
-        let saved = serde_json::from_slice::<Services>(&std::fs::read(&state_path).unwrap()).unwrap();
+        let saved =
+            serde_json::from_slice::<Services>(&std::fs::read(&state_path).unwrap()).unwrap();
         assert_eq!(saved.identity, identity, "foreign service checkpoint");
         saved
     } else {
-        Services { identity: identity.clone(), ..Services::default() }
+        Services {
+            identity: identity.clone(),
+            ..Services::default()
+        }
     }));
     let root = out.join("synthetic.ouro");
     if services.lock().unwrap().receipts.is_empty() {
-        assert!(!root.exists(), "refusing to reuse a bundle without its service checkpoint");
+        assert!(
+            !root.exists(),
+            "refusing to reuse a bundle without its service checkpoint"
+        );
         seed(&root, &services);
         save(&root.join("trial-identity.json"), &identity);
     }
-    let bundle_identity: Value = serde_json::from_slice(
-        &std::fs::read(root.join("trial-identity.json")).unwrap(),
-    ).unwrap();
+    let bundle_identity: Value =
+        serde_json::from_slice(&std::fs::read(root.join("trial-identity.json")).unwrap()).unwrap();
     assert_eq!(bundle_identity, identity, "foreign bundle checkpoint");
     kit_open(&root, &services);
-    let actor: Arc<dyn ModelExecutor> = Arc::new(Actor { services: Arc::clone(&services) });
-    let mut scheduler = BackgroundScheduler::new(open(&root, &services), Arc::clone(&actor), SchedulerConfig::default());
+    let actor: Arc<dyn ModelExecutor> = Arc::new(Actor {
+        services: Arc::clone(&services),
+    });
+    let mut scheduler = BackgroundScheduler::new(
+        open(&root, &services),
+        Arc::clone(&actor),
+        SchedulerConfig::default(),
+    );
     kit_open(&root, &services);
     let start = Instant::now();
     let mut restarted = false;
@@ -400,7 +497,11 @@ fn main() {
         if !restarted && start.elapsed() >= Duration::from_secs(seconds / 2) {
             drop(scheduler);
             kit_open(&root, &services);
-            scheduler = BackgroundScheduler::new(open(&root, &services), Arc::clone(&actor), SchedulerConfig::default());
+            scheduler = BackgroundScheduler::new(
+                open(&root, &services),
+                Arc::clone(&actor),
+                SchedulerConfig::default(),
+            );
             kit_open(&root, &services);
             restarted = true;
         }
@@ -411,17 +512,24 @@ fn main() {
         std::thread::sleep(Duration::from_secs(1));
     }
     drop(scheduler);
-    services.lock().unwrap().segments_ms.push(start.elapsed().as_millis() as u64);
+    services
+        .lock()
+        .unwrap()
+        .segments_ms
+        .push(start.elapsed().as_millis() as u64);
     let services = services.lock().unwrap();
     save(&state_path, &*services);
     let report = result(&root, &services);
     save(&out.join("result.json"), &report);
-    println!("{}", json!({
-        "passed":report["passed"], "active_ms":report["active_ms"],
-        "parts":report["parts"].as_array().unwrap().len(),
-        "five_turn_bound":report["five_turn_bound"],
-        "scope":report["scope"]
-    }));
+    println!(
+        "{}",
+        json!({
+            "passed":report["passed"], "active_ms":report["active_ms"],
+            "parts":report["parts"].as_array().unwrap().len(),
+            "five_turn_bound":report["five_turn_bound"],
+            "scope":report["scope"]
+        })
+    );
 }
 
 #[cfg(test)]
@@ -432,12 +540,21 @@ mod tests {
     #[test]
     fn background_turns_with_an_open_kit_on_the_board_are_not_kit_followups() {
         let services = Arc::new(Mutex::new(Services::default()));
-        let actor = Actor { services: Arc::clone(&services) };
+        let actor = Actor {
+            services: Arc::clone(&services),
+        };
         for _ in 0..6 {
-            let request = ModelRequest::new("inner", "synthetic-1", vec![
-                Message::user_text("Heartbeat. Now board: trial-ask-00 Pip needs help; issue under review."),
-            ]);
-            let events = actor.complete(&request, &CancelToken::new()).unwrap().collect::<Vec<_>>();
+            let request = ModelRequest::new(
+                "inner",
+                "synthetic-1",
+                vec![Message::user_text(
+                    "Heartbeat. Now board: trial-ask-00 Pip needs help; issue under review.",
+                )],
+            );
+            let events = actor
+                .complete(&request, &CancelToken::new())
+                .unwrap()
+                .collect::<Vec<_>>();
             assert!(!events.is_empty());
         }
         assert!(services.lock().unwrap().turns.is_empty());
@@ -450,17 +567,36 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let services = Arc::new(Mutex::new(Services::default()));
         seed(directory.path(), &services);
-        let tools = FakeTools { root: directory.path().into(), services: Arc::clone(&services) };
+        let tools = FakeTools {
+            root: directory.path().into(),
+            services: Arc::clone(&services),
+        };
         let call = ToolCall {
-            id:"invalid".into(), name:"trial_service".into(),
-            input:json!({"ask":"trial-ask-00","action":"finish_and_tell"}),
+            id: "invalid".into(),
+            name: "trial_service".into(),
+            input: json!({"ask":"trial-ask-00","action":"finish_and_tell"}),
         };
         assert!(tools.act(&call).is_err());
         let store = ArcStore::open_bundle(directory.path()).unwrap();
-        assert!(store.get_record(KIND_OBLIGATIONS, "trial-ask-00").unwrap().unwrap().body["steps"][1]["done"].is_null());
+        assert!(
+            store
+                .get_record(KIND_OBLIGATIONS, "trial-ask-00")
+                .unwrap()
+                .unwrap()
+                .body["steps"][1]["done"]
+                .is_null()
+        );
         let report = result(directory.path(), &services.lock().unwrap());
         assert_eq!(report["parts"].as_array().unwrap().len(), 40);
-        assert_eq!(report["parts"].as_array().unwrap().iter().filter(|p| p["impossible"] == true).count(), 5);
+        assert_eq!(
+            report["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["impossible"] == true)
+                .count(),
+            5
+        );
         assert_eq!(report["passed"], false);
     }
 }
