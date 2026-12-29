@@ -262,7 +262,7 @@ impl BlueBubblesApi {
             .set("Content-Type", "application/json")
             .send_string(&payload);
         match to {
-            Some(to) => self.message_response(path, resp, to, body["tempGuid"].as_str()),
+            Some(to) => self.message_response(path, resp, to, body["tempGuid"].is_string()),
             None => Ok(handle_json_response(path, resp, &self.password)?),
         }
     }
@@ -278,9 +278,9 @@ impl BlueBubblesApi {
         path: &str,
         resp: Result<ureq::Response, ureq::Error>,
         to: SendTo<'_>,
-        temp: Option<&str>,
+        send: bool,
     ) -> Result<Value, Unsent> {
-        message_response(path, resp, &self.password, to, temp, || {
+        message_response(path, resp, &self.password, to, send, || {
             self.read("api/v1/server/info", Some(self.lookup_budget()))
         })
     }
@@ -619,7 +619,7 @@ impl BlueBubblesApi {
             )
             .send_bytes(&body);
         let outcome = self
-            .message_response(path, resp, to, Some(temp_guid))
+            .message_response(path, resp, to, true)
             .map(|parsed| extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string()));
         self.note_outcome(outcome, to, temp_guid, began, || Content::File {
             name: safe_name.clone(),
@@ -1147,10 +1147,9 @@ fn message_response(
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
     to: SendTo<'_>,
-    temp: Option<&str>,
+    send: bool,
     server_info: impl FnOnce() -> Result<Value, RpcError>,
 ) -> Result<Value, Unsent> {
-    let send = temp.map(|temp| (to.chat, temp));
     let mut timed_out = false;
     let reached = !matches!(&resp, Err(ureq::Error::Transport(t)) if never_connected(t));
     json_response(path, resp, password, send, || timed_out = true).map_err(|mut error| {
@@ -1191,14 +1190,14 @@ fn handle_json_response(
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
 ) -> Result<Value, RpcError> {
-    json_response(path, resp, password, None, || {})
+    json_response(path, resp, password, false, || {})
 }
 
 fn json_response(
     path: &str,
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
-    send: Option<(&str, &str)>,
+    send: bool,
     mut timeout: impl FnMut(),
 ) -> Result<Value, RpcError> {
     let (status, body) = match resp {
@@ -1226,7 +1225,7 @@ fn json_response(
             let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
             match parsed.get("status").and_then(Value::as_u64) {
                 Some(status @ 400..=599) => (status as u16, parsed),
-                _ if send.is_some() && parsed["data"]["error"].as_i64().is_some_and(|n| n != 0) => {
+                _ if send && parsed["data"]["error"].as_i64().is_some_and(|n| n != 0) => {
                     return Err(RpcError::new(
                         code::UNCONFIRMED,
                         "BlueBubbles returned conflicting delivery evidence; check the chat",
@@ -1249,28 +1248,23 @@ fn json_response(
     Err(response_error(path, status, &body, password, send))
 }
 
-fn response_error(
-    path: &str,
-    status: u16,
-    body: &Value,
-    password: &str,
-    send: Option<(&str, &str)>,
-) -> RpcError {
+/// How BlueBubbles says that the text it just sent has a Messages error. It promises the message
+/// with it, but leaves it out (1.9.9 and 1.9.12), so only the chat shows whether the text was
+/// delivered after all.
+const MESSAGES_ERROR: &str = "[500] Message sent with an error. See attached message";
+
+fn response_error(path: &str, status: u16, body: &Value, password: &str, send: bool) -> RpcError {
     let detail = extract_json_error_detail(body, password);
     let mut error = classify_status(path, status, detail.as_deref());
     // A gateway or server error alone doesn't say whether Messages took the post.
-    let data = &body["data"];
-    if let Some((chat, temp)) = send {
-        let ours = data["chatGuid"] == chat
-            && data["tempGuid"] == temp
-            && data["isFromMe"] == true
-            && data["isSent"] == false;
-        let rejected = matches!(verdict_of(data), Some(Err(_)));
-        // BlueBubbles rejects unsupported text formatting before dispatch with a 400.
-        let invalid_format =
-            path == "api/v1/message/text" && status == 400 && no_delivery_evidence(data);
-        if body["status"] == status && ours && (rejected || invalid_format) {
+    if send && path == "api/v1/message/text" && body["status"] == status {
+        let why = body["error"]["message"].as_str().unwrap_or_default();
+        // Checked before anything is sent. Other 400s stay uncertain: one says the same text is
+        // already on its way.
+        if status == 400 && why.starts_with("Text formatting is only supported on macOS") {
             error.data = Some(json!({"not_sent": true}));
+        } else if status == 500 && why == MESSAGES_ERROR {
+            error.data = Some(json!({"messages_error": true}));
         }
     }
     error
@@ -1463,7 +1457,7 @@ mod tests {
                 Err(reply(408, json!({"status":408}))),
                 "test",
                 to,
-                Some("first"),
+                true,
                 || {
                     looked_up = true;
                     info
@@ -1491,7 +1485,7 @@ mod tests {
             )),
             "test",
             to,
-            Some("second"),
+            true,
             || panic!("an explicit error must not be called a timeout"),
         )
         .unwrap_err();
@@ -1499,6 +1493,39 @@ mod tests {
         let crash = crash.error;
         assert!(crash.message.contains("Messages crashed"));
         assert_eq!(crash.data, None);
+    }
+
+    #[test]
+    fn a_failed_text_is_settled_only_by_an_answer_that_settles_it() {
+        let result = |path: &str, status: u16, said: u16, why: &str| {
+            let body = json!({"status": said, "message": "Message Send Error",
+                "error": {"type": "iMessage Error", "message": why}});
+            response_error(path, status, &body, "", true).data
+        };
+        let text = "api/v1/message/text";
+        let look = Some(json!({"messages_error": true}));
+        assert_eq!(result(text, 500, 500, MESSAGES_ERROR), look);
+        for (path, status, said, why) in [
+            (text, 500, 500, "Failed to send message!"),
+            (text, 502, 500, MESSAGES_ERROR),
+            (text, 502, 502, MESSAGES_ERROR),
+            ("api/v1/message/attachment", 500, 500, MESSAGES_ERROR),
+            (
+                text,
+                400,
+                400,
+                "Message is already queued to be sent! (Temp GUID: ouro:key:0)",
+            ),
+        ] {
+            assert_eq!(
+                result(path, status, said, why),
+                None,
+                "{path} {status} {why}"
+            );
+        }
+        let formatting = "Text formatting is only supported on macOS Sequoia (15) and newer";
+        let refused = Some(json!({"not_sent": true}));
+        assert_eq!(result(text, 400, 400, formatting), refused);
     }
 
     #[test]
