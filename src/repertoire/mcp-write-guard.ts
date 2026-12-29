@@ -90,11 +90,6 @@ function ticksReplayAwait(ctx: ToolContext | undefined): boolean {
   return awaitReplayFriend(ctx) !== null
 }
 
-/** The replay identity whose turn this is, its own or that of a reminder filed for it, or null in a real turn. */
-export function rehearsalFriend(ctx: ToolContext | undefined): string | null {
-  return ownReplayFriend(ctx) ?? awaitReplayFriend(ctx)
-}
-
 export const isRehearsalTurn = (ctx: ToolContext | undefined): boolean => ownReplayFriend(ctx) !== null || ticksReplayAwait(ctx)
 
 export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean; args: Record<string, unknown>; ctx: ToolContext | undefined }): GuardedMcpArgs {
