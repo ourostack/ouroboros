@@ -40,7 +40,7 @@ export interface LocalSecretSlot {
 }
 
 export interface LocalSecretStore {
-  /** `haveCopy` says the caller has the secret elsewhere, so a locked macOS Keychain is an error at once, and nobody is asked to unlock it. */
+  /** `haveCopy` says the caller has the secret elsewhere, so a macOS Keychain that is locked, or can't say, is an error and nobody is asked to unlock it. */
   read(slot: LocalSecretSlot, options?: { haveCopy?: boolean }): string | null
   /** With `replace: false`, a macOS Keychain item that already exists is an error instead of being overwritten. */
   write(slot: LocalSecretSlot, secret: string, options?: { replace?: boolean; haveCopy?: boolean }): void
@@ -141,8 +141,9 @@ const SECURITY_ITEM_NOT_FOUND = 44
 const KEYCHAIN_WAIT_MS = 30_000
 // How long it gets when the caller has another copy, or it has just left this process waiting: a slugger-mini session 2026-12-29, for #4742; a guess, since an unlocked keychain answers in well under a second.
 const KEYCHAIN_SHORT_WAIT_MS = 5_000
-// Reads block the whole process, and the daemon retries a vault it can't open, so only the first unanswered wait is the long one.
-let keychainSilent = false
+// The daemon retries a vault it can't open, and each read blocks it, so once nobody answered, or somebody pressed Cancel, it isn't asked again until the keychain is open.
+let keychainRefused = false
+const CANCELED = 128
 
 // Asking this opens no dialog, and neither the `security` tool nor Node can ask it: every `security` command that says so asks for the password.
 const KEYCHAIN_STATUS_SCRIPT = `ObjC.import("Security")
@@ -150,18 +151,22 @@ const keychain = Ref(), status = Ref()
 const asked = $.SecKeychainCopyDefault(keychain) === 0 && $.SecKeychainGetStatus(keychain[0], status) === 0
 asked ? (status[0] & 1 ? "open" : "locked") : "unknown"`
 
-function keychainLocked(deps: LocalSecretDeps): boolean {
-  return run(deps, "osascript", ["-l", "JavaScript", "-e", KEYCHAIN_STATUS_SCRIPT], undefined, KEYCHAIN_SHORT_WAIT_MS).stdout === "locked"
+/** Null unless the keychain is locked, or doesn't say in time. */
+function keychainClosed(deps: LocalSecretDeps): Ran | null {
+  const asked = run(deps, "osascript", ["-l", "JavaScript", "-e", KEYCHAIN_STATUS_SCRIPT], undefined, KEYCHAIN_SHORT_WAIT_MS)
+  if (asked.timedOut) return asked
+  return asked.stdout === "locked" ? { status: null, stdout: "", detail: LOCKED, timedOut: false } : null
 }
 
 function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, input?: string): Ran {
-  // macOS leaves its password dialog up after the command that raised it is gone, so it is raised only for someone who may
-  // need it, and only once: not when there is a copy, nor again after a wait nobody answered.
-  if ((haveCopy || keychainSilent) && keychainLocked(deps)) return { status: null, stdout: "", detail: LOCKED, timedOut: false }
-  const ran = run(deps, "security", args, input, haveCopy || keychainSilent ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
+  // The password dialog belongs to macOS. On macOS 26 it stayed up after the command that raised it had ended, however it
+  // ended, and nothing without root could close it. So it is raised only when nothing else has the secret, and once.
+  const closed = haveCopy || keychainRefused ? keychainClosed(deps) : null
+  if (closed) return closed
+  const ran = run(deps, "security", args, input, haveCopy || keychainRefused ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
   // Only success shows it is open: a locked keychain still says that an item isn't there.
-  if (ran.timedOut) keychainSilent = true
-  else if (ran.status === 0) keychainSilent = false
+  if (ran.timedOut || ran.status === CANCELED) keychainRefused = true
+  else if (ran.status === 0) keychainRefused = false
   return ran
 }
 

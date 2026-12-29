@@ -95,8 +95,10 @@ describe("a2aKeySlot", () => {
     const slot = a2aKeySlot("default", { platform: "darwin", spawnSync: spawnSync as LocalSecretDeps["spawnSync"] })
     expect(() => slot.read()).toThrow("the keychain did not respond; it may be locked")
     expect(spawnSync).toHaveBeenCalledWith("security", ["find-generic-password", "-s", "bot.ouro.a2a", "-a", "default", "-w"], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
+    // With a copy, a keychain that can't even say whether it is locked isn't read, since that could open the dialog.
+    spawnSync.mockClear()
     expect(() => slot.read({ haveCopy: true })).toThrow("the keychain did not respond; it may be locked")
-    expect(spawnSync).toHaveBeenLastCalledWith("security", expect.any(Array), { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" })
+    expect(spawnSync.mock.calls).toEqual([["osascript", expect.any(Array), { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" }]])
   })
 
   it("bounds a macOS save, and waits long only once until the keychain answers again", () => {
@@ -104,7 +106,8 @@ describe("a2aKeySlot", () => {
     let missing = false
     const waits: unknown[] = []
     const spawnSync = ((_command: string, args: string[], options: { timeout?: number }) => {
-      if (args[0] !== "-l") waits.push([args[0], options.timeout])
+      if (args[0] === "-l") return { status: 0, stdout: "unknown", stderr: "" }
+      waits.push([args[0], options.timeout])
       if (missing) return { status: 44, stdout: "", stderr: "" }
       if (args[0] === "default-keychain" || answers) return { status: 0, stdout: "", stderr: "" }
       return { status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }
@@ -135,12 +138,15 @@ describe("a2aKeySlot", () => {
     ])
   })
 
-  it("doesn't ask anyone to unlock a keychain when there is a copy, and asks only once when there is none", () => {
+  it.each([
+    ["nobody answers", { status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }, "did not respond"],
+    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "User canceled the operation"],
+  ] as [string, Ran, string][])("doesn't ask anyone to unlock a keychain when there is a copy, and asks only once when there is none and %s", (_how, unanswered, says) => {
     let locked = true
     const { calls, spawnSync } = tool((args) => {
       if (args[0] === "-l") return { status: 0, stdout: locked ? "locked\n" : "open\n" }
       if (args[0] === "default-keychain" || !locked) return { status: 0, stdout: args[0] === "find-generic-password" ? SEED : "" }
-      return { status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }
+      return unanswered
     })
     const ran = (work: () => unknown) => {
       calls.length = 0
@@ -153,7 +159,7 @@ describe("a2aKeySlot", () => {
     expect(ran(() => slot.read({ haveCopy: true }))).toEqual(refused)
     expect(ran(() => slot.add(SEED, { haveCopy: true }))).toEqual(refused)
     // Nothing else has the key, so somebody gets the chance to unlock it, once.
-    expect(ran(() => slot.read())).toMatchObject({ asked: true, said: { message: expect.stringContaining("did not respond") as string } })
+    expect(ran(() => slot.read())).toMatchObject({ asked: true, said: { message: expect.stringContaining(says) as string } })
     expect(ran(() => slot.read())).toEqual(refused)
     expect(ran(() => slot.add(SEED))).toEqual(refused)
     locked = false
