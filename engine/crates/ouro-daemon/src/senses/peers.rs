@@ -300,7 +300,7 @@ pub fn tell_red(
     seen: &mut Doctor,
     lines: &[Value],
     now_ms: u64,
-    send: &dyn Fn(&[String], Option<&str>) -> Result<(), String>,
+    send: &(impl Fn(&[String], Option<&str>) -> Result<(), String> + ?Sized),
 ) -> std::io::Result<()> {
     let gaps: Vec<&Value> = lines
         .iter()

@@ -896,7 +896,7 @@ fn doctor_says_when_this_machine_hears_no_events_and_what_it_missed() {
 }
 
 #[test]
-fn a_missed_events_gap_is_told_once_per_day_and_the_next_gap_is_news() {
+fn a_missed_events_gap_is_told_once_across_a_day_and_the_next_gap_is_news() {
     use ouro_daemon::senses::events::doctor;
     use ouro_daemon::senses::peers::{CHECK_EVERY, Peer, check};
     use std::cell::RefCell;
@@ -922,6 +922,7 @@ fn a_missed_events_gap_is_told_once_per_day_and_the_next_gap_is_news() {
             200,
             json!({"events": [github_event(40, "d40")], "cursor": 40}),
         ),
+        (200, json!({"events": [], "cursor": 40})),
         (
             200,
             json!({"events": [github_event(60, "d60")], "cursor": 60}),
@@ -1002,8 +1003,8 @@ fn a_missed_events_gap_is_told_once_per_day_and_the_next_gap_is_news() {
         // Every ordinary peer read for the whole first day, not only reminder boundaries.
         for minute in 0..24 * 60 {
             w.clock.advance(CHECK_EVERY.as_millis() as u64);
-            if minute == 1 || minute == 2 {
-                // Catch-up completed, then another loss, all within ten minutes.
+            if (1..=3).contains(&minute) {
+                // Finish catch-up, lose more events, and finish again within ten minutes.
                 pull(&w.daemon, &relay, 0).unwrap();
             }
             look(&observer);
