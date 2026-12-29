@@ -51,6 +51,35 @@ impl UsageLedger {
         }
     }
 
+    fn record_discarded_model_usage(&self, event: &TelemetryEvent) -> ouro_arc::Result<()> {
+        let model = event
+            .attrs
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let base = format!(
+            "model-use:{}:{}",
+            day_from_ms(event.ts_ms),
+            counter_word(model)
+        );
+        for metric in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ] {
+            if let Some(by) = event.attrs.get(metric).and_then(Value::as_u64) {
+                self.store
+                    .incr_counter(&format!("{base}:discarded_{metric}"), by)?;
+            }
+        }
+        if event.attrs.get("usage_complete").and_then(Value::as_bool) != Some(true) {
+            self.store
+                .incr_counter(&format!("{base}:incomplete_discarded_usage"), 1)?;
+        }
+        Ok(())
+    }
+
     pub fn record(&self, ts_ms: u64, surface: &Surface, session: &str, ok: bool) {
         self.record_sized(ts_ms, surface, session, ok, None);
     }
@@ -389,6 +418,16 @@ impl TelemetrySink for LedgerSink {
         let Some(ledger) = self.ledger.get() else {
             return;
         };
+        if event.name == "silent_chat_discarded_usage"
+            && let Err(error) = ledger.record_discarded_model_usage(&event)
+        {
+            self.write_error.call_once(|| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "could not record discarded model usage: {error}"
+                );
+            });
+        }
         if let Some((surface, session, ok)) = surface_use(&event) {
             let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
             ledger.record_sized(event.ts_ms, &surface, &session, ok, bytes);

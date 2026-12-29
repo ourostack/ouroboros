@@ -29,6 +29,9 @@ mod signed_in;
 pub mod synthetic;
 mod waiting;
 
+#[cfg(test)]
+mod chat_attempt_tests;
+
 use hands::{chat_history, outbound_record};
 use heart::hand_off::InTurn;
 use heart::monitors::OwnJobs;
@@ -2235,6 +2238,7 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.max_tokens = request.max_tokens;
                 sent.thinking = request.thinking.clone();
                 sent.effort = request.effort;
+                sent.silent_chat = request.silent_chat.clone();
                 self.inner.complete(&sent, cancel)?
             }
         };
@@ -6151,6 +6155,10 @@ impl Daemon {
     /// the whole cached prefix of the turns before it.
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
+        cfg.hedge_silent_model = matches!(
+            turn_sense(req),
+            "imessage" | "teams" | "telegram" | "mail" | "a2a"
+        );
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         if req.reply_to.is_some() {
             cfg.waiting = waiting(req, self.asked_at(req));

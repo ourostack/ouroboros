@@ -10,6 +10,59 @@ const DAY: u64 = 86_400_000;
 // 2026-12-20T00:00:00Z
 const T0: u64 = 1_797_724_800_000;
 
+#[test]
+fn discarded_model_usage_is_durable_even_after_the_winning_turn_ends() {
+    let (dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    sink.emit(TelemetryEvent::new("engine", "turn_end", Level::Info, T0));
+    for complete in [true, false] {
+        sink.emit(
+            TelemetryEvent::new(
+                "providers",
+                "silent_chat_discarded_usage",
+                Level::Warn,
+                T0 + 1,
+            )
+            .attr("model", "synthetic")
+            .attr("session_id", "private session")
+            .attr("attempt", 1)
+            .attr("input_tokens", 11u64)
+            .attr("output_tokens", 7u64)
+            .attr("cache_read_tokens", 3u64)
+            .attr("cache_write_tokens", 2u64)
+            .attr("usage_complete", complete)
+            .attr("text", "private words"),
+        );
+    }
+    drop(sink);
+    drop(store);
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    let counters = reopened.counters_with_prefix("model-use:").unwrap();
+    let count = |metric: &str| {
+        counters
+            .iter()
+            .find(|(key, _)| key.ends_with(metric))
+            .unwrap()
+            .1
+    };
+    assert_eq!(count(":discarded_input_tokens"), 22);
+    assert_eq!(count(":discarded_output_tokens"), 14);
+    assert_eq!(count(":discarded_cache_read_tokens"), 6);
+    assert_eq!(count(":discarded_cache_write_tokens"), 4);
+    assert_eq!(count(":incomplete_discarded_usage"), 1);
+    let events = reopened
+        .query_table_readonly(
+            "daemon_events",
+            &TableLookupFilter::default(),
+            QueryOptions::default(),
+        )
+        .unwrap();
+    let saved = serde_json::to_string(&events).unwrap();
+    assert!(saved.contains("discarded_usage"));
+    assert!(!saved.contains("private"));
+}
+
 fn store() -> (tempfile::TempDir, Arc<ArcStore>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".gitignore"), "state/\n").unwrap();
