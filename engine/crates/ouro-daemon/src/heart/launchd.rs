@@ -51,7 +51,7 @@ pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
 }
 
 /// A native v2 executable name, including the versioned copies kept by older installs.
-fn native_program(program: &Path) -> Option<&str> {
+pub fn native_program(program: &Path) -> Option<&str> {
     let name = program
         .file_name()?
         .to_str()?
@@ -60,10 +60,9 @@ fn native_program(program: &Path) -> Option<&str> {
     (name == "ouro"
         || name == "ouro-v2"
         || name.strip_prefix("ouro-v2-").is_some_and(|version| {
-            version.starts_with(|c: char| c.is_ascii_digit())
-                && version
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+            version
+                .parse::<semver::Version>()
+                .is_ok_and(|version| version.pre.is_empty() && version.build.is_empty())
         }))
     .then_some(name)
 }
@@ -762,6 +761,14 @@ mod identity_tests {
             vec!["ouro-other", "up", "--foreground", "--bundle", &root],
             vec!["ouro-v20", "up", "--foreground", "--bundle", &root],
             vec!["ouro-v2-helper", "up", "--foreground", "--bundle", &root],
+            vec![
+                "ouro-v2-2.0.37-helper",
+                "up",
+                "--foreground",
+                "--bundle",
+                &root,
+            ],
+            vec!["ouro-v2-2.0.37.1", "up", "--foreground", "--bundle", &root],
             vec!["ouro", "status", "--foreground", "--bundle", &root],
             vec!["ouro", "up", "--foreground", "--bundle"],
             vec!["ouro", "up", "--foreground", "--bundle", "--check"],
