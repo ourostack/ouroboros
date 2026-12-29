@@ -338,7 +338,9 @@ impl WeakTurn {
     }
 
     pub fn matches(&self, token: &CancelToken) -> bool {
-        std::ptr::eq(self.0.as_ptr(), token.0.root())
+        self.0
+            .upgrade()
+            .is_some_and(|turn| std::ptr::eq(Arc::as_ptr(&turn), token.0.root()))
     }
 }
 

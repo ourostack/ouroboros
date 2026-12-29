@@ -235,6 +235,7 @@ mod tests {
         let steering = Steering::new(Default::default(), Default::default());
         let older = CancelToken::new();
         let worker = older.child();
+        let identity = older.weak_turn();
         steering.note_ran("chat", &older, vec!["read_file".into()]);
         let late_send = || receipts::with("Report.", &steering.ran("chat", &worker).unwrap());
         drop(older);
@@ -247,6 +248,9 @@ mod tests {
         assert_eq!(steering.ran("chat", &newer).unwrap(), ["shell"]);
         assert!(steering.ran("another chat", &newer).is_none());
         drop(worker);
+        assert!(!identity.is_alive());
+        assert!(!identity.matches(&newer));
+        assert!(steering.ran("chat", &CancelToken::new()).is_none());
         steering.note_ran("chat", &newer, Vec::new());
         assert_eq!(steering.ran.lock().unwrap()["chat"].len(), 1);
     }
