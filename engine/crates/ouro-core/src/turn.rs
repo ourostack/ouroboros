@@ -5896,11 +5896,14 @@ fn picture_id(handle: &str) -> String {
     format!("{:x}", Sha256::digest(handle))
 }
 
-/// Fewest omissions first. An unrelated 400 mustn't cost a retry for every
-/// combination of pictures in a long chat.
+/// Fewest omissions first, for a request with few pictures. With more than the retries can
+/// cover one by one, [`retry_invalid_request`] halves them instead.
 fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
     // 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
     const MAX_PICTURE_RETRIES: usize = 8;
+    if pictures.len() > MAX_PICTURE_RETRIES {
+        return Vec::new();
+    }
     let mut sets = vec![Vec::new()];
     let mut next = 0;
     while next < sets.len() && sets.len() <= MAX_PICTURE_RETRIES {
@@ -5952,7 +5955,7 @@ fn retry_invalid_request(
         refused.extend(pictures);
         return Ok(stream);
     }
-    let mut repaired = request.without_thinking();
+    let repaired = request.without_thinking();
     if repaired != *request {
         match send(&repaired) {
             Err(TurnError::Model(ModelError::InvalidRequest(_))) => {}
@@ -5972,10 +5975,48 @@ fn retry_invalid_request(
             Err(e) => return Err(e),
         }
     }
-    // The search ran out of attempts. Keep the text-only escape hatch for this
-    // request without blacklisting pictures that may work on the next one.
-    repaired.omit_pictures(|_| true);
-    send(&repaired)
+    // Pictures are at fault only if the words alone go through. Then add them back in halves,
+    // newest first. An accepted reply is dropped before the next try, so no two are open at once.
+    // 20: this change, 2026-12-29, finds any two bad pictures among 30, or one among 200; guess.
+    const MAX_HALVING_TRIES: usize = 20;
+    let keeping = |kept: &[&str]| {
+        let mut candidate = repaired.clone();
+        candidate.omit_pictures(|h| ids.get(h).is_none_or(|id| !kept.contains(&id.as_str())));
+        candidate
+    };
+    let all: Vec<&str> = pictures.iter().map(String::as_str).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut accepted = Some(send(&keeping(&kept))?);
+    let (newer, older) = all.split_at(all.len() / 2);
+    let mut groups = vec![older, newer];
+    for _ in 0..MAX_HALVING_TRIES {
+        let Some(group) = groups.pop() else { break };
+        drop(accepted.take());
+        match send(&keeping(&[&kept[..], group].concat())) {
+            Ok(stream) => {
+                kept.extend(group);
+                accepted = Some(stream);
+            }
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) => {
+                if group.len() > 1 {
+                    let (newer, older) = group.split_at(group.len() / 2);
+                    groups.extend([older, newer]);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let stream = match accepted {
+        Some(stream) => stream,
+        None => send(&keeping(&kept))?,
+    };
+    // Any it had no tries left for stay out too, so the next step doesn't search again.
+    refused.extend(
+        all.into_iter()
+            .filter(|id| !kept.contains(id))
+            .map(str::to_owned),
+    );
+    Ok(stream)
 }
 
 fn drive(

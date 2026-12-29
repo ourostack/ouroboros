@@ -12519,6 +12519,82 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
 }
 
 #[test]
+fn refused_pictures_are_found_among_many_and_every_good_one_stays() {
+    struct Refuse {
+        bad: Vec<String>,
+        seen: Mutex<Vec<Vec<String>>>,
+    }
+    impl ModelExecutor for Refuse {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let images: Vec<String> = (req.messages.iter())
+                .flat_map(Message::media_handles)
+                .map(str::to_owned)
+                .collect();
+            self.seen.lock().unwrap().push(images.clone());
+            if images.iter().any(|h| self.bad.contains(h)) {
+                return Err(ModelError::InvalidRequest("HTTP 400: bad image".into()));
+            }
+            let looked = req.messages.iter().any(|m| !m.tool_uses().is_empty());
+            let events = if looked {
+                say("done")
+            } else {
+                call("next", "view_image", json!({"path":"later.png"}))
+            };
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+    struct Next;
+    impl ToolExecutor for Next {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("view_image", "view", json!({}))]
+        }
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            ToolOutcome::ok_with_media(
+                "later",
+                vec![ContentBlock::media("later", "image/png", None)],
+            )
+        }
+    }
+    // Picture 0 is the oldest, so the search reaches it last.
+    for (count, bad) in [(12, vec![0]), (4, vec![0, 2]), (30, vec![3, 17])] {
+        let rig = Rig::new(vec![]);
+        let model = Refuse {
+            bad: bad.iter().map(|i| format!("p{i}")).collect(),
+            seen: Mutex::default(),
+        };
+        let deps = TurnDeps {
+            model: &model,
+            tools: &Next,
+            ..rig.deps()
+        };
+        let mut history: Vec<Message> = (0..count)
+            .flat_map(|i| {
+                [
+                    Message::user(vec![ContentBlock::media(
+                        format!("p{i}"),
+                        "image/png",
+                        None,
+                    )]),
+                    Message::assistant(vec![ContentBlock::text("seen")]),
+                ]
+            })
+            .collect();
+        let out = run_turn(&deps, &cfg(), &mut history, Message::user_text("look")).unwrap();
+        assert!(matches!(out, TurnOutcome::Completed { .. }));
+
+        let seen = model.seen.lock().unwrap();
+        let mut good: Vec<String> = (0..count)
+            .filter(|i| !bad.contains(i))
+            .map(|i| format!("p{i}"))
+            .collect();
+        good.push("later".into());
+        assert_eq!(seen.last().unwrap(), &good, "{count} pictures, bad {bad:?}");
+        let opened = seen.iter().filter(|r| r.iter().any(|h| h == "later"));
+        assert_eq!(opened.count(), 1, "the next step searched again");
+    }
+}
+
+#[test]
 fn two_refused_pictures_stay_out_across_approval() {
     let rig = Rig::new(vec![
         call("pay", "send_money", json!({"amount": 5})),
