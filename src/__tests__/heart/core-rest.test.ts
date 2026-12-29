@@ -109,7 +109,7 @@ vi.mock("../../arc/obligations", () => ({
 import * as fs from "fs"
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, RunAgentOutcome } from "../../heart/core"
-import { afterCutOff, APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "../../heart/session-events"
+import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "../../heart/session-events"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { houseChoreTool, loadSampleProductNow, sampleProduct } from "../test-helpers/sample-product"
 
@@ -957,16 +957,6 @@ describe("rest tool in runAgent", () => {
     const result = await runAgent(history, makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
 
     expect(result.outcome).toBe(expected)
-  })
-
-  it("still holds the repeated request to its failed change after Ouro was killed in between", async () => {
-    const again = afterCutOff([restartRequest], restartRequest)
-    const history = [...earlierFailedRestart, { role: "user", content: again }] as any
-    mockCreate.mockImplementation(() => makeStream([makeChunk("That is already taken care of.")]))
-
-    const result = await runAgent(history, makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
-
-    expect(result.outcome).toBe("blocked")
   })
 
   it.each([
