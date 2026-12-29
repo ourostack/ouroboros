@@ -889,6 +889,35 @@ pub fn deed<'a>(tool: &str, input: &'a Value) -> Cow<'a, Value> {
     }
 }
 
+/// The argument that says most about a tool call: its path, command, query or URL, else its first
+/// text, else all of them as JSON.
+pub fn telling_arg(input: &Value) -> String {
+    const TELLING: [&str; 11] = [
+        "path",
+        "file_path",
+        "file",
+        "command",
+        "cmd",
+        "query",
+        "pattern",
+        "url",
+        "name",
+        "id",
+        "message",
+    ];
+    match input {
+        Value::Null => String::new(),
+        Value::Object(map) if map.is_empty() => String::new(),
+        Value::Object(map) => TELLING
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str))
+            .or_else(|| map.values().find_map(Value::as_str))
+            .map_or_else(|| input.to_string(), str::to_string),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 impl ToolDescriptor {
     pub fn new(name: impl Into<String>, description: impl Into<String>, schema: Value) -> Self {
         Self {
