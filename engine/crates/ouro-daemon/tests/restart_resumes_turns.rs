@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3283,4 +3283,180 @@ fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
         "{}",
         asked[3]
     );
+}
+
+/// A provider that can't be reached until `up`. Keeps what each request it answered ended with.
+#[derive(Default)]
+struct Outage {
+    up: AtomicBool,
+    answered: Mutex<Vec<String>>,
+}
+
+impl ModelExecutor for Outage {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(ModelError::Unreachable("connection refused".into()));
+        }
+        let asked = format!("{:?}", req.messages.last().unwrap().content);
+        self.answered.lock().unwrap().push(asked);
+        let events = [
+            ModelEvent::TextDelta(REPLY.into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// How long after a failure its sender has to send the message again.
+const TRY_AGAIN_MS: u64 = 300_000;
+
+struct OutageWorld {
+    clock: Arc<ManualClock>,
+    model: Arc<Outage>,
+    daemon: Arc<Daemon>,
+    store: ArcStore,
+}
+
+impl OutageWorld {
+    fn on(root: &Path, clock: Arc<ManualClock>, model: Arc<Outage>) -> Self {
+        let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        Self {
+            clock,
+            model,
+            daemon,
+            store,
+        }
+    }
+
+    fn new(root: &Path) -> Self {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        Self::on(root, clock, Arc::default())
+    }
+
+    fn server(&self) -> ControlServer {
+        let config = ControlConfig::default();
+        ControlServer::start(self.daemon.clone(), self.model.clone(), None, config).unwrap()
+    }
+
+    /// Lets the wake come due and runs it, unless the server's own scheduler got to it first.
+    fn wait_and_tick(&self) {
+        self.clock.advance(TRY_AGAIN_MS);
+        let config = SchedulerConfig::default();
+        BackgroundScheduler::new(self.daemon.clone(), self.model.clone(), config).tick();
+        let give_up = Instant::now() + PATIENCE;
+        while self.wakes().iter().any(|t| {
+            t.status == "running"
+                || t.status == "active" && t.next_run_ms <= Some(self.clock.now_ms())
+        }) {
+            assert!(Instant::now() < give_up, "{:?}", self.wakes());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wakes(&self) -> Vec<ScheduledTask> {
+        let mut tasks = self.store.list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.title == "Messages that failed");
+        tasks
+    }
+
+    fn answered(&self) -> Vec<String> {
+        self.model.answered.lock().unwrap().clone()
+    }
+
+    fn status(&self, key: &str) -> TurnStatus {
+        self.store.turn_attempt(key).unwrap().unwrap().status
+    }
+}
+
+fn say(server: &ControlServer, session: &str, key: &str, text: &str) -> Result<Value, String> {
+    let body = json!({"message": text, "inbound_key": key, "transport": "mcp"});
+    server.client().post_message(session, &body)
+}
+
+#[test]
+fn a_senders_next_message_brings_along_those_that_failed_and_nobody_is_woken_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    for (key, text) in [
+        ("disk-1", "The disk is 91% full."),
+        ("permit", "Please renew the parking permit."),
+        ("disk-2", "The disk is 91% full."),
+    ] {
+        assert!(say(&server, "disk-watch", key, text).is_err());
+    }
+    assert!(say(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    assert_eq!(world.wakes().len(), 1, "one wake for all of them");
+
+    world.model.up.store(true, Ordering::SeqCst);
+    say(&server, "disk-watch", "disk-3", "The disk is 95% full.").unwrap();
+    let answered = world.answered();
+    assert_eq!(answered.len(), 1);
+    // The permit is another matter, so the agent has to see it as well.
+    assert!(answered[0].contains("Please renew the parking permit."));
+    assert!(answered[0].contains("connection refused"), "{answered:?}");
+    assert_eq!(answered[0].matches("The disk is 91% full.").count(), 1);
+    assert!(!answered[0].contains("Friday"), "{answered:?}");
+    for key in ["disk-1", "permit", "disk-2"] {
+        assert_eq!(world.status(key), TurnStatus::Abandoned, "{key}");
+    }
+    say(&server, "disk-watch", "disk-4", "The disk is fine again.").unwrap();
+    assert!(!world.answered()[1].contains("parking permit"), "told once");
+    say(&server, "guests", "guests-2", "Five people come on Friday.").unwrap();
+
+    world.wait_and_tick();
+    assert_eq!(world.answered().len(), 3, "{:?}", world.answered());
+    assert_eq!(world.wakes()[0].status, "completed");
+}
+
+#[test]
+fn a_failed_message_nobody_sent_again_wakes_the_agent_once_the_model_is_back() {
+    for restarts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let mut world = OutageWorld::new(&root);
+        let server = world.server();
+        assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+        drop(server);
+        // An earlier process left this one, so a restart would tell of it.
+        cut_off(&world.store, "desk", "older", 1, false);
+        world.store.fail_turn("older", "no route", 3).unwrap();
+        if restarts {
+            world = OutageWorld::on(&root, world.clock, world.model);
+            assert!(world.daemon.interrupted_turns().unwrap().is_empty());
+            assert!(told(&world.store).is_empty(), "the wake it has tells it");
+        }
+        world.wait_and_tick();
+        assert_eq!(world.status("permit"), TurnStatus::Pending);
+        assert!(world.answered().is_empty());
+
+        world.model.up.store(true, Ordering::SeqCst);
+        world.wait_and_tick();
+        let answered = world.answered();
+        assert_eq!(answered.len(), 1, "restarts: {restarts}");
+        assert!(answered[0].contains("`permit`: provider unavailable"));
+        assert!(answered[0].contains("`older`: no route"), "{answered:?}");
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+
+        let next = OutageWorld::on(&root, world.clock, world.model);
+        assert!(next.daemon.interrupted_turns().unwrap().is_empty());
+        next.wait_and_tick();
+        assert!(told(&next.store).is_empty());
+        assert_eq!(next.answered().len(), 1, "restarts: {restarts}");
+    }
+}
+
+/// Doctor says it again itself while it still holds.
+#[test]
+fn what_doctor_could_not_tell_wakes_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let doctor = "mcp:local:doctor";
+    assert!(say(&server, doctor, "doctor-1", "The vault is locked.").is_err());
+    assert!(world.wakes().is_empty());
+    world.model.up.store(true, Ordering::SeqCst);
+    say(&server, doctor, "doctor-2", "The mail sense is down.").unwrap();
+    assert!(world.answered()[0].contains("The vault is locked."));
 }

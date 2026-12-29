@@ -1,8 +1,54 @@
 //! Messages a restart kept waiting. Those that came one after another from the same sender are
 //! read together in one turn, oldest first and each with its age, instead of one stale turn each.
+//!
+//! And messages whose turn failed while their sender still listened. The sender's next message
+//! brings them along, and the agent judges what of them still matters. When none comes, the agent
+//! is woken for them once, as soon as a model answers again.
 
-use crate::{Daemon, Result, TrustSource, TurnRequest, local_time, resume};
+use crate::heart::scheduler::is_occurrence;
+use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
+use crate::{
+    Daemon, DaemonError, Result, TrustSource, TurnRequest, local_time,
+    neutralize_turn_context_tags, resume,
+};
+use ouro_arc::{ArcStore, ReplayTurn, TurnStatus, UNANSWERED_WAKE};
+use ouro_core::exec::Trust;
+use ouro_core::turn::TurnError;
+use ouro_core::{ModelError, OsRng, random_hex};
 use serde_json::Value;
+use std::cell::RefCell;
+
+/// The conversation `ouro-v2 doctor` tells the agent its news in.
+pub(crate) const DOCTOR: &str = "mcp:local:doctor";
+
+/// How long the sender of a failed message has to send it again before the agent is woken for it.
+/// Slugger's session on ouroboros#4893, 2026-12-29: as long as a failed scheduled run waits
+/// before its last try. A guess: nobody has measured how soon senders try again.
+const TRY_AGAIN_MS: u64 = 300_000;
+
+/// How long until failed messages are looked at again whose sender is in a turn that shows them.
+/// Slugger's session on ouroboros#4893, 2026-12-29: a guess; a look costs a query and no model.
+const LOOK_AGAIN_MS: u64 = 60_000;
+
+/// Whether whoever could be told that a turn failed with `why` knows: they ran the command, or
+/// stopped the turn, or it stood still and the agent was told then.
+fn known(turn: &Value, why: &str) -> bool {
+    turn["command"] == true || why == STOPPED_ON_REQUEST || why.starts_with(STOOD_STILL)
+}
+
+/// [`known`], or its sender sends it again by itself, as `doctor` does while it still holds.
+pub(crate) fn sender_sees_to_it(turn: &Value, why: &str) -> bool {
+    known(turn, why) || turn["session"] == DOCTOR
+}
+
+/// How a failed message's line starts in the list the agent is woken with.
+pub(crate) fn listed(key: &str) -> String {
+    format!("- `{key}`: ")
+}
+
+fn request(turn: &ReplayTurn) -> Option<TurnRequest> {
+    serde_json::from_value(turn.payload.clone()).ok()
+}
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub(crate) struct Attribution {
@@ -95,5 +141,228 @@ impl Daemon {
             message: together(&waited, self.clock.now_ms()),
             ..req
         }))
+    }
+}
+
+impl Daemon {
+    /// The unfinished turns that `keep` accepts, oldest first. Changes none of them.
+    fn unfinished(arc: &ArcStore, keep: impl Fn(&ReplayTurn) -> bool) -> Result<Vec<ReplayTurn>> {
+        let found = RefCell::new(Vec::new());
+        arc.recover_incomplete_where(u32::MAX, |turn| {
+            if keep(turn) {
+                found.borrow_mut().push(turn.clone());
+            }
+            false
+        })?;
+        Ok(found.into_inner())
+    }
+
+    /// The messages whose turn failed and that nobody has seen to since.
+    fn unanswered(arc: &ArcStore) -> Result<Vec<ReplayTurn>> {
+        let elsewhere = arc.elsewhere();
+        Self::unfinished(arc, |turn| {
+            turn.payload["sense_id"].is_null()
+                && !is_occurrence(&turn.inbound_key)
+                && !elsewhere(turn.machine_id.as_deref())
+                && turn
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|why| !sender_sees_to_it(&turn.payload, why))
+        })
+    }
+
+    /// What turn `key` of `req` is shown of its sender's earlier messages whose turns failed, and
+    /// their keys. The agent never saw those, and only it can tell whether this one replaces them.
+    pub(crate) fn failed_before(
+        &self,
+        arc: &ArcStore,
+        req: &TurnRequest,
+        key: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let Some(by) = asked_by(req) else {
+            return Ok(None);
+        };
+        let failed = Self::unfinished(arc, |turn| {
+            turn.payload["session"] == req.session.as_str()
+                && turn.payload["sense_id"].is_null()
+                && turn.inbound_key != key
+                && !is_occurrence(&turn.inbound_key)
+                && turn
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|why| !known(&turn.payload, why))
+                && request(turn)
+                    .and_then(|earlier| asked_by(&earlier))
+                    .as_ref()
+                    == Some(&by)
+        })?;
+        if failed.is_empty() {
+            return Ok(None);
+        }
+        // One that was sent several times is shown once, as it last failed.
+        let mut shown: Vec<(&str, &ReplayTurn)> = Vec::new();
+        for turn in &failed {
+            let said = turn.payload["message"].as_str().unwrap_or_default();
+            shown.retain(|(other, _)| *other != said);
+            shown.push((said, turn));
+        }
+        let mut text = String::from(
+            "[harness: earlier messages from this sender that you haven't answered, oldest first. \
+             Their turns failed, and they won't come again. A turn may have acted before it \
+             failed, so check before you repeat anything. The sender's new message may replace \
+             them. Deal with any that still asks for something else.]",
+        );
+        let now_ms = self.clock().now_ms();
+        for (said, turn) in shown {
+            let ago = turn.last_started_ms.map_or(String::new(), |at| {
+                format!(", {}", local_time::ago(now_ms.saturating_sub(at)))
+            });
+            let why = turn.last_error.as_deref().unwrap_or_default();
+            let said = if said == req.message {
+                "It said the same as the new message."
+            } else {
+                said
+            };
+            let line = self
+                .redactor()
+                .redact(&format!("\n[Failed{ago}: {why}]\n{said}"));
+            text.push_str(&neutralize_turn_context_tags(&line));
+        }
+        let keys = failed.into_iter().map(|turn| turn.inbound_key).collect();
+        Ok(Some((text, keys)))
+    }
+
+    /// Settles the failed messages `seen` accepts, because the agent has now seen them. One that
+    /// was sent again under its own key meanwhile is running, and is left alone.
+    pub(crate) fn saw_failed(arc: &ArcStore, seen: impl Fn(&str) -> bool) -> Result<()> {
+        arc.recover_incomplete_where(0, |t| t.last_error.is_some() && seen(&t.inbound_key))?;
+        Ok(())
+    }
+
+    /// Has the agent woken for `req`, whose turn failed with its sender listening, unless the
+    /// sender gets through first.
+    pub(crate) fn heard_turn_failed(&self, req: &TurnRequest, error: &DaemonError) -> Result<()> {
+        if let DaemonError::Turn(TurnError::Model(ModelError::Cancelled)) = error {
+            return Ok(());
+        }
+        let arc = self.arc_store()?;
+        let _one_wake = self.unanswered_wake.lock();
+        let failed = Self::unanswered(&arc)?;
+        if !failed
+            .iter()
+            .any(|t| Some(&t.inbound_key) == req.inbound_key.as_ref())
+            || Self::unanswered_wake_waits(&arc)?
+        {
+            return Ok(());
+        }
+        let now_ms = self.clock().now_ms();
+        let mut task = arc.wake_task(
+            format!("{UNANSWERED_WAKE}{now_ms}-{}", random_hex(&OsRng, 4)),
+            "Messages that failed".into(),
+            "When this runs, it lists the messages that failed and that nobody has seen to since. \
+             With none left it wakes nobody."
+                .into(),
+            Trust::Family.as_str(),
+            now_ms.saturating_add(TRY_AGAIN_MS),
+        );
+        task.created_at_ms = Some(now_ms);
+        arc.create_local_task(&task, None)?;
+        self.mark_snapshots_dirty();
+        Ok(())
+    }
+
+    /// Whether this machine has a task that will wake the agent for what is unanswered.
+    pub(crate) fn unanswered_wake_waits(arc: &ArcStore) -> Result<bool> {
+        let elsewhere = arc.elsewhere();
+        Ok(arc.list_scheduled_tasks()?.iter().any(|t| {
+            t.id.starts_with(UNANSWERED_WAKE)
+                && matches!(t.status.as_str(), "active" | "running")
+                && !elsewhere(t.machine_id.as_deref())
+        }))
+    }
+
+    /// What the claimed task `id` wakes the agent with. With nothing to tell it settles the task
+    /// without a model and gives `None`.
+    pub(crate) fn unanswered_prompt(
+        &self,
+        arc: &ArcStore,
+        id: &str,
+        claim: &str,
+    ) -> Result<Option<String>> {
+        let _one_wake = self.unanswered_wake.lock();
+        let failed = Self::unanswered(arc)?;
+        // A running turn of the same sender shows them, and settles them when it ends well.
+        let boot = crate::hands::tools::child_registry::owner()["boot"].clone();
+        let running = Self::unfinished(arc, |turn| {
+            turn.last_error.is_none() && turn.payload["owner"]["boot"] == boot
+        })?;
+        let shown_by: Vec<Value> = running
+            .iter()
+            .filter_map(|turn| asked_by(&request(turn)?))
+            .collect();
+        let untold: Vec<(String, String)> = failed
+            .iter()
+            .filter(|turn| {
+                let by = request(turn).and_then(|req| asked_by(&req));
+                !by.is_some_and(|by| shown_by.contains(&by))
+            })
+            .map(|t| {
+                (
+                    t.inbound_key.clone(),
+                    t.last_error.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        if !untold.is_empty() {
+            return Ok(Some(self.unanswered_list(arc, &untold)?));
+        }
+        let again = (!failed.is_empty()).then_some(LOOK_AGAIN_MS);
+        self.look_again(arc, id, claim, again)?;
+        Ok(None)
+    }
+
+    /// Settles what the completed turn `run` of the claimed task `id` told the agent of, then the
+    /// task: it is over, unless another message failed meanwhile.
+    pub(crate) fn unanswered_told(
+        &self,
+        arc: &ArcStore,
+        run: &str,
+        id: &str,
+        claim: &str,
+        outcome: &str,
+    ) -> Result<()> {
+        let read = arc
+            .turn_attempt(run)?
+            .is_some_and(|t| t.status == TurnStatus::Completed)
+            && !arc.turn_refused(run)?;
+        if !read {
+            arc.complete_scheduled_task(id, claim, outcome)?;
+            return Ok(());
+        }
+        // As recorded: a turn that a restart cut off goes on with the list it started with.
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let turn = arc.find_payload(sql, &[run])?.unwrap_or_default();
+        let prompt = turn["message"].as_str().unwrap_or_default();
+        Self::saw_failed(arc, |key| prompt.contains(&listed(key)))?;
+        let _one_wake = self.unanswered_wake.lock();
+        let again = (!Self::unanswered(arc)?.is_empty()).then_some(TRY_AGAIN_MS);
+        self.look_again(arc, id, claim, again)
+    }
+
+    fn look_again(
+        &self,
+        arc: &ArcStore,
+        id: &str,
+        claim: &str,
+        after_ms: Option<u64>,
+    ) -> Result<()> {
+        if let Some(after_ms) = after_ms {
+            let at_ms = self.clock().now_ms().saturating_add(after_ms);
+            arc.retry_scheduled_task(id, claim, at_ms)?;
+        } else {
+            arc.complete_scheduled_task(id, claim, "completed")?;
+        }
+        self.mark_snapshots_dirty();
+        Ok(())
     }
 }
