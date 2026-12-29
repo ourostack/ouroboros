@@ -12,6 +12,7 @@ use ouro_core::exec::{
 };
 use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -253,8 +254,61 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        if request.silent_chat.is_some() {
+            return crate::silent_chat::start(self, request, cancel).and_then(prime_stream);
+        }
+        self.stream(request, cancel, Arc::default())
+    }
+}
+
+/// Whether one of a request's tries is out, for who decides to ask beside it.
+#[derive(Default)]
+pub(crate) struct Tries {
+    asked_ms: AtomicU64,
+    out: AtomicBool,
+}
+
+impl Tries {
+    fn asked(&self, now_ms: u64) {
+        self.asked_ms.store(now_ms, Ordering::SeqCst);
+        self.out.store(true, Ordering::SeqCst);
+    }
+
+    /// A try dropped while it was out stays out, because the provider may still have worked on
+    /// it, unless it never got there.
+    fn failed(&self, error: &ModelError, cancel: &CancelToken) {
+        if !cancel.is_cancelled() || matches!(error, ModelError::Unreachable(_)) {
+            self.out.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// When the try that is out was asked.
+    pub(crate) fn out_since(&self) -> Option<u64> {
+        self.out
+            .load(Ordering::SeqCst)
+            .then(|| self.asked_ms.load(Ordering::SeqCst))
+    }
+}
+
+impl RetryingExecutor {
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub(crate) fn emit(&self, event: TelemetryEvent) {
+        self.sink.emit(event);
+    }
+
+    /// `request` asked by itself, told in `tries`.
+    pub(crate) fn stream(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+        tries: Arc<Tries>,
+    ) -> Result<ModelStream, ModelError> {
         let mut stream = RetryingStream {
             executor: self.clone(),
+            tries,
             request: request.clone(),
             cancel: cancel.clone(),
             started: self.clock.now_ms(),
@@ -271,6 +325,7 @@ impl ModelExecutor for RetryingExecutor {
 
 struct RetryingStream {
     executor: RetryingExecutor,
+    tries: Arc<Tries>,
     request: ModelRequest,
     cancel: CancelToken,
     started: u64,
@@ -290,18 +345,13 @@ impl RetryingStream {
                 return Err(ModelError::Cancelled);
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
-            let opening = if request.silent_chat.is_some() {
-                crate::silent_chat::start(
-                    Arc::clone(&self.executor.inner),
-                    request,
-                    &self.cancel,
-                    Arc::clone(&self.executor.clock),
-                    Arc::clone(&self.executor.sink),
-                )
-            } else {
-                self.executor.inner.complete(request, &self.cancel)
-            };
-            match opening.and_then(prime_stream) {
+            self.tries.asked(self.executor.clock.now_ms());
+            match self
+                .executor
+                .inner
+                .complete(request, &self.cancel)
+                .and_then(prime_stream)
+            {
                 Ok(stream) => {
                     self.current = Some(stream);
                     return Ok(());
@@ -313,10 +363,14 @@ impl RetryingStream {
 
     fn wait(&mut self, error: ModelError) -> Result<(), ModelError> {
         let exec = &self.executor;
+        self.tries.failed(&error, &self.cancel);
         if !is_retryable(&error)
             || (!exec.retry_connections && matches!(error, ModelError::Unreachable(_)))
         {
             return Err(error);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
         }
         let now = exec.clock.now_ms();
         let Some(wait_ms) = exec

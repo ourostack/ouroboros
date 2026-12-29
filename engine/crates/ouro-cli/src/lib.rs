@@ -60,7 +60,7 @@ use ouro_daemon::credentials::{
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
-    Surface, ledger_since, usage_from_counters, usage_report,
+    Surface, dropped_usage, ledger_since, usage_from_counters, usage_report,
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
@@ -5505,16 +5505,18 @@ fn execute_for_bundle(
                     Ok((
                         usage_report(&store, now_ms, days, &declared)?,
                         ledger_since(&store)?,
+                        dropped_usage(&store, now_ms, days)?,
                     ))
                 })
             } else {
                 Ok((
                     usage_from_counters(Vec::new(), now_ms, days, &declared),
                     None,
+                    Vec::new(),
                 ))
             };
             match report {
-                Ok((surfaces, since)) => {
+                Ok((surfaces, since, dropped)) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
                     let text = format!(
@@ -5533,7 +5535,12 @@ fn execute_for_bundle(
                         holds: Some(true),
                         how: "read the usage ledger in state/ouro.db and joined it with the declared tools and commands".into(),
                     };
-                    out.data = Some(json!({ "days": days, "since": since, "surfaces": surfaces }));
+                    out.data = Some(json!({
+                        "days": days,
+                        "since": since,
+                        "surfaces": surfaces,
+                        "dropped_model_requests": dropped,
+                    }));
                     ExecResult::Outcome {
                         outcome: Box::new(out),
                         text,

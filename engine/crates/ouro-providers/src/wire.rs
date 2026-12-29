@@ -796,7 +796,9 @@ impl<D: Decoder + 'static> DecodedStream<D> {
 
     fn fail(&mut self, error: ModelError) {
         self.finished = true;
-        if let Some(usage) = self.decoder.interrupted_usage() {
+        if self.cancel.is_cancelled()
+            && let Some(usage) = self.decoder.interrupted_usage()
+        {
             self.pending.push_back(Ok(ModelEvent::Usage(usage)));
         }
         self.pending.push_back(Err(error));

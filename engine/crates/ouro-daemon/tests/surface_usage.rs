@@ -1,7 +1,8 @@
 use ouro_arc::{ArcStore, QueryOptions, TableLookupFilter};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_daemon::nerves::surface_usage::{
-    LedgerSink, Surface, UsageLedger, ledger_since, usage_from_counters, usage_report,
+    DroppedUsage, LedgerSink, Surface, UsageLedger, dropped_usage, ledger_since,
+    usage_from_counters, usage_report,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -51,6 +52,25 @@ fn discarded_model_usage_is_durable_even_after_the_winning_turn_ends() {
     assert_eq!(count(":discarded_cache_read_tokens"), 6);
     assert_eq!(count(":discarded_cache_write_tokens"), 4);
     assert_eq!(count(":incomplete_discarded_usage"), 1);
+    let told = DroppedUsage {
+        model: "synthetic".into(),
+        input_tokens: 22,
+        output_tokens: 14,
+        cache_read_tokens: 6,
+        cache_write_tokens: 4,
+        requests_not_fully_counted: 1,
+    };
+    assert_eq!(dropped_usage(&reopened, T0, 1).unwrap(), [told]);
+    assert!(dropped_usage(&reopened, T0 + DAY, 1).unwrap().is_empty());
+    let ledger = UsageLedger::new(Arc::new(reopened));
+    ledger.record(T0 + 91 * DAY, &surface("tool", "later"), "s", true);
+    let reopened = ArcStore::open_bundle(dir.path()).unwrap();
+    assert!(
+        reopened
+            .counters_with_prefix("model-use:")
+            .unwrap()
+            .is_empty()
+    );
     let events = reopened
         .query_table_readonly(
             "daemon_events",

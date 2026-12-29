@@ -317,6 +317,11 @@ impl TurnSignals {
         false
     }
 
+    /// Whether this part of the turn was cancelled while the turn itself goes on.
+    fn dropped(&self) -> bool {
+        self.is_cancelled() && !self.root().is_cancelled()
+    }
+
     fn root(&self) -> &TurnSignals {
         let mut cur = self;
         while let Some(parent) = cur.parent.as_deref() {
@@ -433,9 +438,9 @@ impl CancelToken {
 
     /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
     /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
-    /// Cancelled work cannot advance the surviving turn.
+    /// A part of the turn that was dropped while the turn goes on marks none.
     pub fn beat(&self) {
-        if !self.is_cancelled() {
+        if !self.0.dropped() {
             self.0.root().beat();
         }
     }
@@ -464,7 +469,7 @@ impl CancelToken {
 
     /// Says that `what` is alive in the turn, however long it says nothing, until the returned
     /// value is dropped. For what something else ends, such as a request with its own timeout.
-    /// A locally cancelled owner no longer keeps the shared turn alive.
+    /// A part of the turn that was dropped no longer keeps the turn alive.
     pub fn alive_while(&self, what: Alive) -> AliveWhile {
         let root = self.0.root();
         let id = root.opened.fetch_add(1, Ordering::SeqCst);
@@ -484,11 +489,11 @@ impl CancelToken {
         if let Some(call) = call {
             return call.what;
         }
-        if let Some(open) = lock_open(root).iter().rev().find(|open| {
-            open.owner
-                .upgrade()
-                .is_some_and(|owner| !owner.is_cancelled())
-        }) {
+        if let Some(open) = lock_open(root)
+            .iter()
+            .rev()
+            .find(|open| open.owner.upgrade().is_some_and(|owner| !owner.dropped()))
+        {
             return open.what;
         }
         if self.waits() {
@@ -771,7 +776,7 @@ pub struct AliveWhile(CancelToken, u64);
 impl Drop for AliveWhile {
     fn drop(&mut self) {
         let root = self.0.0.root();
-        if !self.0.is_cancelled() {
+        if !self.0.0.dropped() {
             root.touch();
         }
         lock_open(root).retain(|open| open.id != self.1);
@@ -796,6 +801,17 @@ mod cancelled_model_tests {
         drop(open);
         assert_eq!(turn.beats(), 0);
         assert_eq!(*turn.0.beat_at.0.lock().unwrap(), began);
+    }
+
+    #[test]
+    fn a_cancelled_turns_own_request_is_alive_until_it_ends() {
+        let turn = CancelToken::new();
+        let model = turn.child();
+        let open = model.alive_while(Alive::ModelOpen);
+        turn.cancel();
+        assert_eq!(turn.alive_inside(), Alive::ModelOpen);
+        drop(open);
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
     }
 }
 

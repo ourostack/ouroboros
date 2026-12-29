@@ -20,6 +20,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 const PREFIX: &str = "use:";
+/// What chat requests dropped for another's answer used (`model-use:<day>:<model>:<metric>`).
+const DROPPED_PREFIX: &str = "model-use:";
 /// Days of usage the ledger keeps; older day buckets are deleted as new days arrive.
 pub const RETAIN_DAYS: u64 = 90;
 const DAY_MS: u64 = 86_400_000;
@@ -58,7 +60,7 @@ impl UsageLedger {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         let base = format!(
-            "model-use:{}:{}",
+            "{DROPPED_PREFIX}{}:{}",
             day_from_ms(event.ts_ms),
             counter_word(model)
         );
@@ -145,11 +147,11 @@ impl UsageLedger {
             return;
         }
         let oldest = day_from_ms(ts_ms.saturating_sub(RETAIN_DAYS * DAY_MS));
-        if self
-            .store
-            .prune_counters(PREFIX, &format!("{PREFIX}{oldest}"))
-            .is_ok()
-        {
+        if [PREFIX, DROPPED_PREFIX].iter().all(|prefix| {
+            self.store
+                .prune_counters(prefix, &format!("{prefix}{oldest}"))
+                .is_ok()
+        }) {
             *through = day.to_string();
         }
     }
@@ -267,6 +269,52 @@ pub fn usage_from_counters(
         .collect();
     out.sort_by(|a, b| (a.calls, &a.kind, &a.name).cmp(&(b.calls, &b.kind, &b.name)));
     out
+}
+
+/// What one model's dropped chat requests used: each lost to another request for the same
+/// answer, so no turn's own count has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DroppedUsage {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Requests whose provider never said all they used, so the tokens above are too few.
+    pub requests_not_fully_counted: u64,
+}
+
+/// Dropped chat requests over the last `days` days (today included), by model.
+pub fn dropped_usage(
+    store: &ArcStore,
+    now_ms: u64,
+    days: u64,
+) -> ouro_arc::Result<Vec<DroppedUsage>> {
+    let first_day = day_from_ms(now_ms.saturating_sub(days.saturating_sub(1) * DAY_MS));
+    let mut models: BTreeMap<String, DroppedUsage> = BTreeMap::new();
+    for (key, value) in store.counters_with_prefix(DROPPED_PREFIX)? {
+        let mut parts = key[DROPPED_PREFIX.len()..].splitn(3, ':');
+        let (Some(day), Some(model), Some(metric)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if day < first_day.as_str() {
+            continue;
+        }
+        let used = models.entry(model.into()).or_insert_with(|| DroppedUsage {
+            model: model.into(),
+            ..Default::default()
+        });
+        match metric {
+            "discarded_input_tokens" => used.input_tokens += value,
+            "discarded_output_tokens" => used.output_tokens += value,
+            "discarded_cache_read_tokens" => used.cache_read_tokens += value,
+            "discarded_cache_write_tokens" => used.cache_write_tokens += value,
+            "incomplete_discarded_usage" => used.requests_not_fully_counted += value,
+            _ => {}
+        }
+    }
+    Ok(models.into_values().collect())
 }
 
 /// The first UTC day the ledger holds, so a reader can tell "unused for 30 days" from

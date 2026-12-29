@@ -85,9 +85,9 @@ impl ModelExecutor for Model {
         }
         let stream = streams.remove(0);
         self.started.send(request.clone()).unwrap();
-        Ok(Box::new(std::iter::from_fn(move || {
-            stream.recv().unwrap().map(Ok)
-        })))
+        Ok(Box::new(
+            std::iter::from_fn(move || stream.recv().unwrap().map(Ok)).fuse(),
+        ))
     }
 }
 

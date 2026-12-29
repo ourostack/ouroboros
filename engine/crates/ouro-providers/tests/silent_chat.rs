@@ -13,14 +13,17 @@ type EventMessage = Option<Result<ModelEvent, ModelError>>;
 #[derive(Default)]
 struct TestClock {
     now: AtomicU64,
-    seen: Mutex<u64>,
+    /// The latest time read, and how many times it was.
+    seen: Mutex<(u64, u64)>,
     changed: Condvar,
 }
 
 impl Clock for TestClock {
     fn now_ms(&self) -> u64 {
         let now = self.now.load(Ordering::SeqCst);
-        *self.seen.lock().unwrap() = now;
+        let mut seen = self.seen.lock().unwrap();
+        *seen = (now, seen.1 + 1);
+        drop(seen);
         self.changed.notify_all();
         now
     }
@@ -29,15 +32,23 @@ impl Clock for TestClock {
 impl TestClock {
     fn set(&self, now: u64) {
         self.now.store(now, Ordering::SeqCst);
+        self.wait("did not observe virtual time", |seen| seen.0 >= now);
+        self.settle();
+    }
+
+    /// Waits until the race has seen all that came before: it reads the clock, then looks.
+    fn settle(&self) {
+        let reads = self.seen.lock().unwrap().1;
+        self.wait("stopped looking", |seen| seen.1 >= reads + 3);
+    }
+
+    fn wait(&self, problem: &str, enough: impl Fn(&(u64, u64)) -> bool) {
         let seen = self.seen.lock().unwrap();
         let (_guard, wait) = self
             .changed
-            .wait_timeout_while(seen, WATCHDOG, |seen| *seen < now)
+            .wait_timeout_while(seen, WATCHDOG, |seen| !enough(seen))
             .unwrap();
-        assert!(
-            !wait.timed_out(),
-            "request coordinator did not observe virtual time"
-        );
+        assert!(!wait.timed_out(), "the race {problem}");
     }
 }
 
@@ -144,7 +155,7 @@ impl Rig {
     fn new(header: Option<mpsc::Receiver<()>>) -> Self {
         let (started, received) = mpsc::channel();
         let (discarded, usage) = mpsc::channel();
-        let (events, incoming) = (0..2).map(|_| mpsc::channel()).unzip();
+        let (events, incoming) = (0..3).map(|_| mpsc::channel()).unzip();
         let model = Arc::new(Controlled {
             refuse: AtomicBool::new(false),
             incoming: Mutex::new(incoming),
@@ -211,114 +222,6 @@ impl Rig {
 }
 
 #[test]
-fn streamed_tool_arguments_disarm_the_second_attempt_before_a_model_event() {
-    struct Reader {
-        chunks: mpsc::Receiver<Vec<u8>>,
-        reading: mpsc::Sender<()>,
-    }
-
-    impl Read for Reader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.reading.send(()).unwrap();
-            let chunk = self.chunks.recv_timeout(WATCHDOG).unwrap();
-            assert!(chunk.len() <= buf.len());
-            buf[..chunk.len()].copy_from_slice(&chunk);
-            Ok(chunk.len())
-        }
-    }
-
-    struct WireModel {
-        reader: Mutex<Option<Reader>>,
-        started: mpsc::Sender<()>,
-    }
-
-    impl ModelExecutor for WireModel {
-        fn complete(
-            &self,
-            _: &ModelRequest,
-            cancel: &CancelToken,
-        ) -> Result<ModelStream, ModelError> {
-            self.started.send(()).unwrap();
-            Ok(ouro_providers::wire::DecodedStream::boxed(
-                Box::new(self.reader.lock().unwrap().take().unwrap()),
-                ouro_providers::anthropic::AnthropicDecoder::default(),
-                cancel.clone(),
-            ))
-        }
-    }
-
-    let (chunks, incoming) = mpsc::channel();
-    let (reading, reads) = mpsc::channel();
-    let (started, requests) = mpsc::channel();
-    let clock = Arc::new(TestClock::default());
-    let model = RetryingExecutor::new(
-        Arc::new(WireModel {
-            reader: Mutex::new(Some(Reader {
-                chunks: incoming,
-                reading,
-            })),
-            started,
-        }),
-        RetryPolicy::default(),
-        clock.clone(),
-        Arc::new(SeqRng::default()),
-        Arc::new(RecordingSleeper::new()),
-        Arc::new(MemorySink::default()),
-    );
-    let mut request = ModelRequest::new("outward", "synthetic", vec![]);
-    request.silent_chat = Some("synthetic-chat".into());
-    let stream = ask(&model, request, &CancelToken::new());
-    requests.recv_timeout(WATCHDOG).unwrap();
-    reads.recv_timeout(WATCHDOG).unwrap();
-    let event = |value: serde_json::Value| format!("data: {value}\n\n");
-    chunks
-        .send(
-            (event(serde_json::json!({"type":"content_block_start","index":0,
-                "content_block":{"type":"tool_use","id":"read","name":"read","input":{}}}))
-                + &event(serde_json::json!({"type":"content_block_delta","index":0,
-                    "delta":{"type":"input_json_delta","partial_json":"{\"query\":\""}})))
-                .into_bytes(),
-        )
-        .unwrap();
-    // The next read begins only after the previous bytes have beaten and decoded.
-    reads.recv_timeout(WATCHDOG).unwrap();
-    clock.set(30_000);
-    assert!(requests.try_recv().is_err());
-    chunks
-        .send(
-            event(serde_json::json!({"type":"content_block_delta","index":0,
-                "delta":{"type":"input_json_delta","partial_json":"slow"}}))
-            .into_bytes(),
-        )
-        .unwrap();
-    reads.recv_timeout(WATCHDOG).unwrap();
-    clock.set(300_000);
-    assert!(requests.try_recv().is_err());
-    chunks
-        .send(
-            (event(serde_json::json!({"type":"content_block_delta","index":0,
-                "delta":{"type":"input_json_delta","partial_json":"\"}"}}))
-                + &event(serde_json::json!({"type":"content_block_stop","index":0}))
-                + &event(serde_json::json!({"type":"message_delta",
-                    "delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}))
-                + &event(serde_json::json!({"type":"message_stop"})))
-                .into_bytes(),
-        )
-        .unwrap();
-    let response = collect_response(stream).unwrap();
-    assert_eq!(
-        response.blocks,
-        vec![ContentBlock::tool_use(
-            "read",
-            "read",
-            serde_json::json!({"query":"slow"})
-        )]
-    );
-    assert_eq!(response.usage.output_tokens, 7);
-    assert!(requests.try_recv().is_err());
-}
-
-#[test]
 fn an_answerless_preface_cannot_displace_the_other_answer() {
     for empty in [1, 2] {
         for preface in [
@@ -348,72 +251,6 @@ fn an_answerless_preface_cannot_displace_the_other_answer() {
             assert!(rig.started.try_recv().is_err());
         }
     }
-}
-
-#[test]
-fn cancellation_between_usage_and_stop_keeps_the_failed_collectors_totals() {
-    let rig = Rig::new(None);
-    let stream = rig.stream(true);
-    rig.start();
-    rig.send(1, ModelEvent::TextDelta("answer".into()));
-    rig.usage(1);
-    rig.end(1);
-    let cancel = rig.cancel.clone();
-    let stream = Box::new(stream.inspect(move |event| {
-        if matches!(event, Ok(ModelEvent::Usage(_))) {
-            cancel.cancel();
-        }
-    }));
-    assert_eq!(collect_response(stream), Err(ModelError::Cancelled));
-    let usage = rig.discarded.recv_timeout(WATCHDOG).unwrap();
-    assert_eq!(usage.attrs["input_tokens"], 11);
-    assert_eq!(usage.attrs["output_tokens"], 7);
-    assert_eq!(usage.attrs["cache_read_tokens"], 3);
-    assert_eq!(usage.attrs["cache_write_tokens"], 2);
-    assert_eq!(usage.attrs["usage_complete"], true);
-    assert!(rig.started.try_recv().is_err());
-}
-
-#[test]
-fn real_anthropic_partial_usage_survives_failed_collection() {
-    let transport = Arc::new(ouro_providers::FakeTransport::new());
-    transport.push(ouro_providers::FakeResponse::sse(concat!(
-        "data: {\"type\":\"message_start\",\"message\":{\"usage\":",
-        "{\"input_tokens\":11,\"output_tokens\":1,\"cache_read_input_tokens\":3,",
-        "\"cache_creation_input_tokens\":2}}}\n\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":0,",
-        "\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
-    )));
-    let (discarded, accounted) = mpsc::channel();
-    let executor = RetryingExecutor::new(
-        Arc::new(ouro_providers::AnthropicProvider::new(
-            ouro_providers::AnthropicConfig::new("synthetic-key"),
-            transport,
-        )),
-        RetryPolicy {
-            max_wait_ms: 0,
-            ..RetryPolicy::default()
-        },
-        Arc::new(ManualClock::new(0)),
-        Arc::new(SeqRng::default()),
-        Arc::new(RecordingSleeper::new()),
-        Arc::new(Sink {
-            memory: MemorySink::default(),
-            discarded,
-        }),
-    );
-    let mut request = ModelRequest::new("outward", "synthetic", vec![]);
-    request.silent_chat = Some("synthetic-chat".into());
-    assert!(matches!(
-        collect_response(executor.complete(&request, &CancelToken::new()).unwrap()),
-        Err(ModelError::Unavailable(_))
-    ));
-    let usage = accounted.recv_timeout(WATCHDOG).unwrap();
-    assert_eq!(usage.attrs["input_tokens"], 11);
-    assert_eq!(usage.attrs["output_tokens"], 1);
-    assert_eq!(usage.attrs["cache_read_tokens"], 3);
-    assert_eq!(usage.attrs["cache_write_tokens"], 2);
-    assert_eq!(usage.attrs["usage_complete"], false);
 }
 
 #[test]
@@ -607,32 +444,6 @@ fn an_accepted_request_with_no_headers_is_also_asked_again() {
 }
 
 #[test]
-fn progress_disarms_the_second_attempt_even_if_the_reply_then_stays_quiet() {
-    for progress in [
-        ModelEvent::TextDelta("slow ".into()),
-        ModelEvent::ThinkingDelta("working".into()),
-        ModelEvent::Block(ContentBlock::tool_use(
-            "look",
-            "read",
-            serde_json::json!({}),
-        )),
-    ] {
-        let rig = Rig::new(None);
-        let mut stream = rig.stream(true);
-        rig.start();
-        rig.send(1, progress.clone());
-        assert_eq!(stream.next().unwrap().unwrap(), progress);
-        rig.clock.set(300_000);
-        assert!(rig.started.try_recv().is_err());
-        rig.send(1, ModelEvent::TextDelta("initial answer".into()));
-        rig.end(1);
-        let response = collect_response(stream).unwrap();
-        assert_eq!(response.text(), "initial answer");
-        assert!(rig.started.try_recv().is_err());
-    }
-}
-
-#[test]
 fn cancellation_stops_both_attempts_and_reports_incomplete_usage() {
     let rig = Rig::new(None);
     let mut stream = rig.stream(true);
@@ -652,36 +463,6 @@ fn cancellation_stops_both_attempts_and_reports_incomplete_usage() {
     for _ in 0..2 {
         let discarded = rig.discarded.recv_timeout(WATCHDOG).unwrap();
         assert_eq!(discarded.attrs["usage_complete"], false);
-    }
-}
-
-#[test]
-fn a_failed_attempt_does_not_displace_the_other_and_both_failures_are_explicit() {
-    for both in [false, true] {
-        let rig = Rig::new(None);
-        let stream = rig.stream(true);
-        rig.start();
-        rig.clock.set(30_000);
-        rig.start();
-        rig.events[0]
-            .send(Some(Err(ModelError::Invalid("initial failed".into()))))
-            .unwrap();
-        if both {
-            rig.events[1]
-                .send(Some(Err(ModelError::Invalid("extra failed".into()))))
-                .unwrap();
-            assert_eq!(
-                collect_response(stream),
-                Err(ModelError::Invalid("initial failed".into()))
-            );
-            rig.discarded.recv_timeout(WATCHDOG).unwrap();
-            rig.discarded.recv_timeout(WATCHDOG).unwrap();
-        } else {
-            rig.send(2, ModelEvent::TextDelta("survivor".into()));
-            rig.end(2);
-            assert_eq!(collect_response(stream).unwrap().text(), "survivor");
-            rig.discarded.recv_timeout(WATCHDOG).unwrap();
-        }
     }
 }
 
@@ -721,6 +502,7 @@ fn simultaneous_answers_commit_only_one_stream() {
         let workers: Vec<_> = rig
             .events
             .iter()
+            .take(2)
             .enumerate()
             .map(|(id, events)| {
                 let events = events.clone();
@@ -790,27 +572,6 @@ fn empty_eof_does_not_cancel_the_other_answer_and_no_usage_is_unknown() {
 }
 
 #[test]
-fn dropping_before_a_second_attempt_keeps_available_usage() {
-    let rig = Rig::new(None);
-    let stream = rig.stream(true);
-    let (_, initial) = rig.start();
-    drop(stream);
-    assert!(initial.is_cancelled());
-    rig.usage(1);
-    rig.events[0]
-        .send(Some(Err(ModelError::Cancelled)))
-        .unwrap();
-    let discarded = rig.discarded.recv_timeout(WATCHDOG).unwrap();
-    assert_eq!(discarded.attrs["attempt"], 1);
-    assert_eq!(discarded.attrs["input_tokens"], 11);
-    assert_eq!(discarded.attrs["output_tokens"], 7);
-    assert_eq!(discarded.attrs["cache_read_tokens"], 3);
-    assert_eq!(discarded.attrs["cache_write_tokens"], 2);
-    assert_eq!(discarded.attrs["usage_complete"], false);
-    assert!(rig.started.try_recv().is_err());
-}
-
-#[test]
 fn a_cancelled_losers_known_partial_usage_is_counted_as_incomplete() {
     let rig = Rig::new(None);
     let stream = rig.stream(true);
@@ -834,35 +595,6 @@ fn a_cancelled_losers_known_partial_usage_is_counted_as_incomplete() {
 }
 
 #[test]
-fn dropping_a_selected_stream_keeps_its_delayed_usage() {
-    for winner in [1, 2] {
-        let rig = Rig::new(None);
-        let mut stream = rig.stream(true);
-        rig.start();
-        rig.clock.set(30_000);
-        rig.start();
-        rig.send(winner, ModelEvent::TextDelta("partial answer".into()));
-        assert_eq!(
-            stream.next(),
-            Some(Ok(ModelEvent::TextDelta("partial answer".into())))
-        );
-        drop(stream);
-        for id in [1, 2] {
-            rig.usage(id);
-            rig.end(id);
-        }
-        let mut attempts = Vec::new();
-        for _ in 0..2 {
-            let usage = rig.discarded.recv_timeout(WATCHDOG).unwrap();
-            attempts.push(usage.attrs["attempt"].as_u64().unwrap());
-            assert_eq!(usage.attrs["output_tokens"], 7);
-        }
-        attempts.sort();
-        assert_eq!(attempts, [1, 2]);
-    }
-}
-
-#[test]
 fn dropping_the_consumer_cancels_both_and_keeps_delayed_usage() {
     let rig = Rig::new(None);
     let stream = rig.stream(true);
@@ -878,5 +610,315 @@ fn dropping_the_consumer_cancels_both_and_keeps_delayed_usage() {
     for _ in 0..2 {
         let usage = rig.discarded.recv_timeout(WATCHDOG).unwrap();
         assert_eq!(usage.attrs["output_tokens"], 7);
+    }
+}
+
+fn outage() -> ModelError {
+    ModelError::Unavailable("synthetic outage".into())
+}
+
+#[test]
+fn the_first_requests_final_error_is_returned_at_once_and_the_seconds_is_not() {
+    let refused = |who: &str| ModelError::Invalid(format!("{who} refused"));
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    let (_, second) = rig.start();
+    rig.events[0].send(Some(Err(refused("first")))).unwrap();
+    assert_eq!(collect_response(stream), Err(refused("first")));
+    assert!(second.is_cancelled());
+
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.events[1].send(Some(Err(refused("second")))).unwrap();
+    rig.clock.settle();
+    rig.send(1, ModelEvent::TextDelta("the first after all".into()));
+    rig.end(1);
+    assert_eq!(
+        collect_response(stream).unwrap().text(),
+        "the first after all"
+    );
+    assert!(rig.started.try_recv().is_err());
+}
+
+#[test]
+fn a_first_request_that_fails_is_retried_while_the_second_stays_silent() {
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.clock.set(40_000);
+    rig.events[0].send(Some(Err(outage()))).unwrap();
+    rig.start();
+    rig.send(3, ModelEvent::TextDelta("the retry".into()));
+    rig.end(3);
+    assert_eq!(collect_response(stream).unwrap().text(), "the retry");
+}
+
+/// What a turn does about a response without an answer depends on how it ended.
+#[test]
+fn two_requests_without_an_answer_come_to_what_the_first_one_did() {
+    for ending in [StopReason::EndTurn, StopReason::MaxTokens] {
+        for first_to_end in [1, 2] {
+            let rig = Rig::new(None);
+            let stream = rig.stream(true);
+            rig.start();
+            rig.clock.set(30_000);
+            rig.start();
+            for id in [first_to_end, 3 - first_to_end] {
+                rig.send(id, ModelEvent::ThinkingDelta("hm".into()));
+                rig.usage(id);
+                rig.send(id, ModelEvent::Stop(ending.clone()));
+                rig.clock.settle();
+            }
+            let response = collect_response(stream).unwrap();
+            assert_eq!(response.text(), "");
+            assert_eq!(response.stop, ending);
+            assert_eq!(response.usage.output_tokens, 7);
+            assert_eq!(
+                rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["attempt"],
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn a_blank_first_response_waits_for_the_second_only_until_that_is_silent_too() {
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.clock.set(35_000);
+    rig.end(1);
+    rig.clock.settle();
+    let consumer = std::thread::spawn(move || collect_response(stream).unwrap());
+    rig.clock.set(64_999);
+    assert!(!consumer.is_finished());
+    rig.clock.now.store(65_000, Ordering::SeqCst);
+    let response = consumer.join().unwrap();
+    assert_eq!(response.text(), "");
+    assert_eq!(response.stop, StopReason::EndTurn);
+}
+
+#[test]
+fn an_answer_that_has_begun_is_left_alone_however_slow_it_is() {
+    for progress in [
+        ModelEvent::TextDelta("slow ".into()),
+        ModelEvent::Block(ContentBlock::tool_use(
+            "look",
+            "read",
+            serde_json::json!({}),
+        )),
+    ] {
+        let rig = Rig::new(None);
+        let mut stream = rig.stream(true);
+        rig.start();
+        rig.send(1, progress.clone());
+        assert_eq!(stream.next().unwrap().unwrap(), progress);
+        rig.clock.now.store(300_000, Ordering::SeqCst);
+        rig.send(1, ModelEvent::TextDelta("initial answer".into()));
+        rig.end(1);
+        assert_eq!(collect_response(stream).unwrap().text(), "initial answer");
+        assert!(rig.started.try_recv().is_err());
+    }
+}
+
+/// A dropped request that never got as far as a response still may have cost something.
+#[test]
+fn a_dropped_request_without_headers_is_counted_once_as_unknown() {
+    let (release, header) = mpsc::channel();
+    let rig = Rig::new(Some(header));
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.send(2, ModelEvent::TextDelta("second".into()));
+    rig.end(2);
+    assert_eq!(collect_response(stream).unwrap().text(), "second");
+    rig.events[0]
+        .send(Some(Err(ModelError::Cancelled)))
+        .unwrap();
+    release.send(()).unwrap();
+    let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(dropped.attrs["attempt"], 1);
+    assert_eq!(dropped.attrs["usage_complete"], false);
+    assert!(
+        rig.discarded
+            .recv_timeout(Duration::from_millis(50))
+            .is_err()
+    );
+}
+
+struct Chunks {
+    chunks: mpsc::Receiver<String>,
+    reading: mpsc::Sender<()>,
+}
+
+impl Read for Chunks {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.reading.send(());
+        // Closed is the end of the response.
+        let Ok(chunk) = self.chunks.recv_timeout(WATCHDOG) else {
+            return Ok(0);
+        };
+        buf[..chunk.len()].copy_from_slice(chunk.as_bytes());
+        Ok(chunk.len())
+    }
+}
+
+/// Requests answered through a real decoder, a chunk at a time.
+struct Wire {
+    readers: Mutex<Vec<Chunks>>,
+    started: mpsc::Sender<()>,
+    responses_api: bool,
+}
+
+impl ModelExecutor for Wire {
+    fn complete(&self, _: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
+        let reader = Box::new(self.readers.lock().unwrap().remove(0));
+        self.started.send(()).unwrap();
+        Ok(if self.responses_api {
+            ouro_providers::wire::DecodedStream::boxed(
+                reader,
+                ouro_providers::responses::ResponsesDecoder::default(),
+                cancel.clone(),
+            )
+        } else {
+            ouro_providers::wire::DecodedStream::boxed(
+                reader,
+                ouro_providers::anthropic::AnthropicDecoder::default(),
+                cancel.clone(),
+            )
+        })
+    }
+}
+
+struct WireRig {
+    chunks: Vec<mpsc::Sender<String>>,
+    reads: Vec<mpsc::Receiver<()>>,
+    started: mpsc::Receiver<()>,
+    clock: Arc<TestClock>,
+    stream: ModelStream,
+}
+
+impl WireRig {
+    fn new(responses_api: bool) -> Self {
+        let (chunks, incoming): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+        let (reading, reads): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+        let (started, requests) = mpsc::channel();
+        let clock = Arc::new(TestClock::default());
+        let model = RetryingExecutor::new(
+            Arc::new(Wire {
+                readers: Mutex::new(
+                    incoming
+                        .into_iter()
+                        .zip(reading)
+                        .map(|(chunks, reading)| Chunks { chunks, reading })
+                        .collect(),
+                ),
+                started,
+                responses_api,
+            }),
+            RetryPolicy::default(),
+            clock.clone(),
+            Arc::new(SeqRng::default()),
+            Arc::new(RecordingSleeper::new()),
+            Arc::new(MemorySink::default()),
+        );
+        let mut request = ModelRequest::new("outward", "synthetic", vec![]);
+        request.silent_chat = Some("synthetic-chat".into());
+        let stream = ask(&model, request, &CancelToken::new());
+        requests.recv_timeout(WATCHDOG).unwrap();
+        reads[0].recv_timeout(WATCHDOG).unwrap();
+        Self {
+            chunks,
+            reads,
+            started: requests,
+            clock,
+            stream,
+        }
+    }
+
+    /// Sends the first request's next event, and waits until the race has seen it.
+    fn first_sends(&self, event: &serde_json::Value) {
+        self.chunks[0].send(format!("data: {event}\n\n")).unwrap();
+        self.reads[0].recv_timeout(WATCHDOG).unwrap();
+        self.clock.settle();
+    }
+
+    fn second_answers(self) -> String {
+        for event in [
+            serde_json::json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"second"}}),
+            serde_json::json!({"type":"message_delta",
+                "delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            serde_json::json!({"type":"message_stop"}),
+        ] {
+            self.chunks[1].send(format!("data: {event}\n\n")).unwrap();
+        }
+        collect_response(self.stream).unwrap().text()
+    }
+}
+
+fn thought() -> serde_json::Value {
+    serde_json::json!({"type":"content_block_delta","index":0,
+        "delta":{"type":"thinking_delta","thinking":"hm"}})
+}
+
+fn opened() -> serde_json::Value {
+    serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":11}}})
+}
+
+#[test]
+fn a_request_that_goes_silent_after_its_first_bytes_is_asked_again_too() {
+    for (responses_api, first) in [
+        (false, opened()),
+        (false, serde_json::json!({"type":"ping"})),
+        (false, thought()),
+        (
+            true,
+            serde_json::json!({"type":"response.created","response":{"id":"r"}}),
+        ),
+        (
+            true,
+            serde_json::json!({"type":"response.reasoning_summary_text.delta","delta":"hm"}),
+        ),
+    ] {
+        let rig = WireRig::new(responses_api);
+        rig.clock.set(1_000);
+        rig.first_sends(&first);
+        rig.clock.set(30_999);
+        assert!(rig.started.try_recv().is_err(), "too early after {first}");
+        rig.clock.set(31_000);
+        rig.started
+            .recv_timeout(WATCHDOG)
+            .unwrap_or_else(|_| panic!("not asked again after {first}"));
+        if !responses_api {
+            assert_eq!(rig.second_answers(), "second");
+        }
+    }
+}
+
+#[test]
+fn a_request_that_keeps_sending_is_never_doubled() {
+    let rig = WireRig::new(false);
+    rig.first_sends(&serde_json::json!({"type":"content_block_start","index":1,
+        "content_block":{"type":"tool_use","id":"read","name":"read","input":{}}}));
+    let events = [
+        serde_json::json!({"type":"ping"}),
+        serde_json::json!({"type":"content_block_delta","index":1,
+            "delta":{"type":"input_json_delta","partial_json":""}}),
+    ];
+    for (nth, event) in events.iter().cycle().take(20).enumerate() {
+        rig.clock.set(20_000 * (nth as u64 + 1));
+        rig.first_sends(event);
+        assert!(rig.started.try_recv().is_err());
     }
 }

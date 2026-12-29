@@ -14,7 +14,7 @@ fn provider(t: &Arc<FakeTransport>) -> AnthropicProvider {
 }
 
 #[test]
-fn interrupted_stream_keeps_usage_already_received_without_double_counting_completion() {
+fn a_cancelled_stream_keeps_usage_already_received_without_double_counting_completion() {
     let prefix = concat!(
         "data: {\"type\":\"message_start\",\"message\":{\"usage\":",
         "{\"input_tokens\":11,\"output_tokens\":1,\"cache_read_input_tokens\":3,",
@@ -40,11 +40,16 @@ fn interrupted_stream_keeps_usage_already_received_without_double_counting_compl
         if cancelled {
             cancel.cancel();
         }
-        assert_eq!(stream.next(), Some(Ok(ModelEvent::Usage(expected))));
-        assert!(matches!(
-            stream.next(),
-            Some(Err(ModelError::Cancelled | ModelError::Unavailable(_)))
-        ));
+        // A broken-off response is asked for again, and that one brings its own count.
+        if cancelled {
+            assert_eq!(stream.next(), Some(Ok(ModelEvent::Usage(expected))));
+            assert_eq!(stream.next(), Some(Err(ModelError::Cancelled)));
+        } else {
+            assert!(matches!(
+                stream.next(),
+                Some(Err(ModelError::Unavailable(_)))
+            ));
+        }
         assert_eq!(stream.next(), None);
     }
     let t = Arc::new(FakeTransport::new());

@@ -41,7 +41,7 @@ jobs:
       - name: Format and lint
         run: |
           cargo fmt --all -- --check
-          cargo clippy -p ouro-core -p ouro-providers -p ouro-daemon --all-targets --locked -- -D warnings
+          cargo clippy -p ouro-core -p ouro-providers -p ouro-daemon -p ouro-cli --all-targets --locked -- -D warnings
 
       - name: Controlled synthetic comparison
         run: |
@@ -83,24 +83,35 @@ jobs:
                   "chat_attempt_tests::an_unhedged_empty_chat_keeps_the_existing_empty_response_recovery",
               ])
               run(f"{label}-providers", ["-p", "ouro-providers"], [
-                  "silent_chat::a_silent_model_is_asked_again_and_the_first_answer_is_used",
-                  "silent_chat::a_cancelled_loser_cannot_keep_the_winning_turn_alive",
-                  "silent_chat::jobs_keep_the_slow_initial_request_without_a_concurrent_attempt",
+                  "silent_chat::an_answerless_preface_cannot_displace_the_other_answer",
                   "silent_chat::a_silent_request_after_a_transient_refusal_is_also_asked_again",
                   "silent_chat::a_failure_before_any_output_is_what_the_request_returns",
                   "silent_chat::an_empty_terminal_response_cannot_displace_the_other_answer",
+                  "silent_chat::a_silent_model_is_asked_again_and_the_first_answer_is_used",
+                  "silent_chat::a_cancelled_loser_cannot_keep_the_winning_turn_alive",
+                  "silent_chat::an_accepted_request_with_no_headers_is_also_asked_again",
+                  "silent_chat::cancellation_stops_both_attempts_and_reports_incomplete_usage",
+                  "silent_chat::jobs_keep_the_slow_initial_request_without_a_concurrent_attempt",
+                  "silent_chat::simultaneous_answers_commit_only_one_stream",
+                  "silent_chat::empty_eof_does_not_cancel_the_other_answer_and_no_usage_is_unknown",
                   "silent_chat::a_cancelled_losers_known_partial_usage_is_counted_as_incomplete",
-                  "silent_chat::dropping_a_selected_stream_keeps_its_delayed_usage",
-                  "anthropic::interrupted_stream_keeps_usage_already_received_without_double_counting_completion",
+                  "silent_chat::dropping_the_consumer_cancels_both_and_keeps_delayed_usage",
+                  "silent_chat::the_first_requests_final_error_is_returned_at_once_and_the_seconds_is_not",
+                  "silent_chat::a_first_request_that_fails_is_retried_while_the_second_stays_silent",
+                  "silent_chat::two_requests_without_an_answer_come_to_what_the_first_one_did",
+                  "silent_chat::a_blank_first_response_waits_for_the_second_only_until_that_is_silent_too",
+                  "silent_chat::an_answer_that_has_begun_is_left_alone_however_slow_it_is",
+                  "silent_chat::a_dropped_request_without_headers_is_counted_once_as_unknown",
+                  "silent_chat::a_request_that_goes_silent_after_its_first_bytes_is_asked_again_too",
+                  "silent_chat::a_request_that_keeps_sending_is_never_doubled",
+                  "anthropic::a_cancelled_stream_keeps_usage_already_received_without_double_counting_completion",
                   "openai_chat::interrupted_chat_keeps_known_usage_without_double_counting_completion",
-                  "silent_chat::dropping_before_a_second_attempt_keeps_available_usage",
-                  "silent_chat::streamed_tool_arguments_disarm_the_second_attempt_before_a_model_event",
-                  "silent_chat::an_answerless_preface_cannot_displace_the_other_answer",
-                  "silent_chat::real_anthropic_partial_usage_survives_failed_collection",
-                  "silent_chat::cancellation_between_usage_and_stop_keeps_the_failed_collectors_totals",
+                  "failover::a_cancelled_request_is_no_failure_of_its_provider",
+                  "failover::moving_to_the_next_provider_is_heard_as_a_beat",
               ])
-              run(f"{label}-liveness", ["-p", "ouro-core", "--lib", "a_cancelled_model_cannot_restart_the_surviving_turns_stillness_clock"], [
+              run(f"{label}-liveness", ["-p", "ouro-core", "--lib", "exec::cancelled_model_tests::"], [
                   "exec::cancelled_model_tests::a_cancelled_model_cannot_restart_the_surviving_turns_stillness_clock",
+                  "exec::cancelled_model_tests::a_cancelled_turns_own_request_is_alive_until_it_ends",
               ])
               run(f"{label}-sign-in", ["-p", "ouro-daemon", "--test", "ouro-daemon", "a_chats_turn_waits_out_a_refused_sign_in_too"], [
                   "waits_for_a_credential::a_chats_turn_waits_out_a_refused_sign_in_too",
