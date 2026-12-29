@@ -390,10 +390,7 @@ describe("ouro CLI parsing", () => {
       agent: "slugger",
     })
 
-    expect(parseOuroCommand(["auth", "--agent", "slugger", "--note", "ignored"])).toEqual({
-      kind: "auth.run",
-      agent: "slugger",
-    })
+    expect(() => parseOuroCommand(["auth", "--agent", "slugger", "--note", "ignored"])).toThrow("Unknown argument `--note`")
 
     expect(parseOuroCommand(["auth", "--agent", "slugger", "--provider", "openai-codex"])).toEqual({
       kind: "auth.run",
@@ -404,7 +401,10 @@ describe("ouro CLI parsing", () => {
     expect(parseOuroCommand(["auth"])).toEqual({
       kind: "auth.run",
     })
-    expect(() => parseOuroCommand(["auth", "--agent", "slugger", "--provider", "not-real"])).toThrow("Usage")
+    expect(() => parseOuroCommand(["auth", "--agent", "slugger", "--provider", "not-real"])).toThrow("Unknown provider not-real")
+    expect(() => parseOuroCommand(["auth", "nosuch"])).toThrow("Unknown argument `nosuch`")
+    expect(() => parseOuroCommand(["auth", "--agent", "slugger", "nosuch"])).toThrow("ouro auth --help")
+    expect(() => parseOuroCommand(["auth", "verify", "nosuch"])).toThrow("Unknown argument `nosuch`")
   })
 
   it("parses anthropic API-key mode auth flags and rejects them elsewhere", () => {
@@ -820,6 +820,15 @@ describe("ouro CLI parsing", () => {
 })
 
 describe("ouro CLI execution", () => {
+  it("rejects an unknown auth word before looking up an agent or starting sign-in", async () => {
+    const listDiscoveredAgents = vi.fn()
+    const startChat = vi.fn()
+    const deps = { listDiscoveredAgents, startChat } as unknown as OuroCliDeps
+    await expect(runOuroCli(["auth", "nosuch"], deps)).rejects.toThrow("Unknown argument `nosuch`")
+    expect(listDiscoveredAgents).not.toHaveBeenCalled()
+    expect(startChat).not.toHaveBeenCalled()
+  })
+
   it("prints the runtime version for short and long version flags", async () => {
     const deps: OuroCliDeps = {
       socketPath: "/tmp/ouro-test.sock",

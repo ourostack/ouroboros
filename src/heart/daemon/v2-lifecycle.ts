@@ -151,7 +151,7 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgre
     const answer = await askV2("up", agent, deps)
     if (answer.exitCode === 0) {
       progress.completePhase(label)
-      return printed(answer) || `${agent.name}: started`
+      return sayOuro(printed(answer), agent.name) || `${agent.name}: started`
     }
     why = failure("up", agent, answer)
   } catch (error) {
@@ -159,7 +159,7 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgre
   }
   progress.failPhase(label)
   deps.setExitCode?.(1)
-  return `${agent.name}: couldn't start.\n${indent(why)}`
+  return `${agent.name}: couldn't start.\n${indent(sayOuro(why, agent.name))}`
 }
 
 interface AgentStatus {

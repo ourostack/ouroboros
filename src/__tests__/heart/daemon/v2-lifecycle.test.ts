@@ -86,6 +86,20 @@ function cli(answers: Record<string, V2Answer | null> = {}, v1Alive = false) {
 const TIMED_OUT: V2Answer = { exitCode: null, stdout: "", stderr: "" }
 
 describe("ouro up", () => {
+  it("names ouro commands in a failed start's guidance", async () => {
+    v2Agent("ada", "stopped")
+    const { deps } = cli({ "up ada": { exitCode: 1, stdout: "", stderr: "Fix: run `ouro-v2 auth --provider github-copilot`.\n" } })
+    const result = await runOuroCli(["up"], { ...deps, isTTY: false })
+    expect(result).toContain("Fix: run `ouro auth --agent ada --provider github-copilot`.")
+  })
+
+  it("names ouro in startup warnings even when the daemon started", async () => {
+    v2Agent("ada", "stopped")
+    const { deps } = cli({ "up ada": ok("daemon started. Couldn't confirm automatic startup. Retry `ouro-v2 up --agent ada`.\n") })
+    const result = await runOuroCli(["up"], { ...deps, isTTY: false })
+    expect(result).toContain("Retry `ouro up --agent ada`.")
+  })
+
   it("starts each agent that belongs here, goes on after one fails, and exits 1", async () => {
     v2Agent("ada", "stopped")
     v2Agent("bea", "stopped")

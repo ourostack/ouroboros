@@ -38,6 +38,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
 
   it.each([
     "ouro-v2 doctor --agent ada --json",
+    "ouro-v2 senses --agent ada --json",
     "ouro-v2 doctor --probe",
     "ouro-v2 doctor --all --tell",
     "ouro-v2 update --version v2-alpha.80",
@@ -62,6 +63,12 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     expect(sayOuro("`ouro-v2 restart`", "my agent")).toBe("`ouro restart --agent 'my agent'`")
     const said = "ouro-v2, daemon and senses run 04ef267dc; `ouro-v2`'s hourly update job does it"
     expect(sayOuro(said, "ada")).toBe(said)
+  })
+
+  it.each(["pipe the credential into", "store the credential with"])("says to sign in instead of piping a Copilot credential: %s", (verb) => {
+    const said = `${verb} \`ouro-v2 auth --provider github-copilot --credential-stdin --bundle /b/ada.ouro\``
+    expect(sayOuro(said, "ada")).toBe("sign in with `ouro auth --agent ada --provider github-copilot`")
+    expect(sayOuro(said, "bo")).toBe(said)
   })
 })
 
@@ -89,6 +96,17 @@ describe("what ouro passes on from ouro-v2", () => {
     const said = await passedOn("models", ["models", "--bundle", "/b/ada.ouro"], "printf 'caf\\303'; sleep 0.2; printf '\\251\\nPut it back: ouro-v2 models --use m --bundle /b/ada.ouro'; echo 'say `ouro-v2 restart`' >&2; exit 4")
     expect(said).toMatchObject({ out: "café\nPut it back: ouro models --use m --agent ada", exitCode: 4 })
     expect(said.err).toContain("say `ouro restart --agent ada`\n")
+  })
+
+  it.skipIf(process.platform === "win32").each([
+    ["cancel", "cancel requires --session. Fix: run `ouro-v2 cancel --agent me --session cli --json`.", "ouro cancel --session cli --json --agent ada"],
+    ["senses", "unexpected argument `nosuch`. Fix: use `ouro-v2 senses --agent ada --json`.", "ouro senses --json --agent ada"],
+    ["models", "Fix: store the credential with `ouro-v2 auth --bundle /b/ada.ouro --provider github-copilot --credential-stdin`.", "sign in with `ouro auth --agent ada --provider github-copilot`"],
+    ["auth", "Fix: pipe the credential into `ouro-v2 auth --provider github-copilot --credential-stdin --bundle /b/ada.ouro`.", "sign in with `ouro auth --agent ada --provider github-copilot`"],
+  ])("passes actionable %s errors through to the terminal", async (name, message, expected) => {
+    const said = await passedOn(name, [name, "--bundle", "/b/ada.ouro"], `echo '${message}' >&2; exit 1`)
+    expect(said.err).toContain(expected)
+    expect(said.exitCode).toBe(1)
   })
 
   // Its output goes straight to this process's own, so there is nothing for the stand-ins to see.
