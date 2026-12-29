@@ -711,6 +711,45 @@ pub(crate) fn is_carry(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// A copy can learn about an approval after it queued a follow-up.
+pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::Result<bool> {
+    if !is_carry(&task.id) {
+        return Ok(true);
+    }
+    let arc = daemon.arc_store()?;
+    let id = task
+        .id
+        .rsplit_once('-')
+        .map(|(id, _)| id)
+        .unwrap_or_default();
+    let record = arc
+        .get_record(KIND, id)?
+        .ok_or_else(|| ouro_arc::ArcError::Invalid {
+            what: "promise continuation",
+            detail: format!(
+                "Missing continuation proof for {}. Agent-runnable: sync the bundle and inspect \
+             the original promise before retrying; do not repeat unverified work.",
+                task.id
+            ),
+        })?;
+    let state: Carry = serde_json::from_value(record.body).map_err(ouro_arc::ArcError::from)?;
+    if state.task.as_deref() != Some(task.id.as_str()) {
+        return Ok(false);
+    }
+    let Some(ask) = arc.get_record(KIND_OBLIGATIONS, &state.ask)? else {
+        return Ok(false);
+    };
+    let open = if state.step == 0 {
+        ask.body["status"] == "kept" && ask.body["told"] == false
+    } else {
+        ask.body["status"] == ASKED
+            && ask.body["steps"]
+                .get(state.step - 1)
+                .is_some_and(|step| step["done"].is_null())
+    };
+    Ok(open && !awaiting_approval(daemon, &arc, &ask, state.step, &state.proof.sessions, now)?)
+}
+
 /// Cancel only work explicitly assigned to finished parts. A shared task still serving an open
 /// part stays, as does a task that merely mentions an ask in prose.
 fn tidy(
@@ -1165,6 +1204,68 @@ mod tests {
             .unwrap();
         assert!(scan(&w.daemon).is_err());
         assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn a_late_approval_holds_an_already_queued_follow_up_without_spending_its_round() {
+        use ouro_core::policy::ApprovalDisposition;
+        for unknown in [false, true] {
+            let w = World::new();
+            w.began("helper", Trust::Own);
+            scan(&w.daemon).unwrap();
+            let task = w.wakes().pop().unwrap();
+            let checkpoint = w.approval("helper");
+            scan(&w.daemon).unwrap();
+            if unknown {
+                w.arc
+                    .retire_approval_with_disposition(
+                        &checkpoint.id,
+                        ApprovalDisposition::InterruptedUnknown,
+                    )
+                    .unwrap();
+                assert!(scan(&w.daemon).is_err());
+            }
+            ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+            let other = World::new();
+            ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+            if unknown {
+                other.clock.advance(1_001);
+            }
+            let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
+                Arc::new(other.daemon),
+                Arc::new(crate::SyntheticModel),
+                Default::default(),
+            );
+            let report = scheduler.tick();
+            assert!(report.tasks_ran.is_empty(), "{:?}", report.tasks_ran);
+            assert_eq!(report.errors.is_empty(), !unknown, "{:?}", report.errors);
+            let held = other
+                .arc
+                .get_scheduled_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .body;
+            assert_eq!(held.status, "active");
+            assert!(held.claim_token.is_none());
+            let state = other
+                .arc
+                .get_record(KIND, &stem("proof", 1))
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.body["round"], 1);
+            assert_eq!(state.body["unchanged"], 0);
+            if !unknown {
+                w.arc
+                    .retire_approval_with_disposition(&checkpoint.id, ApprovalDisposition::Executed)
+                    .unwrap();
+                let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
+                    Arc::new(w.daemon),
+                    Arc::new(crate::SyntheticModel),
+                    Default::default(),
+                );
+                assert!(scheduler.tick().tasks_ran.contains(&task.id));
+            }
+        }
     }
 
     #[test]
