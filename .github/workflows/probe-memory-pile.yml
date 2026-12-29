@@ -1,0 +1,36 @@
+name: probe memory pile 3
+on:
+  push:
+    branches: [probe/memory-pile-3]
+permissions:
+  contents: read
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example memory_pile
+      - name: Score by words alone
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/memory_pile --label "no model" --insists 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      # Same secret and pattern as moments.yml. The file is deleted once it has been read.
+      - name: Score with live models
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/pile-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/memory_pile --label "live" --insists 1 --rounds 1 --secrets-file "$file" | tee -a "$GITHUB_STEP_SUMMARY"
