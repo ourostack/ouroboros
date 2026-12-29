@@ -31,7 +31,7 @@ struct Carry {
     #[serde(default)]
     proof: Begun,
     #[serde(default)]
-    approvals: BTreeMap<String, u64>,
+    approvals: BTreeMap<String, ApprovalWait>,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
@@ -40,6 +40,12 @@ struct Carry {
 struct Begun {
     trust: Option<Trust>,
     sessions: BTreeSet<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ApprovalWait {
+    until: u64,
+    guarded: bool,
 }
 
 impl Begun {
@@ -61,18 +67,34 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         return Ok(0);
     }
     let tasks = arc.list_scheduled_tasks()?;
-    let begun = if asks.iter().any(|a| a.body["status"] == ASKED) {
+    let begun = if asks.iter().any(|a| {
+        a.body["status"] == ASKED || (a.body["status"] == "kept" && a.body["told"] == false)
+    }) {
         begun(&arc)?
     } else {
         BTreeMap::new()
     };
+    for ask in &asks {
+        if ask.body["status"] == "kept"
+            && ask.body["told"] == false
+            && remember_report(&arc, ask, &begun)?
+        {
+            daemon.mark_snapshots_dirty();
+        }
+    }
     let mut changed = tidy(&arc, &tasks, &asks)?;
     let now = daemon.clock().now_ms();
     let mut stopped = Vec::new();
-    let mut carry_part =
-        |ask: &ouro_arc::Record, step, trust, sessions: &BTreeSet<String>| match carry(
-            daemon, &arc, ask, step, trust, sessions, now,
-        ) {
+    let mut carry_part = |ask: &ouro_arc::Record, step, trust, sessions: &BTreeSet<String>| {
+        let result = (|| {
+            if awaiting_approval(daemon, &arc, ask, step, sessions, now)?
+                || (step > 0 && covered(daemon, &arc, &tasks, &format!("{}#{step}", ask.id), now)?)
+            {
+                return Ok(0);
+            }
+            carry(&arc, ask, step, trust, sessions, now)
+        })();
+        match result {
             Err(ouro_arc::ArcError::Invalid {
                 what: "promise continuation",
                 detail,
@@ -81,15 +103,11 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
                 Ok(0)
             }
             result => result,
-        };
+        }
+    };
     for ask in asks {
         if ask.body["status"] == "kept" && ask.body["told"] == false {
-            let sessions = ask.body["origin"]["key"]
-                .as_str()
-                .map(String::from)
-                .into_iter()
-                .collect();
-            changed += carry_part(&ask, 0, Trust::Own, &sessions)?;
+            changed += carry_part(&ask, 0, Trust::Own, &BTreeSet::new())?;
             continue;
         }
         if ask.body["status"] != ASKED {
@@ -111,11 +129,6 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
             let Some(trust) = work.trust else { continue };
             if remember(&arc, &ask, i + 1, work)? {
                 daemon.mark_snapshots_dirty();
-            }
-            if awaiting_approval(daemon, &arc, &ask, i + 1, &work.sessions, now)?
-                || covered(daemon, &arc, &tasks, &key, now)?
-            {
-                continue;
             }
             changed += carry_part(&ask, i + 1, trust, &work.sessions)?;
         }
@@ -227,6 +240,61 @@ fn remember(
         }
         state.ask.clone_from(&ask.id);
         state.step = step;
+        save(tx, &id, generation, &state)?;
+        Ok(true)
+    })
+}
+
+fn remember_report(
+    arc: &ArcStore,
+    ask: &ouro_arc::Record,
+    begun: &BTreeMap<String, Begun>,
+) -> ouro_arc::Result<bool> {
+    let id = stem(&ask.id, 0);
+    arc.transaction(|tx| {
+        let Some(current) = tx.get_record(KIND_OBLIGATIONS, &ask.id)? else {
+            return Ok(false);
+        };
+        if current.generation != ask.generation {
+            return Ok(false);
+        }
+        let previous = tx.get_record(KIND, &id)?;
+        let generation = previous.as_ref().map(|r| r.generation);
+        let mut state: Carry = previous
+            .map(|r| serde_json::from_value(r.body))
+            .transpose()?
+            .unwrap_or_default();
+        let before = (state.proof.sessions.clone(), state.approvals.clone());
+        for (key, proof) in begun {
+            if key.rsplit_once('#').is_some_and(|(id, _)| id == ask.id) {
+                state.proof.sessions.extend(proof.sessions.iter().cloned());
+            }
+        }
+        for record in tx.list_records(KIND)? {
+            let part: Carry = serde_json::from_value(record.body)?;
+            if part.ask != ask.id || part.step == 0 {
+                continue;
+            }
+            state.proof.sessions.extend(part.proof.sessions);
+            if let Some(task) = part.task {
+                state.proof.sessions.insert(format!("scheduled:{task}"));
+            }
+            for (id, wait) in part.approvals {
+                state
+                    .approvals
+                    .entry(id)
+                    .and_modify(|old| {
+                        old.until = old.until.max(wait.until);
+                        old.guarded |= wait.guarded;
+                    })
+                    .or_insert(wait);
+            }
+        }
+        if before.0 == state.proof.sessions && before.1 == state.approvals {
+            return Ok(false);
+        }
+        state.ask.clone_from(&ask.id);
+        state.step = 0;
         save(tx, &id, generation, &state)?;
         Ok(true)
     })
@@ -348,7 +416,6 @@ fn evidence(
 }
 
 fn carry(
-    daemon: &Daemon,
     arc: &ArcStore,
     ask: &ouro_arc::Record,
     step: usize,
@@ -357,9 +424,6 @@ fn carry(
     now: u64,
 ) -> ouro_arc::Result<usize> {
     let stem = stem(&ask.id, step);
-    if step == 0 && awaiting_approval(daemon, arc, ask, step, sessions, now)? {
-        return Ok(0);
-    }
     let evidence = evidence(arc, &ask.body, sessions, &stem)?;
     if let Some(record) = arc.get_record(KIND, &stem)? {
         let state: Carry = serde_json::from_value(record.body)?;
@@ -488,19 +552,132 @@ fn awaiting_approval(
         .transpose()?
         .unwrap_or_default();
     let mut approvals = BTreeMap::new();
-    // Checkpoints and their approval authority stay local. Other copies only need to know
-    // this work is waiting, and when that real wait expires.
-    for (id, until) in &state.approvals {
-        if now < *until && arc.approval_disposition(id)?.is_none() {
-            approvals.insert(id.clone(), *until);
+    let mut unknown = BTreeSet::new();
+    // Share wait facts, not checkpoints or authority. An expired execution lease does not
+    // prove the outside action stopped: only original approval recovery can settle that.
+    for (id, wait) in &state.approvals {
+        match arc.approval_disposition(id)? {
+            Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown) => {
+                approvals.insert(
+                    id.clone(),
+                    ApprovalWait {
+                        until: wait.until,
+                        guarded: true,
+                    },
+                );
+                unknown.insert(id.clone());
+            }
+            Some(_) => {}
+            None if wait.guarded => {
+                approvals.insert(id.clone(), wait.clone());
+                if now >= wait.until {
+                    unknown.insert(id.clone());
+                }
+            }
+            None if now < wait.until => {
+                approvals.insert(id.clone(), wait.clone());
+            }
+            None => {}
         }
     }
     let continuation = state.task.as_ref().map(|id| format!("scheduled:{id}"));
-    for checkpoint in arc.list_approvals(Some(now))? {
+    for checkpoint in arc.list_approvals(None)? {
         if sessions.contains(&checkpoint.session_id)
+            || state.proof.sessions.contains(&checkpoint.session_id)
+            || (step == 0
+                && ask.body["origin"]["key"].as_str() == Some(checkpoint.session_id.as_str()))
             || continuation.as_deref() == Some(checkpoint.session_id.as_str())
+            || state.approvals.contains_key(&checkpoint.id)
         {
-            approvals.insert(checkpoint.id, checkpoint.expires_at_ms);
+            use ouro_core::policy::ApprovalStage;
+            let owner = match &checkpoint.stage {
+                ApprovalStage::Pending => checkpoint.pending_hold.as_ref().map(|h| {
+                    (
+                        h.owner_pid,
+                        h.owner_host.as_str(),
+                        h.claim_id.as_str(),
+                        h.lease_expires_at_ms,
+                    )
+                }),
+                ApprovalStage::Executing {
+                    owner_pid,
+                    owner_host,
+                    claim_id,
+                    lease_expires_at_ms,
+                    ..
+                }
+                | ApprovalStage::Executed {
+                    owner_pid,
+                    owner_host,
+                    claim_id,
+                    lease_expires_at_ms,
+                    ..
+                }
+                | ApprovalStage::Expiring {
+                    owner_pid,
+                    owner_host,
+                    claim_id,
+                    lease_expires_at_ms,
+                    ..
+                } => Some((
+                    *owner_pid,
+                    owner_host.as_str(),
+                    claim_id.as_str(),
+                    *lease_expires_at_ms,
+                )),
+            };
+            let live = owner.is_some_and(|(pid, host, claim, lease)| {
+                ouro_core::turn::is_execution_owner_live(
+                    pid,
+                    host,
+                    claim,
+                    lease,
+                    now,
+                    ouro_core::turn::local_host_id(),
+                    &ouro_core::turn::is_os_pid_alive,
+                )
+            });
+            if owner.is_some() {
+                let until = checkpoint
+                    .expires_at_ms
+                    .max(owner.map_or(0, |(_, _, _, lease)| lease));
+                approvals.insert(
+                    checkpoint.id.clone(),
+                    ApprovalWait {
+                        until,
+                        guarded: true,
+                    },
+                );
+                if live {
+                    unknown.remove(&checkpoint.id);
+                } else {
+                    unknown.insert(checkpoint.id);
+                }
+            } else if arc.approval_disposition(&checkpoint.id)?
+                == Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown)
+            {
+                approvals.insert(
+                    checkpoint.id.clone(),
+                    ApprovalWait {
+                        until: checkpoint.expires_at_ms,
+                        guarded: true,
+                    },
+                );
+                unknown.insert(checkpoint.id);
+            } else {
+                unknown.remove(&checkpoint.id);
+                if now < checkpoint.expires_at_ms {
+                    approvals.insert(
+                        checkpoint.id,
+                        ApprovalWait {
+                            until: checkpoint.expires_at_ms,
+                            guarded: false,
+                        },
+                    );
+                } else {
+                    approvals.remove(&checkpoint.id);
+                }
+            }
         }
     }
     let waiting = !approvals.is_empty();
@@ -510,6 +687,22 @@ fn awaiting_approval(
         state.approvals = approvals;
         arc.transaction(|tx| save(tx, &id, generation, &state))?;
         daemon.mark_snapshots_dirty();
+    }
+    if !unknown.is_empty() {
+        let detail = format!(
+            "Approval outcome or owner unknown for {}. Agent-runnable: run \
+             `ouro-v2 approvals --json` and reconcile the original approval checkpoint and \
+             its outside outcome before continuing this promise. \
+             Do not repeat the underlying action or request replacement approval.",
+            unknown.into_iter().collect::<Vec<_>>().join(", ")
+        );
+        if let Some(session) = ask.body["origin"]["key"].as_str() {
+            arc.record_steer(&format!("{id}:approval-unresolved"), session, &detail, now)?;
+        }
+        return Err(ouro_arc::ArcError::Invalid {
+            what: "promise continuation",
+            detail,
+        });
     }
     Ok(waiting)
 }
@@ -688,7 +881,7 @@ mod tests {
             self.arc.complete_turn(session).unwrap();
         }
 
-        fn approval(&self, session: &str) {
+        fn approval(&self, session: &str) -> ouro_core::policy::ApprovalCheckpoint {
             let mut checkpoint = ouro_core::policy::ApprovalCheckpoint::new(
                 &ouro_core::SeqRng::default(),
                 "carry-proof",
@@ -706,6 +899,7 @@ mod tests {
             checkpoint.asker_trust = Trust::Own;
             checkpoint.min_approver_trust = Trust::Own;
             ouro_core::policy::ApprovalStore::put(&self.arc, &checkpoint).unwrap();
+            checkpoint
         }
 
         fn task(&self, id: &str, status: &str, at: Option<u64>) -> ScheduledTask {
@@ -910,6 +1104,93 @@ mod tests {
     }
 
     #[test]
+    fn guarded_approval_expiry_requires_original_recovery_not_another_copy_of_the_work() {
+        use ouro_core::policy::{
+            ApprovalDisposition, ApprovalStage, ApprovalStore, ExecutionOwner,
+        };
+        for pending_hold in [false, true] {
+            let w = World::new();
+            w.began("helper", Trust::Own);
+            let mut checkpoint = w.approval("helper");
+            checkpoint.expires_at_ms = NOW - 1;
+            let owner = ExecutionOwner {
+                owner_pid: 0,
+                owner_host: "synthetic-remote".into(),
+                claim_id: "synthetic-claim".into(),
+                lease_expires_at_ms: NOW + 1_000,
+                predecessor_id: None,
+            };
+            if pending_hold {
+                checkpoint.pending_hold = Some(owner);
+            } else {
+                checkpoint.stage = ApprovalStage::Executing {
+                    approved: true,
+                    owner_pid: owner.owner_pid,
+                    owner_host: owner.owner_host,
+                    claim_id: owner.claim_id,
+                    lease_expires_at_ms: owner.lease_expires_at_ms,
+                };
+            }
+            ApprovalStore::put(&w.arc, &checkpoint).unwrap();
+            assert_eq!(scan(&w.daemon).unwrap(), 0);
+            ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+            let other = World::new();
+            ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+            assert_eq!(scan(&other.daemon).unwrap(), 0);
+            other.clock.advance(1_001);
+            let error = scan(&other.daemon).unwrap_err().to_string();
+            assert!(error.contains("reconcile the original"), "{error}");
+            assert!(other.wakes().is_empty());
+            w.clock.advance(1_001);
+            assert!(scan(&w.daemon).is_err());
+            assert!(w.wakes().is_empty());
+            w.arc
+                .retire_approval_with_disposition(&checkpoint.id, ApprovalDisposition::Executed)
+                .unwrap();
+            assert_eq!(scan(&w.daemon).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn an_unknown_approval_outcome_is_not_resolution() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        let checkpoint = w.approval("helper");
+        scan(&w.daemon).unwrap();
+        w.arc
+            .retire_approval_with_disposition(
+                &checkpoint.id,
+                ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+            )
+            .unwrap();
+        assert!(scan(&w.daemon).is_err());
+        assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn a_finished_helpers_approval_follows_it_into_tell_only() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.approval("helper");
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("kept");
+        body["told"] = json!(false);
+        body["steps"][0]["done"] = json!("Finished the proof.");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.wakes().is_empty());
+        let state = w.arc.get_record(KIND, &stem("proof", 0)).unwrap().unwrap();
+        assert!(!state.body["approvals"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_resumable_approval_keeps_the_original_helper_across_restart() {
         let w = World::new();
         w.began("helper", Trust::Own);
@@ -961,6 +1242,24 @@ mod tests {
         other.clock.advance(1_001);
         assert_eq!(scan(&other.daemon).unwrap(), 1);
         assert_eq!(other.wakes().len(), 2);
+
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("kept");
+        body["told"] = json!(false);
+        body["steps"][0]["done"] = json!("Finished the proof.");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        assert_eq!(w.wakes().len(), 1);
+        assert!(w.arc.get_record(KIND, &stem("proof", 1)).unwrap().is_none());
+        let report = w.arc.get_record(KIND, &stem("proof", 0)).unwrap().unwrap();
+        assert!(!report.body["approvals"].as_object().unwrap().is_empty());
     }
 
     #[test]
@@ -1161,12 +1460,23 @@ mod tests {
         w.approval("imessage:synthetic-chat");
         assert_eq!(scan(&w.daemon).unwrap(), 0);
         w.clock.advance(1_001);
-        for _ in 0..STOP_AFTER {
+        for unchanged in 0..STOP_AFTER {
             assert_eq!(scan(&w.daemon).unwrap(), 1);
             let prompt = w.wakes().into_iter().find(|t| t.enabled).unwrap().prompt;
             assert!(prompt.contains("not permission"));
             assert!(!prompt.contains("Promise-Step:"));
+            let state = w.arc.get_record(KIND, &stem("proof", 0)).unwrap().unwrap();
+            assert_eq!(state.body["unchanged"], unchanged);
             w.end_wake();
+            let key =
+                format!("tool:send_message:imessage:synthetic-chat:unrelated-{unchanged}:content");
+            w.arc.begin_side_effect_with_payload(&SideEffectAttempt {
+                idempotency_key:&key, action:"sense.outbound", digest:"unrelated",
+                supports_idempotency:true, can_reconcile:false,
+            }, &json!({"transport":"synthetic", "conversation_id":"synthetic-chat", "text":format!("Unrelated reply {unchanged}")}), None, NOW).unwrap();
+            w.arc
+                .record_receipt(&key, &json!({"delivered":true}), NOW)
+                .unwrap();
         }
         assert!(scan(&w.daemon).is_err());
         assert_eq!(w.wakes().len(), STOP_AFTER as usize);
