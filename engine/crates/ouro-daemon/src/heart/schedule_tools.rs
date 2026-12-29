@@ -586,7 +586,7 @@ impl ScheduleTools {
                 "machine": machine,
                 "last_receipt": last_receipt,
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
-                "wrote": hand_off::wrote(&self.store, &task.id),
+                "wrote": hand_off::wrote(&self.store, &task.id, task.machine_id.as_deref()),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -1239,7 +1239,7 @@ impl ToolExecutor for ScheduleTools {
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` the last thing it wrote."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
                     }

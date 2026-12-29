@@ -59,6 +59,10 @@ pub(crate) struct HandOff {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     said: Vec<Said>,
     said_n: u32,
+    /// What it wrote that the asker is shown with a link's key hidden, whole: `last_wrote` says
+    /// it can be looked up, also once the job has written more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<String>,
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
@@ -108,6 +112,14 @@ impl HandOff {
     fn tell(&mut self, kind: Kind, text: String) {
         self.news_n += 1;
         self.news = Some(News { kind, text });
+    }
+
+    /// Keeps `text`, which the asker is shown by `last_wrote`, if that hides part of it.
+    fn keep_hidden(&mut self, text: &str) {
+        let text = text.trim();
+        if hide_link_keys(text) != text && !self.hidden.iter().any(|t| t == text) {
+            self.hidden.push(text.into());
+        }
     }
 
     /// The news has reached the asker, or is on its way in a reminder of its own.
@@ -516,6 +528,9 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
+        if stopped.is_some() {
+            job.keep_hidden(&text);
+        }
         job.ended = Some(Ended { stopped, text });
         Ok(())
     })
@@ -660,14 +675,17 @@ fn last_wrote(text: &str) -> String {
 }
 
 const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
-    list_scheduled_tasks with the job's `id` shows it whole in `wrote`.)";
+    list_scheduled_tasks with the job's `id` shows this whole in `wrote`, read from the machine \
+    the job ran on.)";
 
-/// The last thing job `id` wrote, whole. `None` when `id` isn't a handed-off job or it wrote
-/// nothing.
-pub(crate) fn wrote(arc: &ArcStore, id: &str) -> Option<String> {
-    of(arc, id)?;
-    let text = last_text(&saved_history(arc, &format!("scheduled:{id}")));
-    (!text.trim().is_empty()).then_some(text)
+/// What job `id` wrote that its asker was shown with a link's key hidden, whole and oldest first.
+pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<Value> {
+    let job = of(arc, id)?;
+    // A copied database has the job as it was then.
+    if arc.elsewhere()(machine) {
+        return Some(json!("only the job's own `machine` can show this"));
+    }
+    (!job.hidden.is_empty()).then(|| json!(job.hidden))
 }
 
 fn how_it_ended(ended: &Ended) -> String {
@@ -730,6 +748,7 @@ fn step(
                     |why| format!("Its last try failed ({why}), and it will be tried again."),
                 );
                 let wrote = last_text(&saved_history(arc, &session));
+                job.keep_hidden(&wrote);
                 let wrote = match wrote.trim() {
                     "" => String::new(),
                     wrote => format!(" {}", last_wrote(wrote)),
@@ -759,10 +778,12 @@ fn step(
         }
         status if job.ended.is_none() => {
             // A build that doesn't keep how it went ran it.
-            job.ended = Some(Ended {
-                stopped: (status == "failed").then(|| "its turn failed".into()),
-                text: last_text(&saved_history(arc, &session)),
-            });
+            let text = last_text(&saved_history(arc, &session));
+            let stopped = (status == "failed").then(|| "its turn failed".into());
+            if stopped.is_some() {
+                job.keep_hidden(&text);
+            }
+            job.ended = Some(Ended { stopped, text });
         }
         _ => {}
     }
