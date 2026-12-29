@@ -2134,6 +2134,56 @@ fn tell(messages: &mut Vec<Message>, line: &str) {
 /// above.
 const OWN_STEPS_LEFT_OUT: &str = "This turn's oldest steps are too long to show here. They did run: before you repeat a call that sends or changes something, check whether it was done.";
 
+/// Where turn `key`'s last step in `history` starts, whatever other turns and sends came after it.
+fn last_own_step(history: &[Message], key: &str) -> Option<usize> {
+    let (mut own, mut last) = (false, None);
+    for (i, message) in history.iter().enumerate() {
+        if let Some(turn) = resume::turn_key(message) {
+            own = turn == key;
+        } else if own && message.role == Role::Assistant && !message.proactive_outbound {
+            last = Some(i);
+        }
+    }
+    last
+}
+
+/// About how long the messages from `own` on are that a request leaves out: all of `dropped` but
+/// the question, which it keeps.
+fn left_out_tokens(dropped: &[Message], own: usize, question: Option<usize>) -> usize {
+    let steps = dropped.iter().enumerate().skip(own);
+    let steps = steps.filter(|(i, _)| Some(*i) != question);
+    steps
+        .map(|(_, m)| estimate_tokens(std::slice::from_ref(m)))
+        .sum()
+}
+
+#[cfg(test)]
+mod long_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turns_last_step_is_its_own_whatever_came_after_it() {
+        let step = || Message::assistant_text("Booked.");
+        let opens = |key| resume::mark(Message::user_text("Book a table"), key);
+        let sent = step().with_proactive_outbound();
+        let first = [opens("k"), step(), step()];
+        assert_eq!(last_own_step(&first, "k"), Some(2));
+        let after_a_send = [&first[..], &[sent]].concat();
+        assert_eq!(last_own_step(&after_a_send, "k"), Some(2));
+        let after_a_turn = [&first[..], &[opens("x"), step()]].concat();
+        assert_eq!(last_own_step(&after_a_turn, "k"), Some(2));
+        assert_eq!(last_own_step(&after_a_turn, "new"), None);
+    }
+
+    #[test]
+    fn a_question_that_only_moved_is_not_left_out() {
+        let dropped = ["Older.", "Question?", "Step."].map(Message::user_text);
+        assert_eq!(left_out_tokens(&dropped[..2], 1, Some(1)), 0);
+        assert!(left_out_tokens(&dropped, 1, Some(1)) > 0);
+        assert_eq!(left_out_tokens(&dropped[..1], 1, None), 0);
+    }
+}
+
 impl<'a> TrimmingExecutor<'a> {
     fn new(
         inner: &'a dyn ModelExecutor,
@@ -2194,10 +2244,9 @@ impl<'a> TrimmingExecutor<'a> {
     /// goes on from, whose results it may not have answered yet.
     fn cut_limit(&self, history: &[Message]) -> usize {
         let start = self.guard.start.min(history.len());
-        let step = history[..start]
-            .iter()
-            .rposition(|m| m.role == Role::Assistant);
-        step.unwrap_or(start)
+        self.turn
+            .and_then(|turn| last_own_step(&history[..start], turn))
+            .unwrap_or(self.keep_from)
     }
 
     /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
@@ -2222,14 +2271,9 @@ impl<'a> TrimmingExecutor<'a> {
     fn measured_prompt_tokens(&self) -> Option<u64> {
         let state = self.state();
         let measured = state.last_prompt_tokens.load(Ordering::SeqCst);
-        let whole = if state.own_tokens > 0 {
-            // With those steps, which stay saved, it was too long.
-            let own = u64::try_from(state.own_tokens).unwrap_or(u64::MAX);
-            let window = u64::try_from(self.budget.context_window).unwrap_or(u64::MAX);
-            measured.saturating_add(own).max(window)
-        } else {
-            measured
-        };
+        // The steps left out stay saved.
+        let own = u64::try_from(state.own_tokens).unwrap_or(u64::MAX);
+        let whole = measured.saturating_add(own);
         (measured > 0 && !state.partial).then_some(whole)
     }
 
@@ -2295,7 +2339,7 @@ impl<'a> TrimmingExecutor<'a> {
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
                     notice.attach(&mut messages, can_peek);
                 }
-                if state.dropped > self.keep_from {
+                if state.own_tokens > 0 {
                     tell(&mut messages, OWN_STEPS_LEFT_OUT);
                 }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
@@ -2408,8 +2452,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             let before = state.dropped;
             state.dropped += cut;
             let (dropped, kept) = guarded.split_at(state.dropped);
-            state.own_tokens = estimate_tokens(dropped.get(self.keep_from..).unwrap_or_default());
             state.opened = self.opening(dropped);
+            state.own_tokens = left_out_tokens(dropped, self.keep_from, state.opened);
             let unsettled = &self.unsettled_sends;
             let mut left = outbound_record::left_by_cut(dropped, kept, state.opened, unsettled);
             // The question goes on as the viewer may hear it.
