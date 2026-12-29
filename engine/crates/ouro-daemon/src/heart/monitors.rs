@@ -30,6 +30,7 @@
 
 use crate::Daemon;
 use crate::heart::obligations;
+use crate::proprioception::related::cards_named;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
@@ -1049,19 +1050,10 @@ pub(crate) fn watched(
         let monitor = of(arc, &t.id)?;
         let live = live_on_board(t, Some(&monitor), paused);
         let words = format!("{} {}", t.prompt, monitor.command);
-        let mut cards: Vec<String> = words
-            .split(|c: char| !(c.is_ascii_alphanumeric() || "-_/".contains(c)))
-            .flat_map(|path| path.split('/').zip(path.split('/').skip(1)))
-            .filter(|(track, slug)| !track.is_empty() && slug.contains('-'))
-            .map(|(track, slug)| format!("{track}/{slug}"))
-            .collect();
-        cards.sort();
-        cards.dedup();
-        cards.retain(|c| obligations::is_card(arc, root, c));
         Some(Watched {
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
-            cards,
+            cards: cards_named(root, &words).into_iter().collect(),
             steps: assigned_steps(t)
                 .filter(|_| live)
                 .map(str::to_owned)

@@ -1,0 +1,1 @@
+A watch that names its card only in words is no longer said to name none. On another machine, the card now counts even if its name has no hyphen, so an open card with a live watch there isn't listed as having nothing set. On the same machine, finished and archived cards count too.

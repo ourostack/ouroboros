@@ -18,7 +18,7 @@ use crate::heart::obligations::{
 };
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
-use crate::proprioception::related::{Desk, OpenCards, about};
+use crate::proprioception::related::{Desk, OpenCards, about, cards_named};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
@@ -490,12 +490,13 @@ impl View<'_> {
             for key in monitors::assigned_steps(task) {
                 if let Some(id) = mark(key, format!("{who} {}", task.id)) {
                     assigned.insert((&task.id, id));
-                    named_card |= open.updated.contains_key(id);
+                    named_card |= id.contains('/');
                 }
             }
             if !named_card
                 && watch.is_some_and(|m| m.max_wakes > 1)
                 && !open.updated.keys().any(|id| names(words, id))
+                && cards_named(self.bundle_root, words).is_empty()
             {
                 board.unnamed.push(task.prompt.clone());
             }
@@ -794,7 +795,7 @@ fn id_part(c: char) -> bool {
 }
 
 /// Whether `text` names `id`, not only a longer id that it is part of.
-fn names(text: &str, id: &str) -> bool {
+pub(super) fn names(text: &str, id: &str) -> bool {
     text.match_indices(id).any(|(at, _)| {
         !text[..at].ends_with(id_part) && !text[at + id.len()..].starts_with(id_part)
     })
