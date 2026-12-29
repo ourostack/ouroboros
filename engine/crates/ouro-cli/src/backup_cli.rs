@@ -1071,6 +1071,7 @@ pub(crate) fn reply(out: OutcomeBuilder, text: String) -> ExecResult {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -1256,23 +1257,40 @@ mod tests {
 
     #[test]
     fn a_disconnected_or_unusable_daemon_reply_is_not_a_failed_backup() {
-        for body in [None, Some("{\"ok\":true}"), Some("not json")] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            ControlClient::new(format!("http://{}", listener.local_addr().unwrap()), "test")
+                .with_backup_timeout(Duration::from_secs(5));
+        let worker = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = String::new();
+            io::BufReader::new(&mut peer)
+                .read_line(&mut request)
+                .unwrap();
+            assert!(request.starts_with("POST /v1/backup "));
+            peer.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let (value, text) = outcome(daemon_reply(dir.path(), &client));
+        worker.join().unwrap();
+        assert_eq!(value["state"], "uncertain", "{value}");
+        assert_eq!(value["postcondition"]["holds"], Value::Null);
+        assert!(!text.contains("could not back up") && !text.contains("ouro-v2 down"));
+
+        for body in ["{\"ok\":true}", "not json"] {
             let dir = tempfile::tempdir().unwrap();
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let client = ControlClient::new(format!("http://{}", server.server_addr()), "test");
+            let client = ControlClient::new(format!("http://{}", server.server_addr()), "test")
+                .with_backup_timeout(Duration::from_secs(5));
             let worker = thread::spawn(move || {
                 let request = server
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
                     .unwrap();
-                if let Some(body) = body {
-                    request
-                        .respond(tiny_http::Response::from_string(body))
-                        .unwrap();
-                } else {
-                    // Drop the connection after accepting the request, without sending a result.
-                    let _ = request.into_writer();
-                }
+                request
+                    .respond(tiny_http::Response::from_string(body))
+                    .unwrap();
             });
             let (value, text) = outcome(daemon_reply(dir.path(), &client));
             worker.join().unwrap();
