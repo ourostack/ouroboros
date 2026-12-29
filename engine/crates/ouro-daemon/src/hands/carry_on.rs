@@ -52,7 +52,7 @@ pub(crate) enum Asker<'a> {
     /// A session here, which has the answer once it is given.
     Session(&'a str),
     /// One question of another Mac. Its answer can get lost on the way, so it is given as often
-    /// as it is asked for.
+    /// as it is asked for. A failure is given once: what caused it may be gone by the next ask.
     Far(&'a str),
 }
 
@@ -108,8 +108,8 @@ pub(crate) fn look(
         if let Some((at, answer)) = &this.ended {
             let done = Looked::Done(answer.clone(), at.elapsed());
             match asker {
-                Asker::Session(_) => this.waits.remove(session),
-                Asker::Far(_) => this.waits.insert(session.into()),
+                Asker::Far(_) if answer.is_ok() => this.waits.insert(session.into()),
+                _ => this.waits.remove(session),
             };
             return done;
         }
@@ -176,6 +176,21 @@ mod tests {
         assert!(matches!(broke, Looked::Done(Err(why), _) if why.contains("bug in Ouro")));
         assert_eq!(behind("look-of-before", "s"), Some(Behind::AskAgain));
         assert_eq!(behind("job-1", "s"), None);
+    }
+
+    #[test]
+    fn another_macs_question_gets_its_answer_again_but_looks_again_after_a_failure() {
+        let ask = |answer: Answer| {
+            let within = (&SystemClock as &dyn Clock, Duration::from_secs(60));
+            let far = Asker::Far("one");
+            match look("far", far, within, &CancelToken::new(), || answer) {
+                Looked::Done(answer, _) => answer,
+                _ => panic!("it still runs"),
+            }
+        };
+        assert_eq!(ask(Err("no access".into())), Err("no access".into()));
+        assert_eq!(ask(Ok("found".into())), Ok("found".into()));
+        assert_eq!(ask(Ok("anew".into())), Ok("found".into()));
     }
 
     #[test]
