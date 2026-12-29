@@ -869,7 +869,7 @@ impl ScheduleTools {
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
-        let noted = asks::note_cancel(&self.store, id, &ctx.session_id);
+        let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
         if let Some(hook) = &self.on_arc_write {
             hook();
         }

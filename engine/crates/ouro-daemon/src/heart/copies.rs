@@ -25,6 +25,7 @@
 use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
+use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until};
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
@@ -1438,6 +1439,9 @@ impl Copies {
                     now.machine_id = machine_id;
                     if known.body.status != "running" && now != known.body {
                         let (id, gen_) = (&known.id, known.generation);
+                        if now.status == "cancelled" && known.body.status != "cancelled" {
+                            asks::note_cancel(&self.store, id, &self.place.machine)?;
+                        }
                         let body = serde_json::to_value(&now)?;
                         self.store
                             .cas_update(KIND_SCHEDULED_TASKS, id, gen_, &body)?;
