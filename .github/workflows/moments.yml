@@ -18,6 +18,9 @@ on:
         type: choice
         options: [moments, passing-asks, chat-delivery]
         default: moments
+      chat-kinds:
+        description: "Chat delivery cases as a JSON list; select only missing or invalid controls"
+        default: '["ask","card","three","ordinary","coding"]'
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -195,7 +198,7 @@ jobs:
       # Match the existing moments lane's model-account rate-limit allowance.
       max-parallel: 2
       matrix:
-        kind: [ask, card, three, ordinary, coding]
+        kind: ${{ fromJSON(inputs.chat-kinds) }}
         version: [before, after]
     steps:
       - uses: actions/checkout@v6

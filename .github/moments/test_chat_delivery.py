@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 spec = importlib.util.spec_from_file_location(
@@ -147,6 +147,139 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(used["card_create_calls"], 4)
         self.assertEqual(used["cards_created"], 1)
         self.assertIsNone(used["desk_actions"][2]["result"])
+
+    def test_delegation_evidence_distinguishes_failure_and_keeps_independent_outputs(self):
+        evidence = []
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "sessions").mkdir()
+            for failed in (False, True):
+                (state / "sessions/parent.history.json").write_text(json.dumps([
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "try-name", "name": "delegate",
+                         "input": {"task": "Invent an independent bun name"}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "try-name",
+                         "is_error": failed, "content": "Failed" if failed else "Cardamom Cloud"}]}
+                ]))
+                (state / "sessions/child.history.json").write_text(json.dumps([
+                    {"role": "assistant", "content": [
+                        {"type": "text", "text": "My independent name is Cardamom Cloud."}]}]))
+                evidence.append(trial.tools_used(SimpleNamespace(state=state)))
+        self.assertNotEqual(evidence[0], evidence[1])
+        self.assertFalse(evidence[0]["delegation_actions"][0]["result"]["is_error"])
+        self.assertTrue(evidence[1]["delegation_actions"][0]["result"]["is_error"])
+        self.assertEqual(evidence[0]["delegation_actions"][0]["input"]["task"],
+                         "Invent an independent bun name")
+        self.assertEqual(evidence[0]["session_outputs"]["child.history.json"],
+                         ["My independent name is Cardamom Cloud."])
+
+    def test_native_child_result_and_failures_are_kept_without_a_saved_child_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "sessions").mkdir()
+            blocks = [
+                {"type": "tool_use", "id": "spawn", "name": "subagent_spawn",
+                 "input": {"task": "Invent an independent bun name"}},
+                {"type": "tool_result", "tool_use_id": "spawn",
+                 "content": '{"id":"synthetic-child"}'},
+                {"type": "tool_use", "id": "wait", "name": "subagent_wait",
+                 "input": {"id": "synthetic-child"}},
+                {"type": "tool_result", "tool_use_id": "wait", "content":
+                 '{"status":"completed","summary":"My independent name is Cardamom Cloud."}'},
+                {"type": "tool_use", "id": "other", "name": "future_child_tool", "input": {}},
+                {"type": "tool_result", "tool_use_id": "other", "is_error": True,
+                 "content": "synthetic failure"}]
+            (state / "sessions/parent.history.json").write_text(json.dumps([
+                {"role": "assistant", "content": blocks}]))
+            used = trial.tools_used(SimpleNamespace(state=state))
+        self.assertEqual(len(used["delegation_actions"]), 2)
+        self.assertIn("Cardamom Cloud", used["delegation_actions"][1]["result"]["content"])
+        self.assertTrue(used["tool_actions"][-1]["result"]["is_error"])
+        self.assertEqual(used["tool_actions"][-1]["tool"], "future_child_tool")
+
+    def test_coding_timeout_keeps_saved_operator_desk_and_tail_evidence_but_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "sessions").mkdir()
+            (root / "sessions/coding.history.json").write_text(json.dumps([
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "finish", "name": "mcp__desk__task_update",
+                     "input": {"status": "done"}},
+                    {"type": "text", "text": "Asked: add\nDelivered: implemented\nAccept or send back?"}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "finish", "content": "updated"}]}]))
+            world = SimpleNamespace(
+                root=root, state=root, start=lambda: None,
+                control=MagicMock(side_effect=TimeoutError("synthetic timeout")),
+                bb=SimpleNamespace(snapshot_bubbles=lambda: [], snapshot=lambda: {"calls": []}),
+                log_tail=lambda name: f"{name}: provider waiting")
+            context = MagicMock()
+            context.__enter__.return_value = world
+            with patch.object(trial.li, "World", return_value=context), \
+                    patch.object(trial, "configure", return_value=root), \
+                    patch.object(trial.Phone, "observe_tail",
+                                 return_value={"complete": True}) as tail:
+                row = trial.play({"model": "synthetic"}, None, "coding", 1)
+        tail.assert_called_once()
+        self.assertIn("TimeoutError", row["error"])
+        self.assertIn("Accept or send back?", row["coding_conversation"][0]["text"])
+        self.assertEqual(row["desk_actions"][0]["result"]["content"], "updated")
+        self.assertTrue(row["tail"]["complete"])
+        self.assertIn("provider waiting", row["diagnostics"]["daemon_log_tail"])
+        self.assertEqual(row["observation_status"], "incomplete")
+        self.assertIn("execution_error", row["observation_gaps"])
+
+    def test_empty_or_partly_missing_controls_are_not_clean_observations(self):
+        coding = {"kind": "coding", "coding_status": 200, "tail": {"complete": True}}
+        self.assertIn("operator_reply", trial.observation_gaps(coding))
+        stalled = {"kind": "ordinary", "tail": {"complete": False},
+                   "first_tail": {"complete": False}}
+        self.assertEqual(set(trial.observation_gaps(stalled)),
+                         {"quiet_tail", "candidate_answer", "first_quiet_tail", "followup_answer"})
+        corrected = {"kind": "ordinary", "candidate_answer_s": 1, "followup_answer_s": 200,
+                     "first_tail": {"complete": True}, "tail": {"complete": True}}
+        self.assertEqual(trial.observation_gaps(corrected), [])
+
+    def test_incomplete_observation_stops_the_cell_before_another_configured_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("ouro-v2", "sense-imessage"):
+                (root / name).touch()
+            secret = root / "synthetic-secrets.json"
+            secret.write_text(json.dumps({"providerContract": [
+                {"model": "gpt-6.1-sol", "config": {"token": "fake"}},
+                {"model": "gpt-6.1-sol", "config": {"token": "other-fake"}}]}))
+            args = ["chat-delivery.py", "--bin-dir", str(root), "--secrets-file", str(secret),
+                    "--kind", "coding", "--label", "test", "--rounds", "3",
+                    "--out", str(root / "observations.jsonl")]
+            incomplete = {"kind": "coding", "observation_gaps": ["operator_reply"],
+                          "observation_status": "incomplete"}
+            with patch.object(trial.sys, "argv", args), \
+                    patch.object(trial.li, "Context"), \
+                    patch.object(trial.li, "fetch_desk", return_value=None), \
+                    patch.object(trial, "play", return_value=incomplete) as play, \
+                    patch("builtins.print"):
+                self.assertEqual(trial.main(), 0)
+            self.assertEqual(play.call_count, 1)
+            saved = [json.loads(line) for line in (root / "observations.jsonl").read_text().splitlines()]
+            self.assertEqual(saved, [incomplete])
+
+    def test_new_evidence_fields_are_scrubbed_before_json_escaping(self):
+        secret = 'tiny"key'
+        root = r"C:\fictional-world"
+        evidence = {
+            "delegation_actions": [{"input": {"task": root}, "result": {"content": secret}}],
+            "desk_actions": [{"result": {"content": f"token={secret}"}}],
+            "diagnostics": {"daemon_log_tail": f"{root}: token={secret}"},
+            "session_outputs": {"child.history.json": [secret]}}
+        clean = trial.scrub(evidence, [(secret, "[hidden]"), (root, "<synthetic-world>")])
+        encoded = json.dumps(clean)
+        self.assertNotIn(secret, encoded)
+        self.assertNotIn(root, encoded)
+        self.assertEqual(clean["delegation_actions"][0]["result"]["content"], "[hidden]")
+        self.assertEqual(clean["diagnostics"]["daemon_log_tail"],
+                         "<synthetic-world>: token=[hidden]")
 
 
 if __name__ == "__main__":

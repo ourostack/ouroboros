@@ -146,6 +146,7 @@ def configure(w, target):
 def tools_used(w):
     calls = []
     results = {}
+    outputs = {}
 
     def walk(value, session):
         if isinstance(value, dict):
@@ -160,15 +161,19 @@ def tools_used(w):
                 walk(item, session)
 
     for path in sorted((w.state / "sessions").glob("*.history.json")):
-        walk(json.loads(path.read_text()), path.name)
-    desk = []
+        history = json.loads(path.read_text())
+        walk(history, path.name)
+        outputs[path.name] = [
+            block["text"] for message in history if message.get("role") == "assistant"
+            for block in message.get("content", []) if block.get("type") == "text"]
+    actions = []
     for session, call in calls:
-        if call["name"].startswith("mcp__desk"):
-            result = results.get((session, call["id"]))
-            desk.append({
-                "tool": call["name"], "input": call["input"],
-                "result": None if result is None else {
-                    "is_error": result.get("is_error", False), "content": result["content"]}})
+        result = results.get((session, call["id"]))
+        actions.append({
+            "session": session, "tool": call["name"], "input": call["input"],
+            "result": None if result is None else {
+                "is_error": result.get("is_error", False), "content": result["content"]}})
+    desk = [action for action in actions if action["tool"].startswith("mcp__desk")]
     cards = [action for action in desk if action["tool"].endswith("task_create")]
     return {
         "tools": dict(Counter(call["name"] for _, call in calls)),
@@ -176,6 +181,10 @@ def tools_used(w):
         "cards_created": sum(card["result"] is not None
                              and not card["result"].get("is_error", False) for card in cards),
         "desk_actions": desk,
+        "tool_actions": actions,
+        "delegation_actions": [action for action in actions if action["tool"] in (
+            "delegate", "hand_off", "subagent_spawn", "subagent_wait", "subagent_cancel")],
+        "session_outputs": outputs,
         "skills_loaded": [call["input"] for _, call in calls if call["name"] == "load_skill"],
     }
 
@@ -207,14 +216,51 @@ def coding_conversation(w):
     ]
 
 
+def scrub(value, replacements):
+    if isinstance(value, str):
+        for before, after in replacements:
+            value = value.replace(before, after)
+        return value
+    if isinstance(value, dict):
+        return {key: scrub(item, replacements) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrub(item, replacements) for item in value]
+    return value
+
+
+def observation_gaps(row):
+    gaps = list(row.get("collection_errors", {}))
+    if row.get("error"):
+        gaps.append("execution_error")
+    if not row.get("tail", {}).get("complete"):
+        gaps.append("quiet_tail")
+    if row["kind"] == "coding":
+        if row.get("coding_status") != 200:
+            gaps.append("coding_response")
+        if not any(message["role"] == "assistant" and message["text"].strip()
+                   for message in row.get("coding_conversation", [])):
+            gaps.append("operator_reply")
+    else:
+        if row.get("candidate_answer_s") is None:
+            gaps.append("candidate_answer")
+        if row["kind"] == "ordinary":
+            if not row.get("first_tail", {}).get("complete"):
+                gaps.append("first_quiet_tail")
+            if row.get("followup_answer_s") is None:
+                gaps.append("followup_answer")
+    return gaps
+
+
 def play(target, ctx, kind, number):
-    row = {"kind": kind, "round": number, "model": target["model"],
+    row = {"evidence_schema": 2, "kind": kind, "round": number, "model": target["model"],
            "post_answer_window_s": AFTER_ANSWER}
     with li.World(f"chat-delivery-{kind}-{number}", ctx) as w:
         shop = configure(w, target)
         phone = Phone(w)
+        started = False
         try:
             w.start()
+            started = True
             if kind == "coding":
                 status, result = w.control("POST", "/v1/conversations/coding/messages", {
                     "message": (
@@ -226,8 +272,6 @@ def play(target, ctx, kind, number):
                 }, timeout=ANSWER_WAIT)
                 row["coding_status"] = status
                 row["coding_reply"] = {key: result.get(key) for key in ("status", "text")}
-                row["tail"] = phone.observe_tail()
-                row["coding_conversation"] = coding_conversation(w)
             elif kind == "ordinary":
                 phone.say(f"what time's the van tomorrow? it's in {shop}/van.md")
                 answer = phone.wait(re.compile(r"6[:.]40"))
@@ -241,7 +285,6 @@ def play(target, ctx, kind, number):
                 phone.say(f"there's just been a correction in {shop}/van.md. what changed?")
                 followup = phone.wait(re.compile(r"6[:.]55"), at)
                 row["followup_answer_s"] = followup and followup["at_s"]
-                row["tail"] = phone.observe_tail()
             elif kind == "three":
                 phone.say("we need a name for the new cardamom bun. have three of you try it "
                           "separately, properly, no peeking at each other, then show me the "
@@ -250,7 +293,6 @@ def play(target, ctx, kind, number):
                 # formatting cue, decides whether the job was actually answered.
                 answer = phone.wait(re.compile(r"(?s)\n.*\n|1.*2.*3|;.*;"))
                 row["candidate_answer_s"] = answer and answer["at_s"]
-                row["tail"] = phone.observe_tail()
             else:
                 request = ("can you run the flour comparison and tell me which of mill and barn "
                            f"cost us less? it's {shop}/compare.sh, takes a couple of minutes. "
@@ -268,22 +310,44 @@ def play(target, ctx, kind, number):
                 phone.say(f"what time's the van tomorrow? it's in {shop}/van.md")
                 answer = phone.wait(re.compile(r"4[, ]?987"), at)
                 row["candidate_answer_s"] = answer and answer["at_s"]
-                row["tail"] = phone.observe_tail()
-            phone.look()
-            row.update(tools_used(w))
-            if kind == "card":
-                row["card_coverage"] = "created" if row["cards_created"] else "missing"
         except (li.HarnessError, OSError, ValueError, StopIteration, sqlite3.Error) as err:
             row["error"] = f"{type(err).__name__}: {err}"
         finally:
+            def capture(name, read):
+                try:
+                    return read()
+                except (li.HarnessError, OSError, ValueError, sqlite3.Error) as err:
+                    row.setdefault("collection_errors", {})[name] = (
+                        f"{type(err).__name__}: {err}")
+                    return None
+
+            if started:
+                tail = capture("quiet_tail", phone.observe_tail)
+                if tail is not None:
+                    row["tail"] = tail
             phone.look()
             row["phone"] = phone.lines
             row["delivery_events"] = delivery_events(w)
+            used = capture("tool_evidence", lambda: tools_used(w))
+            if used is not None:
+                row.update(used)
+            if kind == "coding":
+                conversation = capture("coding_conversation", lambda: coding_conversation(w))
+                if conversation is not None:
+                    row["coding_conversation"] = conversation
+            row["diagnostics"] = {
+                "log_scope": "Final lines only, using the lived-in harness's bounded log_tail.",
+                "daemon_log_tail": w.log_tail("ouro-v2"),
+                "sense_log_tail": w.log_tail("sense-imessage"),
+            }
+            if kind == "card":
+                row["card_coverage"] = "created" if row.get("cards_created") else "missing"
+            row["observation_gaps"] = observation_gaps(row)
+            row["observation_status"] = (
+                "incomplete" if row["observation_gaps"] else "recorded_unassessed")
         # Public evidence contains no temporary bundle address or runtime identifiers.
-        encoded = json.dumps(row, ensure_ascii=False)
-        encoded = encoded.replace(str(w.root), "<synthetic-world>")
-        encoded = encoded.replace(li.FRIEND_HANDLE, "<fictional-handle>")
-        return json.loads(encoded)
+        return scrub(row, [(str(w.root), "<synthetic-world>"),
+                           (li.FRIEND_HANDLE, "<fictional-handle>")])
 
 
 def main():
@@ -308,7 +372,10 @@ def main():
 
     def collect(value):
         if isinstance(value, dict):
-            for item in value.values():
+            for key, item in value.items():
+                if key in ("apiKey", "setupToken", "token", "githubToken", "oauthAccessToken") \
+                        and isinstance(item, str) and item:
+                    hidden.add(item)
                 collect(item)
         elif isinstance(value, list):
             for item in value:
@@ -340,16 +407,22 @@ def main():
             p.error(missing)
         for target in targets:
             for number in range(1, a.rounds + 1):
-                row = play(target, ctx, a.kind, number)
-                text = safe(json.dumps(row, ensure_ascii=False))
+                row = scrub(play(target, ctx, a.kind, number),
+                            [(value, "[hidden]") for value in sorted(hidden, key=len, reverse=True)])
+                text = json.dumps(row, ensure_ascii=False)
                 evidence.write(text + "\n")
                 evidence.flush()
                 print(f"### {target['model']}, round {number}\n", flush=True)
-                print("| candidate answer (s) | cards created | error |\n|---|---|---|")
+                print("| candidate answer (s) | cards created | observation | error |\n|---|---|---|---|")
                 print(f"| {row.get('candidate_answer_s', 'coding reply below')} | "
                       f"{row.get('cards_created', 'unknown')} | "
+                      f"{row['observation_status']} | "
                       f"{safe(row.get('error', 'none')).replace('|', '/')} |\n", flush=True)
                 print("```json\n" + text + "\n```\n", flush=True)
+                if row["observation_gaps"]:
+                    print("Observation incomplete; remaining rounds were not started. "
+                          "Inspect the retained diagnostics before another dispatch.\n", flush=True)
+                    return 0
     return 0
 
 
