@@ -258,32 +258,33 @@ fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Green notes for conditions that can clear while an update is being checked.
-const DISAPPEARING_GREEN_AREAS: &[&str] = &[
+/// Doctor's notes that are there only while something is unusual, so one that is gone means it is
+/// over: texts that came late, a refused turn, a turn nobody waits for, a task that runs as a
+/// guest, a paused heartbeat. A release that can't read one of these shows it on another line, such
+/// as `imessage` or the daemon's.
+///
+/// `copilot` and `sign-ins` aren't here, though they can also go when all is well: they go too when
+/// the sign-ins can't be read, and no other line has to say so.
+const PASSING_NOTES: &[&str] = &[
     "imessage arrivals",
     "refusals",
     "turns",
     "saved tasks",
     "habits",
-    "copilot",
-    "sign-ins",
 ];
 
-/// Previously green areas that are now red, unavailable, or unexpectedly absent.
+/// The areas that were green `before` and are now red or gone, other than a passing note that is
+/// gone. All of them when doctor gave no answer.
 fn lost<'a>(before: &'a BTreeSet<String>, after: Option<&[(String, bool)]>) -> Vec<&'a String> {
     let Some(after) = after else {
         return before.iter().collect();
     };
-    let after_green = green(after);
+    let still_green = green(after);
+    let over =
+        |area: &str| PASSING_NOTES.contains(&area) && !after.iter().any(|(there, _)| there == area);
     before
         .iter()
-        .filter(|area| {
-            let present = after.iter().any(|(current, _)| current == *area);
-            if !present && DISAPPEARING_GREEN_AREAS.contains(&area.as_str()) {
-                return false;
-            }
-            !after_green.contains(*area)
-        })
+        .filter(|area| !still_green.contains(*area) && !over(area))
         .collect()
 }
 
@@ -1190,7 +1191,8 @@ mod tests {
         state: RefCell<State>,
         hold: RefCell<Option<Hold>>,
         hold_during_checks: RefCell<Option<Hold>>,
-        line_change: RefCell<Option<(Vec<(String, bool)>, Vec<(String, bool)>)>>,
+        /// Doctor's lines on the old release and on the new one, instead of the usual ones.
+        line_change: RefCell<Option<[Vec<(String, bool)>; 2]>>,
         steps: RefCell<Vec<String>>,
     }
 
@@ -1381,7 +1383,7 @@ mod tests {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
             }
-            if let Some((before, after)) = self.line_change.borrow().as_ref() {
+            if let Some([before, after]) = self.line_change.borrow().as_ref() {
                 return Some(if *self.installed.borrow() == OLD {
                     before.clone()
                 } else {
@@ -1457,67 +1459,50 @@ mod tests {
         assert_eq!(world.state(), State::default());
     }
 
-    #[test]
-    fn a_healed_imessage_arrivals_line_does_not_put_back_the_release() {
+    /// An update during which doctor's lines go from `before` to `after`.
+    fn update_between(before: &[(&str, bool)], after: &[(&str, bool)]) -> (World, Done) {
         let world = World::new(true);
-        *world.line_change.borrow_mut() = Some((
-            vec![
-                ("imessage".into(), false),
-                ("imessage arrivals".into(), true),
-            ],
-            vec![("imessage".into(), true)],
-        ));
-
-        assert_eq!(run(&world), onto(NEW));
-        assert_eq!(*world.installed.borrow(), NEW);
-        assert_eq!(
-            *world.steps.borrow(),
-            ["install v2-alpha.48", "restart onto v2-alpha.48"]
-        );
+        let lines = |of: &[(&str, bool)]| of.iter().map(|(a, ok)| ((*a).into(), *ok)).collect();
+        *world.line_change.borrow_mut() = Some([lines(before), lines(after)]);
+        let done = run(&world);
+        (world, done)
     }
 
     #[test]
-    fn transient_green_doctor_areas_may_disappear_without_failing_an_update() {
-        let before: BTreeSet<String> = DISAPPEARING_GREEN_AREAS
-            .iter()
-            .map(|area| (*area).into())
-            .collect();
-        assert!(lost(&before, Some(&[])).is_empty());
+    fn a_release_that_turns_imessage_healthy_stays() {
+        let before = [("imessage", false), ("imessage arrivals", true)];
+        let (world, done) = update_between(&before, &[("imessage", true)]);
+        assert_eq!(done, onto(NEW));
+        assert_eq!(*world.installed.borrow(), NEW);
+        assert_eq!(world.state(), State::default());
+    }
 
-        let persistent = BTreeSet::from(["lanes".to_string()]);
-        assert_eq!(
-            lost(&persistent, Some(&[]))
-                .iter()
-                .map(|area| area.as_str())
-                .collect::<Vec<_>>(),
-            ["lanes"]
-        );
-        for area in DISAPPEARING_GREEN_AREAS {
-            let before = BTreeSet::from([(*area).to_string()]);
-            let after = vec![(area.to_string(), false)];
-            assert_eq!(
-                lost(&before, Some(&after))
-                    .first()
-                    .map(|area| area.as_str()),
-                Some(*area)
-            );
+    #[test]
+    fn a_release_stays_when_a_passing_note_clears_and_goes_when_it_turns_red() {
+        for note in PASSING_NOTES {
+            let before = [("lanes", true), (*note, true)];
+            let (_, cleared) = update_between(&before, &[("lanes", true)]);
+            assert_eq!(cleared, onto(NEW), "{note}");
+            let (_, red) = update_between(&before, &[("lanes", true), (*note, false)]);
+            assert!(matches!(red, Done::RolledBack { .. }), "{note}: {red:?}");
         }
     }
 
     #[test]
-    fn a_red_imessage_line_still_puts_back_the_release() {
-        let world = World::new(true);
-        *world.line_change.borrow_mut() = Some((
-            vec![
-                ("imessage".into(), true),
-                ("imessage arrivals".into(), true),
-            ],
-            vec![("imessage".into(), false)],
-        ));
-
-        assert!(matches!(run(&world), Done::RolledBack { .. }));
+    fn a_release_goes_back_when_imessage_turns_red_or_a_line_is_gone() {
+        let before = [("imessage", true), ("imessage arrivals", true)];
+        let (world, done) = update_between(&before, &[("imessage", false)]);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
         assert_eq!(*world.installed.borrow(), OLD);
         assert!(world.state().failed.unwrap().why.contains("imessage"));
+
+        // The last two are gone when the sign-ins can't be read, as well as when one was replaced.
+        for area in ["lanes", "imessage", "copilot", "sign-ins"] {
+            let (world, done) =
+                update_between(&[("daemon", true), (area, true)], &[("daemon", true)]);
+            assert!(matches!(done, Done::RolledBack { .. }), "{area}: {done:?}");
+            assert!(world.state().failed.unwrap().why.contains(area));
+        }
     }
 
     /// What a daemon says of the traffic in its own journal, with a message every two minutes.
