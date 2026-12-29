@@ -231,6 +231,8 @@ impl std::fmt::Debug for ApprovalStop {
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
+    // 0: preparing, 1: work admitted, 2: gave way before admission.
+    work_state: std::sync::atomic::AtomicU8,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
     beats: AtomicU64,
@@ -382,6 +384,34 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
+    }
+
+    /// Atomically admits work, or refuses it when a newer message took precedence in preparation.
+    pub fn begin_work(&self) -> bool {
+        match self.0.root().work_state.compare_exchange(
+            0,
+            1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) | Err(1) => !self.is_cancelled(),
+            Err(_) => false,
+        }
+    }
+
+    /// Gives way only before work is admitted. A model or tool already under way is left alone.
+    pub fn give_way_before_work(&self) -> bool {
+        if self
+            .0
+            .root()
+            .work_state
+            .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.cancel();
+        true
     }
 
     /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees

@@ -1096,6 +1096,32 @@ fn model_stream_collection_merges_text_and_surfaces_errors() {
 }
 
 #[test]
+fn preparing_work_gives_way_atomically_but_admitted_work_does_not() {
+    let before = CancelToken::new();
+    assert!(before.give_way_before_work());
+    assert!(!before.begin_work());
+    assert!(before.is_cancelled());
+
+    let after = CancelToken::new();
+    assert!(after.begin_work());
+    assert!(!after.give_way_before_work());
+    assert!(!after.is_cancelled());
+
+    let race = CancelToken::new();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let starts = scope.spawn(|| {
+            barrier.wait();
+            race.begin_work()
+        });
+        barrier.wait();
+        let gave_way = race.give_way_before_work();
+        assert_ne!(starts.join().unwrap(), gave_way);
+        assert_eq!(race.is_cancelled(), gave_way);
+    });
+}
+
+#[test]
 fn cancellation_stops_the_turn() {
     let rig = Rig::new(vec![say("never")]);
     rig.cancel.cancel();

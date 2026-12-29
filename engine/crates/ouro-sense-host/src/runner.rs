@@ -321,6 +321,9 @@ pub trait TurnRunner: Send + Sync {
     /// Answers a person whose chat's own turn is busy or stuck, beside that turn. Only its reply
     /// goes out: it shows nothing while it runs, and can't ask for an approval.
     fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
+        if !req.cancel.begin_work() {
+            return TurnReply::Silent;
+        }
         self.run(req, &mut |_| {})
     }
     /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.

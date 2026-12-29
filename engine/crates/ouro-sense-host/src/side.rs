@@ -118,6 +118,8 @@ pub(super) struct Unheard {
     followed: Vec<Followed>,
     /// The first message of the side turn that is following up now, and what stops it.
     following: Option<(String, CancelToken)>,
+    /// A side turn that may still give way before its first model call.
+    preparing: Option<(Job, CancelToken)>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -130,6 +132,18 @@ impl Unheard {
         if job.key.starts_with(BACK) {
             self.follow(job, if told { NEWS_AFTER_MS } else { ANSWER_AFTER_MS }, now);
             return;
+        }
+        if let Some((first, stop)) = &self.preparing
+            && first.sense_id == job.sense_id
+            && first.params.transport == job.params.transport
+            && first.params.conversation_id == job.params.conversation_id
+            && first.params.sender_external_id == job.params.sender_external_id
+            && {
+                let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+                session_of(&ck, &first.params) == session_of(&ck, &job.params)
+            }
+        {
+            stop.give_way_before_work();
         }
         self.waiting.push((now, job));
         if let Some((_, stop)) = &self.following {
@@ -281,6 +295,7 @@ impl Conv {
         }
         let mut key = format!("side:{}", first.key);
         let (mut sides, stop) = (Vec::new(), CancelToken::new());
+        self.unheard.preparing = Some((first.clone(), stop.clone()));
         if again {
             self.unheard.following = Some((first.key.clone(), stop.clone()));
             // One word covers all of theirs, and each such word is a message of its own.
@@ -635,6 +650,7 @@ impl Host {
             .collect();
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
+            conv.unheard.preparing = None;
             // One that gave way said nothing since they wrote, so they don't wait any longer.
             for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);
@@ -746,6 +762,54 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preparing_side_only_gives_way_for_its_own_person_and_chat() {
+        let job = Job {
+            sense_id: "synthetic".into(),
+            key: "first".into(),
+            params: InboundParams {
+                idempotency_key: "first".into(),
+                transport: "synthetic".into(),
+                conversation_id: "room".into(),
+                thread_id: None,
+                sender_external_id: "person".into(),
+                sent_at: 0,
+                content_blocks: Vec::new(),
+                attachments: Vec::new(),
+                transport_meta: Value::Null,
+            },
+            steer: None,
+            waited: None,
+            saved: false,
+            told: false,
+            files: Vec::new(),
+            burst: None,
+            at: Instant::now(),
+            bound_approval: IngressApprovalContext::NoneOpen,
+            came_from: None,
+            side_turn: None,
+        };
+        let stop = CancelToken::new();
+        let mut unheard = Unheard {
+            preparing: Some((job.clone(), stop.clone())),
+            ..Unheard::default()
+        };
+        for what in ["person", "chat", "sense", "thread"] {
+            let mut other = job.clone();
+            match what {
+                "person" => other.params.sender_external_id = "other".into(),
+                "chat" => other.params.conversation_id = "elsewhere".into(),
+                "thread" => other.params.thread_id = Some("other-thread".into()),
+                _ => other.sense_id = "other-sense".into(),
+            }
+            unheard.owe(other, false, 1);
+            assert!(!stop.is_cancelled(), "{what}");
+        }
+        unheard.owe(job, false, 2);
+        assert!(stop.is_cancelled());
+        assert!(!stop.begin_work());
+    }
 
     #[test]
     fn a_hand_back_note_ends_once_whatever_it_quotes() {

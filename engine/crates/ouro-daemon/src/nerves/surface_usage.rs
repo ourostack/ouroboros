@@ -362,7 +362,8 @@ impl TelemetrySink for LedgerSink {
     fn emit(&self, event: TelemetryEvent) {
         let boundary =
             event.component == "engine" && matches!(event.name.as_str(), "turn_start" | "turn_end");
-        let persist = boundary || event.level >= Level::Warn;
+        let preparation = event.preparation_summary();
+        let persist = boundary || preparation.is_some() || event.level >= Level::Warn;
         let mut summary = TelemetryEvent::new(
             label(&event.component, &self.redactor),
             label(&event.name, &self.redactor),
@@ -371,6 +372,9 @@ impl TelemetrySink for LedgerSink {
         );
         if boundary && let Some(id) = event.attrs.get("turn_id").and_then(Value::as_i64) {
             summary = summary.attr("turn_id", id);
+        }
+        if let Some(preparation) = preparation {
+            summary = preparation;
         }
         {
             let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);

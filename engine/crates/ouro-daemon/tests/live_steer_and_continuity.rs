@@ -1326,6 +1326,13 @@ fn what_a_side_turn_finished_is_not_done_again() {
 #[cfg(unix)]
 #[test]
 fn a_preparing_side_turn_does_not_hold_up_a_newer_same_person_message() {
+    for phase in ["sessionStart", "turnStart"] {
+        preparing_side_turn(phase);
+    }
+}
+
+#[cfg(unix)]
+fn preparing_side_turn(phase: &str) {
     let clock = Arc::new(ManualClock::new(NOW));
     let model = ScriptedModel::new(Box::new(|req, call| {
         if call == 0 {
@@ -1339,10 +1346,16 @@ fn a_preparing_side_turn_does_not_hold_up_a_newer_same_person_message() {
             .iter()
             .any(|m| own_words(m).contains(ouro_sense_host::host::BRIEF));
         let newer = req.messages.iter().any(|m| own_words(m).contains("new question"));
+        let words = req.messages.iter().map(own_words).collect::<Vec<_>>().join("\n");
+        if side && newer {
+            assert!(words.find("new question").unwrap() < words.find("keep this order").unwrap());
+        }
         Ok(says(if side && newer {
             "Latest answer."
         } else if side {
             "Obsolete answer."
+        } else if words.contains("routing control") {
+            "Routing control."
         } else {
             "NO_REPLY"
         }))
@@ -1354,20 +1367,42 @@ fn a_preparing_side_turn_does_not_hold_up_a_newer_same_person_message() {
         &root,
         "hooks.json",
         &json!({"hooks": [{
-            "event": "sessionStart",
-            "matcher": format!("{SAM_SESSION}#side"),
+            "event": phase,
+            "matcher": if phase == "sessionStart" { format!("{SAM_SESSION}#side") } else { "imessage".into() },
             "timeout_ms": 15_000,
-            "action": {"command": "sh", "args": ["-c",
-                "if mkdir \"$1\" 2>/dev/null; then printf ready > \"$1/ready\"; while [ ! -f \"$1/release\" ]; do sleep 0.02; done; fi",
-                "synthetic-hook", held.to_str().unwrap()]}
+            "action": {"command": "python3", "args": ["-c",
+                "import json,pathlib,sys,time\np=json.load(sys.stdin)\nif p['session_id'].endswith('#side'):\n d=pathlib.Path(sys.argv[1])\n try: d.mkdir()\n except FileExistsError: pass\n else:\n  (d/'ready').write_text('')\n  while not (d/'release').exists(): time.sleep(0.02)",
+                held.to_str().unwrap()]}
         }]}).to_string(),
     );
     w.sam_writes("old", "old question");
     w.gate.wait_reached(1);
     clock.advance(46_000);
     wait_for("the side's startup hook", || held.join("ready").is_file());
+    w.send_to("another-chat", "route", "routing control", Vec::new());
+    assert_eq!(
+        w.outbox.wait_for(1),
+        [("another-chat".into(), "Routing control.".into())]
+    );
+    assert!(events(&w.daemon, "sense_host", "side_turn").is_empty());
     let began = Instant::now();
     w.sam_writes("new", "new question");
+    w.sam_writes("newer", "keep this order");
+    let duplicate = w
+        .plugin()
+        .send_inbound(&InboundParams {
+            idempotency_key: "newer".into(),
+            transport: "imessage".into(),
+            conversation_id: SAM_CHAT.into(),
+            thread_id: None,
+            sender_external_id: SAM_PHONE.into(),
+            sent_at: 0,
+            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: "keep this order".into() }],
+            attachments: Vec::new(),
+            transport_meta: Value::Null,
+        })
+        .unwrap();
+    assert!(duplicate.accepted && duplicate.duplicate);
     clock.advance(46_000);
     // The hook is held by a file, not by timing; only a broken implementation waits this long.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1378,19 +1413,26 @@ fn a_preparing_side_turn_does_not_hold_up_a_newer_same_person_message() {
     }
     let before_release = w.outbox.sent();
     println!(
-        "preparation proof: newer answered before hook release={}, elapsed_ms={}",
+        "preparation proof: phase={phase}, newer answered before hook release={}, elapsed_ms={}",
         before_release.iter().any(|(_, text)| text == "Latest answer."),
         began.elapsed().as_millis()
     );
     std::fs::write(held.join("release"), "").unwrap();
     w.gate.release();
     assert!(w.host.wait_idle(WAIT));
-    assert_eq!(before_release, [(SAM_CHAT.into(), "Latest answer.".into())]);
+    let expected = [
+        ("another-chat".into(), "Routing control.".into()),
+        (SAM_CHAT.into(), "Latest answer.".into()),
+    ];
+    assert_eq!(before_release, expected);
     assert_eq!(
         w.outbox.sent(),
-        [(SAM_CHAT.into(), "Latest answer.".into())],
+        expected,
         "neither the old side nor replay may deliver a duplicate"
     );
+    for measured in events(&w.daemon, "daemon", "turn_preparation") {
+        println!("startup measurement: {}", serde_json::to_string(&measured).unwrap());
+    }
 }
 
 const TRAIN: &str = "Your train is at 9, from platform 2.";

@@ -31,5 +31,26 @@ jobs:
             engine/target
           key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-ubuntu-latest-
+      - name: Format with pinned Rust
+        run: |
+          cargo fmt --all
+          mkdir -p ../.lane/startup-4819-attempt-1
+          git diff --binary > ../.lane/startup-4819-attempt-1/format.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: startup-preparation-format
+          path: .lane/startup-4819-attempt-1/format.patch
       - name: Prove preparation does not block a newer message
-        run: cargo test --locked -p ouro-daemon a_preparing_side_turn -- --nocapture
+        run: |
+          cargo test --locked -p ouro-daemon preparation_names -- --nocapture
+          cargo test --locked -p ouro-daemon preparation_persists -- --nocapture
+          cargo test --locked -p ouro-daemon a_preparing_side_turn -- --nocapture
+          cargo test --locked -p ouro-core preparing_work
+          cargo test --locked -p ouro-sense-host a_preparing_side
+      - name: Related hook, side-turn and diagnostic controls
+        run: |
+          cargo test --locked -p ouro-core hook
+          cargo test --locked -p ouro-daemon hot_reload_and_hooks
+          cargo test --locked -p ouro-daemon live_steer_and_continuity
+          cargo test --locked -p ouro-daemon surface_usage
+          cargo test --locked -p ouro-sense-host side::
