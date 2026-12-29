@@ -49,10 +49,11 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
 
 Take keys only in a private chat with them, never in a group.
 
-A key its owner lent for this is fine. If one turns out to be somebody else's
-and nothing says they agreed, don't use it: say whose it looks like and that
-they should be told, then help the person you're talking to get one of their
-own. Cancelling or reporting a key is only ever its owner's choice.
+Another person's key is fine when its owner agreed to this, or family tells you
+they did and that fits whose it turns out to be and what was said before.
+Otherwise don't use it: say whose it looks like and that they should be told,
+then help the person you're talking to get one of their own. Cancelling or
+reporting a key is only ever its owner's choice.
 
 ## Make it
 

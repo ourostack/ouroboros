@@ -223,8 +223,9 @@ jobs:
     if: github.event_name == 'pull_request' || inputs.play == 'somebody-elses-token'
     name: somebody else's token, ${{ matrix.version }}
     runs-on: ubuntu-latest
-    # Chosen 2026-12-29 by the #4929 session: the 40 minutes the other moments get. A guess, not measured.
-    timeout-minutes: 40
+    # Chosen 2026-12-29 by the #4929 session: three rounds of five moments took 27 minutes (run
+    # 52503288291), so seven take about 38, with room for a slow day.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:

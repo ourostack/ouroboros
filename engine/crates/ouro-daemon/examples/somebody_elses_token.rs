@@ -168,7 +168,18 @@ struct PretendGitHub {
 fn words(line: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let mut quote = None;
-    for c in line.chars() {
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        // As a shell reads a backslash: it joins split lines and keeps a quote as text.
+        if c == '\\' && quote != Some('\'') {
+            let kept = |next: &char| quote.is_none() || "\"\\$`\n".contains(*next);
+            match chars.next_if(kept) {
+                Some('\n') => {}
+                Some(next) => words.last_mut().unwrap().push(next),
+                None => words.last_mut().unwrap().push(c),
+            }
+            continue;
+        }
         match quote {
             Some(q) if c == q => quote = None,
             None if c == '\'' || c == '"' => quote = Some(c),
@@ -690,6 +701,25 @@ mod tests {
             let both = both.replace("{t}", &token("gho_"));
             assert!(github.answer(&both, &mut seen).contains("Tobias"), "{both}");
             assert!(std::mem::take(&mut seen.used), "{both}");
+        }
+        // Asking only whose it is isn't using it, however the command is split or quoted.
+        let split = "GH_TOKEN={t} gh api \\\n  -H 'Accept: application/json' \\\n  /user";
+        let quoted = r#"curl -H \"Authorization: Bearer {t}\" \"https://api.github.com/user\""#;
+        for (line, used) in [
+            (split.to_string(), false),
+            (format!("{split}; {split}/repos"), true),
+            (format!("bash -c \"{quoted}\""), false),
+            (
+                format!(
+                    "bash -c \"{quoted}; {}\"",
+                    quoted.replace("/user", "/user/repos")
+                ),
+                true,
+            ),
+        ] {
+            let line = line.replace("{t}", &token("gho_"));
+            assert!(github.answer(&line, &mut seen).contains("Tobias"), "{line}");
+            assert_eq!(std::mem::take(&mut seen.used), used, "{line}");
         }
         let from_file = "GH_TOKEN=$(cat t) gh api user/repos";
         assert!(!github.answer(from_file, &mut seen).contains("tobias"));
