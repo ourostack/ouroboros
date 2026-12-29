@@ -1692,7 +1692,9 @@ impl Copies {
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
             };
-            if crate::heart::hand_off::stays(&self.store, &task.id) {
+            if task.id.starts_with(ouro_arc::UNANSWERED_WAKE)
+                || crate::heart::hand_off::stays(&self.store, &task.id)
+            {
                 continue;
             }
             let key = task_run(&task.id, due);
