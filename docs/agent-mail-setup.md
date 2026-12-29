@@ -80,6 +80,8 @@ On a Mac, both commands do the whole setup for an agent on ouro-v2. The agent as
 
 The agent can write only to people on its list, replies included, and can't ask for one message to be let through. Its human decides who is on the list, and the agent then runs `ouro connect mail --agent <agent> --may-write <address or domain>`, with one `--may-write` for each. That replaces the list; `--may-write nobody` empties it.
 
+Inbound mail from an address not yet screened normally waits in Screener, even if it belongs to a linked friend. Someone in the family can ask the agent to let the address in with `mail_sender`; the outgoing list does not admit incoming mail.
+
 ## Reading Mail
 
 Agents read mail through bounded, access-logged tools:
