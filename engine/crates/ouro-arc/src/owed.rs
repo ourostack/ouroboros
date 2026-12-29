@@ -242,6 +242,12 @@ impl ArcStore {
             .unwrap_or_default())
     }
 
+    /// Whether the message of turn `key` is still owed an answer, however old it is.
+    pub fn is_owed(&self, key: &str) -> Result<bool> {
+        let chats = self.owed_anywhere(0)?;
+        Ok((chats.iter().flat_map(|chat| &chat.messages)).any(|m| m.inbound_key == key))
+    }
+
     /// Records that a message joined a running turn, before that turn's answer is sent: whatever
     /// becomes of the answer is then true of the message too, across a crash.
     pub fn join_turn(&self, turn_key: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
