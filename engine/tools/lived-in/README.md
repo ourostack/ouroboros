@@ -133,6 +133,8 @@ Recorded on 2026-12-29 against production source `faaac04e3b9b5ff7992f0ba3ab395f
 | Restore the annotation; remove only `note_repeat`'s returned stop reason. | `unchanged_work_stops_without_fallback` fails. | That check alone failed; the warning remained, the stand-in reached its fallback after 71 calls and completed normally, and useful work completed. |
 | Restore the original production file, confirm no source diff, rebuild. | All AE checks pass. | All three passed: 51 unchanged model calls and 61 useful model calls carrying 60 changing results. |
 
+With 120 useful calls instead of 60, AF was run twice more on Linux at `b089c91a25` ([run](https://github.com/ourostack/ouroboros/actions/runs/52588106228)): it passed as shipped, and with the old limit of 100 steps a turn put back, `changing_results_keep_going_without_a_step_cap` alone failed.
+
 The final removal runs completed in 6.5 s and 7.0 s, and the restored control in 6.0 s. An earlier restored control took 25.9 s, so AF allows 120 s per turn and cancels on expiry. These are test bounds, not product limits. Both removals were confined to a throwaway source copy; none ships. The full release gate and Rust changed-line coverage remain separate from these focused results, and the rest of #3800's inventory and removal proofs remain open. The scenario was called AE in those runs; it is AF here because main already has an AE.
 
 ## Reading the scorecard
