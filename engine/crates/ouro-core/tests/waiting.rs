@@ -717,6 +717,8 @@ fn a_heart_goes_out_when_the_second_look_ends_with_a_bare_rest() {
         vec![bare()],
         vec![Ok(says("NO_REPLY"))],
         vec![Ok(calls("", &[word("more", false)])), bare()],
+        // The failed send skips the `rest` beside it.
+        vec![Ok(calls("", &[word("more", true), rest("r")])), bare()],
     ];
     for ending in endings {
         let steps = std::iter::once(react()).chain(ending).collect();

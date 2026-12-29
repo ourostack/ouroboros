@@ -6580,12 +6580,21 @@ fn put_off_rest(history: &[Message]) -> Option<serde_json::Value> {
 }
 
 /// Lets a bare `rest` in `message`, which answers a second look, still do what the `rest` that look
-/// put off would have done, such as react. Only the first since the look: when that one failed, the
-/// next is the model's correction.
+/// put off would have done, such as react. Only until one has run since the look: when that one
+/// failed, the next is the model's correction.
 fn keep_put_off_rest(history: &[Message], message: &mut Message) {
+    let skipped = |at: usize, call: &str| {
+        history.get(at + 1).is_some_and(|m| {
+            m.content.iter().any(|b| {
+                matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. }
+                    if tool_use_id == call && content.contains(NOT_RESTED))
+            })
+        })
+    };
     let mut tried = false;
-    last_look(history, |_, step| {
-        tried |= step.tool_uses().iter().any(|(_, name, _)| *name == "rest");
+    last_look(history, |at, step| {
+        let ran = |(id, name, _): &(&str, &str, _)| *name == "rest" && !skipped(at, id);
+        tried |= step.tool_uses().iter().any(ran);
     });
     if tried {
         return;
