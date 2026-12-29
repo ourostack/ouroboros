@@ -676,12 +676,11 @@ mod tests {
         assert_eq!(saved.body["parent_session"], "s");
     }
 
-    /// Re-entered by the owner-process tests: a process that lives until its stdin closes.
+    /// Re-entered by the owner-process tests: a process that lives until it is sent a line.
     #[test]
     #[ignore = "child-process helper; run by the owner-process tests"]
-    fn hold_until_stdin_closes() {
-        let mut buf = [0u8; 64];
-        while std::io::Read::read(&mut std::io::stdin(), &mut buf).unwrap_or(0) > 0 {}
+    fn hold_until_told_to_end() {
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
 
     /// Another live process, for a record to name as its owner.
@@ -694,7 +693,7 @@ mod tests {
             let module = module_path!()
                 .split_once("::")
                 .map_or(module_path!(), |(_, path)| path);
-            let helper = format!("{module}::hold_until_stdin_closes");
+            let helper = format!("{module}::hold_until_told_to_end");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", &helper, "--test-threads=1"])
                 .stdin(std::process::Stdio::piped())
@@ -711,7 +710,9 @@ mod tests {
 
         /// Ends it and waits until it is gone.
         fn stop(&mut self) {
-            drop(self.0.stdin.take());
+            // Closing its input may not end it: on macOS another test's process can hold the pipe open.
+            let mut input = self.0.stdin.take().unwrap();
+            std::io::Write::write_all(&mut input, b"\n").unwrap();
             self.0.wait().unwrap();
         }
     }

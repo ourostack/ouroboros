@@ -2998,7 +2998,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!watching.is_finished());
         assert_eq!(turn().attempts, 1, "its process may still run it");
-        drop(old.stdin.take());
+        // Closing its input may not end it: on macOS another test's process can hold the pipe open.
+        std::io::Write::write_all(&mut old.stdin.take().unwrap(), b"\n").unwrap();
         old.wait().unwrap();
         watching.join().unwrap();
         while turn().status != ouro_arc::TurnStatus::Completed {
