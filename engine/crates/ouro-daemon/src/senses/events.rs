@@ -356,6 +356,7 @@ pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String
     Some((source, repository))
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum Coverage {
     Ready,
     MissingSource,
@@ -416,7 +417,21 @@ pub(crate) fn coverage(
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .ok_or(UNSETTLED)?;
-    if !source_reply(source, status, &reply)? {
+    settle(source, repository, status, &reply, |name| {
+        let remaining = TIMEOUT.checked_sub(started.elapsed())?;
+        listed(relay, &token, name, remaining)
+    })
+}
+
+/// What the relay's answer about `source` means, asking `listed` only when a repository matters.
+fn settle(
+    source: &str,
+    repository: Option<String>,
+    status: u16,
+    reply: &Value,
+    listed: impl FnOnce(&str) -> Option<bool>,
+) -> Result<Coverage, &'static str> {
+    if !source_reply(source, status, reply)? {
         return Ok(Coverage::MissingSource);
     }
     if source != "github" {
@@ -425,10 +440,7 @@ pub(crate) fn coverage(
     let Some(name) = repository else {
         return Ok(Coverage::UnknownRepositories);
     };
-    let listed = TIMEOUT
-        .checked_sub(started.elapsed())
-        .and_then(|remaining| listed(relay, &token, &name, remaining));
-    Ok(match listed {
+    Ok(match listed(&name) {
         Some(true) => Coverage::Ready,
         Some(false) => Coverage::MissingRepository(name),
         None => Coverage::UnknownRepositories,
@@ -893,6 +905,47 @@ mod source_reply_tests {
                 "{status}: {reply}"
             );
         }
+    }
+
+    #[test]
+    fn a_refusal_stays_a_refusal_and_an_unclear_answer_stays_unknown() {
+        let taken = (
+            401,
+            json!({"error": "the github signature does not match this agent's secret"}),
+        );
+        let refused = (404, json!({"error": "this agent takes no github webhooks"}));
+        let unclear = (500, json!({"error": "private diagnostic"}));
+        let name = || Some("example/project".to_string());
+        let unasked = |_: &str| -> Option<bool> { panic!("asked for the list") };
+        let ask = |(status, reply): &(u16, Value), list: Option<bool>| {
+            settle("github", name(), *status, reply, |asked| {
+                assert_eq!(asked, "example/project");
+                list
+            })
+        };
+        assert_eq!(ask(&taken, Some(true)), Ok(Coverage::Ready));
+        assert_eq!(
+            ask(&taken, Some(false)),
+            Ok(Coverage::MissingRepository("example/project".into()))
+        );
+        assert_eq!(ask(&taken, None), Ok(Coverage::UnknownRepositories));
+        assert_eq!(
+            settle("github", None, taken.0, &taken.1, unasked),
+            Ok(Coverage::UnknownRepositories)
+        );
+        assert_eq!(
+            settle("github", name(), refused.0, &refused.1, unasked),
+            Ok(Coverage::MissingSource)
+        );
+        assert_eq!(
+            settle("github", name(), unclear.0, &unclear.1, unasked),
+            Err("the relay check failed")
+        );
+        let desk = json!({"error": "the desk signature does not match this agent's secret"});
+        assert_eq!(
+            settle("desk", None, 401, &desk, unasked),
+            Ok(Coverage::Ready)
+        );
     }
 
     #[test]
