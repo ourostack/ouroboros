@@ -7289,8 +7289,7 @@ impl Host {
                     }
                     // However late, a handed line is sent or told about, never dropped unsaid.
                     if !handed && self.is_stale_unanswered(&t, stale_before) {
-                        let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
-                        self.gave_up(&t.inbound_key, STALE_TURN_REASON);
+                        self.abandon_stale_turn(sense_id, &t.inbound_key);
                         continue;
                     }
                     replays.extend(self.replay_job(sense_id, t));
@@ -7303,6 +7302,19 @@ impl Host {
         }
         self.close_spent_approvals(None);
         (retries, replays)
+    }
+
+    fn abandon_stale_turn(&self, sense_id: &str, key: &str) {
+        if let Err(error) = self.inner.store.fail_turn(key, STALE_TURN_REASON, 0) {
+            self.alert(
+                "turn_recovery_failed",
+                sense_id,
+                &format!("could not save stale-turn disposition: {error}"),
+            );
+            self.book_recovery_retry(sense_id);
+        } else {
+            self.gave_up(key, STALE_TURN_REASON);
+        }
     }
 
     fn execute_recovery(
@@ -7588,6 +7600,7 @@ impl Host {
             self.gave_up(&key, "too many failed attempts");
         }
         let mut queued = 0;
+        let stale_before = now.saturating_sub(self.inner.config.turn_replay_window_ms);
         for t in turns.replay {
             let Some(booking) = claimed.get(&t.inbound_key) else {
                 continue;
@@ -7597,6 +7610,12 @@ impl Host {
                 self.inner
                     .replays
                     .book(&t.inbound_key, &booking.sense_id, booking.due_ms);
+                continue;
+            }
+            if !relay::is_relay(&t.payload["params"]["transport_meta"])
+                && self.is_stale_unanswered(&t, stale_before)
+            {
+                self.abandon_stale_turn(&booking.sense_id, &t.inbound_key);
                 continue;
             }
             let attempts = t.attempts;

@@ -563,6 +563,26 @@ fn a_failed_last_attempt_save_still_runs_its_clean_start() {
 }
 
 #[test]
+fn outage_replay_does_not_answer_a_turn_past_the_replay_window() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| c.turn_replay_window_ms = 1_000);
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
+    clock.advance(16_001);
+
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Abandoned);
+    assert!(
+        !rec.texts()
+            .iter()
+            .any(|text| text == "answer: are you there?")
+    );
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
