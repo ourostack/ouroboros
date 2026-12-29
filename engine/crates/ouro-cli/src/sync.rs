@@ -2294,6 +2294,7 @@ fn paused(root: &Path, stopped: &AtomicBool) -> bool {
         agent: String::new(),
         remote: String::new(),
         branch: String::new(),
+        machine: None,
     };
     let repo = Repo {
         root,
