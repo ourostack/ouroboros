@@ -862,7 +862,8 @@ fn preview(s: &str, more: bool) -> String {
 
 /// What to do about the promises nothing is keeping.
 const UNKEPT_NEXT: &str = "- a promise stays here until I `link` it to the card or one-time task \
-     that will keep it, or `close` it with how it ended (track_promise)";
+     it waits on (one that only wakes me counts, and leaves it open), or `close` it with how it \
+     ended (track_promise)";
 
 /// How the news a running turn gets between steps starts.
 pub const NEWS_PREFIX: &str = "[harness: now]";
