@@ -3,7 +3,7 @@
 //! `maxTokens` and stops `contextMargin` percent under the chat's room.
 
 use ouro_core::{ContentBlock, Message, Role};
-use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs, trim_report};
+use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs, estimate_sent_tokens, trim_report};
 use ouro_mind::{ContextBudget, TrimReport, trim_messages};
 use serde_json::json;
 use std::path::Path;
@@ -36,6 +36,29 @@ fn thread(exchanges: usize) -> Vec<Message> {
 fn trim_all(messages: &mut Vec<Message>, budget: &ContextBudget, measured: usize) -> TrimReport {
     let n = messages.len();
     trim_messages(messages, budget, measured, n)
+}
+
+/// Whether `kept` of `original`, measured at `measured` with a fixed part of `budget`'s size, is
+/// at the budget's target, and would not have been with the last block that left.
+fn assert_cut_to_target(
+    original: &[Message],
+    dropped: usize,
+    budget: &ContextBudget,
+    measured: usize,
+) {
+    let chat = (measured - budget.fixed_tokens) as f64;
+    let share = chat / estimate_sent_tokens(original) as f64;
+    let size = |from: usize| {
+        budget.fixed_tokens as f64 + share * estimate_sent_tokens(&original[from..]) as f64
+    };
+    let target = budget.target_tokens() as f64;
+    let is_result = |m: &Message| matches!(m.content[0], ContentBlock::ToolResult { .. });
+    let mut last_block = dropped - 1;
+    while is_result(&original[last_block]) {
+        last_block -= 1;
+    }
+    assert!(size(dropped) <= target, "{} > {target}", size(dropped));
+    assert!(size(last_block) > target, "one block too many: {dropped}");
 }
 
 /// A call of `tool` and the `output` it returned.
@@ -197,11 +220,11 @@ fn a_resumed_turn_gives_up_only_its_earlier_output_and_only_last() {
     let report = trim_report(&long, &long, &budget, 20_100, 1, resumed);
     assert_eq!((report.messages_dropped, report.outputs_dropped), (1, 0));
 
-    // Many short messages make little room, however many go.
+    // Many short messages make little room, so all of them go and then the output.
     let short = (0..30).map(|n| Message::user_text(format!("Egg count {n}.")));
     messages.splice(0..1, short);
     let report = trim_report(&messages, &messages, &budget, 41_000, 30, resumed + 29);
-    assert_eq!((report.messages_dropped, report.outputs_dropped), (22, 1));
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (30, 1));
 }
 
 /// Starting a job again to see its id would run it twice.
@@ -266,8 +289,7 @@ fn context_trim_oldest_to_max_tokens_less_margin_never_summarize() {
     let budget = ContextBudget::new(1_000, 20);
     let original = thread(10);
     let mut messages = original.clone();
-    // 40 messages measured at 1,200 tokens: 30 each. The target is 800, so whole blocks go
-    // until 400 tokens are gone: 15 messages, the last block a tool call with its result.
+    // Measured at 1,200 tokens with a target of 800, so whole blocks go until a third is gone.
     let report = trim_all(&mut messages, &budget, 1_200);
 
     assert_eq!(report.target_tokens, 800, "{DESIGN}");
@@ -277,7 +299,7 @@ fn context_trim_oldest_to_max_tokens_less_margin_never_summarize() {
         original[report.messages_dropped..],
         "the newest messages stay word for word. {DESIGN}"
     );
-    assert_eq!(report.messages_dropped, 15, "{DESIGN}");
+    assert_cut_to_target(&original, report.messages_dropped, &budget, 1_200);
     assert!(
         messages
             .iter()
@@ -305,11 +327,11 @@ fn up_to_max_tokens_nothing_changes() {
 fn a_cut_leaves_the_chat_room_to_grow_beside_a_large_fixed_part() {
     let budget = ContextBudget::new(200_000, 50).with_fixed(150_000);
     let mut messages = thread(15);
-    // 60 messages share the 60,000 tokens that aren't fixed. The chat's room is 50,000, so half
-    // of that stays.
+    let original = messages.clone();
+    // The chat is the 60,000 tokens that aren't fixed. Its room is 50,000, so half of that stays.
     let report = trim_all(&mut messages, &budget, 210_000);
     assert_eq!(report.target_tokens, 175_000);
-    assert_eq!((report.messages_dropped, messages.len()), (35, 25));
+    assert_cut_to_target(&original, report.messages_dropped, &budget, 210_000);
 
     let kept = messages.clone();
     assert!(!trim_all(&mut messages, &budget, 175_000 + 25_000).trimmed());
@@ -324,6 +346,35 @@ fn old_output_isnt_credited_with_the_fixed_part() {
     // The chat measures 20,000, a listing about half of that, and 8,000 may stay.
     let report = trim_all(&mut messages, &budget, 30_000);
     assert_eq!(report.outputs_dropped, 2);
+}
+
+/// Counting messages as if they were all as long as each other cuts a chat of short messages and a
+/// few long ones to nowhere near its target: it stays too long, or loses far too much.
+#[test]
+fn a_cut_reaches_its_target_whatever_the_messages_lengths() {
+    let words = |tokens: usize| Message::user_text("four".repeat(tokens));
+    let budget = ContextBudget::new(200_000, 50);
+    let short_then_long = [vec![words(100); 30], vec![words(45_000); 5]].concat();
+    let long_then_short = [vec![words(150_000)], vec![words(1_300); 40]].concat();
+    for (original, dropped) in [(short_then_long, 33), (long_then_short, 1)] {
+        let measured = estimate_sent_tokens(&original);
+        let mut messages = original.clone();
+        let report = trim_all(&mut messages, &budget, measured);
+        assert_eq!(report.messages_dropped, dropped);
+        assert_cut_to_target(&original, dropped, &budget, measured);
+        let left = estimate_sent_tokens(&messages);
+        assert!(!trim_all(&mut messages, &budget, left).trimmed());
+    }
+}
+
+/// A message taken out of the chat is in no request, so its leaving makes no room.
+#[test]
+fn a_removed_message_is_not_counted_as_room() {
+    let mut messages = vec![Message::user_text("four".repeat(10_000)); 4];
+    messages[0].removed = Some("the provider refuses it".into());
+    assert_eq!(estimate_sent_tokens(&messages), 30_000);
+    let report = trim_all(&mut messages, &ContextBudget::new(20_000, 0), 30_000);
+    assert_eq!(report.messages_dropped, 2, "the removed one and one more");
 }
 
 /// The shape of a real chat that was wiped: one long tool run, the person's texts stored after
@@ -342,8 +393,9 @@ fn a_cut_inside_a_long_tool_run_stops_at_the_target() {
     }
     let mut messages = original.clone();
     let report = trim_all(&mut messages, &budget, 246_210);
-    assert_eq!((report.messages_before, report.messages_dropped), (44, 16));
-    assert_eq!(messages, original[16..]);
+    assert_eq!(report.messages_before, 44);
+    assert_cut_to_target(&original, report.messages_dropped, &budget, 246_210);
+    assert_eq!(messages, original[report.messages_dropped..]);
     assert_eq!(messages[0].role, Role::Assistant, "a call with its result");
 }
 

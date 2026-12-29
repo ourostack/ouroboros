@@ -270,11 +270,10 @@ fn seed_history(root: &Path, session: &str, messages: &[Message]) {
     );
 }
 
-/// A bundle in which a refused request of five messages loses its first three. It counts as twice
-/// its room, so a fifth of the messages is 40% of that; at a margin of 20 rounding decides
-/// whether a fourth goes too.
+/// A bundle in which a refused request of four equally long messages and a short new one loses its
+/// first three. It counts as twice its room, so 40% of it stays.
 fn three_of_five_go(root: &Path) -> PathBuf {
-    bundle(root, json!({"context": {"contextMargin": 19}}))
+    bundle(root, json!({"context": {"contextMargin": 20}}))
 }
 
 /// Earlier turns of a long conversation: an objective, a decision and a next action, each with
@@ -1421,6 +1420,76 @@ fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_do
     assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 40_000);
     let sent = &model.requests(Call::Loop)[1].messages;
     assert_eq!(spoken(sent.last().unwrap()), "Second question?");
+}
+
+/// Thinking from earlier turns and messages taken out of the chat are kept in the saved history
+/// and never sent again, so they are no reason to cut what is.
+#[test]
+fn only_what_a_request_would_carry_counts_toward_the_limit() {
+    let long = "Row 0042 matched the bank export. ".repeat(6_000);
+    let removed = |why: &str| {
+        let mut message = Message::user_text(&*long);
+        message.removed = Some(why.into());
+        message
+    };
+    let thought = Message::assistant(vec![
+        ContentBlock::Thinking {
+            provider: "anthropic".into(),
+            thinking: long.clone(),
+            signature: Some("sig".into()),
+        },
+        ContentBlock::text("Noted."),
+    ]);
+    let kept_aside = [
+        thought,
+        removed("the provider refuses it"),
+        removed("model refused the turn"),
+    ];
+    for trust in [Trust::Family, Trust::Friend] {
+        for (said, cuts) in [
+            (Message::user_text("Hello."), 0),
+            (Message::user_text(&*long), 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = bundle(dir.path(), json!({"context": {"maxTokens": 40_000}}));
+            let mut earlier = earlier_turns(4_000);
+            earlier.extend(kept_aside.clone());
+            earlier.push(said);
+            seed_history(&root, "ledger", &earlier);
+            let (d, _) = daemon(&root);
+            let mut asked = turn("ledger", "Where were we?", "k1");
+            asked.trust = trust;
+            let model = Scripted::new(|_, _| reply("Batch 7.", Usage::default()));
+            assert_completed(&d.run_turn(&asked, model.as_ref()).unwrap());
+            assert_eq!(events(&d, "context_trimmed").len(), cuts, "{trust:?}");
+        }
+    }
+}
+
+/// A step's request is measured before its tools run, so a turn that dies next leaves a measure
+/// that knows nothing of their output.
+#[test]
+fn output_saved_by_a_turn_that_died_counts_in_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 60_000}}));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 400_000 }));
+    let model = Scripted::new(|n, _| match n {
+        0 => tool_call("call-1", "fetch_report", usage(10_000, 10, 0, 0)),
+        1 => Err(ModelError::Unavailable("synthetic outage".into())),
+        _ => reply("Here.", usage(10_000, 10, 0, 0)),
+    });
+    d.run_turn(&turn("ledger", "Fetch it.", "k1"), model.as_ref())
+        .unwrap_err();
+    let saved = unmarked(&saved_history(&root, "ledger")).len();
+    assert!(saved > 300_000, "the output is in the chat: {saved}");
+    assert_eq!(events(&d, "context_trimmed").len(), 0);
+
+    let next = d
+        .run_turn(&turn("ledger", "Anything odd?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&next);
+    assert_eq!(events(&d, "context_trimmed").len(), 1);
 }
 
 /// The measure from before a cut describes messages that have left. A turn that dies after its cut

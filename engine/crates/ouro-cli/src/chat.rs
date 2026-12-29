@@ -77,7 +77,8 @@ pub struct LaneView {
     pub effort_supported: bool,
     /// The window turns are budgeted against: the model's own, capped by `context.max_tokens`.
     pub context_window: usize,
-    /// The size past which old tool output and then the oldest messages leave.
+    /// The size past which old tool output and then the oldest messages leave. It is higher when
+    /// the instructions and tools nearly fill the window, which only a turn knows.
     pub trims_at: usize,
 }
 
@@ -2397,7 +2398,7 @@ impl<'e> Chat<'e> {
         };
         let mut out = vec![
             format!(
-                "model: {} answers the {} lane ({source}); {} window, oldest messages drop past {}",
+                "model: {} answers the {} lane ({source}); {} window, oldest messages drop past about {}",
                 self.model_label,
                 self.lane.as_str(),
                 tokens(self.lane_view.context_window),
@@ -3043,7 +3044,7 @@ fn context_line(view: &LaneView, used: Option<usize>, last_input: Option<u64>) -
         })
         .unwrap_or_default();
     format!(
-        "{usage}{last}; {} window, oldest messages drop past {}",
+        "{usage}{last}; {} window, oldest messages drop past about {}",
         tokens(view.context_window),
         tokens(view.trims_at)
     )
@@ -3266,7 +3267,7 @@ should-not-run
             "/doctor",
             "status: agent=repl-agent state=ready mode=local session=repl-main lane=outward trust=family",
             "  model: synthetic/synthetic-1; effort: provider default",
-            "  context: no messages in this session yet; 200k window, oldest messages drop past 183.6k",
+            "  context: no messages in this session yet; 200k window, oldest messages drop past about 183.6k",
             "  cache: no turn in this chat yet",
             "(<1% of the window); the last turn sent ",
             " input tokens; 200k window",
@@ -3274,7 +3275,7 @@ should-not-run
             " input tokens from cache (0%); this chat 0 of ",
             "  work: 0 approval(s) waiting; 0 job(s) running; 0 turn(s) running; 0 sub-agent(s) running",
             "  senses: cli configured",
-            "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past 183.6k",
+            "model: synthetic/synthetic-1 answers the outward lane (from agent.json); 200k window, oldest messages drop past about 183.6k",
             "  inner lane: synthetic/synthetic-1",
             "  to change it: ouro-v2 models --agent repl-agent --use <model> --lane outward",
             "effort: provider default on the outward lane (synthetic/synthetic-1); agent.json sets none",

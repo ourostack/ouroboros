@@ -32,6 +32,21 @@ pub fn session_media_estimate_gap(history: &[Message]) -> usize {
         .div_ceil(4)
 }
 
+/// About how many tokens each of `messages` takes in a request that carries them: a message kept
+/// only for the record, marked removed, takes none.
+fn sent_size(message: &Message) -> usize {
+    if message.removed.is_some() {
+        return 0;
+    }
+    let one = std::slice::from_ref(message);
+    estimate_tokens(one) + session_media_estimate_gap(one)
+}
+
+/// About how many tokens `messages` take in a request that carries them.
+pub fn estimate_sent_tokens(messages: &[Message]) -> usize {
+    messages.iter().map(sent_size).sum()
+}
+
 /// What stands in a call's result once its output has left. The agent decides whether the call
 /// is safe to repeat: only it knows what the call did.
 pub const OUTPUT_LEFT: &str = "[This output left the chat to make room. To see it again, repeat \
@@ -82,20 +97,19 @@ pub fn trim_messages(
 }
 
 /// What has to leave `messages` once `measured_tokens`, a whole request, is past
-/// [`ContextBudget::trims_past`], to bring it to [`ContextBudget::target_tokens`]. Messages from `keep_from` on (the current turn) stay whole. `sent` is what a request carries of
-/// `messages`, each in its place: output it leaves out makes no room when it goes.
+/// [`ContextBudget::trims_past`], to bring it to [`ContextBudget::target_tokens`]. Messages from
+/// `keep_from` on (the current turn) stay whole. `sent` is what a request carries of `messages`,
+/// each in its place, and any new message after them: what it leaves out makes no room when it
+/// goes. Everything that goes counts as its estimated share of what the chat measures.
 ///
-/// The output of old tool calls goes first, oldest first, each counted as its estimated share
-/// of what the chat measures. If that isn't enough, the oldest tool-coherent blocks go, counting each
-/// message as an equal share of what is left, as v1 does. A block is an assistant message with
-/// tool calls and the tool results after it, or any other single message, so the history left
-/// never opens with a tool result. It may open with the agent's own message, which providers
-/// take (the live contract check sends them that shape, `starts_with_a_tool_call`).
+/// The output of old tool calls goes first, oldest first. If that isn't enough, the oldest
+/// tool-coherent blocks go. A block is an assistant message with tool calls and the tool results
+/// after it, or any other single message, so the history left never opens with a tool result. It
+/// may open with the agent's own message, which providers take (the live contract check sends
+/// them that shape, `starts_with_a_tool_call`).
 ///
 /// If even that isn't enough, output the current turn got before `own_before` goes: a turn that
 /// goes on after a restart or an approval may have filled the window itself. Its messages stay.
-/// Here what is left is estimated by its size: equal shares would credit a run of short messages
-/// with room that a huge output still fills.
 pub fn trim_report(
     messages: &[Message],
     sent: &[Message],
@@ -117,10 +131,14 @@ pub fn trim_report(
     let keep_from = keep_from.min(messages.len()).min(sent.len());
     let mut remaining = measured_tokens as f64;
 
-    let estimated = estimate_tokens(sent) + session_media_estimate_gap(sent);
+    let estimated = estimate_sent_tokens(sent);
     // The fixed part stays whatever leaves, so nothing that leaves is credited with any of it.
     let fixed = budget.fixed_tokens as f64;
     let share = (remaining - fixed).max(0.0) / estimated.max(1) as f64;
+    let outputs_size = |at: usize| -> usize {
+        let outputs = old_outputs(sent, at);
+        outputs.iter().map(|(_, tokens)| tokens).sum()
+    };
     let take_outputs =
         |range: std::ops::Range<usize>, remaining: &mut f64, report: &mut TrimReport| {
             for at in range {
@@ -132,8 +150,7 @@ pub fn trim_report(
                 }
                 let outputs = old_outputs(sent, at);
                 if !outputs.is_empty() {
-                    let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
-                    *remaining -= share * freed as f64;
+                    *remaining -= share * outputs_size(at) as f64;
                     report.outputs_dropped += outputs.len();
                     report.outputs_before = at + 1;
                 }
@@ -144,25 +161,21 @@ pub fn trim_report(
         return report;
     }
 
-    let per_message = (remaining - fixed).max(0.0) / messages.len() as f64;
+    // Every older output has left by now, so a message frees only the rest of itself.
+    let size_left = |at: usize| match sent_size(&sent[at]) {
+        0 => 0,
+        size => size.saturating_sub(outputs_size(at)),
+    };
     let mut cut = 0;
     while cut < keep_from && remaining > target as f64 {
         let end = block_end(messages, cut).min(keep_from);
-        remaining -= per_message * (end - cut) as f64;
+        remaining -= share * (cut..end).map(size_left).sum::<usize>() as f64;
         cut = end;
     }
     report.messages_dropped = cut;
 
     let own_before = own_before.min(sent.len());
     if keep_from < own_before {
-        let mut left = sent[cut..].to_vec();
-        drop_tool_outputs(
-            &mut left,
-            report.outputs_before.saturating_sub(cut),
-            Path::new(""),
-        );
-        remaining =
-            fixed + share * (estimate_tokens(&left) + session_media_estimate_gap(&left)) as f64;
         take_outputs(keep_from..own_before, &mut remaining, &mut report);
     }
     report
