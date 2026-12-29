@@ -23,4 +23,8 @@ jobs:
       - name: Synthetic carry regressions
         working-directory: engine
         run: |
+          cargo fmt --all --check
+          cargo test -p ouro-daemon --locked --lib heart::obligations::carry -- --test-threads=4
           cargo test -p ouro-daemon --locked --test ouro-daemon personal_continuity:: -- --test-threads=4
+          cargo test -p ouro-daemon --locked --test ouro-daemon copies::two_copies_start_one_follow_up -- --exact --nocapture
+          cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings

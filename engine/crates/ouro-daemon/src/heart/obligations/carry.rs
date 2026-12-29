@@ -1,0 +1,810 @@
+//! Carry on only work somebody demonstrably began. The existing scheduler runs each wake;
+//! its deterministic id and occurrence let the agent's copies share it like any other task.
+
+use super::{ASKED, step_refs, title};
+use crate::Daemon;
+use crate::heart::monitors;
+use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_SCHEDULED_TASKS, ScheduledTask};
+use ouro_core::Trust;
+use ouro_core::telemetry::TelemetrySink;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+const KIND: &str = "promise_carries";
+const PREFIX: &str = "promise-carry-";
+// #4112's author, 2026-12-25: three unchanged rounds before a fresh strand, then Family,
+// then an issue. A starting guess, not a measured threshold.
+const FRESH_AFTER: u32 = 3;
+const FAMILY_AFTER: u32 = FRESH_AFTER + 1;
+const STOP_AFTER: u32 = FAMILY_AFTER + 1;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Carry {
+    ask: String,
+    step: usize,
+    round: u32,
+    unchanged: u32,
+    evidence: BTreeSet<String>,
+    task: Option<String>,
+    /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
+    stop_reason: Option<String>,
+}
+
+#[derive(Default)]
+struct Begun {
+    trust: Option<Trust>,
+    sessions: BTreeSet<String>,
+}
+
+impl Begun {
+    fn add(&mut self, trust: Trust, session: String) {
+        self.trust = Some(self.trust.map_or(trust, |old| old.min(trust)));
+        self.sessions.insert(session);
+    }
+}
+
+/// One scan, with no model or network call. An unreadable source fails explicitly; it must
+/// never make a live helper look absent.
+pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
+    if daemon.is_paused() || daemon.copies().is_some_and(|c| !c.observing()) {
+        return Ok(0);
+    }
+    let arc = daemon.arc_store()?;
+    let asks = arc.list(KIND_OBLIGATIONS)?;
+    if asks.is_empty() {
+        return Ok(0);
+    }
+    let tasks = arc.list_scheduled_tasks()?;
+    let begun = if asks.iter().any(|a| a.body["status"] == ASKED) {
+        begun(&arc)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut changed = tidy(&arc, &tasks, &asks)?;
+    let now = daemon.clock().now_ms();
+    for ask in asks {
+        if ask.body["status"] == "kept" && ask.body["told"] == false {
+            changed += carry(&arc, &ask, 0, Trust::Own, &BTreeSet::new(), now)?;
+            continue;
+        }
+        if ask.body["status"] != ASKED {
+            continue;
+        }
+        for (i, step) in ask.body["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if !step["done"].is_null() {
+                continue;
+            }
+            let key = format!("{}#{}", ask.id, i + 1);
+            let Some(work) = begun.get(&key) else {
+                continue;
+            };
+            let Some(trust) = work.trust else { continue };
+            if covered(daemon, &arc, &tasks, &key, now)? {
+                continue;
+            }
+            changed += carry(&arc, &ask, i + 1, trust, &work.sessions, now)?;
+        }
+    }
+    Ok(changed)
+}
+
+fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
+    let mut begun = BTreeMap::<String, Begun>::new();
+    // The executed request, not today's editable task prompt, proves what the helper took on.
+    let past = arc.find_payload(
+        "SELECT json_group_array(json_object(
+            'session', json_extract(i.payload, '$.session'),
+            'trust', json_extract(i.payload, '$.trust'),
+            'message', json_extract(i.payload, '$.message')))
+         FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+         WHERE t.status NOT IN ('pending', 'running')
+           AND json_extract(i.payload, '$.stepped') > 0
+           AND (instr(json_extract(i.payload, '$.session'), ':') = 0
+             OR json_extract(i.payload, '$.session') GLOB 'scheduled:*')
+           AND json_extract(i.payload, '$.trust') IN ('own', 'family')",
+        &[],
+    )?;
+    for turn in past
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(session), Some(brief), Some(trust)) = (
+            turn["session"].as_str(),
+            turn["message"].as_str(),
+            turn["trust"].as_str().and_then(Trust::parse),
+        ) else {
+            continue;
+        };
+        for key in step_refs(brief) {
+            begun
+                .entry(key.into())
+                .or_default()
+                .add(trust, session.into());
+        }
+    }
+    Ok(begun)
+}
+
+fn covered(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    tasks: &[ScheduledTask],
+    key: &str,
+    now: u64,
+) -> ouro_arc::Result<bool> {
+    if daemon
+        .steering
+        .own()
+        .values()
+        .any(|t| t.promise_steps.iter().any(|s| s == key))
+    {
+        return Ok(true);
+    }
+    if daemon.copies().is_some_and(|c| {
+        c.watching().iter().any(|(_, w)| {
+            !w.held
+                && !w.paused
+                && w.expires_at_ms.is_none_or(|at| now < at)
+                && w.steps.iter().any(|s| s == key)
+        })
+    }) {
+        return Ok(true);
+    }
+    for task in tasks {
+        if task.id.starts_with(PREFIX) || !monitors::assigned_steps(task).any(|s| s == key) {
+            continue;
+        }
+        // A deliberate pause is not permission to start a replacement.
+        if task.status == ouro_arc::TASK_PAUSED {
+            return Ok(true);
+        }
+        let watch = arc
+            .get_record(ouro_arc::KIND_JOB_MONITORS, &task.id)?
+            .map(|r| serde_json::from_value::<ouro_arc::JobMonitor>(r.body))
+            .transpose()?;
+        if watch
+            .as_ref()
+            .is_some_and(|w| monitors::kept_by(arc, task, w).is_some())
+        {
+            continue;
+        }
+        if monitors::live_on_board(task, watch.as_ref(), false)
+            && watch
+                .as_ref()
+                .is_none_or(|w| !w.done && monitors::deadline(w).is_none_or(|at| now < at))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn stem(ask: &str, step: usize) -> String {
+    format!(
+        "{PREFIX}{:x}",
+        Sha256::digest(format!("{ask}#{step}").as_bytes())
+    )
+}
+
+/// Actual completed steps and confirmed effects outside the agent's notes. Task receipts,
+/// transcript generations and note edits only prove that a turn ran; they are not progress.
+fn evidence(
+    arc: &ArcStore,
+    body: &Value,
+    sessions: &BTreeSet<String>,
+    stem: &str,
+) -> ouro_arc::Result<BTreeSet<String>> {
+    let mut evidence = BTreeSet::new();
+    for (i, step) in body["steps"].as_array().into_iter().flatten().enumerate() {
+        if let Some(done) = step["done"].as_str() {
+            evidence.insert(format!("step {}: {done}", i + 1));
+        }
+    }
+    let sessions = serde_json::to_string(sessions)?;
+    let effects = arc.find_payload(
+        "SELECT json_group_array(json_remove(p.payload, '$.idempotency_key'))
+         FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
+         WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+           AND (EXISTS (SELECT 1 FROM json_each(?1) s
+                 WHERE instr(j.idempotency_key, 'tool:send_message:' || s.value || ':') = 1)
+             OR instr(j.idempotency_key, ?2) = 1
+             OR EXISTS (SELECT 1 FROM inbound_journal i
+                 WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
+                   AND j.idempotency_key < 'out:' || i.idempotency_key || ';'
+                   AND json_extract(i.payload, '$.session') IN (SELECT value FROM json_each(?1))))",
+        &[&sessions, &format!("tool:send_message:scheduled:{stem}-")],
+    )?;
+    for digest in effects
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        evidence.insert(format!(
+            "delivered {:x}",
+            Sha256::digest(serde_json::to_vec(digest)?)
+        ));
+    }
+    Ok(evidence)
+}
+
+fn carry(
+    arc: &ArcStore,
+    ask: &ouro_arc::Record,
+    step: usize,
+    trust: Trust,
+    sessions: &BTreeSet<String>,
+    now: u64,
+) -> ouro_arc::Result<usize> {
+    let stem = stem(&ask.id, step);
+    let evidence = evidence(arc, &ask.body, sessions, &stem)?;
+    let changed = arc.transaction(|tx| {
+        let Some(current) = tx.get_record(KIND_OBLIGATIONS, &ask.id)? else { return Ok(0) };
+        if current.generation != ask.generation {
+            return Ok(0);
+        }
+        let previous = tx.get_record(KIND, &stem)?;
+        let mut state: Carry = previous.map(|r| serde_json::from_value(r.body)).transpose()?.unwrap_or_default();
+        state.ask.clone_from(&ask.id);
+        state.step = step;
+        if let Some(id) = &state.task {
+            if tx.get_record(KIND_SCHEDULED_TASKS, id)?.is_some_and(|r| {
+                matches!(r.body["status"].as_str(), Some("active" | "running" | "watching" | "paused"))
+            }) {
+                return Ok(0);
+            }
+            state.task = None;
+            if evidence.is_subset(&state.evidence) {
+                state.unchanged += 1;
+            } else {
+                state.unchanged = 0;
+            }
+        }
+        state.evidence.extend(evidence.iter().cloned());
+        if state.stop_reason.is_some() {
+            return Ok(0);
+        }
+        if state.unchanged >= STOP_AFTER {
+            state.stop_reason = Some(format!(
+                "Promise {} still needs an issue with a review date or a real live wait. \
+                 Five follow-up turns ended without confirmed outside progress. No issue or \
+                 acceptance is confirmed. Agent-runnable: inspect the last result and file the \
+                 issue, or report its exact failure and unblocker. Do not retry the work.",
+                ask.id
+            ));
+            tx.put_record(KIND, &stem, &serde_json::to_value(state)?)?;
+            return Ok(1);
+        }
+        let job = if step == 0 {
+            "The work is finished, but nobody has been told. Only tell them the result, then \
+             `track_promise` `close` again with the message id as `told`. This is not permission \
+             to begin or repeat any work."
+        } else {
+            "The helper for this previously begun part ended, and no live wake or helper keeps it. \
+             Carry on from the existing result; check what already happened before doing a step. \
+             If you wait, leave a real wake and a date to look again. A sent request for help isn't \
+             an acceptance. Finish and tell them, or say what actually blocks it."
+        };
+        let handling = if state.unchanged >= FAMILY_AFTER {
+            "The fresh strand made no outside progress. This is the fifth and last follow-up. \
+             Ask another agent in your Family to handle this job, without granting new authority. \
+             A sent message is not acceptance. File an issue with the evidence and an explicit \
+             review date for anything unresolved, and leave an actual scheduled review. Tell the \
+             asker its link. If either action fails, report its exact error and unblocker; do not \
+             claim the issue or wake exists without its receipt. Do not repeat the underlying work."
+        } else if state.unchanged >= FRESH_AFTER {
+            "Three rounds changed nothing outside your notes. This new session is the fresh strand: \
+             use the person's words and the evidence, not the previous strand's assumptions."
+        } else {
+            ""
+        };
+        let part = step.checked_sub(1).map(|i| &ask.body["steps"][i]);
+        let marker = if step == 0 { String::new() } else { format!("\nPromise-Step: {}#{step}", ask.id) };
+        let prompt = format!(
+            "{job}\n{handling}\n\nAsk: {}\nTheir words:\n{}\nPart: {}\nOrigin: {}\n\
+             Completed evidence: {}\nUnchanged rounds: {}{marker}",
+            ask.id, ask.body["words"].as_str().or_else(|| title(&ask.body)).unwrap_or_default(),
+            part.and_then(|s| s["step"].as_str()).unwrap_or("report the finished result"),
+            ask.body["origin"], serde_json::to_string(&state.evidence)?, state.unchanged,
+        );
+        let id = format!("{stem}-{}", state.round);
+        // The occurrence is identical on every copy, even when they notice the loss at different
+        // times. Each later round has its own id, so it too is a single ordinary scheduled run.
+        let mut task = arc.wake_task(id.clone(), "Carry on a promise".into(), prompt, trust.as_str(), 0);
+        task.machine_id = None;
+        task.created_at_ms = Some(now);
+        if tx.get_record(KIND_SCHEDULED_TASKS, &id)?.is_none() {
+            tx.put_record(KIND_SCHEDULED_TASKS, &id, &serde_json::to_value(&task)?)?;
+        }
+        state.task = Some(id);
+        state.round += 1;
+        tx.put_record(KIND, &stem, &serde_json::to_value(state)?)?;
+        Ok(1)
+    })?;
+    if let Some(record) = arc.get_record(KIND, &stem)?
+        && let Some(reason) = record.body["stop_reason"].as_str()
+    {
+        if let Some(session) = ask.body["origin"]["key"].as_str() {
+            arc.record_steer(&format!("{stem}:stopped"), session, reason, now)?;
+        }
+        return Err(ouro_arc::ArcError::Invalid {
+            what: "promise continuation",
+            detail: reason.into(),
+        });
+    }
+    Ok(changed)
+}
+
+pub(crate) fn is_carry(id: &str) -> bool {
+    id.starts_with(PREFIX)
+}
+
+/// Cancel only work explicitly assigned to finished parts. A shared task still serving an open
+/// part stays, as does a task that merely mentions an ask in prose.
+fn tidy(
+    arc: &ArcStore,
+    tasks: &[ScheduledTask],
+    asks: &[ouro_arc::Record],
+) -> ouro_arc::Result<usize> {
+    let done = |key: &str| {
+        let Some((id, number)) = key.rsplit_once('#') else {
+            return false;
+        };
+        let Some(ask) = asks.iter().find(|a| a.id == id) else {
+            return false;
+        };
+        ask.body["status"] != ASKED
+            || number
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| ask.body["steps"].get(i))
+                .is_some_and(|s| !s["done"].is_null())
+    };
+    let mut changed = 0;
+    for task in tasks {
+        if !matches!(
+            task.status.as_str(),
+            "active" | "running" | "watching" | "paused"
+        ) {
+            continue;
+        }
+        let keys: Vec<_> = monitors::assigned_steps(task).collect();
+        if !keys.is_empty() && keys.iter().all(|key| done(key)) {
+            arc.cancel_scheduled_task(&task.id)?;
+            changed += 1;
+        }
+    }
+    for record in arc.list(KIND)? {
+        let state: Carry = serde_json::from_value(record.body)?;
+        let Some(id) = &state.task else { continue };
+        let finished = asks.iter().any(|ask| {
+            ask.id == state.ask
+                && if state.step == 0 {
+                    ask.body["status"] != "kept" || ask.body["told"] != false
+                } else {
+                    done(&format!("{}#{}", state.ask, state.step))
+                }
+        });
+        if finished {
+            if arc.get_scheduled_task(id)?.is_some_and(|t| t.body.enabled) {
+                arc.cancel_scheduled_task(id)?;
+                changed += 1;
+            }
+            arc.delete_record(KIND, &record.id, record.generation)?;
+        }
+    }
+    Ok(changed)
+}
+
+impl Daemon {
+    pub(crate) fn carry_promises(&self) {
+        use ouro_core::telemetry::{Level, TelemetryEvent};
+        match scan(self) {
+            Ok(0) => {}
+            Ok(count) => {
+                self.mark_snapshots_dirty();
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "promises_carried",
+                        Level::Info,
+                        self.clock.now_ms(),
+                    )
+                    .attr("tasks_changed", count as u64),
+                );
+            }
+
+            Err(error) => self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "promises_not_carried",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ouro_arc::{HabitReceipt, InboundEvent, SideEffectAttempt};
+    use ouro_core::{Clock, ManualClock};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const NOW: u64 = 1_798_000_000_000;
+
+    struct World {
+        dir: tempfile::TempDir,
+        daemon: Daemon,
+        arc: ArcStore,
+        clock: Arc<ManualClock>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("agent.json"),
+                json!({
+                    "name":"carry-proof",
+                    "outward":{"provider":"synthetic","model":"synthetic"},
+                    "inner":{"provider":"synthetic","model":"synthetic"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let clock = Arc::new(ManualClock::new(NOW));
+            let daemon = Daemon::open(dir.path())
+                .unwrap()
+                .with_clock(clock.clone() as Arc<dyn Clock>);
+            let arc = ArcStore::open_bundle(dir.path()).unwrap();
+            arc.put_record(
+                KIND_OBLIGATIONS,
+                "proof",
+                &json!({
+                    "status":"asked", "words":"Bring the proofs and let me know.",
+                    "origin":{"friendId":"synthetic-person", "key":"imessage:synthetic-chat"},
+                    "steps":[{"step":"bring the proofs", "done":null}],
+                    "createdAt":"2026-12-10T00:00:00Z"
+                }),
+            )
+            .unwrap();
+            Self {
+                dir,
+                daemon,
+                arc,
+                clock,
+            }
+        }
+
+        fn began(&self, session: &str, trust: Trust) {
+            let payload =
+                json!({"session":session, "message":"Promise-Step: proof#1", "trust":trust});
+            self.arc
+                .record_inbound(
+                    &InboundEvent {
+                        transport: "cli",
+                        idempotency_key: session,
+                        payload: &payload,
+                    },
+                    NOW,
+                )
+                .unwrap();
+            self.arc.begin_turn(session, 3, NOW).unwrap();
+            self.arc.note_turn_step(session).unwrap();
+            self.arc.complete_turn(session).unwrap();
+        }
+
+        fn task(&self, id: &str, status: &str, at: Option<u64>) -> ScheduledTask {
+            let mut task = self.arc.wake_task(
+                id.into(),
+                id.into(),
+                "Promise-Step: proof#1".into(),
+                "own",
+                NOW,
+            );
+            task.status = status.into();
+            task.next_run_ms = at;
+            self.arc.create_scheduled_task(&task).unwrap();
+            task
+        }
+
+        fn wakes(&self) -> Vec<ScheduledTask> {
+            self.arc
+                .list_scheduled_tasks()
+                .unwrap()
+                .into_iter()
+                .filter(|t| t.id.starts_with(PREFIX))
+                .collect()
+        }
+
+        fn end_wake(&self) {
+            let task = self
+                .wakes()
+                .into_iter()
+                .find(|t| t.status == "active")
+                .unwrap();
+            let record = self
+                .arc
+                .get_record(KIND_SCHEDULED_TASKS, &task.id)
+                .unwrap()
+                .unwrap();
+            let mut body = record.body;
+            body["status"] = json!("completed");
+            body["enabled"] = json!(false);
+            self.arc
+                .cas_update(KIND_SCHEDULED_TASKS, &task.id, record.generation, &body)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wait_with_nothing_to_wake_it_counts_as_nobody() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.task("expired", "watching", None);
+        w.arc
+            .put_record(
+                ouro_arc::KIND_JOB_MONITORS,
+                "expired",
+                &json!({
+                    "job_id":"synthetic-job", "command":"synthetic", "cwd":".", "wake_on":"exit",
+                    "expires_at_ms":NOW-1, "max_wakes":1
+                }),
+            )
+            .unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        assert_eq!(w.wakes().len(), 1);
+    }
+
+    #[test]
+    fn an_expired_watch_with_another_live_resolver_starts_nothing() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.task("resolver", "active", Some(NOW));
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn the_hourly_sweep_carries_on_when_no_turn_is_ending() {
+        let w = World::new();
+        w.began("lost-helper", Trust::Own);
+        w.clock.advance(60 * 60 * 1_000);
+        let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
+            Arc::new(w.daemon),
+            Arc::new(crate::SyntheticModel),
+            Default::default(),
+        );
+        let report = scheduler.tick();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.tasks_ran.iter().any(|id| id.starts_with(PREFIX)));
+    }
+
+    #[test]
+    fn a_turn_that_owes_nothing_starts_nothing_and_a_pause_is_respected() {
+        let w = World::new();
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        w.began("helper", Trust::Own);
+        w.task("paused-review", ouro_arc::TASK_PAUSED, None);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn a_peer_that_accepted_and_went_quiet_is_revisited_after_restart_and_review() {
+        let w = World::new();
+        w.task("accepted-peer-work", "completed", None);
+        w.began("scheduled:accepted-peer-work", Trust::Own);
+        w.arc
+            .record_habit_receipt(&HabitReceipt::new(
+                "accepted",
+                "accepted-peer-work",
+                "scheduled_task",
+                NOW,
+                "completed",
+                2,
+                "Kit accepted and did the first part",
+                false,
+            ))
+            .unwrap();
+        w.task("review-peer", "active", Some(NOW + 1_000));
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        // The review ran, found no answer, and left no further wake.
+        w.arc.cancel_scheduled_task("review-peer").unwrap();
+        w.clock.advance(1_001);
+        let restarted = Daemon::open(w.dir.path())
+            .unwrap()
+            .with_clock(w.clock.clone() as Arc<dyn Clock>);
+        assert_eq!(scan(&restarted).unwrap(), 1);
+        assert_eq!(w.wakes().len(), 1);
+        assert_eq!(scan(&restarted).unwrap(), 0);
+    }
+
+    #[test]
+    fn notes_queued_work_guests_and_chat_text_never_authorize_an_unbegun_part() {
+        let w = World::new();
+        w.task("queued-idea", "active", Some(NOW + 1_000));
+        w.arc
+            .put_record("notes", "idea", &json!({"text":"Promise-Step: proof#1"}))
+            .unwrap();
+        w.began("guest-helper", Trust::Friend);
+        w.began("scheduled:guest-task", Trust::Friend);
+        w.began("imessage:synthetic-chat", Trust::Family);
+        let mut guest = w.task("guest-task", "completed", None);
+        guest.trust = Some("friend".into());
+        let rec = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, &guest.id)
+            .unwrap()
+            .unwrap();
+        w.arc
+            .cas_update(
+                KIND_SCHEDULED_TASKS,
+                &guest.id,
+                rec.generation,
+                &serde_json::to_value(guest).unwrap(),
+            )
+            .unwrap();
+        w.arc
+            .record_habit_receipt(&HabitReceipt::new(
+                "guest-receipt",
+                "guest-task",
+                "scheduled_task",
+                NOW,
+                "completed",
+                1,
+                "",
+                false,
+            ))
+            .unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn a_new_note_is_not_a_change_but_a_confirmed_outside_effect_is() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        w.end_wake();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["latestNote"] = json!("I have made excellent progress.");
+        body["updatedAt"] = json!("2026-12-29T05:00:00Z");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert_eq!(state.body["unchanged"], 1);
+        w.end_wake();
+        let key = "tool:send_message:helper:send-proof:synthetic-content";
+        w.arc.begin_side_effect_with_payload(&SideEffectAttempt {
+                        idempotency_key:key, action:"sense.outbound", digest:"synthetic-proof",
+                        supports_idempotency:true, can_reconcile:false,
+                    }, &json!({"transport":"synthetic", "conversation_id":"synthetic-kit", "text":"Here are the proofs."}), None, NOW).unwrap();
+        w.arc
+            .record_receipt(key, &json!({"delivered":true}), NOW)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert_eq!(state.body["unchanged"], 0);
+    }
+
+    #[test]
+    fn unchanged_rounds_try_a_fresh_strand_then_family_and_surface_failed_administration() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        for unchanged in 0..STOP_AFTER {
+            assert_eq!(scan(&w.daemon).unwrap(), 1);
+            let prompt = w.wakes().into_iter().find(|t| t.enabled).unwrap().prompt;
+            let instruction = match unchanged {
+                FRESH_AFTER => "fresh strand",
+                FAMILY_AFTER => "Family",
+                _ => "Carry on",
+            };
+            assert!(prompt.contains(instruction), "{prompt}");
+            w.end_wake();
+        }
+        let error = scan(&w.daemon).unwrap_err().to_string();
+        assert!(
+            error.contains("No issue or acceptance is confirmed"),
+            "{error}"
+        );
+        let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert!(state.body["stop_reason"].is_string());
+        assert_eq!(w.wakes().len(), STOP_AFTER as usize);
+        assert!(
+            w.arc
+                .steers()
+                .unwrap()
+                .iter()
+                .any(|s| s.text.contains("Agent-runnable"))
+        );
+    }
+
+    #[test]
+    fn closing_an_ask_ends_its_timers_and_watches_but_keeps_shared_and_unrelated_work() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.task("watch-for-proof", "watching", None);
+        w.task("unrelated", "active", Some(NOW + 1_000));
+        let rec = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, "unrelated")
+            .unwrap()
+            .unwrap();
+        let mut body = rec.body;
+        body["prompt"] = json!("An idea about proof#1, not an assignment.");
+        w.arc
+            .cas_update(KIND_SCHEDULED_TASKS, "unrelated", rec.generation, &body)
+            .unwrap();
+        w.arc
+            .put_record(
+                KIND_OBLIGATIONS,
+                "other",
+                &json!({
+                    "status":"asked", "steps":[{"step":"other", "done":null}]
+                }),
+            )
+            .unwrap();
+        let mut shared = w.task("shared", "active", Some(NOW + 1_000));
+        shared.prompt.push_str("\nPromise-Step: other#1");
+        let rec = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, "shared")
+            .unwrap()
+            .unwrap();
+        w.arc
+            .cas_update(
+                KIND_SCHEDULED_TASKS,
+                "shared",
+                rec.generation,
+                &serde_json::to_value(shared).unwrap(),
+            )
+            .unwrap();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("moot");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        assert_eq!(
+            w.arc
+                .get_scheduled_task("watch-for-proof")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "cancelled"
+        );
+        for id in ["shared", "unrelated"] {
+            assert!(w.arc.get_scheduled_task(id).unwrap().unwrap().body.enabled);
+        }
+    }
+}

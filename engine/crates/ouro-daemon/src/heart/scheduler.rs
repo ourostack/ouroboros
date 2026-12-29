@@ -946,6 +946,7 @@ impl BackgroundScheduler {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
+        self.daemon.carry_promises();
         self.start_auto_update(now_ms);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
@@ -1544,10 +1545,12 @@ impl BackgroundScheduler {
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
-                let again = (task_outcome == "failed" && claimed.task.one_shot)
-                    .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
-                    .flatten()
-                    .copied();
+                let again = (task_outcome == "failed"
+                    && claimed.task.one_shot
+                    && !super::obligations::carry::is_carry(&claimed.task.id))
+                .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                .flatten()
+                .copied();
                 let again = out_wait_ms
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
@@ -1612,6 +1615,7 @@ impl BackgroundScheduler {
             finished_ms,
         );
         report.tasks_ran.push(claimed.task.id);
+        self.daemon.carry_promises();
         true
     }
 

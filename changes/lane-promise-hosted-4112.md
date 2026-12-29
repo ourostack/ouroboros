@@ -1,0 +1,3 @@
+An ask's previously begun parts can get a continuation when their last helper or live wake is gone, including from the hourly sweep and after a restart. Finished results that nobody was told about get a tell-only turn. The ordinary scheduler shares those follow-ups across copies; unfinished ideas do not authorize new work. Closing parts cancels their explicitly assigned timers and watches without cancelling shared work that still serves an open part.
+
+Repeated rounds with no completed step or confirmed outside effect ask for a fresh strand, then Family help, then an issue with a review date. The full eight-hour unattended comparison remains required before this change is accepted.
