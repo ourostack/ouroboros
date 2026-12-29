@@ -132,6 +132,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
             "read_private_notes_and_other_chats": ctx.needs_own("any").is_ok(),
             "run_commands": match trust {
                 Trust::Family => "yes, on the whole machine, like its owner",
+                _ if changes && cfg!(windows) => "only in the foreground, and only once the owner has set up the Windows shell with `ouro-v2 doctor --bundle <path> --windows-shell install`: in a sandbox with no network that reads none of the agent's own files. Other people's commands can read or change what one leaves in the temporary folder",
                 _ if changes => "yes, in a sandbox with no network and no keychain; of the agent's own folder it reads only `skills` and files sent in that chat",
                 _ => "no",
             },

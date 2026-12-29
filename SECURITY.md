@@ -33,8 +33,8 @@ Ouroboros is built to give personal and coding agents real capability while keep
 - Shell commands in every other turn execute inside native OS sandboxes:
   - **macOS:** Seatbelt profiles (`sandbox-exec`) restricting reads, writes, and network egress.
   - **Linux:** Landlock LSM + `seccomp-bpf` syscall filtering.
-  - **Windows:** [foreground commands](engine/README.md#windows-shell-below-family-trust) run in a per-copy AppContainer without network capabilities or access to bundle contents. The shell refuses if the account's profile or the non-inheriting bundle entry is missing. A Job Object ends the process tree. Confined background jobs are refused.
-  - **Fail-closed probing:** At startup, `ouro-sandbox` probes what the host can actually enforce with live canary checks and returns a typed `SandboxUnavailable` error rather than silently downgrading. The crate can also use a verified OCI container, but the daemon has no setting for one yet.
+  - **Windows:** [foreground commands](engine/README.md#windows-shell-below-family-trust) run in a per-copy AppContainer without network capabilities or access to bundle contents. The shell refuses if the account's profile or the non-inheriting bundle entry is missing, so until the owner sets it up these commands are refused. A Job Object ends the process tree. Confined background jobs are refused. Everyone below Family trust shares the profile's temporary folder, so a file one person's command leaves there can be read or changed by another person's command. On macOS and Linux each of those chats has its own, which only the agent's own work can also reach.
+  - **Fail-closed probing:** `ouro-sandbox` probes what the host can actually enforce with live canary checks, at startup on macOS and Linux and when a command needs it on Windows, and returns a typed `SandboxUnavailable` error rather than silently downgrading. The crate can also use a verified OCI container, but the daemon has no setting for one yet.
 
 ### Trust Boundaries, Approvals & Consent
 
