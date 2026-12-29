@@ -562,11 +562,7 @@ fn an_unlisted_repository_warns_but_a_local_event_can_still_wake_the_watch() {
         ] {
             assert!(warning.contains(part), "{reply}");
         }
-        assert!(
-            !reply
-                .to_string()
-                .contains("doesn't say which repositories")
-        );
+        assert!(!reply.to_string().contains("doesn't say which repositories"));
         let id = reply["watch_id"].as_str().unwrap();
         assert_eq!(w.status(id), TASK_WATCHING);
         w.hear(&[line]);
