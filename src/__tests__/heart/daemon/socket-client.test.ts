@@ -34,7 +34,7 @@ describe("daemon socket client", () => {
     expect(DEFAULT_DAEMON_COMMAND_TIMEOUT_MS - PRIVATE_RUNTIME_DISPATCH_ACK_TIMEOUT_MS).toBeGreaterThanOrEqual(2 * 60_000)
   })
 
-  it("spares the habit's command that runs this ouro before it tells the daemon to stop, and only then", async () => {
+  it("spares the command that runs this ouro before it tells the daemon to stop, and only then", async () => {
     const order: string[] = []
     vi.doMock("net", () => ({
       createConnection: () => {
@@ -44,7 +44,7 @@ describe("daemon socket client", () => {
         return connection
       },
     }))
-    vi.doMock("../../../repertoire/habit-commands", () => ({ keepHabitCommandAroundUs: () => order.push("keep") }))
+    vi.doMock("../../../repertoire/habit-commands", () => ({ keepCommandAroundUs: () => order.push("keep") }))
     try {
       const { sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
       await expect(sendDaemonCommand("/tmp/daemon.sock", { kind: "daemon.status" })).rejects.toThrow("no daemon")

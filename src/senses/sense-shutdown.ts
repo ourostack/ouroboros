@@ -1,5 +1,5 @@
 import { emitNervesEvent } from "../nerves/runtime"
-import { leaveCommandsRunning } from "../repertoire/stop-process-tree"
+import { endCommands } from "../repertoire/running-commands"
 
 /**
  * How long a sense may spend ending its in-flight turns after SIGTERM before it exits anyway.
@@ -28,7 +28,8 @@ export function installSenseShutdown(options: SenseShutdownOptions): () => void 
 
   const onSignal = (signal: NodeJS.Signals): void => {
     uninstall()
-    leaveCommandsRunning()
+    // Before the turns end, because it settles which command runs the `ouro` that is stopping us.
+    const commandsEnded = endCommands()
     emitNervesEvent({
       component: "senses",
       event: "senses.shutdown_started",
@@ -41,6 +42,7 @@ export function installSenseShutdown(options: SenseShutdownOptions): () => void 
     })
     const stopped = Promise.resolve()
       .then(options.stop)
+      .finally(() => commandsEnded)
       .then(() => "stopped" as const, (error: unknown) => {
         emitNervesEvent({
           level: "error",
