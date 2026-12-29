@@ -460,7 +460,7 @@ impl Ending {
     /// One that was left behind saves nothing any more, whatever it says of itself.
     fn end(&self, how: u8) {
         let was = |was| (was != LEFT).then_some(how);
-        let _ = (self.saved).fetch_update(Ordering::SeqCst, Ordering::SeqCst, was);
+        let _ = (self.saved).try_update(Ordering::SeqCst, Ordering::SeqCst, was);
     }
 
     /// Nothing the turn was told since its last saved step reaches the attempt in its place.

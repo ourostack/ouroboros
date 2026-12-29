@@ -7672,9 +7672,9 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn owes(&mut self, owed: &[owed::OwedMessage]) {
+    fn owes(&mut self, owed: &[OwedMessage]) {
         let mut askers = vec![self.job.params.sender_external_id.clone()];
-        let wrote = |m: &owed::OwedMessage| {
+        let wrote = |m: &OwedMessage| {
             let who = m.payload["params"]["sender_external_id"].as_str();
             who.unwrap_or_default().to_string()
         };
