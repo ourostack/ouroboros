@@ -187,26 +187,33 @@ pub(crate) fn behind(status: &Value, commit: &str) -> Vec<String> {
 /// Extend the existing running-build verdict with evidence from the daemon's launch path.
 /// An unrelated invoking CLI is never evidence that the daemon needs a restart. `silent` is why a
 /// daemon that runs didn't give its status: what is missing then says nothing about its build, and
-/// only a build the daemon itself named can still be a fault.
+/// only a build it or a connected sense named can still be a fault.
 pub(crate) fn report(
     status: Option<&Value>,
     silent: Option<&str>,
     github: Option<Github>,
 ) -> Value {
     let running = running(status);
-    let mut out = verdict(&running, github);
     if let Some(why) = silent {
-        let says = out["says"].as_str().unwrap_or_default();
+        let (cli, named) = running.split_at(1);
+        let mut says = format!("ouro-v2 runs {}", short(&cli[0].1));
+        let mut out = json!({"ok": true});
+        if !named.is_empty() {
+            out = verdict(named, github);
+            says.push_str(&format!("; {}", out["says"].as_str().unwrap_or_default()));
+        }
         out["says"] = json!(format!("{says}; installed build unproven: {why}"));
+        out["running"] = json!(
+            running
+                .iter()
+                .map(|(b, c)| json!({"binary": b, "commit": c}))
+                .collect::<Vec<_>>()
+        );
         out["installed_verified"] = json!(false);
         out["unread"] = json!(true);
-        if status.is_none() {
-            out["ok"] = json!(true);
-            out["fix"] = Value::Null;
-            out["actor"] = Value::Null;
-        }
         return out;
     }
+    let mut out = verdict(&running, github);
     let Some(status) = status else { return out };
     let daemon = &status["engine"];
     let installed = &status["installed_engine"];
@@ -865,11 +872,13 @@ mod tests {
             assert!(slow["fix"].is_null(), "{slow}");
             assert!(slow["says"].as_str().unwrap().ends_with(why), "{slow}");
         }
-        // GitHub says the build compared is on no branch it knows. That matters when the daemon
-        // named it, and not when it is only this command's.
-        let own = report(None, Some(why), Some(&github));
-        assert_eq!(own["ok"], true, "{own}");
-        assert!(own["fix"].is_null(), "{own}");
+        // This command's own build, which GitHub doesn't find on main, says nothing of the daemon's.
+        for status in [None, Some(&part)] {
+            let own = report(status, Some(why), Some(&github));
+            assert_eq!(own["ok"], true, "{own}");
+            assert!(own["fix"].is_null(), "{own}");
+            assert_eq!(own["running"][0]["binary"], "ouro-v2", "{own}");
+        }
         let stray = json!({"engine": {"commit": STRAY}, "senses": {"senses": []}});
         let named = report(Some(&stray), Some(why), Some(&github));
         assert_eq!(named["ok"], false, "{named}");
