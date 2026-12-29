@@ -33,8 +33,8 @@ impl Calendar {
     pub(crate) fn date(&self, at_ms: u64) -> Date {
         let at = i64::try_from(at_ms).ok();
         let at = at.and_then(|ms| Timestamp::from_millisecond(ms).ok());
-        let at = at.unwrap_or(Timestamp::MAX);
-        self.0.to_datetime(at).date()
+        // A time past the calendar's last day falls on it.
+        at.map_or(Date::MAX, |at| self.0.to_datetime(at).date())
     }
 
     /// The day a time falls on, as `YYYY-MM-DD`.
