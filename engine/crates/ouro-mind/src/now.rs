@@ -4,7 +4,6 @@
 //! this module only renders it.
 
 use crate::prompt::neutralize_turn_context_tags;
-use ouro_core::redact::cut_before_key;
 
 /// The length of an authorized preview. Shortening words never grants access to them.
 pub const GIST_CHARS: usize = 120;
@@ -701,7 +700,7 @@ fn preview(s: &str, more: bool) -> String {
         return flat;
     }
     // Part of a link's key can be too short to be hidden as one.
-    let kept = cut_before_key(&flat, GIST_CHARS - CUT.chars().count());
+    let kept = ouro_core::redact::cut_before_key(&flat, GIST_CHARS - CUT.chars().count());
     format!("{kept}{CUT}")
 }
 

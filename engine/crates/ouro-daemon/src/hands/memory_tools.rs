@@ -13,16 +13,12 @@ use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
     unfinished_ask, unkept,
 };
-use crate::recent_exchange::WHOLE_LINK_IN_RECORD;
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit,
-    MemorySearchOptions, Moment, MomentKind, Record, Span, day_from_ms, format_iso8601_utc,
-    parse_iso8601_utc_ms,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
+    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
-use ouro_core::redact::{
-    LINK_KEY, SecretRedactor, cut_before_key, hide_link_keys, hide_link_keys_in,
-};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
@@ -64,7 +60,7 @@ fn bounded_text(text: &str) -> String {
     if trimmed.chars().count() <= MAX_MEMORY_TEXT_CHARS {
         return trimmed.to_string();
     }
-    let mut out = cut_before_key(trimmed, MAX_MEMORY_TEXT_CHARS - 3).to_string();
+    let mut out = ouro_core::redact::cut_before_key(trimmed, MAX_MEMORY_TEXT_CHARS - 3).to_string();
     out.push_str("...");
     out
 }
@@ -228,7 +224,7 @@ impl MemoryTools {
         let mut shown = self.redactor.redact_value(payload);
         if !reads_whole(body, session) {
             let told = shown.get_mut("told").map(Value::take);
-            shown = hide_link_keys_in(&shown);
+            shown = ouro_core::redact::hide_link_keys_in(&shown);
             if let Some(told) = told {
                 shown["told"] = told;
             }
@@ -238,8 +234,8 @@ impl MemoryTools {
 
     /// `shown` as text, with how to read a link whole when it hides one's key.
     fn explained(&self, mut shown: Value) -> String {
-        if shown.to_string().contains(LINK_KEY) {
-            shown["hidden"] = json!(WHOLE_LINK_IN_RECORD);
+        if shown.to_string().contains(ouro_core::redact::LINK_KEY) {
+            shown["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
         }
         self.redactor.redact(&shown.to_string())
     }
@@ -267,7 +263,12 @@ impl MemoryTools {
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
         // A record can quote what another session said; the agent wrote the rest to keep.
-        let own = [KIND_DIARY, KIND_NOTES, KIND_FRIENDS].contains(&hit.kind.as_str())
+        let own = [
+            ouro_arc::KIND_DIARY,
+            ouro_arc::KIND_NOTES,
+            ouro_arc::KIND_FRIENDS,
+        ]
+        .contains(&hit.kind.as_str())
             || PROMISE_KINDS.contains(&hit.kind.as_str())
                 && matches!(self.store.get_record(&hit.kind, &hit.id),
                     Ok(Some(record)) if reads_whole(&record.body, session));
@@ -879,7 +880,7 @@ impl MemoryTools {
         // Another chat may have sent it, and only that one keeps its working links.
         let text = |m: &Moment| match m.session == session {
             true => m.text.clone(),
-            false => hide_link_keys(&m.text),
+            false => ouro_core::redact::hide_link_keys(&m.text),
         };
         let named = match given {
             Some(id) => self.store.moments_named(id, None),
@@ -893,7 +894,7 @@ impl MemoryTools {
         let words = body["words"].as_str().or_else(|| title(body));
         let mut said = json!({"they_asked": words, "steps_left": steps_left(body)});
         if !reads_whole(body, session) {
-            said = hide_link_keys_in(&said);
+            said = ouro_core::redact::hide_link_keys_in(&said);
         }
         if let Some(m) = named {
             said["you_sent"] = json!(text(&m));
@@ -939,7 +940,8 @@ impl MemoryTools {
 fn step_number(input: &Value, id: &str, steps: &[Value]) -> Result<usize, String> {
     let label = optional_str(input, "step")?;
     // Another session was shown the step with a link's key hidden.
-    let shown = |step: &Value| hide_link_keys(step["step"].as_str().unwrap_or_default());
+    let shown =
+        |step: &Value| ouro_core::redact::hide_link_keys(step["step"].as_str().unwrap_or_default());
     if steps.is_empty() {
         return Err(format!("`{id}` has no steps; use `close` with the outcome"));
     }
@@ -1006,7 +1008,7 @@ fn reads_whole(body: &Value, session: &str) -> bool {
     for step in steps.into_iter().flatten() {
         *step = step["done"].clone();
     }
-    body["origin"]["key"] == session && hide_link_keys_in(&since) == since
+    body["origin"]["key"] == session && ouro_core::redact::hide_link_keys_in(&since) == since
 }
 
 /// The `steps` in `input`, none of them done.
@@ -1104,7 +1106,7 @@ impl ToolExecutor for MemoryTools {
         match result {
             Ok(text) => ToolOutcome::ok(text),
             // It can quote what another session wrote in a promise.
-            Err(err) => ToolOutcome::error(hide_link_keys(&err)),
+            Err(err) => ToolOutcome::error(ouro_core::redact::hide_link_keys(&err)),
         }
     }
 }

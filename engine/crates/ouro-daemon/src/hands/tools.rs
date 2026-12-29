@@ -31,7 +31,6 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
-use crate::recent_exchange::{WHOLE_LINK, WHOLE_LINK_IN_RECORD};
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
@@ -44,7 +43,7 @@ use ouro_arc::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
-use ouro_core::redact::{LINK_KEY, SecretRedactor};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
@@ -1144,7 +1143,7 @@ impl DaemonTools {
                     true => self.redactor.redact(&m.text),
                     false => self.redactor.redact_elsewhere(&m.text),
                 };
-                hidden |= text.contains(LINK_KEY);
+                hidden |= text.contains(ouro_core::redact::LINK_KEY);
                 let mut entry = json!({
                     "at": crate::format_utc_iso8601(m.at_ms),
                     "kind": kind,
@@ -1165,7 +1164,7 @@ impl DaemonTools {
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
         if hidden {
-            out["hidden"] = json!(WHOLE_LINK);
+            out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK);
         }
         if let Some(why) = &out_of_date {
             out["out_of_date"] = json!(format!(
@@ -1728,10 +1727,13 @@ impl DaemonTools {
         let raw_json = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         let scrubbed = self.redactor.redact_value(&raw_json);
         let mut shown = self.redactor.redact_elsewhere(&scrubbed.to_string());
-        if shown.contains(LINK_KEY)
+        if shown.contains(ouro_core::redact::LINK_KEY)
             && let Ok(Value::Object(mut out)) = serde_json::from_str(&shown)
         {
-            out.insert("hidden".into(), json!(WHOLE_LINK_IN_RECORD));
+            out.insert(
+                "hidden".into(),
+                json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD),
+            );
             shown = Value::Object(out).to_string();
         }
         Ok(shown)
@@ -2072,11 +2074,11 @@ impl DaemonTools {
         let hidden = matches.iter().any(|m| {
             m["snippet"]
                 .as_str()
-                .is_some_and(|text| text.contains(LINK_KEY))
+                .is_some_and(|text| text.contains(ouro_core::redact::LINK_KEY))
         });
         let mut out = json!({"query": query, "matches": matches, "truncated": truncated});
         if hidden {
-            out["hidden"] = json!(WHOLE_LINK_IN_RECORD);
+            out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
         }
         out
     }

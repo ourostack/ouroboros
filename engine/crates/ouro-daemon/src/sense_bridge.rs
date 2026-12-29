@@ -17,7 +17,6 @@ use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
 use crate::{Daemon, TurnRequest};
-use ouro_core::redact::hide_link_keys;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
@@ -88,7 +87,10 @@ fn omission_prompt(sense: &str, chat: &str, lines: &[&Omission<'_>], trust: Trus
             for reply in omission.got {
                 let number = numbers.entry(reply).or_insert_with(|| {
                     let n = replies.len() + 1;
-                    replies.push(format!("Reply {n}:\n{}", quoted(&hide_link_keys(reply))));
+                    replies.push(format!(
+                        "Reply {n}:\n{}",
+                        quoted(&ouro_core::redact::hide_link_keys(reply))
+                    ));
                     n
                 });
                 since.push(number.to_string());
@@ -693,7 +695,7 @@ impl TurnRunner for DaemonTurnRunner {
             got => format!(
                 "That turn read it, but its words aren't in what you have sent there since:\n\n{}",
                 got.iter()
-                    .map(|text| quoted(&hide_link_keys(text)))
+                    .map(|text| quoted(&ouro_core::redact::hide_link_keys(text)))
                     .collect::<Vec<_>>()
                     .join("\n\n")
             ),

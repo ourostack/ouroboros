@@ -26,7 +26,7 @@ use ouro_arc::{
     ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT,
     MomentKind, Span, bundle_db_path, format_iso8601_utc,
 };
-use ouro_core::redact::{SecretRedactor, hide_link_keys_in};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_daemon::heart::obligations::{PROMISE_KINDS, PRUNE_CLOSED_AFTER_MS};
 use ouro_daemon::{
@@ -589,7 +589,9 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
     let shown = match memory_tools(daemon, store).promise(&id) {
         // Before anything is clipped: a secret cut short no longer looks like one.
-        Ok(shown) => shown.map(|shown| hide_link_keys_in(&redactor.redact_value(&shown))),
+        Ok(shown) => {
+            shown.map(|shown| ouro_core::redact::hide_link_keys_in(&redactor.redact_value(&shown)))
+        }
         Err(problem) => {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }

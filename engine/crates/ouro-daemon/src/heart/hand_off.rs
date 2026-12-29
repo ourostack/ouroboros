@@ -15,7 +15,7 @@ use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_WATCHING,
 };
-use ouro_core::redact::{SecretRedactor, hide_link_keys};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
@@ -125,7 +125,8 @@ impl HandOff {
     /// Keeps `text`, which the asker is shown by `last_wrote`, if that hides part of it.
     fn keep_hidden(&mut self, text: &str) {
         let text = text.trim();
-        if hide_link_keys(text) != text && !self.hidden.iter().any(|t| t == text) {
+        if ouro_core::redact::hide_link_keys(text) != text && !self.hidden.iter().any(|t| t == text)
+        {
             self.hidden.push(text.into());
         }
     }
@@ -724,7 +725,7 @@ pub(crate) fn scan(
 /// What a job wrote before it was over. It wrote that for itself, so its links' keys are hidden;
 /// what it asks or finishes with is for the chat, links and all.
 fn last_wrote(text: &str) -> String {
-    let shown = hide_link_keys(text);
+    let shown = ouro_core::redact::hide_link_keys(text);
     let how = if shown == text { "" } else { WHOLE_NOTE };
     format!("The last thing it wrote:\n{shown}{how}")
 }

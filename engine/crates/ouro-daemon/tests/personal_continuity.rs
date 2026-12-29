@@ -1,7 +1,7 @@
 //! Personal continuity while awake: exact friend resolution, promise tracking and episodic
 //! recall, end to end through the memory tools, the friend context and daemon turns.
 
-use ouro_arc::{ArcStore, InboundEvent, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
+use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
@@ -407,7 +407,7 @@ fn a_session_finishes_a_step_by_the_name_it_was_shown() {
         "sender_external_id": "+15551234567",
         "content_blocks": [{"kind": "text", "text": "fix the plan"}],
     }});
-    let event = InboundEvent {
+    let event = ouro_arc::InboundEvent {
         transport: "imessage",
         idempotency_key: "m1",
         payload: &payload,

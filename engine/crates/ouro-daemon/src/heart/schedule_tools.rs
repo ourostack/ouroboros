@@ -15,7 +15,7 @@ use ouro_arc::{
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
     parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
-use ouro_core::redact::{LINK_KEY, SecretRedactor, hide_link_keys, hide_link_keys_in};
+use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
@@ -238,7 +238,10 @@ impl ScheduleTools {
             "target_sense": task.target_sense,
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
-            "asks": asks.map(|asked| if own { asked } else { hide_link_keys(&asked) }),
+            "asks": asks.map(|asked| match own {
+                true => asked,
+                false => ouro_core::redact::hide_link_keys(&asked),
+            }),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -696,7 +699,7 @@ impl ScheduleTools {
             };
             let mut task = noted(id, title, watch);
             task["not_whole"] = json!(why);
-            task["title"] = json!(hide_link_keys(title));
+            task["title"] = json!(ouro_core::redact::hide_link_keys(title));
             return Ok(self.scrub(&json!({"now_ms": now_ms, "scheduled_tasks": [task]})));
         }
 
@@ -723,7 +726,10 @@ impl ScheduleTools {
                 "tasks that are over, by status: include_completed true lists them, and id shows one whole"
             );
         }
-        if payload["scheduled_tasks"].to_string().contains(LINK_KEY) {
+        if payload["scheduled_tasks"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
             payload["hidden"] = json!(WHOLE_TASK);
         }
         Ok(self.scrub(&payload))
@@ -922,16 +928,19 @@ impl ScheduleTools {
             hook();
         }
         if !alarms::made_here(&self.store, &task, ctx) {
-            task.title = hide_link_keys(&task.title);
-            task.prompt = hide_link_keys(&task.prompt);
+            task.title = ouro_core::redact::hide_link_keys(&task.title);
+            task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
             // A watch's holds its pattern.
-            task.schedule = hide_link_keys(&task.schedule);
+            task.schedule = ouro_core::redact::hide_link_keys(&task.schedule);
         }
         let mut payload = json!({
             "cancelled": true,
             "task": task,
         });
-        if payload["task"].to_string().contains(LINK_KEY) {
+        if payload["task"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
             payload["hidden"] = json!(WHOLE_TASK);
         }
         if let Some(job) = job {
@@ -1186,7 +1195,7 @@ impl ScheduleTools {
             "receipt": outcome.receipt,
         });
         // The habit ran in a session of its own.
-        let shown = hide_link_keys_in(&payload);
+        let shown = ouro_core::redact::hide_link_keys_in(&payload);
         if shown != payload {
             payload = shown;
             payload["hidden"] = json!(match ctx.trust.is_guest() {

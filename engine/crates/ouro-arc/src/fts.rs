@@ -25,7 +25,6 @@ use crate::store::{
 };
 use crate::util::{day_from_ms, sha256_hex, to_i64};
 use ouro_core::friend_files::read_friends;
-use ouro_core::redact::cut_before_key;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
@@ -306,7 +305,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars <= 3 {
         return text.chars().take(max_chars).collect();
     }
-    format!("{}...", cut_before_key(text, max_chars - 3))
+    format!(
+        "{}...",
+        ouro_core::redact::cut_before_key(text, max_chars - 3)
+    )
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {
@@ -1362,7 +1364,7 @@ fn from_word_start(snip: &str, body: &str) -> String {
             let text = &body[from..];
             let kept = body[from..start + cut.len()].chars().count();
             match rest.len() > cut.len() {
-                true => format!("{}...", cut_before_key(text, kept)),
+                true => format!("{}...", ouro_core::redact::cut_before_key(text, kept)),
                 false => text[..start + cut.len() - from].to_string(),
             }
         };

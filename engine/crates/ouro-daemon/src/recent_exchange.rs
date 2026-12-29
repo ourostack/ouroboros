@@ -10,7 +10,6 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
-use ouro_core::redact::{LINK_KEY, hide_link_keys};
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
@@ -68,8 +67,14 @@ pub(crate) fn recent_exchange_elsewhere(
     viewer: Trust,
     now_ms: u64,
 ) -> String {
-    let mut text = exchange(daemon, session, viewer, now_ms, hide_link_keys);
-    if viewer >= Trust::Family && text.contains(LINK_KEY) {
+    let mut text = exchange(
+        daemon,
+        session,
+        viewer,
+        now_ms,
+        ouro_core::redact::hide_link_keys,
+    );
+    if viewer >= Trust::Family && text.contains(ouro_core::redact::LINK_KEY) {
         text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
     }
     text
