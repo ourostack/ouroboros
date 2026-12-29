@@ -1962,13 +1962,11 @@ struct TurnGuard {
 
 impl TurnGuard {
     fn attempts(history: &[Message], key: &str) -> Vec<usize> {
-        let marked = history
+        history
             .iter()
             .enumerate()
-            .filter(|(_, m)| resume::turn_from_here(m) == Some(key));
-        // Only sends the cut left can come before the steps of a turn it split.
-        let at = |(i, m): (usize, &Message)| if resume::turn_key(m).is_some() { i } else { 0 };
-        marked.map(at).collect()
+            .filter_map(|(i, m)| (resume::turn_key(m) == Some(key)).then_some(i))
+            .collect()
     }
 
     /// `history` with look-alike tags defused in the text the user side added from `start` on,
@@ -2161,7 +2159,7 @@ impl<'a> TrimmingExecutor<'a> {
         if dropped > 0 {
             let (dropped, saved) = (&history[..dropped], saved.to_mut());
             outbound_record::keep_split_turn(dropped, saved);
-            let sends = outbound_record::sends_cut(dropped, saved, &self.unsettled_sends);
+            let sends = outbound_record::sends_cut(dropped, saved, &self.unsettled_sends, true);
             saved.splice(..0, sends);
         }
         saved
@@ -2331,7 +2329,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         state.note_cut(&working[..trim.messages_dropped]);
         state.dropped += trim.messages_dropped;
         let (dropped, kept) = guarded.split_at(state.dropped);
-        let sends = outbound_record::sends_cut(dropped, kept, &self.unsettled_sends);
+        let sends = outbound_record::sends_cut(dropped, kept, &self.unsettled_sends, false);
         let mut sends = Cow::Owned(sends);
         if trust.is_guest() {
             outbound_record::hide_sessions(&mut sends, *room);
@@ -7127,7 +7125,7 @@ impl Daemon {
         if trim.trimmed() {
             let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
             outbound_record::keep_split_turn(dropped, kept);
-            let sends = outbound_record::sends_cut(dropped, kept, &unsettled_sends);
+            let sends = outbound_record::sends_cut(dropped, kept, &unsettled_sends, true);
             left = sends.len();
             history.splice(..trim.messages_dropped, sends);
             log.emit(
