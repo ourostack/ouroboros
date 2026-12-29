@@ -37,6 +37,10 @@ pub enum ArcError {
     #[error("database schema version {found} needs an upgrade to version {supported}")]
     SchemaTooOld { found: u32, supported: u32 },
     #[error(
+        "database compatibility: another migration or update is in progress; retry after it finishes; no engine or database was changed"
+    )]
+    CompatibilityBusy,
+    #[error(
         "a v1 daemon holds mutation locks ({}); stop it before importing",
         locks.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
     )]
@@ -50,16 +54,17 @@ pub enum ArcError {
 }
 
 impl ArcError {
-    /// Another process held the database for too long; the next try may find it free.
+    /// Another process holds SQLite or the installation's compatibility lock.
     pub fn is_busy(&self) -> bool {
-        matches!(
-            self,
-            Self::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
-                if matches!(
-                    inner.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                )
-        )
+        matches!(self, Self::CompatibilityBusy)
+            || matches!(
+                self,
+                Self::Sqlite(rusqlite::Error::SqliteFailure(inner, _))
+                    if matches!(
+                        inner.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+            )
     }
 }
 
