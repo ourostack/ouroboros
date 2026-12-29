@@ -121,7 +121,7 @@ pub struct DaemonTools {
     copies: CopiesSlot,
     /// By session and message, the copy it was told had already gone: its next call sends, unless
     /// another copy went since.
-    told_sent: Mutex<HashMap<(String, String), String>>,
+    told_sent: Mutex<HashMap<(String, String), Vec<String>>>,
 }
 
 /// The sense that knows where people who share their location are.
@@ -1232,8 +1232,9 @@ impl DaemonTools {
     }
 
     /// Refuses, once, a message to a chat where another copy already sent these words, or may
-    /// have sent something. Not when that was this very call, by its key, and it is `left` where
-    /// it can still be asked about.
+    /// have sent something, and again when there is another such send. Not when one of them was
+    /// this very call, by its key, and it is `left` where it can still be asked about: making it
+    /// again brings its receipt, whatever else went there.
     #[allow(clippy::too_many_arguments)]
     fn not_sent_by_a_copy(
         &self,
@@ -1245,21 +1246,21 @@ impl DaemonTools {
         this: &str,
         left: impl FnOnce() -> Result<bool, String>,
     ) -> Result<(), String> {
-        let Some((key, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
+        let Some((keys, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
             return Ok(());
         };
-        if key == this && left()? {
+        if keys.iter().any(|key| key == this) && left()? {
             return Ok(());
         }
         let call = (
             session.to_string(),
-            format!("copy\0{}", sent_content(to, text)),
+            format!("copy\0{}\0{said}", sent_content(to, text)),
         );
         let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-        if told.get(&call) == Some(&key) {
+        if (told.get(&call)).is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
             return Ok(());
         }
-        told.insert(call, key);
+        told.insert(call, keys);
         Err(note)
     }
 
@@ -1311,7 +1312,10 @@ impl DaemonTools {
         // it goes, whichever way it goes; a plain answer in that chat waits for nothing.
         let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
         let told = self.copies.get().filter(|_| elsewhere);
-        let said = sent_text(text, &attachments);
+        let files: Vec<Value> = (attachments.iter().map(OutboundMedia::attachment_ref))
+            .map(|file| json!(file))
+            .collect();
+        let said = sent_whole(text, &files);
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
@@ -1334,13 +1338,19 @@ impl DaemonTools {
                     if !copies.announced(&idempotency_key) {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
-                        let left = || copies.was_left(session, key, cancel);
+                        let left = || copies.was_left(session, key, &input, cancel);
                         self.not_sent_by_a_copy(copies, session, &to, text, &said, key, left)?;
                     }
                     let from = &ctx.session_id;
                     // It logs why it couldn't, and the send goes anyway.
-                    let _ =
-                        copies.before_send(&idempotency_key, sense, conversation_id, from, &said);
+                    let _ = copies.before_send(
+                        &idempotency_key,
+                        sense,
+                        conversation_id,
+                        from,
+                        text,
+                        &said,
+                    );
                 }
                 let sent = copies.send_through_another(
                     For::SendMessage,
@@ -1396,14 +1406,17 @@ impl DaemonTools {
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
             // Cleared once the call passes every check below, so another refusal there doesn't
             // bring this one back.
-            if told.get(&call) != Some(&message_id) {
+            if told
+                .get(&call)
+                .is_none_or(|known| *known != [message_id.as_str()])
+            {
                 let note = format!(
                     "not sent yet: these exact words went to this chat {}s ago (message \
                      {message_id}), so they have them. To send them again anyway, make the same \
                      call again.",
                     ago_ms / 1000
                 );
-                told.insert(call, message_id);
+                told.insert(call, vec![message_id]);
                 return Err(note);
             }
         }
@@ -1415,7 +1428,7 @@ impl DaemonTools {
         {
             let content = sent_content(&to, text);
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            told.remove(&(ctx.session_id.clone(), format!("copy\0{content}")));
+            told.remove(&(ctx.session_id.clone(), format!("copy\0{content}\0{said}")));
             told.remove(&(ctx.session_id.clone(), content));
         }
         // One voice per chat: a message from any other session goes out through the turn running
@@ -1431,7 +1444,7 @@ impl DaemonTools {
         }
         let unannounced = copies.and_then(|copies| {
             let from = &ctx.session_id;
-            (copies.before_send(&idempotency_key, sense, conversation_id, from, &said)).err()
+            (copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said)).err()
         });
         if attachments.is_empty() {
             let handed = Handed {
@@ -2599,6 +2612,15 @@ fn sent_file(sha256: &str, name: &str) -> String {
     format!("\0{sha256}\0{name}")
 }
 
+/// What a message says with its `files`, as the journal keeps those: by what they hold, since
+/// another one may have the same name.
+pub(crate) fn sent_whole(text: &str, files: &[Value]) -> String {
+    files.iter().fold(sent_text(text, &[]), |said, file| {
+        let word = |name: &str| file[name].as_str().unwrap_or_default();
+        said + &sent_file(word("handle"), word("name"))
+    })
+}
+
 /// Whether this machine's iMessage sense can look in Find My.
 pub(crate) fn finds_people(host: &Host) -> bool {
     let locate = ActionName::PersonLocate.as_str();
@@ -2817,7 +2839,7 @@ pub(crate) fn says_the_same(payload: &Value, to: &Destination<'_>, input: &Value
         && (went == text || marked && written(went) == written(text))
 }
 
-fn text_only(sense: &str, id: &str) -> bool {
+pub(crate) fn text_only(sense: &str, id: &str) -> bool {
     sense.trim() == receipts::PEERS && id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX)
 }
 
