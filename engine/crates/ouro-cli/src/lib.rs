@@ -2526,11 +2526,13 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     }
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
-    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    // Only an agent kept where agents live changes this machine, never a throwaway or synthetic one.
+    let kept = !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|folder| root.parent() == Some(folder.as_path()));
     let minded = || {
-        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
-        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        if kept && !uses_synthetic {
+        if kept {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2563,12 +2565,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         return refused(o);
     }
     let custom = UP_SETUP.iter().any(|name| has(p, name));
-    let managed = !custom
-        && !has(p, "foreground")
-        && !uses_synthetic
-        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
-            .iter()
-            .any(|folder| root.parent() == Some(folder.as_path()));
+    let managed = kept && !custom && !has(p, "foreground");
     // Before `prepare`, which has systemd start the daemon.
     let asked_ms = early_end::now_ms();
     let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
@@ -2681,6 +2678,15 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         ouro_daemon::heart::sign_ins::keep(&daemon);
         sense_connect::keep(&daemon);
+        // launchd starts it without the variable that says where else agents are kept.
+        let from_launchd = || {
+            use ouro_daemon::heart::launchd;
+            let agents = launchd::agents_dir();
+            launchd::runs_daemon(&launchd::system, &agents, &agent, &root).unwrap_or(false)
+        };
+        if kept || (cfg!(target_os = "macos") && !uses_synthetic && from_launchd()) {
+            ouro_daemon::hands::messages::keep_current(&daemon);
+        }
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);

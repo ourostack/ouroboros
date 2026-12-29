@@ -4,20 +4,22 @@
 //! macOS gives Full Disk Access to the program *responsible* for a read. Under the daemon that is
 //! `ouro-v2`, and with it everything its shell runs. So launchd starts `imsg` instead, one for each
 //! connection to [`socket`]: it answers for itself, and its Developer ID keeps the grant across its
-//! own updates. [`install`] sets that up.
+//! own updates. [`install`] sets that up, and [`keep_current`] updates it.
 //!
 //! This file is the only door to that socket. Nothing else, no shell and no other tool, should
 //! connect to it: `imsg rpc` also serves `send` and `chats.delete`, which act as the person whose
 //! Mac this is, so a direct caller could send or delete their messages. This file only reads:
 //! `read_chat` for the agent, and [`watch_own_texts`] for the texts its person sends the agent.
 
+use crate::Daemon;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::For;
-use crate::heart::launchd::{Runner, Service};
+use crate::heart::launchd::{Runner, Service, system};
 use crate::installation::NO_KVM;
 use crate::installation::give_access;
 use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust};
 use ouro_sense_host::transcribe::{Transcriber, set_up_soon, voice_note_line};
@@ -29,10 +31,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const LABEL: &str = "bot.ouro.imsg";
-const RELEASE: &str = "https://github.com/openclaw/imsg/releases/download/v0.22.2/imsg-macos.zip";
+/// The release to install. [`keep_current`] moves Macs already set up to it.
+const VERSION: &str = "0.22.2";
 const RELEASE_SHA256: &str = "f1ebde3e97c249b61d3ba4ed778609cb2a48a00d1a928557cdd67e1343105203";
 /// Who must have signed `imsg`: what macOS ties its Full Disk Access to.
 const SIGNED_BY: &str = "=identifier \"com.steipete.imsg\" and anchor apple generic and certificate leaf[subject.OU] = Y5PE65HELJ";
+/// How long after a failed update to try again.
+// 1 h: Claude 12-28, a guess: most failures are the network, and what is installed still works
+const UPDATE_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// `imsg`'s error code when it can't open the Messages database.
 #[cfg(unix)]
 const NO_DATABASE: i64 = -32002;
@@ -731,9 +737,15 @@ pub fn needs_person(problem: &str) -> bool {
 }
 
 /// Puts `imsg` in its own folder and has launchd start it for each reader, now and after every
-/// restart. Says what the Mac can read, or what is still in the way.
+/// restart. Says what the Mac can read, or what is still in the way. A newer `imsg` stays, as
+/// another agent here may have put it there.
 pub fn install(run: Runner<'_>, home: &Path, kvm: Kvm, now_ms: u64) -> Result<String, String> {
-    fetch(run, &folder(home), RELEASE_SHA256)?;
+    let _updating = lock(home)?;
+    let ours = read_version(VERSION)?;
+    let set_up = folder(home).join("imsg").exists();
+    if !set_up || !installed(run, home).is_ok_and(|version| version > ours) {
+        fetch(run, &folder(home), RELEASE_SHA256)?;
+    }
     start(run, home)?;
     let chats = Chats::read(home, kvm)?;
     Ok(format!(
@@ -743,6 +755,85 @@ pub fn install(run: Runner<'_>, home: &Path, kvm: Kvm, now_ms: u64) -> Result<St
     ))
 }
 
+/// Updates the `imsg` set up on this Mac to [`VERSION`], on a thread of its own.
+pub fn keep_current(daemon: &Arc<Daemon>) {
+    let Some(home) = daemon.messages_home.clone() else {
+        return;
+    };
+    let daemon = Arc::downgrade(daemon);
+    let _ = std::thread::Builder::new()
+        .name("ouro-imsg-update".into())
+        .spawn(move || {
+            loop {
+                let updated = update(&system, &home, RELEASE_SHA256);
+                let Some(daemon) = daemon.upgrade() else {
+                    return;
+                };
+                let (event, level, name, text) = match &updated {
+                    Ok(false) => return,
+                    Ok(true) => ("imsg_updated", Level::Info, "version", VERSION),
+                    Err(why) => ("imsg_not_updated", Level::Warn, "error", why.as_str()),
+                };
+                let event = TelemetryEvent::new("daemon", event, level, daemon.clock().now_ms());
+                daemon.telemetry_sink().emit(event.attr(name, text));
+                if updated.is_ok() {
+                    return;
+                }
+                drop(daemon);
+                std::thread::sleep(UPDATE_AGAIN);
+            }
+        });
+}
+
+/// Replaces an `imsg` older than [`VERSION`], and finishes an update that was cut short.
+/// Whether it did either. A newer one stays: another agent's daemon here may be ahead of this one.
+fn update(run: Runner<'_>, home: &Path, sha256: &str) -> Result<bool, String> {
+    if !folder(home).join("imsg").exists() {
+        return Ok(false);
+    }
+    let _updating = lock(home)?;
+    let (theirs, ours) = (installed(run, home)?, read_version(VERSION)?);
+    let cut_short = unfinished(&folder(home)).exists();
+    if theirs < ours || (cut_short && theirs == ours) {
+        fetch(run, &folder(home), sha256)?;
+    } else if !cut_short && Service::new(run, LABEL, plist(home))?.loaded(run) {
+        return Ok(false);
+    }
+    start(run, home)?;
+    Ok(true)
+}
+
+fn installed(run: Runner<'_>, home: &Path) -> Result<semver::Version, String> {
+    let program = folder(home).join("imsg");
+    read_version(&run(&program.to_string_lossy(), &["--version"])?)
+}
+
+fn read_version(version: &str) -> Result<semver::Version, String> {
+    semver::Version::parse(version.trim())
+        .map_err(|e| format!("can't read `imsg`'s version {version:?}: {e}"))
+}
+
+/// The file kept from before `imsg` is replaced until launchd has started the new one: launchd may
+/// refuse a program that was replaced after it was loaded.
+fn unfinished(folder: &Path) -> PathBuf {
+    folder.join("update.unfinished")
+}
+
+/// Keeps every other daemon and `connect-messages` from replacing `imsg` until it is dropped.
+fn lock(home: &Path) -> Result<std::fs::File, String> {
+    let folder = folder(home);
+    let lock = std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::File::create(folder.join("update.lock")))
+        .map_err(|e| format!("can't write {}: {e}", folder.display()))?;
+    lock.try_lock()
+        .map_err(|e| format!("something else is updating `imsg`: {e}"))?;
+    Ok(lock)
+}
+
+fn plist(home: &Path) -> PathBuf {
+    home.join(format!("Library/LaunchAgents/{LABEL}.plist"))
+}
+
 /// Downloads the release into `folder`, if it is the one with this checksum and signer.
 fn fetch(run: Runner<'_>, folder: &Path, sha256: &str) -> Result<(), String> {
     let (new, zip) = (folder.join("new"), folder.join("imsg.zip"));
@@ -750,12 +841,14 @@ fn fetch(run: Runner<'_>, folder: &Path, sha256: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&new);
     std::fs::create_dir_all(folder).map_err(io)?;
     let (new_dir, zip_path) = (new.to_string_lossy(), zip.to_string_lossy());
-    run("curl", &["-fsSL", "-o", &zip_path, RELEASE])?;
+    let release =
+        format!("https://github.com/openclaw/imsg/releases/download/v{VERSION}/imsg-macos.zip");
+    run("curl", &["-fsSL", "-o", &zip_path, &release])?;
     let got = Sha256::digest(std::fs::read(&zip).map_err(io)?);
     let got: String = got.iter().map(|b| format!("{b:02x}")).collect();
     if got != sha256 {
         return Err(format!(
-            "{RELEASE} isn't the release this was written for (sha256 {got}); nothing was installed"
+            "{release} isn't the release this was written for (sha256 {got}); nothing was installed"
         ));
     }
     run("ditto", &["-x", "-k", &zip_path, &new_dir])?;
@@ -770,7 +863,11 @@ fn fetch(run: Runner<'_>, folder: &Path, sha256: &str) -> Result<(), String> {
             &program.to_string_lossy(),
         ],
     )?;
-    for entry in std::fs::read_dir(&new).map_err(io)?.flatten() {
+    std::fs::write(unfinished(folder), "").map_err(io)?;
+    let mut entries: Vec<_> = std::fs::read_dir(&new).map_err(io)?.flatten().collect();
+    // The program goes last: once it says the new version, everything it needs is in place.
+    entries.sort_by_key(|entry| entry.file_name() == "imsg");
+    for entry in entries {
         let to = folder.join(entry.file_name());
         let _ = std::fs::remove_dir_all(&to);
         std::fs::rename(entry.path(), to).map_err(io)?;
@@ -794,15 +891,14 @@ fn start(run: Runner<'_>, home: &Path) -> Result<(), String> {
         "inetdCompatibility": {"Wait": false},
         "StandardErrorPath": folder.join("imsg.log"),
     });
-    let (plist, source) = (
-        agents.join(format!("{LABEL}.plist")),
-        folder.join("job.json"),
-    );
+    let (plist, source) = (plist(home), folder.join("job.json"));
     std::fs::write(&source, job.to_string()).map_err(io)?;
     let (to, from) = (plist.to_string_lossy(), source.to_string_lossy());
     run("plutil", &["-convert", "xml1", "-o", &to, &from])?;
     let _ = std::fs::remove_file(&source);
-    Service::new(run, LABEL, plist.clone())?.reload(run, Duration::from_millis(200))
+    Service::new(run, LABEL, plist.clone())?.reload(run, Duration::from_millis(200))?;
+    let _ = std::fs::remove_file(unfinished(&folder));
+    Ok(())
 }
 
 // Unix only: the reader answers on a Unix socket.
@@ -1234,6 +1330,127 @@ mod tests {
         };
         assert_eq!(ran(false), (false, "old".to_string()));
         assert_eq!(ran(true), (true, "new".to_string()));
+    }
+
+    /// How updating a Mac whose `imsg` says it is `version` ended, that program after it, and
+    /// what ran.
+    /// `breaks` fails the first time, and the update is then tried again.
+    fn updating(
+        version: &str,
+        loaded: bool,
+        breaks: Option<&str>,
+    ) -> (Result<bool, String>, String, String) {
+        let home = tempfile::tempdir().unwrap();
+        let program = folder(home.path()).join("imsg");
+        std::fs::create_dir_all(folder(home.path())).unwrap();
+        std::fs::write(&program, version).unwrap();
+        // A folder can't be moved onto a file.
+        let in_the_way = folder(home.path()).join("a.bundle");
+        if breaks == Some("move") {
+            std::fs::write(&in_the_way, "").unwrap();
+        }
+        let (ran, up) = (Mutex::new(Vec::new()), Mutex::new(loaded));
+        let breaking = Mutex::new(breaks);
+        let run = |name: &str, args: &[&str]| {
+            if *breaking.lock().unwrap() == Some(name) {
+                return Err("broke".to_string());
+            }
+            ran.lock()
+                .unwrap()
+                .push(format!("{name} {}", args.join(" ")));
+            match (name, args[0]) {
+                (_, "--version") => return Ok(std::fs::read_to_string(&program).unwrap() + "\n"),
+                ("curl", _) => std::fs::write(args[2], "zip").unwrap(),
+                ("ditto", _) => {
+                    std::fs::create_dir_all(Path::new(args[3]).join("a.bundle")).unwrap();
+                    std::fs::write(Path::new(args[3]).join("imsg"), VERSION).unwrap();
+                }
+                ("plutil", "-convert") => std::fs::copy(args[4], args[3]).map(drop).unwrap(),
+                ("launchctl", "bootout") => *up.lock().unwrap() = false,
+                ("launchctl", "bootstrap") => *up.lock().unwrap() = true,
+                ("launchctl", "print") if args[1].ends_with(LABEL) && !*up.lock().unwrap() => {
+                    return Err("not loaded".to_string());
+                }
+                _ => {}
+            }
+            Ok("501".to_string())
+        };
+        let sha: String = Sha256::digest("zip")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut ended = update(&run, home.path(), &sha);
+        if breaks.is_some() {
+            assert!(ended.is_err(), "{ended:?}");
+            if in_the_way.is_file() {
+                assert_eq!(std::fs::read_to_string(&program).unwrap(), version);
+                std::fs::remove_file(&in_the_way).unwrap();
+            }
+            *breaking.lock().unwrap() = None;
+            ended = update(&run, home.path(), &sha);
+        }
+        assert!(ended.is_err() || !unfinished(&folder(home.path())).exists());
+        let ran = ran.lock().unwrap().join("\n");
+        (ended, std::fs::read_to_string(program).unwrap(), ran)
+    }
+
+    #[test]
+    fn an_older_imsg_is_replaced_and_started_again() {
+        let (ended, program, ran) = updating("0.9.0", true, None);
+        assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
+        let at = |what: &str| ran.find(what).unwrap();
+        assert!(at("codesign") < at("bootout") && at("bootout") < at("bootstrap"));
+    }
+
+    #[test]
+    fn the_same_or_a_newer_imsg_is_left_running() {
+        for version in [VERSION, "99.0.0"] {
+            let (ended, program, ran) = updating(version, true, None);
+            assert_eq!((ended, program.as_str()), (Ok(false), version), "{ran}");
+            assert!(!ran.contains("curl") && !ran.contains("bootout"), "{ran}");
+        }
+    }
+
+    #[test]
+    fn an_imsg_an_update_left_stopped_is_started() {
+        let (ended, program, ran) = updating(VERSION, false, None);
+        assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
+        assert!(!ran.contains("curl") && ran.contains("bootstrap"), "{ran}");
+    }
+
+    #[test]
+    fn an_update_cut_short_is_finished_the_next_time() {
+        for breaks in ["move", "plutil"] {
+            let (ended, program, ran) = updating("0.9.0", true, Some(breaks));
+            assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
+            assert!(ran.contains("bootstrap"), "{breaks}: {ran}");
+            assert_eq!(ran.matches("curl").count(), 2, "{breaks}: {ran}");
+        }
+    }
+
+    #[test]
+    fn setting_messages_up_keeps_a_newer_imsg() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder(home.path())).unwrap();
+        std::fs::write(folder(home.path()).join("imsg"), "").unwrap();
+        let run = |name: &str, _: &[&str]| match name {
+            "curl" => panic!("a newer imsg was replaced"),
+            "plutil" => Err("got as far as starting it".to_string()),
+            _ => Ok("99.0.0".to_string()),
+        };
+        let why = install(&run, home.path(), || None, 0).unwrap_err();
+        assert_eq!(why, "got as far as starting it");
+    }
+
+    #[test]
+    fn an_update_leaves_a_mac_without_imsg_and_one_being_updated_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let run = |_: &str, _: &[&str]| -> Result<String, String> { panic!("nothing runs") };
+        assert_eq!(update(&run, home.path(), ""), Ok(false));
+        let _other = lock(home.path()).unwrap();
+        std::fs::write(folder(home.path()).join("imsg"), "").unwrap();
+        let why = update(&run, home.path(), "").unwrap_err();
+        assert!(why.contains("something else is updating"), "{why}");
     }
 
     #[test]
