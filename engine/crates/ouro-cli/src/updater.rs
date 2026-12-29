@@ -1887,24 +1887,27 @@ fn run_update_beside(
     }
     let current_version = current.as_deref().unwrap_or("unverified");
 
+    // A first install has a release at hand already: the one this program came in.
+    let unpacked_instead = |problem: String| {
+        if opts.requested_version.is_none()
+            && pinned.is_none()
+            && let Some(dir) = &install_dir
+            && current_version == NOT_INSTALLED
+            && !opts.check_only
+            && opts.repo == DEFAULT_REPO
+            && let Some(from) = beside
+            && let Some(version) = unpacked_release(from, opts.target)
+        {
+            return install_unpacked(from, version, dir, opts.target, problem);
+        }
+        Err(problem)
+    };
+
     let release = match &opts.requested_version {
         Some(tag) => release_for(transport, &opts.repo, tag)?,
         None => match latest_release(transport, &opts.repo) {
             Ok(release) => release,
-            Err(problem) => {
-                // A first install has a release at hand already: the one this program came in.
-                if let Some(dir) = &install_dir
-                    && pinned.is_none()
-                    && current_version == NOT_INSTALLED
-                    && !opts.check_only
-                    && opts.repo == DEFAULT_REPO
-                    && let Some(from) = beside
-                    && let Some(version) = unpacked_release(from, opts.target)
-                {
-                    return install_unpacked(from, version, dir, opts.target, problem);
-                }
-                return Err(problem);
-            }
+            Err(problem) => return unpacked_instead(problem),
         },
     };
     if pinned.is_some_and(|(tag, _)| tag != release.tag_name) {
@@ -1912,9 +1915,15 @@ fn run_update_beside(
             "the waiting release changed; its priority will be checked on the next run".into(),
         );
     }
-    let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
+    let (archive_asset, checksums_asset) = match select_assets(&release, opts.target) {
+        Ok(assets) => assets,
+        Err(problem) => return unpacked_instead(problem),
+    };
 
-    let sums_bytes = transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES)?;
+    let sums_bytes = match transport.get_bytes(&checksums_asset.download_url, MAX_CHECKSUMS_BYTES) {
+        Ok(bytes) => bytes,
+        Err(problem) => return unpacked_instead(problem),
+    };
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid UTF-8"))?;
     let expected_sha256 = parse_sha256sums(&sums_text, &archive_asset.name)?;
@@ -1953,7 +1962,10 @@ fn run_update_beside(
         return Ok(UpdateResult::UpToDate(check_report));
     }
 
-    let archive_bytes = transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES)?;
+    let archive_bytes = match transport.get_bytes(&archive_asset.download_url, MAX_ARCHIVE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(problem) => return unpacked_instead(problem),
+    };
     let verified_sha256 = verify_sha256(&archive_bytes, &expected_sha256)?;
 
     let staging = staging_dir(&install_dir)?;
@@ -2246,6 +2258,23 @@ mod tests {
         );
         // An install that is there already isn't a first one.
         assert!(run(&opts).is_err());
+
+        // A newer release that is found and then can't be downloaded doesn't stop a first install.
+        let mut files = tagged_files(&["v2-alpha.8"], "v2-alpha.8", b"");
+        files.retain(|url, _| !url.ends_with(&target.archive_name("v2-alpha.8")));
+        let cut_off = Refusing {
+            files,
+            down: true,
+            asked: Default::default(),
+        };
+        opts.install_dir = Some(dir.path().join("other"));
+        let UpdateResult::InstalledUnpacked(done) =
+            run_update_beside(&opts, &cut_off, Some(&unpacked)).unwrap()
+        else {
+            panic!("the unpacked release should be installed");
+        };
+        assert_eq!(done.version, "v2-alpha.7");
+        assert!(done.lookup_problem.ends_with("status code 503"));
     }
 
     #[test]
