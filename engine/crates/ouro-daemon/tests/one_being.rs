@@ -1707,6 +1707,75 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
     );
 }
 
+/// A step's words were met with less than the person had since been told to expect (#4693).
+#[test]
+fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let words = "find a way to share photos and tidy the garage";
+    inbound(&d, "ask", OWNER_CHAT, OWNER, None, words);
+    inbound(&d, "sam", "chat-sam", SAM, None, "hi");
+    let send = |key: &str, chat: &str, text: &str| {
+        clock.advance(MIN);
+        delivered(&d, key, chat, text);
+    };
+    send("before", OWNER_CHAT, "photos are fun");
+    clock.advance(MIN);
+    let track = |input| call(&d, "planner", "track_promise", input);
+    let opened = track(json!({"action":"open", "friend":"Pat", "words":words,
+        "steps":["a way to share photos","tidy the garage","tell Pat"]}));
+    let id = opened["id"].as_str().unwrap();
+    let promised = "you'll get your own Photos album on the new screen";
+    send("album", OWNER_CHAT, promised);
+    send("other", OWNER_CHAT, "bins go out on tuesday");
+    send("sams", "chat-sam", "photos of the fair are in");
+    let step_in = |session: &str, n: u8| {
+        let input = json!({"action":"step", "id":id, "step_number":n, "note":"I can email them"});
+        call(&d, session, "track_promise", input)
+    };
+    let step = |n: u8| step_in("planner", n);
+
+    let held = step(1);
+    assert_eq!(held["still_open"], "a way to share photos", "{held}");
+    let told = held["you_told_them"].as_array().unwrap();
+    assert_eq!(told.len(), 1, "{held}");
+    assert_eq!(told[0]["text"], promised);
+    assert!(held["next"].as_str().unwrap().contains("told Pat"));
+
+    // What was said after that comparison, and another session's note, haven't been compared.
+    let texts = |held: &serde_json::Value| -> Vec<String> {
+        let told = held["you_told_them"].as_array().unwrap().iter();
+        told.map(|m| m["text"].as_str().unwrap().into()).collect()
+    };
+    let less = "i can email you a photo for now, the album is still coming";
+    send("less", OWNER_CHAT, less);
+    assert_eq!(texts(&step(1)), [promised, less]);
+    assert_eq!(texts(&step_in("later", 1)), [promised, less]);
+    // Older messages closer to the step's words don't hide the new ones.
+    for n in 1..=5 {
+        send(&format!("near-{n}"), OWNER_CHAT, "a way to share photos");
+    }
+    step_in("later", 1);
+    send("frame", OWNER_CHAT, "a frame for your photos too");
+    send("newest", OWNER_CHAT, "photos next week");
+    let held = texts(&step_in("later", 1));
+    assert_eq!(held.len(), 5);
+    assert_eq!(
+        held[3..],
+        ["a frame for your photos too", "photos next week"]
+    );
+    assert_eq!(step_in("later", 1)["left"], 2);
+    assert_eq!(step(2)["left"], 1, "nothing was said about the garage");
+
+    // The last step closes the promise, so it is compared too.
+    let told_all = "i'll tell you when it's all done";
+    send("all", OWNER_CHAT, told_all);
+    assert_eq!(texts(&step(3)), [told_all]);
+    assert_eq!(step(3)["status"], "kept");
+}
+
 #[test]
 fn a_busy_board_keeps_every_gap_on_its_asks_line() {
     let dir = tempfile::tempdir().unwrap();
