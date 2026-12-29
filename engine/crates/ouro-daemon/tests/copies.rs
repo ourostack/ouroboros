@@ -29,6 +29,7 @@ use ouro_daemon::{
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Copies as _, Host, HostParts};
+use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -477,6 +478,7 @@ impl World {
 
     fn copy_database(&self) {
         let to = self.root("studio").join("state/ouro.db");
+        let _ = std::fs::remove_file(&to);
         rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root("mini")))
             .unwrap()
             .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -4920,6 +4922,48 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     w.pass_for_chats_while_busy(8 * MINUTE, &[&first, &second]);
     assert_eq!(sent_by(&there), 1);
     hangs.store(false, SeqCst);
+}
+
+/// How often a line went out that another session had handed to the turn cut off here, whose
+/// machine then died with its database already copied: from that machine, which comes back after
+/// `away`, and from the other one.
+fn handed_line_after_a_move(away: u64) -> (usize, usize) {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    let handed = Handed {
+        from: "cli:here",
+        text: "Your train leaves at nine.",
+        in_reply_to: None,
+        key: "line-1",
+    };
+    let relayed = first.host.relay("teams", "a:chat", &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    w.copy_database();
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(away, &[&second]);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    hangs.store(false, SeqCst);
+    let lines = |teams: &Chatting| {
+        let sent = teams.sent.lock().unwrap();
+        eprintln!("{sent:?}");
+        sent.iter().filter(|text| text.contains("at nine")).count()
+    };
+    (lines(&back), lines(&there))
+}
+
+#[test]
+fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_comes_back() {
+    assert_eq!(handed_line_after_a_move(8 * MINUTE), (0, 1));
+}
+
+#[test]
+fn a_handed_line_is_left_to_its_own_machine_when_that_one_is_soon_back() {
+    assert_eq!(handed_line_after_a_move(MINUTE), (1, 0));
 }
 
 #[test]
