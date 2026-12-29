@@ -32,7 +32,7 @@ def integrated(old_repair=False, omitted=None):
         lines[index] = ("repair", prior)
     if omitted is not None:
         prefix = {7: "Missing?", 14: NOTES[14], 16: NOTES[16], 17: NOTES[17],
-                  18: "New tool?", "filing": "I fix repeat delays", "waiting": "I send a word"}[omitted]
+                  18: "New tool?", "filing": "Late again?", "waiting": "I send a word"}[omitted]
         index, = [i for i, (_, text) in enumerate(lines) if text.startswith(prefix)]
         del lines[index]
     return "".join(text for _, text in lines).rstrip()
