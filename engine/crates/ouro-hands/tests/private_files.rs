@@ -68,6 +68,7 @@ fn the_database_and_job_files_are_private_under_an_ordinary_umask() {
         bundle_id: "b".into(),
         session_id: "s".into(),
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };
