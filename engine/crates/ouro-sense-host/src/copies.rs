@@ -8,7 +8,8 @@
 //!
 //! A message a machine was answering when its database was copied is held the same way: it is
 //! that machine's while its sense is connected there, and moves here with the sense. So is one it
-//! had failed to answer.
+//! had failed to answer. A line another session handed over may have moved like that and been
+//! sent there, so the machine it was handed to asks before it sends an old one.
 
 use super::*;
 use ouro_arc::HEARD_BY_EVERY_COPY;
@@ -19,6 +20,10 @@ const JUDGE_EVERY: Duration = Duration::from_secs(2);
 /// How long an answer is held, at most, while a message newer than the question may be another
 /// copy's answer to it.
 const HELD_BACK: u64 = 180_000;
+
+/// How old a line another session handed over is, at least, before another copy may have sent it:
+/// one waits this long before it takes work from a machine that went quiet.
+const MAY_HAVE_MOVED: u64 = 180_000;
 
 /// What to do about work every copy of the agent sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +85,9 @@ impl Host {
             }
             return;
         }
+        if job.came_from.is_none() && self.line_may_have_moved(&job) {
+            job.came_from = self.inner.store.machine();
+        }
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
                 || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
@@ -98,6 +106,17 @@ impl Host {
             let (host, copies) = (self.clone(), Arc::clone(copies));
             std::thread::spawn(move || host.judge_held(copies.as_ref()));
         }
+    }
+
+    /// Whether `job` is a line handed over so long ago that another copy may have sent it.
+    fn line_may_have_moved(&self, job: &Job) -> bool {
+        job.is_handed()
+            && self.now().saturating_sub(job.params.sent_at) >= MAY_HAVE_MOVED
+            && self
+                .inner
+                .copies
+                .get()
+                .is_some_and(|copies| !copies.alone_for(&job.sense_id) || copies.done(&job.key))
     }
 
     /// Judges the held messages in the order they came, until none is left.
