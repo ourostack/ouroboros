@@ -7912,15 +7912,17 @@ impl Daemon {
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
+        let kept_words = RefCell::new(String::new());
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
-            // Before the save that ends the turn: a daemon that stops right after it has nothing
-            // left to go on with, and nobody to list the answer.
-            if let Some(key) = &original_key
-                && ouro_core::turn::finished_reply(history.get(turn_start..).unwrap_or_default())
-                    .is_some()
-            {
-                let said = resume::said(history, key, turn_start);
-                self.list_answer(&shared.arc, key, &req.session, &said);
+            let mut said = String::new();
+            if let Some(key) = &original_key {
+                said = resume::said(history, key, turn_start);
+                // Before the save that ends the turn: a daemon that stops right after it has
+                // nothing left to go on with, and nobody to list the answer.
+                let turn = history.get(turn_start..).unwrap_or_default();
+                if ouro_core::turn::finished_reply(turn).is_some() {
+                    self.list_answer(&shared.arc, key, &req.session, &said);
+                }
             }
             let mut saved = looped.saved(history).into_owned();
             if let Some(key) = &original_key {
@@ -7929,6 +7931,7 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
+                    kept_words.replace(said);
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -8059,20 +8062,16 @@ impl Daemon {
                 result,
             };
         }
-        // Failed or stopped too, what it said in the steps it finished got there. A step that
-        // couldn't be saved is lost to the chat, so it isn't listed either.
-        let unsaved = matches!(
+        // Failed or stopped too, what it said in the steps the chat kept got there. A refusal takes
+        // its words back, recorded or not.
+        let said = kept_words.take();
+        let refused = matches!(
             resume.result,
-            Err(TurnError::HistoryPersist(_) | TurnError::Approval(_))
+            Err(TurnError::RefusalRetirement(_) | TurnError::Model(ModelError::Refused(_)))
         );
-        let said = match original_key.as_deref() {
-            Some(key) if !unsaved => {
-                let said = resume::said(&history, key, turn_start);
-                self.list_answer(&shared.arc, key, &req.session, &said);
-                said
-            }
-            _ => String::new(),
-        };
+        if let Some(key) = original_key.as_deref().filter(|_| !refused) {
+            self.list_answer(&shared.arc, key, &req.session, &said);
+        }
         let outcome = match resume.result {
             Ok(outcome) => outcome,
             Err(TurnError::HistoryPersist(detail)) => {
@@ -8287,39 +8286,45 @@ mod approval_durability_tests {
         });
     }
 
+    type Reply = std::result::Result<Vec<ModelEvent>, ModelError>;
+
+    /// A step that says `words`, then calls `tool` or ends the turn.
+    fn say(words: &str, tool: Option<&str>) -> Reply {
+        let mut events = vec![ModelEvent::TextDelta(words.into())];
+        let stop = match tool {
+            Some(tool) => {
+                let id = format!("call-{tool}-{}", words.len());
+                let call = ContentBlock::tool_use(id, tool, json!({"release": "v9"}));
+                events.push(ModelEvent::Block(call));
+                StopReason::ToolUse
+            }
+            None => StopReason::EndTurn,
+        };
+        events.push(ModelEvent::Stop(stop));
+        Ok(events)
+    }
+
     #[test]
     fn an_answer_that_waited_for_an_approval_is_listed_once_and_only_where_no_sense_sends_it() {
-        let say = |words: &str, tool: Option<&str>| {
-            let mut events = vec![Ok(ModelEvent::TextDelta(words.into()))];
-            let input = json!({"release": "v9"});
-            if let Some(tool) = tool {
-                let call = ContentBlock::tool_use(format!("call-{tool}"), tool, input);
-                events.push(Ok(ModelEvent::Block(call)));
-            }
-            let stop = if tool.is_some() {
-                StopReason::ToolUse
-            } else {
-                StopReason::EndTurn
-            };
-            events.push(Ok(ModelEvent::Stop(stop)));
-            events
-                .into_iter()
-                .collect::<std::result::Result<Vec<_>, ModelError>>()
+        let refused: fn() -> Reply = || Err(ModelError::Refused("safety".into()));
+        let down: fn() -> Reply = || Err(ModelError::Unavailable("down".into()));
+        let stopped: fn() -> Reply = || Err(ModelError::Cancelled);
+        // Says more, in a step that can't be saved.
+        let unsaved: fn() -> Reply = || {
+            TEST_FAIL_NEXT_HISTORY_WRITE.with(|cell| cell.set(true));
+            say("Nobody reads this again.", Some("peek_session"))
         };
-        let refused: fn() -> ModelError = || ModelError::Refused("safety".into());
-        let down: fn() -> ModelError = || ModelError::Unavailable("down".into());
-        let stopped: fn() -> ModelError = || ModelError::Cancelled;
-        for (transport, listed, fails) in [
-            ("cli", true, None),
-            ("mcp", true, None),
-            ("imessage", false, None),
-            ("cli", true, Some(refused)),
-            ("mcp", true, Some(refused)),
-            ("cli", true, Some(down)),
-            ("mcp", true, Some(stopped)),
-            ("imessage", false, Some(down)),
+        for (transport, listed, refuses, fails) in [
+            ("cli", true, false, None),
+            ("mcp", true, false, None),
+            ("imessage", false, false, None),
+            ("cli", true, true, Some(refused)),
+            ("mcp", true, true, Some(refused)),
+            ("cli", true, false, Some(down)),
+            ("mcp", true, false, Some(stopped)),
+            ("cli", true, false, Some(unsaved)),
+            ("imessage", false, false, Some(down)),
         ] {
-            let refuses = fails.is_some_and(|fails| matches!(fails(), ModelError::Refused(_)));
             let dir = tempfile::tempdir().unwrap();
             let root = make_test_bundle(dir.path());
             let open = || {
@@ -8356,7 +8361,7 @@ mod approval_durability_tests {
                 match (fails, step) {
                     (None, _) => say("It's out.", None),
                     (Some(_), 0) if !refuses => say("It's out.", Some("peek_session")),
-                    (Some(fails), _) => Err(fails()),
+                    (Some(fails), _) => fails(),
                 }
             }));
             let saves = Arc::new(Mutex::new(Vec::new()));
@@ -8608,7 +8613,10 @@ mod approval_durability_tests {
             let id = answer.checkpoint_id.clone();
             let winner = ArcStore::open_bundle(&root).unwrap();
             let refusing = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
-                move |_, _| {
+                move |_, step| {
+                    if step == 0 {
+                        return say("You asked for v9.", Some("peek_session"));
+                    }
                     if competing_owner {
                         winner
                             .retire_approval_with_disposition(&id, ApprovalDisposition::Executed)
@@ -8673,13 +8681,15 @@ mod approval_durability_tests {
             assert_eq!(checkpoint.is_some(), !competing_owner);
             assert_eq!(store.retired_refusal(&answer.checkpoint_id).unwrap(), None);
             assert!(!store.turn_refused("original").unwrap());
+            // Though nothing recorded the refusal, what it said before isn't listed.
+            assert!(answers(&store).is_empty());
             assert_eq!(
                 store.take_refusal_receipts(&req.session, None, 1).unwrap(),
                 0
             );
             assert!(store.list_scheduled_tasks().unwrap().is_empty());
             assert_eq!(runs.load(Ordering::SeqCst), 1);
-            assert_eq!(refusing.call_count(), 1);
+            assert_eq!(refusing.call_count(), 2);
         }
     }
 
