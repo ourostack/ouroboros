@@ -35,13 +35,14 @@ use crate::heart::obligations;
 use crate::proprioception::card_words::CardDesks;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
-    ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
-    MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition,
-    bundle_db_path, format_iso8601_utc,
+    ArcStore, JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS,
+    MonitorEnd, MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn,
+    WatchPosition, bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, random_hex};
+use ouro_hands::jobs::START_AS;
 use ouro_hands::{JobError, JobManager};
 use ouro_mind::now::NEWS_PREFIX;
 use serde::{Deserialize, Serialize};
@@ -143,6 +144,46 @@ fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
     }
 }
 
+/// The id of the job watch `id` starts after `job_id`. It follows from what is already saved, so a
+/// daemon that ended after starting the job and before saving its id finds the job again.
+fn id_after(id: &str, job_id: &str) -> String {
+    format!(
+        "job-{:.12}",
+        format!("{:x}", Sha256::digest(format!("{id}\0{job_id}")))
+    )
+}
+
+/// The id of the watch's next job, and whether that job was already started. One stopped since is
+/// passed over.
+fn next_job(jobs: &JobManager, id: &str, job_id: &str) -> Result<(String, bool), JobError> {
+    let mut next = id_after(id, job_id);
+    loop {
+        match jobs.status(&next) {
+            Ok(job) if job.status == JobStatus::Killed => next = id_after(id, &next),
+            Ok(_) => return Ok((next, true)),
+            Err(JobError::Unknown(_)) => return Ok((next, false)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Stops the watch's job, and any started after it whose id was never saved.
+fn end_jobs(jobs: &JobManager, id: &str, monitor: &JobMonitor) -> Result<(), String> {
+    let mut job = monitor.job_id.clone();
+    loop {
+        end_job(jobs, &job)?;
+        job = id_after(id, &job);
+        if jobs
+            .store()
+            .get_job(&job)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step(
     daemon: &Daemon,
@@ -160,7 +201,7 @@ fn step(
             return Ok(());
         }
         // Its task was deleted: nothing is left to wake.
-        end_job(jobs, &monitor.job_id)?;
+        end_jobs(jobs, id, &monitor)?;
         monitor.done = true;
         return save(arc, id, generation, &monitor, None).map_err(|e| e.to_string());
     };
@@ -171,10 +212,10 @@ fn step(
     }
     if task.status == TASK_PAUSED {
         // The engine may have stopped after saving the pause but before stopping the job.
-        return stop_paused_job(jobs, &monitor);
+        return stop_paused_job(jobs, id, &monitor);
     }
     if task.status == "cancelled" {
-        end_job(jobs, &monitor.job_id)?;
+        end_jobs(jobs, id, &monitor)?;
         monitor.done = true;
         monitor.paused_from = None;
         monitor.resume_job = false;
@@ -442,13 +483,17 @@ pub(super) fn start_afresh(
 
 /// Stops the job of a watch that was just told to start again. One that can't be stopped now is
 /// stopped by the next scan.
-pub(super) fn stop_old_job(jobs: &JobManager, watch: &JobMonitor) {
-    let _ = end_job(jobs, &watch.job_id);
+pub(super) fn stop_old_job(jobs: &JobManager, id: &str, watch: &JobMonitor) {
+    let _ = end_jobs(jobs, id, watch);
 }
 
-pub(super) fn stop_paused_job(jobs: &JobManager, monitor: &JobMonitor) -> Result<(), String> {
+pub(super) fn stop_paused_job(
+    jobs: &JobManager,
+    id: &str,
+    monitor: &JobMonitor,
+) -> Result<(), String> {
     if monitor.wake_on != WakeOn::Event {
-        end_job(jobs, &monitor.job_id)?;
+        end_jobs(jobs, id, monitor)?;
     }
     Ok(())
 }
@@ -534,6 +579,15 @@ fn follow_job(
     if killed && !caught_up {
         return false; // the new job has a log of its own, so this one is read to its end first
     }
+    let running = job.as_ref().is_some_and(|j| j.status == JobStatus::Running);
+    let next = if running {
+        None
+    } else {
+        match next_job(jobs, &task.id, &monitor.job_id) {
+            Ok(next) => Some(next),
+            Err(_) => return false,
+        }
+    };
     let resume = monitor.resume_job;
     let unsaid = !(monitor.matched.is_empty() && monitor.repeats.is_empty());
     if resume && (!caught_up || (unsaid && now_ms < monitor.expires_at_ms)) {
@@ -542,7 +596,21 @@ fn follow_job(
     }
     monitor.resume_job = false;
     let start_again = std::mem::take(&mut monitor.start_again);
-    let running = job.as_ref().is_some_and(|j| j.status == JobStatus::Running);
+    if let Some((next, true)) = &next {
+        // Started by a daemon that ended before saving so.
+        if caught_up {
+            follow_next(
+                daemon,
+                monitor,
+                task,
+                job.as_ref(),
+                next.clone(),
+                resume,
+                now_ms,
+            );
+        }
+        return caught_up;
+    }
     if running && monitor.relaunches > 0 {
         let since = *monitor.running_since_ms.get_or_insert(now_ms);
         if now_ms.saturating_sub(since) >= RAN_WELL_MS {
@@ -576,7 +644,7 @@ fn follow_job(
                 return caught_up;
             }
             let started = if !expired && (resume || monitor.relaunches < MAX_RELAUNCHES) {
-                relaunch(daemon, monitor, task)
+                relaunch(daemon, monitor, task, next.map(|(id, _)| id))
             } else {
                 Err(NotStarted::ForGood)
             };
@@ -585,29 +653,7 @@ fn follow_job(
             }
             match started {
                 Ok(job_id) => {
-                    let event = if resume {
-                        TelemetryEvent::new("scheduler", "monitor_resumed", Level::Info, now_ms)
-                            .attr("previous_job_id", monitor.job_id.as_str())
-                    } else {
-                        TelemetryEvent::new("scheduler", "monitor_relaunched", Level::Warn, now_ms)
-                            .attr("vanished_job_id", monitor.job_id.as_str())
-                    };
-                    daemon.telemetry_sink().emit(
-                        event
-                            .attr("task_id", task.id.as_str())
-                            .attr("job_id", job_id.as_str()),
-                    );
-                    if let Some(job) = job.filter(|_| monitor.wake_on == WakeOn::Line) {
-                        note_printed(daemon, monitor, job.log_path.as_ref());
-                    }
-                    monitor.job_id = job_id;
-                    monitor.offset = 0;
-                    if !resume {
-                        monitor.relaunches += 1;
-                    }
-                    monitor.running_since_ms = None;
-                    monitor.failed_starts = 0;
-                    monitor.next_start_ms = None;
+                    follow_next(daemon, monitor, task, job.as_ref(), job_id, resume, now_ms)
                 }
                 Err(NotStarted::Now(why)) if monitor.failed_starts < MAX_FAILED_STARTS => {
                     monitor.resume_job = resume;
@@ -633,6 +679,41 @@ fn follow_job(
     caught_up
 }
 
+/// Watches `job_id`, the command started again after `job` ended.
+fn follow_next(
+    daemon: &Daemon,
+    monitor: &mut JobMonitor,
+    task: &ScheduledTask,
+    job: Option<&JobRecord>,
+    job_id: String,
+    resume: bool,
+    now_ms: u64,
+) {
+    let event = if resume {
+        TelemetryEvent::new("scheduler", "monitor_resumed", Level::Info, now_ms)
+            .attr("previous_job_id", monitor.job_id.as_str())
+    } else {
+        TelemetryEvent::new("scheduler", "monitor_relaunched", Level::Warn, now_ms)
+            .attr("vanished_job_id", monitor.job_id.as_str())
+    };
+    daemon.telemetry_sink().emit(
+        event
+            .attr("task_id", task.id.as_str())
+            .attr("job_id", job_id.as_str()),
+    );
+    if let Some(job) = job.filter(|_| monitor.wake_on == WakeOn::Line) {
+        note_printed(daemon, monitor, job.log_path.as_ref());
+    }
+    monitor.job_id = job_id;
+    monitor.offset = 0;
+    if !resume {
+        monitor.relaunches += 1;
+    }
+    monitor.running_since_ms = None;
+    monitor.failed_starts = 0;
+    monitor.next_start_ms = None;
+}
+
 /// Why a command wasn't started again.
 enum NotStarted {
     /// The policy won't have it, its tries are used up, or it expired.
@@ -642,11 +723,12 @@ enum NotStarted {
 }
 
 /// Starts the monitor's command again as a background job through the `shell` tool, with the
-/// task's trust, returning the new job's id.
+/// task's trust, returning the new job's id, which is the `planned` one.
 fn relaunch(
     daemon: &Daemon,
     monitor: &JobMonitor,
     task: &ScheduledTask,
+    planned: Option<String>,
 ) -> Result<String, NotStarted> {
     let call = ToolCall {
         id: format!("monitor-relaunch-{}", random_hex(&OsRng, 4)),
@@ -668,7 +750,12 @@ fn relaunch(
         return Err(NotStarted::ForGood);
     }
     let said = daemon
-        .run_tool_unattended(&session, trust, &call)
+        .run_tool_unattended(
+            &session,
+            trust,
+            &call,
+            planned.map(|id| format!("{START_AS}{id}")),
+        )
         .map_err(now)?
         .content;
     serde_json::from_str::<Value>(&said)

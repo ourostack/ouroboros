@@ -885,7 +885,7 @@ impl ScheduleTools {
         }
         let restarts;
         let note = if restart {
-            monitors::stop_old_job(jobs, &watch);
+            monitors::stop_old_job(jobs, id, &watch);
             let when = if self.store.flag("paused").unwrap_or(false) {
                 "once you are unpaused; until then the old copy is stopped and nothing watches"
             } else {
@@ -897,7 +897,7 @@ impl ScheduleTools {
             );
             restarts.as_str()
         } else if pause {
-            monitors::stop_paused_job(jobs, &watch)
+            monitors::stop_paused_job(jobs, id, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
             "No wakes until you set status `watching`. The expiry stays the same."
         } else if paused && self.clock.now_ms() >= watch.expires_at_ms {

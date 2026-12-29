@@ -215,6 +215,9 @@ pub struct CommandSpec {
     pub env: Vec<(String, String)>,
     /// Stable container name so a later process can kill the container; ignored natively.
     pub container_name: Option<String>,
+    /// [`Sandbox::spawn_detached`](crate::Sandbox::spawn_detached) gives it a pipe to read, which
+    /// closes if this process ends, and not an empty input.
+    pub held: bool,
 }
 
 impl CommandSpec {
@@ -225,6 +228,7 @@ impl CommandSpec {
             cwd: cwd.into(),
             env: Vec::new(),
             container_name: None,
+            held: false,
         }
     }
 }

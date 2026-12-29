@@ -2986,3 +2986,139 @@ fn a_restarted_script_has_all_its_tries() {
     assert_eq!(w.record(&id).relaunches, 0);
     w.call("cancel_scheduled_task", json!({"id": id}));
 }
+
+/// The world of a daemon that ends now, and starts again a minute later on the same bundle.
+#[cfg(unix)]
+fn after_a_crash(w: World) -> World {
+    let World { _dir, root, .. } = w;
+    let w = open_world(_dir, root);
+    w.clock.advance(60_000);
+    w.daemon.job_manager().unwrap();
+    w
+}
+
+/// The daemon can be killed after it starts a watch's command again and before it saves the new
+/// job's id.
+#[cfg(unix)]
+#[test]
+fn a_command_started_by_a_daemon_that_ended_before_saving_so_is_the_only_copy() {
+    for next in ["watching", "asked", "expired", "paused", "cancelled"] {
+        let w = world();
+        let input = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5});
+        let id = w
+            .monitor("echo up >> starts; echo started; sleep 60", input)
+            .unwrap();
+        w.wait_output(&id, "started");
+        if next == "asked" {
+            let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+            let mut body = saved.body;
+            body["resume_job"] = json!(true);
+            body["start_again"] = json!(true);
+            w.arc()
+                .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+                .unwrap();
+        } else {
+            lose_job(&w, &id);
+        }
+        let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        w.scheduler.tick();
+        w.wait_output(&id, "started");
+        let started = w.job(&id);
+        let mut unsaved = before.body;
+        assert_ne!(unsaved["job_id"], started.job_id);
+        if next == "expired" {
+            unsaved["expires_at_ms"] = json!(parse_iso8601_utc_ms("2026-12-21T17:00:30Z").unwrap());
+        }
+        let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        w.arc()
+            .cas_update(KIND_JOB_MONITORS, &id, now.generation, &unsaved)
+            .unwrap();
+
+        let w = after_a_crash(w);
+        match next {
+            "paused" => drop(w.tune(&id, "paused")),
+            "cancelled" => drop(w.call("cancel_scheduled_task", json!({"id": id}))),
+            _ => {}
+        }
+        w.scheduler.tick();
+        w.scheduler.tick();
+        let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
+        let running: Vec<_> = running.iter().map(|job| &job.job_id).collect();
+        if matches!(next, "watching" | "asked") {
+            assert_eq!(running, [&started.job_id], "{next}");
+            assert_eq!(w.record(&id).job_id, started.job_id, "{next}");
+            assert_eq!(w.record(&id).relaunches, u32::from(next == "watching"));
+            w.call("cancel_scheduled_task", json!({"id": id}));
+            w.scheduler.tick();
+        } else {
+            assert!(running.is_empty(), "{next}: {running:?}");
+        }
+        assert!(wait_for(|| !ouro_sandbox::is_alive(started.pid)), "{next}");
+        let starts = std::fs::read_to_string(w.root.join("starts")).unwrap();
+        assert_eq!(starts, "up\nup\n", "{next}");
+    }
+}
+
+/// A watch paused while its command was started, unsaved, runs one copy once it is resumed.
+#[cfg(unix)]
+#[test]
+fn a_watch_paused_after_an_unsaved_start_runs_one_copy_when_resumed() {
+    let w = world();
+    let id = w
+        .monitor("echo started; sleep 60", json!({"wake_on": "exit"}))
+        .unwrap();
+    lose_job(&w, &id);
+    let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.scheduler.tick();
+    let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
+        .unwrap();
+    let w = after_a_crash(w);
+    w.tune(&id, "paused");
+    assert!(
+        w.arc()
+            .list_jobs(Some(JobStatus::Running))
+            .unwrap()
+            .is_empty()
+    );
+    w.tune(&id, "watching");
+    w.scheduler.tick();
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].job_id, w.record(&id).job_id);
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+}
+
+/// A kill is recorded before the process is stopped, and the daemon can be killed in between.
+#[cfg(unix)]
+#[test]
+fn a_kill_the_daemon_did_not_live_to_finish_is_finished_by_the_next_one() {
+    let w = world();
+    let id = w
+        .monitor("echo started; sleep 60", json!({"wake_on": "exit"}))
+        .unwrap();
+    w.wait_output(&id, "started");
+    let old = w.job(&id);
+    let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let mut body = saved.body;
+    body["resume_job"] = json!(true);
+    body["start_again"] = json!(true);
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+        .unwrap();
+    w.arc()
+        .set_job_status(&old.job_id, old.generation, JobStatus::Killed, None)
+        .unwrap();
+    assert!(ouro_sandbox::is_alive(old.pid));
+
+    let w = after_a_crash(w);
+    assert!(wait_for(|| !ouro_sandbox::is_alive(old.pid)));
+    w.scheduler.tick();
+    w.wait_output(&id, "started");
+    assert_ne!(w.job(&id).pid, old.pid);
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+}
