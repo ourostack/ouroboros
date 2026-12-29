@@ -1546,6 +1546,69 @@ mod tests {
     }
 
     #[test]
+    fn migrating_a_backup_keeps_login_and_expiry_warnings_independent() {
+        let says = "v2 couldn't read the agent's vault, so whether it holds the `github-copilot` credential is unknown";
+        let found = |backup_ok, login_ok, end_ok| {
+            let mut backup = line("custody", backup_ok, says);
+            backup.problem = Some("`github-copilot` vault backup".into());
+            backup.unread = !backup_ok;
+            let mut login = line("custody", login_ok, "login keychain needs checking");
+            login.problem = Some("login_keychain_at_restart".into());
+            let mut end = line("copilot", end_ok, "the sign-in ends");
+            end.problem = Some(format!("{}github-copilot", peers::SIGN_IN_ENDS));
+            end.ends_ms = (!end_ok).then_some(10_000);
+            vec![(
+                member("slugger"),
+                vec![line("lanes", true, "answered"), backup, login, end],
+            )]
+        };
+        let runs = runs();
+        runs.probe.set(true);
+        let path = said(runs.home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let red = found(false, false, false);
+        let old = format!("slugger {}", peers::problem("custody", None, says));
+        let backup_key = key("slugger", &red[0].1[1]);
+        let login_key = key("slugger", &red[0].1[2]);
+        let end_key = key("slugger", &red[0].1[3]);
+        let at = now_ms() - 3_600_000;
+        let backup = json!({"says": format!("slugger custody: {says}"), "at_ms": at, "probe": true});
+        let login = json!({"says": "slugger custody: login keychain needs checking", "at_ms": at, "probe": true});
+        let end = json!({"says": "slugger copilot: the sign-in ends", "at_ms": at, "probe": true, "ends_ms": 10_000, "quiet": null});
+        std::fs::write(
+            &path,
+            json!({old: backup.clone(), login_key.clone(): login.clone(), end_key.clone(): end.clone()}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            json!({backup_key: backup, login_key.clone(): login, end_key.clone(): end})
+        );
+        let migrated = kept;
+
+        for (state, remaining) in [
+            (
+                found(true, false, false),
+                vec![login_key.clone(), end_key.clone()],
+            ),
+            (found(true, true, false), vec![end_key]),
+            (found(true, true, true), Vec::new()),
+        ] {
+            assert_eq!(runs.run(None, &state, &state)["cleared"], 1);
+            let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let keys: Vec<_> = kept.as_object().unwrap().keys().cloned().collect();
+            let mut expected = remaining;
+            expected.sort();
+            assert_eq!(keys, expected);
+            for key in expected {
+                assert_eq!(kept[&key], migrated[&key]);
+            }
+        }
+    }
+
+    #[test]
     fn a_service_called_doctor_does_not_swallow_the_second_look_at_another() {
         let runs = runs();
         let failed = mail_mx(Some(false), FAILED);

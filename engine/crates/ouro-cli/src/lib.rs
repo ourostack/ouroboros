@@ -7404,6 +7404,62 @@ mod tests {
         }
 
         #[test]
+        fn doctor_keeps_undated_primary_and_fallback_credentials() {
+            Security::case("missing", |_| {
+                let root = std::env::current_dir().unwrap().join("undated.ouro");
+                std::fs::create_dir(&root).unwrap();
+                let lane = json!({"provider": "openai", "model": "m1"});
+                let agent = json!({
+                    "name": "undated", "desk": false, "outward": lane, "inner": lane,
+                    "providerFallback": {
+                        "outward": [{"provider": "anthropic", "model": "m2"}],
+                        "inner": [{"provider": "anthropic", "model": "m2"}]
+                    }
+                });
+                std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+                let daemon = Daemon::open(&root)
+                    .unwrap()
+                    .with_clock(Arc::new(ManualClock::new(1_000)));
+                let creds = CredentialManager::new("undated", daemon.redactor())
+                    .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()));
+                let daemon = daemon.with_credentials(Arc::new(creds));
+                let transport = Arc::new(FakeTransport::new());
+                let ctx = ouro_providers::BuildContext {
+                    transport: transport.clone(),
+                    clock: daemon.clock(),
+                    sink: Arc::new(ouro_core::telemetry::NullSink),
+                };
+                for probe in [false, true] {
+                    let data = doctor_report::report_with(
+                        &daemon,
+                        "undated",
+                        probe,
+                        |_| Vec::new(),
+                        |_| Vec::new(),
+                        &ctx,
+                        &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
+                    );
+                    assert_eq!(
+                        data["sign_ins_undated"],
+                        json!([
+                            {"credential": "anthropic", "none": false, "why": "the provider doesn't say"},
+                            {"credential": "openai", "none": false, "why": "the provider doesn't say"}
+                        ])
+                    );
+                    let lines = doctor_report::lines(&data);
+                    let line = lines
+                        .iter()
+                        .find(|l| l.problem.as_deref() == Some("sign_ins_undated"))
+                        .unwrap();
+                    assert!(line.ok && line.unread);
+                    assert!(line.says.contains("not known when these end"));
+                    assert!(line.says.contains("anthropic") && line.says.contains("openai"));
+                }
+                assert!(transport.requests().is_empty());
+            });
+        }
+
+        #[test]
         fn doctor_flags_a_refused_vault_copy_even_when_both_lanes_answer() {
             Security::case("missing", |_| {
                 let out = with_fixture(&["doctor", "--probe", "--json"], "", |daemon| {

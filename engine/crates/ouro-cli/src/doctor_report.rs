@@ -290,7 +290,7 @@ pub(super) fn report_with(
         data["credential_waits"] = json!(waits);
     }
     // After the models were asked, since this process then knows how each sign-in was taken too.
-    let checked = ouro_daemon::providers::check_sign_ins(daemon.credentials(), sign_ins);
+    let checked = daemon.check_sign_ins_with_context(sign_ins);
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
     if let Some(sign_ins) = copilot_sign_ins(checked.both.as_deref(), &here, running, &folder) {

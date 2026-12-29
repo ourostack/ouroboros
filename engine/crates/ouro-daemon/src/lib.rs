@@ -3587,9 +3587,15 @@ impl Daemon {
     /// Checks the agent's Copilot sign-ins ([`providers::check_sign_ins`]), and names the other
     /// credentials its models use, whose end nothing says.
     pub fn check_sign_ins(&self) -> providers::CheckedSignIns {
-        let sink = Arc::new(ouro_core::telemetry::NullSink);
-        let ctx = self.asking_github(sink);
-        let mut checked = providers::check_sign_ins(&self.credentials, &ctx);
+        self.check_sign_ins_with_context(&self.sign_in_context())
+    }
+
+    /// Checks sign-ins with the supplied transport, retaining undated lane credentials.
+    pub fn check_sign_ins_with_context(
+        &self,
+        ctx: &ouro_providers::BuildContext,
+    ) -> providers::CheckedSignIns {
+        let mut checked = providers::check_sign_ins(&self.credentials, ctx);
         let others = providers::undated_keys(&self.bundle().agent);
         checked.undated.extend(others);
         checked
