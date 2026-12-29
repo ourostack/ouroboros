@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// A made-up agent.
 fn bundle_in(dir: &Path) -> PathBuf {
     let root = dir.join("slow-daemon-test.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -19,11 +20,21 @@ fn bundle_in(dir: &Path) -> PathBuf {
     root
 }
 
-/// Records this process as the agent's daemon, listening at `addr`.
-fn record_daemon(root: &Path, addr: &str) {
-    let desc = json!({"pid": std::process::id(), "addr": addr, "token": "t",
-        "agent": "slow-daemon-test", "started_at_ms": 1});
-    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+/// The same, after one turn, so there is a database.
+fn bundle(dir: &Path) -> PathBuf {
+    let root = bundle_in(dir);
+    let bundle = root.to_str().unwrap();
+    let turn = [
+        "run-turn",
+        "--synthetic",
+        "--message",
+        "hi",
+        "--bundle",
+        bundle,
+    ]
+    .map(String::from);
+    assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
+    root
 }
 
 /// What `command` says about an agent whose daemon takes connections and says nothing, as one on
@@ -48,19 +59,7 @@ fn ask_with<T>(
     after: impl FnOnce(&Path, T),
 ) -> (i32, Value, Duration) {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle_in(dir.path());
-    // One turn, so there is a database.
-    let bundle = root.to_str().unwrap();
-    let turn = [
-        "run-turn",
-        "--synthetic",
-        "--message",
-        "hi",
-        "--bundle",
-        bundle,
-    ]
-    .map(String::from);
-    assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
+    let root = bundle(dir.path());
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap().to_string();
     if answers > 0 {
@@ -83,21 +82,49 @@ fn ask_with<T>(
             drop(answering.accept());
         });
     }
-    record_daemon(&root, &addr);
-
-    let mut args: Vec<String> = command.iter().map(ToString::to_string).collect();
-    args.extend(["--bundle", bundle, "--json"].map(String::from));
+    record(&root, std::process::id(), &addr);
     let held = before(&root);
     let began = Instant::now();
-    let out = run(&args, &mut Cursor::new(Vec::new()));
+    let (exit, v) = say(&root, command);
     let took = began.elapsed();
     after(&root, held);
     let now = read_descriptor(&root).expect("its record stays, or nothing could find it");
     assert_eq!(now.addr, addr, "no other daemon took its place");
+    (exit, v, took)
+}
+
+/// The exit and answer of `command` for the bundle at `root`.
+fn say(root: &Path, command: &[&str]) -> (i32, Value) {
+    let mut args: Vec<String> = command.iter().map(ToString::to_string).collect();
+    args.extend(["--bundle", root.to_str().unwrap(), "--json"].map(String::from));
+    let out = run(&args, &mut Cursor::new(Vec::new()));
     let text = format!("{}{}", out.stdout, out.stderr);
     let at = text.find('{').unwrap();
     let mut read = serde_json::Deserializer::from_str(&text[at..]).into_iter();
-    (out.exit, read.next().unwrap().unwrap(), took)
+    (out.exit, read.next().unwrap().unwrap())
+}
+
+/// Records a daemon with process `pid` at `addr`.
+fn record(root: &Path, pid: u32, addr: &str) {
+    let desc = json!({"pid": pid, "addr": addr, "token": "t",
+        "agent": "slow-daemon-test", "started_at_ms": 1});
+    std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+}
+
+/// An address that answers every request with `reply` and hangs up.
+fn answers_with(reply: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for asked in listener.incoming() {
+            let mut asked = asked.unwrap();
+            // One that only looks whether anybody listens says nothing, and has gone.
+            if asked.read(&mut [0; 4096]).is_ok_and(|read| read > 0) {
+                let _ = asked.write_all(reply.as_bytes());
+            }
+        }
+    });
+    addr
 }
 
 #[test]
@@ -235,7 +262,8 @@ fn down_says_it_stopped_one_whose_last_reply_was_lost() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle_in(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    record_daemon(&root, &listener.local_addr().unwrap().to_string());
+    let addr = listener.local_addr().unwrap().to_string();
+    record(&root, std::process::id(), &addr);
     let record = root.join("state/daemon.json");
     let daemon = std::thread::spawn(move || {
         loop {
@@ -274,4 +302,86 @@ fn backup_does_not_say_none_was_running() {
     let (exit, v, _) = ask(&["backup"]);
     assert_eq!(exit, 0, "{v}");
     assert!(v.to_string().contains("running but didn't answer"), "{v}");
+}
+
+/// Health answers that don't say how the daemon is.
+const BROKEN: [(&str, &str); 5] = [
+    ("closed with no answer", ""),
+    (
+        "cut one byte short",
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true",
+    ),
+    (
+        "cut short with no length given",
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":tr",
+    ),
+    (
+        "empty",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "an error",
+        "HTTP/1.1 500 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    ),
+];
+
+/// Every command that would do the daemon's work itself, or say there is none to do, if it took
+/// the daemon for a stopped one.
+#[test]
+fn a_broken_health_answer_never_means_the_daemon_is_off() {
+    let commands: [&[&str]; 6] = [
+        &["cancel", "--session", "cli"],
+        &["run-turn", "--message", "hi"],
+        &["approvals", "--checkpoint", "c", "--digest", "d"],
+        &["chat"],
+        &["mcp-serve", "--synthetic"],
+        &["up", "--synthetic"],
+    ];
+    // Each waits its full minute, so they wait together.
+    std::thread::scope(|all| {
+        for command in commands {
+            for (case, reply) in BROKEN {
+                all.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let root = bundle(dir.path());
+                    record(&root, std::process::id(), &answers_with(reply));
+                    let (exit, v) = say(&root, command);
+                    assert_ne!(exit, 0, "{command:?}, {case}: {v}");
+                    let code = &v["error"]["code"];
+                    assert_eq!(code, "daemon_not_answering", "{command:?}, {case}: {v}");
+                    let problem = v["error"]["problem"].as_str().unwrap();
+                    assert!(problem.contains("is running (pid"), "{command:?}: {v}");
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn cancel_says_a_daemon_that_is_off_is_off() {
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    // The process has ended, and another program has its port by now.
+    let mut ended = std::process::Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = ended.id();
+    ended.wait().unwrap();
+    let here = std::process::id();
+    for left in [None, Some((here, gone)), Some((pid, answers_with("")))] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        if let Some((pid, addr)) = &left {
+            record(&root, *pid, addr);
+        }
+        let (exit, v) = say(&root, &["cancel", "--session", "cli"]);
+        assert_eq!(exit, 0, "{left:?}: {v}");
+        let summary = v["summary"].as_str().unwrap();
+        assert!(summary.contains("has no daemon running"), "{left:?}: {v}");
+    }
 }

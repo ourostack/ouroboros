@@ -427,9 +427,11 @@ fn a_turn_that_does_not_end_is_never_called_stopped() {
     assert_eq!(v["error"]["code"], "control_api_error");
 
     // It can't be told whether the sense's turn runs, so nothing is called stopped.
-    stand_in(&root, (200, no), broken);
-    let (_, v) = cancel(&root, "cli");
-    assert_eq!(v["error"]["code"], "control_api_error");
+    for unknown in [broken, (200, json!({}))] {
+        stand_in(&root, (200, no.clone()), unknown);
+        let (_, v) = cancel(&root, "cli");
+        assert_eq!(v["error"]["code"], "control_api_error", "{v}");
+    }
 }
 
 #[test]
