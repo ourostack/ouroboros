@@ -6,7 +6,8 @@
 //! after its last step. A call cut off while it ran is never run again here. It is answered from
 //! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
 
-use crate::{Delivered, TurnRequest, deliveries, hands::tools};
+use crate::hands::{outbound_record::keep_sends_of_hidden, tools};
+use crate::{Delivered, TurnRequest, deliveries};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
@@ -44,12 +45,13 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 
 /// Checkpoints can predate the refusal. Project the journal's decision on every read,
 /// rather than relying on a second, fallible history write. A later attempt may follow
-/// unrelated turns in the same session, so each opening starts a new span.
-pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
+/// unrelated turns in the same session, so each opening starts a new span. What another session
+/// sent the chat meanwhile stays, even when only a hidden turn's steps hold it.
+pub(crate) fn hide_refused(store: &ArcStore, history: &mut Vec<Message>) -> ouro_arc::Result<()> {
     let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
     let refused = store.refused_keys(&keys)?;
     let mut hidden = false;
-    for message in history {
+    for message in history.iter_mut() {
         if let Some(key) = turn_key(message) {
             hidden = refused.contains(key);
         }
@@ -61,6 +63,7 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
             message.removed = Some(REFUSED.into());
         }
     }
+    keep_sends_of_hidden(history);
     Ok(())
 }
 

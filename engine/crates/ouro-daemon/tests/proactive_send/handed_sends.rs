@@ -665,6 +665,8 @@ fn a_refused_replay_of_an_owed_message_keeps_the_send_its_first_turn_took() {
     let exchange = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
     assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
     a_note(&world.daemon);
+    // Its turn is over, so nothing is left to put the send back but the history.
+    assert_eq!(waiting(&world), 0);
 
     // The next build answers for it under a key of its own, and that is refused.
     let replay = format!("{}next:{}", ouro_arc::OWED_REPLAY_PREFIX, owed.inbound_key);
@@ -682,25 +684,6 @@ fn a_refused_replay_of_an_owed_message_keeps_the_send_its_first_turn_took() {
         .refusal_settled(CHAT);
     assert_eq!(waiting(&world), 0);
     check_refused_send(&world);
-}
-
-#[test]
-fn an_owed_message_answered_later_leaves_no_send_waiting() {
-    let world = after_live_send(ScriptedModel::new(Box::new(|_, _| {
-        Ok(vec![
-            ModelEvent::TextDelta("repeating".into()),
-            ModelEvent::Stop(StopReason::MaxTokens),
-        ])
-    })));
-    *world.model.after_hold.lock().unwrap() =
-        Some(ScriptedModel::new(Box::new(|_, _| Ok(reply(0)))));
-    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "Are you there?"));
-    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
-    a_note(&world.daemon);
-    assert_eq!(waiting(&world), 0);
-    let now = world.daemon.clock().now_ms();
-    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
-    assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
 }
 
 #[test]
