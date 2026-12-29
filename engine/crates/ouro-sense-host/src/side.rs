@@ -344,7 +344,12 @@ impl Conv {
 
 impl Host {
     pub(super) fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
-        lock(&self.inner.convs).get_mut(ck).map(f)
+        let mut convs = lock(&self.inner.convs);
+        let Conversations {
+            running, waiting, ..
+        } = &mut *convs;
+        // A side turn may end while its chat waits for a turn.
+        (running.get_mut(ck).or_else(|| waiting.get_mut(ck))).map(f)
     }
 
     /// Whether `job` is a person's message that the agent owes a word: not a control phrase, a
@@ -545,6 +550,10 @@ impl Host {
                 self.alert("side_turn_unrecorded", &key, &e.to_string());
             }
         }
+        // Never held back for want of a slot: a person is waiting on a stuck turn.
+        let mut convs = lock(&self.inner.convs);
+        convs.beside += 1;
+        convs.occupied(self.inner.config.max_queued_turns, self.now());
     }
 
     /// Brings `job`, which a side turn took, in again: the running turn reads it, or it starts
@@ -660,6 +669,15 @@ impl Host {
             let note = format!("[Your side turn tried to tell them how it stands. {wrote}]");
             // With no turn there, nobody is about to.
             let _ = self.steer_active_note(&p.transport, &p.conversation_id, &note, None, false);
+        }
+        let next = {
+            let mut convs = lock(&self.inner.convs);
+            convs.beside -= 1;
+            convs.next(self.inner.config.max_queued_turns, now)
+        };
+        if let Some((ck, job)) = next {
+            let host = self.clone();
+            std::thread::spawn(move || host.drain(ck, job));
         }
         self.emit(
             "side_turn",
