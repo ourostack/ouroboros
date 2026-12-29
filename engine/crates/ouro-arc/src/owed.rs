@@ -50,6 +50,34 @@ pub fn answered_sql(key: &str) -> String {
     )
 }
 
+/// SQL that says whether the failed turn `t` of the inbound row `i`, on what a side turn handed
+/// back, was answered by a later turn of its chat, whose answer `went_out` doesn't say stayed here.
+/// It is the rule of [`OWED_SQL`], but a turn that started before `t` answered nothing of it.
+pub(crate) fn answered_later_sql(went_out: &str) -> String {
+    let answered = answered_sql("l.idempotency_key");
+    format!(
+        "(i.idempotency_key LIKE '{HANDED_BACK_PREFIX}%' AND t.status NOT IN ('pending', 'running')
+          AND EXISTS (SELECT 1 FROM inbound_journal l
+            JOIN turn_attempts lt ON lt.inbound_key = l.idempotency_key
+            WHERE l.seq > i.seq AND l.transport = i.transport
+            AND json_extract(l.payload, '$.params.conversation_id')
+              = json_extract(i.payload, '$.params.conversation_id')
+            AND lt.last_started_ms >= coalesce(t.last_started_ms, i.received_at_ms)
+            AND json_type(l.payload, '$.params.transport_meta.relay') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM control_flags f
+                            WHERE f.name = 'turn-refused:' || l.idempotency_key AND f.value = 1)
+            AND ({answered}
+              OR (lt.status = 'completed' AND lt.last_error IS NULL AND lt.attempts > 0
+                AND NOT EXISTS (SELECT 1 FROM control_flags f
+                                WHERE f.name = 'unanswered:' || l.idempotency_key AND f.value = 1)
+                AND (l.idempotency_key LIKE '{OWED_REPLAY_PREFIX}%'
+                  OR EXISTS (SELECT 1 FROM json_each(l.payload, '$.params.content_blocks') b
+                             WHERE json_extract(b.value, '$.kind') = 'text')
+                  OR coalesce(json_array_length(l.payload, '$.params.attachments'), 0) > 0)))
+            AND coalesce({went_out}, 1)))"
+    )
+}
+
 /// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
 pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("joined:{inbound_key}\n{turn_key}")
@@ -88,7 +116,8 @@ pub const HANDED_BACK_PREFIX: &str = "back:";
 /// The message `key` came in for, whether its turn answers what was owed or what a side turn
 /// handed back.
 pub fn message_of(key: &str) -> &str {
-    answers(key.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(key))
+    let key = answers(key);
+    key.strip_prefix(HANDED_BACK_PREFIX).map_or(key, answers)
 }
 
 /// Whether one machine's `turns` say that it gave the message `key` its answer. An answer that
@@ -100,14 +129,18 @@ pub fn answered_in(turns: &[RecentTurn], key: &str) -> bool {
 }
 
 /// Whether one machine's `turns` settle the message `key`, each judged by `gave`. What its side
-/// turn handed back decides alone: the turn that only read the message is done before that is.
+/// turn handed back decides, with any later try at it: the turn that only read the message is done
+/// before that is.
 pub fn settled_in(turns: &[RecentTurn], key: &str, gave: impl Fn(&RecentTurn) -> bool) -> bool {
     let message = message_of(key);
     let mut of_it = turns.iter().filter(|t| message_of(&t.key) == message);
-    let back = of_it
-        .clone()
-        .find(|t| t.key.starts_with(HANDED_BACK_PREFIX));
-    back.map_or_else(|| of_it.any(&gave), &gave)
+    let mut back = (of_it.clone())
+        .filter(|t| answers(&t.key).starts_with(HANDED_BACK_PREFIX))
+        .peekable();
+    if back.peek().is_some() {
+        return back.any(gave);
+    }
+    of_it.any(gave)
 }
 
 /// A chat's owed messages, oldest first.
@@ -421,6 +454,15 @@ mod tests {
         assert!(!answered_in(&left, "teams:two"));
         let over = [joined.clone(), turn("back:teams:two", "done")];
         assert!(answered_in(&over, "teams:two"));
+        let again = turn("owed:build:back:teams:two", "done");
+        let failed = turn("back:teams:two", "open");
+        let mut unsent = again.clone();
+        unsent.went_out = Some(false);
+        assert!(answered_in(
+            &[again, joined.clone(), failed.clone()],
+            "teams:two"
+        ));
+        assert!(!answered_in(&[unsent, joined.clone(), failed], "teams:two"));
         assert!(answered_in(&[joined], "back:teams:two"));
         assert!(!answered_in(&over, "teams:three"));
     }

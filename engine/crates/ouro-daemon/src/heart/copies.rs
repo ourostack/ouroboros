@@ -1429,7 +1429,7 @@ impl Copies {
 
     /// Whether another copy finished the run `key` ([`task_run`]).
     pub fn ran(&self, key: &str) -> bool {
-        self.done(key)
+        lock(&self.state).any_says(key, |t| t.state == "done")
     }
 
     /// Whether another copy finished the run `key`, or took it up after this one began it at

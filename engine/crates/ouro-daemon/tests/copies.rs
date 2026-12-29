@@ -3760,6 +3760,31 @@ fn a_follow_up_a_side_turn_took_is_answered_when_no_other_machine_did() {
 }
 
 #[test]
+fn a_follow_up_answered_with_a_later_message_is_not_answered_again_by_the_other_machine() {
+    let (w, first, teams, hangs, side) = with_a_follow_up_taken_beside();
+    *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
+    hangs.store(false, SeqCst);
+    wait_until("only the side turn", || first.host.idle_counts().0 == 1);
+    first.model.declines.store(true, SeqCst);
+    side.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(60)));
+    let took = first.store.turn_attempt("back:teams:chat:two").unwrap();
+    assert!(took.unwrap().last_error.is_some(), "its own turn failed");
+    first.model.declines.store(false, SeqCst);
+    w.clock.advance(SECOND);
+    let before = sent_by(&teams);
+    let three = also_in_teams(&w, "three");
+    assert!(teams.sense.send_inbound(&three).unwrap().accepted);
+    assert!(first.host.wait_idle(Duration::from_secs(60)));
+    assert!(sent_by(&teams) > before);
+    first.copies.beat();
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats(8 * MINUTE, &[&second]);
+    assert_eq!((second.asked("question two"), sent_by(&there)), (0, 0));
+}
+
+#[test]
 fn a_follow_up_the_busy_turn_only_read_is_not_taken_for_answered_by_the_other_machine() {
     for returns in [true, false] {
         let (w, first, teams, hangs, side) = with_a_follow_up_taken_beside();

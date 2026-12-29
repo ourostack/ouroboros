@@ -231,6 +231,7 @@ fn recent_turns_sql() -> String {
         ))
     };
     let (waited, joined) = (reader("waited"), reader("joined"));
+    let later = crate::owed::answered_later_sql(&went_out("l.idempotency_key"));
     format!(
         "\
 SELECT i.idempotency_key,
@@ -240,6 +241,7 @@ SELECT i.idempotency_key,
        CASE
          WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered}
            OR EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || t.inbound_key AND value = 1)
+           OR {later}
            THEN 'done'
          WHEN t.status = 'running' THEN 'running'
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
@@ -247,7 +249,8 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       CASE WHEN json_extract(i.payload, '$.params.transport_meta.relay') IS NULL
+       CASE WHEN {later} THEN NULL
+            WHEN json_extract(i.payload, '$.params.transport_meta.relay') IS NULL
             THEN coalesce({own}, {waited}, {joined}) ELSE {own} END
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
@@ -2616,6 +2619,62 @@ mod tests {
         assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
         assert_eq!(went_out("three"), None);
         assert_eq!(went_out("handed"), None, "the answer may have left it out");
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_later_turn_answered_what_a_side_turn_handed_back() {
+        // The later turn's key, its chat, when the handed back message's own turn starts, whether
+        // the later answer never left, and what the other copies hear.
+        for (later, chat, starts, unsent, state) in [
+            ("owed:build:back:three", "a:chat", 2, false, "done"),
+            ("four", "a:chat", 2, false, "done"),
+            ("four", "a:other", 2, false, "open"),
+            ("four", "a:chat", 9, false, "open"),
+            ("four", "a:chat", 2, true, "open"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let come = |key: &str, chat: &str| {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let payload = json!({"params": {"conversation_id": chat, "content_blocks": text}});
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &payload,
+                };
+                store.record_inbound(&event, 1).unwrap();
+            };
+            come("back:two", "a:chat");
+            come(later, chat);
+            store.begin_turn("back:two", 1, starts).unwrap();
+            store
+                .fail_turn("back:two", "the provider is down", 1)
+                .unwrap();
+            let heard = || {
+                let turns = store.recent_turns(0, 10).unwrap();
+                turns
+                    .into_iter()
+                    .find(|t| t.key == "back:two")
+                    .unwrap()
+                    .state
+            };
+            assert_eq!(heard(), "open");
+            store.begin_turn(later, 1, 5).unwrap();
+            assert_eq!(heard(), "open", "{later} is still running");
+            if unsent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:four:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 6).unwrap();
+                store.mark_unsent("out:four:1", 6).unwrap();
+            }
+            store.complete_turn(later).unwrap();
+            assert_eq!(heard(), state, "{later} in {chat}, {starts}, {unsent}");
+        }
     }
 
     #[test]
