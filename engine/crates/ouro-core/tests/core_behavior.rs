@@ -12439,7 +12439,8 @@ const SAVED_PICTURE: &str =
 fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
     struct RejectOne(Mutex<Vec<Vec<String>>>);
     impl ModelExecutor for RejectOne {
-        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        fn complete(&self, req: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
+            assert_eq!(cancel.alive_inside(), ouro_core::Alive::ModelOpen);
             let mut seen = self.0.lock().unwrap();
             let images: Vec<_> = req
                 .messages
@@ -12499,6 +12500,7 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
     )]);
     let out = run_turn(&deps, &cfg(), &mut history, result).unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }));
+    assert_eq!(rig.cancel.alive_inside(), ouro_core::Alive::Nothing);
     let seen = model.0.lock().unwrap();
     assert!(
         seen.iter().all(|request| {
