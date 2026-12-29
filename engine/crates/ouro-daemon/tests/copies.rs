@@ -4339,10 +4339,11 @@ fn refusing(w: &World, what: &str) -> PathBuf {
 
 #[test]
 fn a_message_that_cannot_be_handed_over_is_tried_until_it_is_too_old_and_then_is_unsent() {
-    for comes_back in [true, false] {
+    // Rejecting just the route must also keep the message out of the other copy's inbox.
+    for (refused, comes_back) in [("calls", true), ("calls", false), ("unconfirmed", false)] {
         let (w, first, second, teams) = teams_on_the_first();
         let up = [&first, &second];
-        let hook = refusing(&w, "calls");
+        let hook = refusing(&w, refused);
         let send = sending(&second, "ready", "call-1");
         std::thread::sleep(Duration::from_secs(3));
         w.pass(MINUTE, &up);
