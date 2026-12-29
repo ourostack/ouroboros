@@ -5946,7 +5946,7 @@ fn drive(
         request.tools = tools;
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
-        request.effort = cfg.effort;
+        request.effort = chosen_effort(history, dctx.turn_start).or(cfg.effort);
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -6265,6 +6265,98 @@ fn loop_broken(
     deps.telemetry
         .emit(event(deps, cfg, "loop_broken", Level::Warn).attr("reason", reason.to_string()));
     TurnOutcome::LoopBroken { reason, usage }
+}
+
+/// How the id of the message that opens a turn starts, before the turn's key. A turn picked up
+/// again opens with the same id.
+pub const TURN_MARK: &str = "turn:";
+
+/// The tool an agent chooses its effort with. The host provides it.
+pub const SET_EFFORT: &str = "set_effort";
+
+/// Whether `message` holds a prompt that has the step before it go on or run again.
+fn same_step(message: &Message) -> bool {
+    message.content.iter().any(|block| {
+        let ContentBlock::Text { text, .. } = block else {
+            return false;
+        };
+        [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON]
+            .iter()
+            .any(|prompt| text.starts_with(prompt))
+    })
+}
+
+/// The effort the turn running from `turn_start` asked its next request to have: the last
+/// [`SET_EFFORT`] call that worked, while it lasts. `None` leaves the lane's setting. A turn
+/// resumed at one of the harness's own prompts is read from the message it answers, without the
+/// turns that ran in between.
+pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
+    let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
+    let mut start = turn_start;
+    while let Some(message) = history.get(start)
+        && opened(message).is_none()
+        && (same_step(message) || message.text().starts_with(NOT_SENT))
+        && let Some(earlier) = history[..start]
+            .iter()
+            .rposition(|m| m.role == Role::User && !is_tool_result_message(m))
+    {
+        start = earlier;
+    }
+    let this = history.get(start).and_then(opened);
+    if this.is_some() && same_step(&history[start]) {
+        start = history
+            .iter()
+            .position(|m| opened(m) == this)
+            .unwrap_or(start);
+    }
+    let mut own = true;
+    let (mut step, mut rest, mut spent) = (None, None, None);
+    let mut calls = Vec::new();
+    for message in &history[start..] {
+        if let Some(turn) = opened(message) {
+            own = this.as_ref().is_none_or(|this| *this == turn);
+        }
+        if !own {
+            continue;
+        }
+        if message.role == Role::Assistant {
+            // A reply cut off by the token limit goes on in the same step.
+            if message.has_tool_use() {
+                spent = step.take();
+                calls = message.tool_uses();
+            }
+            continue;
+        }
+        if same_step(message) {
+            step = step.or(spent);
+        } else if !is_tool_result_message(message) {
+            step = None;
+        }
+        spent = None;
+        for block in &message.content {
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            let Some((_, _, input)) = calls
+                .iter()
+                .find(|(id, name, _)| *name == SET_EFFORT && tool_use_id == id)
+            else {
+                continue;
+            };
+            let effort = input["effort"].as_str().and_then(Effort::parse);
+            if input["for"] == "turn" {
+                (step, rest) = (None, effort);
+            } else {
+                step = effort;
+            }
+        }
+    }
+    step.or(rest)
 }
 
 /// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when

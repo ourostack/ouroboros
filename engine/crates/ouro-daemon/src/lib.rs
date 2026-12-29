@@ -29,6 +29,7 @@ mod signed_in;
 pub mod synthetic;
 mod waiting;
 
+use hands::effort::EffortTool;
 use hands::{chat_history, outbound_record};
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
@@ -7335,8 +7336,19 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
-        let base = self.live_tools(shared);
-        let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let bundle = self.bundle();
+        let lane = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .find(|lane| lane.as_str() == cfg_preview.lane)
+            .map(|lane| bundle.agent.lane(lane));
+        let base: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(EffortTool::new(
+                lane.and_then(|lane| lane.provider.as_deref()),
+                &cfg_preview.model,
+                cfg_preview.effort,
+            )),
+            heart::scheduler::writing_for(origin, &shared.files, self.live_tools(shared)),
+        ]));
         let Some(model) = child_model else {
             return base;
         };

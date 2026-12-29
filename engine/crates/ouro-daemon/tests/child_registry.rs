@@ -502,6 +502,8 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         .filter(|d| d.effect == Effect::Read)
         .map(|d| d.name)
         .collect();
+    // Each turn adds this one, for its own model.
+    read_only.push("set_effort".into());
     read_only.sort();
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
