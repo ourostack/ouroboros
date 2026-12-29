@@ -2483,6 +2483,7 @@ impl Host {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
                 let max = self.inner.config.max_turn_attempts;
+                self.note_outage(&key, false);
                 if matches!(store.fail_turn(&key, &why, max), Ok(TurnStatus::Pending)) {
                     let tried = store.turn_attempt(&key).ok().flatten();
                     self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
@@ -2760,6 +2761,7 @@ impl Host {
         #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
+            self.note_outage(&job.key, true);
             let _ = self
                 .inner
                 .store
