@@ -4157,7 +4157,12 @@ describe("provider CLI command execution", () => {
     })
 
     mockVaultDeps.createVaultAccount.mockResolvedValueOnce({ success: false, error: "already exists" })
-    const failed = await runOuroCli([
+    mockVaultDeps.storeVaultUnlockSecret.mockClear()
+    const failedDeps = makeCliDeps(homeDir, bundlesRoot, {
+      promptSecret: async () => "Chosen-create-secret1!",
+    })
+    const configBeforeFailure = fs.readFileSync(path.join(bundlesRoot, "Slugger.ouro", "agent.json"), "utf8")
+    await expect(runOuroCli([
       "vault",
       "create",
       "--agent",
@@ -4166,12 +4171,12 @@ describe("provider CLI command execution", () => {
       "operator@example.com",
       "--server",
       "https://vault.example.com",
-    ], makeCliDeps(homeDir, bundlesRoot, {
-      promptSecret: async () => "Chosen-create-secret1!",
-    }))
-
-    expect(failed).toContain("vault create failed for Slugger: already exists")
-    expect(failed).toContain("ouro vault unlock --agent Slugger")
+    ], failedDeps)).rejects.toThrow("vault create failed for Slugger: already exists\n\nIf this vault account already exists, run:\n  ouro vault unlock --agent Slugger")
+    const failedOutput = (failedDeps as OuroCliDeps & { _output: string[] })._output.join("")
+    expect(failedOutput).toContain("✗ creating vault account")
+    expect(failedOutput).not.toContain("✓ creating vault account")
+    expect(mockVaultDeps.storeVaultUnlockSecret).not.toHaveBeenCalled()
+    expect(fs.readFileSync(path.join(bundlesRoot, "Slugger.ouro", "agent.json"), "utf8")).toBe(configBeforeFailure)
 
     mockVaultDeps.createVaultAccount.mockRejectedValueOnce(new Error("network down"))
     const rejectedDeps = makeCliDeps(homeDir, bundlesRoot, {
