@@ -1,0 +1,432 @@
+//! Synthetic stock-helper reads, including indistinguishable dropped and slow accepted sends.
+
+use ouro_sense_sdk::{
+    HostMeta, NullSink, OutboundKind, OutboundParams, SenseHandler, TypingParams, TypingState,
+    code, now_ms,
+};
+use sense_imessage::{
+    BlueBubblesApi, BlueBubblesConfig, IMessageHandler, OutboundConfig, ShutdownSignal,
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const CHAT: &str = "iMessage;-;synthetic";
+const TEXT: &str = "The synthetic reply";
+
+#[derive(Default)]
+struct State {
+    queued: Vec<Value>,
+    executed: Vec<String>,
+    posts: usize,
+    delivered: usize,
+    accepted: Option<Value>,
+    rows: Vec<Value>,
+    observations: Vec<String>,
+    refuse: bool,
+    unknown_post: bool,
+    response_delay: Duration,
+}
+
+struct Transport {
+    state: Arc<Mutex<State>>,
+    handler: IMessageHandler,
+    server: Arc<tiny_http::Server>,
+    worker: Option<JoinHandle<()>>,
+    answered: mpsc::Receiver<()>,
+}
+
+impl Transport {
+    fn new(accept_first: bool, timeout: Duration) -> Self {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let url = format!("http://{}", server.server_addr());
+        let state = Arc::new(Mutex::new(State::default()));
+        let (serving, script) = (Arc::clone(&server), Arc::clone(&state));
+        let (answer, answered) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            while let Ok(mut request) = serving.recv() {
+                let path = request.url().split('?').next().unwrap().to_string();
+                let mut raw = String::new();
+                request.as_reader().read_to_string(&mut raw).unwrap();
+                let mut state = script.lock().unwrap();
+                let mut status = 200;
+                let body = if path.ends_with("/typing") {
+                    let action = if request.method() == &tiny_http::Method::Post {
+                        "start-typing"
+                    } else {
+                        "stop-typing"
+                    };
+                    if state.posts == 0 {
+                        state.queued.push(json!({"action":action}));
+                    } else {
+                        state.executed.push(action.into());
+                    }
+                    state.observations.push(format!("{action}:200"));
+                    json!({"status":200})
+                } else if path == "/api/v1/message/text" {
+                    let posted: Value = serde_json::from_str(&raw).unwrap();
+                    state.posts += 1;
+                    if state.refuse {
+                        status = 400;
+                        json!({"status":400, "data":{
+                            "chatGuid":CHAT, "tempGuid":posted["tempGuid"],
+                            "isFromMe":true, "isSent":false
+                        }})
+                    } else if state.posts == 1 {
+                        state
+                            .queued
+                            .push(json!({"action":"send-message","data":posted}));
+                        let commands = state
+                            .queued
+                            .iter()
+                            .map(|command| format!("{command}\n"))
+                            .collect::<Vec<_>>();
+                        let reads = if accept_first {
+                            commands
+                        } else {
+                            vec![commands.concat()]
+                        };
+                        for read in reads {
+                            // 0.0.21 handleMessage truncates at the first "}\n{".
+                            let first = read.split("}\n{").next().unwrap();
+                            let first = if read.contains("}\n{") {
+                                format!("{first}}}")
+                            } else {
+                                first.into()
+                            };
+                            let command: Value = serde_json::from_str(first.trim()).unwrap();
+                            state
+                                .executed
+                                .push(command["action"].as_str().unwrap().into());
+                            if command["action"] == "send-message" {
+                                state.delivered += 1;
+                                state.accepted = Some(row(&posted, "original", now_ms()));
+                            }
+                        }
+                        state.queued.clear();
+                        // An accepted send delayed before database visibility has the same REST evidence.
+                        state.observations.push("text:500".into());
+                        status = 500;
+                        json!({"status":500, "error":{"message":"Message Send Error -> Transaction timeout"}})
+                    } else if state.unknown_post {
+                        status = 500;
+                        json!({"status":500,"error":{"message":"Transaction timeout"},"data":{
+                            "chatGuid":CHAT, "tempGuid":posted["tempGuid"],
+                            "isFromMe":true, "isSent":false, "error":0
+                        }})
+                    } else {
+                        state.delivered += 1;
+                        state.rows.push(row(&posted, "retry", now_ms()));
+                        json!({"status":200,"data":{"guid":"retry"}})
+                    }
+                } else if path.ends_with("/message") {
+                    let rows = state.rows.len();
+                    state.observations.push(format!("history:{rows}"));
+                    json!({"status":200,"data":state.rows})
+                } else {
+                    json!({"status":200,"data":{}})
+                };
+                let delay = if path == "/api/v1/message/text" && state.posts == 1 {
+                    state.response_delay
+                } else {
+                    Duration::ZERO
+                };
+                drop(state);
+                std::thread::sleep(delay);
+                let _ = request.respond(
+                    tiny_http::Response::from_string(body.to_string()).with_status_code(status),
+                );
+                if path == "/api/v1/message/text" {
+                    let _ = answer.send(());
+                }
+            }
+        });
+        let api = Arc::new(
+            BlueBubblesApi::new(BlueBubblesConfig {
+                base_url: url,
+                password: "synthetic-only".into(),
+                allow_loopback_http: true,
+                timeout,
+            })
+            .unwrap(),
+        );
+        let handler = IMessageHandler::new(
+            api,
+            OutboundConfig {
+                verdict_wait: Duration::ZERO,
+                ..Default::default()
+            },
+            Arc::new(NullSink),
+            Arc::new(ShutdownSignal::default()),
+        );
+        Self {
+            state,
+            handler,
+            server,
+            worker: Some(worker),
+            answered,
+        }
+    }
+
+    fn typing(&self, state: TypingState) {
+        self.handler.typing(TypingParams {
+            meta: HostMeta {
+                nonce: "synthetic".into(),
+                seq: 1,
+            },
+            transport: "imessage".into(),
+            conversation_id: CHAT.into(),
+            thread_id: None,
+            state,
+        });
+    }
+
+    fn send_behind_typing(&self) -> ouro_sense_sdk::RpcError {
+        self.typing(TypingState::Start);
+        self.typing(TypingState::Stop);
+        self.typing(TypingState::Start);
+        let error = self.handler.outbound(message("reply")).unwrap_err();
+        assert_eq!(error.code, code::UNCONFIRMED);
+        assert!(error.message.contains("Delivery is unknown"));
+        assert!(error.data.is_none());
+        error
+    }
+
+    fn reveal(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.rows = state.accepted.clone().into_iter().collect();
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.server.unblock();
+        self.worker.take().unwrap().join().unwrap();
+    }
+}
+
+fn message(key: &str) -> OutboundParams {
+    OutboundParams {
+        meta: HostMeta {
+            nonce: "synthetic".into(),
+            seq: 1,
+        },
+        idempotency_key: key.into(),
+        transport: "imessage".into(),
+        conversation_id: CHAT.into(),
+        thread_id: None,
+        in_reply_to: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: TEXT.into(),
+        composed_ui: None,
+        attachments: vec![],
+    }
+}
+
+fn row(posted: &Value, guid: &str, at: u64) -> Value {
+    json!({
+        "guid":guid, "chatGuid":CHAT, "tempGuid":posted["tempGuid"],
+        "text":posted["message"], "isFromMe":true, "dateCreated":at,
+        "isSent":true, "error":0, "attachments":[]
+    })
+}
+
+#[test]
+fn stock_drop_and_slow_accept_are_indistinguishable_without_a_resend() {
+    let mut traces = Vec::new();
+    for accepted in [false, true] {
+        let bb = Transport::new(accepted, Duration::from_secs(5));
+        bb.send_behind_typing();
+        assert_eq!(bb.state.lock().unwrap().executed[0], "start-typing");
+        // A later helper command succeeds, but it is not an acceptance barrier for the send.
+        bb.typing(TypingState::Start);
+        bb.typing(TypingState::Stop);
+        for _ in 0..2 {
+            assert_eq!(
+                bb.handler
+                    .recover_outbound(message("reply"))
+                    .unwrap_err()
+                    .code,
+                code::UNCONFIRMED
+            );
+        }
+        traces.push(bb.state.lock().unwrap().observations.clone());
+        bb.reveal();
+        if accepted {
+            let receipt = bb.handler.recover_outbound(message("reply")).unwrap();
+            assert_eq!(receipt.external_message_id, "original");
+            assert_eq!(bb.handler.outbound(message("reply")).unwrap(), receipt);
+        } else {
+            assert_eq!(
+                bb.handler
+                    .recover_outbound(message("reply"))
+                    .unwrap_err()
+                    .code,
+                code::UNCONFIRMED
+            );
+        }
+        let state = bb.state.lock().unwrap();
+        assert_eq!(state.posts, 1, "uncertain recovery must not post again");
+        assert_eq!(state.delivered, usize::from(accepted));
+        assert_eq!(state.rows.len(), usize::from(accepted));
+    }
+    assert_eq!(
+        traces[0], traces[1],
+        "the stock client's observations cannot prove a drop"
+    );
+}
+
+#[test]
+fn a_delayed_sent_receipt_recovers_the_original_reply_exactly_once() {
+    let bb = Transport::new(true, Duration::from_secs(5));
+    bb.send_behind_typing();
+    bb.reveal();
+    bb.state.lock().unwrap().rows[0]["isSent"] = json!(false);
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("reply"))
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    bb.state.lock().unwrap().rows[0]["isSent"] = json!(true);
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("reply"))
+            .unwrap()
+            .external_message_id,
+        "original"
+    );
+    let state = bb.state.lock().unwrap();
+    assert_eq!((state.posts, state.delivered, state.rows.len()), (1, 1, 1));
+}
+
+#[test]
+fn a_transport_timeout_does_not_release_a_dropped_or_accepted_send() {
+    for accepted in [false, true] {
+        let bb = Transport::new(accepted, Duration::from_millis(100));
+        bb.state.lock().unwrap().response_delay = Duration::from_millis(250);
+        bb.send_behind_typing();
+        bb.answered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            bb.handler
+                .recover_outbound(message("reply"))
+                .unwrap_err()
+                .code,
+            code::UNCONFIRMED
+        );
+        bb.reveal();
+        // The accepted row may be outside this short request window. It still cannot justify a repost.
+        let _ = bb.handler.recover_outbound(message("reply"));
+        let state = bb.state.lock().unwrap();
+        assert_eq!((state.posts, state.delivered), (1, usize::from(accepted)));
+    }
+}
+
+#[test]
+fn an_identical_reply_from_another_send_is_not_our_receipt() {
+    let bb = Transport::new(true, Duration::from_secs(5));
+    bb.send_behind_typing();
+    bb.reveal();
+    {
+        let mut state = bb.state.lock().unwrap();
+        let mut other = state.rows[0].clone();
+        other["guid"] = json!("another-device");
+        other["tempGuid"] = json!("another-send");
+        state.rows = vec![other];
+    }
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("reply"))
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    {
+        let mut state = bb.state.lock().unwrap();
+        let ours = state.accepted.clone().unwrap();
+        state.rows.push(ours);
+    }
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("reply"))
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    assert_eq!(bb.state.lock().unwrap().posts, 1);
+}
+
+#[test]
+fn a_row_outside_the_original_send_window_stays_uncertain() {
+    let bb = Transport::new(true, Duration::from_secs(5));
+    bb.send_behind_typing();
+    bb.reveal();
+    // Synthetic timestamps, not a real wait: acceptance may happen after the REST budget.
+    bb.state.lock().unwrap().rows[0]["dateCreated"] = json!(now_ms() + 60_000);
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("reply"))
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    assert_eq!(bb.state.lock().unwrap().posts, 1);
+}
+
+#[test]
+fn two_pending_sends_with_identical_text_cannot_share_one_receipt() {
+    let bb = Transport::new(true, Duration::from_secs(5));
+    bb.send_behind_typing();
+    bb.state.lock().unwrap().unknown_post = true;
+    assert_eq!(
+        bb.handler.outbound(message("second")).unwrap_err().code,
+        code::UNCONFIRMED
+    );
+    bb.reveal();
+    bb.state.lock().unwrap().rows[0]["tempGuid"] = Value::Null;
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("reply"))
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    assert_eq!(
+        bb.handler
+            .recover_outbound(message("second"))
+            .unwrap_err()
+            .code,
+        code::UNCONFIRMED
+    );
+    let state = bb.state.lock().unwrap();
+    assert_eq!((state.posts, state.delivered), (2, 1));
+}
+
+#[test]
+fn only_an_affirmative_refusal_allows_another_post() {
+    let bb = Transport::new(false, Duration::from_secs(5));
+    bb.state.lock().unwrap().refuse = true;
+    let refused = bb.handler.outbound(message("reply")).unwrap_err();
+    assert_eq!(refused.code, code::TERMINAL);
+    assert_eq!(refused.data.unwrap()["nothing_sent"], true);
+    bb.state.lock().unwrap().refuse = false;
+    assert_eq!(
+        bb.handler
+            .outbound(message("reply"))
+            .unwrap()
+            .external_message_id,
+        "retry"
+    );
+    assert_eq!(
+        bb.handler
+            .outbound(message("reply"))
+            .unwrap()
+            .external_message_id,
+        "retry"
+    );
+    let state = bb.state.lock().unwrap();
+    assert_eq!((state.posts, state.delivered, state.rows.len()), (2, 1, 1));
+}
