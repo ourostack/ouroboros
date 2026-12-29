@@ -4693,6 +4693,10 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         w.pass(MINUTE, &up);
         let there = first.store.get_scheduled_task(id).unwrap().unwrap();
         assert_eq!(there.body.status, "cancelled");
+        // A yes it still waited for there is dropped too.
+        let dropped = format!("asks_dropped:{id}");
+        let dropped = first.store.counters_with_prefix(&dropped).unwrap();
+        assert_eq!(dropped.len(), 1, "noted: {noted}");
         let own = tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
         assert!(own.get("machine").is_none(), "{own}");
     }
