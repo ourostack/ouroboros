@@ -5742,7 +5742,44 @@ impl Host {
         if let Some(p) = type_in {
             self.typing(ctx.link, p, TypingState::Stop);
         }
-        delivered || self.plain_answer(&key)
+        delivered || self.plain_answer(&key) || self.waits_for_resume(ctx, &key)
+    }
+
+    /// Puts an owed replay back to run again at the next resume, when a pause kept its answer
+    /// from going out ([`Self::take_back_paused`]). Always false: the turn isn't over.
+    fn waits_for_resume(&self, ctx: &Ctx<'_>, key: &str) -> bool {
+        let store = &self.inner.store;
+        if owed::is_owed_replay(&ctx.job.key) && matches!(store.get_side_effect(key), Ok(None)) {
+            if let Err(e) = store.defer_waiting_turn(&ctx.job.key, ctx.attempt) {
+                self.alert("held_reply_not_kept", &ctx.job.key, &e.to_string());
+                return false;
+            }
+            // It may have been resumed since, so it is due now rather than held by the pause.
+            let replays = &self.inner.replays;
+            replays.book(&ctx.job.key, &ctx.job.sense_id, self.now());
+            self.start_replay_thread();
+        }
+        false
+    }
+
+    /// Takes back an owed replay's answer that only a pause refused, so that its turn can send it
+    /// after the resume: left as unconfirmed, it would be owed for good and never tried again.
+    /// Nothing asks for a replay twice, unlike a message somebody is there to write again.
+    fn take_back_paused(&self, link: &SenseLink, key: &str) -> bool {
+        if !self.holds_replays(&link.sense_id) {
+            // Just resumed: the next retry goes through.
+            return false;
+        }
+        match self.inner.store.withdraw_unsent(key, self.now()) {
+            Ok(()) => {
+                self.emit("outbound_held", Level::Info, &[("key", json!(key))]);
+                true
+            }
+            Err(e) => {
+                self.alert("held_send_not_withdrawn", key, &e.to_string());
+                false
+            }
+        }
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
@@ -6004,21 +6041,29 @@ impl Host {
             self.inner.config.outbound_retry_ms.as_slice()
         };
         let mut waits = waits.iter();
+        let turn = key
+            .strip_prefix("out:")
+            .and_then(|s| s.rsplit_once(':'))
+            .filter(|(k, n)| {
+                (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
+            })
+            .map(|(k, _)| k);
+        // Whether this is an owed replay's answer that nothing but a pause has refused. An attempt
+        // from before this call may have gone out.
+        let mut only_paused =
+            retry.is_none() && turn.is_some_and(owed::is_owed_replay) && self.plain_answer(key);
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => return true,
                 Err(e) => e,
             };
-            let turn = key
-                .strip_prefix("out:")
-                .and_then(|s| s.rsplit_once(':'))
-                .filter(|(k, n)| {
-                    (k.starts_with("voice:") || owed::is_owed_replay(k)) && n.parse::<u32>().is_ok()
-                })
-                .map(|(k, _)| k);
             if self.settle_ended_call(link, key, turn, &error, approval.is_some()) {
                 // Only a receipt can make a spoken approval eligible for an answer.
                 return approval.is_none();
+            }
+            only_paused &= matches!(&error, LinkError::Rejected(e) if e.is_paused());
+            if only_paused && self.take_back_paused(link, key) {
+                return false;
             }
             let refused = match &error {
                 LinkError::Rejected(e) => Some(e),
@@ -6083,7 +6128,8 @@ impl Host {
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
                 if let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
-                    retry = Some(attempt);
+                    // The sense has no record of a send it refused for a pause, so it is new to it.
+                    retry = (!only_paused).then_some(attempt);
                     continue;
                 }
                 // A reconnect's recovery settled it during the wait, so there is nothing to tell.

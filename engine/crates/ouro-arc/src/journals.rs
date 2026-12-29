@@ -1966,6 +1966,16 @@ impl ArcStore {
     /// Takes back an attempt at `key` that was journaled and then never made, as if it had not
     /// begun, so the same send can be tried afresh.
     pub fn withdraw_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.withdraw(key, 1, now_ms)
+    }
+
+    /// The same for a send every attempt at which is known to have sent nothing: all trace of it
+    /// goes, however many there were, so it doesn't read as an answer.
+    pub fn withdraw_unsent(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.withdraw(key, u32::MAX, now_ms)
+    }
+
+    fn withdraw(&self, key: &str, forgets_up_to: u32, now_ms: u64) -> Result<()> {
         let _guard = self.receipt_mutation(key)?;
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
@@ -1976,7 +1986,7 @@ impl ArcStore {
                     "only an open attempt can be withdrawn",
                 ));
             }
-            if rec.attempts > 1 {
+            if rec.attempts > forgets_up_to {
                 set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
             } else {
                 for table in ["side_effect_journal", "side_effect_payloads"] {
