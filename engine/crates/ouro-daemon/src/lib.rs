@@ -10151,6 +10151,7 @@ impl Daemon {
             &shared.arc,
             &self.redactor,
             &req.session,
+            &cancel,
             self.clock.now_ms(),
         );
         let mut waiting = outbound_record::waiting_guidance(
@@ -11273,6 +11274,7 @@ impl Daemon {
             &shared.arc,
             &self.redactor,
             &req.session,
+            &cancel,
             self.clock.now_ms(),
         );
         let mut waiting = outbound_record::waiting_guidance(

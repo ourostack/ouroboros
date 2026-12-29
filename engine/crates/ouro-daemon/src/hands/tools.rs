@@ -4851,7 +4851,13 @@ fn run_child(
         rng: rt.rng.as_ref(),
         cancel,
     };
-    let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let own_jobs = OwnJobs::of_turn(
+        &rt.store,
+        &rt.redactor,
+        &cfg.session_id,
+        cancel,
+        rt.clock.now_ms(),
+    );
     // It answers the turn that started it, which hears the cost itself.
     let mut cost =
         crate::costs::OwnCost::of_turn(&rt.store, rt.clock.as_ref(), &cfg.session_id, false);
