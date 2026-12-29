@@ -192,22 +192,31 @@ export function isTarballNotServedYet(output: string, version: string, githubUrl
   return url.endsWith(`/${CLI_PACKAGE}/-/cli-${version}.tgz`)
 }
 
+/** A deadline enforced by the updater, not a completed npm error such as ETIMEDOUT. */
+export class ReleaseTimeout extends Error {}
+
+/** A 404 from the selected tarball download, not a metadata lookup. */
+export class ReleaseTarballMissing extends Error {}
+class SharingUnavailable extends Error {}
+
 interface InstallFailure {
   detail: string
-  notServedYet: boolean
+  kind: "missing" | "timeout" | "failed"
 }
 
 export class ReleaseInstallError extends Error {
   readonly failures: string[]
   readonly firstHardFailure?: string
   readonly notServedYet: boolean
+  readonly allTimedOut: boolean
 
   constructor(version: string, attempts: InstallFailure[]) {
     const failures = attempts.map((attempt) => attempt.detail)
     super(`could not install ${version} from any source (${failures.join("; ")})`)
     this.failures = failures
-    this.firstHardFailure = attempts.find((attempt) => !attempt.notServedYet)?.detail
+    this.firstHardFailure = attempts.find(attempt => attempt.kind !== "missing")?.detail
     this.notServedYet = attempts.length > 0 && this.firstHardFailure === undefined
+    this.allTimedOut = attempts.length > 0 && attempts.every(attempt => attempt.kind === "timeout")
   }
 }
 
@@ -425,7 +434,7 @@ async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHom
   if (github) {
     tarball = await downloadVerified(github.tarballUrl as string, "sha256", github.sha256 as string, folder, deps)
   } else {
-    if (deps.githubOnly || !deps.fetchJson) throw new Error("no source gives this release's digest")
+    if (deps.githubOnly || !deps.fetchJson) throw new SharingUnavailable("no source gives this release's digest")
     source = "npmjs"
     const { dist } = await deps.fetchJson(`${NPMJS_REGISTRY}${CLI_PACKAGE.replace("/", "%2f")}/${version}`, LOOKUP_TIMEOUT_MS) as { dist: { tarball: string; integrity: string } }
     tarball = await downloadVerified(dist.tarball, "sha512", Buffer.from(dist.integrity.replace(/^sha512-/, ""), "base64").toString("hex"), folder, deps)
@@ -447,7 +456,7 @@ async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHom
       // left the optional ones out, which only a lean machine can do without.
       && [...wanted.required, ...(lean ? [] : wanted.optional)].every((folder) => fs.existsSync(path.join(installed, folder)))
   })
-  if (!donor) throw new Error("no installed version has the same dependencies")
+  if (!donor) throw new SharingUnavailable("no installed version has the same dependencies")
   linkMissing(path.join(donor, PACKAGE_IN_PREFIX, "node_modules"), path.join(packageRoot, "node_modules"))
   linkMissing(path.join(donor, "node_modules", ".bin"), path.join(folder, "node_modules", ".bin"))
   // npm makes a package's commands executable when it installs them; the tarball doesn't.
@@ -494,10 +503,20 @@ export async function installRelease(
     })
     return source
   }
+  const failures: InstallFailure[] = []
+  const recordFailure = (source: ReleaseSourceName | "shared install", error: unknown, githubUrl?: string) => {
+    const text = message(error)
+    // Classify before shortening diagnostics: npm often names the missing tarball near the top.
+    const timedOut = error instanceof ReleaseTimeout || (error instanceof DOMException && error.name === "TimeoutError")
+    const missing = error instanceof ReleaseTarballMissing || (source !== "shared install" && isTarballNotServedYet(text, version, githubUrl))
+    failures.push({ detail: `${source}: ${failureTail(text)}`, kind: timedOut ? "timeout" : missing ? "missing" : "failed" })
+  }
   const shared = fs.mkdtempSync(path.join(staging, `${version}-`))
   try {
     return finish(shared, await buildFromInstalled(version, lookup, cliHome, shared, deps), true)
   } catch (error) {
+    // An unavailable donor isn't a failed attempt. A download, verification or unpacking failure is.
+    if (!(error instanceof SharingUnavailable)) recordFailure("shared install", error)
     emitNervesEvent({
       component: "daemon",
       event: "daemon.self_update_needs_npm",
@@ -515,7 +534,6 @@ export async function installRelease(
     ...(github ? [["github", [github.tarballUrl as string]] as [ReleaseSourceName, string[]]] : []),
     ["npmjs", [`${CLI_PACKAGE}@${version}`, "--registry", NPMJS_REGISTRY]],
   ]
-  const failures: InstallFailure[] = []
   for (const [source, spec] of attempts.filter(([source]) => !deps.githubOnly || source === "github")) {
     const folder = fs.mkdtempSync(path.join(staging, `${version}-`))
     // A small machine keeps none of npm's downloads: they came to 137 MB on a KVM with 973 MB of storage.
@@ -534,10 +552,7 @@ export async function installRelease(
       })
       return finish(folder, source, false)
     } catch (error) {
-      const text = message(error)
-      // npm often names the missing tarball only in a line the diagnostic drops.
-      const notServedYet = isTarballNotServedYet(text, version, source === "github" ? github?.tarballUrl : undefined)
-      failures.push({ notServedYet, detail: `${source}: ${failureTail(text)}` })
+      recordFailure(source, error, source === "github" ? github?.tarballUrl : undefined)
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })
