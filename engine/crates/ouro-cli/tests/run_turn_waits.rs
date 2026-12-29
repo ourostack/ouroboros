@@ -120,7 +120,9 @@ fn status_recognizes_ownership_when_shutdown_removes_the_record_during_health() 
     assert_eq!(health.url(), "/v1/health");
     owner.set_phase(DaemonPhase::Stopping).unwrap();
     ouro_daemon::remove_descriptor(&root, std::process::id());
-    health.respond(Response::from_string(r#"{"ok":true}"#)).unwrap();
+    health
+        .respond(Response::from_string(r#"{"ok":true}"#))
+        .unwrap();
     let out = status.wait_with_output().unwrap();
     let result = reply(&out);
     assert!(out.status.success(), "{result}");

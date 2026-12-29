@@ -223,14 +223,20 @@ cat
         assert!(waiting.contains("stopping"), "{waiting}");
         assert!(detached.0.try_wait().unwrap().is_none());
         assert!(old.0.try_wait().unwrap().is_none());
-        assert!(read_descriptor(&root).is_none(), "no replacement during sync");
+        assert!(
+            read_descriptor(&root).is_none(),
+            "no replacement during sync"
+        );
         drop(release);
         let exit = wait_for("original exits after sync", || old.0.try_wait().unwrap());
         assert!(exit.success());
         assert!(root.join("state/left").exists());
         let exit = refusal.unwrap_or_else(|pid| {
             finish(&root, &mut contender);
-            panic!("daemon {pid} answered while {} was still syncing", old.0.id());
+            panic!(
+                "daemon {pid} answered while {} was still syncing",
+                old.0.id()
+            );
         });
         let refused: Value = serde_json::from_reader(contender.0.stdout.take().unwrap()).unwrap();
         assert!(!exit.success(), "{refused}");
@@ -250,7 +256,11 @@ cat
         let detached: Value = serde_json::from_reader(detached.0.stdout.take().unwrap()).unwrap();
         let replacement = read_descriptor(&root).unwrap();
         assert_ne!(replacement.pid, old.0.id());
-        assert!(ControlClient::from_descriptor(&replacement).health().is_ok());
+        assert!(
+            ControlClient::from_descriptor(&replacement)
+                .health()
+                .is_ok()
+        );
         eprintln!("Detached up: {waiting}After sync: {detached}");
         assert!(cli(&root, "down").output().unwrap().status.success());
         let mut next = launch(&root);
