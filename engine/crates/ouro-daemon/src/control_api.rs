@@ -539,12 +539,31 @@ impl ControlServer {
             }
         });
 
-        let conn_state = Arc::clone(&state);
+        // It has kept nobody waiting yet.
+        state.daemon.progress.answered(started_at_ms);
+        if config.write_descriptor {
+            let shown = Arc::downgrade(&state);
+            std::thread::spawn(move || {
+                while let Some(state) = shown.upgrade() {
+                    if state.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let bundle = state.daemon.bundle().root().to_path_buf();
+                    // Unwritten, it only shows a minder no progress; the next one may do.
+                    let _ = state.daemon.progress.write(&bundle, started_at_ms);
+                    drop(state);
+                    std::thread::sleep(crate::heart::progress::WRITE_EVERY);
+                }
+            });
+        }
+
+        let (conn_state, busy) = (Arc::clone(&state), Arc::clone(&state));
         let accept = AcceptLoop::start(
             listener,
             stop,
             MAX_CONNECTIONS,
-            |mut stream| {
+            move |mut stream| {
+                busy.daemon.progress.answered(busy.daemon.clock().now_ms());
                 let _ = write_http(
                     &mut stream,
                     &HttpResp::json(
@@ -925,6 +944,11 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
         return;
     }
     let resp = dispatch_http(state, &req, &stream);
+    // Before it is sent: an asker that gave up is why a minder needs to know.
+    state
+        .daemon
+        .progress
+        .answered(state.daemon.clock().now_ms());
     let _ = write_http(&mut stream, &resp);
 }
 
@@ -1076,7 +1100,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
                     "paused": state.daemon.is_paused(),
                     // A minder outside asks whether the timers still move (`ouro-v2 mind`).
-                    "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
+                    "scheduler_tick_ms_ago": state.daemon.progress.ticked_ms_ago(now),
                 }),
             )
         }
@@ -3187,6 +3211,33 @@ mod tests {
         )
         .unwrap();
         (root, clock, daemon, server)
+    }
+
+    #[test]
+    fn an_answer_whose_asker_gave_up_still_shows_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, clock, daemon, server) = serve(dir.path());
+        let shown = || {
+            daemon.progress.write(&root, T0).unwrap();
+            crate::heart::progress::read(&root, T0).unwrap()
+        };
+        assert_eq!(shown().answered_ms, T0, "it has kept nobody waiting yet");
+        clock.advance(1_000);
+        let mut asker = TcpStream::connect(server.local_addr()).unwrap();
+        write!(
+            asker,
+            "GET /v1/health HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+            server.local_addr(),
+            server.bearer_token()
+        )
+        .unwrap();
+        drop(asker);
+        let began = std::time::Instant::now();
+        while shown().answered_ms == T0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shown().answered_ms, T0 + 1_000);
+        assert!(shown().moves >= 2, "{:?}", shown());
     }
 
     #[test]

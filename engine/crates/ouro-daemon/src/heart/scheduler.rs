@@ -64,14 +64,6 @@ pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
-static TICKED_MS: AtomicU64 = AtomicU64::new(0);
-
-/// How long ago the scheduler last went round, for `/v1/health`; `None` when none runs here.
-pub fn ticked_ms_ago(now_ms: u64) -> Option<u64> {
-    let at = TICKED_MS.load(Ordering::Relaxed);
-    (at > 0).then(|| now_ms.saturating_sub(at))
-}
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
@@ -2049,7 +2041,9 @@ impl BackgroundScheduler {
             .spawn(move || {
                 let (lock, cvar) = &*bg_pair;
                 // Waits up to `time`, or until `woken` or stopped; false once stopped.
+                // Each loop comes back here when its round is done.
                 let wait = |time: Duration, woken: &AtomicBool| {
+                    self.daemon.progress.moved();
                     let stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     let (stopped, _) = cvar
                         .wait_timeout_while(stopped, time, |stopped| {
@@ -2107,8 +2101,7 @@ impl BackgroundScheduler {
                             })
                             .map(|_| ())
                     };
-                    let ticked =
-                        || TICKED_MS.store(this.daemon.clock().now_ms(), Ordering::Relaxed);
+                    let ticked = || this.daemon.progress.ticked(this.daemon.clock().now_ms());
                     ticked();
                     while wait(interval, &kicked) {
                         this.tick_tasks(Some(&start));
