@@ -77,14 +77,25 @@ function callerFriend(ctx: ToolContext | undefined): { id: string | undefined; n
   return { id: friend?.id ?? ctx?.relationshipAuthorization?.actor?.friendId, name: friend?.name }
 }
 
-/** The replay identity whose turn this is, its own or that of a reminder filed for it, or null in a real turn. */
-export function rehearsalFriend(ctx: ToolContext | undefined): string | null {
+function ownReplayFriend(ctx: ToolContext | undefined): string | null {
   const { id } = callerFriend(ctx)
-  if (id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, id)) return id
+  return id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, id) ? id : null
+}
+
+function awaitReplayFriend(ctx: ToolContext | undefined): string | null {
   return ctx?.autonomousAwaitName ? tickedReplayFriend(ctx.agentRoot ?? getAgentRoot(), ctx.autonomousAwaitName) : null
 }
 
-export const isRehearsalTurn = (ctx: ToolContext | undefined): boolean => rehearsalFriend(ctx) !== null
+function ticksReplayAwait(ctx: ToolContext | undefined): boolean {
+  return awaitReplayFriend(ctx) !== null
+}
+
+/** The replay identity whose turn this is, its own or that of a reminder filed for it, or null in a real turn. */
+export function rehearsalFriend(ctx: ToolContext | undefined): string | null {
+  return ownReplayFriend(ctx) ?? awaitReplayFriend(ctx)
+}
+
+export const isRehearsalTurn = (ctx: ToolContext | undefined): boolean => ownReplayFriend(ctx) !== null || ticksReplayAwait(ctx)
 
 export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean; args: Record<string, unknown>; ctx: ToolContext | undefined }): GuardedMcpArgs {
   const { toolName, declaresDryRun, ctx } = input
