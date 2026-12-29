@@ -706,6 +706,27 @@ fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
 }
 
 #[test]
+fn a_stop_kept_by_an_older_build_is_told_with_words_that_can_be_looked_up() {
+    let w = world(model(|_, _| Ok(say("All fares are in."))));
+    let mut input = comparison();
+    input["tries"] = json!(2);
+    let ids = w.hand_off(&input);
+    // The first try as an older build left it: over, and nothing said of what it hid.
+    let (arc, found) = (w.arc(), format!("Found {LINK} so far."));
+    let rec = arc.get_record("hand_offs", &ids[0]).unwrap().unwrap();
+    let mut job = rec.body;
+    job["began_ms"] = json!(1);
+    job["ended"] = json!({"stopped": "the tram site is down", "text": found});
+    arc.cas_update("hand_offs", &ids[0], rec.generation, &job)
+        .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("whole in `wrote`") && !sent[0].contains(LINK));
+    assert_eq!(w.wrote(&ids[0]), json!([found]));
+}
+
+#[test]
 fn a_cancelled_job_wakes_nobody() {
     let w = world(model(|_, _| Ok(say("Never read."))));
     let id = w.hand_off(&comparison()).remove(0);
