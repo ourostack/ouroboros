@@ -8,6 +8,25 @@ from word_moments import prepare, variant
 
 
 class WordMoments(unittest.TestCase):
+    def test_chained_catalogues_leave_the_original_parallel_case_untouched(self):
+        wake = (WORDS / "wake.inc").read_text()
+        baseline = prepare("before", "sequential", wake, wake)
+        proposed = prepare("integrated", "sequential", wake, wake)
+        self.assertEqual(baseline["scenes"], proposed["scenes"])
+        scene, = proposed["scenes"]
+        unchanged = prepare("integrated", "protections", wake, wake)
+        original, = [s for s in unchanged["scenes"] if s["case"] == "waiting"]
+        self.assertEqual(proposed["wake"], unchanged["wake"])
+        self.assertEqual(scene["rubric"], original["rubric"])
+        self.assertEqual(scene["turns"], original["turns"])
+        self.assertEqual(scene["id"], "chained-catalogues")
+        self.assertEqual(original["id"], "catalogues")
+        self.assertNotIn("issue-57", scene["context"])
+        self.assertNotIn("issue-63", scene["context"])
+        self.assertIn("issue-57", scene["sources"]["index"])
+        self.assertIn("issue-63", scene["sources"]["issue-57"])
+        self.assertEqual(prepare("omit:waiting", "sequential", wake, wake)["scenes"], [scene])
+
     def test_unavailable_sources_keep_the_original_questions_and_withhold_the_answers(self):
         wake = (WORDS / "wake.inc").read_text()
         known = prepare("integrated", "protections", wake, wake)["scenes"]
