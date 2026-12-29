@@ -6,14 +6,15 @@
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
-    CommandSpec, ContainerHandle, ContainerRuntime, ProcInfo, Sandbox, SandboxError, SandboxSpec,
-    booted_at, inspect_process, kill_tree, open_plain,
+    CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
+    SandboxSpec, booted_at, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -60,6 +61,10 @@ fn waited() -> MutexGuard<'static, Option<HashSet<String>>> {
 fn waits_here(id: &str) -> bool {
     waited().as_ref().is_some_and(|ids| ids.contains(id))
 }
+
+/// How long a kill gives the thread that waits on a job to record that it had just ended.
+// 1s: agent slugger-mini 2026-12-29, ouroboros#4762, the thread only has to save one row; guess
+const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 fn no_longer_waits(id: &str) {
     if let Some(ids) = waited().as_mut() {
@@ -237,6 +242,30 @@ impl JobManager {
             }
         }
         cmd.container_name = Some(format!("ouro-{id}"));
+        // Its thread is made first: a job nobody could wait on is never started.
+        let (started, starts) = mpsc::channel::<Detached>();
+        let store = Arc::clone(&self.store);
+        let dir = self.dir.clone();
+        let job_id = id.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(mut detached) = starts.recv() else {
+                    return;
+                };
+                let status = detached.child.wait().ok();
+                let code =
+                    read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
+                if let Ok(Some(job)) = store.get_job(&job_id)
+                    && job.status == JobStatus::Running
+                {
+                    let _ = store.set_job_status(&job_id, job.generation, JobStatus::Exited, code);
+                }
+                no_longer_waits(&job_id);
+            })
+            .map_err(|e| {
+                undo();
+                JobError::Io(e.to_string())
+            })?;
         let mut detached = self
             .sandbox
             .spawn_detached(&spec, &cmd, &log)
@@ -257,48 +286,34 @@ impl JobManager {
             kill_tree(detached.pid, detached.container.as_ref());
             let _ = detached.child.wait();
             no_longer_waits(&id);
+            undo();
             return Err(e.into());
         }
-        let store = Arc::clone(&self.store);
-        let dir = self.dir.clone();
-        let job_id = id.clone();
-        std::thread::spawn(move || {
-            let status = detached.child.wait().ok();
-            let code =
-                read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
-            if let Ok(Some(job)) = store.get_job(&job_id)
-                && job.status == JobStatus::Running
-            {
-                let _ = store.set_job_status(&job_id, job.generation, JobStatus::Exited, code);
-            }
-            no_longer_waits(&job_id);
-        });
+        let _ = started.send(detached);
         Ok(id)
     }
 
     /// The job's record, refreshed first when it claims to run but the process is gone.
     pub fn status(&self, id: &str) -> Result<JobRecord, JobError> {
         if waits_here(id) {
-            let job = self.store.get_job(id)?;
-            return job.ok_or_else(|| JobError::Unknown(id.into()));
+            return self.recorded(id);
         }
         self.status_with(id, inspect_process)
     }
 
+    fn recorded(&self, id: &str) -> Result<JobRecord, JobError> {
+        let job = self.store.get_job(id)?;
+        job.ok_or_else(|| JobError::Unknown(id.into()))
+    }
+
     fn status_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
-        let mut job = self
-            .store
-            .get_job(id)?
-            .ok_or_else(|| JobError::Unknown(id.into()))?;
+        let mut job = self.recorded(id)?;
         let alive = self.alive(inspect);
         if job.status == JobStatus::Running && !alive(&job) {
             let _ = self.finalize(&job);
             self.store
                 .mark_orphans_dead(&|j| j.job_id != id || alive(j))?;
-            job = self
-                .store
-                .get_job(id)?
-                .ok_or_else(|| JobError::Unknown(id.into()))?;
+            job = self.recorded(id)?;
         }
         Ok(job)
     }
@@ -326,7 +341,7 @@ impl JobManager {
     }
 
     fn kill_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
-        let job = self.status_with(id, &inspect)?;
+        let job = self.recorded(id)?;
         if job.status != JobStatus::Running {
             return Ok(job);
         }
@@ -336,6 +351,12 @@ impl JobManager {
             return Err(JobError::Elsewhere(id.into(), machine.into()));
         }
         let seen = inspect(job.pid).map_err(|e| JobError::Unchecked(id.into(), e))?;
+        if seen.as_ref().is_none_or(|process| process.zombie) {
+            let until = Instant::now() + RECORD_WAIT;
+            while waits_here(id) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let job = self.status_with(id, |_| Ok(seen.clone()))?;
         if job.status != JobStatus::Running {
             return Ok(job);
@@ -482,6 +503,31 @@ mod tests {
         let seen = jobs.status_with("job-kept", |_| process(42, false));
         assert_eq!(seen.unwrap().status, JobStatus::Running);
 
+        // A new process knows a job it didn't start by its pid and its start time.
+        let own = std::process::id();
+        let started = inspect_process(own).unwrap().unwrap().start_token;
+        for (id, start_time_ns, status) in [
+            ("job-live", token(started), JobStatus::Running),
+            #[cfg(unix)]
+            ("job-older", token(started) + 1, JobStatus::Dead),
+        ] {
+            store
+                .register_job(&NewJob {
+                    job_id: id.into(),
+                    pid: own,
+                    pgid: None,
+                    start_time_ns,
+                    command: "test".into(),
+                    sandbox_profile: "test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+            assert_eq!(jobs.status(id).unwrap().status, status);
+        }
+        store
+            .set_job_status("job-live", 1, JobStatus::Exited, None)
+            .unwrap();
+
         // Its end is recorded by the thread that waits on it, not by a look that came first.
         register("job-waited");
         waited().get_or_insert_default().insert("job-waited".into());
@@ -501,17 +547,10 @@ mod tests {
         for (id, look) in looks {
             register(id);
             assert_eq!(jobs.status_with(id, look).unwrap().status, JobStatus::Dead);
-            // A kill whose first look failed goes by all its second one shows.
+            // Its pid is nobody's now, or another's, so a kill touches nothing.
             let id = format!("{id}-kill");
             register(&id);
-            let first = std::cell::Cell::new(true);
-            let stopped = jobs.kill_with(&id, |pid| {
-                if first.replace(false) {
-                    return failed(pid);
-                }
-                look(pid)
-            });
-            assert_eq!(stopped.unwrap().status, JobStatus::Dead);
+            assert_eq!(jobs.kill_with(&id, look).unwrap().status, JobStatus::Dead);
         }
     }
 }

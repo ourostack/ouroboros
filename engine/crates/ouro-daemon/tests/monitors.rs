@@ -1591,7 +1591,7 @@ fn a_command_that_cannot_be_started_again_now_is_tried_again_later() {
         let lost = w.job(&id).job_id;
         if paused {
             w.tune(&id, "paused");
-            w.tune(&id, "active");
+            w.tune(&id, "watching");
         } else {
             w.daemon.job_manager().unwrap().kill(&lost).unwrap();
             let job = w.arc().get_job(&lost).unwrap().unwrap();
@@ -2111,6 +2111,8 @@ struct StartsAJob {
 enum Then {
     /// Takes one more step, and answers.
     Reads,
+    /// As `Reads`, with its job still running because it couldn't be stopped.
+    ReadsWhileItRuns,
     /// Answers at once, so the wake never reaches the turn.
     Ends,
     /// Takes one more step, whose model call fails with the wake in it.
@@ -2140,12 +2142,18 @@ impl ModelExecutor for StartsAJob {
                 monitors.iter().any(|m| !m.body["wake"].is_null())
             }));
         }
+        if step == 3 && self.then == Then::ReadsWhileItRuns {
+            let arc = self.daemon.arc_store().unwrap();
+            let job = arc.list_jobs(None).unwrap().remove(0);
+            arc.set_job_status(&job.job_id, job.generation, JobStatus::Running, None)
+                .unwrap();
+        }
         let events = match (step, self.then) {
             (1, _) => call(
                 "shell",
                 json!({"command": "echo the mac is up", "wake_on": "exit", "prompt": "Tell Ari."}),
             ),
-            (2, Then::Reads | Then::Fails) | (2 | 3, Then::FailsLater) => {
+            (2, Then::Reads | Then::ReadsWhileItRuns | Then::Fails) | (2 | 3, Then::FailsLater) => {
                 call("list_scheduled_tasks", json!({}))
             }
             (3, Then::Fails) | (4, Then::FailsLater) => {
@@ -2197,20 +2205,23 @@ fn family_turn(w: &World, model: Arc<StartsAJob>) -> bool {
 
 #[test]
 fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other() {
-    let w = world();
-    let Some((steps, prompt, id)) = job_that_exits_mid_turn(&w, Then::Reads, |model| {
-        assert!(family_turn(&w, model));
-    }) else {
-        return;
-    };
-    assert_eq!(prompt, None);
-    for part in [
-        id.as_str(),
-        "it exited with code 0",
-        "the mac is up",
-        "Tell Ari.",
-    ] {
-        assert!(steps[2].contains(part), "{part}: {}", steps[2]);
+    for then in [Then::Reads, Then::ReadsWhileItRuns] {
+        let w = world();
+        let Some((steps, prompt, id)) = job_that_exits_mid_turn(&w, then, |model| {
+            assert!(family_turn(&w, model));
+        }) else {
+            return;
+        };
+        assert_eq!(prompt, None);
+        assert_ne!(w.job(&id).status, JobStatus::Running);
+        for part in [
+            id.as_str(),
+            "it exited with code 0",
+            "the mac is up",
+            "Tell Ari.",
+        ] {
+            assert!(steps[2].contains(part), "{part}: {}", steps[2]);
+        }
     }
 }
 
