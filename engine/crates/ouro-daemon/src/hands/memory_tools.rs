@@ -9,7 +9,7 @@
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
-use crate::hands::memory_reader::{MemoryReader, Picked};
+use crate::hands::memory_reader::{Chosen, MemoryReader, Picked};
 use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
     unfinished_ask, unkept,
@@ -366,15 +366,15 @@ impl MemoryTools {
             }
             _ => (None, None),
         };
-        let Picked { hits, by_reading } = match read {
-            Some(picked) => picked,
-            None => Picked {
-                hits: self
+        let (hits, chosen) = match read {
+            Some(Picked { hits, chosen }) => (hits, Some(chosen)),
+            None => {
+                let hits = self
                     .store
                     .recall_memory_worded(query, &also, &options, &keep)
-                    .map_err(|e| e.to_string())?,
-                by_reading: false,
-            },
+                    .map_err(|e| e.to_string())?;
+                (hits, None)
+            }
         };
 
         let mut filters = Map::new();
@@ -401,7 +401,7 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
-        let order = if by_reading {
+        let order = if chosen == Some(Chosen::ByReading) {
             "what matters most first, picked by reading the closest memories"
         } else if hits.iter().all(|hit| hit.found_as.is_none()) {
             "newest first"
@@ -415,7 +415,21 @@ impl MemoryTools {
             Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
         );
         let mut lesser = Vec::new();
-        if let Some(why) = unread {
+        match chosen {
+            Some(Chosen::NoneMatters) => lesser.push(
+                "the model that read the closest memories found none that matters, so these are \
+                 only the nearest by their words"
+                    .to_string(),
+            ),
+            Some(Chosen::OnePlace) => lesser.push(
+                "by matching words alone, since the one place goes to the newest entry with every \
+                 word; with a higher `limit` I read the closest and pick"
+                    .to_string(),
+            ),
+            _ => {}
+        }
+        // With places to spare, all that was found is here.
+        if let Some(why) = unread.filter(|_| hits.len() >= limit) {
             lesser.push(format!(
                 "by matching words alone, since the model that reads the closest memories and \
                  picks what matters didn't answer ({}); what was written in other words may be \
@@ -451,6 +465,10 @@ impl MemoryTools {
         keep: &dyn Fn(&MemoryHit) -> bool,
         cancel: &CancelToken,
     ) -> Result<Result<Picked, String>, String> {
+        // Before gathering a thousand memories nobody will read.
+        if let Some(why) = reader.resting(options.now_ms) {
+            return Ok(Err(why));
+        }
         let mut found = self
             .store
             .recall_candidates(query, also, options, keep)
@@ -458,6 +476,9 @@ impl MemoryTools {
         for hit in &mut found.hits {
             hit.title = self.redactor.redact(&hit.title);
             hit.snippet = self.redactor.redact(&hit.snippet);
+            for said in [&mut hit.status, &mut hit.due].into_iter().flatten() {
+                *said = self.redactor.redact(said);
+            }
         }
         Ok(reader.pick(
             &self.redactor.redact(query),
