@@ -439,6 +439,11 @@ impl BlueBubblesApi {
         content: impl FnOnce() -> Content,
     ) -> Result<String, RpcError> {
         let now = now_ms();
+        let reply = to.reply.map(ReplyTarget::guid);
+        let content = (outcome.is_err() || self.send_health.has_unanswered()).then(content);
+        if let Some(content) = &content {
+            self.send_health.sent_again(to.chat, reply, content, began);
+        }
         match outcome {
             Ok(guid) => {
                 self.send_health.record_accepted(now, &guid);
@@ -452,13 +457,15 @@ impl BlueBubblesApi {
                 Err(error)
             }
             Err(Unsent { error, .. }) => {
-                self.send_health.record_unanswered(Unanswered::new(
-                    to.chat,
-                    to.reply.map(ReplyTarget::guid),
-                    content(),
-                    temp_guid,
-                    began..=now,
-                ));
+                if let Some(content) = content {
+                    self.send_health.record_unanswered(Unanswered::new(
+                        to.chat,
+                        reply,
+                        content,
+                        temp_guid,
+                        began..=now,
+                    ));
+                }
                 Err(error)
             }
         }
