@@ -299,8 +299,8 @@ fn verdict(
     };
     let intake = &live["intake"];
     let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
-    let refused = &intake["refused_on"][id];
-    let since = (intake["since_ms"].as_u64()).or(refused["since_ms"].as_u64());
+    let turned_away = &intake["refused_on"][id];
+    let since = (intake["since_ms"].as_u64()).or(turned_away["since_ms"].as_u64());
     let full = since.map(|since| {
         format!(
             "daemon busy for {}: {} turns running, {} chats waiting, {} messages from people it doesn't know refused; those from people it knows are kept",
@@ -403,7 +403,7 @@ fn verdict(
         )),
         None => full
             .clone()
-            .filter(|_| id == "a2a" || refused["count"].as_u64() > Some(0)),
+            .filter(|_| id == "a2a" || turned_away["count"].as_u64() > Some(0)),
     };
     if let Some(mut says) = busy {
         says += &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();

@@ -1994,11 +1994,10 @@ fn a_colleagues_long_turn_never_shuts_out_another_colleague() {
     assert_eq!(send("ann", "a3", "again"), Err(ClientError::Backpressure));
     assert!(send("ben", "b", "are you there").unwrap().accepted);
     wait_for("ben's answer while ann's turn runs", || {
-        heard.0.texts() == ["are you there"]
+        heard.0.texts() == ["are you there"] && rig.host.intake_snapshot()["running"] == 1
     });
     gate.release();
     gate.wait_reached(2);
-    rig.host.turn_saved("chat:chat-dm:a");
     send("ann", "a3", "again").expect("the turn read the others");
     gate.release();
     assert!(rig.host.wait_idle(T));
@@ -2028,7 +2027,7 @@ fn a_chats_next_turn_starts_after_what_the_last_one_took_in_is_settled() {
     let found = Arc::new(Mutex::new(None));
     let find = found.clone();
     let runner = Scripted::new(move |req, _| {
-        match req.text.as_str() {
+        match req.text.lines().last().unwrap_or_default() {
             "break" => {
                 one.pass();
                 req.cancel.take_steering();

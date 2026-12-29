@@ -2520,13 +2520,16 @@ impl Host {
             // Already taken in: the sender learns it is a duplicate, not to try again.
             return Ok(None);
         }
-        let turn = convs.get(&ck).map(|conv| &conv.turn);
-        let read: HashSet<&String> = (turn.iter())
-            .flat_map(|turn| turn.absorbed.iter().chain([&turn.opening]))
-            .map(|job| &job.key)
+        let read: HashSet<String> = (convs.get_mut(&ck).into_iter())
+            .flat_map(|conv| {
+                let opening = conv.turn.opening.key.clone();
+                (conv.turn.read())
+                    .map(|job| job.key.clone())
+                    .chain([opening])
+            })
             .collect();
         let waiting = (strangers.iter())
-            .filter(|(key, chat)| **chat == ck && !read.contains(key))
+            .filter(|(key, chat)| **chat == ck && !read.contains(*key))
             .filter(|(key, _)| active.contains(*key) || held.contains(*key))
             .count();
         let full = convs.full(limit);
