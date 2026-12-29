@@ -8059,6 +8059,20 @@ impl Daemon {
                 result,
             };
         }
+        // Failed or stopped too, what it said in the steps it finished got there. A step that
+        // couldn't be saved is lost to the chat, so it isn't listed either.
+        let unsaved = matches!(
+            resume.result,
+            Err(TurnError::HistoryPersist(_) | TurnError::Approval(_))
+        );
+        let said = match original_key.as_deref() {
+            Some(key) if !unsaved => {
+                let said = resume::said(&history, key, turn_start);
+                self.list_answer(&shared.arc, key, &req.session, &said);
+                said
+            }
+            _ => String::new(),
+        };
         let outcome = match resume.result {
             Ok(outcome) => outcome,
             Err(TurnError::HistoryPersist(detail)) => {
@@ -8092,10 +8106,7 @@ impl Daemon {
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
-        if let Some(key) = original_key.as_deref() {
-            report.said = resume::said(&history, key, turn_start);
-            self.list_answer(&shared.arc, key, &req.session, &report.said);
-        }
+        report.said = said;
         DaemonResumeOutcome {
             disposition,
             checkpoint_retired,
@@ -8278,14 +8289,14 @@ mod approval_durability_tests {
 
     #[test]
     fn an_answer_that_waited_for_an_approval_is_listed_once_and_only_where_no_sense_sends_it() {
-        let say = |words: &str, call: bool| {
+        let say = |words: &str, tool: Option<&str>| {
             let mut events = vec![Ok(ModelEvent::TextDelta(words.into()))];
             let input = json!({"release": "v9"});
-            if call {
-                let call = ContentBlock::tool_use("call-deploy", "deploy", input);
+            if let Some(tool) = tool {
+                let call = ContentBlock::tool_use(format!("call-{tool}"), tool, input);
                 events.push(Ok(ModelEvent::Block(call)));
             }
-            let stop = if call {
+            let stop = if tool.is_some() {
                 StopReason::ToolUse
             } else {
                 StopReason::EndTurn
@@ -8295,13 +8306,20 @@ mod approval_durability_tests {
                 .into_iter()
                 .collect::<std::result::Result<Vec<_>, ModelError>>()
         };
-        for (transport, listed, refuses) in [
-            ("cli", true, false),
-            ("mcp", true, false),
-            ("imessage", false, false),
-            ("cli", true, true),
-            ("mcp", true, true),
+        let refused: fn() -> ModelError = || ModelError::Refused("safety".into());
+        let down: fn() -> ModelError = || ModelError::Unavailable("down".into());
+        let stopped: fn() -> ModelError = || ModelError::Cancelled;
+        for (transport, listed, fails) in [
+            ("cli", true, None),
+            ("mcp", true, None),
+            ("imessage", false, None),
+            ("cli", true, Some(refused)),
+            ("mcp", true, Some(refused)),
+            ("cli", true, Some(down)),
+            ("mcp", true, Some(stopped)),
+            ("imessage", false, Some(down)),
         ] {
+            let refuses = fails.is_some_and(|fails| matches!(fails(), ModelError::Refused(_)));
             let dir = tempfile::tempdir().unwrap();
             let root = make_test_bundle(dir.path());
             let open = || {
@@ -8319,7 +8337,7 @@ mod approval_durability_tests {
             };
             let answered = |d: &Daemon| answers(&d.arc_store().unwrap());
             let asks = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
-                say("I'll deploy v9.", true)
+                say("I'll deploy v9.", Some("deploy"))
             }));
             let card = d.run_turn(&ask("original", "deploy it"), &asks).unwrap();
             let card = card.approval.unwrap();
@@ -8334,18 +8352,18 @@ mod approval_durability_tests {
                 approved: true,
                 actor_trust: Trust::Family,
             };
-            let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
-                if refuses {
-                    return Err(ModelError::Refused("safety".into()));
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+                match (fails, step) {
+                    (None, _) => say("It's out.", None),
+                    (Some(_), 0) if !refuses => say("It's out.", Some("peek_session")),
+                    (Some(fails), _) => Err(fails()),
                 }
-                say("It's out.", false)
             }));
             let saves = Arc::new(Mutex::new(Vec::new()));
             note_answers_at_each_save(root.clone(), saves.clone());
-            let report = d
-                .decide_approval(&answer, None, LaneName::Outward, &model)
-                .unwrap();
-            assert_eq!(report.status == "refused", refuses);
+            let report = d.decide_approval(&answer, None, LaneName::Outward, &model);
+            assert!(fails.is_some() || report.is_ok(), "{transport}");
+            assert_eq!(report.is_ok_and(|r| r.status == "refused"), refuses);
             TEST_BEFORE_FENCED_HISTORY_COMMIT.with(|cell| cell.borrow_mut().take());
             // Refused, none of its words are left to read.
             let after: &[&str] = if listed && !refuses {
@@ -8354,7 +8372,7 @@ mod approval_durability_tests {
                 &[]
             };
             assert_eq!(answered(&d), after, "{transport}");
-            if !refuses {
+            if fails.is_none() {
                 // Listed by the save that ends the turn, in case the daemon stops right after it.
                 assert_eq!(saves.lock().unwrap().last().unwrap(), after, "{transport}");
             }
