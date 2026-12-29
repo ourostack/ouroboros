@@ -739,7 +739,10 @@ fn two_copies_start_one_follow_up() {
             }
             b.copies.take_in_tasks().unwrap();
             assert!(b.store.turn_attempt("old-helper-began").unwrap().is_none());
-            assert!(!b.store.list("promise_carries").unwrap().is_empty());
+            let carries = b.store.list("promise_carries").unwrap();
+            assert_eq!(carries.len(), 1);
+            assert_eq!(carries[0].body["round"], 0);
+            assert!(carries[0].body["task"].is_null());
             assert_eq!(
                 total(&[&a, &b], "The helper for this previously begun part ended"),
                 0

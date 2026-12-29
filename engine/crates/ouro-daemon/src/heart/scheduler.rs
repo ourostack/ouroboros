@@ -942,11 +942,12 @@ impl BackgroundScheduler {
                     .check_updates(hourly, turn, || daemon.active_turns(None).is_empty());
             });
         }
+        // A scan held while copies settle must resume without waiting for hourly upkeep.
+        self.daemon.carry_promises();
         if !hourly {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
-        self.daemon.carry_promises();
         self.start_auto_update(now_ms);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
