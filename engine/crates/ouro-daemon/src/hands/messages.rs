@@ -1214,7 +1214,10 @@ mod tests {
         let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         theirs.write_all(b"answer").unwrap();
         drop(theirs);
-        assert_eq!(read_answer(ours, READ_TIMEOUT).unwrap(), "answer");
+        assert_eq!(
+            read_answer(ours, READ_TIMEOUT, usize::MAX).unwrap(),
+            "answer"
+        );
     }
 
     #[test]
