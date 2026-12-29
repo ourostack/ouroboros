@@ -1947,6 +1947,52 @@ fn a_cut_off_turn_answers_with_what_it_saved() {
     assert_eq!(model.1.lock().unwrap()[0].len(), 1);
 }
 
+/// Refuses every request, pointing at the last result in it.
+struct RefusesLastResult;
+
+impl ModelExecutor for RefusesLastResult {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+        let sent = req.sendable().messages;
+        let at = (sent.iter().rposition(|m| m.content.iter().any(result))).unwrap();
+        Err(ModelError::InvalidRequest(format!(
+            "HTTP 400: messages.{at}.content.0: this block is refused"
+        )))
+    }
+}
+
+/// A restart answers the call a turn was cut off in. Until that is saved, no stored item is it,
+/// though an older result with the same id whose output has left looks like it.
+#[test]
+fn a_result_a_restart_added_is_not_named_as_an_older_stored_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, _, store) = quiet(&root);
+    let left = ouro_mind::context::OUTPUT_LEFT;
+    let older = [
+        Message::user_text("note the shed"),
+        call("note", json!({})),
+        Message::user(vec![ContentBlock::tool_result("call_0", left, true)]),
+        Message::assistant_text(REPLY),
+    ];
+    let run = |session: &str, steps: &[Message]| {
+        save(&store, session, &[&older[..], steps].concat());
+        let mut req = TurnRequest::new(session, "note it");
+        req.inbound_key = Some("k".into());
+        let failed = daemon.run_turn_unjournaled(&req, &RefusesLastResult, CancelToken::new());
+        failed.unwrap_err().to_string()
+    };
+
+    let failed = run("cut-off", &[asked("k"), call("note", json!({}))]);
+    assert!(failed.contains("this block is refused"), "{failed}");
+    assert!(!failed.contains("[stored history item"), "{failed}");
+
+    // One that was saved is named.
+    let noted = Message::user(vec![ContentBlock::tool_result("call_0", "noted", false)]);
+    let failed = run("saved", &[asked("k"), call("note", json!({})), noted]);
+    assert!(failed.contains("[stored history item 6]"), "{failed}");
+}
+
 #[test]
 fn only_a_turn_still_wanted_goes_on_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();

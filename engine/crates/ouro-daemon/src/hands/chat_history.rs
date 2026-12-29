@@ -217,6 +217,29 @@ impl ChatHistory {
     }
 }
 
+/// Which of a turn's items the saved history holds. Items are counted from the start of what was
+/// stored before the turn, with the results a restart added in their place.
+#[derive(Clone, Copy)]
+pub struct OnDisk {
+    /// How many of the first items a trim has taken out of it.
+    pub dropped: usize,
+    /// Where the items it holds end.
+    pub end: usize,
+    /// An item before `end` that no save holds yet.
+    pub unsaved: Option<usize>,
+}
+
+impl OnDisk {
+    /// Where the saved history holds `item`, if it does.
+    pub fn place(&self, item: usize) -> Option<usize> {
+        if item >= self.end || self.unsaved == Some(item) {
+            return None;
+        }
+        let skipped = usize::from(self.unsaved.is_some_and(|unsaved| unsaved < item));
+        item.checked_sub(self.dropped + skipped)
+    }
+}
+
 /// Where `message` is in `history`: at `near` when it is there, or else the same message
 /// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out, nor
 /// what a call returned once that has left the chat.
@@ -420,6 +443,23 @@ mod tests {
         tool.apply(&mut saved, 1);
         let marked: Vec<_> = saved.iter().map(|m| m.removed.is_some()).collect();
         assert_eq!(marked, [false, true, false, false]);
+    }
+
+    #[test]
+    fn an_item_no_save_holds_has_no_place_and_the_ones_after_it_move_up() {
+        let places = |disk: OnDisk| [0, 1, 2, 3, 4].map(|item| disk.place(item));
+        let loaded = OnDisk {
+            dropped: 0,
+            end: 4,
+            unsaved: Some(2),
+        };
+        assert_eq!(places(loaded), [Some(0), Some(1), None, Some(2), None]);
+        let saved = OnDisk {
+            dropped: 1,
+            end: 5,
+            unsaved: None,
+        };
+        assert_eq!(places(saved), [None, Some(0), Some(1), Some(2), Some(3)]);
     }
 
     /// A provider can use a call's id again, so only output that has left matches any other.
