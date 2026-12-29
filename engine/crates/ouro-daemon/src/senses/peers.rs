@@ -1559,7 +1559,7 @@ mod tests {
                     root,
                     "peer",
                     &mut Doctor::default(),
-                    &[gap.clone()],
+                    std::slice::from_ref(&gap),
                     7,
                     &|fresh, id| {
                         if delivered {
@@ -1576,7 +1576,7 @@ mod tests {
                 root,
                 "peer",
                 &mut Doctor::default(),
-                &[gap.clone()],
+                std::slice::from_ref(&gap),
                 8,
                 &|fresh, id| {
                     retried.set(retried.get() + 1);
