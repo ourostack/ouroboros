@@ -38,7 +38,8 @@ const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 // 10 s: slugger-mini-ouroboros-4104 2026-12-28, #4426 proposed it and three commits in a row there took 6; guess, not measured
 const INDEX_WAIT: Duration = Duration::from_secs(10);
 
-/// Where the files a merge has replaced are, until it's known that nobody had just saved them.
+/// Where the files a merge has replaced are, until it's known that nobody had just saved them:
+/// each under the id of the tree or commit it was replaced from.
 const HOLD: &str = "state/bundle-sync-hold";
 /// Where git writes the files a merge changes, before they are put in place.
 const NEW: &str = "state/bundle-sync-new/";
@@ -1031,8 +1032,11 @@ impl Repo<'_> {
         };
         self.mark(&half.text())?;
         let started = Cell::new(false);
-        let last = ["merge", "--quiet", "--ff-only", &to];
-        let merged = self.checkout(ours, ours, &to, &started, &last);
+        // Not `git merge`: where a folder became a file, it takes the file for somebody's own.
+        let branch = format!("refs/heads/{}", self.to.branch);
+        let merged = self
+            .checkout(ours, ours, &to, &started)
+            .and_then(|()| self.git(&["update-ref", "-m", "bundle sync", &branch, &to, ours]));
         let Err(why) = merged else {
             return self.clear();
         };
@@ -1240,9 +1244,7 @@ impl Repo<'_> {
         if of(&tree)? != from {
             return Err(RESTAGED.into());
         }
-        let last = ["read-tree", "-m", "-u", &tree, goal];
-        self.checkout(local, &tree, goal, &Cell::new(false), &last)?;
-        self.still_at(local)?;
+        self.checkout(local, &tree, goal, &Cell::new(false))?;
         if goal != local {
             let branch = format!("refs/heads/{}", self.to.branch);
             self.git(&["update-ref", &branch, goal, local])?;
@@ -1403,63 +1405,64 @@ impl Repo<'_> {
     }
 
     /// Puts the files that differ between two commits in place, and the index with them, while the
-    /// branch is at `at`. `last` is the git command that then finds no file to replace: git checks
-    /// a file for edits, then replaces it, and a save in between would be lost. Sets `started`
-    /// once a file may have changed.
-    fn checkout(
-        &self,
-        at: &str,
-        from: &str,
-        to: &str,
-        started: &Cell<bool>,
-        last: &[&str],
-    ) -> Result<(), String> {
+    /// branch is at `at`. Git itself would check a file for edits, then replace it, and a save in
+    /// between would be lost. Sets `started` once a file may have changed. The branch stays.
+    fn checkout(&self, at: &str, from: &str, to: &str, started: &Cell<bool>) -> Result<(), String> {
         let (new, index) = (self.root.join(NEW), self.root.join(NEW_INDEX));
         let differing = |which: &str| {
             let to_read = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"];
             self.list(&[&to_read[..], &[which, from, to]].concat())
         };
         let (gone, there) = (differing("--diff-filter=D")?, differing("--diff-filter=d")?);
+        let added = differing("--diff-filter=A")?;
         let placed = self
             .unheld(|| {
                 let _ = fs::remove_dir_all(&new);
-                self.prepare(from, to, &there)?;
+                self.prepare(from, to, &gone, &there)?;
+                self.nothing_in_the_way(&gone, &there, &added)?;
                 self.still_at(at)
             })
             .and_then(|()| self.settle_held())
             .and_then(|()| {
                 started.set(true);
-                self.place(&gone, &there)
+                self.place(from, &gone, &there)
             });
         let _ = (fs::remove_dir_all(&new), fs::remove_file(&index));
         // If this can't be told now, the next try does it.
         let _ = self.settle_held();
         placed?;
         self.unheld(|| self.whole(&["read-tree", "-m", "-i", from, to]))?;
-        self.unheld(|| {
-            self.still_at(at)?;
-            self.whole(last)
-        })
+        self.still_at(at)
     }
 
     /// Writes the files `to` has at `paths` under `NEW`, and changes nothing in the bundle. Fails
     /// when git wouldn't go from one commit to the other, because of an edit or an untracked file.
-    fn prepare(&self, from: &str, to: &str, paths: &[String]) -> Result<(), String> {
+    fn prepare(
+        &self,
+        from: &str,
+        to: &str,
+        gone: &[String],
+        paths: &[String],
+    ) -> Result<(), String> {
         let output = format!("--index-output={NEW_INDEX}");
         self.whole(&["read-tree", &output, "-m", "-i", from, to])?;
         let names: String = paths.iter().map(|path| format!("{path}\0")).collect();
-        self.run_with(
-            &[("GIT_INDEX_FILE", NEW_INDEX)],
-            &[
-                "checkout-index",
-                "-z",
-                "--stdin",
-                &format!("--prefix={NEW}"),
-            ],
-            Some(&names),
-            LONG,
-            &AtomicBool::new(false),
-        )?;
+        // Git would go by the attributes on disk, which are still the old ones.
+        let attributes = |path: &String| path.rsplit('/').next() == Some(".gitattributes");
+        let source = format!("--attr-source={to}");
+        let mut write = vec!["checkout-index", "-z", "--stdin"];
+        if gone.iter().chain(paths).any(attributes) {
+            write.insert(0, &source);
+        }
+        let prefix = format!("--prefix={NEW}");
+        write.push(&prefix);
+        let none = AtomicBool::new(false);
+        let env = [("GIT_INDEX_FILE", NEW_INDEX)];
+        self.run_with(&env, &write, Some(&names), LONG, &none)
+            .map_err(|why| match why.contains("unknown option: --attr-source") {
+                true => "the remote changes `.gitattributes`, and sync needs git 2.41 or later to take that in".into(),
+                false => why,
+            })?;
         // The index may not have the files' times. This also fails when a file has an edit, which
         // the next step stops at.
         if let Err(why) = self.whole(&["update-index", "--refresh"])
@@ -1470,9 +1473,56 @@ impl Repo<'_> {
         self.whole(&["read-tree", "-n", "-m", "-u", from, to])
     }
 
+    /// Fails when a file git doesn't track has the place of one that is about to come, or is in a
+    /// folder that has. Git's own check takes an ignored file for one that may go.
+    fn nothing_in_the_way(
+        &self,
+        gone: &[String],
+        there: &[String],
+        added: &[String],
+    ) -> Result<(), String> {
+        let going: BTreeSet<String> = gone.iter().map(|path| path.to_lowercase()).collect();
+        // Where case doesn't count, a renamed file finds itself under its new name.
+        let goes = |path: &str| {
+            going.contains(&path.to_lowercase())
+                && (gone.iter().any(|g| g == path) || !named_so(self.root, path))
+        };
+        let added: BTreeSet<&String> = added.iter().collect();
+        let mut stays = None;
+        for path in there {
+            let folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+            let on_the_way = folders.into_iter().find(|folder| {
+                let about = fs::symlink_metadata(self.root.join(folder));
+                about.is_ok_and(|about| !about.is_dir()) && !goes(folder)
+            });
+            let file = self.root.join(path);
+            stays = match fs::symlink_metadata(&file) {
+                _ if on_the_way.is_some() => on_the_way.map(str::to_string),
+                // A repository of its own may be there already.
+                Ok(about) if about.is_dir() && self.root.join(NEW).join(path).is_dir() => None,
+                Ok(about) if about.is_dir() => files_in(&file).into_iter().find_map(|inside| {
+                    let inside = inside.iter().map(|name| name.to_string_lossy());
+                    let inside = format!("{path}/{}", Vec::from_iter(inside).join("/"));
+                    (!goes(&inside)).then_some(inside)
+                }),
+                Ok(_) if added.contains(path) && !goes(path) => Some(path.clone()),
+                _ => None,
+            };
+            if stays.is_some() {
+                break;
+            }
+        }
+        match stays {
+            Some(path) => Err(format!(
+                "`{path}` is only on this machine, and the remote has something else in its place. Move it out of the bundle, and sync goes on"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Takes the files in `gone` away and puts the new ones in place. Whatever was there at that
     /// moment is moved to `HOLD`, so a save made since the check is too.
-    fn place(&self, gone: &[String], there: &[String]) -> Result<(), String> {
+    fn place(&self, from: &str, gone: &[String], there: &[String]) -> Result<(), String> {
         let not = |path: &str, e: std::io::Error| format!("could not replace `{path}`: {e}");
         for path in gone {
             let file = self.root.join(path);
@@ -1481,7 +1531,7 @@ impl Repo<'_> {
                 let _ = fs::remove_dir(&file);
                 continue;
             }
-            self.displace(path).map_err(|e| not(path, e))?;
+            self.displace(from, path).map_err(|e| not(path, e))?;
             for folder in file.ancestors().skip(1) {
                 if folder == self.root || fs::remove_dir(folder).is_err() {
                     break;
@@ -1491,6 +1541,9 @@ impl Repo<'_> {
         for path in there {
             let (new, file) = (self.root.join(NEW).join(path), self.root.join(path));
             if new.is_dir() && !new.is_symlink() {
+                if file.is_symlink() || file.is_file() {
+                    self.displace(from, path).map_err(|e| not(path, e))?;
+                }
                 fs::create_dir_all(&file).map_err(|e| not(path, e))?;
                 continue;
             }
@@ -1498,24 +1551,22 @@ impl Repo<'_> {
                 fs::create_dir_all(folder).map_err(|e| not(path, e))?;
             }
             // Each try fails while anything has the name, such as a save made after the last one.
-            while let Err(why) = fs::hard_link(&new, &file) {
-                if fs::symlink_metadata(&file).is_ok() {
-                    self.displace(path).map_err(|e| not(path, e))?;
-                } else if why.kind() != std::io::ErrorKind::AlreadyExists {
-                    // A disk without hard links.
-                    fs::rename(&new, &file).map_err(|e| not(path, e))?;
-                    break;
+            while let Err(why) = put(&new, &file) {
+                if why.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(not(path, why));
                 }
+                self.displace(from, path).map_err(|e| not(path, e))?;
             }
         }
         Ok(())
     }
 
-    /// Moves the file at `path`, if there is one, to `HOLD`.
-    fn displace(&self, path: &str) -> std::io::Result<()> {
-        let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
+    /// Moves the file at `path`, which `from` had, to `HOLD`, if there is one.
+    fn displace(&self, from: &str, path: &str) -> std::io::Result<()> {
+        let held = self.root.join(HOLD).join(from).join(path);
+        let file = self.root.join(path);
         if file.is_dir() && !file.is_symlink() {
-            return fs::remove_dir(&file);
+            return remove_empty(&file);
         }
         if fs::symlink_metadata(&held).is_ok() {
             self.settle_held().map_err(std::io::Error::other)?;
@@ -1529,37 +1580,153 @@ impl Repo<'_> {
         }
     }
 
-    /// Drops the replaced files, after a merge or a daemon that died in one. One whose text is
-    /// neither in git nor in the bundle was saved while the merge replaced it: it is kept.
+    /// Drops the replaced files, after a merge or a daemon that died in one. One that is neither
+    /// what the merge meant to replace nor what the branch or the bundle has was saved while the
+    /// merge replaced it: it is kept.
     fn settle_held(&self) -> Result<(), String> {
         let hold = self.root.join(HOLD);
-        let mut files = files_in(&hold);
-        files.retain(|file| fs::symlink_metadata(hold.join(file)).is_ok_and(|m| m.is_file()));
-        if !files.is_empty() {
-            let names: String = files
-                .iter()
-                .map(|f| format!("{HOLD}/{}\n", f.to_string_lossy()))
-                .collect();
-            let none = AtomicBool::new(false);
-            let ids = self.run(&["hash-object", "--stdin-paths"], Some(&names), LONG, &none)?;
-            let known = self.run(&["cat-file", "--batch-check"], Some(&ids), LONG, &none)?;
-            let kept = kept_path(self.root).join(SystemClock.now_ms().to_string());
-            for (file, known) in files.iter().zip(known.lines()) {
-                let held = hold.join(file);
-                let text = |p: &Path| not_live_db(p).and_then(fs::read).ok();
-                let same = text(&held) == text(&self.root.join(file));
-                if known.ends_with(" missing") && !same {
-                    let to = kept.join(file);
-                    to.parent()
-                        .map_or(Ok(()), fs::create_dir_all)
-                        .and_then(|()| fs::rename(&held, &to))
-                        .map_err(|e| format!("could not keep an edited file: {e}"))?;
-                }
+        let files = files_in(&hold);
+        let ids = self.held_ids(&hold, &files)?;
+        let placed: Vec<_> = files.iter().map(|file| was_at(file)).collect();
+        // What `from` and the branch have there. For an earlier version's, which didn't note what
+        // it replaced, whether git has the text at all.
+        let names: String = (placed.iter().zip(&ids))
+            .map(|((from, path), id)| match from {
+                Some(from) => format!("{from}:{path}\nHEAD:{path}\n"),
+                None => format!("{id}\n{id}\n"),
+            })
+            .collect();
+        let none = AtomicBool::new(false);
+        let has = match files.is_empty() {
+            true => String::new(),
+            false => self.run(&["cat-file", "--batch-check"], Some(&names), LONG, &none)?,
+        };
+        let has: Vec<&str> = has.lines().collect();
+        let kept = kept_path(self.root).join(SystemClock.now_ms().to_string());
+        for (((file, id), (from, path)), has) in
+            files.iter().zip(&ids).zip(&placed).zip(has.chunks(2))
+        {
+            let held = hold.join(file);
+            let known = |id: &str| {
+                let blob = format!("{id} blob ");
+                is_id(id) && has.iter().any(|line| line.starts_with(&blob))
+            };
+            if known(id)
+                || (from.as_ref()).is_some_and(|from| known(&self.id_as_in(from, path, &held)))
+                || content(&held).is_some_and(|has| content(&self.root.join(path)) == Some(has))
+            {
+                continue;
             }
+            let to = kept.join(path);
+            to.parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::rename(&held, &to))
+                .map_err(|e| format!("could not keep an edited file: {e}"))?;
         }
         let _ = fs::remove_dir_all(&hold);
         Ok(())
     }
+
+    /// The id of a file in `HOLD` by the attributes `from` gives `path`: the merge may have changed
+    /// them, and one can go by the file's folder. Empty when git can't say, as before 2.41.
+    fn id_as_in(&self, from: &str, path: &str, held: &Path) -> String {
+        if !held.is_file() || held.is_symlink() {
+            return String::new();
+        }
+        let (source, as_path) = (format!("--attr-source={from}"), format!("--path={path}"));
+        let held = held.to_string_lossy();
+        self.git(&[&source, "hash-object", &as_path, "--", &held])
+            .unwrap_or_default()
+    }
+
+    /// The id git gives each of these files in `HOLD`; empty for what git can't record.
+    fn held_ids(&self, hold: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+        let none = AtomicBool::new(false);
+        let is_file = |file: &&PathBuf| {
+            fs::symlink_metadata(hold.join(file)).is_ok_and(|about| about.is_file())
+        };
+        let names: String = (files.iter().filter(is_file))
+            .map(|file| format!("{HOLD}/{}\n", file.to_string_lossy()))
+            .collect();
+        let ids = match names.is_empty() {
+            true => String::new(),
+            false => self.run(&["hash-object", "--stdin-paths"], Some(&names), LONG, &none)?,
+        };
+        let mut ids = ids.lines();
+        let mut each = Vec::new();
+        for file in files {
+            each.push(if is_file(&file) {
+                ids.next().unwrap_or_default().to_string()
+            } else if let Ok(to) = fs::read_link(hold.join(file)) {
+                let to = to.to_string_lossy();
+                let id = self.run(&["hash-object", "--stdin"], Some(&to), SHORT, &none)?;
+                id.trim().to_string()
+            } else {
+                String::new()
+            });
+        }
+        Ok(each)
+    }
+}
+
+/// Where a file in `HOLD` was: what it was replaced from, unless an earlier version put it there,
+/// and its path.
+fn was_at(file: &Path) -> (Option<String>, String) {
+    let name = file.iter().map(|part| part.to_string_lossy());
+    let name = Vec::from_iter(name).join("/");
+    match name.split_once('/') {
+        Some((from, path)) if is_id(from) => (Some(from.to_string()), path.to_string()),
+        _ => (None, name),
+    }
+}
+
+fn is_id(text: &str) -> bool {
+    text.len() >= 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What a file has, or where a link points.
+fn content(file: &Path) -> Option<Vec<u8>> {
+    if let Ok(to) = fs::read_link(file) {
+        return Some(to.to_string_lossy().into_owned().into_bytes());
+    }
+    not_live_db(file).and_then(fs::read).ok()
+}
+
+/// Gives `new` the name `file` as well. `AlreadyExists` when anything has it.
+fn put(new: &Path, file: &Path) -> std::io::Result<()> {
+    match fs::hard_link(new, file) {
+        Ok(()) => Ok(()),
+        Err(_) if fs::symlink_metadata(file).is_ok() => {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        }
+        // A disk without hard links.
+        Err(_) => copy_new(new, file),
+    }
+}
+
+/// Copies `new` to `file`, never over anything. `AlreadyExists` when anything has the name.
+fn copy_new(new: &Path, file: &Path) -> std::io::Result<()> {
+    if let Ok(to) = fs::read_link(new) {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(to, file);
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(to, file);
+    }
+    let mut from = fs::File::open(new)?;
+    let mut to = fs::File::create_new(file)?;
+    std::io::copy(&mut from, &mut to)?;
+    to.set_permissions(from.metadata()?.permissions())
+}
+
+/// Removes a folder that has only folders in it.
+fn remove_empty(folder: &Path) -> std::io::Result<()> {
+    for inside in fs::read_dir(folder)? {
+        let inside = inside?;
+        if inside.file_type()?.is_dir() {
+            remove_empty(&inside.path())?;
+        }
+    }
+    fs::remove_dir(folder)
 }
 
 fn half_done(files: &str) -> String {
@@ -1992,7 +2159,7 @@ git rev-parse HEAD > state/writer"#;
         fs::write(
             w.bundle().join("state/edit.sh"),
             format!(
-                "if test -e {HOLD}/b.md && ! test -e state/edited; then\ntouch state/edited; echo unsaved >> a.md\nfi\nexec cat\n"
+                "if ls {HOLD}/*/b.md >/dev/null 2>&1 && ! test -e state/edited; then\ntouch state/edited; echo unsaved >> a.md\nfi\nexec cat\n"
             ),
         )
         .unwrap();
@@ -2914,7 +3081,7 @@ exec git "$@"
         #[test]
         fn after_building_the_merge_before_fast_forward() {
             if !with_git(
-                "merge --quiet",
+                "update-ref -m",
                 &format!("test ! -e state/writer || exit 0\n{WRITER}"),
             ) {
                 return;
@@ -3103,12 +3270,12 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
 
         #[test]
         fn a_held_index_does_not_stop_the_merge() {
-            waits_at("merge --quiet", NOTHING, false);
+            waits_at("update-ref -m", NOTHING, false);
         }
 
         #[test]
         fn a_commit_made_while_the_merge_waits_reaches_the_remote_too() {
-            waits_at("merge --quiet", NOTHING, true);
+            waits_at("update-ref -m", NOTHING, true);
         }
 
         #[test]
@@ -3129,8 +3296,8 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         }
 
         #[test]
-        fn a_held_index_does_not_stop_recovery_of_the_files() {
-            waits_in("read-tree -m -u", NOTHING, false, || {
+        fn a_held_index_does_not_stop_a_checkout_from_taking_it() {
+            waits_in("read-tree -m -i", NOTHING, false, || {
                 while_checking_out("desk.md")
             });
         }
@@ -3297,7 +3464,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
 
         #[test]
         fn a_stationary_merge_failure_is_reported_immediately() {
-            stationary("merge --quiet");
+            stationary("update-ref -m");
         }
 
         /// The daemon saves b.md after git has found no edit in it and before it is replaced.
@@ -3335,6 +3502,40 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             );
         }
 
+        /// Every save is kept or said, also one git has seen before or that is no plain file.
+        fn kept_though_git_has_an_older_text(save: &str, read: &str, kept: &str) {
+            let action = format!(
+                "test -e state/bundle-sync-new/b.md && test ! -e state/once || exit 0\ntouch state/once; rm b.md; {save}"
+            );
+            if !with_git("rev-parse --verify HEAD", &action) {
+                return;
+            }
+            let w = World::new();
+            w.sh(
+                "cd other && echo older > b.md && git add -A && git commit -qm older && git push -q
+                  cd ../twin.ouro && git pull -q origin main",
+            );
+            w.diverge();
+            assert!(w.sync(), "{:?}", w.line());
+            assert!(w.bundle().join("state/once").exists());
+            assert_eq!(w.sh("cat twin.ouro/b.md"), "remote");
+            let has = w.sh(&format!("{read} twin.ouro/state/bundle-sync-kept/*/b.md"));
+            assert_eq!(has, kept);
+            assert!(w.line().1.contains("bundle-sync-kept"), "{:?}", w.line());
+        }
+
+        #[test]
+        fn an_older_text_saved_as_the_file_is_replaced_is_kept() {
+            let save = "echo older > state/b.new; mv state/b.new b.md";
+            kept_though_git_has_an_older_text(save, "cat", "older");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_link_made_as_the_file_is_replaced_is_kept() {
+            kept_though_git_has_an_older_text("ln -s elsewhere b.md", "readlink", "elsewhere");
+        }
+
         #[test]
         fn a_file_edited_in_place_as_it_is_replaced_is_kept_and_said() {
             saved_before_it_is_replaced("echo late >> b.md");
@@ -3344,7 +3545,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         fn a_file_saved_after_it_was_replaced_is_the_next_commits() {
             let action = "test ! -e state/once || exit 0
      touch state/once; echo late > state/b.new; mv state/b.new b.md";
-            if !with_git("merge --quiet", action) {
+            if !with_git("update-ref -m", action) {
                 return;
             }
             let w = World::new();
@@ -4052,13 +4253,146 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         // What a daemon that died in a merge left: only the edited one is worth keeping.
         w.sh("mkdir -p twin.ouro/state/bundle-sync-hold/deep
               cd twin.ouro/state/bundle-sync-hold && echo 1 > a.md && echo mine > deep/c.md
-              ln ../../agent.json agent.json && echo ' ' >> agent.json");
+              ln ../../agent.json agent.json && echo ' ' >> agent.json
+              from=$(git rev-parse HEAD) && mkdir $from && echo 1 > $from/a.md && echo 1 > $from/b.md");
         assert!(w.sync());
         assert_eq!(
-            w.sh("cd twin.ouro/state/bundle-sync-kept/* && find . -type f"),
-            "./deep/c.md"
+            w.sh("cd twin.ouro/state/bundle-sync-kept/* && find . -type f | sort"),
+            "./b.md\n./deep/c.md"
         );
         assert!(!w.bundle().join(HOLD).exists());
+    }
+
+    #[test]
+    fn files_are_written_by_the_attributes_that_came_with_them() {
+        let w = World::new();
+        w.sh(
+            r"cd other && echo '*.txt text eol=crlf' > .gitattributes && echo a > f.txt
+               git add -A && git commit -qm crlf && git push -q",
+        );
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(fs::read(w.bundle().join("f.txt")).unwrap(), b"a\r\n");
+        w.sh(
+            r"cd other && echo '*.txt -text' > .gitattributes && echo b > f.txt
+               git add -A && git commit -qm plain && git push -q
+               echo local > ../twin.ouro/diary.md",
+        );
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(fs::read(w.bundle().join("f.txt")).unwrap(), b"b\n");
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+        assert!(!kept_path(&w.bundle()).exists(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git show main:f.txt | wc -c"), "2");
+    }
+
+    /// Sync stops before it replaces a file, and goes on once the file is out of the way.
+    #[test]
+    fn an_ignored_file_is_never_replaced_by_the_remotes() {
+        for (mine, theirs) in [
+            ("secret.txt", "secret.txt"),
+            ("cache/x", "cache"),
+            ("cache", "cache/x"),
+        ] {
+            let w = World::new();
+            w.diverge();
+            let to = |path: &str| format!("mkdir -p \"$(dirname {path})\" && echo");
+            w.sh(&format!(
+                "cd other && {} theirs > {theirs} && git add -A && git commit -qm more && git push -q
+                 cd ../twin.ouro && printf 'secret.txt\\ncache\\n' >> .git/info/exclude && {} mine > {mine}",
+                to(theirs),
+                to(mine)
+            ));
+            for _ in 0..2 {
+                assert!(!w.sync(), "{mine}");
+                let said = w.line().1;
+                assert!(said.contains(mine.split('/').next().unwrap()), "{said}");
+                assert_eq!(w.sh(&format!("cat twin.ouro/{mine}")), "mine");
+                assert_eq!(w.sh("cat twin.ouro/a.md"), "base", "{mine}");
+                assert!(!w.bundle().join(INTERRUPTED).exists(), "{mine}");
+                assert!(!kept_path(&w.bundle()).exists(), "{mine}");
+            }
+            w.sh("cd twin.ouro && rm -r secret.txt cache 2>/dev/null || true");
+            assert!(w.sync(), "{mine}: {:?}", w.line());
+            assert_eq!(w.sh(&format!("cat twin.ouro/{theirs}")), "theirs");
+        }
+    }
+
+    /// A folder that becomes a file, and a file that becomes a folder, are the remote's to change.
+    #[test]
+    fn a_file_and_a_folder_can_take_each_others_place() {
+        let w = World::new();
+        w.sh(
+            "cd other && echo 1 > f && mkdir d && echo 1 > d/x && echo 1 > Case.md
+              git add -A && git commit -qm 1 && git push -q",
+        );
+        assert!(w.sync(), "{:?}", w.line());
+        // An empty folder is nobody's file.
+        w.sh("mkdir twin.ouro/d/empty
+              cd other && rm -r f d && mkdir f && echo 2 > f/x && echo 2 > d && git mv Case.md case.md
+              git add -A && git commit -qm 2 && git push -q");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("cat twin.ouro/f/x twin.ouro/d twin.ouro/case.md"),
+            "2\n2\n1"
+        );
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+        assert!(!kept_path(&w.bundle()).exists(), "{:?}", w.line());
+    }
+
+    #[test]
+    fn a_folder_that_became_a_file_does_not_stop_recovery() {
+        let w = World::new();
+        w.sh(
+            "cd other && mkdir d && echo 1 > d/x && git add -A && git commit -qm d && git push -q
+              cd ../twin.ouro && git pull -q origin main",
+        );
+        w.diverge();
+        w.sh("cd other && rm -r d && echo 2 > d && git add -A && git commit -qm 2 && git push -q");
+        race_on_a(&w, "desk.md");
+        assert!(w.sync(), "{:?}", w.line());
+        w.assert_synced();
+        assert_eq!(w.sh("cat twin.ouro/d"), "2");
+    }
+
+    #[test]
+    fn a_file_that_becomes_a_repository_of_its_own_does_not_stop_sync() {
+        let w = World::new();
+        w.sh("cd other && echo 1 > lib && git add -A && git commit -qm 1 && git push -q");
+        assert!(w.sync(), "{:?}", w.line());
+        w.sh("cd other && git rm -q lib && git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),lib
+              git commit -qm link && git push -q");
+        for _ in 0..2 {
+            assert!(w.sync(), "{:?}", w.line());
+            assert!(w.bundle().join("lib").is_dir());
+        }
+        assert!(
+            w.sh("git -C remote.git ls-tree main lib")
+                .starts_with("160000")
+        );
+        assert!(!kept_path(&w.bundle()).exists(), "{:?}", w.line());
+    }
+
+    #[test]
+    fn a_disk_without_hard_links_gets_a_copy_that_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, file) = (dir.path().join("new"), dir.path().join("file"));
+        fs::write(&new, "theirs").unwrap();
+        fs::write(&file, "saved").unwrap();
+        let taken = |tried: std::io::Result<()>| tried.unwrap_err().kind();
+        assert_eq!(
+            taken(copy_new(&new, &file)),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(taken(put(&new, &file)), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file).unwrap(), b"saved");
+        fs::remove_file(&file).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        copy_new(&new, &file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"theirs");
+        assert_eq!(runs(&fs::metadata(&file).unwrap()), cfg!(unix));
     }
 
     #[test]
