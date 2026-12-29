@@ -88,9 +88,33 @@ describe("a2aKeySlot", () => {
     }))
     const slot = a2aKeySlot("default", { platform: "darwin", spawnSync: spawnSync as LocalSecretDeps["spawnSync"] })
     expect(() => slot.read()).toThrow("the keychain did not respond; it may be locked")
-    expect(spawnSync).toHaveBeenCalledWith("security", ["find-generic-password", "-s", "bot.ouro.a2a", "-a", "default", "-w"], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" })
+    expect(spawnSync).toHaveBeenCalledWith("security", ["find-generic-password", "-s", "bot.ouro.a2a", "-a", "default", "-w"], { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
     expect(() => slot.read({ haveCopy: true })).toThrow("the keychain did not respond; it may be locked")
     expect(spawnSync).toHaveBeenLastCalledWith("security", expect.any(Array), { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" })
+  })
+
+  it("bounds a macOS save, and waits long only once until the keychain answers again", () => {
+    let answers = true
+    const waits: unknown[] = []
+    const spawnSync = ((_command: string, args: string[], options: { timeout?: number }) => {
+      waits.push([args[0], options.timeout])
+      if (args[0] === "default-keychain" || answers) return { status: 0, stdout: "", stderr: "" }
+      return { status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }
+    }) as unknown as LocalSecretDeps["spawnSync"]
+    const slot = a2aKeySlot("default", { platform: "darwin", spawnSync })
+    slot.read()
+    answers = false
+    expect(() => slot.add(SEED)).toThrow("failed to store A2A signing key in macOS Keychain: the keychain did not respond; it may be locked")
+    expect(() => slot.read()).toThrow("the keychain did not respond")
+    answers = true
+    slot.read()
+    slot.read()
+    slot.add(SEED, { haveCopy: true })
+    expect(waits).toEqual([
+      ["find-generic-password", 30_000], ["default-keychain", 30_000], ["-i", 30_000],
+      ["find-generic-password", 5_000], ["find-generic-password", 5_000], ["find-generic-password", 30_000],
+      ["default-keychain", 5_000], ["-i", 5_000],
+    ])
   })
 
   it("uses a Linux Secret Service that answers, with the key on standard input", () => {

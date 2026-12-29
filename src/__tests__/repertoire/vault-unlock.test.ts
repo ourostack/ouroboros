@@ -525,7 +525,7 @@ describe("vault unlock local stores", () => {
     expect(storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: spawn as VaultUnlockDeps["spawnSync"] }))
       .toMatchObject({ kind: "macos-keychain" })
     // The secret goes in on standard input; a command line is readable by every process.
-    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/) })
+    expect(spawn).toHaveBeenLastCalledWith("security", ["-i"], { encoding: "utf8", input: expect.stringMatching(/^add-generic-password -U "-s" .* "-w" "new-material"\n$/), timeout: 30_000, killSignal: "SIGKILL" })
 
     const failedWrite = vi.fn(() => fail("access denied"))
     expect(() => storeVaultUnlockSecret(config, "new-material", { platform: "darwin", spawnSync: failedWrite as VaultUnlockDeps["spawnSync"] }))
