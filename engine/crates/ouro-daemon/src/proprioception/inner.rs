@@ -592,10 +592,25 @@ mod tests {
 
         let hour = 3_600_000;
         for (zone, day, hours, cutoff_utc) in [
-            ("America/Los_Angeles", "2026-06-09", 24, "2026-06-10T07:00:00Z"),
+            (
+                "America/Los_Angeles",
+                "2026-06-09",
+                24,
+                "2026-06-10T07:00:00Z",
+            ),
             ("Asia/Tokyo", "2026-06-09", 24, "2026-06-09T15:00:00Z"),
-            ("America/Los_Angeles", "2026-03-08", 23, "2026-03-09T07:00:00Z"),
-            ("America/Los_Angeles", "2026-11-01", 25, "2026-11-02T08:00:00Z"),
+            (
+                "America/Los_Angeles",
+                "2026-03-08",
+                23,
+                "2026-03-09T07:00:00Z",
+            ),
+            (
+                "America/Los_Angeles",
+                "2026-11-01",
+                25,
+                "2026-11-02T08:00:00Z",
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -797,7 +812,10 @@ mod tests {
                 arc.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
             }
             let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
-            for (table, id) in [("intentions", "old-inner"), ("commitments", "old-commitment")] {
+            for (table, id) in [
+                ("intentions", "old-inner"),
+                ("commitments", "old-commitment"),
+            ] {
                 db.execute(
                     &format!("INSERT INTO {table} (id, body, generation) VALUES (?1, ?2, 1)"),
                     [
