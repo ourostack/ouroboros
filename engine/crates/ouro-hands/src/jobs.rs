@@ -12,7 +12,7 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
     BackendKind, CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox,
-    SandboxError, SandboxSpec, boot_session_id, booted_at, kill_tree, open_plain, try_kill_tree,
+    SandboxError, SandboxSpec, boot_session_id, booted_at, job_argument_matches, kill_tree, open_plain, try_kill_tree,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -203,13 +203,35 @@ impl JobManager {
         &self.store
     }
 
+    fn identity(&self, job: &JobRecord, info: &ProcInfo) -> Option<bool> {
+        if let Some(same) = info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64) {
+            return Some(same);
+        }
+        if !cfg!(target_os = "macos") {
+            return (job.start_time_ns == 0).then_some(true);
+        }
+        // A runtime's host pid/arguments need not identify the process inside its container.
+        if !matches!(job.sandbox_profile.split(':').next(), Some("none" | "seatbelt")) {
+            return None;
+        }
+        job_argument_matches(job.pid, info, &exit_file(&self.dir, &job.job_id))
+            .ok()
+            .flatten()
+    }
+
     /// Another machine's job runs until that machine says otherwise: its pid means nothing here.
     /// One whose process can't be looked at runs until a look says otherwise.
     fn alive(&self, inspect: impl Fn(u32) -> Look) -> impl Fn(&JobRecord) -> bool {
         let elsewhere = self.store.elsewhere();
         move |job| {
             elsewhere(job.machine_id.as_deref())
-                || still_runs(job, inspect(job.pid)).unwrap_or(true)
+                // A host runtime's death does not establish that its container ended.
+                || container_of(job).is_some()
+                || inspect(job.pid).map_or(true, |found| {
+                    found.is_some_and(|info| {
+                        !info.zombie && self.identity(job, &info) != Some(false)
+                    })
+                })
         }
     }
 
@@ -227,7 +249,15 @@ impl JobManager {
             if waits_here(&job.job_id) || elsewhere(job.machine_id.as_deref()) {
                 continue;
             }
-            match still_runs(&job, inspect(job.pid)) {
+            let runs = if container_of(&job).is_some() {
+                None
+            } else {
+                inspect(job.pid).ok().and_then(|found| match found {
+                    Some(info) if !info.zombie => self.identity(&job, &info),
+                    _ => Some(false),
+                })
+            };
+            match runs {
                 // One an older version started has no boot recorded, and it's running in this one.
                 Some(true) => {
                     if let Some(boot) = &boot {
@@ -420,13 +450,14 @@ impl JobManager {
             .spawn_detached(&spec, &cmd, &log)
             .inspect_err(|_| undo())?;
         let found = inspect_process(detached.pid).ok().flatten();
-        let token = found.map_or(0, |i| token(i.start_token));
+        let token = found.as_ref().map_or(0, |i| token(i.saved_token()));
         let finish = wait_here(&id);
         let registered = self.store.register_job(&NewJob {
             job_id: id.clone(),
             pid: detached.pid,
             pgid: Some(detached.pgid),
             start_time_ns: token,
+            start_unix_us: found.and_then(|i| i.start_unix_us),
             command: command.to_string(),
             sandbox_profile: format!("{}:{}", detached.backend.name(), spec.profile),
             log_path: log.to_string_lossy().into_owned(),
@@ -463,8 +494,10 @@ impl JobManager {
     fn status_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
         let mut job = self.recorded(id)?;
         let alive = self.alive(inspect);
+        if job.status == JobStatus::Running && self.finalize(&job)? {
+            return self.recorded(id);
+        }
         if job.status == JobStatus::Running && !alive(&job) {
-            let _ = self.finalize(&job);
             self.store
                 .mark_orphans_dead(&|j| j.job_id != id || alive(j))?;
             job = self.recorded(id)?;
@@ -524,7 +557,7 @@ impl JobManager {
         // Keep a job of unknown identity during reconciliation, but never signal it by PID alone.
         if let Some(process) = &seen
             && !process.zombie
-            && (job.start_time_ns == 0 || token(process.start_token) == 0)
+            && self.identity(&job, process).is_none()
         {
             return Err(JobError::Unidentified(id.into()));
         }
@@ -719,6 +752,38 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_identity_unknown_keeps_ownership_and_finishes_from_its_exit_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        store.register_job(&NewJob {
+            job_id: "job-unknown".into(),
+            pid: 2_000_000_000,
+            pgid: None,
+            start_time_ns: 42,
+            start_unix_us: None,
+            command: "synthetic".into(),
+            sandbox_profile: "container-docker:identity".into(),
+            log_path: "out.log".into(),
+        }).unwrap();
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let live = |_| Ok(Some(ProcInfo {
+            start_token: 43,
+            start_unix_us: Some(43),
+            zombie: false,
+        }));
+        assert!(jobs.reconcile_with(live).unwrap().is_empty());
+        assert_eq!(jobs.status_with("job-unknown", live).unwrap().status, JobStatus::Running);
+        assert!(matches!(jobs.kill_with("job-unknown", live), Err(JobError::Unchecked(..))));
+        assert_eq!(store.running_job_count().unwrap(), 1);
+        std::fs::create_dir(dir.path().join("job-unknown")).unwrap();
+        std::fs::write(exit_file(dir.path(), "job-unknown"), "7").unwrap();
+        assert!(jobs.reconcile_with(live).unwrap().is_empty());
+        let job = jobs.status_with("job-unknown", live).unwrap();
+        assert_eq!((job.status, job.exit_code), (JobStatus::Exited, Some(7)));
+    }
+
     #[test]
     fn a_known_boot_decides_over_the_clock_and_an_unknown_one_leaves_it_to_the_times() {
         let time = |seconds| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
@@ -840,6 +905,7 @@ mod tests {
                     pid,
                     pgid: None,
                     start_time_ns: 42,
+                    start_unix_us: Some(42),
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
@@ -860,9 +926,9 @@ mod tests {
         let dead = jobs
             .reconcile_with(|pid| {
                 checked.borrow_mut().push(pid);
-                if pid == 3 {
+                if pid == 5 {
                     store
-                        .set_job_status("job-03", 1, JobStatus::Exited, Some(9))
+                        .set_job_status("job-05", 1, JobStatus::Exited, Some(9))
                         .unwrap();
                     return Ok(None);
                 }
@@ -876,17 +942,19 @@ mod tests {
                 Ok(Some(ProcInfo {
                     start_token: if pid == 1 { 43 } else { 42 },
                     zombie: pid == 2,
+                    start_unix_us: Some(if pid == 1 { 43 } else { 42 }),
                 }))
             })
             .unwrap();
-        assert_eq!(checked.into_inner(), (1..=50).collect::<Vec<_>>());
+        assert_eq!(checked.into_inner(), (1..=50).filter(|pid| *pid != 3).collect::<Vec<_>>());
         assert_eq!(dead, ["job-01", "job-02"]);
         let exited = store.get_job("job-03").unwrap().unwrap();
         assert_eq!(
             (exited.status, exited.exit_code),
-            (JobStatus::Exited, Some(9))
+            (JobStatus::Exited, Some(7))
         );
-        assert_eq!(store.running_job_count().unwrap(), 49);
+        assert_eq!(store.get_job("job-05").unwrap().unwrap().exit_code, Some(9));
+        assert_eq!(store.running_job_count().unwrap(), 48);
     }
 
     #[cfg(unix)]
@@ -937,6 +1005,7 @@ mod tests {
                     pid: 2_000_000_000,
                     pgid: None,
                     start_time_ns,
+                    start_unix_us: Some(start_time_ns),
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
@@ -948,6 +1017,7 @@ mod tests {
             Ok(Some(ProcInfo {
                 start_token,
                 zombie,
+                start_unix_us: Some(start_token),
             }))
         };
         let failed = |_| Err(std::io::ErrorKind::WouldBlock.into());
@@ -989,7 +1059,8 @@ mod tests {
 
         // A new process knows a job it didn't start by its pid and its start time.
         let own = std::process::id();
-        let started = inspect_process(own).unwrap().unwrap().start_token;
+        let info = inspect_process(own).unwrap().unwrap();
+        let started = info.start_token;
         for (id, start_time_ns, status) in [
             ("job-live", token(started), JobStatus::Running),
             ("job-older", token(started) + 1, JobStatus::Dead),
@@ -1000,6 +1071,7 @@ mod tests {
                     pid: own,
                     pgid: None,
                     start_time_ns,
+                    start_unix_us: info.start_unix_us.map(|_| start_time_ns),
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),

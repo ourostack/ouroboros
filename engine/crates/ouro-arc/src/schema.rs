@@ -309,6 +309,7 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
+         AND EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'start_unix_us') \
          AND 4 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
                   WHERE name IN ('preparation', 'session_id', 'turn_ms', 'request')) \
          AND 7 = (SELECT count(*) FROM sqlite_master \
@@ -450,6 +451,7 @@ fn migrate_locked(
         let version = SCHEMA_VERSION as usize;
         ensure_column(&tx, &mut step, version, table, "machine_id", "TEXT")?;
     }
+    ensure_column(&tx, &mut step, SCHEMA_VERSION as usize, "jobs", "start_unix_us", "INTEGER")?;
     step(OpenPhase::InboundChatIndex);
     tx.execute_batch(INBOUND_CHAT)?;
     step(OpenPhase::InboundActivityIndex);

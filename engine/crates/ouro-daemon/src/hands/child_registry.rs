@@ -61,7 +61,7 @@ fn own_process() -> Option<&'static ProcInfo> {
 /// A process's start token as records keep it: 53 bits, so any JSON reader reads it exactly;
 /// 0 when it is unknown (Windows does not report one).
 fn start_token(info: &ProcInfo) -> u64 {
-    info.start_token & ((1 << 53) - 1)
+    info.saved_token() & ((1 << 53) - 1)
 }
 
 /// This process, as the record of work it runs names it: its `boot` id, `owner_pid` and
@@ -71,6 +71,7 @@ pub(crate) fn owner() -> Value {
         "boot": boot_id(),
         "owner_pid": std::process::id(),
         "owner_start": own_process().map_or(0, start_token),
+        "owner_start_us": own_process().and_then(|p| p.start_unix_us),
     })
 }
 
@@ -85,6 +86,14 @@ pub(crate) fn owner_stopped(owner: &Value) -> bool {
 /// still checks), a pid no live process has, or a pid a later process now has. `legacy` is the
 /// answer for a record that names no owner process.
 fn owner_gone(body: &Value, legacy: bool) -> bool {
+    owner_gone_with(body, legacy, inspect_process)
+}
+
+fn owner_gone_with(
+    body: &Value,
+    legacy: bool,
+    inspect: impl Fn(u32) -> std::io::Result<Option<ProcInfo>>,
+) -> bool {
     if body["boot"].as_str() == Some(boot_id()) {
         return true;
     }
@@ -101,14 +110,16 @@ fn owner_gone(body: &Value, legacy: bool) -> bool {
         // This process has the pid now, so the one that ran the child has stopped.
         return true;
     }
-    match inspect_process(pid) {
+    match inspect(pid) {
         Err(_) => false,
         Ok(None) => true,
         Ok(Some(info)) if info.zombie => true,
         Ok(Some(info)) => {
             let saved = body["owner_start"].as_u64().unwrap_or(0);
-            let live = start_token(&info);
-            saved != 0 && live != 0 && saved != live
+            // `started_at_ms` is a wall-clock observation, not start evidence: a clock jump
+            // can put a live owner's start after it. Turns' message times prove even less.
+            info.matches_start(saved, body["owner_start_us"].as_u64(), (1 << 53) - 1)
+                == Some(false)
         }
     }
 }
@@ -1151,6 +1162,10 @@ mod tests {
         if let Some((pid, start)) = owner {
             body["owner_pid"] = json!(pid);
             body["owner_start"] = json!(start);
+            #[cfg(target_os = "macos")]
+            if start != 0 {
+                body["owner_start_us"] = json!(start);
+            }
         }
         body
     }
@@ -1184,6 +1199,7 @@ mod tests {
         assert_eq!(saved["owner_pid"], std::process::id());
         let own = own_process().expect("this process can inspect itself");
         assert_eq!(saved["owner_start"], start_token(own));
+        assert_eq!(saved["owner_start_us"], json!(own.start_unix_us));
         assert!(saved["owner_start"].as_u64().unwrap() < 1 << 53);
     }
 
@@ -1230,7 +1246,8 @@ mod tests {
         let store = store(dir.path());
         let registry = ChildRegistry::for_store(&store);
         let other = Other::start();
-        let live = start_token(&inspect_process(other.pid()).unwrap().unwrap());
+        let process = inspect_process(other.pid()).unwrap().unwrap();
+        let live = process.start_unix_us.unwrap_or_else(|| start_token(&process));
         // The pid is alive, but it started at another time: a later process has it.
         let earlier = if live == 1 { 2 } else { 1 };
         put(
@@ -1290,5 +1307,40 @@ mod tests {
         assert!(!owner_gone(&legacy, false));
         // This process's own children: gone once not held, which the caller checks.
         assert!(owner_gone(&running("sub-z", boot_id(), None), false));
+    }
+
+    #[test]
+    fn process_identity_native_child_and_turn_owners_survive_restart() {
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(1_798_500_000_000_000),
+            zombie: false,
+        };
+        let mut body = running("sub-native", "another-boot", Some((2_000_000_000, 42)));
+        body["owner_start_us"] = json!(process.start_unix_us);
+        assert!(!owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
+        body["owner_start_us"] = json!(1);
+        assert!(owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
+        assert!(!owner_gone_with(&body, true, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(owner_gone_with(&body, true, |_| Ok(None)));
+        assert!(owner_gone_with(&body, true, |_| Ok(Some(ProcInfo { zombie: true, ..process.clone() }))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_identity_legacy_wall_clocks_cannot_prove_owner_reuse() {
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(1_798_500_000_000_000),
+            zombie: false,
+        };
+        for time in [0, 1_798_499_999_999, 1_798_500_000_000, 1_798_600_000_000] {
+            let mut body = running("sub-legacy", "another-boot", Some((2_000_000_000, 43)));
+            body.as_object_mut().unwrap().remove("owner_start_us");
+            body["started_at_ms"] = json!(time);
+            body["received_at_ms"] = json!(time);
+            assert!(!owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
+            assert!(!owner_gone_with(&body, false, |_| Ok(Some(process.clone()))));
+        }
     }
 }
