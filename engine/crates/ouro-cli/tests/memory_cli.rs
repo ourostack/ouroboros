@@ -614,7 +614,7 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
         lines[2],
         format!(
             "  [obligation:obl-coffee status=pending] Send Jordan the coffee order summary, due {}, to jordan",
-            coffee["due"].as_str().unwrap()
+            coffee["due_day"].as_str().unwrap()
         )
     );
 
@@ -757,9 +757,13 @@ fn obligations_show_gives_one_promise_whole() {
         "{next}"
     );
     let text = call(&["obligations", "--show", "obl-coffee", "--bundle", b]);
+    let (_, v) = show("obl-coffee");
+    let day = v["data"]["due_day"].as_str().unwrap();
     assert_eq!(
         text.stdout,
-        "[obligation:obl-coffee status=pending]:\n  Promise: Send Jordan the coffee order summary\n  To: Jordan\n  Made: 2026-12-02T09:00:00Z\n  In conversation: cli\n  Due: 2026-12-05T17:00:00Z\n  Kept by: nothing is set to keep it\n  Latest note: sign in with [REDACTED:github]\n"
+        format!(
+            "[obligation:obl-coffee status=pending]:\n  Promise: Send Jordan the coffee order summary\n  To: Jordan\n  Made: 2026-12-02T09:00:00Z\n  In conversation: cli\n  Due: {day} (2026-12-05T17:00:00Z)\n  Kept by: nothing is set to keep it\n  Latest note: sign in with [REDACTED:github]\n"
+        )
     );
     for id in [
         "obl-coffee",
@@ -2182,4 +2186,45 @@ fn peer_board_leaves_job_recovery_to_live_startup() {
         .with_machine("here");
     let job = live.arc_store().unwrap().get_job(id).unwrap().unwrap();
     assert_eq!((job.status, job.exit_code), (JobStatus::Exited, Some(7)));
+}
+
+/// 01:00 in UTC on 6 December is still the evening of the 5th for an owner in Los Angeles.
+#[test]
+fn a_promise_is_due_on_the_owners_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/robin.json",
+        &json!({"id": "robin", "name": "Robin", "kind": "human", "trustLevel": "family"})
+            .to_string(),
+    );
+    write(
+        &root,
+        "friends/_rhythms/robin.json",
+        &json!({"timeZone": "America/Los_Angeles"}).to_string(),
+    );
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for (id, due) in [
+        ("obl-moment", "2026-12-06T01:00:00Z"),
+        ("obl-day", "2026-12-05"),
+    ] {
+        let body = json!({"content": "Send the plan", "status": "pending", "dueAt": due});
+        store.put_record("obligations", id, &body).unwrap();
+    }
+    drop(store);
+    let b = root.to_str().unwrap();
+    let list = call(&["obligations", "--bundle", b]).stdout;
+    assert_eq!(
+        list.matches("Send the plan, due 2026-12-05").count(),
+        2,
+        "{list}"
+    );
+    for (id, line) in [
+        ("obl-moment", "  Due: 2026-12-05 (2026-12-06T01:00:00Z)\n"),
+        ("obl-day", "  Due: 2026-12-05\n"),
+    ] {
+        let shown = call(&["obligations", "--show", id, "--bundle", b]).stdout;
+        assert!(shown.contains(line), "{shown}");
+    }
 }

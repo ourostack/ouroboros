@@ -14,7 +14,7 @@ use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{
-    ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept, waits::Answers,
+    ASKED, DUE_SOON_MS, PROMISE_KINDS, deadline, rows::Cards, title, unkept, waits::Answers,
 };
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
@@ -22,8 +22,7 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, lifecycle_open, record_due_ms,
-    record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, lifecycle_open,
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
@@ -41,11 +40,6 @@ const RUNNING_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// How many sessions a refusal lists.
 const CLOSEST: usize = 5;
-
-/// The day a promise due at `at` was promised for, in the zone its deadline was given in.
-fn due_day(body: &Value, at: u64) -> String {
-    local_time::day_in(body["dueZone"].as_str(), at)
-}
 
 /// One session's view of the agent's other sessions.
 pub(crate) struct View<'a> {
@@ -308,7 +302,8 @@ impl View<'_> {
                             Some(why) => Err(why),
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
-                        due: record_due_ms(&r.body).map(|at| due_day(&r.body, at)),
+                        due: deadline(&r.body, &local_time::owner_calendar(self.bundle_root))
+                            .map(|due| due.day),
                         id: r.id.clone(),
                     };
                     (at, asked)
@@ -658,25 +653,28 @@ impl View<'_> {
     /// quiet. It shows where only Family reads, and to the friend it was made to.
     fn promises(&self, now_ms: u64) -> Vec<Due> {
         let mut due: Vec<(Option<u64>, Due)> = Vec::new();
+        let calendar = local_time::owner_calendar(self.bundle_root);
         for kind in PROMISE_KINDS {
             for r in self.arc.list(kind).unwrap_or_default() {
                 if lifecycle_open(kind, &r.body) != Some(true) || r.body["status"] == ASKED {
                     continue;
                 }
-                let at = due_ms(record_due_ms(&r.body), record_time_ms(&r.body));
+                let deadline = deadline(&r.body, &calendar);
+                let at = deadline.as_ref().map(|due| due.at_ms);
                 let soon = at.is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS));
                 let unkept = unkept(self.arc, self.bundle_root, &r.body);
                 let theirs = kind == KIND_OBLIGATIONS
                     && self.friend_id.is_some()
                     && self.friend_id == r.body["origin"]["friendId"].as_str();
                 if (self.whole || theirs) && (soon || unkept.is_some()) {
-                    let day = at.map(|at| due_day(&r.body, at));
+                    let overdue = deadline.as_ref().is_some_and(|due| due.overdue(now_ms));
+                    let day = deadline.map(|due| due.day);
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
                         title: ouro_core::redact::hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
                         day,
-                        overdue: at.is_some_and(|at| at < now_ms),
+                        overdue,
                         unkept,
                     };
                     due.push((at, promise));

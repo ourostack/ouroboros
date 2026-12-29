@@ -669,6 +669,11 @@ fn a_sent_message_says_what_is_known_since() {
 fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/_rhythms/friend-owner.json",
+        r#"{"timeZone":"Etc/UTC"}"#,
+    );
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()
@@ -735,6 +740,11 @@ fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
 fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/_rhythms/friend-owner.json",
+        r#"{"timeZone":"Etc/UTC"}"#,
+    );
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()
@@ -798,6 +808,11 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
 fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_ended() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/_rhythms/friend-owner.json",
+        r#"{"timeZone":"Etc/UTC"}"#,
+    );
     std::fs::create_dir_all(root.join("arc/intentions")).unwrap();
     for (id, status) in [("int-article", "lapsed"), ("int-left-open", "open")] {
         let body = json!({"id": id, "status": status, "latestNote": "lapsed: nobody looked", "salience": "medium", "source": "tool",
