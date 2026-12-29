@@ -28,7 +28,9 @@ describe("built daemon provider status after startup", () => {
     const turn = async (terminal: "turn.completed" | "turn.failed" = "turn.completed") => {
       events.length = 0
       await client!.request("turn.start", { ...who, turnId: `provider-proof-${++turns}`, channel: "cli", message: "Say hello." })
-      await vi.waitFor(() => expect(events.some((event) => event.event === terminal)).toBe(true), { timeout: 30_000 })
+      const terminalEvent = () => events.find((event) => event.event === "turn.completed" || event.event === "turn.failed")
+      await vi.waitFor(() => expect(terminalEvent()).toBeDefined(), { timeout: 30_000 })
+      expect(terminalEvent()?.event).toBe(terminal)
     }
     const status = async (label: string) => {
       const text = await harness!.runCli(["status", "--agent", who.agent])
@@ -50,7 +52,7 @@ describe("built daemon provider status after startup", () => {
     const failed = await status("primary failed after healthy startup")
     expect(failed.providers.find((row) => row.lane === "outward")).toMatchObject({
       readiness: "failed",
-      detail: backup ? expect.stringContaining("answering on the backup openai-compatible / synthetic-backup") : expect.stringContaining("401"),
+      detail: backup ? expect.stringContaining("answering on the backup anthropic / synthetic-backup") : expect.stringContaining("401"),
     })
     expect(failed.providers.find((row) => row.lane === "outward")?.detail).toContain("401")
     expect(failed.providers.find((row) => row.lane === "inner")?.readiness).toBe("ready")
