@@ -556,6 +556,49 @@ impl A2AHandler {
     }
 }
 
+/// Whether `at`, where this machine's resolver sends `host`, is only the public address Tailscale
+/// Funnel gives a tailnet name, on a `port` Funnel can't carry. Turning Funnel on for another
+/// service publishes the machine's name, so a machine without MagicDNS goes from not resolving
+/// its own name to an address that never answers here, while peers on the tailnet reach it.
+fn behind_funnel(host: &str, port: u16, at: &[std::net::IpAddr]) -> bool {
+    // The ports Funnel can listen on: https://tailscale.com/kb/1223/funnel, read 2026-12-29.
+    const FUNNEL_PORTS: [u16; 3] = [443, 8443, 10000];
+    // Tailscale's own ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+    let tailnet = |ip: &std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64,
+        std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    };
+    host.ends_with(".ts.net")
+        && !FUNNEL_PORTS.contains(&port)
+        && !at.is_empty()
+        && !at.iter().any(tailnet)
+}
+
+#[cfg(test)]
+mod funnel_tests {
+    use super::behind_funnel;
+
+    #[test]
+    fn only_a_tailnet_name_at_a_public_address_and_a_port_funnel_cant_carry_is_unchecked() {
+        let at = |ips: &[&str]| ips.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<_>>();
+        let public = at(&["203.0.113.7", "2001:db8::7"]);
+        let host = "studio.tail-net.ts.net";
+        assert!(behind_funnel(host, 18921, &public));
+        for port in [443, 8443, 10000] {
+            assert!(
+                !behind_funnel(host, port, &public),
+                "Funnel can carry {port}"
+            );
+        }
+        for tailnet in ["100.74.1.2", "100.127.255.254", "fd7a:115c:a1e0::1"] {
+            assert!(!behind_funnel(host, 18921, &at(&["203.0.113.7", tailnet])));
+        }
+        assert!(behind_funnel(host, 18921, &at(&["100.128.0.1"])));
+        assert!(!behind_funnel("agent.example.test", 18921, &public));
+        assert!(!behind_funnel(host, 18921, &[]));
+    }
+}
+
 impl SenseHandler for A2AHandler {
     /// Fetches this sense's own agent card from its public address, the way a peer does, and
     /// checks it names this sense's `did`. Without a working address, checks the relay instead.
@@ -588,9 +631,15 @@ impl SenseHandler for A2AHandler {
         // networking has no MagicDNS) can't stand in for a peer; say so instead of failing.
         let host = url.host_str().unwrap_or_default();
         let port = url.port_or_known_default().unwrap_or(443);
-        if std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).is_err() {
+        let Ok(at) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) else {
             return Ok(format!(
                 "peers' view unchecked: this machine can't resolve {host}, so it can't fetch its own card the way a peer does"
+            ));
+        };
+        let at: Vec<std::net::IpAddr> = at.map(|a| a.ip()).collect();
+        if behind_funnel(host, port, &at) {
+            return Ok(format!(
+                "peers' view unchecked: this machine sees only the public Tailscale Funnel address of {host}, and Funnel doesn't carry port {port}, so it can't fetch its own card the way a peer on the tailnet does"
             ));
         }
         let did = match crate::server::discover_peer_card(&self.agent, &url) {
