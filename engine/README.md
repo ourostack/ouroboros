@@ -513,6 +513,8 @@ Both native desktop companions share one action declaration ([`actions/ouro-v2.a
 
 ## Verification & Release Packaging
 
+When `rustsec advisories` fails, the pull request added a crate with a known vulnerability to `Cargo.lock`: take a fixed version. It names an advisory for a crate `main` already has and passes, because ourostack/.github's hourly cargo advisories job opens the pull request that fixes it. An advisory that needs a change beyond `Cargo.lock` waits in [`.cargo/audit.toml`](.cargo/audit.toml), with the reason. [`tools/audit_lock.py`](tools/audit_lock.py) is the check.
+
 On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). **Off-host runs send your code to `origin` by default.** In this public repository, anyone can still read the commit after the launcher deletes its temporary ref. It includes your uncommitted changes to tracked files and new files under `engine/`.
 
 For work that shouldn't be public, use `cargo --private test` or `cargo --remote-only --private on-macos check`. Put `--private` before the runner and Cargo command. It sends the same snapshot and runs the workflow in `ourostack/ouroboros-private-builds` without changing `origin`. You need access to that repository through `gh` and Git over HTTPS. If the launcher can't verify the private destination, it stops without uploading. `--private` chooses where an off-host run goes; add `--remote-only` to rule out a local build.
