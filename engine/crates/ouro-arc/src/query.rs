@@ -579,17 +579,46 @@ fn shown(table: &str) -> String {
 /// The tables with rows that [`shown`] leaves out. A query gets a view of each.
 const PARTLY_SHOWN: [&str; 2] = ["arc_records", "runtime_blobs"];
 
-/// `sql` with `main.arc_records` as plain `arc_records`, and so for each of [`PARTLY_SHOWN`].
+/// `sql` with `main.arc_records` as plain `arc_records`, and so for each of [`PARTLY_SHOWN`],
+/// however its names are quoted, spaced or commented.
 fn unqualified(sql: &str) -> String {
-    const MAIN: &str = "main.";
-    let mut sql = sql.to_string();
-    for table in PARTLY_SHOWN {
-        let qualified = format!("{MAIN}{table}");
-        while let Some(at) = sql.to_ascii_lowercase().find(&qualified) {
-            sql.replace_range(at..at + MAIN.len(), "");
+    let mut plain = String::with_capacity(sql.len());
+    let mut copied = 0;
+    let mut before: [(usize, String); 2] = Default::default();
+    let mut at = 0;
+    while let Some(first) = sql[at..].chars().next() {
+        let rest = &sql[at..];
+        let until = |end: &str, from: usize| {
+            let found = rest[from..].find(end);
+            found.map_or(rest.len(), |found| from + found + end.len())
+        };
+        let start = at;
+        at += match first {
+            _ if rest.starts_with("--") => until("\n", 2),
+            _ if rest.starts_with("/*") => until("*/", 2),
+            '\'' | '"' | '`' => until(first.encode_utf8(&mut [0; 4]), 1),
+            '[' => until("]", 1),
+            _ if in_name(first) => rest.find(|c| !in_name(c)).unwrap_or(rest.len()),
+            _ => first.len_utf8(),
+        };
+        if first.is_whitespace() || rest.starts_with("--") || rest.starts_with("/*") {
+            continue;
         }
+        let word = sql[start..at].trim_matches(|c| "'\"`[]".contains(c));
+        let word = word.to_ascii_lowercase();
+        let [(main, schema), (_, dot)] = &before;
+        if schema == "main" && dot == "." && PARTLY_SHOWN.contains(&&*word) {
+            plain.push_str(&sql[copied..*main]);
+            copied = start;
+        }
+        before.rotate_left(1);
+        before[1] = (start, word);
     }
-    sql
+    plain + &sql[copied..]
+}
+
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii()
 }
 
 /// For one query: each table, as the query writes it, with the names it was given and their SQL.

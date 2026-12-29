@@ -266,8 +266,11 @@ impl ArcStore {
             ])?;
             let mut sources = BTreeMap::new();
             while let Some(row) = rows.next()? {
-                let source = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                sources.insert(row.get(0)?, source);
+                // One that can't be read is unknown to the other copies too, and holds nothing up.
+                let body = row.get_ref(1)?.as_bytes().unwrap_or_default();
+                if let Ok(source) = serde_json::from_slice(body) {
+                    sources.insert(row.get(0)?, source);
+                }
             }
             Ok(sources)
         })

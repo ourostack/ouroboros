@@ -23,6 +23,10 @@ use ouro_core::{OsRng, random_hex};
 
 /// Where a wake about the session `about` comes from.
 pub(crate) fn wake_source(store: &ArcStore, about: &str, now_ms: u64) -> Source {
+    // Which chat of which machine that is can't be told here, and no chat here has that name.
+    if about.ends_with(copies::calls::ABROAD) {
+        return Source::default();
+    }
     // A helper or a side turn is part of the chat it was started from.
     let chat = about.split("/sub-").next().unwrap_or_default();
     let chat = chat

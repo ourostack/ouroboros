@@ -666,8 +666,26 @@ fn a_background_job_keeps_its_place_on_this_machine_only() {
     for table in ["runtime_blobs", "main.runtime_blobs"] {
         assert!(ask(&format!("SELECT key, body FROM {table} {keys}")).is_empty());
     }
+    for table in [
+        r#""MAIN"."runtime_blobs""#,
+        "main . Runtime_Blobs",
+        "[main].[runtime_blobs]",
+        "`main`.'runtime_blobs'",
+        "'é' AS n, * FROM main/* it's */.-- \"\n runtime_blobs",
+    ] {
+        let from = match table.contains(" FROM ") {
+            true => format!("SELECT {table}"),
+            false => format!("SELECT * FROM {table}"),
+        };
+        assert!(ask(&format!("{from} {keys}")).is_empty(), "{table}");
+        let named = format!("WITH found AS ({from} {keys}) SELECT * FROM found");
+        assert!(ask(&named).is_empty(), "{table}");
+    }
+    let quoted = "SELECT 'main.runtime_blobs' AS said FROM runtime_blobs LIMIT 1";
+    assert!(ask(quoted).is_empty());
     s.set_machine("mini").unwrap();
     assert_eq!(ask("SELECT rowid, key FROM runtime_blobs").len(), 1);
+    assert_eq!(ask(quoted), [json!({"said": "main.runtime_blobs"})]);
     ouro_arc::export_snapshots(&s, b.path()).unwrap();
     let mut folders = vec![b.path().join("arc")];
     while let Some(folder) = folders.pop() {
