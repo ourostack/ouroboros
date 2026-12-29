@@ -7,6 +7,7 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
+use crate::ax::TOOL_NAME;
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
@@ -2846,7 +2847,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if let Some(first) = open.next() {
         let mut line = Line::red("privacy", first);
         if let (Some(fix), more @ 1..) = (&mut line.fix, open.count()) {
-            fix.push_str(&format!(" {more} more open: `--json` names each."));
+            fix.push_str(&format!(
+                " {more} more open: `{TOOL_NAME} doctor --json` names each."
+            ));
         }
         out.push(line);
     }

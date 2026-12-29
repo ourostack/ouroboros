@@ -114,8 +114,10 @@ fn all_reports_the_same_local_state_privacy_finding_as_plain_doctor() {
         .to_string(),
     );
     write(&root.join("psyche/SOUL.md"), "I answer.");
-    std::fs::create_dir_all(root.join("state")).unwrap();
-    std::fs::set_permissions(root.join("state"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for dir in ["state/sessions", "state"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     write(
         &h.join(".ouro-cli/fleet.json"),
         r#"{"agents": [{"agent": "here"}]}"#,
@@ -142,6 +144,30 @@ fn all_reports_the_same_local_state_privacy_finding_as_plain_doctor() {
         .expect("fleet doctor reports open state/");
     assert_eq!(fleet_line["ok"], plain_line["ok"]);
     assert_eq!(fleet_line["says"], plain_line["says"]);
+
+    // The line names the first open folder; the command it gives names the rest.
+    let fix = fleet_line["fix"].as_str().unwrap();
+    let command = fix
+        .split('`')
+        .find(|part| part.ends_with("--json"))
+        .expect("the fix gives a command that names each open folder");
+    let args: Vec<&str> = command
+        .strip_prefix("ouro-v2 doctor ")
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let (_, each) = doctor(h, &args);
+    let each: Value = serde_json::from_str(each.trim()).unwrap();
+    for dir in ["state has mode", "state/sessions has mode"] {
+        assert!(
+            each["data"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["message"].as_str().unwrap().starts_with(dir)),
+            "`{command}` leaves out {dir}: {each}"
+        );
+    }
 
     std::fs::set_permissions(root.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let (_, private) = doctor(h, &["--all", "--json"]);

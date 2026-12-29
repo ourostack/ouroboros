@@ -148,15 +148,15 @@ struct Skipped {
 
 /// What one look at the bundle found.
 #[derive(Default)]
-struct Scan {
+pub(crate) struct Scan {
     /// Findings the bundle loader does not report itself, for doctor's `diagnostics`.
-    diagnostics: Vec<Diagnostic>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
     repairs: Vec<Repair>,
     skipped: Vec<Skipped>,
 }
 
 impl Scan {
-    fn of(root: &Path) -> Self {
+    pub(crate) fn of(root: &Path) -> Self {
         let mut scan = Self::default();
         for rel in PRIVATE_DIRS {
             scan.private_dir(root, rel);
