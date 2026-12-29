@@ -1232,8 +1232,8 @@ fn start_scripted_bb(
             let next = replies.next().unwrap_or_else(|| {
                 ScriptedReply::Status(500, json!({"message": "unexpected text send"}).to_string())
             });
-            if matches!(&next, ScriptedReply::Status(500, said) if *said == messages_error().to_string())
-            {
+            let refusal = messages_error().to_string();
+            if matches!(&next, ScriptedReply::Status(500, said) if *said == refusal) {
                 let mut row = failed_row(&serde_json::from_str(&body).unwrap());
                 row["guid"] = json!(format!("failed-{}", failed.len() + 1));
                 failed.push(row);
