@@ -5999,10 +5999,10 @@ fn take_unread_news(history: &mut [Message]) -> Vec<ContentBlock> {
     let Some(last) = history.last_mut().filter(|m| m.role == Role::User) else {
         return Vec::new();
     };
-    let prompts = [NOT_SENT, GO_ON, CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT];
     let ours = |b: &ContentBlock| match b {
         ContentBlock::Text { text, .. } => {
-            crate::waiting::is_line(text) || prompts.iter().any(|p| text.starts_with(p))
+            let mut prompts = SAME_STEP.iter().chain([&NOT_SENT]);
+            crate::waiting::is_line(text) || prompts.any(|p| text.starts_with(p))
         }
         _ => true,
     };
@@ -6684,11 +6684,12 @@ fn with_held(held: Option<String>, added: String) -> String {
 /// The tool an agent chooses its effort with. The host provides it.
 pub const SET_EFFORT: &str = "set_effort";
 
-/// Whether `message` holds a prompt that has the step before it go on or run again.
+/// The prompts that have the step before them go on or run again.
+const SAME_STEP: [&str; 4] = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON];
+
+/// Whether `message` holds one of [`SAME_STEP`].
 fn same_step(message: &Message) -> bool {
-    [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON]
-        .iter()
-        .any(|prompt| has_text(message, prompt))
+    SAME_STEP.iter().any(|prompt| has_text(message, prompt))
 }
 
 const EFFORT_IS: &str = "Effort is ";
