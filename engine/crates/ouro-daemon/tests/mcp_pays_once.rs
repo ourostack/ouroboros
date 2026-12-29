@@ -758,9 +758,74 @@ fn an_order_of_a_failed_turn_is_shown_until_a_turn_on_its_message_completes() {
     // That one completes the message it was for without another, so nobody is held up by it now.
     completes(&shop, again);
     let last = on(Answering::afresh("m1", "f6".into()));
-    let shown = orders_in(&shop, &last, chat, "k6", "desk");
-    says(&shown, true, &["order #2"]);
-    assert!(!shown.content.contains("order #1"), "{}", shown.content);
+    let made = orders_in(&shop, &last, chat, "k6", "desk");
+    assert_eq!(made.content, "ordered #4");
+    // The third message was never completed, so a turn on that one is still shown its order.
+    let third = on(Answering::afresh("m3", "f7".into()));
+    let shown = orders_in(&shop, &third, chat, "k7", "lamp");
+    says(&shown, true, &[lost, "order #2"]);
+}
+
+/// Whoever completes after being shown an order passes it on, however the turn that placed it
+/// ended, so it doesn't hold up every later turn.
+#[test]
+fn an_order_is_shown_only_until_a_turn_of_its_chat_that_saw_it_completes() {
+    let chat = "cli:shop";
+    let afresh = |nth: &str| on(Answering::afresh(nth, format!("fresh {nth}")));
+    let passes = |dir: &Path, shop: &McpClientTools, how: &str| {
+        let next = afresh("m2");
+        let shown = orders_in(shop, &next, chat, "k2", "desk");
+        says(&shown, true, &["order #1"]);
+        completes(shop, next);
+        for (shop, id) in [(shop, "m3"), (&agent(dir, "", "looks"), "m4")] {
+            let later = afresh(id);
+            let made = orders_in(shop, &later, chat, id, "lamp");
+            assert!(!made.is_error, "{how}: {}", made.content);
+            completes(shop, later);
+        }
+    };
+
+    // Its turn failed.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    orders_in(&shop, &on(Answering::new("m1")), chat, "k1", "lamp");
+    // As the build before wrote it down.
+    let book = dir.path().join("state/mcp/unanswered");
+    for file in std::fs::read_dir(book).unwrap().flatten() {
+        if file.path().extension().is_some_and(|e| e == "json") {
+            let text = std::fs::read_to_string(file.path()).unwrap();
+            let mut call: Value = serde_json::from_str(&text).unwrap();
+            let fields = call.as_object_mut().unwrap();
+            for new in ["with", "heard_for", "seen", "over", "passed_on"] {
+                assert!(fields.remove(new).is_some(), "{new}");
+            }
+            std::fs::write(file.path(), call.to_string()).unwrap();
+        }
+    }
+    let shop = agent(dir.path(), "", "looks");
+    passes(dir.path(), &shop, "failed");
+
+    // Its sub-agent never reported, and the turn went on after an approval.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = on(Answering::new("m1"));
+    orders_in(&shop, &first, "cli:shop/sub-1", "k1", "lamp");
+    first.message().unwrap().lost("cli:shop/sub-1");
+    let after = goes_on(&shop, first);
+    completes(&shop, after);
+    passes(dir.path(), &shop, "paused");
+
+    // Its sub-agent reported after the turn completed, and then the agent restarted.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = on(Answering::new("m1"));
+    let message = first.message().unwrap();
+    message.starts("cli:shop/sub-1");
+    orders_in(&shop, &first, "cli:shop/sub-1", "k1", "lamp");
+    completes(&shop, first);
+    message.reported("cli:shop/sub-1");
+    let shop = agent(dir.path(), "", "looks");
+    passes(dir.path(), &shop, "outlived");
 }
 
 #[test]
