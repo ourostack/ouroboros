@@ -9,5 +9,6 @@ pub mod memory_tools;
 pub mod messages;
 pub mod outbound_record;
 pub(crate) mod self_facts;
+pub(crate) mod set_effort;
 mod shared_login;
 pub mod tools;

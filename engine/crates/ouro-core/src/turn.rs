@@ -5962,6 +5962,9 @@ fn drive(
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
+        if let Some(chosen) = crate::effort::chosen_effort(history, dctx.turn_start) {
+            request.effort = Some(chosen);
+        }
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.
         let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));

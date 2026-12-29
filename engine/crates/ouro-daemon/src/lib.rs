@@ -7523,6 +7523,19 @@ impl Daemon {
         let base = self.live_tools(shared);
         let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let bundle = self.bundle();
+        let lane = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .find(|lane| lane.as_str() == cfg_preview.lane)
+            .map(|lane| bundle.agent.lane(lane));
+        let base: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(hands::set_effort::EffortTool::new(
+                lane.and_then(|lane| lane.provider.as_deref()),
+                &cfg_preview.model,
+                cfg_preview.effort,
+            )),
+            base,
+        ]));
         let Some(model) = child_model else {
             return base;
         };

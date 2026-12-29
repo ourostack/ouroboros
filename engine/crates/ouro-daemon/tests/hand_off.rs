@@ -703,6 +703,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "fetch_url",
                 "job_status",
                 "job_kill",
+                "set_effort",
             ] {
                 assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
             }
