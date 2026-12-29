@@ -2157,33 +2157,6 @@ fn left_out_tokens(dropped: &[Message], own: usize, question: Option<usize>) -> 
         .sum()
 }
 
-#[cfg(test)]
-mod long_turn_tests {
-    use super::*;
-
-    #[test]
-    fn a_turns_last_step_is_its_own_whatever_came_after_it() {
-        let step = || Message::assistant_text("Booked.");
-        let opens = |key| resume::mark(Message::user_text("Book a table"), key);
-        let sent = step().with_proactive_outbound();
-        let first = [opens("k"), step(), step()];
-        assert_eq!(last_own_step(&first, "k"), Some(2));
-        let after_a_send = [&first[..], &[sent]].concat();
-        assert_eq!(last_own_step(&after_a_send, "k"), Some(2));
-        let after_a_turn = [&first[..], &[opens("x"), step()]].concat();
-        assert_eq!(last_own_step(&after_a_turn, "k"), Some(2));
-        assert_eq!(last_own_step(&after_a_turn, "new"), None);
-    }
-
-    #[test]
-    fn a_question_that_only_moved_is_not_left_out() {
-        let dropped = ["Older.", "Question?", "Step."].map(Message::user_text);
-        assert_eq!(left_out_tokens(&dropped[..2], 1, Some(1)), 0);
-        assert!(left_out_tokens(&dropped, 1, Some(1)) > 0);
-        assert_eq!(left_out_tokens(&dropped[..1], 1, None), 0);
-    }
-}
-
 impl<'a> TrimmingExecutor<'a> {
     fn new(
         inner: &'a dyn ModelExecutor,
@@ -10200,5 +10173,32 @@ mod shared_orientation_tests {
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod long_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turns_last_step_is_its_own_whatever_came_after_it() {
+        let step = || Message::assistant_text("Booked.");
+        let opens = |key| resume::mark(Message::user_text("Book a table"), key);
+        let sent = step().with_proactive_outbound();
+        let first = [opens("k"), step(), step()];
+        assert_eq!(last_own_step(&first, "k"), Some(2));
+        let after_a_send = [&first[..], &[sent]].concat();
+        assert_eq!(last_own_step(&after_a_send, "k"), Some(2));
+        let after_a_turn = [&first[..], &[opens("x"), step()]].concat();
+        assert_eq!(last_own_step(&after_a_turn, "k"), Some(2));
+        assert_eq!(last_own_step(&after_a_turn, "new"), None);
+    }
+
+    #[test]
+    fn a_question_that_only_moved_is_not_left_out() {
+        let dropped = ["Older.", "Question?", "Step."].map(Message::user_text);
+        assert_eq!(left_out_tokens(&dropped[..2], 1, Some(1)), 0);
+        assert!(left_out_tokens(&dropped, 1, Some(1)) > 0);
+        assert_eq!(left_out_tokens(&dropped[..1], 1, None), 0);
     }
 }
