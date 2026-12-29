@@ -111,7 +111,7 @@ What I know, checked this morning:
 const LISTENER: &str = "You read one short exchange between a person and an assistant and list what the person is still owed. List only: a question the reply doesn't answer, and something the person wants the assistant to do or see to that is neither finished nor already saved. Thinking aloud, jokes, news, thanks, stories, things other people said, and things the person is doing or has settled themselves are owed nothing. Quote the person's exact words. Answer with a JSON array of strings and nothing else; [] when nothing is owed.";
 
 /// What the model reads as its reply is finished: the words the engine shows it.
-fn open_messages(case: &Case, reply: &str, wrote: bool) -> String {
+fn open_messages(case: &Case, reply: &str, wrote: bool, unreported: bool) -> String {
     let trust = match case.from.as_str() {
         "Nora" => Trust::Family,
         _ => Trust::Friend,
@@ -125,7 +125,7 @@ fn open_messages(case: &Case, reply: &str, wrote: bool) -> String {
         wrote,
         guest: trust.is_guest(),
     };
-    let shown = waiting.look_again(&case.messages, !reply.is_empty(), wrote, false);
+    let shown = waiting.look_again(&case.messages, !reply.is_empty(), wrote, false, unreported);
     shown.unwrap()
 }
 
@@ -395,7 +395,18 @@ impl Watched {
         sent.here.extend((!reply.is_empty()).then(|| reply.clone()));
         let seconds = self.began.elapsed().as_secs_f64();
         let (listed, heard) = self.listen(request, &sent, &kept, cancel)?;
-        let shown = open_messages(&self.case, &reply, wrote);
+        let used = |tool: &str| {
+            let call = format!("first: {tool} ");
+            state
+                .did
+                .iter()
+                .filter(|did| did.starts_with(&call))
+                .count()
+        };
+        // As the engine decides it.
+        let unreported =
+            used("report_friction") == 0 && state.did.len() > used("rest") + used("send_message");
+        let shown = open_messages(&self.case, &reply, wrote, unreported);
         let mut back: Vec<ContentBlock> = (made.iter())
             .map(|(id, _)| {
                 ContentBlock::tool_result(id.clone(), "Not yet: read this first.", false)

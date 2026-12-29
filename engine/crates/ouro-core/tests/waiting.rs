@@ -50,6 +50,8 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("track_promise", "save", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("rest", "end the turn", json!({})),
+            ToolDescriptor::new("report_friction", "report", json!({}))
+                .with_effect(Effect::Write, false),
             ToolDescriptor::new("pay", "pay", json!({})).with_effect(Effect::Consequential, true),
         ]
     }
@@ -883,16 +885,61 @@ fn a_guest_is_told_the_way_to_keep_an_ask_that_a_guest_has() {
         guest: true,
         ..ari(false)
     };
-    let look = kit.look_again(&theirs, true, false, false).unwrap();
+    let look = kit.look_again(&theirs, true, false, false, false).unwrap();
     assert!(
         look.contains("schedule_task") && !look.contains("track_promise"),
         "{look}"
     );
-    let nora = ari(false).look_again(&theirs, true, false, false).unwrap();
+    let nora = ari(false)
+        .look_again(&theirs, true, false, false, false)
+        .unwrap();
     assert!(
         nora.contains("track_promise") && !nora.contains("schedule_task"),
         "{nora}"
     );
+}
+
+/// The second look the turn was shown, whether or not it is kept.
+fn looked_at(history: &[Message]) -> String {
+    let look = |m: &Message| m.text().contains(LOOK_AGAIN).then(|| m.text());
+    history.iter().find_map(look).expect("a second look")
+}
+
+#[test]
+fn a_tool_that_let_the_turn_down_is_offered_as_a_report() {
+    let report = || ("r", "report_friction", json!({"component": "shell"}));
+    let steps = vec![
+        Ok(calls("", &[shell("s")])),
+        Ok(says("I couldn't see that.")),
+        Ok(calls("I've reported it.", &[report()])),
+        Ok(calls("", &[rest("done")])),
+    ];
+    let (text, history, ran, _) = Look::new(steps).run();
+    assert!(looked_at(&history).contains("report_friction"));
+    assert_eq!(ran, ["s", "r", "done"]);
+    assert_eq!(text, "I couldn't see that.\n\nI've reported it.");
+}
+
+#[test]
+fn a_report_is_not_offered_when_no_tool_was_used_or_one_was_made() {
+    let kept = || Ok(calls("", &[word("more", false)]));
+    let end = || Ok(calls("", &[rest("done")]));
+    let quiet = vec![Ok(says("At 10.")), kept(), end()];
+    let only_wrote = vec![Ok(calls("", &[word("w", false), rest("r")])), kept(), end()];
+    let reported = vec![
+        Ok(calls(
+            "",
+            &[shell("s"), ("r", "report_friction", json!({}))],
+        )),
+        Ok(says("I've reported it.")),
+        kept(),
+        end(),
+    ];
+    for steps in [quiet, only_wrote, reported] {
+        let (_, history, ..) = Look::new(steps).run();
+        let look = looked_at(&history);
+        assert!(!look.contains("report_friction"), "{look}");
+    }
 }
 
 /// Two turns of a chat were cut off, and the other was picked up and answered first.

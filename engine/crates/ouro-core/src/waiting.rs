@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
 
+/// Added to a second look in a turn that used a tool and reported nothing ([`Waiting::look_again`]).
+const GAP: &str = " If one of your own tools failed, or left out something they asked for, nobody is on that yet, even if you found a way round it: report it with report_friction, so somebody can fix it.";
+
 /// How [`Waiting::look_again`] starts.
 pub const LOOK_AGAIN: &str = "[Before this turn ends, read once more what ";
 
@@ -128,13 +131,15 @@ impl Waiting {
 
     /// What the model reads as the turn would end: `theirs`, what they wrote. `replied` is whether
     /// its own text is their reply, `wrote` whether `send_message` was, and `streamed` whether they
-    /// saw text it wrote on the way.
+    /// saw text it wrote on the way. `unreported` is whether it used a tool and could still report
+    /// what the tool couldn't do.
     pub fn look_again(
         &self,
         theirs: &[String],
         replied: bool,
         wrote: bool,
         streamed: bool,
+        unreported: bool,
     ) -> Option<String> {
         let who = self.who.as_ref().filter(|_| !theirs.is_empty())?;
         let (went, how) = if wrote {
@@ -157,8 +162,9 @@ impl Waiting {
         } else {
             "save it with track_promise in their words"
         };
+        let gap = if unreported { GAP } else { "" };
         Some(format!(
-            "{LOOK_AGAIN}{who} wrote:\n- \"{}\"\n{went} If a question there has no answer yet, {how}. If there is something for you to do or see to that isn't finished, handed off or saved, start it with hand_off if it can be done now, or {keep}. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
+            "{LOOK_AGAIN}{who} wrote:\n- \"{}\"\n{went} If a question there has no answer yet, {how}. If there is something for you to do or see to that isn't finished, handed off or saved, start it with hand_off if it can be done now, or {keep}.{gap} Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
             theirs.join("\"\n- \"")
         ))
     }

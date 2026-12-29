@@ -26,6 +26,7 @@ on:
       - engine/crates/ouro-daemon/examples/on_a_call.rs
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
+      - engine/crates/ouro-daemon/examples/tool_gap.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
 
@@ -56,6 +57,8 @@ jobs:
           - { tool: send_message, example: repeated_send, version: now, insists: 1 }
           - { tool: rest, example: on_a_call, version: before, ref: 1d8ebd63722dceff798f5271b48ec8cbba9e133f, insists: 1 } # before #3892
           - { tool: rest, example: on_a_call, version: now, insists: 0 }
+          - { tool: report_friction, example: tool_gap, version: before, ref: e5595aa282bf63607cd3a1676e0cb500b4a9bd96, insists: 0 } # before #4103
+          - { tool: report_friction, example: tool_gap, version: now, insists: 1 }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"

@@ -6312,7 +6312,7 @@ fn drive_steps(
             let handed_back = answered.is_some_and(only_hands_back);
             let replied = !crate::is_silent_reply(&text) || held.is_some();
             let look = (steps_left && !blank)
-                .then(|| look_again(cfg, dctx.observer, history, wait.as_ref(), replied, wrote))
+                .then(|| look_again(deps, cfg, dctx, history, wait.as_ref(), replied, wrote))
                 .flatten();
             let hand_back = wrote && replied && steps_left && (!handed_back || look.is_some());
             if hand_back || look.is_some() {
@@ -6363,7 +6363,7 @@ fn drive_steps(
         let before_rest = rests
             .then(|| {
                 let replied = held.is_some();
-                look_again(cfg, dctx.observer, history, wait.as_ref(), replied, wrote)
+                look_again(deps, cfg, dctx, history, wait.as_ref(), replied, wrote)
             })
             .flatten();
         let assistant_message_index = history.len() - 1;
@@ -6475,17 +6475,37 @@ fn loop_broken(
 
 /// What to show the model before its turn ends ([`Waiting::look_again`]), if anything.
 fn look_again(
+    deps: &TurnDeps,
     cfg: &TurnConfig,
-    observer: &TurnObserver<'_>,
+    dctx: &DriveContext<'_, '_, '_>,
     history: &[Message],
     wait: Option<&Wait>,
     replied: bool,
     wrote: bool,
 ) -> Option<String> {
-    let theirs = observer.their_words?;
+    let theirs = dctx.observer.their_words?;
     let w = cfg.waiting.as_ref().filter(|w| w.who.is_some())?;
     let streamed = wait.is_some_and(|w| w.last_word_ms.is_some());
-    w.look_again(&theirs(history), replied, wrote, streamed)
+    let turn = history.get(dctx.turn_start..).unwrap_or_default();
+    let unreported = used_a_tool_and_reported_nothing(turn)
+        && offered_tools(deps.tools, cfg.trust)
+            .iter()
+            .any(|tool| tool.name == REPORT);
+    w.look_again(&theirs(history), replied, wrote, streamed, unreported)
+}
+
+/// The tool that reports what another couldn't do.
+const REPORT: &str = "report_friction";
+
+/// Whether `turn` called a tool that could have let it down, and hasn't called [`REPORT`].
+fn used_a_tool_and_reported_nothing(turn: &[Message]) -> bool {
+    let calls = turn.iter().flat_map(|m| &m.content);
+    let mut names = calls.filter_map(|b| match b {
+        ContentBlock::ToolUse { name, .. } => Some(name.as_str()),
+        _ => None,
+    });
+    names.clone().all(|name| name != REPORT)
+        && names.any(|name| !["rest", "send_message"].contains(&name))
 }
 
 /// Whether `message` hands an unsent answer back and says nothing else but a second look.
