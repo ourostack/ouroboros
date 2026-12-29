@@ -537,6 +537,7 @@ impl ScheduleTools {
                     &groups,
                     &task.id,
                     m,
+                    now_ms,
                 ));
             }
             // A handed-off job waits for an answer, not on anything that looks.

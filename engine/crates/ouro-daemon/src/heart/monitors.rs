@@ -738,12 +738,26 @@ fn whole_lines(buf: &[u8], running: bool) -> (usize, bool) {
     (whole, caught_up)
 }
 
-/// Whether the job printed a line the next scans will match. It changes nothing.
-fn match_unread(monitor: &JobMonitor, job: &JobRecord) -> bool {
+/// What the next scans will find in a job's log.
+#[derive(Default)]
+struct Unread {
+    /// A line that matches, printed more often than by earlier runs.
+    news: bool,
+    /// One that matches and is no news. Not looked for further once there is news.
+    repeats: bool,
+}
+
+/// Looks ahead in the job's log as the next scans will read it. It changes nothing.
+fn unread(monitor: &JobMonitor, job: &JobRecord) -> Unread {
+    let mut found = Unread::default();
     let log: &Path = job.log_path.as_ref();
     let Ok(pattern) = regex::Regex::new(monitor.pattern.as_deref().unwrap_or_default()) else {
-        return false;
+        return found;
     };
+    let mut to_repeat = monitor.to_repeat.clone();
+    // Lines are known by what the scan keeps of them. Only one with a value from the agent's vault,
+    // which this redactor doesn't know, can be taken for news when it is none.
+    let redactor = (!to_repeat.is_empty()).then(SecretRedactor::new);
     let mut at = monitor.offset;
     if std::fs::metadata(log).is_ok_and(|m| m.len() < at) {
         at = 0;
@@ -751,15 +765,23 @@ fn match_unread(monitor: &JobMonitor, job: &JobRecord) -> bool {
     while let Ok(buf) = read_from(log, at) {
         let (whole, caught_up) = whole_lines(&buf, job.status == JobStatus::Running);
         let text = String::from_utf8_lossy(&buf[..whole]);
-        if text.lines().any(|line| pattern.is_match(line)) {
-            return true;
+        for line in text.lines().filter(|line| pattern.is_match(line)) {
+            let hash = redactor
+                .as_ref()
+                .map(|r| line_hash(&r.redact(line.trim_end())));
+            let Some(known) = to_repeat.iter().position(|h| Some(h) == hash.as_ref()) else {
+                found.news = true;
+                return found;
+            };
+            to_repeat.remove(known);
+            found.repeats = true;
         }
         if caught_up {
             break;
         }
         at += whole as u64;
     }
-    false
+    found
 }
 
 /// Up to [`MAX_READ_BYTES`] of the file at `path` from `offset`.
@@ -1155,7 +1177,7 @@ pub(crate) fn watched(
         let mut monitor = of(arc, &t.id)?;
         let mut t = t.clone();
         after_turn(&mut t, &mut monitor, now_ms);
-        let seen = Observation::here(arc, &groups, &t.id, &monitor);
+        let seen = Observation::here(arc, &groups, &t.id, &monitor, now_ms);
         let live = live_on_board(&t, Some(&monitor), paused);
         let words = format!("{} {}", t.prompt, monitor.command);
         let mut cards: Vec<String> = words

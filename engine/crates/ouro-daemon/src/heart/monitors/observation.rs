@@ -32,7 +32,7 @@ fn known_source<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Wake
 pub(crate) struct Observation {
     state: State,
     /// A wake it fired hasn't been dealt with, or a matching line its job printed will wake the
-    /// agent. It covers its work even if its job is over.
+    /// agent before its expiry does. It covers its work even if its job is over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake_due: bool,
     /// Its job ended by itself, has no record or waits to be resumed: the next scan wakes the agent
@@ -57,10 +57,16 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    pub(crate) fn here(arc: &ArcStore, groups: &JobGroups, id: &str, m: &JobMonitor) -> Self {
+    pub(crate) fn here(
+        arc: &ArcStore,
+        groups: &JobGroups,
+        id: &str,
+        m: &JobMonitor,
+        now_ms: u64,
+    ) -> Self {
         let mut result = Self {
             source: Some(m.wake_on),
-            wake_due: m.wake.is_some() || !(m.matched.is_empty() && m.repeats.is_empty()),
+            wake_due: m.wake.is_some() || !m.matched.is_empty(),
             last_scan_ms: arc.last_monitor_scan(id).or(m.last_scan_ms),
             ..Self::default()
         };
@@ -92,16 +98,25 @@ impl Observation {
                 result.relay_failed_ms = record.body["failing"]["tried_ms"].as_u64();
             }
         } else {
+            // Lines an earlier run had printed too are told after the debounce, unless the expiry
+            // comes first, or at once when somebody stopped the job.
+            let mut repeats = !m.repeats.is_empty();
+            let mut stopped_by_hand = false;
             let process = match arc.get_job(&m.job_id) {
                 Ok(Some(job)) if !arc.elsewhere()(job.machine_id.as_deref()) => {
                     let process = groups.observe(&job);
+                    let missing = process == JobProcess::Missing;
+                    let killed = job.status == JobStatus::Killed;
                     // One stopped by hand or by a pause tells only a line it had printed.
-                    result.next_scan_acts = process == JobProcess::Missing
-                        && (job.status != JobStatus::Killed || m.resume_job);
-                    let over = matches!(process, JobProcess::Missing | JobProcess::Frozen);
+                    result.next_scan_acts = missing && (!killed || m.resume_job);
+                    stopped_by_hand = missing && killed && !m.resume_job;
+                    let over = matches!(process, JobProcess::Missing | JobProcess::Frozen)
+                        || now_ms >= m.expires_at_ms;
                     let told = result.next_scan_acts && !m.resume_job;
                     if over && !told && m.wake_on == WakeOn::Line {
-                        result.wake_due |= super::match_unread(m, &job);
+                        let unread = super::unread(m, &job);
+                        result.wake_due |= unread.news;
+                        repeats |= unread.repeats;
                     }
                     process
                 }
@@ -111,6 +126,13 @@ impl Observation {
                 }
                 _ => JobProcess::Unknown,
             };
+            if repeats && !result.wake_due {
+                let since = m.matched_since_ms.unwrap_or(now_ms);
+                let told_at = since.saturating_add(m.debounce_ms).max(now_ms);
+                result.wake_due = stopped_by_hand || told_at < m.expires_at_ms;
+                // The command starts again only after they're told, which they won't be.
+                result.next_scan_acts &= result.wake_due || !m.resume_job;
+            }
             result.state = match process {
                 JobProcess::Frozen => {
                     result.first_seen_stopped_ms = m.first_seen_stopped_ms;
@@ -145,13 +167,9 @@ impl Observation {
     }
 
     /// The scan that finds the expiry passed still tells a match, an exit or a crash. Without
-    /// a match, a job that waits to be resumed only expires, and so does one whose only matches
-    /// are lines an earlier run had printed, unless somebody stopped it.
+    /// a match, a job that waits to be resumed only expires.
     pub(super) fn wakes_after_expiry(self, m: &JobMonitor) -> bool {
-        let stopped_by_hand = self.state == State::Missing && !m.resume_job;
-        let only_repeats = m.wake.is_none() && m.matched.is_empty() && !m.repeats.is_empty();
-        (self.wake_due && (!only_repeats || stopped_by_hand))
-            || (self.next_scan_acts && !m.resume_job)
+        self.wake_due || (self.next_scan_acts && !m.resume_job)
     }
 
     pub(crate) fn wake_due(self) -> bool {

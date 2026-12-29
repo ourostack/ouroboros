@@ -1363,6 +1363,21 @@ fn asked_world() -> World {
     w
 }
 
+/// Stops the whole job group of the watch `id`, as a debugger or a terminal's Ctrl-Z does.
+#[cfg(unix)]
+fn freeze(w: &World, id: &str) {
+    let group = w.job(id).pgid.unwrap();
+    assert!(group > 1);
+    let mut stop = std::process::Command::new("/bin/kill");
+    stop.args(["-s", "STOP"]);
+    // Linux kill can parse a negative group id as another signal.
+    if cfg!(target_os = "linux") {
+        stop.arg("--");
+    }
+    assert!(stop.arg(format!("-{group}")).status().unwrap().success());
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_frozen_job_covers_its_step_only_when_it_printed_a_match() {
@@ -1379,16 +1394,7 @@ fn a_frozen_job_covers_its_step_only_when_it_printed_a_match() {
         let job = w.job(&id);
         jobs.keep(&job.job_id);
         w.wait_output(&id, "news");
-        let group = job.pgid.unwrap();
-        assert!(group > 1);
-        let mut stop = std::process::Command::new("/bin/kill");
-        stop.args(["-s", "STOP"]);
-        // Linux kill can parse a negative group id as another signal.
-        if cfg!(target_os = "linux") {
-            stop.arg("--");
-        }
-        assert!(stop.arg(format!("-{group}")).status().unwrap().success());
-        assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+        freeze(&w, &id);
         let looks = if matched { "" } else { " (not looking)" };
         let board = w.board();
         assert!(
@@ -1434,51 +1440,135 @@ fn a_match_waiting_past_the_expiry_still_covers_its_step() {
     }
 }
 
+/// A watch for `^news`, with an hour to run and ten minutes' debounce, that was told `news` once and
+/// whose command was then lost and started again at `minute`. The new run has printed `read`, which
+/// a scan has read, and then `unread`.
+#[cfg(unix)]
+fn started_again(
+    w: &World,
+    jobs: &mut WatchCleanup,
+    minute: u64,
+    read: &str,
+    unread: &str,
+) -> String {
+    let print = |file: &str, lines: &str| std::fs::write(w.root.join(file), lines).unwrap();
+    print("read", "news\n");
+    let id = w
+        .monitor(
+            "cat read; echo part-1; while [ ! -f go ]; do sleep 0.1; done; cat unread; echo part-2; sleep 600",
+            json!({"wake_on":"line","match":"^news", "max_wakes":3, "debounce_seconds":600,
+                "expires_in_minutes":60, "prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    jobs.keep(&w.record(&id).job_id);
+    w.wait_output(&id, "part-1");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.clock.advance(600_000);
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    w.clock.advance((minute - 10) * 60_000);
+    print("read", read);
+    lose_job(w, &id);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    jobs.keep(&w.record(&id).job_id);
+    w.wait_output(&id, "part-1");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    print("unread", unread);
+    w.touch("go");
+    w.wait_output(&id, "part-2");
+    id
+}
+
 #[cfg(unix)]
 #[test]
-fn a_line_printed_again_covers_its_step_until_the_expiry_or_once_somebody_stops_the_job() {
-    for stopped in [false, true] {
-        let w = asked_world();
-        let mut jobs = WatchCleanup::new(&w.daemon);
-        let id = w
-            .monitor(
-                "echo news; sleep 60",
-                json!({"wake_on":"line","match":"^news", "max_wakes":3, "debounce_seconds":600,
-                    "expires_in_minutes":60, "prompt":"Promise-Step: cut#1"}),
-            )
-            .unwrap();
-        w.wait_output(&id, "news");
-        assert!(w.scheduler.tick().tasks_ran.is_empty());
-        w.clock.advance(600_000);
-        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
-        lose_job(&w, &id);
-        assert!(w.scheduler.tick().tasks_ran.is_empty());
-        let job = w.record(&id).job_id;
-        jobs.keep(&job);
-        w.wait_output(&id, "news");
-        assert!(w.scheduler.tick().tasks_ran.is_empty());
-        let monitor = w.record(&id);
-        assert!(monitor.matched.is_empty() && monitor.wake.is_none());
-        assert_eq!(monitor.repeats, ["news"]);
-        let covered = format!("watch {id}: #1 cut it");
-        if stopped {
-            w.daemon.job_manager().unwrap().kill(&job).unwrap();
+fn after_the_expiry_a_line_printed_again_covers_its_step_only_if_somebody_stopped_the_job() {
+    for (read, unread, news) in [
+        ("news\n", "", false),
+        ("", "news\n", false),
+        ("news\n", "news two\n", true),
+        ("", "news\nnews two\n", true),
+        // Printed more often than before, so the second is news.
+        ("", "news\nnews\n", true),
+    ] {
+        for how in ["running", "frozen", "resumed", "stopped"] {
+            let case = format!("{how}, read {read:?}, unread {unread:?}");
+            let w = asked_world();
+            let mut jobs = WatchCleanup::new(&w.daemon);
+            let id = started_again(&w, &mut jobs, 10, read, unread);
+            match how {
+                "frozen" => freeze(&w, &id),
+                "resumed" => {
+                    w.tune(&id, "paused");
+                }
+                "stopped" => {
+                    let job = w.record(&id).job_id;
+                    w.daemon.job_manager().unwrap().kill(&job).unwrap();
+                }
+                _ => {}
+            }
+            let covered = format!("watch {id}: #1 cut it");
+            if how != "resumed" {
+                let board = w.board();
+                assert!(board.contains(&covered), "{case}: {board}");
+            }
+            let left = w.record(&id).expires_at_ms - w.daemon.clock().now_ms();
+            w.clock.advance(left);
+            if how == "resumed" {
+                w.tune(&id, "watching");
+            }
+            let told = news || how == "stopped";
+            let monitor = w.record(&id);
+            let board = w.board();
+            assert_eq!(board.contains(&covered), told, "{case}: {board}");
+            assert_eq!(w.record(&id), monitor, "{case}: reading changed the watch");
+            // What the board said is what happens.
+            scan(&w.daemon, w.daemon.clock().now_ms());
+            let wake = w.record(&id).wake.unwrap();
+            let reason = if told { "matched" } else { "expired" };
+            assert_eq!(wake.reason, reason, "{case}");
+            let board = w.board();
+            assert_eq!(board.contains(&covered), told, "{case}: {board}");
         }
-        let board = w.board();
-        assert!(board.contains(&covered), "{board}");
-        w.clock
-            .advance(monitor.expires_at_ms - w.daemon.clock().now_ms());
-        let board = w.board();
-        assert_eq!(board.contains(&covered), stopped, "{board}");
-        assert_eq!(w.record(&id), monitor, "reading changed the watch");
-        // What the board said is what happens.
-        scan(&w.daemon, w.daemon.clock().now_ms());
-        let wake = w.record(&id).wake.unwrap();
-        let reason = if stopped { "matched" } else { "expired" };
-        assert_eq!(wake.reason, reason);
-        assert_eq!(wake.repeats, ["news"]);
-        let board = w.board();
-        assert_eq!(board.contains(&covered), stopped, "{board}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_line_printed_again_too_late_to_be_told_covers_nothing_once_its_job_stopped_looking() {
+    for (minute, read, told) in [
+        (10, "news\n", true),
+        (55, "news\n", false),
+        (55, "news two\n", true),
+    ] {
+        for frozen in [true, false] {
+            let case = format!("minute {minute}, read {read:?}, frozen {frozen}");
+            let w = asked_world();
+            let mut jobs = WatchCleanup::new(&w.daemon);
+            let id = started_again(&w, &mut jobs, minute, read, "");
+            if frozen {
+                freeze(&w, &id);
+            } else {
+                w.tune(&id, "paused");
+                w.tune(&id, "watching");
+            }
+            let monitor = w.record(&id);
+            let looks = if told { "" } else { " (not looking)" };
+            let board = w.board();
+            assert!(
+                board.contains(&format!("watch {id}{looks}: #1 cut it")),
+                "{case}: {board}"
+            );
+            assert_eq!(w.record(&id), monitor, "{case}: reading changed the watch");
+            // What the board said is what happens.
+            w.clock.advance(60_000);
+            assert!(scan(&w.daemon, w.daemon.clock().now_ms()).fired.is_empty());
+            let left = monitor.expires_at_ms - w.daemon.clock().now_ms();
+            w.clock.advance(left.min(600_000));
+            scan(&w.daemon, w.daemon.clock().now_ms());
+            let after = w.record(&id);
+            let reason = if told { "matched" } else { "expired" };
+            assert_eq!(after.wake.unwrap().reason, reason, "{case}");
+            assert_eq!(after.job_id, monitor.job_id, "{case}");
+        }
     }
 }
 

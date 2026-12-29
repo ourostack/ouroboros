@@ -449,7 +449,7 @@ impl View<'_> {
             let over = |m: &JobMonitor| {
                 !ours(m)
                     || (now_ms >= m.expires_at_ms && {
-                        let seen = monitors::Observation::here(self.arc, &groups, &t.id, m);
+                        let seen = monitors::Observation::here(self.arc, &groups, &t.id, m, now_ms);
                         monitors::deadline(m, seen).is_some()
                     })
             };
@@ -502,7 +502,7 @@ impl View<'_> {
                 task.status == TASK_WATCHING && !crate::heart::hand_off::is_of_one(&task.id);
             if watching || waking {
                 let obs = monitor.map_or_else(monitors::Observation::default, |m| {
-                    monitors::Observation::here(self.arc, &groups, &task.id, m)
+                    monitors::Observation::here(self.arc, &groups, &task.id, m, now_ms)
                 });
                 let mut watch = line(
                     task.prompt.clone(),
