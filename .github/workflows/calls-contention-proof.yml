@@ -34,14 +34,47 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p ouro-daemon --lib --locked heart::copies::calls::contention -- --nocapture 2>&1 | tee calls-proof.txt
+      - name: Existing single delivery and restart checks
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: |
+          cargo test -p ouro-daemon --test ouro-daemon --locked copies::a_message_goes_out_once_through_the_copy_that_has_the_sense
+          cargo test -p ouro-daemon --test ouro-daemon --locked copies::a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left
+          cargo test -p ouro-daemon --test ouro-daemon --locked copies::a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later
+      - name: Format and lint
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: |
+          cargo fmt --all --check
+          cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings
+      - name: Released calls source must reproduce the regression
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: |
+          git fetch --no-tags --depth=1 origin 06568b6bf3a73f64dd1e23823df8f5fbbef1b791 776c3a268b938ebca9e788d53b9a7600e084abee
+          git show 06568b6bf3a73f64dd1e23823df8f5fbbef1b791:engine/crates/ouro-daemon/src/heart/copies/calls.rs > crates/ouro-daemon/src/heart/copies/calls.rs
+          printf '\n#[cfg(test)]\nmod contention;\n' >> crates/ouro-daemon/src/heart/copies/calls.rs
+          git show 776c3a268b938ebca9e788d53b9a7600e084abee:engine/crates/ouro-daemon/src/heart/copies/calls/contention.rs > crates/ouro-daemon/src/heart/copies/calls/contention.rs
+          set +e
+          cargo test -p ouro-daemon --lib --locked heart::copies::calls::contention -- --nocapture 2>&1 | tee released-calls-proof.txt
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" -eq 101
+          grep 'CALLS_TIMING' released-calls-proof.txt
+          grep "callers queued behind another caller's network read" released-calls-proof.txt
       - name: Save timings
         if: always()
         run: |
           if [ -f calls-proof.txt ]; then
             grep 'CALLS_TIMING' calls-proof.txt >> "$GITHUB_STEP_SUMMARY" || true
           fi
+          if [ -f released-calls-proof.txt ]; then
+            grep 'CALLS_TIMING' released-calls-proof.txt >> "$GITHUB_STEP_SUMMARY" || true
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: calls-contention-proof
-          path: engine/calls-proof.txt
+          path: |
+            engine/calls-proof.txt
+            engine/released-calls-proof.txt
