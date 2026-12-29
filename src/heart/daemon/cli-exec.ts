@@ -4166,17 +4166,31 @@ function vaultItemPipeline({ agent, item, secretField }: { agent: string; item: 
   return `ouro vault item get --agent ${shellArg(agent)} --item ${shellArg(item)}${field} | your-command`
 }
 
-async function ownsVaultItem(agent: string, deps: OuroCliDeps): Promise<boolean> {
-  if (agent === "SerpentGuide" || (deps.whoamiInfo && runtimeContextAgentName(deps) !== agent)) return false
+/** Why this login may not read `agent`'s items, and what puts it right. Nothing when it may. */
+async function vaultItemRefusal(agent: string, deps: OuroCliDeps): Promise<string | undefined> {
+  if (agent === "SerpentGuide" || (deps.whoamiInfo && runtimeContextAgentName(deps) !== agent)) {
+    return "an agent reads only its own vault, and this command isn't running as the agent it names. Pass your own name as --agent."
+  }
   const root = agentBundleRoot(agent, deps)
   const friends = path.join(root, "friends")
   // A read must not create a bundle, link a caller or raise their trust.
-  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || !fs.lstatSync(friends, { throwIfNoEntry: false })?.isDirectory()) return false
-  const owner = machineOwnerUsername()
-  const records = await new FileFriendStore(friends).listAll()
-  const matches = records.filter(record => record.trustLevel === "family" && record.kind !== "agent" && record.admissionState !== "revoked"
-    && record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
-  return matches.length === 1
+  const folders = [root, friends].map(folder => fs.lstatSync(folder, { throwIfNoEntry: false }))
+  if (!folders.every(folder => folder?.isDirectory())) {
+    return "this machine has no folder of friend records for that agent. Check the name, or run this where the agent lives."
+  }
+  const login = machineOwnerUsername()
+  const people = (await new FileFriendStore(friends).listAll()).filter(record => record.kind !== "agent")
+  const family = people.filter(record => record.trustLevel === "family" && record.admissionState !== "revoked")
+  const namesLogin = (record: (typeof people)[number]) => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, login))
+  const linked = family.filter(namesLogin).length
+  if (linked === 1) return undefined
+  const look = `See them with ouro friend list --agent ${shellArg(agent)}`
+  if (linked > 1) return `${linked} active family records are linked to this local login, so which of them is the owner isn't clear. ${look}, then leave the link on one.`
+  if (people.some(namesLogin)) return `the records linked to this local login aren't active family. ${look}, then have the owner correct the trust, or run this as the owner.`
+  // An agent with a login of its own has no record there. Its bundle's folders belong to that login, which no other login can arrange.
+  const uid = process.getuid?.()
+  if (family.length > 0 && uid !== undefined && folders.every(folder => folder!.uid === uid)) return undefined
+  return `no active family record is linked to this local login, and it isn't the agent's own login, the one its bundle belongs to. ${look}, then run this as the agent or its linked owner.`
 }
 
 function porkbunAccountForCompatibility(command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" | "vault.item.status" }>): string | undefined {
@@ -4509,9 +4523,9 @@ async function executeVaultItemGet(
   if (!ordinaryItemPath(item)) {
     throw Object.assign(new Error("This path is reserved or invalid, not an ordinary item. Find an ordinary path with ouro vault item list."), { code: "vault-item-denied" })
   }
-  if (!(await ownsVaultItem(agent, deps).catch(() => false))) {
-    throw Object.assign(new Error(`Could not verify access: the agent context must match, and exactly one active family owner must be linked to this local login. Run ouro friend list --agent ${shellArg(agent)} and check the owner's local link and trust, or run as the linked owner.`), { code: "vault-item-denied" })
-  }
+  const refusal = await vaultItemRefusal(agent, deps)
+    .catch(() => `the agent's friend records couldn't be read. Check them with ouro friend list --agent ${shellArg(agent)}.`)
+  if (refusal) throw Object.assign(new Error(`Nothing was read: ${refusal}`), { code: "vault-item-denied" })
 
   // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
   let record: unknown

@@ -41,6 +41,7 @@ const get = ["vault", "item", "get", ...args]
 const output = vi.fn()
 const pipe = vi.fn(async (_text: string) => {})
 let login = "fixture-owner"
+let uid: number | undefined
 let root: string
 let deps: OuroCliDeps
 
@@ -57,6 +58,9 @@ beforeEach(() => {
   login = "fixture-owner"
   root = fs.mkdtempSync(path.join(os.tmpdir(), "vault-item-get-"))
   linkOwner("family")
+  // A login that doesn't own the bundle, unless a test says it does.
+  uid = fs.statSync(root).uid + 1
+  vi.spyOn(process, "getuid").mockImplementation(() => uid as number)
   deps = {
     bundlesRoot: root, homeDir: root, socketPath: path.join(root, "unused"),
     sendCommand: vi.fn(), startDaemonProcess: vi.fn(), checkSocketAlive: vi.fn(),
@@ -68,6 +72,7 @@ beforeEach(() => {
 
 afterEach(() => {
   items.clear()
+  vi.mocked(process.getuid!).mockRestore()
   vi.clearAllMocks()
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -94,6 +99,29 @@ describe("ouro vault item get", () => {
     fs.unlinkSync(path.join(friends, "owner.json"))
     login = "fixture-owner"
     await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-item-denied" })
+  })
+
+  it("pipes to the agent's own login, whatever it is called, and to no other that isn't linked", async () => {
+    await runOuroCli(["vault", "item", "set", ...args, "--secret-field", "sample"], deps)
+    login = "fixture-agent-login"
+    const own = fs.statSync(root).uid
+    const denied = (why: RegExp) => expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-item-denied", message: expect.stringMatching(why) })
+    await denied(/isn't the agent's own login/)
+    uid = undefined
+    await denied(/isn't the agent's own login/)
+    uid = own
+    await runOuroCli(get, deps)
+    expect(pipe).toHaveBeenCalledExactlyOnceWith(value)
+    const friends = path.join(root, "fixture.ouro", "friends")
+    fs.writeFileSync(path.join(friends, "revoked.json"), JSON.stringify({
+      id: "revoked", name: "revoked", trustLevel: "family", admissionState: "revoked",
+      externalIds: [{ provider: "local", externalId: "fixture-agent-login@host", linkedAt: "2026-12-27" }],
+    }))
+    await denied(/aren't active family/)
+    fs.unlinkSync(path.join(friends, "revoked.json"))
+    linkOwner("family", "revoked")
+    await denied(/no active family record/)
+    expect(pipe).toHaveBeenCalledOnce()
   })
 
   it("follows status after a save and pipes only the exact UTF-8 bytes, without a second copy", async ({ onTestFinished }) => {
@@ -149,7 +177,7 @@ describe("ouro vault item get", () => {
     await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
     linkOwner("family")
     fs.copyFileSync(path.join(root, "fixture.ouro", "friends", "owner.json"), path.join(root, "fixture.ouro", "friends", "duplicate.json"))
-    await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
+    await expect(runOuroCli(get, deps)).rejects.toMatchObject({ ...denied, message: expect.stringContaining("2 active family records") })
     fs.unlinkSync(path.join(root, "fixture.ouro", "friends", "duplicate.json"))
     fs.unlinkSync(path.join(root, "fixture.ouro", "friends", "owner.json"))
     await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
