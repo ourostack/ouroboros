@@ -263,13 +263,16 @@ mod tests {
     fn saves_wait_for_bundle_sync_and_keep_what_it_brought() {
         type Save = fn(&Path);
         let saves: [(&str, &str, &str, Save); 8] = [
-            ("agent.json", r#"{"note": 1}"#, r#"{"note": 2}"#, |root| {
-                assert!(enable_sense(root, "teams", None).unwrap())
-            }),
+            (
+                "agent.json",
+                r#"{"note": "ours"}"#,
+                r#"{"note": "theirs"}"#,
+                |root| assert!(enable_sense(root, "teams", None).unwrap()),
+            ),
             (
                 "agent.json",
                 r#"{"mcpServers": {"x": {"args": []}}}"#,
-                r#"{"note": 2, "mcpServers": {"x": {"args": []}}}"#,
+                r#"{"note": "theirs", "mcpServers": {"x": {"args": []}}}"#,
                 |root| {
                     // Its caller read the file before the merge, so it says so and writes nothing.
                     let before = r#"{"mcpServers": {"x": {"args": []}}}"#;
@@ -279,8 +282,8 @@ mod tests {
             ),
             (
                 "friends/_rhythms/sam.json",
-                r#"{"note": 1}"#,
-                r#"{"note": 2}"#,
+                r#"{"note": "ours"}"#,
+                r#"{"note": "theirs"}"#,
                 |root| {
                     let zone = "Asia/Tokyo";
                     crate::local_time::set_zone(root, "sam", "Sam", zone, "person", 1).unwrap();
@@ -288,14 +291,14 @@ mod tests {
             ),
             (
                 "friends/_rhythms/sam.json",
-                r#"{"note": 1, "quietHours": 1}"#,
-                r#"{"note": 2, "quietHours": 1}"#,
+                r#"{"note": "ours", "quietHours": 1}"#,
+                r#"{"note": "theirs", "quietHours": 1}"#,
                 |root| assert_eq!(crate::local_time::drop_quiet_hours(root, &mut vec![]), 1),
             ),
             (
                 "desk/_friction/fp-1.json",
-                r#"{"fingerprint": "fp-1", "note": 1}"#,
-                r#"{"fingerprint": "fp-1", "note": 2}"#,
+                r#"{"fingerprint": "fp-1", "note": "ours"}"#,
+                r#"{"fingerprint": "fp-1", "note": "theirs"}"#,
                 |root| {
                     let report = crate::nerves::friction::Report {
                         component: "door".into(),
@@ -311,27 +314,32 @@ mod tests {
             ),
             (
                 "psyche/TACIT.md",
-                "1\nDrop me.\n",
-                "2\nDrop me.\n",
+                "ours\nDrop me.\n",
+                "theirs\nDrop me.\n",
                 |root| {
                     let file = root.join("psyche/TACIT.md");
                     crate::heart::notes::drop_line(root, &file, "Drop me.", "it is over", 1)
                         .unwrap();
-                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "2\n");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs\n");
                 },
             ),
-            ("desk/_record/diary/1970-01-01.md", "1\n", "2\n", |root| {
-                let tools = crate::DaemonTools::new(root.into(), clock());
-                run(
-                    &tools,
-                    "desk_record_write",
-                    serde_json::json!({"text": "Mine."}),
-                );
-            }),
+            (
+                "desk/_record/diary/1970-01-01.md",
+                "ours\n",
+                "theirs\n",
+                |root| {
+                    let tools = crate::DaemonTools::new(root.into(), clock());
+                    run(
+                        &tools,
+                        "desk_record_write",
+                        serde_json::json!({"text": "Mine."}),
+                    );
+                },
+            ),
             (
                 "habits/walk.md",
-                "---\nnote: 1\ncadence: 1h\n---\nWalk.\n",
-                "---\nnote: 2\ncadence: 1h\n---\nWalk.\n",
+                "---\nnote: ours\ncadence: 1h\n---\nWalk.\n",
+                "---\nnote: theirs\ncadence: 1h\n---\nWalk.\n",
                 |root| {
                     let store = ouro_arc::ArcStore::open(&root.join("state/ouro.db")).unwrap();
                     let tools =
@@ -361,13 +369,12 @@ mod tests {
                 saving.join().unwrap();
             });
             let now = std::fs::read_to_string(&path).unwrap();
+            assert!(now.contains("theirs"), "{file}: {now}");
+            // The MCP edit is refused.
             assert!(
-                now.contains('2') && now != merged || file == "agent.json",
+                now != merged || merged.contains("mcpServers"),
                 "{file}: {now}"
             );
-            if let Ok(now) = serde_json::from_str::<Value>(&now) {
-                assert_eq!(now["note"], 2, "{file}: {now}");
-            }
         }
     }
 
