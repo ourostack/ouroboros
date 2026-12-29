@@ -20,6 +20,7 @@ ENV RUSTFLAGS="-C debuginfo=0" \
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build-commit.rs ./
 COPY crates ./crates
 COPY senses ./senses
+COPY words ./words
 
 RUN cargo build --release --locked --bin ouro-v2 \
   && chmod 0755 /src/target/release/ouro-v2 \

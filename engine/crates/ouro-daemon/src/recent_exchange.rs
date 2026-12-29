@@ -672,9 +672,12 @@ fn questions_in(
     let yours = recent.iter().filter(|s| s.from_agent).count();
     (
         format!(
-            "whose turn (estimate): {whose}\nrhythm: you said {yours} of last {}; {unanswered} of yours went unanswered; {} owed by you. You're a member of the group. Give the person asked room to answer; join when you have something to add.",
+            include!("../../../words/chat/group.inc"),
             recent.len(),
-            owed.len()
+            owed.len(),
+            whose = whose,
+            yours = yours,
+            unanswered = unanswered,
         ),
         owed,
     )
@@ -707,7 +710,11 @@ fn alive(said: &[Said], now: u64) -> Option<String> {
         n => format!("; you stayed quiet after the {n} before this one"),
     };
     Some(format!(
-        "this conversation is alive: {theirs} from {who} and {yours} from you in the last hour{quiet}. Owing nothing doesn't finish it: if you're curious about something, disagree, or have something to tell them, say it. Rest when they're leaving or it has run its course."
+        include!("../../../words/chat/alive.inc"),
+        theirs = theirs,
+        who = who,
+        yours = yours,
+        quiet = quiet
     ))
 }
 

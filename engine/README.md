@@ -65,7 +65,7 @@ The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place b
 | `sense-voice` | Twilio Media Streams bridged to OpenAI Realtime | Places calls (`voice_place_call`) onto the same media path as incoming ones; typed `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`, single-use call admission tokens, PSTN trust ceiling |
 | `sense-a2a` | Signed Ed25519 / X25519 A2A, direct or through a [relay](../docs/a2a-relay.md) | `did:key` + RFC 8785 JCS + XChaCha20-Poly1305 sealing, restart-safe replay seen-ledger, keys in the OS keychain or a file encrypted to the machine |
 
-**Writing in Teams.** The agent sees the [Teams writing tips](senses/sense-teams/writing.txt) in its turn context. Type ordinary emoji. On sends and edits the sense uses [Microsoft's Teams picker](https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v1/metadata/ec4576179210cde40ce5494513213583/en-us.json) and [skin tone IDs](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/teams-reactions-reference#skin-tones) to send native emoji with the original characters as alternative text. Unknown sequences, emoji in code and links, and card contents stay as written. History keeps the text, so searching for the original still works. To refresh the offline list, review the manifest URL and digest in [the generator](senses/sense-teams/emoji-catalogue.mjs) and run `node senses/sense-teams/emoji-catalogue.mjs` from `engine/`.
+**Writing in Teams.** The agent sees the [Teams writing tips](words/chat/teams.inc) in its turn context. Type ordinary emoji. On sends and edits the sense uses [Microsoft's Teams picker](https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v1/metadata/ec4576179210cde40ce5494513213583/en-us.json) and [skin tone IDs](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/teams-reactions-reference#skin-tones) to send native emoji with the original characters as alternative text. Unknown sequences, emoji in code and links, and card contents stay as written. History keeps the text, so searching for the original still works. To refresh the offline list, review the manifest URL and digest in [the generator](senses/sense-teams/emoji-catalogue.mjs) and run `node senses/sense-teams/emoji-catalogue.mjs` from `engine/`.
 
 ## Quickstart (`ouro-v2`)
 
@@ -466,6 +466,14 @@ Both native desktop companions share one action declaration ([`actions/ouro-v2.a
 
 - **Apple (macOS 15+, SwiftUI, Keychain bearer storage):** [`apps/apple/README.md`](apps/apple/README.md)
 - **Windows (Windows 11, WinUI 3 + portable .NET 8 Core, Credential Locker bearer storage):** [`apps/windows/README.md`](apps/windows/README.md)
+
+## Harness wording
+
+The [wake instructions](words/wake.inc), [habit prompts](words/habits) and [messages to people](words/people) compile into the engine. Each `/* name */` points to a [fictional case](tools/word_cases.json). Only the quoted text reaches the reader. Run `python3 engine/tools/test_words.py` from the repository root to check the labels.
+
+Before changing advice, run each [numbered case](https://github.com/ourostack/ouroboros/issues/3803) ten times with the current wording. Give the agent the situation, never the scoring rule. Check actual calls, deliveries and saved state. Try a first-person note only for a demonstrated failure. Repeat with all notes together and with each proposed line removed. Keep a line only if removing it hurts its case and the combined wording loses nothing elsewhere.
+
+The labels describe what to check. The [earlier trials for case 14](https://github.com/ourostack/ouroboros/pull/3790) measured text replies only. [Issue-writing cases](https://github.com/ourostack/ouroboros/issues/4460#issuecomment-8147602062) also check whether the agent distinguishes recurring failures from a stalled response and keeps a needed reminder.
 
 ## Verification & Release Packaging
 

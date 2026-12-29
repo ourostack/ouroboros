@@ -121,7 +121,7 @@ pub enum TurnReply {
     },
 }
 
-pub const REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
+pub const REFUSAL_REPLY: &str = include!("../../../words/people/refusal.inc");
 
 /// A task's prompt is visible in listings. Only name the local journal sequence and
 /// a safe label from a bound identity, never a session key or provider explanation.
@@ -157,7 +157,12 @@ pub fn refusal_notice(
     Ok(store.wake_task(
         format!("refusal-{digest}"),
         "A model refused a turn".into(),
-        format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not fetch, repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
+        format!(
+            include!("../../../words/recovery/private-refusal.inc"),
+            channel = channel,
+            message = message,
+            who = who
+        ),
         &format!("{trust:?}").to_ascii_lowercase(),
         now,
     ))
