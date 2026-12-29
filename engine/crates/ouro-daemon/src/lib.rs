@@ -7912,7 +7912,9 @@ impl Daemon {
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
-        let kept_words = RefCell::new(String::new());
+        // What this turn has said in the steps the chat kept, an earlier try's included.
+        let words = |key: &String| resume::said(&history, key, turn_start);
+        let kept_words = RefCell::new(original_key.as_ref().map(words).unwrap_or_default());
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
             let mut said = String::new();
             if let Some(key) = &original_key {
@@ -8314,6 +8316,7 @@ mod approval_durability_tests {
             TEST_FAIL_NEXT_HISTORY_WRITE.with(|cell| cell.set(true));
             say("Nobody reads this again.", Some("peek_session"))
         };
+        let mut tried_again = 0;
         for (transport, listed, refuses, fails) in [
             ("cli", true, false, None),
             ("mcp", true, false, None),
@@ -8382,8 +8385,27 @@ mod approval_durability_tests {
                 assert_eq!(saves.lock().unwrap().last().unwrap(), after, "{transport}");
             }
             drop(d);
-            assert_eq!(answered(&open()), after, "{transport}, after a restart");
+            let d = open();
+            assert_eq!(answered(&d), after, "{transport}, after a restart");
+            let waits = d.arc_store().unwrap().get(&answer.checkpoint_id).unwrap();
+            if waits.is_some() {
+                // Its save failed, so it can be tried again. As if the daemon had stopped before it
+                // could list anything, and with a next try that says nothing.
+                tried_again += 1;
+                let db = rusqlite::Connection::open(d.arc_store().unwrap().path()).unwrap();
+                let gone = db.execute(
+                    "DELETE FROM runtime_blobs WHERE key = 'answer:original'",
+                    [],
+                );
+                assert_eq!(gone.unwrap(), 1);
+                assert!(answered(&d).is_empty());
+                let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| down()));
+                d.decide_approval(&answer, None, LaneName::Outward, &model)
+                    .unwrap_err();
+                assert_eq!(answered(&d), after, "tried again");
+            }
         }
+        assert_eq!(tried_again, 1);
     }
 
     #[test]
