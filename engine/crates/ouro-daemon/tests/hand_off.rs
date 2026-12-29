@@ -683,10 +683,13 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
         "subagent_spawn",
         "subagent_wait",
     ];
-    for sense in ["imessage", "teams", "telegram"] {
-        for trust in [Trust::Friend, Trust::Family] {
+    for trust in [Trust::Friend, Trust::Family] {
+        // The same everywhere, so the provider's cache of them holds from one chat to the next.
+        let (everywhere, _) = holds("imessage", trust);
+        for sense in ["imessage", "teams", "telegram"] {
             let (tools, told) = holds(sense, trust);
             assert!(told, "{sense}");
+            assert_eq!(tools, everywhere, "{sense}");
             for name in [
                 "hand_off",
                 "cancel_scheduled_task",

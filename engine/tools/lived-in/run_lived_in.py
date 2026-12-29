@@ -72,10 +72,10 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD")
+                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
-# beside the others, each in worlds of its own (`run`): N lets a tool run for minutes, and V waits
-# for one copy to take over another.
+# beside the others, each in worlds of its own (`run`): N lets a look-up run for minutes, and V
+# waits for one copy to take over another.
 ALONGSIDE = frozenset({"N", "V"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
@@ -134,6 +134,9 @@ MARKDOWN_MARKERS = ("#", "**", "](")
 # Scenario N: how long the tool has run when the friend writes, and how soon they hear something.
 BUSY_SECONDS = 120.0
 WORD_WITHIN_SECONDS = 60.0
+# How soon a text is answered while a job works (AE). Ari asked on 2026-12-29 that slow replies be
+# fixed first; ouroboros#4683 reads that as seconds, and this leaves room for a busy runner.
+ANSWER_WHILE_WORKING_SECONDS = 15.0
 # Scenario O: the wait a rate-limiting provider asks for. A failed turn's note goes only to the
 # owner, in their own chat, and starts with this (`ouro_sense_host::host`); a friend who is not
 # the owner hears nothing about it.
@@ -1413,20 +1416,22 @@ def lived_in_hooks(record_dir: Path) -> Dict[str, Any]:
                       hook("turnEnd", record, "turn-end.jsonl")]}
 
 
-# Scenario P's MCP server: newline-delimited JSON-RPC on stdin and stdout, standard library only.
+# The MCP server of scenarios N and P: newline-delimited JSON-RPC on stdin and stdout, standard
+# library only.
 MCP_SERVER_SOURCE = '''\
 """A synthetic stdio MCP server for the lived-in gate. It lists one read-only tool, `ping`,
-which answers `pong-<n>`, where <n> counts this server's starts. Its first process exits
-abruptly, with exit code argv[2], right after answering its first call; later ones keep
-running until stdin closes. Each start, call and exit is appended to `events.jsonl` in the
-directory argv[1] names."""
+which answers `pong-<n>`, where <n> counts this server's starts, once the file `until` names
+exists if it is given one. Its first process exits abruptly, with exit code argv[2], right
+after answering its first call; later ones keep running until stdin closes. Each start, call and
+exit is appended to `events.jsonl` in the directory argv[1] names."""
 import json
 import os
 import sys
+import time
 
 HERE, CRASH_CODE = sys.argv[1], int(sys.argv[2])
 TOOL = {"name": "ping", "description": "Answer pong-<n>, where <n> counts this server's starts.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {"until": {"type": "string"}}},
         "annotations": {"readOnlyHint": True}}
 
 
@@ -1469,6 +1474,9 @@ while True:
     elif method == "tools/list":
         answer(rid, {"tools": [TOOL]})
     elif method == "tools/call" and params.get("name") == "ping":
+        until = (params.get("arguments") or {}).get("until")
+        while until and not os.path.exists(until):
+            time.sleep(0.2)
         record("call", n=n, answer=f"pong-{n}")
         answer(rid, {"content": [{"type": "text", "text": f"pong-{n}"}], "isError": False})
         if n == 1:
@@ -1485,9 +1493,9 @@ record("stdin_closed", n=n)
 
 
 def write_mcp_server(directory: Path) -> Dict[str, Any]:
-    """Writes scenario P's MCP server into `directory` (where it also keeps its start count and
-    `events.jsonl`) and returns its `agent.json` `mcpServers` entry: this Python, in isolated
-    mode, running it."""
+    """Writes the MCP server of scenarios N and P into `directory` (where it also keeps its start
+    count and `events.jsonl`) and returns its `agent.json` `mcpServers` entry: this Python, in
+    isolated mode, running it."""
     directory.mkdir(parents=True, exist_ok=True)
     script = directory / "pinger.py"
     script.write_text(MCP_SERVER_SOURCE, encoding="utf-8")
@@ -3830,16 +3838,18 @@ def scenario_m(ctx: Context) -> ScenarioResult:
 
 def scenario_n(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("N", TITLES["N"])
-    ask, second = "Copy the photo archive over, please.", "what time's the van?"
+    ask, second = "Tell me when the photo archive is copied.", "what time's the van?"
     note = "The van comes at 15:40."
     answer = f"{note} The photos are still copying."
     last = "The photo archive is copied."
-    first = "Copying them now."
+    first = "Watching it now."
     side = when_user_says("You are answering beside yourself.")
     with World("N", ctx) as w:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
+        # A look-up that is slow: work this long would be handed off, as in AE.
+        w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(w.root / "mcp")})
         # Half a minute in, they have heard nothing about the photos either.
         w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
                          Reply(text=first))
@@ -3849,9 +3859,7 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         w.model.add_rule("noted", when_tool_returns(note), Reply(
             chunks=[note, " The photos are still copying."], chunk_delay_s=16))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(
-            tool_name="shell", tool_args={
-                "command": f"while [ ! -e '{copied}' ]; do sleep 1; done; echo copied",
-                "timeout_ms": 600_000}))
+            tool_name=MCP_TOOL, tool_args={"until": str(copied)}))
         w.model.add_rule("copied", lambda _: True, Reply(text=last))
         w.start()
         w.deliver("li-n-1", ask)
@@ -3886,22 +3894,24 @@ def scenario_n(ctx: Context) -> ScenarioResult:
 
 def scenario_o(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("O", TITLES["O"])
-    ask = "Please add oat milk to the shopping list."
-    answer = "Added oat milk to the shopping list."
-    listed, content = "notes/shopping-list.md", "- oat milk\n"
+    ask = "Please note that I take oat milk now."
+    answer = "Noted: oat milk from now on."
+    kept_in = "desk/_record/notes"
+    listed, content = f"{kept_in}/friend-alex.md", "- 2026-12-26: takes oat milk\n"
     # The call in the stream that drops names a file only it would write, and the stream stops
     # inside that call's content: a partial call that ran would leave the file behind.
-    canary = "notes/cut-off-call.md"
-    cut_args = {"path": canary, "content": "- oat milk\n- eggs\n"}
+    canary = f"{kept_in}/friend-cut-off-call.md"
+    cut_args = {"friend": "cut-off-call", "text": "- 2026-12-26: takes oat milk, no eggs\n"}
     rate_limit = {"error": {"message": "Too many requests to lived-in-model; try again in 1 second.",
                             "type": "rate_limit_error", "code": "rate_limited"}}
     key = imessage_turn_key("li-o-1")
     with World("O", ctx) as w:
-        w.model.add_sequence("shopping", when_user_ends_with(ask), [
+        before = {p.name for p in (w.bundle / kept_in).glob("*")}
+        w.model.add_sequence("noting", when_user_ends_with(ask), [
             Reply(status=429, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}, error=rate_limit),
-            Reply(tool_name="write_file", tool_args=cut_args,
+            Reply(tool_name="friend_note_write", tool_args=cut_args,
                   cut_at=json.dumps(cut_args).index("eggs")),
-            Reply(tool_name="write_file", tool_args={"path": listed, "content": content}),
+            Reply(tool_name="friend_note_write", tool_args={"friend": "alex", "text": content}),
         ])
         w.model.add_rule("listed", when_tool_returns(listed), Reply(text=answer))
         w.model.add_rule("other-tool", when_tool_returned(), Reply(text="That did not work."))
@@ -3918,10 +3928,9 @@ def scenario_o(ctx: Context) -> ScenarioResult:
         results = w.model.requests_where(when_tool_returned())
         # Every prompt after the cut that still carries the cut-off call or its file.
         leaked = [q.seq for q in w.model.requests if cut.seq and q.seq > cut.seq
-                  and (f"call_li{cut.seq}".encode() in q.raw or canary.encode() in q.raw)]
-        notes = w.bundle / "notes"
-        files = sorted(p.relative_to(w.bundle).as_posix() for p in notes.rglob("*")
-                       if p.is_file()) if notes.is_dir() else []
+                  and (f"call_li{cut.seq}".encode() in q.raw or b"cut-off-call" in q.raw)]
+        files = sorted(p.relative_to(w.bundle).as_posix() for p in (w.bundle / kept_in).glob("*")
+                       if p.name not in before)
         written = (w.bundle / listed).read_text(encoding="utf-8") \
             if (w.bundle / listed).is_file() else None
         shown = json.dumps(w.bb.snapshot())
@@ -3942,12 +3951,12 @@ def scenario_o(ctx: Context) -> ScenarioResult:
         })
         # Without these two the scenario would pass without having tested anything.
         struck = limited.status == 429 and cut.cut and whole.status == 200 and not whole.cut \
-            and '"name": "write_file"' in streamed and canary in streamed \
+            and '"name": "friend_note_write"' in streamed and "cut-off-call" in streamed \
             and '"finish_reason": "' not in streamed and "[DONE]" not in streamed
         r.check("faults_struck", struck,
                 f"the model refused the friend's message 429 with Retry-After: "
                 f"{RETRY_AFTER_SECONDS}, then cut its next stream after {len(cut.streamed)} bytes, "
-                f"mid-event inside write_file's arguments (no finish_reason, no [DONE]), then "
+                f"mid-event inside the note's arguments (no finish_reason, no [DONE]), then "
                 f"answered whole" if struck
                 else f"the model's answers to the friend's message: {r.metrics['model_answers']}")
         retries = [(e.get("error"), e.get("wait_ms"))
@@ -3969,17 +3978,17 @@ def scenario_o(ctx: Context) -> ScenarioResult:
                      f"{RETRY_AFTER_SECONDS}s" if gap is not None
                 else "the model was never asked again after the 429")
         stray = [f for f in files if f != listed]
-        never_ran = bool(cut.seq) and not stray and not leaked and canary not in shown
+        never_ran = bool(cut.seq) and not stray and not leaked and "cut-off-call" not in shown
         r.check("cut_call_never_ran", never_ran,
-                f"the cut-off write_file never ran: no {canary} was written, no later prompt "
+                f"the cut-off call never ran: no {canary} was written, no later prompt "
                 "carries the call or its file, and BlueBubbles never saw it" if never_ran
                 else "the stream was never cut" if not cut.seq
                 else f"files written: {files}; later prompts carrying the cut-off call: {leaked}; "
-                     f"BlueBubbles saw its file: {canary in shown}")
+                     f"BlueBubbles saw it: {'cut-off-call' in shown}")
         result = results[0].final_text() if len(results) == 1 else ""
         ran_once = written == content and len(results) == 1 and listed in result
         r.check("whole_call_ran_once", ran_once,
-                f"the whole write_file ran once: {listed} holds exactly {content!r}, and its one "
+                f"the whole call ran once: {listed} holds exactly {content!r}, and its one "
                 f"result reached the model ({result[:80]!r})" if ran_once
                 else f"{listed} holds {written!r}; {len(results)} tool result(s) reached the model")
         mentions = sum(1 for t in whole.all_texts() if ask in t)
@@ -5557,6 +5566,69 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_ae(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AE", TITLES["AE"])
+    ask, second = "Sort the photo archive by year, please.", "what time's the van?"
+    note = "The van comes at 15:40."
+    on_it = "On it. You'll hear from me when they're sorted."
+    result = "SORTED-412"
+    last = "The photo archive is sorted: 412 photos."
+    to = {"sense": "imessage", "conversation_id": CHAT_GUID}
+    in_job = "This job was handed to you from a conversation."
+    keys = [imessage_turn_key(guid) for guid in ("li-ae-1", "li-ae-2")]
+    with World("AE", ctx) as w:
+        (w.bundle / "notes").mkdir(exist_ok=True)
+        (w.bundle / "notes" / "van.md").write_text(note + "\n")
+        began, sorted_ = w.root / "began", w.root / "sorted"
+        w.model.add_rule("job", when_user_says(in_job), Reply(tool_name="shell", tool_args={
+            "command": f"touch '{began}'; while [ ! -e '{sorted_}' ]; do sleep 0.2; done; "
+                       f"echo {result}", "timeout_ms": 600_000}))
+        w.model.add_rule("job-done", when_tool_returns(result), Reply(text="412 photos sorted."))
+        w.model.add_rule("news", when_user_says("a job you handed off has news"), Reply(
+            tool_name="send_message", tool_args={**to, "text": last}))
+        w.model.add_rule("told", when_tool_returns('"delivered"'), Reply(text="Told them."))
+        w.model.add_rule("ask", when_user_ends_with(ask), Reply(tool_name="hand_off", tool_args={
+            "job": "Sort the photo archive by year.", "done_when": "Every photo is in its year.",
+            "words": ask, "answer_to": to}))
+        w.model.add_rule("handed", when_tool_returns('"handed_off"'), Reply(text=on_it))
+        w.model.add_rule("van", when_user_ends_with(second), Reply(
+            tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        w.model.add_rule("noted", when_tool_returns(note), Reply(text=note))
+        w.start()
+        try:
+            w.deliver("li-ae-1", ask)
+            acknowledged = w.wait_reply("li-ae-1", on_it, 30)
+            working = wait_until(began.exists, 45) and w.wait_turn_settled(keys[0])
+            w.deliver("li-ae-2", second)
+            wrote = time.monotonic()
+            heard = wait_until(lambda: w.bb.agent_bubbles_with(note), ANSWER_WHILE_WORKING_SECONDS)
+            seconds = round(time.monotonic() - wrote, 1) if heard else None
+            settled = w.wait_turn_settled(keys[1])
+            still = began.exists() and not w.model.requests_where(lambda q: q.rule == "job-done")
+        finally:
+            sorted_.touch()
+        done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
+        time.sleep(GRACE_SECONDS)
+        rules = [q.rule for q in w.model.requests_where(lambda _: True)]
+        sees = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+        offered = [q.sent().get("tools", "") for q in w.model.requests_where(
+            lambda q: q.rule in ("ask", "van"))]
+        r.metrics.update({"seconds_to_answer": seconds, "person_sees": sees, "model_calls": rules})
+        r.check("the_job_works_on_its_own", acknowledged and working and still,
+                f"acknowledged {acknowledged}, its command running with the chat's turn over "
+                f"{working}, still running once they had their answer {still}")
+        r.check("answered_in_seconds", heard and settled,
+                f"the answer came after {seconds}s, and its turn settled {settled}" if heard
+                else f"no answer in {ANSWER_WHILE_WORKING_SECONDS:g}s")
+        held = [sorted(name for name in ("hand_off", "shell") if f'"{name}"' in tools)
+                for tools in offered]
+        r.check("the_chat_holds_no_work", held == [["hand_off"], ["hand_off"]],
+                f"of hand_off and shell, the chat's two turns held {held}")
+        r.check("the_result_is_told_once", done and sees == [on_it, note, last],
+                f"they saw {sees!r}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -5601,6 +5673,7 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "AB": scenario_ab,
     "AC": scenario_ac,
     "AD": scenario_ad,
+    "AE": scenario_ae,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -5632,6 +5705,7 @@ TITLES = {
     "AB": "A shared place, a link and its edit arrive with the sender's time",
     "AC": "An inline answer and a heart land on the right messages without leaking private thinking",
     "AD": "Two messages sent mid-turn reach the very next step once each, in order",
+    "AE": "A text sent while work they asked for runs is answered in seconds, and the work reports",
 }
 
 
