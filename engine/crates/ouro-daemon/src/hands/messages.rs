@@ -786,7 +786,7 @@ impl MessagesTools {
         let on = reads.as_ref().map_or("", |(on, _)| on);
         if there
             .as_ref()
-            .is_err_and(|why| !why.is_empty() && missed(why, on))
+            .is_err_and(|why| !why.is_empty() && (missed(why, on) || missed(why, "")))
         {
             unanswered().insert(open, question);
         }
@@ -894,7 +894,7 @@ impl ToolExecutor for MessagesTools {
         };
         let then = match told {
             Ok(()) => "You'll be told when it has finished, so go on with something else, or end your turn. Asking again with the same input joins this read; it never starts a second.".into(),
-            Err(e) => format!("Ask again with the same input in a while for its answer: it joins this read. You won't be told when it has finished ({e})."),
+            Err(e) => format!("Ask again with the same input in a while for its answer: it joins this read if that still runs. You won't be told when it has finished ({e})."),
         };
         ToolOutcome::ok(format!(
             "Still reading {what}, {so_far} s so far; nothing has gone wrong. {then}"
