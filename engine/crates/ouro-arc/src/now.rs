@@ -694,22 +694,41 @@ mod tests {
             ["second"]
         );
         store.join_turn("first", "again", 6_000).unwrap();
-        let answers = || -> Vec<String> {
-            let sql = "SELECT i.answer FROM inbound_journal i ORDER BY i.seq";
-            let read = crate::query_readonly_sql(store.path(), sql, Default::default());
-            let rows = read.unwrap().rows.into_iter();
-            rows.map(|row| row["answer"].as_str().unwrap().to_string())
-                .collect()
+        let read =
+            |sql: &str| crate::query_readonly_sql(store.path(), sql, Default::default()).unwrap();
+        let answers = || -> Vec<serde_json::Value> {
+            let read = read("SELECT i.answer FROM inbound_journal i ORDER BY i.seq");
+            let note = &read.read_as["inbound_journal.answer"];
+            assert!(note.contains("not that you never replied"), "{note}");
+            let rows = read.rows.into_iter();
+            rows.map(|row| row["answer"].clone()).collect()
         };
-        let none = "[not recorded here; you may have answered. \
-                    What you sent is in side_effect_journal]";
-        assert_eq!(answers(), [none; 4]);
+        let none = serde_json::Value::Null;
+        assert_eq!(answers(), vec![none.clone(); 4]);
         store.begin_turn("first", 1, 6_000).unwrap();
         store.list_answer("first", "sam", "Booked.", 7_000).unwrap();
-        assert_eq!(answers(), ["Booked.", "Booked.", "Booked.", none]);
+        assert_eq!(
+            answers(),
+            [
+                "Booked.".into(),
+                "Booked.".into(),
+                "Booked.".into(),
+                none.clone()
+            ]
+        );
+        // The ways an agent looks for what it has and hasn't answered.
+        let count = |matching: &str| {
+            let sql = format!("SELECT count(*) AS n FROM inbound_journal WHERE {matching}");
+            read(&sql).rows[0]["n"].clone()
+        };
+        assert_eq!(count("answer IS NULL"), 1);
+        assert_eq!(count("answer IS NOT NULL"), 3);
+        assert_eq!(count("answer LIKE '%recorded%'"), 0);
+        let counted = read("SELECT count(answer) AS n FROM inbound_journal");
+        assert_eq!(counted.rows[0]["n"], 3);
         store
             .refuse_turn("first", "safety", None, &[], &Default::default(), 8_000)
             .unwrap();
-        assert_eq!(answers(), [none; 4]);
+        assert_eq!(answers(), vec![none; 4]);
     }
 }
