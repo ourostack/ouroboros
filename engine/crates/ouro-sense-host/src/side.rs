@@ -826,6 +826,7 @@ mod tests {
             burst: None,
             at: Instant::now(),
             bound_approval: IngressApprovalContext::NoneOpen,
+            ask: None,
             came_from: None,
             side_turn: None,
         };
