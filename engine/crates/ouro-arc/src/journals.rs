@@ -1192,7 +1192,7 @@ impl ArcStore {
         })
     }
 
-    /// The answer a turn gave once an approval let it go on. The turn itself was settled when it
+    /// What a turn answered once an approval let it go on. The turn itself was settled when it
     /// stopped to ask.
     pub fn record_answer(
         &self,
@@ -1202,6 +1202,23 @@ impl ArcStore {
         now_ms: u64,
     ) -> Result<()> {
         self.transaction(|tx| record_answer_in_tx(tx, inbound_key, session, answer, now_ms))
+    }
+
+    /// [`Self::record_answer`], unless the turn's last recorded answer already ends with it.
+    pub fn record_missing_answer(
+        &self,
+        inbound_key: &str,
+        session: &str,
+        answer: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            let last = answers_in_tx(tx, inbound_key)?.pop();
+            if last.is_some_and(|last| last.ends_with(answer)) {
+                return Ok(());
+            }
+            record_answer_in_tx(tx, inbound_key, session, answer, now_ms)
+        })
     }
 
     /// Where the files people sent in `session` are kept.
@@ -2198,6 +2215,22 @@ fn complete_turn_in_tx(tx: &Tx<'_>, inbound_key: &str) -> Result<()> {
     )
 }
 
+/// What turn `inbound_key` has answered so far, oldest first.
+fn answers_in_tx(tx: &Tx<'_>, inbound_key: &str) -> Result<Vec<String>> {
+    let mut stmt = tx.conn().prepare(
+        "SELECT json_extract(receipt, '$.text') FROM side_effect_journal
+         WHERE idempotency_key >= ?1 AND idempotency_key < ?1 || ';' AND action = 'answer'
+         ORDER BY idempotency_key",
+    )?;
+    let said = stmt.query_map([answer_key(inbound_key)], |r| r.get(0))?;
+    Ok(said.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Sorts right after the message it answers, so the two read in order in the same millisecond.
+fn answer_key(inbound_key: &str) -> String {
+    format!("{inbound_key}:answer")
+}
+
 fn record_answer_in_tx(
     tx: &Tx<'_>,
     inbound_key: &str,
@@ -2205,14 +2238,24 @@ fn record_answer_in_tx(
     answer: &str,
     now_ms: u64,
 ) -> Result<()> {
+    // The clock can have been set back since the message came.
+    let asked_ms: Option<i64> = tx
+        .conn()
+        .query_row(
+            "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
+            [inbound_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let asked_ms = asked_ms.and_then(|at| u64::try_from(at).ok());
+    // A turn answers again each time an approval lets it go on.
+    let key = match answers_in_tx(tx, inbound_key)?.len() {
+        0 => answer_key(inbound_key),
+        n => format!("{}:{n:03}", answer_key(inbound_key)),
+    };
     let said = serde_json::json!({"session": session, "text": answer});
-    record_local_in_tx(
-        tx,
-        "answer",
-        &format!("answer:{inbound_key}"),
-        &said,
-        now_ms,
-    )
+    let at_ms = now_ms.max(asked_ms.unwrap_or_default());
+    record_local_in_tx(tx, "answer", &key, &said, at_ms)
 }
 
 fn record_local_in_tx(

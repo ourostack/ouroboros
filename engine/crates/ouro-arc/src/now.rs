@@ -602,4 +602,40 @@ mod tests {
             .unwrap();
         assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
     }
+
+    #[test]
+    fn an_answer_follows_its_question_even_when_the_clock_was_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let payload = serde_json::json!({"session": "sam", "message": "what now?"});
+        let event = crate::InboundEvent {
+            idempotency_key: "cli:sam:1",
+            transport: "cli",
+            payload: &payload,
+        };
+        store.record_inbound(&event, 5_000).unwrap();
+        store.begin_turn("cli:sam:1", 3, 5_000).unwrap();
+        let answer = |text, at_ms| store.record_answer("cli:sam:1", "sam", text, at_ms);
+        store
+            .complete_answered_turn("cli:sam:1", "sam", "May I?", 1_000)
+            .unwrap();
+        answer("Done.", 5_000).unwrap();
+        let missing = |text| store.record_missing_answer("cli:sam:1", "sam", text, 5_000);
+        missing("Done.").unwrap();
+        missing("And sent.").unwrap();
+        let listed = || -> Vec<(MomentKind, String)> {
+            let moments = store.timeline(&Span::default()).unwrap().into_iter();
+            moments.map(|m| (m.kind, m.text)).collect()
+        };
+        let entry = |kind, text: &str| (kind, text.to_string());
+        assert_eq!(
+            listed(),
+            [
+                entry(MomentKind::Answered, "And sent."),
+                entry(MomentKind::Answered, "Done."),
+                entry(MomentKind::Answered, "May I?"),
+                entry(MomentKind::Received, "what now?"),
+            ]
+        );
+    }
 }

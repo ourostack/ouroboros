@@ -12,8 +12,8 @@
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, ModelStream, Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
@@ -1981,10 +1981,7 @@ fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
         clock.advance(1);
         let mut req = TurnRequest::new(session, text);
         req.transport = Some(sense.into());
-        let report = d.run_turn(&req, model);
-        // An answer comes after the question, and before whatever is asked next.
-        clock.advance(1);
-        report
+        d.run_turn(&req, model)
     };
     let peek = |session: &str| -> Vec<(String, String)> {
         let out = call(
@@ -2044,6 +2041,46 @@ fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
         );
         assert!(seen.contains(&entry("rested", "she said bye")), "{seen:?}");
     }
+
+    // Words that reached the terminal before a tool call or beside a rest count too.
+    let steps = |last: (&'static str, serde_json::Value)| {
+        ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            let (words, call) = match step {
+                0 => ("Run gh auth login first.", ("peek_session", json!({}))),
+                _ => ("Then pick HTTPS.", last.clone()),
+            };
+            let call = ContentBlock::tool_use(format!("call-{step}"), call.0, call.1);
+            Ok(vec![
+                ModelEvent::TextDelta(words.into()),
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }))
+    };
+    ask(
+        "alex",
+        "cli",
+        "what now?",
+        &steps(("rest", json!({"reason": "all said"}))),
+    )
+    .unwrap();
+    assert_eq!(
+        peek("alex"),
+        [
+            entry("rested", "all said"),
+            entry("answered", "Run gh auth login first.\n\nThen pick HTTPS."),
+            entry("received", "what now?"),
+        ]
+    );
+
+    // One at a time, nothing is skipped or shown twice.
+    let (mut input, mut paged) = (json!({"session": "alex", "limit": 1}), Vec::new());
+    while input.is_object() {
+        let out = call(&d, "imessage:chat-owner", "peek_session", input);
+        paged.push(out["newest_first"][0]["kind"].clone());
+        input = out["older"].clone();
+    }
+    assert_eq!(paged, ["rested", "answered", "received"]);
 
     // Nobody gets what a habit ends with.
     ask("habit:tidy", "habit", "tidy up", &SyntheticModel).unwrap();

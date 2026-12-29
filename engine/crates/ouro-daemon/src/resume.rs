@@ -188,6 +188,32 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+/// What the agent said in `turn`, words before a tool call included.
+pub(crate) fn said(turn: &[Message]) -> String {
+    join_said(turn.iter())
+}
+
+/// What the agent said in turn `key`, read from the saved history. Another turn may have run
+/// between two of its attempts.
+pub(crate) fn said_in(history: &[Message], key: &str) -> String {
+    let mut own = false;
+    join_said(history.iter().filter(|m| {
+        if let Some(turn) = turn_key(m) {
+            own = turn == key;
+        }
+        own
+    }))
+}
+
+fn join_said<'a>(turn: impl Iterator<Item = &'a Message>) -> String {
+    turn.filter(|m| m.role == ouro_core::Role::Assistant)
+        .filter(|m| !m.proactive_outbound && m.removed.is_none())
+        .map(|m| m.text().trim().to_string())
+        .filter(|text| !text.is_empty() && !ouro_core::is_silent_reply(text))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
 /// holds until the turn goes on.
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {

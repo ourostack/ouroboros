@@ -472,6 +472,9 @@ impl TurnRequest {
 pub struct TurnReport {
     /// Private bridge metadata; never part of the public reply or JSON.
     pub(crate) refusal_code: Option<String>,
+    /// Everything the agent said in this run of the turn, words before a tool call included.
+    /// `text` has only what it ended with, or what a hook said instead of it.
+    pub(crate) said: String,
     /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
@@ -896,15 +899,14 @@ fn turn_sense(req: &TurnRequest) -> &str {
         .unwrap_or("cli")
 }
 
-/// The words a turn asked for through `sense` gave back to the program that asked. A sense's reply
-/// is a send of its own, and what a habit, a scheduled task or a sub-agent ends with goes to nobody.
+/// What the agent said in a turn asked for through `sense`, when the program that asked is where
+/// its words went. A sense's reply is a send of its own, and what a habit, a scheduled task or a
+/// sub-agent ends with goes to nobody.
 fn answered_here<'a>(sense: &str, report: &'a TurnReport) -> Option<&'a str> {
-    let said = report.text.trim();
     (matches!(sense, "cli" | "mcp")
-        && report.status == "completed"
-        && !said.is_empty()
-        && !ouro_core::is_silent_reply(said))
-    .then_some(said)
+        && matches!(report.status.as_str(), "completed" | "awaiting_approval")
+        && !report.said.is_empty())
+    .then_some(report.said.as_str())
 }
 
 /// Notes waiting when this turn opened precede its first message. Their IDs stay
@@ -2373,6 +2375,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
+        said: String::new(),
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -6728,7 +6731,15 @@ impl Daemon {
         let mut history = self.load_history(&req.session)?;
         let mut ended = match resume::find(&arc, &req, &by, &mut history)? {
             Found::Approval(cp) => self.render(key, TurnOutcome::AwaitingApproval(cp), 0),
-            Found::Reply(text) => report(key, "completed", &text),
+            Found::Reply(text) => {
+                // A daemon that stopped right after an approved turn ended may not have listed it.
+                self.list_answer(&arc, &by, &req.session, |sense| {
+                    let said = text.trim();
+                    let here = matches!(sense, "cli" | "mcp") && !ouro_core::is_silent_reply(said);
+                    here.then_some((said, true))
+                });
+                report(key, "completed", &text)
+            }
             _ => report(key, "abandoned", "the turn ended without a saved reply"),
         };
         ended.delivered = resume::delivered(&history, &by);
@@ -6898,12 +6909,14 @@ impl Daemon {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
+                done.said = resume::said_in(&history, key);
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
                 waits.delivered = resume::delivered(&steps, key);
+                waits.said = resume::said_in(&history, key);
                 return Ok(waits);
             }
         };
@@ -7354,6 +7367,7 @@ impl Daemon {
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
+        report.said = resume::said(history.get(own..).unwrap_or_default());
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
@@ -7510,25 +7524,43 @@ impl Daemon {
         self.resume_inner(req, answer, model, None, TurnMailbox::own(req, "cli", None))
     }
 
-    /// The yes can come from anywhere, so the message that started the turn says who gets its answer.
-    fn record_resumed_answer(
+    /// Lists what `said` gives for the sense that asked for turn `key`, or, when it is `missing`
+    /// only maybe, unless it is listed already. The yes to an approval can come from anywhere, so
+    /// the message that started the turn says who gets its answer. The turn is over and its words
+    /// are on their way, so a failure is only logged.
+    fn list_answer<'a>(
         &self,
         arc: &ArcStore,
         key: &str,
         session: &str,
-        report: &TurnReport,
-    ) -> ouro_arc::Result<()> {
-        if let Some((sense, ..)) = arc.turn_origin(key)?
-            && let Some(said) = answered_here(&sense, report)
-        {
-            arc.record_answer(
-                key,
-                session,
-                &self.redactor.redact(said),
-                self.clock.now_ms(),
-            )?;
+        said: impl FnOnce(&str) -> Option<(&'a str, bool)>,
+    ) {
+        let listed = || -> ouro_arc::Result<()> {
+            let Some((sense, ..)) = arc.turn_origin(key)? else {
+                return Ok(());
+            };
+            let Some((said, maybe_listed)) = said(&sense) else {
+                return Ok(());
+            };
+            let (said, now) = (self.redactor.redact(said), self.clock.now_ms());
+            if maybe_listed {
+                arc.record_missing_answer(key, session, &said, now)
+            } else {
+                arc.record_answer(key, session, &said, now)
+            }
+        };
+        if let Err(error) = listed() {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "answer_not_recorded",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", error.to_string()),
+            );
         }
-        Ok(())
     }
 
     fn tools_with_subagents(
@@ -8081,20 +8113,15 @@ impl Daemon {
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
-        if let Some(key) = original_key.as_deref()
-            && let Err(error) = self.record_resumed_answer(&shared.arc, key, &req.session, &report)
-        {
-            // The turn is over and its answer is on its way: only the other sessions miss it.
-            self.sink.emit(
-                TelemetryEvent::new(
-                    "daemon",
-                    "answer_not_recorded",
-                    Level::Error,
-                    self.clock.now_ms(),
-                )
-                .attr("session_id", req.session.as_str())
-                .attr("error", error.to_string()),
-            );
+        report.said = resume::said(history.get(turn_start..).unwrap_or_default());
+        if report.said.is_empty() && !ouro_core::is_silent_reply(&report.text) {
+            // It had already ended, and only its approval was left to settle.
+            report.said = report.text.trim().into();
+        }
+        if let Some(key) = original_key.as_deref() {
+            self.list_answer(&shared.arc, key, &req.session, |sense| {
+                answered_here(sense, &report).map(|said| (said, false))
+            });
         }
         DaemonResumeOutcome {
             disposition,
@@ -8294,6 +8321,21 @@ mod approval_durability_tests {
             assert_eq!(report.text, "done");
             let expected: &[&str] = if listed { &["done in review"] } else { &[] };
             assert_eq!(answered(), expected, "{transport}");
+
+            // Reading how it ended lists an answer a stopped daemon missed, and only that.
+            let end = || d.turn_end(&req).unwrap().unwrap();
+            assert_eq!(end().text, "done");
+            assert_eq!(answered(), expected, "{transport}");
+            let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+            db.execute(
+                "DELETE FROM side_effect_journal WHERE action = 'answer'",
+                [],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                assert_eq!(end().text, "done");
+                assert_eq!(answered(), expected, "{transport}");
+            }
         }
     }
 
