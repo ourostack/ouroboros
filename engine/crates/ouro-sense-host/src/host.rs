@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
 mod copies;
-pub use copies::{Copies, Say};
+pub use copies::{Copies, Look, Say};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -264,9 +264,9 @@ impl Job {
         relay::is_relay(&self.params.transport_meta)
     }
 
-    /// Whether it is a person's message that runs again.
+    /// Whether it runs again after it was cut off or failed.
     fn is_cut_off(&self) -> bool {
-        !self.is_handed() && self.burst.as_ref().is_some_and(|turn| !turn.is_empty())
+        self.burst.as_ref().is_some_and(|turn| !turn.is_empty())
     }
 
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
@@ -2599,9 +2599,13 @@ impl Host {
     fn drain(&self, ck: &str, first: Job) {
         let mut next = Some(first);
         while let Some(mut job) = next {
-            self.gather(&mut job, ck);
+            // Asked of each message by itself: the next one may not have been answered.
+            let answered = self.answered_while_away(&job);
+            if !answered {
+                self.gather(&mut job, ck);
+            }
             let key = job.key.clone();
-            let outcome = ouro_core::panics::catch(|| self.process(&job, ck));
+            let outcome = ouro_core::panics::catch(|| answered || self.process(&job, ck));
             let settled = outcome.unwrap_or_else(|said| {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
@@ -3667,7 +3671,9 @@ impl Host {
                     .is_ok()
             }
             TurnReply::NeedsApproval(prompt) => {
-                if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
+                if ctx.sent == 0 && self.answered_elsewhere(ctx.job)
+                    || self.answered_meanwhile(ctx.job, ctx.sent == 0)
+                {
                     return true;
                 }
                 let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
@@ -5340,7 +5346,9 @@ impl Host {
         type_in: Option<&InboundParams>,
     ) -> bool {
         ctx.sent += 1;
-        if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
+        if ctx.sent == 1 && self.answered_elsewhere(ctx.job)
+            || self.answered_meanwhile(ctx.job, ctx.sent == 1)
+        {
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
@@ -5352,6 +5360,9 @@ impl Host {
         let delivered = self.deliver_keyed(ctx, &key, kind, stream_id, text, None, None);
         if let Some(p) = type_in {
             self.typing(ctx.link, p, TypingState::Stop);
+        }
+        if delivered {
+            self.tell_answered(ctx.job);
         }
         delivered || self.plain_answer(&key)
     }

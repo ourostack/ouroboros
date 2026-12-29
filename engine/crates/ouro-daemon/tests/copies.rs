@@ -3455,10 +3455,10 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
-/// How often a Teams message was answered on its own machine, which was cut off answering it and
-/// comes back once the other one has Teams and has been up for `away`.
+/// How often a Teams message was answered by its own machine, cut off while answering it, and by
+/// the other one, which has Teams and is up for `away` before the first is back.
 fn answers_to_a_cut_off_question(away: u64) -> (usize, usize) {
-    let (w, first, _hangs) = copied_while_answering();
+    let (w, first, hangs) = copied_while_answering();
     drop(first);
     let second = w.start("studio");
     let there = w.teams_on(&second);
@@ -3469,48 +3469,123 @@ fn answers_to_a_cut_off_question(away: u64) -> (usize, usize) {
     let first = w.start("mini");
     let back = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    hangs.store(false, SeqCst);
     (sent_by(&back), sent_by(&there))
 }
 
 #[test]
-fn a_cut_off_question_the_other_machine_answered_is_not_answered_again_when_its_own_is_back() {
+fn a_cut_off_question_answered_elsewhere_is_not_answered_again_when_its_machine_is_back() {
     assert_eq!(answers_to_a_cut_off_question(8 * MINUTE), (0, 1));
 }
 
 #[test]
-fn a_cut_off_question_no_other_machine_answered_is_answered_when_its_own_is_back() {
+fn a_cut_off_question_nobody_answered_is_answered_when_its_machine_is_back() {
     assert_eq!(answers_to_a_cut_off_question(0), (1, 0));
 }
 
+/// Another message in the Teams chat of [`World::in_teams`].
+fn also_in_teams(w: &World, id: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: format!("teams:chat:{id}"),
+        content_blocks: w.message(id).content_blocks,
+        ..w.in_teams()
+    }
+}
+
 #[test]
-fn a_cut_off_question_is_answered_after_one_look_even_offline_and_before_a_later_one() {
-    let (w, first, _hangs) = copied_while_answering();
+fn a_cut_off_question_and_a_new_one_are_answered_soon_without_any_look() {
+    let (w, first, hangs) = copied_while_answering();
     drop(first);
-    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
     let first = w.start("mini");
     let back = w.teams_on(&first);
-    let later = InboundParams {
-        idempotency_key: "teams:chat:two".into(),
-        content_blocks: w.message("two").content_blocks,
-        ..w.in_teams()
-    };
-    assert!(back.sense.send_inbound(&later).unwrap().accepted);
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(sent_by(&back), 0, "it hasn't looked yet");
-    // No time passes on the machine's clock.
-    first.copies.beat();
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while sent_by(&back) == 0 {
+    // Its beat never runs, as while the vault or the remote hangs.
+    let two = also_in_teams(&w, "two");
+    assert!(back.sense.send_inbound(&two).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(45);
+    while first.asked("question two") == 0 || sent_by(&back) == 0 {
         assert!(std::time::Instant::now() < until, "it still waits");
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert_eq!(first.asked("question one"), 1);
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn a_message_the_other_machine_never_had_is_answered_after_one_it_answered() {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    // The other machine's database is a copy from before this one.
+    let two = also_in_teams(&w, "two");
+    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((sent_by(&back), sent_by(&there)), (1, 1));
+    assert_eq!(first.asked("question two"), 1);
+    hangs.store(false, SeqCst);
+}
+
+/// The same for a machine that sleeps for `asleep` while it answers, and wakes with its turn still
+/// running. `other` says whether the other machine is up meanwhile.
+fn answers_after_a_sleep(asleep: u64, other: bool) -> (usize, usize) {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    let second = other.then(|| w.start("studio"));
+    let there = second.as_ref().map(|second| w.teams_on(second));
+    match &second {
+        Some(second) => w.pass_for_chats_while_busy(asleep, &[second]),
+        None => w.clock.advance(asleep),
+    }
+    // Its answer is ready before it has looked at the notes again.
+    hangs.store(false, SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    first.copies.beat();
     assert!(first.host.wait_idle(Duration::from_secs(30)));
-    let sent = back.sent.lock().unwrap();
-    assert!(sent[0].contains("question one"), "{sent:?}");
-    assert!(
-        sent.iter().any(|text| text.contains("question two")),
-        "{sent:?}"
-    );
+    (sent_by(&teams), there.map_or(0, |there| sent_by(&there)))
+}
+
+#[test]
+fn a_question_answered_while_its_machine_slept_is_not_answered_again_when_it_wakes() {
+    assert_eq!(answers_after_a_sleep(8 * MINUTE, true), (0, 1));
+}
+
+#[test]
+fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes() {
+    assert_eq!(answers_after_a_sleep(8 * MINUTE, false), (1, 0));
+}
+
+#[test]
+fn an_answer_is_checked_again_when_the_first_look_failed() {
+    let (w, first, hangs) = copied_while_answering();
+    drop(first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let remote = w.dir.path().join("remote.git");
+    let away = w.dir.path().join("away.git");
+    move_dir(&remote, &away);
+    let first = w.start("mini");
+    first.copies.beat();
+    let again = w.hang_next();
+    let back = w.teams_on(&first);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The network is back while the model works.
+    move_dir(&away, &remote);
+    again.store(false, SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    first.copies.beat();
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!((sent_by(&back), sent_by(&there)), (0, 1));
+    hangs.store(false, SeqCst);
 }
 
 #[test]

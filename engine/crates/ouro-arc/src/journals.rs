@@ -208,6 +208,28 @@ pub struct RecentTurn {
 
 fn recent_turns_sql() -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
+    let went_out = |turn: &str| {
+        format!(
+            "(SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
+                        AND EXISTS (SELECT 1 FROM control_flags f
+                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+        FROM side_effect_journal j
+        WHERE j.idempotency_key > 'out:' || {turn} || ':'
+        AND j.idempotency_key < 'out:' || {turn} || ';')"
+        )
+    };
+    let own = went_out("i.idempotency_key");
+    // A message another turn took in was answered by that turn's answer.
+    let reader = |flag: &str| {
+        went_out(&format!(
+            "(SELECT substr(r.name, length('{flag}:' || i.idempotency_key) + 2)
+              FROM control_flags r
+              WHERE r.name >= '{flag}:' || i.idempotency_key || char(10)
+              AND r.name < '{flag}:' || i.idempotency_key || char(11)
+              ORDER BY r.name LIMIT 1)"
+        ))
+    };
+    let (waited, joined) = (reader("waited"), reader("joined"));
     format!(
         "\
 SELECT i.idempotency_key,
@@ -224,12 +246,7 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
-                        AND EXISTS (SELECT 1 FROM control_flags f
-                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
-        FROM side_effect_journal j
-        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
+       coalesce({own}, {waited}, {joined})
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
@@ -2553,6 +2570,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn other_copies_hear_that_an_unsent_answer_left_every_message_of_its_turn_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["one", "two", "three"] {
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &json!({"params": {"conversation_id": "a:chat"}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 2).unwrap();
+        }
+        store.join_turn("one", "two", 3).unwrap();
+        let went_out = |key: &str| {
+            let turns = store.recent_turns(0, 10).unwrap();
+            turns.into_iter().find(|t| t.key == key).unwrap().went_out
+        };
+        assert_eq!(went_out("two"), None);
+        let answer = SideEffectAttempt {
+            idempotency_key: "out:one:1",
+            action: "send_message",
+            digest: "digest",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&answer, 4).unwrap();
+        store.mark_unsent("out:one:1", 5).unwrap();
+        assert_eq!(
+            (went_out("one"), went_out("two")),
+            (Some(false), Some(false))
+        );
+        store.record_receipt("out:one:1", &json!({}), 6).unwrap();
+        assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
+        assert_eq!(went_out("three"), None);
     }
 
     #[test]

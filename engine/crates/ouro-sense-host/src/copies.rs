@@ -52,12 +52,24 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
-    /// Whether the message `key`, which came in on this machine and was cut off here, still runs
-    /// again: not once another copy answered it, and not yet while one is on it or before this
-    /// copy has first looked for the others' notes.
-    fn again(&self, _key: &str) -> Say {
-        Say::Act
+    /// Whether another copy has answered the message `key`, as far as it can be told once `look`
+    /// has been had, or could not be had soon.
+    fn answered(&self, _key: &str, _look: Look) -> bool {
+        false
     }
+    /// Has the others told now what was done here.
+    fn tell(&self) {}
+}
+
+/// Which look at the other copies' notes an answer rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// The first one since this copy started, or any later one.
+    First,
+    /// One that begins now.
+    Fresh,
+    /// The last one, or one that begins now when that is so long ago that this machine slept.
+    Recent,
 }
 
 impl Host {
@@ -91,7 +103,6 @@ impl Host {
                 || (HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
                     || owed::is_owed_replay(&job.key))
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
-                || self.only_here(&job) && self.waits_here(copies.as_ref(), &job)
         });
         let Some(copies) = held else {
             return self.start(job);
@@ -105,23 +116,6 @@ impl Host {
             let (host, copies) = (self.clone(), Arc::clone(copies));
             std::thread::spawn(move || host.judge_held(copies.as_ref()));
         }
-    }
-
-    /// Whether `job` came in through a sense that reaches only this machine.
-    fn only_here(&self, job: &Job) -> bool {
-        job.came_from.is_none()
-            && !HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
-            && !owed::is_owed_replay(&job.key)
-    }
-
-    /// Whether such a message can't start yet: it was cut off and may have been answered
-    /// elsewhere since, or it came after one that waits for that.
-    fn waits_here(&self, copies: &dyn Copies, job: &Job) -> bool {
-        let chat = |j: &Job| conv_key(&j.params.transport, &j.params.conversation_id);
-        job.is_cut_off() && copies.again(&job.key) != Say::Act
-            || lock(&self.inner.held)
-                .iter()
-                .any(|held| chat(held) == chat(job))
     }
 
     /// Judges the held messages in the order they came, until none is left.
@@ -180,14 +174,80 @@ impl Host {
                 return Say::Done;
             }
         }
-        if self.only_here(job) {
-            return if job.is_cut_off() {
-                copies.again(&job.key)
-            } else {
-                Say::Act
-            };
-        }
         copies.say(&job.key, chat, &job.sense_id, job.came_from.as_deref())
+    }
+
+    /// Whether `job` came in through a sense that only one machine has at a time. Another copy can
+    /// still have answered it, while this machine was away.
+    fn comes_to_one_copy(job: &Job) -> bool {
+        !HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
+            && !job.is_handed()
+            && !owed::is_owed_replay(&job.key)
+    }
+
+    /// Whether `job` was cut off here and answered by another copy since. Asked before it runs
+    /// again, and settles it.
+    pub(super) fn answered_while_away(&self, job: &Job) -> bool {
+        let Some(copies) = self.inner.copies.get() else {
+            return false;
+        };
+        let answered = Self::comes_to_one_copy(job)
+            && job.is_cut_off()
+            && copies.answered(&job.key, Look::First);
+        if answered {
+            let _ = self.inner.store.complete_turn(&job.key);
+            self.say_answered(&job.key);
+        }
+        answered
+    }
+
+    /// The same of all that the turn of `job` answers, asked just before its answer goes out:
+    /// another copy may have answered while this machine slept or worked on it. A message no
+    /// other copy answered keeps the answer.
+    pub(super) fn answered_meanwhile(&self, job: &Job, first: bool) -> bool {
+        let Some(copies) = self.inner.copies.get() else {
+            return false;
+        };
+        if !Self::comes_to_one_copy(job) {
+            return false;
+        }
+        let look = if first && job.is_cut_off() {
+            Look::Fresh
+        } else {
+            Look::Recent
+        };
+        if !copies.answered(&job.key, look) {
+            return false;
+        }
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let with_it: Vec<String> = lock(&self.inner.convs)
+            .get(&ck)
+            .map(|conv| conv.turn.absorbed.iter().map(|j| j.key.clone()).collect())
+            .unwrap_or_default();
+        let all = with_it.iter().all(|key| copies.answered(key, Look::First));
+        if all {
+            self.say_answered(&job.key);
+        }
+        all
+    }
+
+    fn say_answered(&self, key: &str) {
+        self.emit(
+            "answered_by_another_copy",
+            Level::Info,
+            &[("key", json!(key))],
+        );
+    }
+
+    /// Tells the other copies at once that the cut-off `job` is answered, since one of them may be
+    /// about to answer it too.
+    pub(super) fn tell_answered(&self, job: &Job) {
+        if let Some(copies) = self.inner.copies.get()
+            && Self::comes_to_one_copy(job)
+            && job.is_cut_off()
+        {
+            copies.tell();
+        }
     }
 
     /// Whether the unconfirmed answer `key` may be sent again: not once another copy has answered
