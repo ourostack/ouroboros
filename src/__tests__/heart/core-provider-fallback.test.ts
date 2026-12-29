@@ -80,7 +80,7 @@ vi.mock("@anthropic-ai/sdk", () => {
   return { default: MockAnthropic }
 })
 
-const credentialRecords = vi.hoisted(() => ({ missing: new Set<string>() }))
+const credentialRecords = vi.hoisted(() => ({ missing: new Set<string>(), primaryKey: "anthropic-test-key", extra: {} as Record<string, string | number> }))
 const mockRefreshPool = vi.hoisted(() => vi.fn(async () => ({ ok: true })))
 vi.mock("../../heart/provider-credentials", async () => {
   const actual = await vi.importActual<typeof import("../../heart/provider-credentials")>("../../heart/provider-credentials")
@@ -93,7 +93,9 @@ vi.mock("../../heart/provider-credentials", async () => {
         poolPath: "vault:testagent:providers/*",
         record: actual.createProviderCredentialRecord({
           provider: provider as any,
-          credentials: { apiKey: `${provider}-test-key` },
+          credentials: provider === "anthropic"
+            ? { apiKey: credentialRecords.primaryKey, ...credentialRecords.extra }
+            : { apiKey: `${provider}-test-key` },
           config: {},
           provenance: { source: "manual" },
           now: new Date("2026-11-15T00:00:00.000Z"),
@@ -124,7 +126,7 @@ import * as identity from "../../heart/identity"
 import type { ChannelCallbacks } from "../../heart/core"
 import { setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
 import { clearProviderReadinessCache, readProviderLaneReadiness, recordProviderLaneReadiness } from "../../heart/provider-readiness-cache"
-import { createProviderCredentialRecord } from "../../heart/provider-credentials"
+import { createProviderCredentialRecord, readProviderCredentialRecord } from "../../heart/provider-credentials"
 
 function setConfig(providerFallback?: Array<{ provider: "minimax" | "anthropic"; model: string }>): void {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -203,8 +205,10 @@ describe("automatic provider fallback within a turn", () => {
     mockEmitNervesEvent.mockClear()
     mockOpenAICreate.mockReset()
     mockAnthropicCreate.mockReset()
-    mockRefreshPool.mockClear()
+    mockRefreshPool.mockReset().mockResolvedValue({ ok: true })
     credentialRecords.missing.clear()
+    credentialRecords.primaryKey = "anthropic-test-key"
+    credentialRecords.extra = {}
     notices.length = 0
     const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
     const root = fs.mkdtempSync(join(tmpdir(), "turn-fallback-"))
@@ -268,6 +272,79 @@ describe("automatic provider fallback within a turn", () => {
     expect(recovered?.error).toBeUndefined()
     expect(recovered?.backup).toBeUndefined()
   }, 20_000)
+
+  it.each(["outward", "inner"] as const)("uses refreshed credentials for %s readiness and redaction", async (lane) => {
+    vi.useFakeTimers()
+    setConfig()
+    const channel = lane === "inner" ? "inner" : undefined
+    const currentReadiness = async () => {
+      const credential = await readProviderCredentialRecord("testagent", "anthropic")
+      if (!credential.ok) throw new Error(credential.error)
+      clearProviderReadinessCache()
+      return readProviderLaneReadiness({
+        agentRoot: identity.getAgentRoot(), agentName: "testagent", lane,
+        ...(lane === "outward" ? OPUS : SONNET), credentialRevision: credential.record.revision,
+      })
+    }
+    mockRefreshPool.mockImplementation(async () => {
+      credentialRecords.primaryKey = "refreshed-test-key"
+      credentialRecords.extra = { expiresAt: 123 }
+      return { ok: true }
+    })
+    mockAnthropicCreate.mockRejectedValueOnce(httpError("401 expired key", 401)).mockResolvedValue(anthropicStream("refreshed primary"))
+    await runTurnWithTimers(channel)
+    expect(await currentReadiness()).toMatchObject({ status: "ready" })
+
+    mockAnthropicCreate.mockRejectedValue(httpError("401 rejected refreshed-test-key", 401))
+    await runTurnWithTimers(channel)
+    const failed = await currentReadiness()
+    expect(failed).toMatchObject({ status: "failed", error: expect.stringContaining("401 rejected") })
+    expect(failed?.backup).toBeUndefined()
+    expect(JSON.stringify(failed)).not.toContain("refreshed-test-key")
+
+    setConfig([MINIMAX])
+    mockOpenAICreate.mockResolvedValue(openAIStream("backup after refresh"))
+    expect((await runTurnWithTimers(channel)).callbacks.text.join("")).toContain("backup after refresh")
+    const backedUp = await currentReadiness()
+    expect(backedUp).toMatchObject({ status: "failed", backup: MINIMAX })
+    expect(JSON.stringify(backedUp)).not.toContain("refreshed-test-key")
+  })
+
+  it.each(["outward", "inner"] as const)("preserves the last verified %s backup when the next turn is cancelled", async (lane) => {
+    setConfig([MINIMAX])
+    mockAnthropicCreate.mockRejectedValue(CREDIT())
+    mockOpenAICreate.mockResolvedValue(openAIStream("verified backup"))
+    await runTurn(lane === "inner" ? "inner" : undefined)
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const file = join(identity.getAgentRoot(), "state", "providers", "readiness.json")
+    const before = fs.readFileSync(file, "utf8")
+    const { runAgent } = await import("../../heart/core")
+    const controller = new AbortController()
+    controller.abort()
+    await runAgent([{ role: "user", content: "cancelled" }], makeCallbacks(), lane === "inner" ? "inner" : undefined, controller.signal)
+    expect(fs.readFileSync(file, "utf8")).toBe(before)
+
+    const pending = new AbortController()
+    mockOpenAICreate.mockImplementation(async () => {
+      pending.abort()
+      throw Object.assign(new Error("cancelled stream"), { name: "AbortError" })
+    })
+    await runAgent([{ role: "user", content: "cancel while streaming" }], makeCallbacks(), lane === "inner" ? "inner" : undefined, pending.signal)
+    expect(fs.readFileSync(file, "utf8")).toBe(before)
+  })
+
+  it("does not fail an answered turn if recording readiness fails", async () => {
+    setConfig()
+    const fs = await import("fs")
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(() => { throw new Error("readiness disk refused") })
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("answer stands"))
+    const turn = await runTurn()
+    expect(turn.callbacks.text.join("")).toContain("answer stands")
+    expect(turn.result.error).toBeUndefined()
+    expect(eventsNamed("engine.provider_readiness_error")).toMatchObject([{
+      meta: { lane: "outward", error: "Error: readiness disk refused" },
+    }])
+  })
 
   it("answers on MiniMax when Claude is out of credit, without asking anyone, and skips Claude on the next turn", async () => {
     setConfig([MINIMAX])
@@ -365,6 +442,7 @@ describe("automatic provider fallback within a turn", () => {
     setConfig()
     mockAnthropicCreate.mockResolvedValue(anthropicStream("healthy before failure"))
     await runTurnWithTimers()
+    mockEmitNervesEvent.mockClear()
     mockAnthropicCreate.mockRejectedValue(CREDIT())
     mockOpenAICreate.mockResolvedValue(openAIStream("should not be used"))
 

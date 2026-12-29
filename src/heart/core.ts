@@ -109,6 +109,7 @@ import {
   type ProviderCredentialRecord,
 } from "./provider-credentials";
 import type { ProviderLane } from "./provider-lanes";
+import { readProviderLaneReadiness, recordProviderLaneReadiness, type ProviderReadinessCacheLookup } from "./provider-readiness-cache";
 import {
   coolDownProviderEntry,
   fallsBackOn,
@@ -213,6 +214,13 @@ interface RuntimeProviderBinding {
 
 type RuntimeOwner = NonNullable<Parameters<typeof loadAgentConfig>[0]>
 
+interface RuntimeReadinessContext {
+  lookup: ProviderReadinessCacheLookup;
+  secrets: string[];
+}
+
+const runtimeReadinessContexts = new WeakMap<ProviderRuntime, RuntimeReadinessContext>();
+
 function providerLaneForFacing(facing: Facing): ProviderLane {
   return facing === "human" ? "outward" : "inner";
 }
@@ -284,8 +292,14 @@ export function createProviderRegistry(): ProviderRegistry {
 export async function getProviderRuntime(facing: Facing = "human", owner?: RuntimeOwner): Promise<ProviderRuntime> {
   const scope = owner ? { agentName: owner.agentName, agentRoot: owner.agentRoot } : undefined
   let runtime: ProviderRuntime | null = null;
+  let readinessContext!: RuntimeReadinessContext;
   try {
     const { binding, fingerprint, credential } = await getProviderRuntimeFingerprint(facing, scope);
+    const agentName = scope?.agentName ?? getAgentName();
+    readinessContext = {
+      lookup: { ...binding, agentName, agentRoot: scope?.agentRoot ?? getAgentRoot(agentName), credentialRevision: credential.revision },
+      secrets: Object.values(credential.credentials).filter((value): value is string => typeof value === "string"),
+    };
     const cached = _providerRuntimeFactories[facing];
     if (!cached || cached.fingerprint !== fingerprint) {
       const agentName = scope?.agentName ?? getAgentName();
@@ -325,7 +339,9 @@ export async function getProviderRuntime(facing: Facing = "human", owner?: Runti
   }
   await learnContextWindow(runtime);
   // The shared tool loop supplies approval continuation to every provider adapter.
-  return { ...runtime, capabilities: new Set([...runtime.capabilities, "approval-continuation"]) };
+  const readyRuntime = { ...runtime, capabilities: new Set([...runtime.capabilities, "approval-continuation" as const]) };
+  runtimeReadinessContexts.set(readyRuntime, readinessContext);
+  return readyRuntime;
 }
 
 /** A runtime for one entry of an agent's provider fallback chain, built fresh from its vault credentials. */
@@ -1845,6 +1861,31 @@ async function runCountedTurn(
   const fallbackChain = options?.providerRuntimeOverride ? [] : resolveTurnFallbackChain(facing, owner);
   const fallbackRoot = () => owner?.agentRoot ?? getAgentRoot();
   let chainIndex = 0;
+  let readinessContext = runtimeReadinessContexts.get(providerRuntime);
+  const recordReadiness = (status: "ready" | "failed", error?: Error, backup?: ProviderChainEntry): void => {
+    if (chainIndex === 0) readinessContext = runtimeReadinessContexts.get(providerRuntime);
+    if (!readinessContext) return;
+    const { lookup, secrets } = readinessContext;
+    try {
+      const previous = readProviderLaneReadiness(lookup);
+      const redacted = error && secrets.reduce((message, secret) => secret ? message.replaceAll(secret, "[redacted]") : message, error.message);
+      const reason = redacted
+        ? extractProviderErrorDetails(new Error(redacted)).bodyExcerpt
+        : previous?.status === "failed" ? previous.error : "primary provider is cooling down";
+      recordProviderLaneReadiness({
+        ...lookup,
+        status,
+        checkedAt: new Date().toISOString(),
+        ...(status === "failed" ? { error: reason, ...(backup ? { backup } : {}) } : {}),
+      });
+    } catch (error) {
+      emitNervesEvent({
+        level: "error", component: "engine", event: "engine.provider_readiness_error",
+        message: "could not save the provider outcome for status",
+        meta: { agentName: lookup.agentName, lane: lookup.lane, error: String(error) },
+      });
+    }
+  };
   const switchToChainEntry = async (from: number, firstCandidate: number | null, reason: { classification: ProviderErrorClassification; error: Error } | null): Promise<boolean> => {
     for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackRoot(), fallbackChain, candidate)) {
       try {
@@ -1868,6 +1909,7 @@ async function runCountedTurn(
         });
         return true;
       } catch (error) {
+        recordReadiness("failed");
         coolDownProviderEntry(fallbackRoot(), fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
         emitNervesEvent({
           level: "warn",
@@ -1888,6 +1930,7 @@ async function runCountedTurn(
     ? getProviderRuntime(facing, owner)
     : getChainEntryRuntime(fallbackChain[chainIndex], owner);
   const fallBackAfterTerminalError = async (error: Error, classification: ProviderErrorClassification): Promise<boolean> => {
+    recordReadiness("failed", chainIndex === 0 ? error : undefined);
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
     coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
     const from = chainIndex;
@@ -2645,6 +2688,7 @@ async function runCountedTurn(
 
       const result = attempt.value;
       servedAt = Date.now();
+      recordReadiness(chainIndex === 0 ? "ready" : "failed", undefined, chainIndex > 0 ? fallbackChain[chainIndex] : undefined);
       toolServerNoteSent = toolServerNote !== null
       toolServers.told()
       nextAttemptControls = [];
