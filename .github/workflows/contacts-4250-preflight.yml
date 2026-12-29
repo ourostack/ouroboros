@@ -88,15 +88,15 @@ jobs:
       - name: Synthetic lookup on another machine
         run: |
           set -o pipefail
-          cargo test -p ouro-daemon --locked --test main a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test -p ouro-daemon --locked --test ouro-daemon a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Preserve group retry trust context
         run: |
           set -o pipefail
-          cargo test -p ouro-daemon --locked --test main a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test -p ouro-daemon --locked --test ouro-daemon a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Preserve group approval behavior
         run: |
           set -o pipefail
-          cargo test -p ouro-daemon --locked --test main guest_reads:: 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test -p ouro-daemon --locked --test ouro-daemon guest_reads:: 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Keep the regression tests for the baseline proof
         run: cp crates/ouro-sense-host/tests/contacts.rs "$RUNNER_TEMP/contacts-regressions.rs"
       - name: Check out the corrected-format baseline separately
