@@ -2323,3 +2323,274 @@ fn a_line_a_failed_turn_had_read_wakes_again_while_its_monitor_watches_on() {
     let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
     let _ = w.daemon.job_manager().unwrap().kill(&w.record(&id).job_id);
 }
+
+/// The model of a wake turn that calls `tune_watch` once. `at` is told each step's number and what
+/// that step was sent: the wake first, then the tool's answer.
+struct TunesItsWatch<F> {
+    input: Value,
+    at: F,
+    steps: Mutex<usize>,
+}
+
+impl<F: Fn(usize, &str) + Send + Sync> ModelExecutor for TunesItsWatch<F> {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut step = self.steps.lock().unwrap();
+        *step += 1;
+        let last = req.messages.last().unwrap();
+        let answer = last.content.iter().find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        (self.at)(*step, &answer.unwrap_or_else(|| last.text()));
+        let events = if *step == 1 {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "tune".to_string(),
+                    "tune_watch",
+                    self.input.clone(),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![
+                ModelEvent::TextDelta("Done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Runs the wake turn watch `id` owes, in which the agent calls `tune_watch` with `status`.
+fn tune_in_its_own_wake(
+    w: &Arc<World>,
+    id: &str,
+    status: &str,
+    at: impl Fn(&World, usize, &str) + Send + Sync + 'static,
+) {
+    let world = Arc::clone(w);
+    let model = Arc::new(TunesItsWatch {
+        input: json!({"id": id, "status": status}),
+        at: move |step, sent: &str| at(&world, step, sent),
+        steps: Mutex::new(0),
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let tick = scheduler.tick();
+    assert_eq!(tick.tasks_ran, [id], "{tick:?}");
+    assert_eq!(*model.steps.lock().unwrap(), 2);
+}
+
+const FIXED_SCRIPT: &str =
+    "echo fixed >> starts; echo READY one; echo READY three; echo end; sleep 60";
+
+/// A watch that runs a script from a file, which has printed the line that wakes the agent. Once
+/// there is a file `more` the script prints another line, and then does `then`.
+fn watch_of_a_script(w: &World, then: &str) -> Option<String> {
+    let script = format!(
+        "echo old >> starts; echo READY one; while [ ! -f more ]; do sleep 0.1; done; \
+         echo READY two; {then}"
+    );
+    std::fs::write(w.root.join("watch.sh"), script).unwrap();
+    let id = w.monitor(
+        "sh watch.sh",
+        json!({"wake_on": "line", "match": "^READY", "max_wakes": 5,
+               "expires_in_minutes": 90, "prompt": "Check site/build"}),
+    )?;
+    w.wait_output(&id, "READY one");
+    Some(id)
+}
+
+impl World {
+    fn fix_the_script(&self) {
+        std::fs::write(self.root.join("watch.sh"), FIXED_SCRIPT).unwrap();
+    }
+
+    fn starts(&self) -> String {
+        std::fs::read_to_string(self.root.join("starts")).unwrap()
+    }
+
+    /// Looks at the watches as a running scheduler does each second, also during a turn.
+    fn scan_mid_turn(&self) {
+        for _ in 0..3 {
+            let seen = scan(&self.daemon, self.daemon.clock().now_ms());
+            assert_eq!(seen, Default::default());
+        }
+    }
+
+    /// Runs the wake `id` owes next: the new lines it brings, and those that may be old news.
+    fn next_wake(&self, id: &str) -> (Vec<String>, Vec<String>) {
+        self.clock.advance(1_000);
+        assert_eq!(self.scheduler.tick().tasks_ran, [id]);
+        let wake = self.record(id).wake.unwrap();
+        (wake.lines, wake.repeats)
+    }
+}
+
+fn lines(said: &[&str]) -> Vec<String> {
+    said.iter().map(|line| line.to_string()).collect()
+}
+
+/// #5127: it was told to wait for a later turn, so agents set a new watch and cancelled this one.
+#[test]
+fn a_wake_turn_starts_its_own_watch_again_from_the_script_it_just_fixed() {
+    for unread in [false, true] {
+        let w = Arc::new(world());
+        let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+            return;
+        };
+        let kept = |w: &World| {
+            let (watch, task) = (w.record(&id), w.arc().get_scheduled_task(&id).unwrap());
+            (
+                watch.command,
+                watch.expires_at_ms,
+                watch.max_wakes,
+                task.unwrap().body.prompt,
+            )
+        };
+        let before = kept(&w);
+        let old_job = w.job(&id).job_id;
+        let watch = id.clone();
+        tune_in_its_own_wake(&w, &id, "restart", move |w, step, sent| {
+            if step == 1 {
+                assert!(sent.contains("READY one"), "{sent}");
+                w.fix_the_script();
+                if unread {
+                    w.touch("more");
+                    w.wait_output(&watch, "READY two");
+                }
+                return;
+            }
+            let reply: Value = serde_json::from_str(sent).unwrap_or_else(|_| panic!("{sent}"));
+            assert_eq!(reply["status"], "watching", "{reply}");
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("starts again by itself"), "{note}");
+            assert!(note.contains("after any wake turn running now"), "{note}");
+            let jobs = w.daemon.job_manager().unwrap();
+            assert_eq!(jobs.status(&old_job).unwrap().status, JobStatus::Killed);
+            w.scan_mid_turn();
+            if unread {
+                assert_eq!(w.starts(), "old\n");
+            } else {
+                // It needn't wait for the turn to end.
+                w.wait_output(&watch, "end");
+                w.scan_mid_turn();
+            }
+        });
+        if unread {
+            assert_eq!(w.next_wake(&id), (lines(&["READY two"]), vec![]));
+            assert!(w.scheduler.tick().tasks_ran.is_empty());
+            w.wait_output(&id, "end");
+        }
+        let news = (lines(&["READY three"]), lines(&["READY one"]));
+        assert_eq!(w.next_wake(&id), news);
+        assert!(w.scheduler.tick().tasks_ran.is_empty());
+        let wakes = if unread { 3 } else { 2 };
+        assert_eq!(w.record(&id).wakes, wakes);
+        assert_eq!(w.starts(), "old\nfixed\n");
+        assert_eq!(kept(&w), before);
+        w.call("cancel_scheduled_task", json!({"id": id}));
+    }
+}
+
+/// A script that got something wrong has often ended before the agent has fixed it.
+#[test]
+fn a_wake_turn_starts_its_watch_again_though_the_script_has_ended_since() {
+    let w = Arc::new(world());
+    let Some(id) = watch_of_a_script(&w, "exit 1") else {
+        return;
+    };
+    let watch = id.clone();
+    tune_in_its_own_wake(&w, &id, "restart", move |w, step, sent| {
+        if step == 1 {
+            w.fix_the_script();
+            w.touch("more");
+            assert!(wait_for(|| w.job(&watch).status == JobStatus::Exited));
+            w.scan_mid_turn();
+            assert_eq!(w.record(&watch).ended.unwrap().reason, "exited");
+        } else {
+            assert!(sent.contains("starts again by itself"), "{sent}");
+            w.scan_mid_turn();
+        }
+    });
+    assert_eq!(w.next_wake(&id), (lines(&["READY two"]), vec![]));
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.wait_output(&id, "end");
+    assert_eq!(w.next_wake(&id).0, ["READY three"]);
+    assert_eq!(w.starts(), "old\nfixed\n");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watch_told_to_start_again_does_so_when_the_daemon_stops_before_its_turn_ends() {
+    use std::os::unix::process::CommandExt;
+
+    const CHILD: &str = "stop-in-the-wake-turn-of-a-test-watch";
+    if std::env::args_os().next().unwrap() == CHILD {
+        let here = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&here).unwrap();
+        let w = Arc::new(open_world(dir, make_bundle(&here)));
+        let id = watch_of_a_script(&w, "sleep 60").unwrap();
+        let watch = id.clone();
+        tune_in_its_own_wake(&w, &id, "restart", move |w, step, sent| {
+            if step == 1 {
+                w.fix_the_script();
+                w.touch("more");
+                w.wait_output(&watch, "READY two");
+                return;
+            }
+            // Gone before any scan, and before the turn is over.
+            let accepted = sent.contains("starts again by itself");
+            eprintln!("{sent}");
+            std::process::exit(if accepted { 7 } else { 1 });
+        });
+        unreachable!("the turn went on after its daemon stopped");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg0(CHILD)
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(7));
+    let root = dir.path().join("watcher.ouro");
+    let w = open_world(dir, root);
+    w.clock.advance(60_000);
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap().remove(0).id;
+    assert_eq!(w.starts(), "old\n");
+    let mut told: Vec<Vec<String>> = Vec::new();
+    assert!(wait_for(|| {
+        w.clock.advance(1_000);
+        if !w.scheduler.tick().tasks_ran.is_empty() {
+            told.push(w.record(&id).wake.unwrap().lines);
+        }
+        told.last().is_some_and(|t| t == &["READY three"])
+    }));
+    // The wake that was cut off is finished first, and is no new one.
+    let news = [["READY one"], ["READY two"], ["READY three"]];
+    assert_eq!(told, news);
+    assert_eq!(w.record(&id).wakes, 3);
+    assert_eq!(w.starts(), "old\nfixed\n");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+#[test]
+fn pausing_a_watch_from_its_own_wake_turn_says_how_to_load_a_changed_script() {
+    let w = Arc::new(world());
+    let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+        return;
+    };
+    let watch = id.clone();
+    tune_in_its_own_wake(&w, &id, "paused", move |w, step, sent| {
+        if step == 2 {
+            assert!(sent.contains("use status `restart` now"), "{sent}");
+            assert_eq!(w.job(&watch).status, JobStatus::Running);
+        }
+    });
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
