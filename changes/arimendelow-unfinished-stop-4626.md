@@ -1,0 +1,1 @@
+`ouro-v2 down` no longer calls a daemon stopped while its process is still finishing. When the daemon has closed its port but hasn't ended within three seconds, `down` says `still_running`, names the process and keeps the daemon's record, so doctor on another machine doesn't advise starting a second copy. Run `down` again once the process has ended.

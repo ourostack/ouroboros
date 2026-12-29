@@ -886,6 +886,50 @@ fn test_copy_never_connects_senses_publishes_notes_or_runs_a_turn() {
     }
 }
 
+#[test]
+fn a_test_copy_starts_however_long_its_path_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("a-long-folder-name-".repeat(6));
+    std::fs::create_dir(&world).unwrap();
+    private_remote(&world);
+    let mut copy = Machine::new(&world, "test", "test");
+    copy.start_with(&["--test-copy"]);
+    let (home, root) = (copy.home.clone(), copy.root());
+    assert_eq!(run(&home, &root, &["down"])["ok"], true);
+    assert!(copy.daemon.take().unwrap().wait().unwrap().success());
+}
+
+#[test]
+fn a_daemon_that_closed_its_port_but_has_not_ended_is_not_recorded_as_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    private_remote(dir.path());
+    let mut copy = Machine::new(dir.path(), "busy", "busy");
+    copy.start();
+    let (home, root) = (copy.home.clone(), copy.root());
+    // What `down` meets while such a daemon finishes a turn: its record names a port that nobody
+    // listens on any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let record = root.join("state/daemon.json");
+    let mut desc: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    desc["addr"] = json!(addr);
+    std::fs::write(&record, desc.to_string()).unwrap();
+
+    let copies = || run(&home, &root, &["doctor"])["data"]["local_copies"][0].clone();
+    for _ in 0..2 {
+        let down = run(&home, &root, &["down"]);
+        assert_eq!(down["error"]["code"], "still_running", "{down}");
+        assert!(copies()["stopped_ms"].is_null(), "{}", copies());
+    }
+
+    let mut child = copy.daemon.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(run(&home, &root, &["down"])["ok"], true);
+    assert!(copies()["stopped_ms"].is_u64(), "{}", copies());
+}
+
 /// How often `file`'s command has started.
 fn starts(file: &Path) -> usize {
     std::fs::read_to_string(file).map_or(0, |text| text.lines().count())

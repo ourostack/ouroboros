@@ -2493,6 +2493,10 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
 
 /// The refusal for a sense socket path longer than this system allows.
 fn socket_path_refusal(p: &Parsed, root: &Path) -> Option<Box<OutcomeBuilder>> {
+    // A test copy makes no sense socket.
+    if has(p, "test-copy") {
+        return None;
+    }
     let path = flag(p, "sense-socket")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_sense_socket_path(root));
@@ -3606,6 +3610,29 @@ fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
         );
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
+    }
+    // It can close its port and still have a turn to finish. That isn't a stop yet.
+    let unfinished = || {
+        read_descriptor(root).is_some_and(|now| now.pid == desc.pid)
+            && !process_exited(&desc)
+            && copy_inventory::may_run(desc.pid)
+    };
+    while unfinished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if unfinished() {
+        let pid = desc.pid;
+        return refused(Box::new(failure(
+            "down",
+            "still_running",
+            format!(
+                "the daemon for `{agent}` no longer answers, but process {pid} hasn't ended.{stays}"
+            ),
+            format!(
+                "it may be finishing a turn; once process {pid} has ended, run `{TOOL_NAME} down --bundle {}` again",
+                ouro_core::ouro_cli::shell_word(&root.to_string_lossy())
+            ),
+        )));
     }
     // A copied record can point to another bundle. Only use the path we can derive here.
     #[cfg(windows)]
