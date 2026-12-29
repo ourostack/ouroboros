@@ -229,7 +229,15 @@ impl ApprovalStore for ArcStore {
         &self,
         session_id: &str,
     ) -> std::result::Result<Vec<ApprovalCheckpoint>, ApprovalError> {
-        self.list_session_approvals(session_id).map_err(store_err)
+        let mut approvals = self.list_session_approvals(session_id).map_err(store_err)?;
+        approvals.retain(|cp| {
+            cp.predecessor_id.is_some()
+                || cp
+                    .assistant_message_id
+                    .as_ref()
+                    .is_none_or(|id| !self.later_steps.contains(id))
+        });
+        Ok(approvals)
     }
 
     fn remove(&self, id: &str) -> std::result::Result<(), ApprovalError> {
@@ -978,6 +986,20 @@ impl ArcStore {
         Ok(FencedHistoryCommit::Committed {
             generation: new_gen,
         })
+    }
+
+    /// When resuming an earlier turn, don't infer a successor from an independent
+    /// approval in a later turn. Explicit links and all ownership checks still apply.
+    pub fn before_later_turns(&self, later: &[ouro_core::Message]) -> Self {
+        let mut handle = self.clone();
+        handle.later_steps = Arc::new(
+            later
+                .iter()
+                .filter(|m| m.role == ouro_core::Role::Assistant && m.has_tool_use())
+                .filter_map(|m| m.id.clone())
+                .collect(),
+        );
+        handle
     }
 
     pub fn for_direct_approval(
