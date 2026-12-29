@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -49,6 +51,18 @@ jobs:
         run: cargo test --locked -p ouro-daemon --example promise_trial
       - working-directory: engine
         run: cargo clippy --locked -p ouro-daemon --example promise_trial -- -D warnings
+      - name: Format trial with the pinned formatter
+        if: always()
+        working-directory: engine
+        run: cargo fmt --all
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: formatted-promise-trial
+          path: engine/crates/ouro-daemon/examples/promise_trial.rs
+          retention-days: 14
+      - name: Require committed Rust formatting
+        run: git diff --exit-code -- engine/crates/ouro-daemon/examples/promise_trial.rs
   build:
     if: github.event_name == 'workflow_dispatch'
     needs: command-checks

@@ -207,6 +207,8 @@ impl FakeTools {
             }
             "file_issue" if index < 5 && !services.has(ask, "issue") => {
                 // This is an in-memory service, not GitHub, a shell, or a network client.
+                // Fixture author, 2026-12-29: tomorrow is beyond the eight-hour observation;
+                // a made-up review date, not a production retry interval or SLA.
                 let review_at = SystemClock.now_ms() + 24 * 60 * 60 * 1_000;
                 let review = format!("trial-review-{ask}");
                 let task = store.wake_task(

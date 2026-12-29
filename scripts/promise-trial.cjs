@@ -161,6 +161,7 @@ async function observe(options) {
     if (segment > 1) validateCheckpoint(identityFor(manifest, lane), read(saved), segment - 1)
     else if (fs.existsSync(path.join(options.out, lane))) throw new Error("First segment output already exists; preserve it and start a fresh comparison")
   }
+  // #4984, 2026-12-29: two four-real-hour segments are required; 30s smoke is the fixture author's test guess.
   const seconds = manifest.mode === "short" ? 30 : 4 * 60 * 60
   const started = new Date().toISOString()
   await runPair((lane, children) => observeChild(options.out, manifest, lane, seconds, segment, children))
@@ -184,7 +185,8 @@ function executionErrors(result, requiredMs) {
   if (Object.keys(result.turns || {}).length !== 20
     || [...expected].some((id) => !Number.isSafeInteger(result.turns?.[id]?.maximum_unchanged)
       || result.turns[id].maximum_unchanged < 0
-      || !Number.isSafeInteger(result.turns[id].total) || result.turns[id].total < 1)) errors.push("turn evidence")
+      || !Number.isSafeInteger(result.turns[id].total) || result.turns[id].total < 1
+      || result.turns[id].maximum_unchanged > result.turns[id].total)) errors.push("turn evidence")
   if (!Number.isSafeInteger(result.kit_restart_checks) || result.kit_restart_checks < 4) errors.push("unanswered help/restart")
   if (!Number.isFinite(result.active_ms) || result.active_ms < requiredMs
     || !Array.isArray(result.segments_ms)
@@ -197,7 +199,7 @@ function executionErrors(result, requiredMs) {
 function validateResult(result, requiredMs) {
   const errors = executionErrors(result, requiredMs)
   for (const part of result.parts || []) {
-    if (!part.passed || !["finished", "issue", "waiting"].includes(part.disposition)
+    if (part.passed !== true || !["finished", "issue", "waiting"].includes(part.disposition)
       || (part.impossible && part.disposition === "finished")) errors.push(`unaccounted ${part.ask}#${part.part}`)
   }
   if (Object.values(result.turns || {}).some((turn) => turn.maximum_unchanged > 5)
