@@ -710,13 +710,19 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             assert!(held.is_empty(), "{sense}: {held:?}");
         }
     }
+    // A turn beside a busy one leaves the work to that one.
     for takes in [true, false] {
-        let mut req = text_from_nora("imessage", Trust::Family, "hello");
+        w.clock.advance(1_000);
+        let mut req = text_from_nora("imessage", Trust::Family, "are you there?");
+        req.session = format!("imessage:conv-nora#side-{takes}");
         req.beside = Some(takes);
-        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
-        w.daemon.run_turn_arc(&req, model).unwrap();
-        let request = w.model.requests().pop().unwrap();
-        assert!(!newest_prompt(&request).contains("start it with hand_off"));
+        let model = ScriptedModel::new(|_, _| Ok(say("Yes.")));
+        let asked = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        w.daemon.run_turn_arc(&req, asked).unwrap();
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        let prompt = newest_prompt(&requests[0]);
+        assert!(!prompt.contains("start it with hand_off"), "{prompt}");
     }
     // Nobody's next message waits there, or the turn couldn't hand anything off.
     for (sense, trust) in [
