@@ -31,7 +31,6 @@ vi.mock("child_process", () => ({
 
 // stop-process-tree.test.ts covers it, with real processes.
 vi.mock("../../repertoire/stop-process-tree", () => ({
-  commandsAreLeftRunning: vi.fn(() => false),
   endWithUs: vi.fn(() => vi.fn()),
   groupRemains: vi.fn(() => true),
   stopProcessTree: vi.fn(async () => undefined),
@@ -41,7 +40,13 @@ const habitOver = vi.hoisted(() => vi.fn())
 // habit-commands.test.ts covers it, with real processes.
 vi.mock("../../repertoire/habit-commands", () => ({
   habitCommandStarted: vi.fn(() => habitOver),
-  habitCommandsHaveEnded: vi.fn(() => false),
+}))
+
+// running-commands.test.ts covers it, with real processes.
+vi.mock("../../repertoire/running-commands", () => ({
+  commandIsKept: vi.fn(() => false),
+  commandStarted: vi.fn(() => vi.fn()),
+  commandsHaveEnded: vi.fn(() => false),
 }))
 
 vi.mock("../../repertoire/skills", () => ({
@@ -105,8 +110,9 @@ import { EventEmitter } from "events"
 import { getEventListeners } from "node:events"
 import { PassThrough } from "node:stream"
 import { resetShellSessions } from "../../repertoire/shell-sessions"
-import { habitCommandStarted, habitCommandsHaveEnded } from "../../repertoire/habit-commands"
-import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
+import { habitCommandStarted } from "../../repertoire/habit-commands"
+import { commandIsKept, commandsHaveEnded } from "../../repertoire/running-commands"
+import { endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const SHELL_OWNER = { agentName: "testagent", agentRoot: "/mock/repo/testagent" }
 
@@ -333,9 +339,9 @@ describe("shell tool", () => {
       expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
     })
 
-    it("leaves a command running when the turn ends because this process is shutting down", async () => {
+    it("leaves a command running when it outlives this process", async () => {
       const { child, controller, kill, result } = await fixture()
-      vi.mocked(commandsAreLeftRunning).mockReturnValueOnce(true)
+      vi.mocked(commandIsKept).mockReturnValueOnce(true)
       controller.abort()
       child.stdout.write("replaced it")
       child.emit("close", 0, null)
@@ -364,7 +370,7 @@ describe("shell tool", () => {
       }
 
       vi.mocked(spawn).mockClear()
-      vi.mocked(habitCommandsHaveEnded).mockReturnValueOnce(true)
+      vi.mocked(commandsHaveEnded).mockReturnValueOnce(true)
       await expect(shellToolDefinitions[0].handler({ command: "fixture" }, habit)).rejects.toThrow("did not start")
       expect(spawn).not.toHaveBeenCalled()
     })

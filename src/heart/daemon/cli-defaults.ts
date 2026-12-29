@@ -85,7 +85,14 @@ function spawnDetachedDaemonProcess(
   return { pid: child.pid ?? null }
 }
 
+/** The new daemon may stop a stuck old one, which must then leave the command that runs us alone. */
+async function markReplacing(): Promise<void> {
+  const { markReplacingOuro } = await import("../../repertoire/running-commands")
+  markReplacingOuro()
+}
+
 export async function defaultStartDaemonProcess(socketPath: string): Promise<{ pid: number | null }> {
+  await markReplacing()
   const launchdStarted = await startDaemonProcessViaLaunchd(socketPath)
   if (launchdStarted) return launchdStarted
   // An installed `ouro service` supervises the daemon; start it there so a crash is restarted.
@@ -149,6 +156,7 @@ export async function defaultStartDaemonForFrontend(
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agent)) {
     throw new Error("frontend daemon startup requires a safe agent name")
   }
+  await markReplacing()
   if (process.platform === "darwin") {
     bootoutDaemonLaunchAgentLabel(currentUserUid())
   }

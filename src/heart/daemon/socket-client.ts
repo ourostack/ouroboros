@@ -246,8 +246,8 @@ export function sendDaemonCommand(
   })
   if (command.kind !== "daemon.stop") return send()
   // Loaded only here, so other commands start without it.
-  return import("../../repertoire/habit-commands").then(({ keepHabitCommandAroundUs }) => {
-    keepHabitCommandAroundUs()
+  return import("../../repertoire/habit-commands").then(({ keepCommandAroundUs }) => {
+    keepCommandAroundUs()
     return send()
   })
 }

@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { valueHider } from "./hidden-values"
+import { commandStarted, commandsHaveEnded } from "./running-commands"
+import { stopProcessTree } from "./stop-process-tree"
 import { TOOL_MAX_CHARS } from "./tool-limits"
 
 export interface ShellSession {
@@ -34,6 +36,7 @@ function lineTail(text: string, owner: ShellSessionOwner): string {
 
 /** Runs in `cwd` when given, else in the owner's home. */
 export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, cwd?: string): ShellSession {
+  if (commandsHaveEnded()) throw new Error("the command did not start because Ouro is stopping")
   const id = randomUUID()
   const proc = spawn("sh", ["-c", command], {
     cwd: cwd ?? owner.agentRoot,
@@ -52,6 +55,20 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
       startedAt: Date.now(),
     },
     lines: [],
+  }
+
+  if (proc.pid) {
+    const pid = proc.pid
+    let stopping = false
+    const over = commandStarted(pid, () => {
+      stopping = true
+      stopProcessTree(pid).catch((error: unknown) => {
+        emitNervesEvent({ level: "warn", component: "repertoire", event: "repertoire.shell.background_left", message: "could not end a background command as this process stops", meta: { id, pid, error: String(error) } })
+      }).finally(over)
+    })
+    // Once the shell has ended its number may become another program's, so nothing can be stopped by it.
+    // While it is being stopped, what it started may take longer to end than the shell does.
+    proc.once("exit", () => { if (!stopping) over() })
   }
 
   // Each stream's line that hasn't ended yet. A line can arrive in two pieces, and a saved key split over two lines isn't recognised.

@@ -217,12 +217,17 @@ describe("daemon CLI default dependency branches", () => {
         bootoutLaunchAgentByLabel,
       }))
 
+      const markReplacingOuro = vi.fn(() => expect(spawn).not.toHaveBeenCalled())
+      vi.doMock("../../../repertoire/running-commands", () => ({ markReplacingOuro }))
       const { defaultStartDaemonForFrontend } = await import("../../../heart/daemon/cli-defaults")
       await expect(defaultStartDaemonForFrontend("/tmp/frontend.sock", "../boss"))
         .rejects.toThrow("safe agent name")
       await expect(defaultStartDaemonForFrontend("/tmp/frontend.sock", "boss"))
         .resolves.toEqual({ pid: 54321 })
       expect(bootoutLaunchAgentByLabel).toHaveBeenCalledOnce()
+
+      expect(markReplacingOuro).toHaveBeenCalledOnce()
+      markReplacingOuro.mockImplementation(() => undefined)
 
       restorePlatform()
       restorePlatform = withProcessPlatform("linux")
