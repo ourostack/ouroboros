@@ -1228,10 +1228,13 @@ impl BackgroundScheduler {
                 }),
                 None => Vec::new(),
             };
-            let over = |c: &Copies| {
-                let carries = c.still_carries(&claimed.task.id);
-                c.ran(&run_key) || carries.is_ok_and(|c| c == CarryOn::Over)
-            };
+            let carries = copies.and_then(|c| c.carries_now(&claimed.task.id).ok());
+            if carries == Some(CarryOn::Leave) {
+                let left = arc.release_scheduled_task_claim(&claimed);
+                report.errors.extend(left.err().map(|e| e.to_string()));
+                continue;
+            }
+            let over = |c: &Copies| c.ran(&run_key) || carries == Some(CarryOn::Over);
             if given_up.contains(&run_key) || copies.is_some_and(over) {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));

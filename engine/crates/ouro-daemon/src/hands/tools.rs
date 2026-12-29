@@ -1358,7 +1358,7 @@ impl DaemonTools {
                     if announced.is_ok()
                         && let Some(why) = copies.gives_way(&idempotency_key, from, &known, cancel)
                     {
-                        copies.after_send(&idempotency_key, true);
+                        copies.gave_way(&idempotency_key);
                         return Err(why);
                     }
                 }
@@ -1461,7 +1461,7 @@ impl DaemonTools {
         if let Some(copies) = copies.filter(|_| unannounced.is_none())
             && let Some(why) = copies.gives_way(&idempotency_key, &ctx.session_id, &known, cancel)
         {
-            copies.after_send(&idempotency_key, true);
+            copies.gave_way(&idempotency_key);
             return Err(why);
         }
         if attachments.is_empty() {

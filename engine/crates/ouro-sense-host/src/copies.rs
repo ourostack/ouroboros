@@ -43,7 +43,8 @@ pub trait Copies: Send + Sync {
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
     /// Whether this copy goes on with its own turn `key`, which a restart cut off: `Done` when
-    /// another took it up meanwhile, `Wait` until that is known.
+    /// another took it up meanwhile, `Wait` until that is known. `key` may be of a message that
+    /// joined the turn.
     fn carried_on(&self, _key: &str) -> Say {
         Say::Act
     }
@@ -101,7 +102,7 @@ impl Host {
             job.came_from.is_some()
                 || job.every_copy_hears()
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
-                || !copies.alone() && self.was_begun(&job)
+                || !copies.alone() && self.begun_as(&job).is_some()
                 || lock(&self.inner.held).iter().any(|held| {
                     held.params.transport == job.params.transport
                         && held.params.conversation_id == job.params.conversation_id
@@ -157,19 +158,20 @@ impl Host {
         }
     }
 
-    /// Whether a turn for `job` began before, and a restart may have cut it off.
-    fn was_begun(&self, job: &Job) -> bool {
-        let turn = self.inner.store.turn_attempt(&job.key).ok().flatten();
-        turn.is_some_and(|t| t.attempts > 0)
+    /// The turn that may have had `job` before a restart cut it off. A message replayed under its
+    /// own key can have joined another turn that didn't get to save so; the copies know.
+    fn begun_as(&self, job: &Job) -> Option<String> {
+        let replayed = job.burst.clone().filter(|turn| !turn.is_empty());
+        replayed.or_else(|| {
+            let turn = self.inner.store.turn_attempt(&job.key).ok().flatten();
+            turn.filter(|t| t.attempts > 0).map(|_| job.key.clone())
+        })
     }
 
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
         if job.came_from.is_none() && !job.every_copy_hears() {
-            return if self.was_begun(job) {
-                copies.carried_on(&job.key)
-            } else {
-                Say::Act
-            };
+            let begun = self.begun_as(job);
+            return begun.map_or(Say::Act, |turn| copies.carried_on(&turn));
         }
         let p = &job.params;
         // What this copy failed to answer may have been answered by another one since.

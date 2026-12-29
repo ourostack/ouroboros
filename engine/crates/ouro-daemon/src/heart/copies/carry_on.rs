@@ -16,6 +16,7 @@ use super::{
     State, lock, task_run,
 };
 use crate::TurnRequest;
+use crate::hands::tools::in_chat;
 use crate::heart::scheduler::is_occurrence;
 use ouro_arc::{RecentTurn, ScheduledTask, TurnStatus, answers, format_iso8601_utc};
 use ouro_core::exec::Trust;
@@ -36,6 +37,9 @@ pub(super) struct Unfinished {
     /// The sense its message came in on, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sense: Option<String>,
+    /// The messages that joined it after it began, by key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    joined: Vec<String>,
 }
 
 /// What becomes of a task that carries on another copy's turn.
@@ -96,12 +100,14 @@ impl Peer {
 }
 
 impl State {
-    /// The ids of the carrying tasks the other copies began.
+    /// The ids of the carrying tasks the other copies are on or finished. One that failed there
+    /// gave the person nothing, so it stands in nobody's way.
     fn carried_on(&self) -> HashSet<&str> {
         let notes = self.peers.values().map(|p| &p.note);
         notes
             .flat_map(|n| {
-                let begun = n.turns.iter().filter(|t| t.state != "queued");
+                let begun = n.turns.iter();
+                let begun = begun.filter(|t| matches!(t.state.as_str(), "running" | "done"));
                 let begun = begun.filter_map(|t| task_of(&t.key));
                 n.carried.iter().map(String::as_str).chain(begun)
             })
@@ -143,6 +149,7 @@ impl Copies {
                     asked: with_files(&ask.text, ask.files, name),
                     trust: ask.trust,
                     sense: Some(ask.sense_id.clone()),
+                    joined: ask.joined.clone(),
                 })
             } else {
                 let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
@@ -165,6 +172,7 @@ impl Copies {
                         asked: with_files(&asked, req.media.len(), name),
                         trust: req.trust,
                         sense: None,
+                        joined: Vec::new(),
                     })
                 } else {
                     // A chat's turn goes on only once its sense is back.
@@ -176,15 +184,15 @@ impl Copies {
         Ok(found)
     }
 
-    /// The ids of the carrying tasks begun here, kept as long as a copy that was away may come
-    /// back to its turn.
+    /// The ids of the carrying tasks begun here that didn't fail, kept as long as a copy that was
+    /// away may come back to its turn.
     pub(super) fn carried_here(
         &self,
         tasks: &[ScheduledTask],
         now: u64,
     ) -> ouro_arc::Result<Vec<String>> {
         let mut begun = Vec::new();
-        for task in tasks {
+        for task in tasks.iter().filter(|t| t.status != "failed") {
             let Some((at, run)) = run_of(&task.id) else {
                 continue;
             };
@@ -276,6 +284,41 @@ impl Copies {
         })
     }
 
+    /// [`Self::still_carries`], after reading the notes again before a first start: the copy it was
+    /// made for may have answered since.
+    pub(crate) fn carries_now(&self, id: &str) -> ouro_arc::Result<CarryOn> {
+        if let Some((_, run)) = run_of(id)
+            && !(self.store.turn_attempt(&run)?).is_some_and(|t| t.attempts > 0)
+        {
+            let _ = self.read(&(self.here)().senses);
+        }
+        self.still_carries(id)
+    }
+
+    /// For a turn in `session` that carries on another copy's and writes to the chat that one was
+    /// asked in: the turn, and who has it, once that copy has answered it after all. Marked done
+    /// alone it may only have been left to this one.
+    pub(super) fn answered_after_all(
+        &self,
+        session: &str,
+        sense: &str,
+        to: &str,
+    ) -> Option<(String, String)> {
+        if !carries_on(session) || !in_chat(&self.asked_in(session), sense, to) {
+            return None;
+        }
+        let _ = self.read(&(self.here)().senses);
+        let id = session.strip_prefix("scheduled:")?;
+        let state = lock(&self.state);
+        state.peers.values().find_map(|p| {
+            let mut turns = p.note.turns.iter();
+            let turn = turns.find(|t| {
+                t.state == "done" && t.went_out == Some(true) && id.starts_with(&carries(&t.key))
+            })?;
+            Some((turn.key.clone(), p.note.name.clone()))
+        })
+    }
+
     /// Whether a copy carried on the turn `key`, this one included. Should that one die in turn,
     /// its task is finished by the next, so nobody goes back to the turn itself.
     pub(super) fn carried(&self, key: &str) -> bool {
@@ -294,13 +337,20 @@ impl Copies {
     }
 
     /// Whether this copy goes on with its own turn `key` after a restart. It first tells the
-    /// others it is back and reads what they did, though not for ever.
+    /// others it is back and reads what they did, though not for ever. A message that had joined
+    /// a turn goes the way of that turn.
     pub(super) fn goes_on_with(&self, key: &str) -> Say {
-        let known = {
+        let (known, turn) = {
             let state = lock(&self.state);
-            state.noted_ms != 0 && state.read_ms != 0 || self.clock.now_ms() >= state.settle_until
+            let known = state.noted_ms != 0 && state.read_ms != 0
+                || self.clock.now_ms() >= state.settle_until;
+            let turn = state
+                .was_on
+                .iter()
+                .find(|u| u.joined.iter().any(|k| k == key));
+            (known, turn.map_or(key.to_string(), |u| u.key.clone()))
         };
-        if self.carried(key) {
+        if self.carried(&turn) {
             Say::Done
         } else if known {
             Say::Act

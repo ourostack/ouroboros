@@ -175,6 +175,15 @@ impl Copies {
         self.kick();
     }
 
+    /// The send `key`, announced here, gave way to another copy's and never left. That copy may be
+    /// waiting to hear so before it sends, so it is told at once.
+    pub(crate) fn gave_way(&self, key: &str) {
+        lock(&self.state).sending.remove(key);
+        if self.publish(false).is_err() {
+            self.kick();
+        }
+    }
+
     /// Whether this copy has told of the send `key`, so that making it again is another try.
     pub(crate) fn announced(&self, key: &str) -> bool {
         lock(&self.state).sending.contains_key(key)
@@ -390,9 +399,16 @@ impl Copies {
             job.is_some_and(|job| same_chat(job) == same_chat(&s.from))
         };
         let mut other_words = false;
-        let state = lock(&self.state);
         let (mut keys, mut told) = (Vec::new(), Vec::new());
         let (mut look, mut wait) = (false, false);
+        if let Some((turn, name)) = self.answered_after_all(session, sense, to) {
+            keys.push(turn);
+            look = true;
+            told.push(format!(
+                "your copy on {name} was only slow, and has since answered in this chat itself."
+            ));
+        }
+        let state = lock(&self.state);
         for peer in state.peers.values() {
             let there: Vec<&Sent> = (peer.note.sends.iter().flatten())
                 .filter(|s| {
@@ -547,8 +563,15 @@ impl Copies {
             }
             let first =
                 place_in_line(&self.place.machine, &mine.to) < place_in_line(&machine, &mine.to);
-            if !first || cancel.is_cancelled() || Instant::now() >= end {
+            if !first {
                 return gives("is writing to this chat now");
+            }
+            if cancel.is_cancelled() || Instant::now() >= end {
+                return Some(format!(
+                    "not sent yet: your copy on {name} is on the same job and was about to write \
+                     to this chat, but hasn't said how that went. Look in the chat first. If it \
+                     isn't there, make the same call again."
+                ));
             }
             met = Some((machine, send.key));
             std::thread::sleep(Duration::from_millis(500));

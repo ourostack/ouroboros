@@ -1239,8 +1239,102 @@ mod promises {
             assert!(std::time::Instant::now() < until, "the turn never began");
             std::thread::sleep(Duration::from_millis(20));
         }
+        // A note of the same moment as the last one isn't read again.
+        w.clock.advance(1);
         a.copies.beat();
         (w, a, b, heard, teams, hangs)
+    }
+
+    fn carrying_task(c: &Copy) -> Option<ouro_arc::ScheduledTask> {
+        let mut tasks = c.store.list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.id.starts_with("carry-on-"));
+        tasks.pop()
+    }
+
+    #[test]
+    fn an_answer_given_just_before_the_other_copy_starts_is_not_given_again() {
+        let step = |w: &World, b: &Copy| {
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+        };
+        let steps = {
+            let (w, _a, b, _heard, _teams, hangs) = asked_in_teams();
+            let mut steps = 0;
+            while carrying_task(&b).is_none() {
+                steps += 1;
+                assert!(steps < 20, "nobody took it up");
+                step(&w, &b);
+                b.scheduler.tick();
+            }
+            hangs.store(false, SeqCst);
+            steps
+        };
+        let (w, a, b, heard, _teams, hangs) = asked_in_teams();
+        for _ in 1..steps {
+            step(&w, &b);
+            b.scheduler.tick();
+        }
+        step(&w, &b);
+        assert!(carrying_task(&b).is_none());
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(heard.0.lock().unwrap().len(), 1);
+        a.copies.beat();
+        b.scheduler.tick();
+        assert_eq!(carrying_task(&b).unwrap().status, "completed");
+        w.pass(5 * MINUTE, &[&a, &b]);
+        assert_eq!(b.asked("question one"), 0, "answered twice");
+        assert_eq!(heard.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_late_answer_still_goes_out_when_the_copy_that_took_it_up_failed() {
+        let (w, a, b, heard, _teams, hangs) = asked_in_teams();
+        b.model.refused.store(true, SeqCst);
+        for _ in 0..30 {
+            w.clock.advance(MINUTE);
+            b.copies.beat();
+            b.scheduler.tick();
+            if carrying_task(&b).is_some_and(|t| t.status == "failed") {
+                break;
+            }
+        }
+        assert_eq!(carrying_task(&b).unwrap().status, "failed");
+        b.copies.beat();
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(heard.0.lock().unwrap().len(), 1, "nobody answered");
+    }
+
+    #[test]
+    fn a_message_that_joined_a_turn_is_answered_with_it_and_only_once() {
+        let (w, a, b, heard, teams, hangs) = asked_in_teams();
+        let two = InboundParams {
+            idempotency_key: "teams:chat:two".into(),
+            content_blocks: w.message("two").content_blocks,
+            ..w.in_teams()
+        };
+        assert!(teams.send_inbound(&two).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !(a.host.running_asks().values()).any(|ask| ask.joined == ["teams:chat:two"]) {
+            assert!(std::time::Instant::now() < until, "it never joined");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        w.clock.advance(1);
+        a.copies.beat();
+        drop((teams, a));
+        w.pass(5 * MINUTE, &[&b]);
+        assert_eq!(b.asked("question two"), 1, "nobody took it up");
+
+        let back = w.start("mini");
+        let _teams = w.connect(&back, Capabilities::default(), heard.clone());
+        for _ in 0..12 {
+            w.pass(15 * SECOND, &[&back, &b]);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(back.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(back.asked("question"), 0, "answered twice");
+        hangs.store(false, SeqCst);
     }
 
     #[test]
@@ -1258,6 +1352,7 @@ mod promises {
         let (w, a, b, _heard, teams, hangs) = asked_in_teams();
         drop((teams, a));
         let back = w.start("mini");
+        w.clock.advance(1);
         back.copies.beat();
         drop(back);
         w.pass(5 * MINUTE, &[&b]);

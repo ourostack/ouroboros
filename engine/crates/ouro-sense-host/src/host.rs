@@ -414,6 +414,8 @@ pub struct Asked {
     /// Their messages' words, in the order they came.
     pub text: String,
     pub files: usize,
+    /// The keys of the messages that joined it after the first, those it is yet to read too.
+    pub joined: Vec<String>,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -1193,7 +1195,8 @@ impl Host {
             let turns = convs.values().map(|c| &c.turn);
             turns
                 .map(|t| {
-                    let jobs = std::iter::once(&t.opening).chain(&t.absorbed);
+                    let steers = t.mailbox.iter().flat_map(|m| m.steers.iter().flatten());
+                    let jobs = std::iter::once(&t.opening).chain(&t.absorbed).chain(steers);
                     (t.key.clone(), jobs.cloned().collect())
                 })
                 .collect()
@@ -1205,7 +1208,10 @@ impl Host {
                 trust: Trust::Family,
                 text: String::new(),
                 files: 0,
+                joined: Vec::new(),
             };
+            let joined = jobs[1..].iter().filter(|j| !j.is_handed());
+            asked.joined.extend(joined.map(|j| j.key.clone()));
             for job in jobs.iter().filter(|j| !j.is_handed()) {
                 let friends = self.inner.friends.as_ref();
                 let sender = identity::bind_inbound(binding, friends, &job.params, || false);
