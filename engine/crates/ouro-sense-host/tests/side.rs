@@ -7,13 +7,14 @@ use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::relay::{Handed, Relayed};
-use ouro_sense_host::runner::{TurnReply, TurnRequest};
+use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SEC: u64 = 1_000;
+const NOW: u64 = 1_800_000_000_000;
 const SIDE: &str = "chat-dm:c1#side";
 
 /// A chat whose own turns do what the test says, and whose side turns say "side: " and their
@@ -59,7 +60,16 @@ impl Chat {
             }
             TurnReply::Text(format!("side: {nth}"))
         });
-        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        Self::on(caps, runner, side, beside)
+    }
+
+    fn on(
+        caps: Capabilities,
+        runner: Arc<FnRunner>,
+        side: Arc<Mutex<Vec<String>>>,
+        beside: Arc<Gate>,
+    ) -> Self {
+        let clock = Arc::new(ManualClock::new(NOW));
         let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
         let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
         assert!(client.wait_connected(T));
@@ -152,6 +162,50 @@ fn a_word_from_the_busy_turn_stops_the_clock() {
     let asked = chat.side(1);
     assert!(asked.contains("what time's the van?"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == [said, "side: 1"]);
+    chat.end(&gate);
+}
+
+#[test]
+fn a_question_is_answered_while_one_approved_call_runs_and_another_waits() {
+    let (gate, side) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let asked = side.clone();
+    let mut runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            let mut asked = asked.lock().unwrap();
+            asked.push(req.text.clone());
+            return TurnReply::Text(format!("side: {}", asked.len()));
+        }
+        match req.text.split_once("/ask ") {
+            Some((_, tool)) => TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: format!("cp-{tool}"),
+                digest: format!("dig-{tool}"),
+                summary: format!("Run `{tool}`"),
+                min_trust: Trust::Friend,
+                expires_at_ms: NOW + 900 * SEC,
+            }),
+            None => TurnReply::Silent,
+        }
+    });
+    let held = gate.clone();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |_| {
+        held.pass();
+        TurnReply::Silent
+    });
+    let chat = Chat::on(typing(), runner, side, Arc::new(Gate::default()));
+    for (key, text) in [("k1", "/ask deploy"), ("k2", "/ask publish")] {
+        chat.nora(key, text);
+        assert!(chat.rig.host.wait_idle(T));
+    }
+    chat.nora("k3", "1");
+    gate.wait_reached(1);
+    // The answer to the other card waits its turn, and isn't a question to answer from the side.
+    chat.nora("k4", "3");
+    chat.pass(60);
+    assert!(chat.asked().is_empty());
+    chat.nora("k5", "how's it going?");
+    chat.pass(30);
+    let asked = chat.side(1);
+    assert!(asked.contains("how's it going?"), "{asked}");
     chat.end(&gate);
 }
 
