@@ -12,21 +12,6 @@ use ouro_daemon::senses::peers::this_kvm;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) struct Missing {
-    name: &'static str,
-    without: &'static str,
-    state: State,
-}
-
-enum State {
-    /// The daemon downloads it.
-    Downloads(Waiting),
-    /// Someone installs it, like this.
-    Install(&'static str),
-    /// The same, and `ouro-v2` runs without it.
-    Optional(&'static str),
-}
-
 pub(crate) fn photo_report(
     status: Option<&Value>,
     local: impl FnOnce() -> Option<(String, Option<Waiting>)>,
@@ -71,6 +56,21 @@ fn linux_photos(missing: Option<(String, Option<Waiting>)>) -> (Line, Value) {
     };
     let items = json!([{"name": "ffmpeg", "problem": says, "fix": fix}]);
     (tools_line(says, fix.map(String::from)), items)
+}
+
+pub(crate) struct Missing {
+    name: &'static str,
+    without: &'static str,
+    state: State,
+}
+
+enum State {
+    /// The daemon downloads it.
+    Downloads(Waiting),
+    /// Someone installs it, like this.
+    Install(&'static str),
+    /// The same, and `ouro-v2` runs without it.
+    Optional(&'static str),
 }
 
 pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
