@@ -475,28 +475,29 @@ pub(crate) fn last_word(data: &Value, copy: &Value) -> Last {
         .flatten()
         .filter(|s| copy["machine"].is_string() && s["machine"] == copy["machine"])
         .collect();
-    let mut open = starts
-        .iter()
-        .filter(|s| s["stopped"] != true && s["reported_gone"].is_null());
-    let since = |at: &Value| at.as_u64().is_some_and(|at| Some(at) >= seen);
-    if copy["stopped"] == true {
-        return if open.any(|s| s["last_seen_ms"].as_u64() > seen) {
-            Last::Unheard
-        } else {
-            Last::Stopped
-        };
+    // A record is up to 15 minutes old while its copy runs, so an open one need not be newer than
+    // a note that says stopped: another copy on that machine may have written it.
+    let open = starts.iter().any(|s| {
+        s["stopped"] != true
+            && s["reported_gone"].is_null()
+            && (copy["stopped"] != true || s["silent"] != true || s["last_seen_ms"].as_u64() > seen)
+    });
+    if open {
+        return Last::Unheard;
     }
-    if open.next().is_some() {
-        Last::Unheard
-    } else if starts.iter().any(|s| since(&s["reported_gone"]["at_ms"])) {
-        Last::Gone
-    } else if starts
+    let closed = starts
         .iter()
-        .any(|s| s["stopped"] == true && since(&s["last_seen_ms"]))
+        .filter_map(|s| match s["reported_gone"]["at_ms"].as_u64() {
+            Some(at) => Some((at, Last::Gone)),
+            None => Some((s["last_seen_ms"].as_u64()?, Last::Stopped)),
+        });
+    match closed
+        .filter(|(at, _)| Some(*at) >= seen)
+        .max_by_key(|(at, _)| *at)
     {
-        Last::Stopped
-    } else {
-        Last::Unheard
+        Some((_, last)) => last,
+        None if copy["stopped"] == true => Last::Stopped,
+        None => Last::Unheard,
     }
 }
 

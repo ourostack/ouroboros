@@ -1500,8 +1500,11 @@ fn copies_line(data: &Value) -> Line {
             let stopped = names(&|_, last| *last == Last::Stopped);
             // A daemon on a busy machine or behind a slow remote is unheard too.
             let late = names(&|c, last| *last == Last::Unheard && only_late(c));
-            let quiet = names(&|c, last| *last == Last::Unheard && !only_late(c));
-            let only = if late.is_empty() && quiet.is_empty() {
+            let quiet = names(&|c, last| {
+                *last == Last::Unheard && !only_late(c) && c["stopped"] != true
+            });
+            let back = names(&|c, last| *last == Last::Unheard && c["stopped"] == true);
+            let only = if late.is_empty() && quiet.is_empty() && back.is_empty() {
                 format!("Only {alive} is alive, so if it goes down, the agent goes dark")
             } else {
                 format!("Only {alive} is known to be alive. If no other copy is, the agent goes dark when it goes down")
@@ -1519,6 +1522,12 @@ fn copies_line(data: &Value) -> Line {
                 steps.push(format!(
                     "{} may be running with a late note: run `ouro-v2 doctor` again in a few minutes. If that still shows it, {ask}",
                     and_list(&late)
+                ));
+            }
+            if !back.is_empty() {
+                steps.push(format!(
+                    "a copy on {} may be running, by a start record that is still open: run `ouro-v2 doctor` again in a few minutes. If that still shows it, {ask}",
+                    and_list(&back)
                 ));
             }
             if !quiet.is_empty() {
@@ -2765,7 +2774,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.push(Line {
             unread: true,
             ..Line::green("quiet copy", format!(
-                "{machine} ({build}){seen}: not confirmed stopped. Run `ouro-v2 doctor` there, then `ouro-v2 down --bundle <path>` there for the intended copy{gone}"
+                "{machine} ({build}){seen}: not confirmed stopped. To stop it, run `ouro-v2 doctor` there, then `ouro-v2 down --bundle <path>` there for the intended copy{gone}"
             ))
         });
     }
@@ -4636,17 +4645,31 @@ for line in sys.stdin:
     #[test]
     fn a_start_record_newer_than_the_note_decides_whether_a_copy_is_to_be_started() {
         let up = "start the copy on studio with `ouro-v2 up` there";
-        // Started again since the note that says it stopped.
-        let (_, _, fix, _) = of_studio(
-            json!({"stopped": true}),
-            start_of_studio(false, 2_000, Value::Null),
-        );
-        assert!(!fix.contains("ouro-v2 up"), "{fix}");
-        // An open record from before that stop doesn't undo it.
-        let (_, _, fix, _) = of_studio(
-            json!({"stopped": true}),
-            start_of_studio(false, 900, Value::Null),
-        );
+        let stopped = || json!({"stopped": true});
+        // Started again since the note that says it stopped, or another copy there still runs.
+        for seen in [2_000, 900] {
+            let (_, says, fix, _) = of_studio(stopped(), start_of_studio(false, seen, Value::Null));
+            assert!(fix.starts_with("a copy on studio may be running"), "{fix}");
+            assert!(
+                !fix.contains("ouro-v2 up") && !fix.contains("quiet"),
+                "{fix}"
+            );
+            assert!(says.contains("Only mini is known to be alive"), "{says}");
+        }
+        // One silent since before that stop doesn't undo it.
+        let mut old = start_of_studio(false, 900, Value::Null);
+        old["copy_starts"][0]["silent"] = json!(true);
+        let (_, _, fix, _) = of_studio(stopped(), old);
+        assert_eq!(fix, up);
+        // It started again after its stop, and then its machine was reported gone.
+        let gone = start_of_studio(false, 2_000, json!({"at_ms": 3_000}));
+        let (_, _, fix, _) = of_studio(stopped(), gone.clone());
+        assert!(fix.starts_with("add a copy on another machine"), "{fix}");
+        // Another copy there stopped later than that report, so the machine is back.
+        let mut both = gone;
+        let later = start_of_studio(true, 4_000, Value::Null)["copy_starts"][0].clone();
+        both["copy_starts"] = json!([both["copy_starts"][0], later]);
+        let (_, _, fix, _) = of_studio(json!({}), both);
         assert_eq!(fix, up);
         // It crashed, and `down` recorded the stop.
         let (_, says, fix, _) = of_studio(json!({}), start_of_studio(true, 2_000, Value::Null));
