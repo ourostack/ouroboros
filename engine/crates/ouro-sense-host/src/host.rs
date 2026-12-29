@@ -3759,10 +3759,13 @@ impl Host {
                 ("detail", json!(detail)),
             ],
         );
-        if matches!(status, Some(Err(_))) {
+        let clean_start_after_failed_save =
+            retryable && !outage && max > 0 && ctx.attempt >= max && matches!(status, Some(Err(_)));
+        if matches!(status, Some(Err(_))) && !clean_start_after_failed_save {
             self.book_replay(ctx.job, ctx.attempt);
         }
-        let abandoned = matches!(status, Some(Ok(TurnStatus::Abandoned)));
+        let abandoned =
+            matches!(status, Some(Ok(TurnStatus::Abandoned))) || clean_start_after_failed_save;
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
         if matches!(status, Some(Ok(TurnStatus::Pending))) {

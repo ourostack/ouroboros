@@ -516,6 +516,53 @@ fn a_store_read_failure_while_checking_for_an_approval_rebooks_the_turn() {
 }
 
 #[test]
+fn a_failed_last_attempt_save_still_runs_its_clean_start() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let clean_starts = Arc::new(AtomicUsize::new(0));
+    let runner = {
+        let (runs, clean_starts) = (Arc::clone(&runs), Arc::clone(&clean_starts));
+        FnRunner::new(move |req, _| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            if req.clean_context {
+                clean_starts.fetch_add(1, Ordering::SeqCst);
+                TurnReply::Text("clean-start answer".into())
+            } else {
+                TurnReply::Failed {
+                    retryable: true,
+                    outage: false,
+                    detail: "transient model failure".into(),
+                }
+            }
+        })
+    };
+    let (rig, _) = rig(runner, |c| c.max_turn_attempts = 1);
+    let (client, rec) = connected(&rig, text_caps());
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_clean_start_save BEFORE UPDATE ON turn_attempts \
+         WHEN NEW.status = 'running' AND NEW.last_error IS NOT NULL \
+         BEGIN SELECT RAISE(FAIL, 'injected clean-start save failure'); END;",
+    )
+    .unwrap();
+    client.send_inbound(&dm("m1", "are you there?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(clean_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Abandoned);
+    assert_eq!(
+        rec.texts()
+            .iter()
+            .filter(|text| text.as_str() == "clean-start answer")
+            .count(),
+        1
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(clean_starts.load(Ordering::SeqCst), 1);
+    db.execute_batch("DROP TRIGGER fail_clean_start_save;")
+        .unwrap();
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
