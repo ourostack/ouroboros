@@ -71,7 +71,9 @@ fn identity_fixture() {
         let id = jobs
             .start(
                 &spec,
-                "printf 'started\\n' >> launches; while [ ! -f release ]; do /bin/sleep 0.1; done",
+                // 60 s: #4820 fixture, 2026-12-29; bound even a failed helper's synthetic job,
+                // generously beyond the few restart checks; guess.
+                "printf 'started\\n' >> launches; remaining=600; while [ ! -f release ] && [ \"$remaining\" -gt 0 ]; do /bin/sleep 0.1; remaining=$((remaining - 1)); done",
                 dir,
                 "synthetic-identity",
             )
