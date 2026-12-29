@@ -1129,6 +1129,108 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
     assert!(blocks.any(booked));
 }
 
+fn look_step(tokens: u64) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+        ModelEvent::Usage(Usage {
+            input_tokens: tokens,
+            ..Usage::default()
+        }),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ]
+}
+
+/// Only what a turn's own request held makes it large, or a cut it saved before it failed.
+#[test]
+fn a_cut_is_made_once_whatever_becomes_of_the_turns_around_it() {
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(look_step(0)),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "Is the gate shut?"));
+    assert!(host.wait_idle(WAIT));
+    // About 200,000 tokens.
+    let long = format!("Read this: {}", "harbour ".repeat(100_000));
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+    turn(&world, &long, Trust::Family, &model);
+
+    // This one trims the chat, takes a step and fails.
+    let mut request = TurnRequest::new(CHAT, "What was that?");
+    request.inbound_key = Some(world.next_key("turn"));
+    request.trust = Trust::Family;
+    let failing = ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(look_step(1_000)),
+        _ => Err(ModelError::Unavailable("down".into())),
+    }));
+    world.daemon.run_turn(&request, &failing).unwrap_err();
+    let untrimmed = |text: &str| {
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+        assert_eq!(
+            turn(&world, text, Trust::Family, &model).trimmed_messages,
+            0,
+            "{text}"
+        );
+        let request = model.requests().pop().unwrap();
+        let texts: Vec<_> = request.messages.iter().map(|m| m.text()).collect();
+        assert!(!texts.iter().any(|t| t.contains("Read this: harbour")));
+        texts
+    };
+    untrimmed("And now?");
+
+    // The waiting turn has all of the chat back for its own request, which is a large one.
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, _| Ok(reply(250_000)))));
+    let before = world.model.requests.lock().unwrap().len();
+    clock.advance(3_600_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(WAIT));
+    let retried = world.model.requests.lock().unwrap()[before..].to_vec();
+    assert_eq!(retried.len(), 1);
+    let holds = |m: &ouro_core::Message| m.text().contains("Read this: harbour");
+    assert!(retried[0].messages.iter().any(holds));
+    let texts = untrimmed("Thanks");
+    assert!(!texts.last().unwrap().contains("Older messages left"));
+    assert!(texts.iter().any(|t| t.contains("And now?")));
+}
+
+#[test]
+fn a_turn_too_long_for_the_model_keeps_its_question_and_steps_in_the_chat() {
+    let (world, _) = World::at_send_time();
+    let mut request = TurnRequest::new(CHAT, "Which gate is it?");
+    request.inbound_key = Some(world.next_key("gate"));
+    request.trust = Trust::Family;
+    let interrupted = ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::TextDelta("The first half".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ]),
+        1 => Ok(look_step(1_000)),
+        _ => Err(ModelError::InvalidRequest("interrupted".into())),
+    }));
+    world.daemon.run_turn(&request, &interrupted).unwrap_err();
+    let long = ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Err(ModelError::ContextOverflow("too long".into())),
+        _ => Ok(reply(1_000)),
+    }));
+    world.daemon.run_turn(&request, &long).unwrap();
+    let half = |m: &ouro_core::Message| m.text().contains("The first half");
+    assert!(!long.requests()[1].messages.iter().any(half));
+
+    let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Thanks", Trust::Family, &next);
+    assert!(next.requests()[0].messages.iter().any(half));
+    let history = world.history(CHAT);
+    for text in ["Which gate is it?", "The first half"] {
+        assert!(
+            history.iter().any(|(_, said)| said.contains(text)),
+            "{text}"
+        );
+    }
+}
+
 /// A turn takes two steps and loses its provider. Then the chat has grown to `tokens`, or a
 /// request there is refused as too long, so a later turn is sent it without its first `cut`
 /// messages. The first turn's retry still knows its message and what it did.

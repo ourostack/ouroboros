@@ -2049,6 +2049,8 @@ struct TrimmingExecutor<'a> {
     /// How many messages the trim before the turn left out of its requests but not of what is
     /// saved.
     left_out: usize,
+    /// Whether that trim cut any more than earlier ones had.
+    trimmed: bool,
     /// The turn that runs, whose opening every request keeps.
     turn: Option<&'a str>,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
@@ -2081,6 +2083,16 @@ struct TrimState {
     /// The message the latest request's refusal pointed at, and where it is in the loop's
     /// history.
     refused: Option<(Message, usize)>,
+}
+
+/// What a turn's last request says of the size of the chat.
+enum Measured {
+    /// The prompt tokens the provider counted.
+    Tokens(u64),
+    /// Nothing, so an earlier measure still stands.
+    Unsaid,
+    /// Nothing, and a cut has made the earlier measure too large.
+    Outdated,
 }
 
 #[derive(Default)]
@@ -2201,6 +2213,7 @@ impl<'a> TrimmingExecutor<'a> {
             keep_from: guard.start,
             save_from: guard.start,
             left_out: 0,
+            trimmed: false,
             turn: None,
             guard,
             viewer,
@@ -2225,7 +2238,8 @@ impl<'a> TrimmingExecutor<'a> {
                 Cow::Owned(h)
             }
         };
-        let left_out = left_out - dropped;
+        // The turn's own steps are only too long for its own requests. Later turns see them.
+        let left_out = left_out.min(self.keep_from).saturating_sub(dropped);
         if saved[..left_out].iter().any(|m| !m.left_out) {
             let left_out = &mut saved.to_mut()[..left_out];
             left_out.iter_mut().for_each(|m| m.left_out = true);
@@ -2302,12 +2316,27 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
-    /// The prompt tokens the provider measured for the turn's last request, if it reported any
-    /// and the request held all of the history that isn't marked [`Message::left_out`].
-    fn measured_prompt_tokens(&self) -> Option<u64> {
+    /// What the turn's last request says of how much of `history`, the loop's own, the next turn
+    /// starts from: all that isn't marked [`Message::left_out`].
+    fn measured(&self, history: &[Message]) -> Measured {
         let state = self.state();
         let measured = state.last_prompt_tokens.load(Ordering::SeqCst);
-        (measured > 0 && !state.partial).then_some(measured)
+        if measured == 0 {
+            return Measured::Unsaid;
+        }
+        if state.partial || state.dropped > self.keep_from {
+            return if self.trimmed || state.overflow_retries > 0 {
+                Measured::Outdated
+            } else {
+                Measured::Unsaid
+            };
+        }
+        // A turn that goes on after others left it out had it back for itself alone.
+        let back = history.get(state.dropped..).unwrap_or_default();
+        let back: Vec<_> = back.iter().filter(|m| m.left_out).cloned().collect();
+        let back = estimate_tokens(&back) + session_media_estimate_gap(&back);
+        let back = u64::try_from(back).unwrap_or(u64::MAX);
+        Measured::Tokens(measured.saturating_sub(back).max(1))
     }
 
     /// The message the turn's last request was refused for, if the provider pointed at one,
@@ -5435,11 +5464,14 @@ impl Daemon {
 
     /// Keeps the provider's measure of the turn's last request for the next turn's trim. A turn
     /// whose provider reported none leaves the earlier measure as it was.
-    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>) {
-        let Some(prompt_tokens) = prompt_tokens else {
-            return;
-        };
+    fn save_measured_prompt_tokens(&self, session: &str, measured: Measured) {
         let path = session_usage_path(self.bundle().root(), session);
+        let prompt_tokens = match measured {
+            Measured::Tokens(tokens) => Some(tokens),
+            // The next turn estimates the size instead.
+            Measured::Outdated if path.exists() => None,
+            Measured::Outdated | Measured::Unsaid => return,
+        };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -5465,6 +5497,7 @@ impl Daemon {
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
                     .map_err(|detail| DaemonError::History { path, detail })?;
             resume::hide_refused(&shared.arc, &mut loaded.messages)?;
+            resume::keep_sends_in_sight(&mut loaded.messages);
             return Ok(loaded);
         }
         let messages =
@@ -7423,6 +7456,7 @@ impl Daemon {
         if out_now > cut {
             looped.left_out = out_now - cut + left;
         }
+        looped.trimmed = trim.trimmed();
         looped.turn = Some(key);
         looped.unsettled_sends = unsettled_sends;
         let deps = self.deps(
@@ -7447,6 +7481,10 @@ impl Daemon {
             let mut saved = stored(looped.saved(history));
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
+                // A cut saved here is measured here too: the turn may never finish.
+                if !req.clean_context {
+                    self.save_measured_prompt_tokens(&req.session, looped.measured(history));
+                }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7555,7 +7593,7 @@ impl Daemon {
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
-            self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+            self.save_measured_prompt_tokens(&req.session, looped.measured(&history));
         }
         let finished = matches!(outcome, TurnOutcome::Completed { .. }).then_some(key);
         self.drain_at_boundary(&req.session, finished);
@@ -8119,6 +8157,7 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
+                    self.save_measured_prompt_tokens(&req.session, looped.measured(history));
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -8277,7 +8316,7 @@ impl Daemon {
                 result: Ok(report("resume", "cancelled", "")),
             };
         }
-        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        self.save_measured_prompt_tokens(&req.session, looped.measured(&history));
         let finished = original_key
             .as_deref()
             .filter(|_| matches!(outcome, TurnOutcome::Completed { .. }));
