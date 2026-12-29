@@ -2231,18 +2231,41 @@ fn a_guests_second_job_is_shown_their_first_ones_order_and_nobody_elses() {
 fn a_job_several_people_asked_for_knows_its_own_order() {
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), DROPS, "looks");
-    let order = |key: &str| {
+    let order = |session: &str, key: &str| {
         let writers = ["kit".to_string(), "nora".to_string()];
         let message = Answering::new(key).sent_by(Some(String::new()));
         let turn = on(message
             .written_by(&writers)
-            .for_job("j1")
+            .for_job(session)
             .beside("teams:group".into()));
         turn.asked_by(Trust::Friend);
         let lamp = json!({"item": "lamp"});
-        run(&shop, true, "scheduled:j1", key, "place_order", lamp, &turn)
+        let session = format!("scheduled:{session}");
+        run(&shop, true, &session, key, "place_order", lamp, &turn)
     };
-    order("m1");
-    let shown = order("m2");
-    says(&shown, true, &["was not sent yet", "order #1", "lamp"]);
+    order("handoff-1-ab", "m1");
+    // So does the wake that tells of it.
+    for (session, key) in [("handoff-1-ab", "m2"), ("wake-handoff-1-ab-1", "m3")] {
+        let shown = order(session, key);
+        says(&shown, true, &["was not sent yet", "order #1", "lamp"]);
+    }
+    let shown = order("handoff-2-cd", "m4");
+    says(&shown, true, &["somebody else in this conversation"]);
+}
+
+/// A job handed off from a reminder may not know who asked for it.
+#[test]
+fn a_guest_alone_in_a_chat_is_shown_an_order_nobody_is_named_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let order = |id: &str, who: Option<&str>| {
+        let message = Answering::new(id).sent_by(who.map(Into::into));
+        let turn = on(message.for_job(id).beside("teams:kit".into()));
+        turn.asked_by(Trust::Friend);
+        let lamp = json!({"item": "lamp"});
+        let session = format!("scheduled:{id}");
+        run(&shop, true, &session, id, "place_order", lamp, &turn)
+    };
+    order("j1", Some(""));
+    says(&order("j2", None), true, &["was not sent yet", "order #1"]);
 }

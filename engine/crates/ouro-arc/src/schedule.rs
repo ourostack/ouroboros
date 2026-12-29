@@ -1016,6 +1016,9 @@ pub struct HabitReceipt {
     pub summary: String,
     #[serde(default)]
     pub paid_turn: bool,
+    /// When a reminder handed to a busy chat was sent there, or given up on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_ms: Option<u64>,
 }
 
 impl HabitReceipt {
@@ -1040,6 +1043,7 @@ impl HabitReceipt {
             steps,
             summary: summary.into(),
             paid_turn,
+            settled_ms: None,
         }
     }
 }

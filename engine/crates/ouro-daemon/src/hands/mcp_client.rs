@@ -3052,7 +3052,7 @@ impl McpClientTools {
         &self,
         chat: &str,
         turn: (&str, u64),
-        told: impl Fn(&str, u64) -> Option<u64>,
+        told: impl Fn(&str, u64, bool) -> Option<u64>,
         may_have_missed: impl Fn(u64) -> bool,
     ) {
         self.unanswered
