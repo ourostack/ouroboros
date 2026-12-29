@@ -197,6 +197,7 @@ impl ToolExecutor for Lab {
             ToolDescriptor::new("web_search", "search", json!({})),
             ToolDescriptor::new("steer", "steer the turn", json!({})),
             ToolDescriptor::new("tap", "a note from another session", json!({})),
+            ToolDescriptor::new("warn", "the work may already be done", json!({})),
             ToolDescriptor::new("wait_for_cancel", "wait for cancel", json!({})),
             ToolDescriptor::new("stop", "cancel the turn", json!({}))
                 .with_effect(Effect::Write, false),
@@ -262,6 +263,11 @@ impl ToolExecutor for Lab {
                 let urgent = input["urgent"] == true;
                 let text = input["text"].as_str().unwrap();
                 self.turn.steer_note(text, Some(&call.id), urgent);
+                ToolOutcome::ok("noted")
+            }
+            "warn" => {
+                let text = input["text"].as_str().unwrap();
+                self.turn.steer_warning(text, &call.id);
                 ToolOutcome::ok("noted")
             }
             "stop" => {
@@ -1102,6 +1108,34 @@ fn an_urgent_note_skips_them_too() {
     let (ran, read) = deploying_when(("t1", "tap", note));
     assert!(ran.is_empty(), "{ran:?}");
     assert_eq!(read, ["wrong account"]);
+}
+
+#[test]
+fn a_warning_that_the_work_may_be_done_skips_messages_and_other_writes_too() {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            ("t1", "warn", json!({"text": "the other machine is back"})),
+            ("k1", "run", json!({"repeatable": true})),
+            ("r1", "read", json!({"tag": "log"})),
+            ("w1", "write_note", json!({})),
+        ]),
+        calls(&[("w2", "write_note", json!({}))]),
+        say("done"),
+    ]));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    assert!(rig.tools.started("k1") && rig.tools.started("r1"));
+    assert!(
+        !rig.tools.started("w1"),
+        "it ran before the warning was read"
+    );
+    assert!(
+        rig.tools.started("w2"),
+        "once read, the warning holds nothing"
+    );
+    let second = &rig.model.requests()[1];
+    let read = second.messages.last().map(texts).unwrap();
+    assert_eq!(read, ["the other machine is back"]);
 }
 
 #[test]

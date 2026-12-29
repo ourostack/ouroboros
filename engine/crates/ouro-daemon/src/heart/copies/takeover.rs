@@ -239,7 +239,7 @@ impl Copies {
                     quoted(&original.key),
                 );
                 let id = format!("takeover-return:{}:{}", active.key, original.machine);
-                let added = token.steer_note(&guidance, Some(&id), true);
+                let added = token.steer_warning(&guidance, &id);
                 original.told = true;
                 self.log.emit(
                     TelemetryEvent::new("copies", "takeover_peer_returned", Level::Info, now)
