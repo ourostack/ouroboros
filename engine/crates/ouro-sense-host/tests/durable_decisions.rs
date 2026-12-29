@@ -1777,6 +1777,64 @@ fn a_refusal_that_a_sense_was_away_for_is_told_when_it_comes_back() {
     stop(host, client);
 }
 
+#[test]
+fn a_late_refusal_identifies_the_original_request_after_other_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    refused_then_crashed(dir.path(), &clock, &tool);
+    let host = host_on(dir.path(), &clock, echo_runner());
+    let db = rusqlite::Connection::open(host.store.path()).unwrap();
+    db.execute(
+        "UPDATE inbound_journal SET payload = json_set(payload, '$.params.sent_at', ?2) \
+         WHERE idempotency_key = ?1",
+        rusqlite::params![turn_key("m1"), START_MS as i64],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+         WHEN NEW.name LIKE 'turn-refused:%' \
+         BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    )
+    .unwrap();
+    let (client, rec) = connected(&host);
+    wait_for("the refusal save to fail", || {
+        host_events(&host, "alert")
+            .iter()
+            .any(|e| attr(e, "kind") == "refusal_not_recorded")
+    });
+    assert!(host.host.wait_idle(T));
+    clock.advance(12 * 3_600_000);
+    client.send_inbound(&dm("m3", "another question")).unwrap();
+    assert!(host.host.wait_idle(T));
+    client.send_inbound(&dm("m4", "ship v7")).unwrap();
+    assert!(host.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 2);
+    clock.advance(12 * 3_600_000);
+    db.execute_batch("DROP TRIGGER unsaved").unwrap();
+    host.host.poll_outage_replays();
+    wait_for("the refusal notice", || rec.texts().len() == 3);
+    let notice = rec.texts().pop().unwrap();
+    assert!(
+        notice.contains("ship v7"),
+        "the refusal must name its original request, not the later one: {notice}"
+    );
+    assert!(
+        notice.contains("1 day ago"),
+        "the refusal must identify when its request was sent: {notice}"
+    );
+    assert!(notice.contains("request journal #1"), "{notice}");
+    assert!(
+        notice.starts_with(ouro_sense_host::runner::REFUSAL_REPLY),
+        "the immediate refusal wording must remain clear: {notice}"
+    );
+    assert!(
+        notice.contains("Later messages are unaffected."),
+        "{notice}"
+    );
+    stop(host, client);
+}
+
 /// A retry that can't be claimed, started or put off once is still made without a reconnect.
 #[test]
 fn a_retry_the_store_fails_once_is_made_later() {

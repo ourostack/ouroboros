@@ -123,6 +123,74 @@ pub enum TurnReply {
 
 pub const REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
 
+pub fn refusal_reply(
+    store: &ouro_arc::ArcStore,
+    key: &str,
+    redactor: &SecretRedactor,
+    now: u64,
+) -> ouro_arc::Result<String> {
+    let payload = store.find_payload(
+        "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1",
+        &[key],
+    )?;
+    let params = payload.as_ref().map(|payload| &payload["params"]);
+    let Some(sent_at) = params
+        .and_then(|params| params["sent_at"].as_u64())
+        .filter(|sent_at| *sent_at > 0)
+    else {
+        return Ok(REFUSAL_REPLY.to_string());
+    };
+    let sequence = store.inbound_sequence(key)?;
+    let request = params
+        .and_then(|params| params["content_blocks"].as_array())
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let mut details = format!("This concerns only request journal #{sequence}");
+    if let Some(text) = (!request.trim().is_empty()).then_some(request.as_str()) {
+        let redacted = redactor.redact(text);
+        let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Chosen 2026-12-29 for #5007's requested short quote; 160 characters preserves
+        // useful identifying context without turning a refusal notice into a second prompt.
+        let mut excerpt: String = one_line.chars().take(160).collect();
+        if one_line.chars().count() > 160 {
+            excerpt.push('…');
+        }
+        details.push_str(&format!(" (“{excerpt}”)"));
+    }
+    let seconds = now.saturating_sub(sent_at) / 1_000;
+    let elapsed = if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3_600 {
+        format!(
+            "{} minute{} ago",
+            seconds / 60,
+            if seconds / 60 == 1 { "" } else { "s" }
+        )
+    } else if seconds < 86_400 {
+        format!(
+            "{} hour{} ago",
+            seconds / 3_600,
+            if seconds / 3_600 == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "{} day{} ago",
+            seconds / 86_400,
+            if seconds / 86_400 == 1 { "" } else { "s" }
+        )
+    };
+    details.push_str(&format!(", sent {elapsed}"));
+    Ok(format!(
+        "{REFUSAL_REPLY} {details}. Later messages are unaffected."
+    ))
+}
+
 /// A task's prompt is visible in listings. Only name the local journal sequence and
 /// a safe label from a bound identity, never a session key or provider explanation.
 pub fn refusal_notice(

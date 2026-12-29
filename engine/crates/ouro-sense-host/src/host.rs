@@ -3594,7 +3594,17 @@ impl Host {
                     } else {
                         OutboundKind::Message
                     };
-                    if !self.deliver(ctx, kind, stream_id, crate::runner::REFUSAL_REPLY, None) {
+                    let refusal =
+                        crate::runner::refusal_reply(store, &key, &self.inner.config.redactor, now)
+                            .unwrap_or_else(|error| {
+                                self.alert(
+                                    "refusal_request_context_unavailable",
+                                    &key,
+                                    &error.to_string(),
+                                );
+                                crate::runner::REFUSAL_REPLY.to_string()
+                            });
+                    if !self.deliver(ctx, kind, stream_id, &refusal, None) {
                         self.alert(
                             "refusal_reply_undelivered",
                             &key,
