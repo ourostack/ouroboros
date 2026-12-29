@@ -1,0 +1,40 @@
+name: probe
+on: push
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-windows-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}-rest
+          restore-keys: rust-v2-windows-latest-
+      - run: cargo test -p sense-ahp --test sense-ahp --no-run
+      - name: Repeat
+        run: |
+          set +e
+          exe=$(cargo test -p sense-ahp --test sense-ahp --no-run --message-format=json 2>/dev/null | grep -a '"executable":"' | tail -1 | sed 's/.*"executable":"\([^"]*\)".*/\1/; s/\\\\/\//g')
+          cd senses/sense-ahp
+          for w in 1 2 3 4 5 6 7 8; do
+            (set +e; for n in $(seq 15); do "$exe" prompt_fidelity --nocapture > "$RUNNER_TEMP/o-$w-$n" 2>&1; echo "exit $?" >> "$RUNNER_TEMP/o-$w-$n"; done) &
+          done
+          wait
+          cat "$RUNNER_TEMP"/o-* | grep -a '^exit' | sort | uniq -c
+          cat "$RUNNER_TEMP"/o-* | grep -ao 'PROBE ROUND.*' | sort -t' ' -k3 -n | tail -15
+          cat "$RUNNER_TEMP"/o-* | grep -aE 'panicked' | sed 's/ ([0-9]*)//' | cut -c1-200 | sort | uniq -c
+          echo '=== slow or stuck rounds'
+          for f in $(grep -al 'PROBE STATE' "$RUNNER_TEMP"/o-* | head -4); do echo "=== $f"; grep -aE 'PROBE' "$f" | cut -c1-700 | head -90; done

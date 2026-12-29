@@ -847,10 +847,29 @@ fn restart_with_follow_up(legacy: bool, origin: Origin) {
 
     let ear = Arc::new(Ear::default());
     let rig = voice_rig(bundle, &ear);
-    rig.wait_for("the original messages to finish", || {
-        rig.status("t1") == Some(TurnStatus::Completed)
-            && rig.status("pending:t1") == Some(TurnStatus::Completed)
-    });
+    let begun = Instant::now();
+    let mut told = false;
+    loop {
+        let done = rig.status("t1") == Some(TurnStatus::Completed)
+            && rig.status("pending:t1") == Some(TurnStatus::Completed);
+        let ms = begun.elapsed().as_millis();
+        if (ms > 5000 && !told) || ms > 60_000 {
+            told = true;
+            println!("PROBE STATE at {ms} legacy={legacy} {origin:?}");
+            for item in ["t1", "pending:t1"] {
+                println!("PROBE TURN {item} {:?}", rig.store.turn_attempt(&Rig::key(item)));
+            }
+            for e in rig.sink.events() {
+                println!("PROBE EVENT {e:?}");
+            }
+        }
+        if done || ms > 60_000 {
+            println!("PROBE ROUND {ms} done={done} legacy={legacy} {origin:?}");
+            assert!(done, "PROBE stuck");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut app = Ws::client(rig.addr());
     let pending = follow_ups(&rig);
     ear.0.store(true, Ordering::SeqCst);
