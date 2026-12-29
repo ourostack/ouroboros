@@ -2407,14 +2407,23 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
     // One resumed after its expiry has no wake to work on, even before a scan has dealt with it.
-    let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
-    row.body["wake"] = Value::Null;
-    row.body["ended"] = json!({"reason":"expired"});
-    peer.store
-        .cas_update(kind, "print", row.generation, &row.body)
-        .unwrap();
-    hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
-    let watch = here.watch("studio", "print", None);
-    assert_eq!(watch.runs, Some(true));
-    assert!(!watch.waking);
+    // That is so whatever became of its job, and lines printed before are no news.
+    for (job, repeats) in [
+        ("j", json!([])),
+        ("j", json!(["old"])),
+        ("no record", json!([])),
+    ] {
+        let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["wake"] = Value::Null;
+        row.body["ended"] = json!({"reason":"expired"});
+        row.body["job_id"] = json!(job);
+        row.body["repeats"] = repeats;
+        peer.store
+            .cas_update(kind, "print", row.generation, &row.body)
+            .unwrap();
+        hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+        let watch = here.watch("studio", "print", None);
+        assert_eq!(watch.expires_at_ms, Some(now + 1));
+        assert!(!watch.waking, "{job}");
+    }
 }

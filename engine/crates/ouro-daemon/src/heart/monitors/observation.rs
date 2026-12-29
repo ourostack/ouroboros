@@ -107,14 +107,16 @@ impl Observation {
             // comes first, or at once when somebody stopped the job.
             let mut repeats = !m.repeats.is_empty();
             let mut stopped_by_hand = false;
+            // Then it was stopped for that, and only matching lines still wake the agent.
+            let expired = m.ended.as_ref().is_some_and(|e| e.reason == "expired");
             let process = match arc.get_job(&m.job_id) {
                 Ok(Some(job)) if !arc.elsewhere()(job.machine_id.as_deref()) => {
                     let process = groups.observe(&job);
                     let missing = process == JobProcess::Missing;
                     let killed = job.status == JobStatus::Killed;
                     // One stopped by hand or by a pause tells only a line it had printed.
-                    result.next_scan_acts = missing && (!killed || m.resume_job);
-                    stopped_by_hand = missing && killed && !m.resume_job;
+                    result.next_scan_acts = missing && !expired && (!killed || m.resume_job);
+                    stopped_by_hand = missing && !expired && killed && !m.resume_job;
                     let over = matches!(process, JobProcess::Missing | JobProcess::Frozen)
                         || now_ms >= m.expires_at_ms;
                     let told = result.next_scan_acts && !m.resume_job;
@@ -127,7 +129,7 @@ impl Observation {
                     process
                 }
                 Ok(None) => {
-                    result.next_scan_acts = true;
+                    result.next_scan_acts = !expired;
                     JobProcess::Missing
                 }
                 _ => JobProcess::Unknown,
