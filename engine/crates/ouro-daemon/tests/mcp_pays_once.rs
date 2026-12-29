@@ -6,11 +6,16 @@
 
 use ouro_core::exec::Answering;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{CancelToken, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{
+    CancelToken, ContentBlock, ModelError, ModelEvent, StopReason, ToolCall, ToolContext,
+    ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
+use ouro_daemon::{Daemon, TurnRequest};
+use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -957,6 +962,128 @@ fn a_chat_and_its_next_side_turn_are_shown_an_order_that_only_a_side_turn_was_sh
     }
 }
 
+/// What a turn was shown is saved with the turn, so after a restart in the middle of one nobody
+/// can tell whether it was.
+#[test]
+fn an_order_shown_to_a_turn_that_a_restart_cut_off_is_shown_to_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = on(Answering::new("m1"));
+    orders_in(&shop, &first, "s/sub-1", "k1", "lamp");
+    first.message().unwrap().lost("s/sub-1");
+    completes(&shop, first);
+    let second = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &second, "s", "k2", "lamp");
+    says(&shown, true, &["order #1"]);
+
+    let shop = agent(dir.path(), "", "looks");
+    let again = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &again, "s", "k2", "lamp");
+    says(&shown, true, &["order #1"]);
+    let after = goes_on(&shop, again);
+    let shop = agent(dir.path(), "", "looks");
+    let made = orders_in(&shop, &after, "s", "k2", "lamp");
+    assert_eq!(made.content, "ordered #2");
+}
+
+/// A message whose turns failed or never replied goes to another one, which must learn what was
+/// ordered for it.
+#[test]
+fn an_order_stays_until_a_turn_on_its_message_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mock.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "mock", "outward": lane, "inner": lane, "mcpServers": {"shop": {
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--ignored", "--exact", "mcp_pays_once::mock_shop", "--nocapture"],
+        "env": {"SHOP_DIR": dir.path(), "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
+    }}});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    let daemon = Daemon::open(&root).unwrap();
+    // Orders a lamp and ends with `says`, or fails. Returns what it was told of the order.
+    let turn = |answers: &[&str], clean: bool, says: Option<&'static str>| {
+        let model = ScriptedModel::new(Box::new(move |_, step| {
+            if step == 0 {
+                let input = json!({"item": "lamp"});
+                let call = ContentBlock::tool_use("t", "mcp__shop__place_order", input);
+                return Ok(vec![
+                    ModelEvent::Block(call),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]);
+            }
+            let says = says.ok_or_else(|| ModelError::Invalid("no".into()))?;
+            Ok(vec![
+                ModelEvent::TextDelta(says.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut req = TurnRequest::new("cli:shop", "a lamp, please");
+        req.trust = Trust::Family;
+        req.clean_context = clean;
+        req.inbound_key = Some(answers[0].into());
+        req.answers = answers.iter().map(|key| (*key).into()).collect();
+        let _ = daemon.run_turn_unjournaled(&req, &model, CancelToken::new());
+        serde_json::to_string(&model.requests()[1].messages).unwrap()
+    };
+    let has = |told: &str, words: &str| assert!(told.contains(words), "no {words:?} in: {told}");
+    has(&turn(&["m1"], false, None), "ordered #1");
+    // The one that takes over says nothing, so the message is still owed an answer.
+    let lost = "may not have seen the answer";
+    has(&turn(&["m1"], true, Some("NO_REPLY")), lost);
+    has(&turn(&["m5", "m1"], true, Some("NO_REPLY")), lost);
+    has(
+        &turn(&["m5", "m1"], true, Some("Your lamp is on its way.")),
+        lost,
+    );
+    assert_eq!(orders(dir.path()).len(), 1);
+    // Now they know.
+    has(&turn(&["m6"], true, Some("Done.")), "ordered #2");
+}
+
+/// Everybody in a group shares its conversation.
+#[test]
+fn a_guest_in_a_group_is_not_shown_the_details_of_what_somebody_else_ordered() {
+    let group = "cli:group";
+    for mode in ["", DROPS] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), mode, "looks");
+        let nora = on(Answering::new("m1").sent_by(Some("nora".into())));
+        orders_in(&shop, &nora, group, "k1", "lamp");
+        drop(nora);
+        let guest = |key: &str, message: &str, who: &str, item: &str| {
+            let fresh = Answering::afresh(message, format!("fresh {key}"));
+            let turn = on(fresh.sent_by(Some(who.into())));
+            turn.asked_by(Trust::Friend);
+            let item = json!({"item": item});
+            let mut said = Vec::new();
+            for _ in 0..2 {
+                let out = run(&shop, true, group, key, "place_order", item.clone(), &turn);
+                said.push(out.content);
+                if !out.is_error {
+                    break;
+                }
+            }
+            completes(&shop, turn);
+            said
+        };
+        assert_eq!(guest("k2", "m2", "bob", "lamp"), ["ordered #2"]);
+        // It is hers.
+        let said = guest("k4", "m4", "nora", "a lamp");
+        assert!(said[0].contains("order #1"), "{said:?}");
+        assert!(!said[0].contains("order #2"), "{said:?}");
+        // Asked to do what she asked for, he hears that there is one.
+        let said = guest("k3", "m1", "bob", "lamp");
+        assert!(said[0].contains("somebody else asked for"), "{said:?}");
+        assert!(
+            !said[0].contains("lamp") && !said[0].contains("order #1"),
+            "{said:?}"
+        );
+        assert_eq!(said[1], "ordered #4");
+    }
+}
+
 #[test]
 fn a_guest_is_not_shown_what_a_side_turn_ordered_for_another_thread() {
     let dir = tempfile::tempdir().unwrap();
@@ -1057,9 +1184,7 @@ fn a_turn_that_goes_on_after_an_approval_knows_what_it_ordered_before() {
     // Waiting for an approval of its own, it goes on knowing those it made and was shown.
     assert_eq!(order(&afresh, "m1-4", "chair").content, "ordered #4");
     let who = afresh.message().unwrap().who().clone();
-    afresh.message().unwrap().pause();
-    drop(afresh);
-    let goes_on = turn(Answering::going_on(who.clone()));
+    let goes_on = self::goes_on(&shop, afresh);
     assert_eq!(order(&goes_on, "m1-5", "chair").content, "ordered #5");
     drop(goes_on);
     // A restart cut that one off.

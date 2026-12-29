@@ -247,6 +247,12 @@ pub struct Answers {
     /// For a turn beside a busy one: the session its messages belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<String>,
+    /// Who asked, as the turn knows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asker: Option<String>,
+    /// One of its messages stays unanswered, for another turn, unless this one replies.
+    #[serde(default)]
+    owes: bool,
 }
 
 impl Answering {
@@ -257,6 +263,8 @@ impl Answering {
             also: Vec::new(),
             afresh: None,
             chat: None,
+            asker: None,
+            owes: false,
         })
     }
 
@@ -267,6 +275,8 @@ impl Answering {
             also: Vec::new(),
             afresh: Some(id),
             chat: None,
+            asker: None,
+            owes: false,
         })
     }
 
@@ -280,6 +290,18 @@ impl Answering {
     /// the session `chat`.
     pub fn beside(mut self, chat: String) -> Self {
         self.who.chat = Some(chat);
+        self
+    }
+
+    /// `asker` sent the message it answers.
+    pub fn sent_by(mut self, asker: Option<String>) -> Self {
+        self.who.asker = asker;
+        self
+    }
+
+    /// Whether another turn gets one of its messages if this one `owes` a reply and gives none.
+    pub fn owing(mut self, owes: bool) -> Self {
+        self.who.owes = owes;
         self
     }
 
@@ -307,6 +329,14 @@ impl Answering {
     /// The session its messages belong to, when that isn't the one it runs in.
     pub fn chat(&self) -> Option<&str> {
         self.who.chat.as_deref()
+    }
+
+    pub fn asker(&self) -> Option<&str> {
+        self.who.asker.as_deref()
+    }
+
+    pub fn owes(&self) -> bool {
+        self.who.owes
     }
 
     /// Whether the message `key` is among those the turn answers.

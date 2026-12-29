@@ -3250,7 +3250,7 @@ impl McpClientTools {
             // Counted from the start again after a restart, it can be an earlier call's key.
             key = key.filter(|key| !same.iter().any(|u| u.key == *key));
             let given = route.contract.number_in(&args);
-            let open = || same.iter().rev().filter(|u| !u.answered());
+            let open = || same.iter().rev().filter(|u| !u.answered() && !u.withheld);
             let named = open().find(|u| given.as_ref() == Some(&u.number));
             earlier.same = named.or_else(|| open().next()).cloned();
             earlier.alike = same;
@@ -3433,6 +3433,12 @@ impl McpClientTools {
             } else {
                 "never answered, so it may have gone through"
             };
+            if earlier_call.withheld {
+                return format!(
+                    "A call of this tool that somebody else asked for, in a message you are answering too, was sent at {} and {left}. Its details are theirs, so they aren't shown here. The owner can check.",
+                    when(earlier_call.first_sent_ms)
+                );
+            }
             format!(
                 "{what}, {}, was sent at {} and {left}. {}",
                 earlier_call.asked,

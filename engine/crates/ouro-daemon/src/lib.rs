@@ -483,6 +483,15 @@ pub struct TurnReport {
     pub undelivered_guidance: u32,
 }
 
+/// Whether the turn ended with words for whoever it answers.
+fn replies(report: &TurnReport) -> bool {
+    use ouro_sense_host::runner::TurnReply;
+    matches!(
+        TurnReply::from_text(report.text.clone()),
+        TurnReply::Text(_)
+    )
+}
+
 impl TurnReport {
     pub fn to_json(&self) -> Value {
         json!({
@@ -6913,7 +6922,13 @@ impl Daemon {
         } else {
             Answering::new(answers)
         };
-        let answering = answering.along_with(also);
+        // One of a failed turn, or still owed an answer, goes to another turn until it gets one.
+        let owes = !req.answers.is_empty()
+            && (req.clean_context
+                || !also.is_empty()
+                || req.inbound_key.as_deref() != Some(answers));
+        let asker = req.friend_id.clone().or_else(|| req.sender_name.clone());
+        let answering = answering.along_with(also).sent_by(asker).owing(owes);
         cfg.message = Some(Arc::new(match &req.beside_in {
             Some(chat) => answering.beside(chat.clone()),
             None => answering,
@@ -7255,6 +7270,8 @@ impl Daemon {
         report.events = self.sink.names();
         if let Some(message) = &cfg.message {
             match report.status.as_str() {
+                // It never replied, so what it ordered or saw may be news to the next one.
+                "completed" if message.owes() && !replies(&report) => {}
                 "completed" => message.finish(),
                 "awaiting_approval" => message.pause(),
                 _ => {}
