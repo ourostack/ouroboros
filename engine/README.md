@@ -180,7 +180,7 @@ The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading t
 
 `ouro update` updates `ouro` and then runs `ouro-v2 update`, so both are current without waiting for a lull; `ouro update --check` changes nothing.
 
-On a Mac, `ouro-v2 doctor` checks that this copy's own LaunchAgent is loaded, matches its plist and starts this install. That confirms the setup, not that an update ran. If the job is missing, unloaded, mismatched or unreadable, the `update` line says `unproven` and gives the manual command, `ouro-v2 update`.
+On a Mac, `ouro-v2 doctor` checks that this copy's own LaunchAgent is loaded, matches its plist and starts this install. The job must name the bundle with `--bundle` and use the `ouro-v2` file the updater replaces. A name alone can refer to another copy, and the updater won't replace a symlink. If Doctor can't confirm the setup, the `update` line says `unproven` and gives the manual command, `ouro-v2 update`. A match confirms the setup, not that an update ran.
 
 Once an hour the daemon uses its LaunchAgent's plist to start a launchd job, `ouro-v2 update --at-lull` (run by hand, that command starts the same job, and launchd keeps it to one at a time), which looks for a newer `v2-*` release through the same SHA-256-verified path as `ouro-v2 update`. The job first waits for a lull: no turn running in any agent that install starts, and no person has messaged any of them for 15 minutes. A message counts when it comes from a chat, a call or mail. Messages from other agents (A2A) and coding sessions (MCP and the CLI) don't, even when one is handed to a person's chat, and neither do habits, scheduled tasks and sub-agents. Someone typing in the CLI looks the same as a coding session, so they don't count either.
 

@@ -78,6 +78,7 @@ fn matches_install(args: &[String], agent: &str, bundle: &Path, exe: &Path, prin
         && crate::flag(&command, "agent").is_none_or(|a| a == agent)
         // The Mac updater replaces ouro-v2, not a renamed copy beside it.
         && exe.ends_with(crate::TOOL_NAME)
+        && Path::new(program).symlink_metadata().is_ok_and(|file| file.is_file())
         && same(Path::new(program), exe)
         && launched.is_none_or(|p| same(Path::new(p), exe))
 }
@@ -112,6 +113,9 @@ fn daemon_jobs(
                 {
                     if live != disk {
                         UpdateJob::Drift
+                    } else if !disk.iter().any(|arg| arg == "--bundle") {
+                        // A name alone can select a different copy in the job's environment.
+                        UpdateJob::Unreadable
                     } else if !runs_this_agent(disk, bundle)
                         || !matches_install(disk, agent, bundle, exe, print)
                     {
@@ -457,8 +461,16 @@ mod tests {
 
         let print = |args: &[String]| format!("arguments = {{\n{}\n}}\n", args.join("\n"));
         let plist = |args: &[String]| json!({"ProgramArguments":args}).to_string();
-        let matching = v2_args();
-        let live = format!("state = running\nprogram = {V2}\n{}", print(&matching));
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ouro-v2");
+        std::fs::write(&exe, "").unwrap();
+        let mut matching = v2_args();
+        matching[0] = exe.to_string_lossy().into_owned();
+        let live = format!(
+            "state = running\nprogram = {}\n{}",
+            matching[0],
+            print(&matching)
+        );
         let disk = plist(&matching);
         let check = |loaded: Result<&str, &str>, file: Result<&str, &str>| {
             let run = |program: &str, args: &[&str]| {
@@ -476,9 +488,9 @@ mod tests {
             let (_, job) = daemon_jobs(
                 "slugger",
                 Path::new(BUNDLE),
-                Some(Path::new(V2)),
+                Some(&exe),
                 "501",
-                &std::env::temp_dir().join("no-jobs"),
+                dir.path(),
                 &run,
             );
             let update = auto_update::line(true, job, None, &auto_update::State::default(), None);
@@ -517,6 +529,7 @@ mod tests {
         );
         let mut renamed = matching.clone();
         renamed[0].push_str("-local");
+        std::fs::write(&renamed[0], "").unwrap();
         assert!(!matches_install(
             &renamed,
             "slugger",
@@ -525,7 +538,7 @@ mod tests {
             &print(&renamed),
         ));
         assert_eq!(
-            check(Ok(&live.replacen(V2, &other[0], 1)), Ok(&disk)),
+            check(Ok(&live.replacen(&matching[0], &other[0], 1)), Ok(&disk)),
             mismatch
         );
         other = matching.clone();
@@ -537,6 +550,20 @@ mod tests {
             "{unreadable}"
         );
         assert_eq!(check(Ok(&live), Ok("not JSON")), unreadable);
+        let mut named = matching.clone();
+        named[3] = "--agent".into();
+        named[4] = "slugger".into();
+        assert_eq!(check(Ok(&print(&named)), Ok(&plist(&named))), unreadable);
+        #[cfg(unix)]
+        {
+            let bin = dir.path().join("elsewhere");
+            std::fs::create_dir(&bin).unwrap();
+            let link = bin.join("ouro-v2");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            let mut linked = matching.clone();
+            linked[0] = link.to_string_lossy().into_owned();
+            assert_eq!(check(Ok(&print(&linked)), Ok(&plist(&linked))), mismatch);
+        }
         assert_eq!(
             check(Ok(live.trim_end_matches("}\n")), Ok(&disk)),
             unreadable
