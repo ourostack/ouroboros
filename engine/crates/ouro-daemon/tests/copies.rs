@@ -1852,7 +1852,11 @@ mod other_machines {
         assert!(news.contains(HOURS), "{news}");
         // Once is enough: the next turn has it in the chat's history, and isn't given it again.
         let next = family(&b, "imessage:nora");
-        assert_eq!(next.matches(ouro_mind::now::NEWS_PREFIX).count(), 1, "{next}");
+        assert_eq!(
+            next.matches(ouro_mind::now::NEWS_PREFIX).count(),
+            1,
+            "{next}"
+        );
     }
 
     #[test]
