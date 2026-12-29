@@ -83,10 +83,10 @@ describe("ouro service", () => {
 
   it("uninstalls, or says nothing is installed", async () => {
     const writeStdout = vi.fn()
-    const uninstall = vi.fn(() => ({ path: "/etc/init.d/S99ouro" }))
+    const uninstall = vi.fn(async () => ({ path: "/etc/init.d/S99ouro" }))
     const deps = { writeStdout, linuxService: { install: vi.fn(), uninstall } } as unknown as OuroCliDeps
     expect(await runOuroCli(["service", "uninstall"], deps)).toBe("removed the Ouro service at /etc/init.d/S99ouro")
-    uninstall.mockReturnValueOnce(null as never)
+    uninstall.mockResolvedValueOnce(null as never)
     expect(await runOuroCli(["service", "uninstall"], deps)).toBe("no Ouro service is installed")
   })
 
