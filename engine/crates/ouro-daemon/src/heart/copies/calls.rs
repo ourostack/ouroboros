@@ -1643,7 +1643,7 @@ impl Copies {
                         Level::Warn,
                         self.clock.now_ms(),
                     )
-                    .attr("why", why),
+                    .attr("why", why.as_str()),
                 );
             }
             let mut reading = lock(&self.calls.reading);
