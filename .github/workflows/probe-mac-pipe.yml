@@ -1,0 +1,29 @@
+name: probe mac pipe
+on:
+  push:
+    branches: [probe/mac-pipe-4802]
+permissions:
+  contents: read
+jobs:
+  race:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults: { run: { working-directory: engine } }
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test -p ouro-sandbox --locked --lib procinfo
+      - run: cargo test -p ouro-sandbox --locked --test ouro-sandbox pipe_race -- --ignored --nocapture
+      - name: the new test without the fix
+        run: |
+          python3 - <<'P'
+          p='crates/ouro-sandbox/src/procinfo.rs'; s=open(p).read()
+          a=s.index('    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];'); b=s.index('    u64::try_from(at.tv_sec).ok()')
+          s=s[:a]+'''    let asked = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.boottime"]).output().ok()?;
+              let text = String::from_utf8_lossy(&asked.stdout).into_owned();
+              text.split([' ', ',']).nth(3)?.parse().ok()
+          '''+s[b:].split('\n',1)[1]
+          open(p,'w').write(s)
+          P
+          git diff | head -60
+          if cargo test -p ouro-sandbox --locked --lib procinfo; then echo "NOT CAUGHT"; exit 1; else echo "CAUGHT"; fi

@@ -2,3 +2,6 @@
 
 mod sandbox;
 mod winfile;
+
+#[cfg(target_os = "macos")]
+mod pipe_race;
