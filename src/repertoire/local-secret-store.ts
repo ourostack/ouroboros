@@ -184,9 +184,8 @@ function linuxSecretService(deps: LocalSecretDeps): LocalSecretStore {
 }
 
 /**
- * The same script as `DPAPI_SCRIPT` in `engine/crates/ouro-vault/src/local.rs`, whose tests run it on Windows: both read
- * each other's files. Everything in and out is plain ASCII, because PowerShell reads and writes in the console's own
- * character set, and `Mend` undoes what that did to letters outside ASCII that an earlier release saved.
+ * The same script as `DPAPI_SCRIPT` in `engine/crates/ouro-vault/src/local.rs`, which says why it is as it is, and whose
+ * tests run it on Windows. Both read each other's files.
  */
 const DPAPI_SCRIPT = String.raw`
 $ErrorActionPreference = "Stop"
@@ -197,7 +196,8 @@ $utf8 = New-Object Text.UTF8Encoding $false, $true
 function Mend($bytes) {
   $text = $utf8.GetString($bytes)
   if ($text -notmatch '[^\x00-\x7f]') { return $bytes }
-  $pages = @([Console]::InputEncoding.CodePage, [Console]::OutputEncoding.CodePage)
+  $pages = @([Console]::OutputEncoding.CodePage, [Console]::InputEncoding.CodePage)
+  if ($pages[0] -eq 65001 -and $pages[1] -eq 65001) { return $bytes }
   try {
     $system = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
     $pages += [int]$system.OEMCP, [int]$system.ACP

@@ -549,9 +549,13 @@ fn unseal(slot: &Slot, file: &Path, text: &str) -> Result<Secret, VaultError> {
 /// Everything in and out is plain ASCII, because PowerShell reads and writes in the console's own
 /// character set. Earlier releases sent letters outside ASCII as they were, so those got sealed as
 /// the console misread them, and came back right only through a console with the same character
-/// set. `Mend` undoes that where one of this machine's character sets explains it. A secret sealed
-/// as it was given is marked by a line break in its base64, which every release's reader skips,
-/// and is never mended.
+/// set. `Mend` undoes that where one of this machine's character sets explains it. It leaves what
+/// a UTF-8 console reads alone: an earlier release came back right there with what it had sealed
+/// there. A secret sealed as it was given is marked by a line break in its base64, which every
+/// release's reader skips, and is never mended.
+///
+/// `ouro` has the same script in `src/repertoire/local-secret-store.ts`, and a test there compares
+/// them.
 const DPAPI_SCRIPT: &str = r#"
 $ErrorActionPreference = "Stop"
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -561,7 +565,8 @@ $utf8 = New-Object Text.UTF8Encoding $false, $true
 function Mend($bytes) {
   $text = $utf8.GetString($bytes)
   if ($text -notmatch '[^\x00-\x7f]') { return $bytes }
-  $pages = @([Console]::InputEncoding.CodePage, [Console]::OutputEncoding.CodePage)
+  $pages = @([Console]::OutputEncoding.CodePage, [Console]::InputEncoding.CodePage)
+  if ($pages[0] -eq 65001 -and $pages[1] -eq 65001) { return $bytes }
   try {
     $system = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
     $pages += [int]$system.OEMCP, [int]$system.ACP
@@ -610,7 +615,8 @@ fn dpapi(mode: &str, name: &str, value: &str, wait: Duration) -> Result<Secret, 
 fn ascii_json(value: &Value) -> Secret {
     use std::fmt::Write;
     let text = Zeroizing::new(value.to_string());
-    let mut ascii = Secret::default();
+    // With room for every letter escaped, so no part of it is left behind as it grows.
+    let mut ascii = Zeroizing::new(String::with_capacity(text.len() * 3));
     for c in text.chars() {
         if c.is_ascii() {
             ascii.push(c);
@@ -874,7 +880,7 @@ if ([Console]::InputEncoding.CodePage -ne {reads} -or [Console]::OutputEncoding.
                 let sealed = ask(&script, "protect", "secret", secret);
                 let opened = whole(ask(&script, "unprotect", "ciphertext", &sealed)).unwrap();
                 assert_eq!(opened, secret, "{reads} {writes}");
-                // A release put back can still open it.
+                // An earlier release opens it too, and answers right in a UTF-8 console.
                 let earlier = in_console(65001, 65001, EARLIER_SCRIPT);
                 assert_eq!(*ask(&earlier, "unprotect", "ciphertext", &sealed), secret);
             }
@@ -886,21 +892,30 @@ if ([Console]::InputEncoding.CodePage -ne {reads} -or [Console]::OutputEncoding.
     #[cfg(windows)]
     #[test]
     fn a_secret_an_earlier_release_misread_is_mended() {
+        let read = |sealed: &str, reads, writes| {
+            let script = in_console(reads, writes, DPAPI_SCRIPT);
+            let said = dpapi_script(&script, "unprotect", "ciphertext", sealed, POWERSHELL_WAIT);
+            String::from_utf8(STANDARD.decode(said.unwrap().as_bytes()).unwrap()).unwrap()
+        };
         for secret in ["sk-é \"two\"", "£ñÁÍ😀"] {
-            for (saved, opened) in [
-                (437, 437),
-                (1252, 1252),
-                (65001, 437),
-                (437, 65001),
-                (1252, 437),
+            // The character set it was saved in, and what the console reads and writes in now.
+            for (saved, reads, writes) in [
+                (437, 437, 437),
+                (437, 437, 65001),
+                (1252, 1252, 1252),
+                (1252, 437, 437),
+                (65001, 437, 437),
+                (65001, 65001, 65001),
             ] {
                 let sealed = earlier_protect(saved, secret);
-                let script = in_console(opened, opened, DPAPI_SCRIPT);
-                let said =
-                    dpapi_script(&script, "unprotect", "ciphertext", &sealed, POWERSHELL_WAIT);
-                let back = STANDARD.decode(said.unwrap().as_bytes()).unwrap();
-                assert_eq!(String::from_utf8(back).unwrap(), secret, "{saved} {opened}");
+                let back = read(&sealed, reads, writes);
+                assert_eq!(back, secret, "{saved} {reads} {writes}");
             }
+        }
+        // Saved right, though it also reads as something misread.
+        for secret in ["CAFÉ£5", "Ã©"] {
+            let sealed = earlier_protect(65001, secret);
+            assert_eq!(read(&sealed, 65001, 65001), secret);
         }
     }
 
