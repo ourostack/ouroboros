@@ -85,6 +85,7 @@ struct Replies {
     // Only the latest answer can be a preview. Its delivery or recovery owns it
     // until it starts to go out, and again if that write fails.
     latest: Weak<String>,
+    latest_going_out: bool,
     missed: Vec<Arc<String>>,
     announce: bool,
 }
@@ -108,10 +109,11 @@ impl Session {
     // couldn't return, and re-arm a notice if its own response is lost.
     fn track(&self, ctx: &CallContext, mut sending: bool, mut messages: Vec<Arc<String>>) {
         if sending && let Some(answer) = messages.last() {
-            lock(&self.replies).latest = Arc::downgrade(answer);
+            let mut replies = lock(&self.replies);
+            replies.latest = Arc::downgrade(answer);
+            replies.latest_going_out = false;
         }
         let replies = Arc::clone(&self.replies);
-        let mut previewable = None;
         ctx.delivery.on_stage(move |stage| {
             let mut replies = lock(&replies);
             // As it starts to go out, not once it has: a caller that has read it may ask again
@@ -119,19 +121,13 @@ impl Session {
             if std::mem::take(&mut sending) {
                 replies.sending -= 1;
             }
-            if stage == Stage::Writing {
-                previewable = replies.latest.upgrade();
-                previewable.take_if(|latest| !messages.iter().any(|m| Arc::ptr_eq(m, latest)));
-                if previewable.is_some() {
-                    replies.latest = Weak::new();
-                }
+            // An older answer's write says nothing about the newest one.
+            if let Some(latest) = replies.latest.upgrade()
+                && messages.iter().any(|m| Arc::ptr_eq(m, &latest))
+            {
+                replies.latest_going_out = stage != Stage::Lost;
             }
             if stage == Stage::Lost {
-                if let Some(answer) = &previewable
-                    && replies.latest.upgrade().is_none()
-                {
-                    replies.latest = Arc::downgrade(answer);
-                }
                 replies.missed.append(&mut messages);
                 replies.announce = !replies.missed.is_empty();
             }
@@ -457,7 +453,8 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
                 "sessions",
                 driver.catchup(&|| {
                     let replies = lock(&session.replies);
-                    replies.sending == 0 && replies.latest.upgrade().is_none()
+                    replies.sending == 0
+                        && (replies.latest_going_out || replies.latest.upgrade().is_none())
                 }),
             ),
             "get_context" => self.read("get_context", "diary, tasks or sessions", driver.context()),
@@ -924,6 +921,43 @@ mod tests {
                 }
                 assert_eq!(lock(&b.driver.sent).len(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn an_older_replys_failed_write_doesnt_change_what_the_newest_one_previews() {
+        for newer_written in [true, false] {
+            let b = backend(Scripted::answering(done("older")));
+            lock(&b.driver.turns).push(done("newer"));
+            let session = Session::default();
+            let (older, newer, collected) = <(Delivery, Delivery, Delivery)>::default();
+            let ask = |tool: &str, args: Value, delivery: &Delivery| {
+                let ctx = CallContext {
+                    cancel: CancelToken::default(),
+                    session: &session,
+                    delivery,
+                };
+                b.call_tool(tool, args, &ctx).to_json()
+            };
+            let preview = || {
+                ask("catchup", json!({}), &Delivery::default())["structuredContent"]["last_message"]
+                    .clone()
+            };
+            ask("send_message", json!({"message":"One"}), &older);
+            older.write(|| {
+                ask("send_message", json!({"message":"Two"}), &newer);
+                assert_eq!(preview(), "", "the newest hasn't started to go out");
+                newer.write(|| newer_written);
+                false
+            });
+            let shown = if newer_written { "latest answer" } else { "" };
+            assert_eq!(preview(), shown);
+            let missed = ask("check_response", json!({}), &collected);
+            assert!(text(&missed).contains("older"));
+            assert_eq!(text(&missed).contains("newer"), !newer_written);
+            assert_eq!(preview(), shown, "collected, but not yet going out");
+            collected.write(|| true);
+            assert_eq!(preview(), "latest answer");
         }
     }
 
