@@ -1,4 +1,4 @@
-name: probe 4758 live
+name: probe 4758 live 2
 on: { push: { branches: ["probe/4758-live"], paths: [".github/workflows/live4758.yml"] } }
 permissions: { contents: read }
 jobs:

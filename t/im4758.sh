@@ -5,9 +5,11 @@ if [ "$1" = fix ]; then
   "$HOME/.local/bin/ouro-v2" --version; shasum -a 256 "$HOME/.local/bin/sense-imessage"
 fi
 A=im4758; bundle $A; cred $A; run ouro up --agent $A | tail -1
-bb() { perl -MPOSIX -e 'setsid; exec @ARGV' python3 t/bb.py 1234 >../w/bb.out 2>&1 & sleep 4; }
+bb() { perl -MPOSIX -e 'setsid; exec @ARGV' python3 t/bb.py 1234 >../w/bb.out 2>&1 &
+  for i in $(seq 1 40); do curl -s -m 2 http://127.0.0.1:1234/_hooks >/dev/null && { echo "stand-in up"; return; }; sleep 1; done
+  echo "stand-in never came up"; cat ../w/bb.out; exit 1; }
 doc() { echo "=== $1"; run ouro doctor --agent $A > ../w/doc.txt; grep -i 'imessage\|bluebubbles\|^\[exit' ../w/doc.txt; }
-bb; printf right-password | T=150 run ouro connect imessage --agent $A --api-key-file /dev/stdin
+bb; printf right-password | T=150 run ouro connect imessage --agent $A --api-key-file /dev/stdin || exit 1
 sleep 45; doc "BlueBubbles up"
 pkill -f t/bb.py; sleep 45; doc "BlueBubbles closed"
 sleep 30; doc "BlueBubbles closed, 30 s later"
