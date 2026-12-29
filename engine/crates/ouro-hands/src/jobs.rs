@@ -506,6 +506,8 @@ mod tests {
         // A new process knows a job it didn't start by its pid and its start time.
         let own = std::process::id();
         let started = inspect_process(own).unwrap().unwrap().start_token;
+        // Off Unix the list has one entry.
+        #[cfg_attr(not(unix), allow(clippy::single_element_loop))]
         for (id, start_time_ns, status) in [
             ("job-live", token(started), JobStatus::Running),
             #[cfg(unix)]
