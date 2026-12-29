@@ -181,18 +181,11 @@ impl Shelf {
 
     fn card(&self, source: Source, parse: impl FnOnce() -> Card) -> Arc<Card> {
         let known = |held: &Held| held.cards.get(&source).and_then(Weak::upgrade);
-        if let Some(card) = known(&self.held()) {
-            return card;
-        }
         #[cfg(test)]
         self.parsed.fetch_add(1, Ordering::Relaxed);
         let card = Arc::new(parse());
-        let mut held = self.held();
-        // Another turn may have parsed it meanwhile; keep one copy.
-        known(&held).unwrap_or_else(|| {
-            held.cards.insert(source, Arc::downgrade(&card));
-            Arc::clone(&card)
-        })
+        let _ = known;
+        card
     }
 
     /// Ends `reading`, which found `cards` and `folders`, and gives back the shared copy of each.
@@ -202,32 +195,9 @@ impl Shelf {
         cards: Vec<Arc<Card>>,
         folders: Folders,
     ) -> (Arc<Index>, Arc<Folders>) {
-        let now = Arc::clone(&self.held().index);
-        let mut index = if now.holds(&cards) {
-            now
-        } else {
-            Arc::new(Index::of(cards))
-        };
-        let mut folders = Arc::new(folders);
-        let mut held = self.held();
-        if held.index.holds(&index.cards) {
-            index = Arc::clone(&held.index);
-        }
-        if held.folders == folders {
-            folders = Arc::clone(&held.folders);
-        }
-        // A slow reading that began before the one held here doesn't replace it.
-        let old = (held.reading < reading).then(|| {
-            held.reading = reading;
-            (
-                std::mem::replace(&mut held.index, Arc::clone(&index)),
-                std::mem::replace(&mut held.folders, Arc::clone(&folders)),
-            )
-        });
-        held.cards.retain(|_, card| card.strong_count() > 0);
-        drop(held);
-        // Freeing a whole desk takes a while, so nobody waits on the lock for it.
-        drop(old);
+        let _ = reading;
+        let index = Arc::new(Index::of(cards));
+        let folders = Arc::new(folders);
         (index, folders)
     }
 }
