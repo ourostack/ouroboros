@@ -801,6 +801,8 @@ struct Inner {
     held: Mutex<Vec<Job>>,
     /// Late files being opened, by key.
     unheard: Mutex<HashSet<String>>,
+    /// Owed answers taken back from a paused sense, until their turns are put back.
+    taken_back: Mutex<HashSet<String>>,
     /// Why the last try to get what opening files needs failed.
     cannot_open: Mutex<String>,
     closed: AtomicBool,
@@ -1115,6 +1117,7 @@ impl Host {
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
+                taken_back: Mutex::new(HashSet::new()),
                 cannot_open: Mutex::new(String::new()),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
@@ -3218,6 +3221,7 @@ impl Host {
             stalled: false,
             again: self.tried_again(&job.key),
             preface: None,
+            put_back: false,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -4119,7 +4123,7 @@ impl Host {
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
             self.recover(ctx, &detail, streak);
-            return finished;
+            return !ctx.put_back;
         }
         // Told at its first try that it will be tried again, they know: it still will be.
         if ctx.wrote {
@@ -5747,13 +5751,14 @@ impl Host {
 
     /// Puts an owed replay back to run again at the next resume, when a pause kept its answer
     /// from going out ([`Self::take_back_paused`]). Always false: the turn isn't over.
-    fn waits_for_resume(&self, ctx: &Ctx<'_>, key: &str) -> bool {
-        let store = &self.inner.store;
-        if owed::is_owed_replay(&ctx.job.key) && matches!(store.get_side_effect(key), Ok(None)) {
+    fn waits_for_resume(&self, ctx: &mut Ctx<'_>, key: &str) -> bool {
+        if lock(&self.inner.taken_back).remove(key) {
+            let store = &self.inner.store;
             if let Err(e) = store.defer_waiting_turn(&ctx.job.key, ctx.attempt) {
                 self.alert("held_reply_not_kept", &ctx.job.key, &e.to_string());
                 return false;
             }
+            ctx.put_back = true;
             // It may have been resumed since, so it is due now rather than held by the pause.
             let replays = &self.inner.replays;
             replays.book(&ctx.job.key, &ctx.job.sense_id, self.now());
@@ -5765,13 +5770,18 @@ impl Host {
     /// Takes back an owed replay's answer that only a pause refused, so that its turn can send it
     /// after the resume: left as unconfirmed, it would be owed for good and never tried again.
     /// Nothing asks for a replay twice, unlike a message somebody is there to write again.
-    fn take_back_paused(&self, link: &SenseLink, key: &str) -> bool {
-        if !self.holds_replays(&link.sense_id) {
-            // Just resumed: the next retry goes through.
+    fn take_back_paused(&self, link: &SenseLink, key: &str, turn: &str) -> bool {
+        let store = &self.inner.store;
+        // One already over, as when the model refused it, can't send this again.
+        let open =
+            matches!(store.turn_attempt(turn), Ok(Some(t)) if t.status == TurnStatus::Running);
+        if !open || !self.holds_replays(&link.sense_id) {
+            // Not paused means just resumed: the next retry goes through.
             return false;
         }
-        match self.inner.store.withdraw_unsent(key, self.now()) {
+        match store.withdraw_unsent(key, self.now()) {
             Ok(()) => {
+                lock(&self.inner.taken_back).insert(key.to_string());
                 self.emit("outbound_held", Level::Info, &[("key", json!(key))]);
                 true
             }
@@ -6062,7 +6072,7 @@ impl Host {
                 return approval.is_none();
             }
             only_paused &= matches!(&error, LinkError::Rejected(e) if e.is_paused());
-            if only_paused && self.take_back_paused(link, key) {
+            if only_paused && turn.is_some_and(|turn| self.take_back_paused(link, key, turn)) {
                 return false;
             }
             let refused = match &error {
@@ -8258,6 +8268,8 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// A pause held its answer, so the turn runs again at the next resume.
+    put_back: bool,
 }
 
 #[derive(Default)]

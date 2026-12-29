@@ -534,6 +534,12 @@ fn a_pause_holds_the_owed_turn_until_resume() {
 
 /// A chat that owes an answer, held by a pause, on a host whose sends are retried at once.
 fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
+    held_by_a_pause_on(fixed_build())
+}
+
+fn held_by_a_pause_on(
+    (next_build, seen): (Arc<FnRunner>, Seen),
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
@@ -541,8 +547,7 @@ fn held_by_a_pause() -> (Daemon, SenseClient, Arc<Recorder>, Seen) {
     d.rig.store.set_flag("paused", true, T15).unwrap();
     let dir = stop(d, client);
 
-    let (runner, seen) = fixed_build();
-    let d = start_with(Some(dir), "v2", runner, T15 + HOUR, |cfg| {
+    let d = start_with(Some(dir), "v2", next_build, T15 + HOUR, |cfg| {
         cfg.outbound_retry_ms = vec![0, 0];
     });
     let (client, rec) = connected(&d);
@@ -607,6 +612,49 @@ fn a_reply_held_by_a_second_pause_outlives_a_restart_during_it() {
         assert!(owed(&d).is_empty());
         stop(d, client);
     }
+}
+
+#[test]
+fn a_recovery_turns_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
+    let (d, client, rec, _) = held_by_a_pause_on(model(|req| {
+        if !req.clean_context {
+            return TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            };
+        }
+        TurnReply::Text("Sorry, something broke on my side.".into())
+    }));
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+    resume(&d, &rec, "paused");
+    assert_eq!(sent_to(&rec, GROUP).len(), 1, "tried once");
+    rec.outbound.lock().unwrap().clear();
+    resume(&d, &rec, "paused");
+    resume(&d, &rec, "paused");
+    assert_eq!(sent_to(&rec, GROUP), ["Sorry, something broke on my side."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
+    let (d, client, rec, seen) = held_by_a_pause_on(model(|_| TurnReply::Refused {
+        reason: "declined".into(),
+        already_sent: false,
+    }));
+    paused_during_the_next_send(&d, &rec, "paused", RpcError::paused("sense is paused"));
+    resume(&d, &rec, "paused");
+    let turn = seen.lock().unwrap()[0].inbound_key.clone().unwrap();
+    let sent = d
+        .rig
+        .store
+        .get_side_effect(&format!("out:{turn}:1"))
+        .unwrap();
+    assert!(sent.is_some_and(|sent| sent.receipt.is_none()));
+    resume(&d, &rec, "paused");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the refused turn is over");
+    stop(d, client);
 }
 
 #[test]
