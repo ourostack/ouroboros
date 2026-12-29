@@ -94,11 +94,12 @@ fn due_in_zone(tz: &jiff::tz::TimeZone, raw: &str, now_ms: u64) -> Result<u64, S
     if let Ok(ms) = parse_iso8601_utc_ms(raw) {
         return Ok(ms);
     }
-    let end_of_day = jiff::fmt::temporal::Pieces::parse(raw)
-        .ok()
-        .filter(|p| p.time().is_none() && p.time_zone_annotation().is_none())
-        .map(|p| format!("{}T23:59", p.date()));
-    crate::local_time::local_time_ms(tz, "due", end_of_day.as_deref().unwrap_or(raw), now_ms)
+    match jiff::fmt::temporal::Pieces::parse(raw) {
+        Ok(p) if p.time().is_none() && p.time_zone_annotation().is_none() => {
+            crate::local_time::end_of_day_ms(tz, p.date())
+        }
+        _ => crate::local_time::local_time_ms(tz, "due", raw, now_ms),
+    }
 }
 
 fn normalize_status(raw: &str) -> String {
@@ -467,6 +468,8 @@ impl MemoryTools {
             "createdAt": now,
             "updatedAt": now,
             "dueAt": due,
+            // The board shows the day it is due there, which can be another day in UTC.
+            "dueZone": zone.as_ref().filter(|_| due.is_some()).and_then(|(tz, _)| tz.iana_name()),
             "keptBy": kept_by,
         });
         let source = match quoted {

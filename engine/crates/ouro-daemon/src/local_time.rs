@@ -172,12 +172,21 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
     if let Ok(tz) = TimeZone::get(name) {
         return Ok((tz, name.to_string()));
     }
-    let friend = root.and_then(|root| {
-        BundleFriends::new(root)
-            .records()
-            .into_iter()
-            .find(|f| f.id == name || f.name.eq_ignore_ascii_case(name))
-    });
+    let mut friends = root.map_or_else(Vec::new, |root| BundleFriends::new(root).records());
+    let friend = match friends.iter().position(|f| f.id == name) {
+        Some(at) => Some(friends.swap_remove(at)),
+        None => {
+            friends.retain(|f| f.name.eq_ignore_ascii_case(name));
+            if friends.len() > 1 {
+                let ids: Vec<&str> = friends.iter().map(|f| f.id.as_str()).collect();
+                return Err(format!(
+                    "more than one friend is called `{name}`: use an id ({}) or an IANA zone",
+                    ids.join(", ")
+                ));
+            }
+            friends.pop()
+        }
+    };
     let Some(friend) = friend else {
         return Err(format!(
             "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor a friend's id \
@@ -255,6 +264,28 @@ pub(crate) fn local_time_ms(
             return Ok(at);
         }
         day = day.tomorrow().map_err(|e| e.to_string())?;
+    }
+}
+
+/// The last minute of `date` in `tz` as UTC milliseconds, however long that day is there.
+pub(crate) fn end_of_day_ms(tz: &TimeZone, date: jiff::civil::Date) -> Result<u64, String> {
+    let next = date.tomorrow().map_err(|e| e.to_string())?;
+    let next = next
+        .to_zoned(tz.clone())
+        .map_err(|e| e.to_string())?
+        .timestamp()
+        .as_millisecond();
+    u64::try_from(next - 60_000).map_err(|e| e.to_string())
+}
+
+/// The day `at_ms` falls on, `YYYY-MM-DD`: in the IANA `zone` when one is given, else in UTC.
+pub(crate) fn day_in(zone: Option<&str>, at_ms: u64) -> String {
+    let tz = zone.and_then(|z| TimeZone::get(z).ok());
+    let at = i64::try_from(at_ms).ok();
+    let at = at.and_then(|ms| Timestamp::from_millisecond(ms).ok());
+    match (tz, at) {
+        (Some(tz), Some(at)) => at.to_zoned(tz).date().to_string(),
+        _ => ouro_arc::day_from_ms(at_ms),
     }
 }
 
