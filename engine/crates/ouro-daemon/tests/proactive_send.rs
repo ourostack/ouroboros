@@ -2193,7 +2193,7 @@ impl ModelExecutor for Booker {
         if came_of_it
             && self
                 .0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, left)
                 .is_ok()
         {
             return Err(ModelError::Invalid("no answer today".into()));
@@ -2425,7 +2425,7 @@ fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
 fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
     let store = world.daemon.arc_store().unwrap();
-    let tools = ouro_daemon::ScheduleTools::new(store, clock.clone());
+    let tools = ouro_daemon::ScheduleTools::new(store.into(), clock.clone());
     let ctx = ToolContext {
         bundle_id: "fixture".into(),
         session_id: "imessage:ari".into(),
