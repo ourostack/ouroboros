@@ -110,6 +110,16 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     expect(pids.filter(alive)).toEqual([])
   }, 40_000)
 
+  it("a background command stays in the group launchd clears when the daemon runs as its job", async () => {
+    vi.stubEnv("XPC_SERVICE_NAME", "bot.ouro.daemon")
+    const { shell, endCommands } = await fresh()
+    const { pids } = await run(shell, "server", { background: true })
+    const groupOf = (pid: number) => listProcesses().find((row) => row.pid === pid)?.group
+    expect(groupOf(pids[0])).toBe(groupOf(process.pid))
+    await endCommands()
+    expect(pids.filter(alive)).toEqual([])
+  }, 30_000)
+
   it("a habit's command that is left alone isn't stopped with the habits either", async () => {
     const { shell, endCommands, startOf } = await fresh()
     const { habitCommandStarted, stopHabitCommands } = await import("../../repertoire/habit-commands")
