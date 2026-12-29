@@ -1,0 +1,1 @@
+When the concurrent fresh-database regression fails, its log now identifies the earliest observed operation-return error, keeps every worker's common-clock open and first-write intervals, and preserves the disposable database for investigation. This adds missing diagnostics only: neither historical database-lock failure has been reproduced or shown fixed.
