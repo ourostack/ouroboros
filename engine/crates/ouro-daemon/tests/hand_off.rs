@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
 /// Made up: it opens nothing.
+const OTHER_LINK: &str = "https://plans.example/s/Xw4nB8rKq1TzYc6JmD0gVh3PsLe9UaFoR5iQ7tN2b";
 const LINK: &str = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
 
 struct World {
@@ -136,12 +137,11 @@ impl World {
         (text, result["is_error"].as_bool().unwrap_or(false))
     }
 
-    /// What job `id` wrote last, as the chat looks it up.
-    fn wrote(&self, id: &str) -> String {
+    /// What job `id` wrote that the chat was shown with a key hidden, as the chat looks it up.
+    fn wrote(&self, id: &str) -> Value {
         let (text, _) = self.tool(Trust::Family, "list_scheduled_tasks", &json!({"id": id}));
         let found: Value = serde_json::from_str(&text).unwrap();
-        let wrote = found["scheduled_tasks"][0]["wrote"].as_str();
-        wrote.unwrap_or_else(|| panic!("{text}")).to_string()
+        found["scheduled_tasks"][0]["wrote"].clone()
     }
 
     /// Hands `input` off and returns the jobs' ids.
@@ -355,19 +355,25 @@ fn a_quiet_jobs_own_notes_show_no_links_key_and_its_result_does() {
             clock.advance(minutes * MINUTE);
             scan(daemon, clock.now_ms());
         }
-        Ok(say(&format!("The plan: {LINK}")))
+        Ok(say(&format!("The plan: {OTHER_LINK}")))
     }));
     let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
     let id = w.hand_off(&comparison()).remove(0);
     w.settle();
     let sent = w.sent();
-    assert_eq!(w.wrote(&id), format!("The plan: {LINK}"));
+    // It has written more since, and what was quoted is still what the chat finds.
+    assert_eq!(w.wrote(&id), json!([format!("Found {LINK} so far.")]));
     let quiet = sent.iter().find(|t| t.contains("gone quiet")).unwrap();
     let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
     assert!(quiet.contains(shown) && !quiet.contains(LINK), "{quiet}");
     assert!(quiet.contains("whole in `wrote`"), "{quiet}");
-    let result = format!("The plan: {LINK}");
+    let result = format!("The plan: {OTHER_LINK}");
     assert!(sent.iter().any(|t| t.contains(&result)), "{sent:#?}");
+    // A copied database on another machine has the job as it was, so it doesn't answer for it.
+    w.arc().set_machine("mini").unwrap();
+    w.arc().set_machine("laptop").unwrap();
+    let there = w.wrote(&id);
+    assert!(there.as_str().unwrap().contains("own `machine`"), "{there}");
 }
 
 #[test]
@@ -665,7 +671,10 @@ fn one_that_stops_early_says_why_and_can_go_on() {
 #[test]
 fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
     for tries in [1, 2] {
-        let w = world(model(|_, request| {
+        let w = world(model(|prompt, request| {
+            if prompt.contains("The site is back") {
+                return Ok(say("All fares are in."));
+            }
             if has_result(request) {
                 return Err(ModelError::Invalid("the tram site is down".into()));
             }
@@ -687,9 +696,14 @@ fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
         assert_eq!(sent[0].matches(shown).count(), tries, "{}", sent[0]);
         assert!(!sent[0].contains(LINK), "{}", sent[0]);
         assert_eq!(sent[0].matches("whole in `wrote`").count(), tries);
-        for id in ids {
-            assert_eq!(w.wrote(&id), format!("Found {LINK} so far."));
+        let quoted = json!([format!("Found {LINK} so far.")]);
+        for id in &ids {
+            assert_eq!(w.wrote(id), quoted);
         }
+        w.say(&ids[0], "The site is back");
+        w.settle();
+        assert!(w.sent()[1].contains("All fares are in."));
+        assert_eq!(w.wrote(&ids[0]), quoted);
     }
 }
 
