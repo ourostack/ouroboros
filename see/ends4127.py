@@ -78,6 +78,7 @@ def notice():
     f = d / "end.json"
     says(f)
     a = agent(f)
+    a.write("habits/look.md", "---\ntitle: Look\ncadence: 30s\nstatus: active\n---\nReply with one line saying the look ran.\n")
     try:
         a.start()
         a.ask("Hello", "s1")
@@ -90,16 +91,16 @@ def notice():
         says(f, 20)
         shown["ends in 20 hours"] = lines(a)
         steps += [step(a, f"ends in 20 hours, look {n}") for n in (1, 2, 3)]
+        facts = lambda: sorted({l.strip()[:700] for r in list(a.model.requests) for m in r["body"]["messages"]
+                                for l in text_of(m).splitlines() if "`recipes` sign-in ends" in l and "twin mcp:" not in l})
+        until("a habit that shows the date", facts, 150)
         f.write_text(json.dumps({"authenticated": False}))
         steps.append(step(a, "signed out"))
         says(f, 24 * 90)
         steps.append(step(a, "signed in again for 90 days"))
         says(f, 30)
         steps.append(step(a, "the new sign-in ends in 30 hours"))
-        a.ask("How are you?", "s2")
-        facts = [l.strip()[:500] for r in a.model.requests for m in r["body"]["messages"]
-                 for l in text_of(m).splitlines() if "`recipes` sign-in ends" in l and "Doctor" not in text_of(m)]
-        result("4127", "one agent", doctor=shown, steps=steps, agents_own_facts=sorted(set(facts))[:4])
+        result("4127", "one agent", doctor=shown, steps=steps, agents_own_facts=facts()[:4], habit_runs=len([r for r in a.model.requests if "saying the look ran" in json.dumps(r["body"])]))
     finally:
         a.stop()
         a.tail(8)
