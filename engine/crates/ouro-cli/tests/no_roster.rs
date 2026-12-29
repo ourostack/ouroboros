@@ -573,3 +573,19 @@ fn an_answer_reaches_no_running_daemon() {
     let heard = daemon.accept().map(|_| ()).map_err(|e| e.kind());
     assert_eq!(heard, Err(std::io::ErrorKind::WouldBlock));
 }
+
+#[test]
+fn help_on_v1s_commands_shows_the_command_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    for line in [
+        &["presence", "status", "--help"][..],
+        &["move", "ada", "here", "--help"],
+        &["help", "presence"],
+    ] {
+        let ran = ouro_v2(tmp.path(), line);
+        assert_eq!(ran.exit, 0, "{line:?}: {}{}", ran.out, ran.err);
+        assert!(ran.out.contains("ouro-v2 <command> --help"), "{}", ran.out);
+    }
+    let unknown = ouro_v2(tmp.path(), &["presense", "--help"]);
+    assert_eq!(unknown.exit, EXIT_USAGE, "{}{}", unknown.out, unknown.err);
+}

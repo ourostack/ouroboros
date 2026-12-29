@@ -43,11 +43,16 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
 
     let text = call(&["status", "--bundle", b], "");
     assert_eq!(text.exit, EXIT_DONE);
-    let lines: Vec<&str> = text.stdout.lines().collect();
+    let mut lines: Vec<&str> = text.stdout.lines().collect();
+    let start = lines.remove(1);
+    assert!(
+        start.starts_with("  start it: `ouro-v2 up --bundle "),
+        "{start}"
+    );
     assert_eq!(
         lines,
         [
-            "agent plane: ready",
+            "agent plane: stopped",
             "  outward: anthropic/claude-opus-5, effort high, 400k window (oldest messages drop past about 400k)",
             "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past about 183.6k)",
             "  work: 0 approval(s) waiting; 0 job(s) running",
@@ -58,7 +63,7 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
     let v: Value =
         serde_json::from_str(&call(&["status", "--bundle", b, "--json"], "").stdout).unwrap();
     assert_eq!(
-        v["summary"], "agent plane: ready",
+        v["summary"], "agent plane: stopped",
         "the summary stays one line"
     );
     assert_eq!(v["data"]["lanes"]["outward"]["effort"], "high");
