@@ -87,7 +87,8 @@ impl Copies {
                 continue;
             }
             let (mut was, _) = self.store.cancel_scheduled_task_from(id)?;
-            if self.was_cut_off(&was)? {
+            // Unsure, it gives the lines: twice is better than never.
+            if self.was_cut_off(&was).unwrap_or(true) {
                 was.status = "interrupted".into();
             }
             if let (Some(daemon), Some(jobs), true) = (&daemon, &jobs, runs_here) {
