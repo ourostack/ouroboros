@@ -1144,6 +1144,8 @@ fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
         ("answer", "waits for a/tool#3"),
         ("ship", "merged; waits for a/tool#6 to be released"),
         ("ask-sam", "waits for Sam's answer about a/tool#3"),
+        ("paint", "waits for a/tool#3"),
+        ("sand", "waits for a/tool#3"),
     ];
     let row =
         |(id, evidence): &(&str, &str)| format!("| {id} | - | - | in progress | {evidence} |\n");
@@ -1170,6 +1172,17 @@ fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
             "prompt":format!("Look\nPromise-Step: boat#{step}"), "schedule":"once", "status":status,
             "enabled":true, "one_shot":true, "next_run_ms": T1430 + 1440 * MIN});
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("see-{id}"), &task)
+            .unwrap();
+    }
+    // Jobs handed off: one waits for an answer, one hasn't started.
+    for (id, step, status) in [
+        ("handoff-1", 6, ouro_arc::TASK_WATCHING),
+        ("handoff-2", 7, "active"),
+    ] {
+        let task = json!({"id":id, "title":"Paint", "status":status, "schedule":"once",
+            "prompt":format!("Paint it\nPromise-Step: boat#{step}"), "enabled":true,
+            "one_shot":true, "next_run_ms": T1430 + MIN});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
             .unwrap();
     }
     // What the hourly sweep last heard from GitHub.
@@ -1208,10 +1221,18 @@ fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
     );
     // Its task is already at work, so the board doesn't ask for the same work again.
     assert!(
-        answer.contains(". Running on it: task see-answer. Check"),
+        answer.contains(". On it: task see-answer. Check"),
         "{answer}"
     );
     assert!(!answer.contains("still set"), "{answer}");
+    for (id, job) in [("paint", "handoff-1"), ("sand", "handoff-2")] {
+        let line = part(id);
+        assert!(
+            line.contains(&format!(". On it: job {job}. Check")),
+            "{line}"
+        );
+        assert!(!line.contains("update the row"), "{line}");
+    }
     // Merged, but the release that holds it isn't out.
     let ship = part("ship");
     assert!(!ship.contains("has happened"), "{ship}");
