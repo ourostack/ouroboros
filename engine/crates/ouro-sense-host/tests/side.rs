@@ -1529,9 +1529,11 @@ fn a_side_turn_about_a_pause_gives_way_to_what_they_write_next() {
     assert!(asked.contains("Earlier they wrote: \"stop\""), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == ["side: 2"]);
     wait_for("both ends", || ended(&chat.rig) == ["gave way", "said"]);
-    // What it says answers both of hers.
+    let first = "Earlier they wrote: \"copy the photos over\"";
+    assert!(asked.contains(first), "{asked}");
+    // It was given all she wrote, so what it says answers all of it.
     let read = chat.runner.arrived_read.lock().unwrap().clone();
-    assert_eq!(read, [Some(vec!["k2".to_string(), "k3".to_string()])]);
+    assert_eq!(read, [None]);
     chat.end(&gate);
 }
 
