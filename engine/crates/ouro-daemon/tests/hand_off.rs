@@ -1010,7 +1010,10 @@ fn recovery_of_an_older_blank_completion_does_not_promote_progress_to_a_result()
         &serde_json::to_value(task).unwrap(),
     )
     .unwrap();
-    let rec = arc.get_record(ouro_arc::KIND_HAND_OFFS, &id).unwrap().unwrap();
+    let rec = arc
+        .get_record(ouro_arc::KIND_HAND_OFFS, &id)
+        .unwrap()
+        .unwrap();
     let mut body = rec.body;
     body.as_object_mut().unwrap().remove("ended");
     body["done"] = json!(false);
