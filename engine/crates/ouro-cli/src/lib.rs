@@ -2536,6 +2536,25 @@ fn transition_status(
     }
 }
 
+fn owning_status(daemon: &Daemon, agent: &str) -> Option<ExecResult> {
+    let root = daemon.bundle().root();
+    let (pid, phase) = Startup::active(root)?;
+    let desc = read_descriptor(root);
+    let state = match phase {
+        DaemonPhase::Starting => "starting",
+        DaemonPhase::Stopping => "stopping",
+        DaemonPhase::Running if desc.is_none() => "not_answering",
+        DaemonPhase::Running => return None,
+    };
+    Some(transition_status(
+        daemon,
+        agent.to_string(),
+        state,
+        Some(pid),
+        desc.as_ref().and_then(|d| d.sense_socket.as_deref()),
+    ))
+}
+
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let result = start_daemon(p, daemon, lane, stdin);
@@ -5170,25 +5189,9 @@ fn execute_for_bundle(
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
     if p.command == "status"
-        && let Some((pid, phase)) = Startup::active(daemon.bundle().root())
+        && let Some(status) = owning_status(&daemon, &agent)
     {
-        let root = daemon.bundle().root();
-        let desc = read_descriptor(root);
-        let state = match phase {
-            DaemonPhase::Starting => Some("starting"),
-            DaemonPhase::Stopping => Some("stopping"),
-            DaemonPhase::Running if desc.is_none() => Some("not_answering"),
-            DaemonPhase::Running => None,
-        };
-        if let Some(state) = state {
-            return Ok(transition_status(
-                &daemon,
-                agent,
-                state,
-                Some(pid),
-                desc.as_ref().and_then(|d| d.sense_socket.as_deref()),
-            ));
-        }
+        return Ok(status);
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -5251,6 +5254,9 @@ fn execute_for_bundle(
             }
             match answer.unwrap_or_else(|| daemon.status()) {
                 Ok(mut data) => {
+                    if let Some(status) = owning_status(&daemon, &agent) {
+                        return Ok(status);
+                    }
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),

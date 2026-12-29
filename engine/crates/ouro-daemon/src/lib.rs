@@ -5799,6 +5799,9 @@ impl Daemon {
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut _waiting = None;
         while !model.stopped() {
+            if self.stopping.is_cancelled() {
+                return false;
+            }
             let Some(unread) = self.not_yet(lane, model) else {
                 break;
             };
@@ -5813,7 +5816,7 @@ impl Daemon {
             // Nobody looks at the credential store for this turn any more.
             self.live_lanes().looked(lane, None, self.clock.now_ms());
         }
-        true
+        !self.stopping.is_cancelled()
     }
 
     fn budget(&self, model: &str) -> ContextBudget {
