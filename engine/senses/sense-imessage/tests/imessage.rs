@@ -1579,7 +1579,8 @@ fn send_unanswered(handler: &sense_imessage::IMessageHandler, key: &str, text: &
     let error = handler.outbound(out).unwrap_err();
     assert_eq!(error.code, code::UNCONFIRMED);
     json!({"guid": format!("row-{key}"), "isFromMe": true, "text": text,
-        "attachments": [], "error": 0, "isSent": true})
+        "attachments": [], "error": 0, "isSent": true,
+        "dateCreated": ouro_sense_sdk::now_ms()})
 }
 
 #[test]
@@ -1590,7 +1591,6 @@ fn a_slow_send_that_was_delivered_is_unproven_until_its_own_receipt() {
     let (handler, rows) = unanswered_sends(Arc::clone(&health));
     let began = ouro_sense_sdk::now_ms();
     let mut row = send_unanswered(&handler, "slow", "Dinner is at seven");
-    row["dateCreated"] = json!(began);
     let sent = health.snapshot();
     assert!(sent.ok);
     assert_eq!(
@@ -1611,7 +1611,7 @@ fn a_slow_send_that_was_delivered_is_unproven_until_its_own_receipt() {
         other["dateDelivered"] = json!(at + 60_000);
         other
     };
-    let later = ouro_sense_sdk::now_ms() + 1_000;
+    let later = ouro_sense_sdk::now_ms() + 60_000;
     *rows.lock().unwrap() = vec![again("before", began - 60_000), again("after", later)];
     handler.tick(began + 61_000);
     let missing = health.snapshot();
@@ -1655,9 +1655,7 @@ fn slow_sends_that_failed_or_never_show_up_turn_health_red() {
     let health = Arc::new(sense_imessage::SendHealth::new());
     let (handler, rows) = unanswered_sends(Arc::clone(&health));
     for key in ["three", "four"] {
-        let began = ouro_sense_sdk::now_ms();
         let mut row = send_unanswered(&handler, key, key);
-        row["dateCreated"] = json!(began);
         row["error"] = json!(22);
         row["isSent"] = json!(false);
         rows.lock().unwrap().push(row);
