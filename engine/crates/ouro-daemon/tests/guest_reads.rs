@@ -834,7 +834,9 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     // result, the seventh, goes with it.
     let cut = group(Trust::Friend, "And today?", &measured(20, true));
     assert_eq!((cut.overflow_retries, cut.trimmed_messages), (1, 7));
-    assert!(kept().contains("700"), "a part does not count: {}", kept());
+    // Nor does the 700 from before the cut, so the next turn estimates.
+    let kept = kept();
+    assert_eq!(kept, r#"{"prompt_tokens":null}"#, "a part does not count");
 }
 
 #[test]

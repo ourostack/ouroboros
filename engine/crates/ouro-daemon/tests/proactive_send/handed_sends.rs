@@ -1402,10 +1402,12 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
     assert_eq!((shown(retried, "tell"), shown(retried, "look")), (1, 1));
     drop(requests);
 
-    // It is over, so the next turn takes what was left out from the saved chat.
+    // It is over, so the next turn takes what was left out from the saved chat. The question is
+    // left where the retry repeated it.
     let last = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
     let next = turn(&world, "Thanks", Trust::Family, &last);
     assert_eq!(next.trimmed_messages, 0);
     let history = world.history(CHAT);
-    assert!(!history.iter().any(|(_, text)| text.contains(ASK)));
+    let mut asked = history.iter().filter(|(_, text)| text.contains(ASK));
+    assert!(asked.all(|(_, text)| text.contains("The message you were answering:")));
 }
