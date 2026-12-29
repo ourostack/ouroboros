@@ -1,11 +1,13 @@
 //! Memory's days are the owner's days: what is written on Tuesday evening in Los Angeles is filed,
 //! shown and found under Tuesday, though it is Wednesday in UTC.
 
-use ouro_core::{Clock, ManualClock, Trust};
+use ouro_core::{
+    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
+};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 const HOUR: u64 = 3_600_000;
@@ -64,11 +66,14 @@ impl Home {
         let mut turn = TurnRequest::new("cli:owner", &format!("/tool {name} {input}"));
         turn.trust = Trust::Own;
         self.daemon.run_turn(&turn, &SyntheticModel).unwrap();
-        let sessions = self.root.join("state/sessions");
-        let saved = std::fs::read_dir(sessions).unwrap().flatten();
-        let saved = saved.map(|e| e.path()).find(|p| p.is_file()).unwrap();
-        let messages: Vec<Value> =
-            serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+        let saved = self
+            .daemon
+            .arc_store()
+            .unwrap()
+            .session_history_blob("cli:owner")
+            .unwrap()
+            .unwrap();
+        let messages: Vec<Value> = serde_json::from_str(&saved).unwrap();
         let blocks = messages.iter().flat_map(|m| m["content"].as_array());
         let result = blocks.flatten().rfind(|b| b["type"] == "tool_result");
         let result = result.unwrap();
@@ -111,6 +116,316 @@ impl Home {
         })
         .collect()
     }
+
+    fn context(&self, friend_id: Option<&str>) -> String {
+        struct Recording(Mutex<Vec<ModelRequest>>);
+        impl ModelExecutor for Recording {
+            fn complete(
+                &self,
+                req: &ModelRequest,
+                cancel: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                self.0.lock().unwrap().push(req.clone());
+                SyntheticModel.complete(req, cancel)
+            }
+        }
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut turn = TurnRequest::new("cli:context", "What time is it?");
+        turn.trust = Trust::Own;
+        turn.friend_id = friend_id.map(str::to_string);
+        self.daemon.run_turn(&turn, &model).unwrap();
+        let requests = model.0.lock().unwrap();
+        let seen = requests.last().unwrap();
+        let context = seen
+            .messages
+            .iter()
+            .rev()
+            .find_map(ouro_mind::prompt::turn_context_of)
+            .unwrap()
+            .to_string();
+        for line in context.lines().filter(|line| {
+            line.contains("local_time:")
+                || line.contains("memory_calendar:")
+                || line.contains("Robin:")
+        }) {
+            println!("{line}");
+        }
+        context
+    }
+
+    fn owner_on_board(&self) {
+        use ouro_arc::{InboundEvent, SideEffectAttempt};
+        let arc = self.daemon.arc_store().unwrap();
+        let now = self.clock.now_ms();
+        let payload = json!({"params": {"conversation_id": "robin-chat",
+            "sender_external_id": "robin", "transport_meta": {"is_group": false},
+            "content_blocks": [{"kind": "text", "text": "Good evening."}]}});
+        arc.record_inbound(
+            &InboundEvent {
+                transport: "imessage",
+                idempotency_key: "zone-proof-inbound",
+                payload: &payload,
+            },
+            now,
+        )
+        .unwrap();
+        arc.begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "zone-proof-outbound",
+                action: "sense.outbound",
+                digest: "zone-proof",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"transport": "imessage", "conversation_id": "robin-chat",
+                "text": "Evening!", "kind": "message"}),
+            None,
+            now,
+        )
+        .unwrap();
+        arc.record_receipt(
+            "zone-proof-outbound",
+            &json!({"delivered_at": now, "external_message_id": "zone-proof"}),
+            now,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn zone_provenance_runs_on_utc_and_on_the_owners_laptop() {
+    for (test, zone) in [
+        ("zone_provenance_on_utc", "UTC"),
+        ("zone_provenance_on_laptop", "America/Los_Angeles"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("local_days::{test}"),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TZ", zone)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        println!("{zone}:\n{stdout}\n{stderr}");
+        assert!(output.status.success(), "{zone}:\n{stdout}\n{stderr}");
+    }
+}
+
+fn zone_home() -> Home {
+    let at = ouro_arc::parse_iso8601_utc_ms("2026-12-20T03:30:00Z").unwrap();
+    let home = Home::new("America/Los_Angeles", at);
+    write(&home.root, "friends/_rhythms/friend-robin.json", "{}");
+    home
+}
+
+fn person(home: &Home, id: &str, name: &str, local: bool) -> String {
+    let mut ids = vec![json!({"provider": "imessage", "externalId": id})];
+    if local {
+        ids.push(json!({"provider": "local", "externalId": id}));
+    }
+    let record = json!({"id": format!("friend-{id}"), "name": name, "kind": "human",
+        "trustLevel": "family", "externalIds": ids})
+    .to_string();
+    write(&home.root, &format!("friends/friend-{id}.json"), &record);
+    record
+}
+
+fn file_evening(home: &Home, day: &str, line: &str) {
+    home.notes(day, line);
+    home.tool(
+        "friend_note_write",
+        &json!({"friend": "robin", "text": line}),
+    );
+    let notes =
+        std::fs::read_to_string(home.root.join("desk/_record/notes/friend-robin.md")).unwrap();
+    assert!(notes.contains(&format!("- {day}: {line}")), "{notes}");
+    let hits = home.finds(&json!({"query": line, "kinds": ["diary", "notes"]}));
+    for text in [line.to_string(), format!("- {day}: {line}")] {
+        assert!(hits.contains(&day_and(day, &text)), "{hits:?}");
+    }
+    println!("Filed and reread diary and friend note on {day}: {line}");
+}
+
+#[test]
+#[ignore = "run in a child with its own UTC machine zone"]
+fn zone_provenance_on_utc() {
+    assert_eq!(
+        jiff::tz::TimeZone::system()
+            .to_zoned_datetime("2026-12-20T03:30:00".parse().unwrap())
+            .unwrap()
+            .offset()
+            .seconds(),
+        0
+    );
+    for ownership in ["unique", "unlinked", "ambiguous"] {
+        let home = zone_home();
+        let robin = person(&home, "robin", "Robin", ownership != "unlinked");
+        let other = person(&home, "other", "Other", ownership == "ambiguous");
+        write(
+            &home.root,
+            "friends/_rhythms/friend-other.json",
+            r#"{"timeZone":"Asia/Tokyo"}"#,
+        );
+        let before = home.context(None);
+        if ownership == "unique" {
+            assert!(before.contains("Sun 20 Dec 3:30am, night (UTC, Robin's time; assumed from this machine; set_time_zone"), "{before}");
+        } else {
+            assert!(before.contains("this machine's time"), "{before}");
+            assert!(before.contains("no single recognised owner"), "{before}");
+            assert!(
+                !before.contains("Robin's time") && !before.contains("Other's time"),
+                "{before}"
+            );
+        }
+        file_evening(&home, "2026-12-20", "Before setting the zone.");
+        if ownership == "unique" {
+            home.owner_on_board();
+            let board = home.context(Some("friend-other"));
+            assert!(board.contains(
+                "Robin: Sun 20 Dec 3:30am, night (UTC, Robin's time; assumed from this machine; set_time_zone"
+            ), "{board}");
+            write(&home.root, "friends/_rhythms/friend-other.json", "{}");
+            let unknown = home.context(Some("friend-other"));
+            assert!(
+                unknown.contains("Other's time zone isn't known yet"),
+                "{unknown}"
+            );
+            assert!(
+                unknown.contains(
+                    "; it's Sun 20 Dec 3:30am, night (UTC, Robin's time; assumed from this machine"
+                ),
+                "{unknown}"
+            );
+        }
+
+        let out = home.tool(
+            "set_time_zone",
+            &json!({
+                "friend_id": "friend-robin", "time_zone": "America/Los_Angeles", "source": "person"
+            }),
+        );
+        assert!(
+            out["their_time_now"]
+                .as_str()
+                .unwrap()
+                .contains("Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"),
+            "{out}"
+        );
+        let named = home.context(Some("friend-robin"));
+        assert!(
+            named.contains(
+                "local_time: Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"
+            ),
+            "{named}"
+        );
+        let senderless = home.context(None);
+        let day = if ownership == "unique" {
+            assert!(
+                senderless.contains(
+                    "local_time: Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"
+                ),
+                "{senderless}"
+            );
+            assert_eq!(out["memory_calendar"], "Robin's days (America/Los_Angeles)");
+            "2026-12-19"
+        } else {
+            for seen in [&named, &senderless] {
+                assert!(seen.contains("no single recognised owner"), "{seen}");
+                assert!(seen.contains("does not choose an owner"), "{seen}");
+            }
+            assert!(senderless.contains("Sun 20 Dec 3:30am"), "{senderless}");
+            assert!(
+                !senderless.contains("Robin's time") && !senderless.contains("Other's time"),
+                "{senderless}"
+            );
+            assert!(
+                out["memory_calendar"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no single recognised owner"),
+                "{out}"
+            );
+            "2026-12-20"
+        };
+        file_evening(&home, day, "After setting the zone.");
+        assert!(
+            home.diary("2026-12-20")
+                .unwrap()
+                .contains("Before setting the zone.")
+        );
+        for (id, original) in [("robin", robin), ("other", other)] {
+            assert_eq!(
+                std::fs::read_to_string(home.root.join(format!("friends/friend-{id}.json")))
+                    .unwrap(),
+                original
+            );
+        }
+
+        // A sender whose zone is unknown sees the actual owner clock, never a borrowed zone.
+        write(&home.root, "friends/_rhythms/friend-other.json", "{}");
+        let unknown = home.context(Some("friend-other"));
+        assert!(
+            unknown.contains("Other's time zone isn't known yet"),
+            "{unknown}"
+        );
+        if ownership == "unique" {
+            assert!(
+                unknown.contains(
+                    "; it's Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"
+                ),
+                "{unknown}"
+            );
+            let board = home.context(Some("friend-other"));
+            assert!(
+                board.contains(
+                    "Robin: Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"
+                ),
+                "{board}"
+            );
+        } else {
+            assert!(unknown.contains("this machine's time"), "{unknown}");
+        }
+    }
+    let known = Home::new(
+        "America/Los_Angeles",
+        ouro_arc::parse_iso8601_utc_ms("2026-12-20T03:30:00Z").unwrap(),
+    );
+    let context = known.context(None);
+    assert!(
+        context
+            .contains("local_time: Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"),
+        "{context}"
+    );
+    assert!(!context.contains("assumed from this machine"), "{context}");
+    file_evening(&known, "2026-12-19", "Known zone control.");
+}
+
+#[test]
+#[ignore = "run in a child with its own laptop zone"]
+fn zone_provenance_on_laptop() {
+    let home = zone_home();
+    let before = home.context(None);
+    assert!(before.contains(
+        "Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time; assumed from this machine"
+    ), "{before}");
+    file_evening(&home, "2026-12-19", "Laptop evening control.");
+    home.tool(
+        "set_time_zone",
+        &json!({
+            "friend_id": "friend-robin", "time_zone": "America/Los_Angeles", "source": "person"
+        }),
+    );
+    let after = home.context(None);
+    assert!(
+        after.contains("Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time)"),
+        "{after}"
+    );
+    assert!(!after.contains("assumed from this machine"), "{after}");
+    file_evening(&home, "2026-12-19", "Laptop recorded zone control.");
 }
 
 fn day_and(day: &str, line: &str) -> (String, String) {

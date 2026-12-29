@@ -1,0 +1,1 @@
+An owner's clock now says when its zone is assumed from the computer and points to `set_time_zone`. A recorded owner's zone is also used when showing their clock beside an unknown sender's. When there is no single recognised owner, the context and zone-setting result explain that memory still uses the computer's days: recording a person's zone does not choose an owner.
