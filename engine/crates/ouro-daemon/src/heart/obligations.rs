@@ -10,12 +10,14 @@
 //! it ended: no promise closes because time passed. A closed one is deleted
 //! [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
 
+use crate::heart::copies::same_chat;
 use crate::heart::hand_off;
 use ouro_arc::{
-    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
-    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
+    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, ScheduledTask,
+    day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -87,9 +89,9 @@ pub(crate) fn steps_left(body: &Value) -> Vec<String> {
 /// How the work a promise names in `keptBy` stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Keeper {
-    /// Its message was delivered; the evidence, in a few words.
+    /// Its message reached whoever the promise is to; the evidence, in a few words.
     Told(String),
-    /// The work is done, which tells nobody; the evidence, in a few words.
+    /// The work is done, which doesn't show they were told; the evidence, in a few words.
     Done(String),
     Working,
     /// It will never keep the promise, and why.
@@ -108,13 +110,85 @@ pub(crate) fn card_field(card: &str, name: &str) -> String {
 
 /// Whether `id` is a card on one of the desks that was not cancelled.
 pub(crate) fn is_card(arc: &ArcStore, bundle_root: &Path, id: &str) -> bool {
-    id.contains('/') && !matches!(keeper(arc, bundle_root, id), Keeper::Gone(_))
+    id.contains('/') && !matches!(keeper(arc, bundle_root, id, None), Keeper::Gone(_))
+}
+
+/// Whether a message sent at `at_ms` to the chat `conversation_id` on `transport` went to `person`:
+/// it is their own address, or a chat they are known to have been in then. `None` means nothing up
+/// to then shows they were ever there, so no earlier message reached them either.
+pub(crate) fn reaches(
+    arc: &ArcStore,
+    friends: &BundleFriends,
+    person: &FriendRecord,
+    transport: &str,
+    conversation_id: &str,
+    at_ms: u64,
+) -> Option<bool> {
+    // Agents speak for people over MCP.
+    if transport == "mcp" {
+        return None;
+    }
+    let is_them = |sender: &str, tenant: Option<&str>| {
+        let mut ids = person.external_ids.iter();
+        ids.any(|e| e.matches(transport, sender, tenant))
+    };
+    let address = same_chat(conversation_id);
+    if is_them(address, None)
+        || friends
+            .current_did(address)
+            .is_some_and(|now| is_them(&now, None))
+    {
+        return Some(true);
+    }
+    arc.chat_had(transport, conversation_id, at_ms, |p| {
+        p.friend_id.as_ref() == Some(&person.id) || is_them(&p.sender, p.tenant.as_deref())
+    })
+    .unwrap_or_default()
+}
+
+/// The friend the promise in `body` is to; `None` for one the agent made to itself.
+pub(crate) fn promised_to(body: &Value) -> Option<&str> {
+    body["origin"]["friendId"].as_str()
+}
+
+/// Where `task` sends, in words, when that isn't known to reach the friend `to`.
+fn sent_elsewhere(
+    arc: &ArcStore,
+    bundle_root: &Path,
+    task: &ScheduledTask,
+    to: Option<&str>,
+) -> Option<String> {
+    let sense = task.target_sense.as_deref()?.trim();
+    let chat = task.target_conversation_id.as_deref()?.trim();
+    let friends = BundleFriends::new(bundle_root);
+    let to = to?;
+    let person = friends.records().into_iter().find(|f| f.id == to);
+    let at = match task.status.as_str() {
+        "completed" => task.last_run_ms.unwrap_or(u64::MAX),
+        _ => u64::MAX,
+    };
+    if person
+        .as_ref()
+        .is_some_and(|p| reaches(arc, &friends, p, sense, chat, at) == Some(true))
+    {
+        return None;
+    }
+    let name = person.map_or_else(|| to.to_string(), |p| p.name);
+    Some(format!(
+        "sent to {sense} `{chat}`, which nothing shows {name} is in"
+    ))
 }
 
 /// Reads `kept_by`: a desk card as `track/slug`, archived or not, or the id of a one-time scheduled
-/// task. One that sends to a chat counts only once the message is delivered. One that only wakes the
-/// agent can hold the promise until it runs, but its run never shows they were told.
-pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keeper {
+/// task. One that sends to a chat counts only once the message is delivered, and only to the friend
+/// `to`, when the promise is to one. One that only wakes the agent can hold the promise until it
+/// runs, but its run never shows they were told.
+pub(crate) fn keeper(
+    arc: &ArcStore,
+    bundle_root: &Path,
+    kept_by: &str,
+    to: Option<&str>,
+) -> Keeper {
     let gone = |why: &str| Keeper::Gone(format!("{kept_by} {why}"));
     if let Some((track, slug)) = kept_by.split_once('/') {
         let plain = |s: &str| {
@@ -179,7 +253,10 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
                 ran()
             ))
         }
-        "completed" => Keeper::Told(format!("scheduled task {kept_by} delivered, run {}", ran())),
+        "completed" => match sent_elsewhere(arc, bundle_root, &task, to) {
+            Some(sent) => Keeper::Done(format!("scheduled task {kept_by} {sent}, run {}", ran())),
+            None => Keeper::Told(format!("scheduled task {kept_by} delivered, run {}", ran())),
+        },
         "rested" => gone("ran and chose to send nothing"),
         "active" | "running" if task.one_shot => Keeper::Working,
         "active" | "running" => gone("repeats, so it never completes"),
@@ -192,13 +269,13 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
 pub(crate) fn unkept(arc: &ArcStore, bundle_root: &Path, body: &Value) -> Option<String> {
     match body["keptBy"].as_str() {
         None => Some("nothing is set to keep it".into()),
-        Some(by) => match keeper(arc, bundle_root, by) {
+        Some(by) => match keeper(arc, bundle_root, by, promised_to(body)) {
             Keeper::Gone(why) => Some(format!("nothing is set to keep it now: {why}")),
             Keeper::Done(work) => {
                 let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
                 let next = if steps.iter().any(|s| s["done"].is_null()) {
                     "finish each step left and mark it with `step`"
-                } else if body["origin"]["friendId"].is_string() {
+                } else if promised_to(body).is_some() {
                     "tell them if you haven't, then `close` it"
                 } else {
                     "`close` it with how it ended"
@@ -226,17 +303,28 @@ pub(crate) fn once_linked(arc: &ArcStore, bundle_root: &Path, body: &Value) -> S
         return format!("the card being done doesn't close this: it stays open until {ends}");
     }
     if hand_off::of(arc, by).is_some() {
-        let tell = if body["origin"]["friendId"].is_string() {
+        let tell = if promised_to(body).is_some() {
             ", for me to give them"
         } else {
             ""
         };
         return format!("its result comes back to me{tell}: this stays open until {ends}");
     }
+    let task = arc.get_scheduled_task(by).ok().flatten().map(|t| t.body);
+    let elsewhere =
+        (task.as_ref()).and_then(|task| sent_elsewhere(arc, bundle_root, task, promised_to(body)));
+    if let Some(sent) = elsewhere {
+        let instead = if unfinished_ask(body) {
+            ""
+        } else {
+            ". To have it close, `link` a task that sends to their chat"
+        };
+        return format!(
+            "its message is {sent}, so it doesn't close this: it stays open until {ends}{instead}"
+        );
+    }
     let sends =
-        arc.get_scheduled_task(by).ok().flatten().is_some_and(|t| {
-            t.body.target_sense.is_some() && t.body.target_conversation_id.is_some()
-        });
+        task.is_some_and(|t| t.target_sense.is_some() && t.target_conversation_id.is_some());
     match (sends, unfinished_ask(body)) {
         (true, false) => "its message closes this once it is delivered".into(),
         (true, true) => format!("its message doesn't close this: it stays open until {ends}"),
@@ -344,7 +432,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
             }
             let Some(Keeper::Told(evidence)) = body["keptBy"]
                 .as_str()
-                .map(|by| keeper(arc, bundle_root, by))
+                .map(|by| keeper(arc, bundle_root, by, promised_to(&body)))
             else {
                 continue;
             };
@@ -519,10 +607,138 @@ mod tests {
             ("old/copy", "desk/_archive/old/_archive/copy", "other"),
         ] {
             card(root.join(archive), "done");
-            assert!(matches!(keeper(&arc, root, id), Keeper::Done(_)), "{id}");
+            assert!(
+                matches!(keeper(&arc, root, id, None), Keeper::Done(_)),
+                "{id}"
+            );
             card(root.join(live_desk).join(id), "validating");
             let body = json!({"keptBy": id, "origin": {"friendId": "friend-sam"}});
             assert_eq!(unkept(&arc, root, &body), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_task_closes_only_the_promise_of_someone_its_message_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let arc = ArcStore::open_bundle(root).unwrap();
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        for (id, handle) in [
+            ("pat", "+15550000001"),
+            ("sam", "+15550000002"),
+            ("kim", "kim@example.com"),
+        ] {
+            let ids = json!([{"provider": "imessage-handle", "externalId": handle}]);
+            let friend = json!({"id": id, "name": id, "trustLevel": "friend", "externalIds": ids});
+            std::fs::write(root.join(format!("friends/{id}.json")), friend.to_string()).unwrap();
+        }
+        let heard_at = |at: u64, key: &str, chat: &str, sender: &str, mut meta: Value| {
+            meta["is_group"] = json!(!chat.starts_with("direct"));
+            let payload = json!({"params": {"conversation_id": chat, "sender_external_id": sender,
+                "transport_meta": meta}});
+            let event = ouro_arc::InboundEvent {
+                idempotency_key: key,
+                transport: "imessage",
+                payload: &payload,
+            };
+            arc.record_inbound(&event, at).unwrap();
+        };
+        let heard = |key: &str, chat: &str, sender: &str, group: &[&str]| {
+            heard_at(NOW - 1, key, chat, sender, json!({"participants": group}));
+        };
+        // Pat wrote in the group and Sam only reads it. A later message there listed nobody.
+        let both = ["+1 (555) 000-0001", "+15550000002"];
+        heard("m1", "any;+;ski", "+15550000001", &both);
+        heard("m2", "any;+;ski", "+15550000001", &[]);
+        heard("m3", "chat-7", "kim@example.com", &[]);
+        // Pat wrote here and then left.
+        heard("m4", "any;+;club", "+15550000001", &both);
+        heard("m5", "any;+;club", "+15550000002", &["+15550000002"]);
+        // Pat's old number is Sam's now.
+        heard("m9", "direct-1", "+15550000001", &[]);
+        heard("m10", "direct-1", "+15550000002", &[]);
+        // A list that can be another chat's, and one that left somebody out.
+        let doubtful = [("m6", Value::Null), ("m7", json!(2))];
+        for (key, count) in doubtful {
+            let listed = json!({"participants": ["kim@example.com"], "participant_count": count});
+            heard_at(NOW - 1, key, "any;+;mixed", "+15550000002", listed);
+        }
+        // Who promises are to, the chat their task sent to, and whether it reached them.
+        let cases = [
+            (Some("pat"), "any;-;+15550000001", true),
+            (Some("sam"), "any;-;+15550000001", false),
+            (Some("sam"), "+15550000002", true),
+            (Some("pat"), "+15550000002", false),
+            (Some("pat"), "any;+;ski", true),
+            (Some("sam"), "any;+;ski", true),
+            (Some("kim"), "any;+;ski", false),
+            (Some("kim"), "chat-7", true),
+            (Some("kim"), "chat-7#thread", true),
+            (Some("pat"), "chat-7", false),
+            (Some("pat"), "any;+;club", false),
+            (Some("sam"), "any;+;club", true),
+            (Some("kim"), "any;+;club", false),
+            (Some("sam"), "direct-1", true),
+            (Some("pat"), "direct-1", false),
+            (Some("sam"), "any;+;mixed", true),
+            (Some("kim"), "any;+;mixed", false),
+            (Some("pat"), "chat-nobody-wrote-in", false),
+            (Some("no-such-friend"), "chat-7", false),
+            (None, "chat-nobody-wrote-in", true),
+        ];
+        let id = |i: usize| format!("p{i:02}");
+        for (i, (to, chat, reached)) in cases.iter().enumerate() {
+            let id = id(i);
+            let mut task = json!({"id": id, "title": id, "prompt": id, "schedule": "1h",
+                "enabled": true, "one_shot": true, "status": "active", "last_run_ms": NOW,
+                "next_run_ms": NOW, "target_sense": "imessage", "target_conversation_id": chat});
+            arc.put_record("scheduled_tasks", &id, &task).unwrap();
+            let mut body = json!({"content": id, "status": "pending", "keptBy": id});
+            if let Some(to) = to {
+                body["origin"] = json!({"friendId": to});
+            }
+            arc.put_record(KIND_OBLIGATIONS, &id, &body).unwrap();
+            // Said while there is still time to link another.
+            let next = once_linked(&arc, root, &body);
+            assert_eq!(
+                next == "its message closes this once it is delivered",
+                *reached,
+                "{to:?} {chat}: {next}"
+            );
+            if !reached {
+                // An ask with steps left stays open whoever its task writes to.
+                let mut ask = body.clone();
+                ask["status"] = json!(ASKED);
+                ask["steps"] = json!([{"step": "print it"}]);
+                let next = once_linked(&arc, root, &ask);
+                assert!(
+                    next.ends_with("until I finish its steps or `close` it"),
+                    "{next}"
+                );
+            }
+            task["status"] = json!("completed");
+            task["next_run_ms"] = Value::Null;
+            arc.cas_update("scheduled_tasks", &id, 1, &task).unwrap();
+        }
+        // Kim joined the club after the message went out.
+        heard_at(NOW + 1, "m8", "any;+;club", "kim@example.com", json!({}));
+        sweep(&arc, root, NOW);
+        for (i, (to, chat, reached)) in cases.iter().enumerate() {
+            let body = arc
+                .get_record(KIND_OBLIGATIONS, &id(i))
+                .unwrap()
+                .unwrap()
+                .body;
+            let status = if *reached { "kept" } else { "pending" };
+            assert_eq!(body["status"], status, "{to:?} {chat}");
+            if !reached {
+                let why = unkept(&arc, root, &body).unwrap();
+                assert!(why.contains(&format!("sent to imessage `{chat}`")), "{why}");
+                assert!(
+                    why.ends_with("tell them if you haven't, then `close` it"),
+                    "{why}"
+                );
+            }
         }
     }
 

@@ -1099,6 +1099,26 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     assert!(board(OWNER_CHAT, "friend-owner").contains("not told"));
     close(&id, json!("not needed"));
     assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
+
+    // Pat was told in a group and then left it. What went there later didn't reach Pat.
+    let id = open();
+    let heard = |key: &str, people: &[&str]| {
+        let payload = json!({"params": {"conversation_id": "any;+;boats", "sender_external_id": SAM,
+            "transport_meta": {"is_group": true, "participants": people}}});
+        let event = ouro_arc::InboundEvent {
+            idempotency_key: key,
+            transport: "imessage",
+            payload: &payload,
+        };
+        arc.record_inbound(&event, clock.now_ms()).unwrap();
+    };
+    heard("G1", &[OWNER, SAM]);
+    send("told-all", "any;+;boats", "gateways are done, everyone");
+    clock.advance(60_000);
+    heard("G2", &[SAM]);
+    send("later", "any;+;boats", "thanks, Sam");
+    assert_eq!(close(&id, json!(null))["last_sent"]["id"], "told-all");
+    assert_eq!(close(&id, json!("later"))["last_sent"]["id"], "told-all");
 }
 
 #[test]

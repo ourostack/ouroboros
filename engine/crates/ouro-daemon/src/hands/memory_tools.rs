@@ -10,8 +10,8 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, once_linked, steps_left,
-    title, unfinished_ask,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, once_linked, promised_to,
+    reaches, steps_left, title, unfinished_ask,
 };
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -418,7 +418,7 @@ impl MemoryTools {
         let kept_by = self.kept_by(input)?;
         if let Some(by) = &kept_by
             && let Keeper::Done(evidence) | Keeper::Told(evidence) =
-                keeper(&self.store, &self.bundle_root, by)
+                keeper(&self.store, &self.bundle_root, by, Some(&friend.id))
         {
             return Err(format!(
                 "`kept_by`: {evidence}, before this promise was made; name the work still to do"
@@ -602,7 +602,7 @@ impl MemoryTools {
         let Some(by) = optional_str(input, "kept_by")? else {
             return Ok(None);
         };
-        match keeper(&self.store, &self.bundle_root, by) {
+        match keeper(&self.store, &self.bundle_root, by, None) {
             Keeper::Gone(why) => Err(format!(
                 "`kept_by`: {why}; give a desk card as `track/slug`, or the id of a one-time task, \
                  from list_scheduled_tasks"
@@ -627,7 +627,12 @@ impl MemoryTools {
             ));
         }
         if !unfinished_ask(&record.body)
-            && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by)
+            && let Keeper::Told(evidence) = keeper(
+                &self.store,
+                &self.bundle_root,
+                &kept_by,
+                promised_to(&record.body),
+            )
         {
             return self.close_promise(&json!({
                 "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
@@ -689,7 +694,8 @@ impl MemoryTools {
             .find_map(|by| body[*by]["friendId"].as_str())
             .map(|id| friend_json(&FriendRoster::load(&self.bundle_root).identity_for_turn(id)));
         let keeping = body["keptBy"].as_str().map(|by| {
-            let (state, how) = match keeper(&self.store, &self.bundle_root, by) {
+            let (state, how) = match keeper(&self.store, &self.bundle_root, by, promised_to(&body))
+            {
                 Keeper::Told(evidence) => ("told", evidence),
                 Keeper::Done(evidence) => ("done", evidence),
                 Keeper::Working => ("working", format!("{by}, still under way")),
@@ -814,8 +820,9 @@ impl MemoryTools {
     /// one they were sent since, to read together: a newer message may be about something else.
     /// Nothing for a promise to an agent or to myself.
     fn told(&self, body: &mut Value, input: &Value) -> Result<Value, String> {
-        let friends = BundleFriends::new(&self.bundle_root).records();
-        let person = friends.iter().find(|f| body["origin"]["friendId"] == f.id);
+        let friends = BundleFriends::new(&self.bundle_root);
+        let people = friends.records();
+        let person = people.iter().find(|f| promised_to(body) == Some(&f.id));
         let Some(person) = person.filter(|f| f.kind.as_deref() != Some("agent")) else {
             return Ok(Value::Null);
         };
@@ -831,23 +838,10 @@ impl MemoryTools {
         }
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
-        // A message went to them if it went to a chat they have written in. Agents speak for
-        // people over MCP.
         let theirs = |m: &Moment| {
-            let Some((transport, conv)) = m.session.split_once(':') else {
-                return false;
-            };
-            let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
-            let wrote = self.store.find_message(
-                &person.id,
-                None,
-                |transport, sender, tenant| {
-                    let mut ids = person.external_ids.iter();
-                    ids.any(|e| e.matches(transport, sender, tenant))
-                },
-                |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
-            );
-            transport != "mcp" && matches!(wrote, Ok(Some(())))
+            m.session.split_once(':').and_then(|(transport, conv)| {
+                reaches(&self.store, &friends, person, transport, conv, m.at_ms)
+            })
         };
         let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
         let named = match given {
@@ -855,7 +849,9 @@ impl MemoryTools {
             None => Ok(Vec::new()),
         };
         let named = named.map_err(|e| e.to_string())?;
-        let named = named.into_iter().find(|m| since(m) && theirs(m));
+        let named = named
+            .into_iter()
+            .find(|m| since(m) && theirs(m) == Some(true));
         let name = &person.name;
         let read = "read the two together: if it doesn't tell them, tell them now, then `close` \
                     this again with that message as `told`";
@@ -873,11 +869,17 @@ impl MemoryTools {
             ..Span::default()
         };
         let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
-        // One chat has many messages, so each chat is looked up once.
-        let mut chats = std::collections::BTreeMap::new();
-        let last = sent
-            .into_iter()
-            .find(|m| since(m) && *chats.entry(m.session.clone()).or_insert_with(|| theirs(m)));
+        // Newest first, so a chat they weren't in by one message can't have had them earlier. One
+        // they had left by then can.
+        let mut never = std::collections::BTreeSet::new();
+        let last = sent.into_iter().find(|m| {
+            since(m)
+                && !never.contains(&m.session)
+                && theirs(m).unwrap_or_else(|| {
+                    never.insert(m.session.clone());
+                    false
+                })
+        });
         let why = given.map_or_else(
             || "no message is named as telling them".to_string(),
             |id| format!("`{id}` is not a message sent to {name} since this promise"),
@@ -1029,7 +1031,7 @@ impl ToolExecutor for MemoryTools {
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step`: its original number, starting at 1, not its place among the steps left. Give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. A task that sends to their chat closes it on delivery. One that only wakes you doesn't: tell them, then `close` it."},
+                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. A task that sends to their chat closes it on delivery. One that sends elsewhere or only wakes you doesn't: tell them, then `close` it."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},

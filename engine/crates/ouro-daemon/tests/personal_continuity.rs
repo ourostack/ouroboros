@@ -526,6 +526,80 @@ fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_
 }
 
 #[test]
+fn a_message_to_one_person_never_closes_the_promise_made_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    friend(
+        &h.root,
+        "sam-lee",
+        json!({"id": "sam-lee", "name": "Sam Lee", "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage", "externalId": "+15557654321"}]}),
+    );
+    let task = |id: &str, chat: &str, status: &str| {
+        let task = json!({"id": id, "title": "News", "prompt": "Tell them the news",
+            "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
+            "last_run_ms": NOW, "next_run_ms": NOW + 60 * 60 * 1000,
+            "target_sense": "imessage", "target_conversation_id": chat});
+        match status {
+            "active" => h.store.put_record("scheduled_tasks", id, &task),
+            _ => h.store.cas_update("scheduled_tasks", id, 1, &task),
+        }
+        .unwrap();
+    };
+    let both = |status: &str| {
+        task("to-jordan", "any;-;+15551234567", status);
+        task("to-sam", "any;-;+15557654321", status);
+    };
+    both("active");
+    let open = |friend: &str, by: &str| {
+        h.ok(
+            "track_promise",
+            json!({"action": "open", "friend": friend, "promise": format!("Tell {friend} the news"),
+                   "kept_by": by}),
+        )
+    };
+    let kept = open("Jordan Rivera", "to-jordan");
+    let mixed_up = open("Sam Lee", "to-jordan");
+    assert_eq!(kept["next"], "its message closes this once it is delivered");
+    // The link stands, and says there and then that it won't close this.
+    assert_eq!(mixed_up["kept_by"], "to-jordan");
+    let next = mixed_up["next"].as_str().unwrap();
+    assert!(next.contains("doesn't close this"), "{next}");
+    assert!(next.contains("Sam Lee"), "{next}");
+
+    both("completed");
+    let daemon = Daemon::open(&h.root).unwrap().with_clock(h.clock.clone());
+    let scheduler = BackgroundScheduler::new(
+        Arc::new(daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    h.clock.advance(2 * 60 * 60 * 1000);
+    scheduler.tick();
+    let status = |opened: &Value| {
+        let id = opened["id"].as_str().unwrap();
+        let record = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        record.body["status"].as_str().unwrap().to_string()
+    };
+    assert_eq!(status(&kept), "kept");
+    assert_eq!(status(&mixed_up), "pending");
+
+    // Linking one whose message has already gone closes only the promise it told.
+    let link = |by: &str| {
+        h.ok(
+            "track_promise",
+            json!({"action": "link", "id": mixed_up["id"], "kept_by": by}),
+        )
+    };
+    let next = link("to-jordan")["next"].clone();
+    assert!(next.as_str().unwrap().contains("tell them"), "{next}");
+    assert_eq!(status(&mixed_up), "pending");
+    assert_eq!(link("to-sam")["outcome"], "kept");
+    assert_eq!(status(&mixed_up), "kept");
+}
+
+#[test]
 fn closed_promises_and_concerns_never_resurface_as_open() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

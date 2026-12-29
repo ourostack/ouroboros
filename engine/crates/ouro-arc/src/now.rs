@@ -172,21 +172,56 @@ FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
 WHERE t.last_started_ms >= ?1 AND i.transport = 'cli' AND session NOT LIKE '%:%'
 GROUP BY session ORDER BY session";
 
-/// What counts as a group is `group_chat`'s rule in ouro-sense-host.
-const CHAT_SQL: &str = "\
-SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
-       CASE WHEN coalesce(json_extract(payload, '$.params.transport_meta.is_group'),
+/// Whether a message came in a group: `group_chat`'s rule in ouro-sense-host.
+macro_rules! in_group {
+    () => {
+        "coalesce(json_extract(payload, '$.params.transport_meta.is_group'),
                 CASE transport
                 WHEN 'telegram' THEN json_extract(payload, '$.params.transport_meta.chat_type')
                      IN ('group', 'supergroup')
                 WHEN 'teams' THEN json_extract(payload, '$.params.transport_meta.conversation_type')
-                     IN ('groupChat', 'channel') END) THEN NULL
+                     IN ('groupChat', 'channel') END)"
+    };
+}
+
+const CHAT_SQL: &str = concat!(
+    "\
+SELECT json_extract(payload, '$.params.transport_meta.chat_name'),
+       CASE WHEN ",
+    in_group!(),
+    " THEN NULL
             ELSE json_extract(payload, '$.params.sender_external_id') END,
        coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
                 json_extract(payload, '$.params.transport_meta.tenantId'))
 FROM inbound_journal
 WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IN (?2, ?3)
-ORDER BY seq DESC LIMIT 1";
+ORDER BY seq DESC LIMIT 1"
+);
+
+/// A group's list whose count is null can be another chat's, and one whose count differs left
+/// someone out. One with no count was looked up for this chat, or is older than the count
+/// (2026-12-25).
+const CHAT_PEOPLE_SQL: &str = concat!(
+    "\
+SELECT json_extract(payload, '$.params.sender_external_id'),
+       coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
+                json_extract(payload, '$.params.transport_meta.tenantId')),
+       json_extract(payload, '$.friend_id'),
+       CASE WHEN json_type(payload, '$.params.transport_meta.participants[0]') = 'text'
+             AND json_type(payload, '$.params.transport_meta.participant_count') IS NOT 'null'
+             AND coalesce(json_extract(payload, '$.params.transport_meta.participant_count'),
+                          json_array_length(payload, '$.params.transport_meta.participants'))
+                 = json_array_length(payload, '$.params.transport_meta.participants')
+            THEN json_extract(payload, '$.params.transport_meta.participants') END,
+       coalesce(",
+    in_group!(),
+    ", 0)
+FROM inbound_journal
+WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+  AND received_at_ms <= ?3 AND idempotency_key NOT LIKE 'owed:%'
+  AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+ORDER BY seq DESC"
+);
 
 const ANSWER_SQL: &str = "\
 WITH ids AS (
@@ -519,6 +554,65 @@ impl ArcStore {
             })
         })
     }
+
+    /// Whether someone `is_them` accepts was in a chat at `at_ms`: the newest list of its people by
+    /// then has them, or they have written since it. `None` when nothing up to then shows they ever
+    /// were. It reads no further back than it needs to.
+    pub fn chat_had(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        at_ms: u64,
+        is_them: impl Fn(&ChatPerson) -> bool,
+    ) -> Result<Option<bool>> {
+        let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
+        // A thread is its own session, in the chat it is part of.
+        let chat = conversation_id.rsplit_once('#').map(|(chat, _)| chat);
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(CHAT_PEOPLE_SQL)?;
+            for id in std::iter::once(conversation_id).chain(chat) {
+                let mut rows = stmt.query(params![transport, id, at_ms])?;
+                while let Some(r) = rows.next()? {
+                    let writer = ChatPerson {
+                        sender: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        tenant: r.get(1)?,
+                        friend_id: r.get(2)?,
+                    };
+                    if is_them(&writer) {
+                        return Ok(Some(true));
+                    }
+                    // A direct chat has nobody else in it, though it can have changed hands.
+                    if !r.get::<_, bool>(4)? {
+                        return Ok(Some(false));
+                    }
+                    let Some(listed) = r.get::<_, Option<String>>(3)? else {
+                        continue;
+                    };
+                    let listed: Vec<serde_json::Value> =
+                        serde_json::from_str(&listed).unwrap_or_default();
+                    let has = listed.iter().filter_map(|p| p.as_str()).any(|sender| {
+                        is_them(&ChatPerson {
+                            sender: sender.into(),
+                            tenant: writer.tenant.clone(),
+                            friend_id: None,
+                        })
+                    });
+                    return Ok(Some(has));
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
+/// Someone in a chat ([`ArcStore::chat_had`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPerson {
+    /// Their id on the chat's transport.
+    pub sender: String,
+    pub tenant: Option<String>,
+    /// The friend a message of theirs was recorded as from.
+    pub friend_id: Option<String>,
 }
 
 /// `peer` marks a sender in the agent's own peers file. With `max`, SQLite takes the other columns
@@ -586,15 +680,19 @@ mod tests {
         store.transaction(drop_index).unwrap();
         drop(store);
         let store = ArcStore::open_bundle(dir.path()).unwrap();
-        let plan: Vec<String> = store
-            .read_transaction(|tx| {
-                let mut stmt = tx
-                    .conn()
-                    .prepare(&format!("EXPLAIN QUERY PLAN {CHAT_SQL}"))?;
-                let steps = stmt.query_map(params!["imessage", "chat#1", "chat"], |r| r.get(3))?;
-                Ok(steps.collect::<rusqlite::Result<_>>()?)
-            })
-            .unwrap();
-        assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+        for (sql, third) in [(CHAT_SQL, "chat"), (CHAT_PEOPLE_SQL, "1")] {
+            let plan: Vec<String> = store
+                .read_transaction(|tx| {
+                    let mut stmt = tx.conn().prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let steps =
+                        stmt.query_map(params!["imessage", "chat#1", third], |r| r.get(3))?;
+                    Ok(steps.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+            // Sorting would open every message in the chat first.
+            let sorts = plan.iter().any(|step| step.contains("TEMP B-TREE"));
+            assert!(sql == CHAT_SQL || !sorts, "{plan:?}");
+        }
     }
 }

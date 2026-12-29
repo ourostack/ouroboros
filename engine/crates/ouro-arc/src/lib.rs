@@ -75,7 +75,9 @@ pub use journals::{
     SideEffectAttempt, SideEffectRecord, SideEffectRecovery, SideEffectStatus,
     SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery, TurnStart, TurnStatus,
 };
-pub use now::{Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
+pub use now::{
+    Answer, ChatPerson, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS,
+};
 pub use owed::{
     HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     answered_sql, answers,

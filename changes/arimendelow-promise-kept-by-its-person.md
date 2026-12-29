@@ -1,0 +1,1 @@
+- A promise to someone now closes by itself only when the linked message reached that person. If the message went to somebody else, the promise stays open and the agent is told so when it links the two.
