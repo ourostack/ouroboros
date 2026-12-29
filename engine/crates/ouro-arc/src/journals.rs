@@ -554,11 +554,18 @@ impl ArcStore {
         })
     }
 
-    /// What this machine sent to `conversation_id` that arrived since `since_ms`. Neither another
+    /// What this machine sent to `conversation_id` that arrived since `since_ms`, leaving out the
+    /// sends whose keys are in `but`. Neither another
     /// try nor the close of a streamed message ([`Self::stream_began`]) counts as a new start:
     /// its words were written before whatever came between.
-    pub fn last_reached(&self, conversation_id: &str, since_ms: u64) -> Result<Option<Reached>> {
+    pub fn last_reached(
+        &self,
+        conversation_id: &str,
+        since_ms: u64,
+        but: &[String],
+    ) -> Result<Option<Reached>> {
         let since = to_i64(since_ms, "since_ms")?;
+        let but = json!(but).to_string();
         self.read_transaction(|tx| {
             let (began, landed): (Option<i64>, Option<i64>) = tx.conn().query_row(
                 "SELECT max(coalesce(s.changed_at_ms, f.changed_at_ms, j.attempted_at_ms)),
@@ -569,8 +576,9 @@ impl ArcStore {
                  LEFT JOIN control_flags s
                    ON s.name = 'began:' || json_extract(p.payload, '$.stream_id')
                  WHERE j.resolved_at_ms >= ?1 AND j.receipt IS NOT NULL
-                 AND json_extract(p.payload, '$.conversation_id') = ?2",
-                params![since, conversation_id],
+                 AND json_extract(p.payload, '$.conversation_id') = ?2
+                 AND j.idempotency_key NOT IN (SELECT value FROM json_each(?3))",
+                params![since, conversation_id, but],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let ms = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
@@ -2267,10 +2275,11 @@ mod tests {
                 began_ms: 5,
                 landed_ms: 15,
             };
-            assert_eq!(store.last_reached("c1", 0).unwrap(), Some(landed));
-            assert_eq!(store.last_reached("c1", 15).unwrap(), Some(landed));
-            assert_eq!(store.last_reached("c1", 16).unwrap(), None);
-            assert_eq!(store.last_reached("c2", 0).unwrap(), None);
+            let reached = |chat, since| store.last_reached(chat, since, &[]).unwrap();
+            assert_eq!(reached("c1", 0), Some(landed));
+            assert_eq!(reached("c1", 15), Some(landed));
+            assert_eq!(reached("c1", 16), None);
+            assert_eq!(reached("c2", 0), None);
         }
     }
 

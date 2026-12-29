@@ -10,7 +10,7 @@ use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const SEC: u64 = 1_000;
@@ -43,6 +43,19 @@ impl Chat {
         held: bool,
         busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
     ) -> Self {
+        let words = |nth, _: &Host| TurnReply::Text(format!("side: {nth}"));
+        Self::with(caps, held, words, busy)
+    }
+
+    /// One whose side turns end as `ends` says, given their number and the host.
+    fn with(
+        caps: Capabilities,
+        held: bool,
+        ends: impl Fn(usize, &Host) -> TurnReply + Send + Sync + 'static,
+        busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+    ) -> Self {
+        let host = Arc::new(OnceLock::new());
+        let its = host.clone();
         let (side, beside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Gate::default()));
         let (asked, wait) = (side.clone(), beside.clone());
         let runner = FnRunner::new(move |req, on_delta| {
@@ -57,10 +70,11 @@ impl Chat {
             if held {
                 wait.pass();
             }
-            TurnReply::Text(format!("side: {nth}"))
+            ends(nth, its.get().unwrap())
         });
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+        assert!(host.set(rig.host.clone()).is_ok());
         let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
         assert!(client.wait_connected(T));
         Self {
@@ -638,35 +652,197 @@ fn an_answer_already_on_its_way_overtakes_the_side_turn_when_it_lands() {
     chat.end(&gate);
 }
 
-/// What the busy turn says while a side turn runs answers what came before it, like any other time.
+/// She watches the busy turn write its answer, which overtakes the side turn's. Words it was already
+/// writing before she wrote don't.
 #[test]
-fn a_word_sent_while_a_side_turn_runs_answers_what_came_meanwhile() {
-    for answers in [true, false] {
+fn an_answer_that_shows_overtakes_the_side_turn() {
+    use ouro_core::turn::STEP_END;
+    for (goes_on, went) in [
+        ([STEP_END, "At two."], "overtaken"),
+        ([" Nearly", " there."], "said"),
+    ] {
         let gate = Arc::new(Gate::default());
         let busy = gate.clone();
-        let chat = Chat::new(typing(), true, move |_, _| {
+        let caps = Capabilities {
+            streaming_edits: true,
+            ..typing()
+        };
+        let chat = Chat::new(caps, true, move |req, on_delta| {
+            on_delta("Making the album.");
+            busy.pass();
+            req.cancel.take_steering();
+            busy.pass();
+            goes_on.iter().for_each(|delta| on_delta(delta));
             busy.pass();
             TurnReply::Silent
         });
+        chat.nora("k1", "can you make the album?");
+        gate.wait_reached(1);
+        chat.pass(5);
+        chat.nora("k2", "what time's the van?");
+        gate.release();
+        gate.wait_reached(2);
+        chat.pass(40);
+        assert!(chat.side(1).contains("start nothing"));
+        chat.pass(2);
+        gate.release();
+        gate.wait_reached(3);
+        chat.beside.release();
+        wait_for("the side turn's end", || ended(&chat.rig) == [went]);
+        chat.end(&gate);
+    }
+}
+
+fn failed() -> TurnReply {
+    TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: "no".into(),
+    }
+}
+
+/// When the busy turn sends a word, beside a side turn that starts at 30 seconds. She writes again
+/// at 35, and the side turn ends at 45.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Word {
+    Never,
+    At40,
+    At40LandsAt50,
+    At33LandsAt45,
+}
+
+/// Only a word the busy turn began after she wrote again answers that, whenever it lands. What the
+/// side turn sends itself never does, however that turn ends.
+#[test]
+fn what_comes_while_a_side_turn_runs_is_answered_by_the_busy_turn_alone() {
+    let words = || TurnReply::Text("side".into());
+    let quiet = || TurnReply::Silent;
+    let sent = || TurnReply::Sent;
+    let refused = || TurnReply::Refused {
+        reason: "no".into(),
+        already_sent: false,
+    };
+    // How the side turn ends, and whether it sends a message of its own first.
+    type Ends = (fn() -> TurnReply, bool);
+    let cases: [(Word, Ends, bool); 9] = [
+        (Word::Never, (words, false), false),
+        (Word::At40, (words, false), true),
+        (Word::At40LandsAt50, (quiet, false), true),
+        (Word::At33LandsAt45, (words, false), false),
+        (Word::Never, (sent, true), false),
+        (Word::At40, (sent, true), true),
+        (Word::Never, (failed, true), false),
+        (Word::Never, (refused, true), false),
+        (Word::At40, (failed, true), true),
+    ];
+    for (nth, (word, (ends, own), answered)) in cases.into_iter().enumerate() {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let side = move |nth, host: &Host| {
+            if own {
+                let key = format!("own{nth}");
+                host.side_writes(SIDE, "chat", "c1", &key);
+                host.send_proactive("chat", "c1", &format!("side: {nth}"), &key)
+                    .unwrap();
+            }
+            ends()
+        };
+        let chat = Chat::with(typing(), true, side, move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        });
+        let host = chat.rig.host.clone();
+        let send = move || host.send_proactive("chat", "c1", "The front gate.", "w1");
         chat.nora("k1", "what time's the van?");
         gate.wait_reached(1);
         chat.pass(30);
         chat.side(1);
-        chat.pass(5);
-        chat.nora("k2", "and where from?");
-        chat.pass(5);
-        if answers {
-            let host = &chat.rig.host;
-            host.send_proactive("chat", "c1", "The front gate.", "w1")
-                .unwrap();
+        chat.pass(3);
+        if word == Word::At33LandsAt45 {
+            let landing = chat.slow();
+            let word = std::thread::spawn(send);
+            landing.wait_reached(1);
+            chat.pass(2);
+            chat.nora_during(&landing, "k2", "and where from?", 10);
+            word.join().unwrap().unwrap();
+            chat.beside.release();
+        } else {
+            chat.pass(2);
+            chat.nora("k2", "and where from?");
+            chat.pass(5);
+            let landing = (word == Word::At40LandsAt50).then(|| chat.slow());
+            let word = (word != Word::Never).then(|| std::thread::spawn(send));
+            match (landing, word) {
+                (Some(landing), Some(word)) => {
+                    landing.wait_reached(1);
+                    chat.pass(5);
+                    chat.beside.release();
+                    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+                    chat.pass(5);
+                    landing.release();
+                    word.join().unwrap().unwrap();
+                }
+                (_, word) => {
+                    if let Some(word) = word {
+                        word.join().unwrap().unwrap();
+                    }
+                    chat.pass(5);
+                    chat.beside.release();
+                }
+            }
         }
-        chat.beside.release();
         wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
         chat.pass(40);
+        if answered {
+            assert_eq!(chat.asked().len(), 1, "case {nth}");
+        } else {
+            let asked = chat.side(2);
+            assert!(wrote(&asked).contains("and where from?"), "{nth}: {asked}");
+            assert!(!wrote(&asked).contains("the van"), "{nth}: {asked}");
+            chat.beside.release();
+        }
+        chat.end(&gate);
+    }
+}
+
+/// A side turn that failed with nothing said is tried again soon, unless the busy turn has
+/// answered her. A send that set out before she wrote is no answer.
+#[test]
+fn an_older_send_does_not_keep_a_failed_side_turn_from_another_try() {
+    for answers in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let chat = Chat::with(
+            typing(),
+            true,
+            |_, _| failed(),
+            move |_, _| {
+                busy.pass();
+                TurnReply::Silent
+            },
+        );
+        chat.nora("k1", "can you make the album?");
+        gate.wait_reached(1);
+        let landing = chat.slow();
+        let host = chat.rig.host.clone();
+        let word = std::thread::spawn(move || host.send_proactive("chat", "c1", "On it.", "w1"));
+        landing.wait_reached(1);
+        chat.pass(1);
+        chat.nora_during(&landing, "k2", "what time's the van?", 5);
+        word.join().unwrap().unwrap();
+        chat.pass(25);
+        assert!(chat.side(1).contains("the van"));
+        if answers {
+            let host = &chat.rig.host;
+            host.send_proactive("chat", "c1", "At two.", "w2").unwrap();
+        }
+        chat.beside.release();
+        wait_for("the side turn's end", || ended(&chat.rig) == ["failed"]);
+        chat.pass(31);
         if answers {
             assert_eq!(chat.asked().len(), 1);
         } else {
-            assert!(wrote(&chat.side(2)).contains("and where from?"));
+            assert!(chat.side(2).contains("the van"));
             chat.beside.release();
         }
         chat.end(&gate);
@@ -678,48 +854,33 @@ fn a_word_sent_while_a_side_turn_runs_answers_what_came_meanwhile() {
 fn a_late_landing_puts_the_follow_up_off() {
     let gate = Arc::new(Gate::default());
     let busy = gate.clone();
-    let asked = Arc::new(Mutex::new(0));
-    let count = asked.clone();
-    let runner = FnRunner::new(move |req, _| {
-        if req.session_id == SIDE {
-            *count.lock().unwrap() += 1;
-            return TurnReply::Failed {
-                retryable: false,
-                outage: false,
-                detail: "no".into(),
-            };
-        }
-        busy.pass();
-        TurnReply::Silent
-    });
-    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
-    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
-    assert!(client.wait_connected(T));
-    let msg = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
-    client.send_inbound(&msg).unwrap();
+    let chat = Chat::with(
+        typing(),
+        false,
+        |_, _| failed(),
+        move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        },
+    );
+    chat.nora("k1", "what time's the van?");
     gate.wait_reached(1);
-    clock.advance(28 * SEC);
-    let landing = Arc::new(Gate::default());
-    let held = landing.clone();
-    *rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
-    let host = rig.host.clone();
+    chat.pass(28);
+    let landing = chat.slow();
+    let host = chat.rig.host.clone();
     let word = std::thread::spawn(move || host.send_proactive("chat", "c1", "Looking.", "w1"));
     landing.wait_reached(1);
-    clock.advance(2 * SEC);
-    wait_for("the side turn's end", || ended(&rig).len() == 1);
-    clock.advance(19 * SEC);
+    chat.pass(2);
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    chat.pass(19);
     landing.release();
     word.join().unwrap().unwrap();
     // Due 30 seconds after the side turn failed, were it not for what landed.
-    clock.advance(29 * SEC);
-    std::thread::sleep(Duration::from_millis(1_500));
-    assert_eq!(*asked.lock().unwrap(), 1);
-    clock.advance(40 * SEC);
-    wait_for("the follow-up", || *asked.lock().unwrap() == 2);
-    (0..9).for_each(|_| gate.release());
-    assert!(rig.host.wait_idle(T));
-    client.shutdown();
+    chat.pass(29);
+    assert_eq!(chat.asked().len(), 1);
+    chat.pass(40);
+    chat.side(2);
+    chat.end(&gate);
 }
 
 /// A side turn that fails hands back what it took.
