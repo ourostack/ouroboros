@@ -1485,6 +1485,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn frequent_unprobed_tells_do_not_postpone_the_dead_backup() {
+        let runs = runs();
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        let red = vec![(
+            member("slugger"),
+            vec![
+                line("lanes", true, "ok"),
+                line("lanes", false, "backup made-up/model did not answer"),
+            ],
+        )];
+        let mut due = 0;
+        let mut asked = 0;
+        let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for minute in 0..=120 {
+            let now = start + std::time::Duration::from_secs(minute * 60);
+            if minute % 15 == 0 {
+                runs.probe.set(false);
+                runs.run(None, &green, &green);
+                std::fs::File::options()
+                    .write(true)
+                    .open(said(runs.home.path()))
+                    .unwrap()
+                    .set_modified(now)
+                    .unwrap();
+            }
+            let heard = std::fs::metadata(said(runs.home.path()))
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age < peers::READ_EVERY));
+            due = if heard { 0 } else { due + 1 };
+            if due == 10 {
+                due = 0;
+                asked += 1;
+                runs.probe.set(true);
+                runs.run(None, &red, &red);
+            }
+        }
+        assert!(asked > 0, "the dead backup was never asked");
+        assert_eq!(runs.sent.borrow().len(), 1);
+    }
+
     const FAILED: &str =
         "the newest mx-probe.yml run (2026-12-27T05:30:00Z) failure: https://run/1";
 
