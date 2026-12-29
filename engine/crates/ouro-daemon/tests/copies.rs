@@ -4751,13 +4751,17 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
 }
 
 fn hand_a_line(copy: &Copy) {
+    hand_a_line_in(copy, "teams", "a:chat");
+}
+
+fn hand_a_line_in(copy: &Copy, sense: &str, chat: &str) {
     let handed = Handed {
         from: "scheduled:trip on another machine",
         text: "Your train leaves at nine.",
         in_reply_to: None,
         key: "line-1",
     };
-    let relayed = (copy.host).relay("teams", "a:chat", &handed, Trust::Family);
+    let relayed = (copy.host).relay(sense, chat, &handed, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
 }
 
@@ -4772,6 +4776,8 @@ fn told_of_the_line(copy: &Copy) -> Option<ReminderRelay> {
 fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
     let (w, first, teams, hangs) = copied_with_teams_up(false);
     w.clock.advance(quiet);
+    // Alone, it reads far more often than it writes.
+    first.copies.beat();
     hand_a_line(&first);
     w.copy_database();
     (w, first, teams, hangs)
@@ -4812,19 +4818,72 @@ fn a_handed_line_sent_elsewhere_is_not_sent_again_however_soon_its_machine_is_ba
     assert_eq!(line_whose_machine_restarts(seen_long_ago, soon), (0, 1));
 }
 
-#[test]
-fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_wakes() {
-    let (w, first, teams, hangs) = copied_with_a_line_handed(0);
+/// The same when its own machine only slept.
+fn line_whose_machine_sleeps(quiet: u64, away: u64) -> (usize, usize) {
+    let (w, first, teams, hangs) = copied_with_a_line_handed(quiet);
     let second = w.start("studio");
     let there = w.teams_on(&second);
-    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    w.pass_for_chats_while_busy(away, &[&second]);
     assert_eq!(lines(&there), 1, "the other machine took it over");
     // Its turn ends before it has heard of the other machine.
     hangs.store(false, SeqCst);
     assert!(first.host.wait_idle(Duration::from_secs(30)));
     assert_eq!(lines(&teams), 0);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
-    assert_eq!((lines(&teams), lines(&there)), (0, 1));
+    (lines(&teams), lines(&there))
+}
+
+#[test]
+fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_wakes() {
+    assert_eq!(line_whose_machine_sleeps(0, 8 * MINUTE), (0, 1));
+}
+
+#[test]
+fn a_handed_line_sent_elsewhere_is_not_sent_again_however_short_its_machine_slept() {
+    let (seen_long_ago, short) = (10 * MINUTE, 150 * SECOND);
+    assert_eq!(line_whose_machine_sleeps(seen_long_ago, short), (0, 1));
+}
+
+#[test]
+fn a_handed_line_waits_a_little_and_goes_out_once_when_its_machine_wakes_offline() {
+    let (w, first, teams, hangs) = copied_with_a_line_handed(0);
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    w.clock.advance(8 * MINUTE);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(lines(&teams), 0);
+    w.pass_for_chats_while_busy(3 * MINUTE, &[&first]);
+    assert_eq!(lines(&teams), 1);
+}
+
+#[test]
+fn a_reminder_the_other_machine_sent_by_imessage_counts_as_delivered() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let _hangs = w.hang_next();
+    first.hear(w.message("one"));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hand_a_line_in(&first, "imessage", "iMessage;-;+15550199");
+    w.copy_database();
+    drop(first);
+    let second = w.start("studio");
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let texts = |copy: &Copy| {
+        let sent = copy.sent.lock().unwrap();
+        sent.iter()
+            .filter(|t| format!("{t:?}").contains("at nine"))
+            .count()
+    };
+    assert_eq!(texts(&second), 1, "the other machine took it over");
+    let first = w.start("mini");
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((texts(&first), texts(&second)), (0, 1));
+    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Delivered));
 }
 
 #[test]

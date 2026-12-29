@@ -123,6 +123,10 @@ impl Host {
                     chats_waiting.insert(chat);
                     continue;
                 }
+                if say == Say::Done && !self.confirm_reminder(&job, copies.given(&job.key)) {
+                    chats_waiting.insert(chat);
+                    continue;
+                }
                 if say == Say::Act {
                     self.start(job.clone());
                 } else {
@@ -141,6 +145,20 @@ impl Host {
             }
             std::thread::sleep(JUDGE_EVERY);
         }
+    }
+
+    /// Records that the person has the reminder `job` hands over, once `given` says it was sent.
+    /// Whether that is recorded, or there was nothing to record.
+    pub(super) fn confirm_reminder(&self, job: &Job, given: Say) -> bool {
+        let handed = relay::Handed::of(&job.params);
+        if given != Say::Done || !handed.is_some_and(|h| h.from.starts_with("scheduled:")) {
+            return true;
+        }
+        let recorded = self.inner.store.confirm_relay(&job.key, self.now());
+        if let Err(error) = &recorded {
+            self.alert("relay_receipt_failed", &job.key, &error.to_string());
+        }
+        recorded.is_ok()
     }
 
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {

@@ -1925,20 +1925,16 @@ impl Host {
                 &[("key", json!(job.key))],
             );
         }
-        let sent_there = elsewhere == Say::Done
-            && (self.inner.copies.get()).is_some_and(|c| c.given(&job.key) == Say::Done);
-        if said || sent_there {
-            if handed.from.starts_with("scheduled:")
-                && let Err(error) = store.confirm_relay(&job.key, self.now())
-            {
-                self.alert("relay_receipt_failed", &job.key, &error.to_string());
+        if said || elsewhere == Say::Done {
+            let given = match self.inner.copies.get() {
+                Some(copies) if !said => copies.given(&job.key),
+                _ => Say::Done,
+            };
+            if !self.confirm_reminder(job, given) {
                 let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
                 self.book_replay(job, ctx.attempt);
                 return false;
             }
-            return true;
-        }
-        if elsewhere == Say::Done {
             return true;
         }
         let tries_again = |turn: &String| {
@@ -1966,9 +1962,7 @@ impl Host {
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
             let Err(error) = sent else {
                 // The other copies hear from this that the person has it.
-                if let Err(error) = store.confirm_relay(&job.key, self.now()) {
-                    self.alert("relay_receipt_failed", &job.key, &error.to_string());
-                }
+                self.confirm_reminder(job, Say::Done);
                 return true;
             };
             if matches!(store.get_side_effect(handed.key), Ok(None)) {
