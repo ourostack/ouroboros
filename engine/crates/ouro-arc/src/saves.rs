@@ -60,45 +60,47 @@ impl Saving {
 
     /// The file was replaced by `now`.
     pub fn made(self, now: &[u8]) {
-        let Some((bundle, rel)) = self.at else {
-            return;
-        };
-        // In this order nothing slips through. A merge that hasn't begun has yet to compare the
-        // file and sees this save, and one that is over has left its marker as the last.
-        let merge = merging(&bundle).or(self.merging).or_else(|| {
-            let last = fs::read(bundle.join(MERGED)).ok();
-            last.filter(|last| self.merged.as_ref() != Some(last))
-        });
-        if let Some(merge) = merge
-            && syncs(&bundle)
-            && let Err(e) = keep(
-                &bundle,
-                &rel,
-                self.was.as_ref().map(Option::as_deref),
-                now,
-                &merge,
-            )
-        {
-            eprintln!(
-                "bundle sync: could not keep a copy of `{}`: {e}",
-                rel.display()
-            );
-        }
+        self.leave(|_| now.to_vec());
     }
 
     /// `text` was written at the end of the file.
     pub fn added(self, text: &[u8]) {
-        let mut now = self.was.clone().flatten().unwrap_or_default();
-        now.extend_from_slice(text);
-        self.made(&now);
+        self.leave(|saving| {
+            // With what others added at the same moment, unless something else is there by now.
+            let was = saving.was.clone().flatten().unwrap_or_default();
+            let file = saving.at.as_ref().map(|(bundle, rel)| bundle.join(rel));
+            let file = file.and_then(|file| not_live_db(&file).and_then(fs::read).ok());
+            file.filter(|file| {
+                let since = file.strip_prefix(&was[..]);
+                since.is_some_and(|since| match &saving.was {
+                    Some(_) => since.windows(text.len().max(1)).any(|part| part == text),
+                    None => since.ends_with(text),
+                })
+            })
+            .unwrap_or_else(|| [&was[..], text].concat())
+        });
     }
-}
 
-/// Whether sync is on, or nobody can tell. Paused, it would never go over the copies.
-fn syncs(bundle: &Path) -> bool {
-    let config = fs::read(bundle.join("agent.json")).ok();
-    let config = config.and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
-    config.is_none_or(|config| config["sync"]["enabled"] == true)
+    fn leave(self, now: impl FnOnce(&Self) -> Vec<u8>) {
+        let Some((bundle, rel)) = &self.at else {
+            return;
+        };
+        // A merge that hasn't begun has yet to compare the file and sees this save, and one that
+        // is over has left its marker as the last.
+        let merge = merging(bundle).or(self.merging.clone()).or_else(|| {
+            let last = fs::read(bundle.join(MERGED)).ok();
+            last.filter(|last| self.merged.as_ref() != Some(last))
+        });
+        if let Some(merge) = merge {
+            let was = self.was.as_ref().map(Option::as_deref);
+            if let Err(e) = keep(bundle, rel, was, &now(&self), &merge) {
+                eprintln!(
+                    "bundle sync: could not keep a copy of `{}`: {e}",
+                    rel.display()
+                );
+            }
+        }
+    }
 }
 
 /// `path` from the bundle's folder, if it's one of the files that sync commits and git replaces.
