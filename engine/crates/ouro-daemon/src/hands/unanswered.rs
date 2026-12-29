@@ -10,7 +10,6 @@
 //! followed by one that may not have the answer.
 
 use ouro_core::exec::{Answering, Ending, within};
-use ouro_core::waiting::BESIDE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -205,7 +204,7 @@ pub(super) struct Unanswered {
     /// The key sent in `_meta`.
     pub key: String,
     pub first_sent_ms: u64,
-    /// The conversation that placed it.
+    /// The conversation it was placed for.
     #[serde(default)]
     placed: String,
     /// Its tries that weren't turned down. None are left once it was answered, and then it is
@@ -221,6 +220,15 @@ pub(super) struct Unanswered {
     /// The turn that got its answer, until that turn completes.
     #[serde(default)]
     heard: Option<Shown>,
+    /// The other messages that turn answers.
+    #[serde(default)]
+    with: Vec<String>,
+    /// The conversation those messages belong to.
+    #[serde(default)]
+    heard_for: String,
+    /// The turns, by their readers, that were shown it answered.
+    #[serde(default)]
+    seen: Vec<Shown>,
     /// That turn waited for an approval next, and saved the answer for the turn that goes on: the
     /// one that is the same reader.
     #[serde(default)]
@@ -246,20 +254,35 @@ impl Unanswered {
         self.answered() && self.saw.iter().any(|s| s == session)
     }
 
-    /// `session`, or a sub-agent of the same conversation, placed it.
-    fn placed_in(&self, session: &str) -> bool {
-        same_conversation(&self.placed, session)
+    /// It was placed for the conversation of a turn in `session` on `message`.
+    fn placed_for(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        top(&self.placed) == home(session, message.map(Arc::as_ref))
     }
 
     /// A turn on one of the messages `message` is on got its answer. One in `session` that starts
     /// afresh knows nothing of the conversation, and a chat's side turns and its own don't read
     /// each other, so there it counts whichever message that turn answered.
-    fn heard_for(&self, message: &Answering, session: &str) -> bool {
+    fn heard_by_another(&self, message: &Answering, session: &str) -> bool {
         self.heard.as_ref().is_some_and(|by| {
-            let apart = message.is_afresh() || is_side(&by.session) != is_side(session);
-            (by.message.as_deref()).is_some_and(|key| message.is_on(key))
-                || (apart && same_conversation(&by.session, session))
+            let apart = message.is_afresh() || top(&by.session) != top(session);
+            // An older build didn't write down the conversation.
+            let place = match self.heard_for.as_str() {
+                "" => top(&by.session),
+                place => place,
+            };
+            let mut on = by.message.iter().chain(&self.with);
+            on.any(|key| message.is_on(key)) || (apart && place == home(session, Some(message)))
         })
+    }
+
+    /// Nobody has its answer now.
+    fn unhear(&mut self) {
+        self.heard = None;
+        self.with.clear();
+        self.heard_for.clear();
+        self.seen.clear();
+        self.kept = None;
+        self.over = false;
     }
 }
 
@@ -268,14 +291,9 @@ fn top(session: &str) -> &str {
     session.split("/sub-").next().unwrap_or(session)
 }
 
-fn is_side(session: &str) -> bool {
-    top(session).ends_with(BESIDE)
-}
-
-/// Whether `a` and `b` are one conversation, or sub-agents or side turns of it.
-fn same_conversation(a: &str, b: &str) -> bool {
-    let chat = |s: &str| top(s).trim_end_matches(BESIDE).to_owned();
-    chat(a) == chat(b)
+/// The conversation that a turn in `session` on `message` is part of.
+fn home<'a>(session: &'a str, message: Option<&'a Answering>) -> &'a str {
+    message.and_then(Answering::chat).unwrap_or(top(session))
 }
 
 /// The arguments without the number, so two tries of one thing are the same.
@@ -372,17 +390,10 @@ struct Told {
 /// An answered call and the turn of this process that got the answer.
 struct Heard {
     path: PathBuf,
-    turn: Weak<Answering>,
-    reader: String,
-    ending: Ending,
-}
-
-/// An answered call shown to a turn on the message it was placed for, which settles it when that
-/// turn completes.
-struct Seen {
-    path: PathBuf,
+    /// The conversation or sub-agent in that turn.
     session: String,
     turn: Weak<Answering>,
+    reader: String,
     ending: Ending,
 }
 
@@ -391,7 +402,6 @@ pub(super) struct Book {
     dir: PathBuf,
     told: Mutex<Vec<Told>>,
     heard: Mutex<Vec<Heard>>,
-    seen: Mutex<Vec<Seen>>,
 }
 
 impl Book {
@@ -400,7 +410,6 @@ impl Book {
             dir: bundle_root.join("state").join("mcp").join("unanswered"),
             told: Mutex::default(),
             heard: Mutex::default(),
-            seen: Mutex::default(),
         }
     }
 
@@ -419,52 +428,65 @@ impl Book {
         self.heard.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn seen(&self) -> std::sync::MutexGuard<'_, Vec<Seen>> {
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Settles the answered calls of turns that are gone. One whose turn neither completed nor
+    /// waits for an approval stays written down for the turn that answers the message in its place.
+    fn forget_heard(&self) {
+        self.let_go(|heard| heard.turn.strong_count() == 0);
     }
 
-    /// Lets go of the answered calls whose turns completed. One whose turn ended any other way
-    /// stays written down for the turn that answers the message in its place.
-    fn forget_heard(&self) {
+    /// Forgets the turns of the answered calls that are `done`, and writes down what is left to
+    /// tell of each.
+    fn let_go(&self, done: impl Fn(&Heard) -> bool) {
         let mut over = Vec::new();
         self.heard().retain(|heard| {
-            let going = heard.turn.strong_count() > 0;
-            if !going && (heard.ending.completed() || heard.ending.paused()) {
+            let done = done(heard);
+            if done && (heard.ending.completed() || heard.ending.paused()) {
                 let (reader, ending) = (heard.reader.clone(), heard.ending.clone());
-                over.push((heard.path.clone(), reader, ending));
+                over.push((heard.path.clone(), heard.session.clone(), reader, ending));
             }
-            going
+            !done
         });
-        for (path, reader, ending) in over {
+        for (path, session, reader, ending) in over {
             let Some(mut call) = read(&path).filter(Unanswered::answered) else {
                 continue;
             };
-            // One of a sub-agent that never reported is still to be told.
-            if (call.heard.as_ref()).is_some_and(|by| !ending.told("", &by.session)) {
-                if ending.completed() {
-                    call.over = true;
-                    let _ = write(&call);
-                }
-                continue;
-            }
-            if ending.completed() {
-                call.heard = None;
-            } else {
-                call.kept = Some(reader);
+            match (ending.told("", &session), ending.completed()) {
+                (true, true) => call.unhear(),
+                (true, false) => call.kept = Some(reader),
+                // One of a sub-agent that never reported is still to be told.
+                (false, true) => call.over = true,
+                (false, false) => continue,
             }
             self.keep_answered(&call);
         }
-        let mut settled = Vec::new();
-        self.seen().retain(|seen| {
-            let going = seen.turn.strong_count() > 0;
-            if !going && seen.ending.completed() && seen.ending.told("", &seen.session) {
-                settled.push(seen.path.clone());
-            }
-            going
+    }
+
+    /// `turn` completed or waits for an approval. That is written down at once, since a restart
+    /// forgets how it ended. The calls of its sub-agents that haven't ended wait for those.
+    pub fn ended(&self, turn: &Arc<Answering>) {
+        let ending = turn.ending();
+        if !(ending.completed() || ending.paused()) || !self.dir.is_dir() {
+            return;
+        }
+        let _turn = self.turn();
+        self.let_go(|heard| {
+            let gone = heard.turn.strong_count() == 0;
+            gone || (heard.turn.as_ptr() == Arc::as_ptr(turn) && !ending.awaits(&heard.session))
         });
-        for path in settled {
-            if let Some(mut call) = read(&path).filter(Unanswered::answered) {
-                call.heard = None;
+        for mut call in self.every().filter(Unanswered::answered) {
+            let Some(by) = &call.heard else { continue };
+            let reader = turn.reader();
+            let own = by.message.as_deref().is_some_and(|key| turn.is_on(key));
+            let kept = call.kept.as_deref() == Some(reader);
+            // What a sub-agent was shown and never reported isn't known to the turn.
+            let knows = |s: &Shown| ending.told("", &s.session) && !ending.awaits(&s.session);
+            let its = |s: &Shown| s.message.as_deref() == Some(reader);
+            let seen = call.seen.iter().any(|s| its(s) && knows(s));
+            if ending.completed() && (kept || (seen && (own || call.over))) {
+                call.unhear();
+                self.keep_answered(&call);
+            } else if ending.paused() && call.seen.iter().any(|s| its(s) && !knows(s)) {
+                call.seen.retain(|s| !its(s) || knows(s));
                 self.keep_answered(&call);
             }
         }
@@ -488,7 +510,7 @@ impl Book {
             let mut heard = heard.iter().filter(|h| h.path == call.path);
             heard.any(|h| to_this_turn(h) && h.ending.told(session, &by.session))
         };
-        if let Some(message) = message.filter(|m| call.heard_for(m, session)) {
+        if let Some(message) = message.filter(|m| call.heard_by_another(m, session)) {
             // One that goes on after an approval has everything its first part saved.
             let goes_on = |h: &Heard| h.ending.paused() && h.reader == message.reader();
             return call.kept.as_deref() != Some(message.reader())
@@ -519,18 +541,24 @@ impl Book {
         let (same, mut others): (Vec<_>, Vec<_>) = self
             .all(server, tool)
             .into_iter()
-            .filter(|u| !guest || u.placed_in(session))
+            .filter(|u| !guest || u.placed_for(session, message))
             .filter(|u| self.concerns(u, session, message))
             .partition(|u| u.thing == thing);
         others.retain(|u| !u.answered() || self.lost_on(u, session, message));
         (same, others)
     }
 
-    fn all(&self, server: &str, tool: &str) -> Vec<Unanswered> {
+    /// Every call that is written down.
+    fn every(&self) -> impl Iterator<Item = Unanswered> {
         let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let mut found: Vec<_> = files
+        files
             .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
             .filter_map(|f| read(&f.path()))
+    }
+
+    fn all(&self, server: &str, tool: &str) -> Vec<Unanswered> {
+        let mut found: Vec<_> = self
+            .every()
             .filter(|u| u.server == server && u.tool == tool)
             .map(|u| Unanswered {
                 under_way: under_way(&u.path),
@@ -579,18 +607,17 @@ impl Book {
             now.shown.push(shown.clone());
             if !now.answered() {
                 add(&mut now.saw, session);
+            } else if let Some(turn) = to.turn {
+                let seen = Shown {
+                    session: session.into(),
+                    message: Some(turn.reader().into()),
+                };
+                if !now.seen.contains(&seen) {
+                    now.seen.push(seen);
+                }
             }
         }
         let saved = write(&now).is_ok();
-        let placed_for = now.heard.as_ref().and_then(|by| by.message.as_deref());
-        if let Some(turn) = (to.turn).filter(|t| placed_for.is_some_and(|key| t.is_on(key))) {
-            self.seen().push(Seen {
-                path: call.path.clone(),
-                session: session.into(),
-                turn: Arc::downgrade(turn),
-                ending: turn.ending(),
-            });
-        }
         let mut told = self.told();
         told.retain(|t| t.path != call.path || t.to.session != session);
         told.push(Told {
@@ -614,8 +641,7 @@ impl Book {
             ..call.clone()
         });
         now.open += 1;
-        now.heard = None;
-        now.kept = None;
+        now.unhear();
         self.heard().retain(|h| h.path != call.path);
         let had_shown = std::mem::take(&mut now.shown);
         sending(now, session, had_shown)
@@ -628,7 +654,8 @@ impl Book {
         }
         let _turn = self.turn();
         let mut all = self.all(new.server, new.tool);
-        all.retain(|u| u.thing == new.thing && (!new.guest || u.placed_in(new.session)));
+        all.retain(|u| u.thing == new.thing);
+        all.retain(|u| !new.guest || u.placed_for(new.session, new.message));
         all.retain(|u| self.concerns(u, new.session, new.message));
         let known = |u: &Unanswered| {
             let mut known = new.known.iter();
@@ -641,9 +668,6 @@ impl Book {
         // turn that may not: this call can be turned down, and this turn can fail too.
         for mut answered in all.into_iter().filter(Unanswered::answered) {
             answered.saw.retain(|s| s != new.session);
-            if answered.over && self.lost_on(&answered, new.session, new.message) {
-                answered.heard = None;
-            }
             self.keep_answered(&answered);
         }
         let name = hex(&format!("{}\0{}\0{}", new.server, new.tool, new.key));
@@ -655,11 +679,14 @@ impl Book {
             number: new.number.into(),
             key: new.key.into(),
             first_sent_ms: new.now_ms,
-            placed: new.session.into(),
+            placed: home(new.session, new.message.map(Arc::as_ref)).into(),
             open: 1,
             shown: Vec::new(),
             saw: Vec::new(),
             heard: None,
+            with: Vec::new(),
+            heard_for: String::new(),
+            seen: Vec::new(),
             kept: None,
             over: false,
             under_way: false,
@@ -688,16 +715,18 @@ impl Book {
         now.open = 0;
         now.shown.clear();
         now.saw.retain(|s| *s != sent.session);
-        now.heard = turn.map(|message| Shown {
-            session: sent.session.clone(),
-            message: Some(message.key().into()),
-        });
-        now.kept = None;
-        now.over = false;
-        self.seen().retain(|s| s.path != now.path);
+        now.unhear();
+        self.heard().retain(|h| h.path != now.path);
         if let Some(turn) = turn {
+            now.heard = Some(Shown {
+                session: sent.session.clone(),
+                message: Some(turn.key().into()),
+            });
+            now.with = turn.also().to_vec();
+            now.heard_for = home(&sent.session, Some(turn.as_ref())).into();
             self.heard().push(Heard {
                 path: now.path.clone(),
+                session: sent.session.clone(),
                 turn: Arc::downgrade(turn),
                 reader: turn.reader().into(),
                 ending: turn.ending(),
@@ -717,8 +746,7 @@ impl Book {
         if now.answered() {
             now.open = 1;
             now.shown.clear();
-            now.heard = None;
-            now.kept = None;
+            now.unhear();
             self.heard().retain(|h| h.path != now.path);
             let _ = write(&now);
         }

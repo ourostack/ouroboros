@@ -259,6 +259,8 @@ pub struct FrictionNote {
 pub struct Beside {
     /// Its session.
     pub chat: String,
+    /// The session the messages belong to, which differs when they came in another thread.
+    pub session: String,
     /// Whether it has read none of the messages, so what they ask may be done here. Otherwise
     /// this turn only looks things up.
     pub takes: bool,

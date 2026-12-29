@@ -244,6 +244,9 @@ pub struct Answers {
     also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
+    /// For a turn beside a busy one: the session its messages belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<String>,
 }
 
 impl Answering {
@@ -253,6 +256,7 @@ impl Answering {
             key: key.into(),
             also: Vec::new(),
             afresh: None,
+            chat: None,
         })
     }
 
@@ -262,12 +266,20 @@ impl Answering {
             key: key.into(),
             also: Vec::new(),
             afresh: Some(id),
+            chat: None,
         })
     }
 
     /// It was asked to answer the messages `keys` too.
     pub fn along_with(mut self, keys: &[String]) -> Self {
         self.who.also = keys.to_vec();
+        self
+    }
+
+    /// It answers beside the turn of a busy chat, in a session of its own. The messages belong to
+    /// the session `chat`.
+    pub fn beside(mut self, chat: String) -> Self {
+        self.who.chat = Some(chat);
         self
     }
 
@@ -285,6 +297,16 @@ impl Answering {
 
     pub fn key(&self) -> &str {
         &self.who.key
+    }
+
+    /// The other messages it answers.
+    pub fn also(&self) -> &[String] {
+        &self.who.also
+    }
+
+    /// The session its messages belong to, when that isn't the one it runs in.
+    pub fn chat(&self) -> Option<&str> {
+        self.who.chat.as_deref()
     }
 
     /// Whether the message `key` is among those the turn answers.
@@ -312,8 +334,19 @@ impl Answering {
         self.ending.saved.store(COMPLETED, Ordering::SeqCst);
     }
 
+    /// A sub-agent starts in `session`, and may go on after the turn has ended.
+    pub fn starts(&self, session: &str) {
+        self.ending.running().push(session.into());
+    }
+
+    /// The sub-agent in `session` ended and reported what it did.
+    pub fn reported(&self, session: &str) {
+        self.ending.running().retain(|s| s != session);
+    }
+
     /// The sub-agent in `session` ended without a report, so nobody else knows what it did.
     pub fn lost(&self, session: &str) {
+        self.reported(session);
         let mut lost = (self.ending.lost.lock()).unwrap_or_else(PoisonError::into_inner);
         lost.push(session.into());
     }
@@ -333,9 +366,20 @@ pub struct Ending {
     saved: Arc<AtomicU8>,
     /// The sessions of the sub-agents that ended without a report.
     lost: Arc<Mutex<Vec<String>>>,
+    /// Those of the sub-agents that haven't ended.
+    running: Arc<Mutex<Vec<String>>>,
 }
 
 impl Ending {
+    fn running(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the sub-agent in `session`, or one it works for, may still report.
+    pub fn awaits(&self, session: &str) -> bool {
+        self.running().iter().any(|of| within(session, of))
+    }
+
     pub fn paused(&self) -> bool {
         self.saved.load(Ordering::SeqCst) == PAUSED
     }

@@ -541,6 +541,33 @@ fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
     client.shutdown();
 }
 
+#[test]
+fn a_side_turn_says_which_thread_its_message_came_in() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id != SIDE {
+            busy.pass();
+        }
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
+    let (client, _rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let mut said = inbound("chat-dm", "c1", "alice-ext", "k1", "make the album");
+    said.thread_id = Some("7".into());
+    client.send_inbound(&said).unwrap();
+    gate.wait_reached(1);
+    clock.advance(46 * SEC);
+    wait_for("a side turn", || !runner.beside.lock().unwrap().is_empty());
+    let thread = SIDE.replace("#side", "#7");
+    assert_eq!(runner.beside.lock().unwrap()[0].session, thread);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
 /// The busy turn ends while its side turn still runs, whether or not it read the message. When the
 /// side turn then fails, a turn starts by itself and answers.
 #[test]
@@ -548,7 +575,11 @@ fn a_message_whose_side_turn_fails_after_the_busy_one_ended_is_still_answered() 
     for reads in [true, false] {
         let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
         let (busy, held) = (gate.clone(), beside.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
         let runner = FnRunner::new(move |req, _| {
+            let key = req.inbound_key.clone().unwrap_or_default();
+            seen.lock().unwrap().push((key, req.answers.clone()));
             if req.session_id == SIDE {
                 held.pass();
                 panic!("it breaks");
@@ -592,6 +623,15 @@ fn a_message_whose_side_turn_fails_after_the_busy_one_ended_is_still_answered() 
         wait_for("an answer", || rec.texts() == ["On it.", "At two."]);
         assert!(host.wait_idle(T));
         assert_eq!(rec.texts(), ["On it.", "At two."], "read: {reads}");
+        // Whoever is on her message says so, whatever key it came in under.
+        let asked = asked.lock().unwrap();
+        let hers = &asked[1..];
+        let on_it = |(_, answers): &(_, Vec<String>)| *answers == ["chat:chat-dm:k2"];
+        assert!(hers.len() > 1 && hers.iter().all(on_it), "{asked:?}");
+        assert!(
+            hers.iter().any(|(key, _)| key.starts_with("back:")),
+            "{asked:?}"
+        );
         client.shutdown();
     }
 }

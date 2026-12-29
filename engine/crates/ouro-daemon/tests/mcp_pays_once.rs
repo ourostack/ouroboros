@@ -617,8 +617,7 @@ fn an_order_whose_answer_a_restart_may_have_lost_is_shown() {
     let lost = "may not have seen the answer";
     says(&shown, true, &[lost, "order #1", "order #2", "a new one"]);
     assert_eq!(order(&after, &again, "m1-1").content, "ordered #3");
-    again.message().unwrap().finish();
-    drop(again);
+    completes(&after, again);
     // The turn completed, so nothing is left to show it.
     let next = turn("m2");
     assert_eq!(order(&after, &next, "m2-1").content, "ordered #4");
@@ -664,8 +663,7 @@ fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
     drop(failed);
     let elsewhere = turn(Answering::afresh("kit1", "f1".into()));
     assert_eq!(order(&shop, &elsewhere, "kit1-1").content, "ordered #2");
-    elsewhere.message().unwrap().finish();
-    drop(elsewhere);
+    completes(&shop, elsewhere);
     let later = turn(Answering::afresh("m2", "f2".into()));
     let shown = order(&shop, &later, "m2-1");
     says(&shown, true, &["may not have seen the answer", "order #1"]);
@@ -711,8 +709,18 @@ fn orders_in(
     in_session(shop, session, key, "place_order", item, turn)
 }
 
-fn completes(turn: CancelToken) {
-    turn.message().unwrap().finish();
+fn completes(shop: &McpClientTools, turn: CancelToken) {
+    let message = turn.message().unwrap();
+    message.finish();
+    shop.turn_ended(&message);
+}
+
+/// `turn` waits for an approval. Returns the turn that goes on after it.
+fn goes_on(shop: &McpClientTools, turn: CancelToken) -> CancelToken {
+    let message = turn.message().unwrap();
+    message.pause();
+    shop.turn_ended(&message);
+    on(Answering::going_on(message.who().clone()))
 }
 
 #[test]
@@ -742,17 +750,40 @@ fn an_order_of_a_failed_turn_is_shown_until_a_turn_on_its_message_completes() {
     says(&shown, true, &["order #1", "order #2"]);
     let made = orders_in(&shop, &fourth, chat, "k4", "lamp");
     assert_eq!(made.content, "ordered #3");
-    completes(fourth);
+    completes(&shop, fourth);
     let again = on(Answering::afresh("m1", "f5".into()));
     let shown = orders_in(&shop, &again, chat, "k1", "lamp");
     says(&shown, true, &[lost, "order #1"]);
     assert!(!shown.content.contains("order #3"), "{}", shown.content);
     // That one completes the message it was for without another, so nobody is held up by it now.
-    completes(again);
+    completes(&shop, again);
     let last = on(Answering::afresh("m1", "f6".into()));
     let shown = orders_in(&shop, &last, chat, "k6", "desk");
     says(&shown, true, &["order #2"]);
     assert!(!shown.content.contains("order #1"), "{}", shown.content);
+}
+
+#[test]
+fn an_order_of_a_lost_sub_agent_is_shown_until_a_turn_that_saw_it_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), SECOND_DECLINED, "looks");
+    let first = on(Answering::new("m1"));
+    orders_in(&shop, &first, "s/sub-1", "k1", "lamp");
+    first.message().unwrap().lost("s/sub-1");
+    completes(&shop, first);
+    let second = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &second, "s", "k2", "lamp");
+    says(&shown, true, &["sub-agent", "order #1"]);
+    let declined = orders_in(&shop, &second, "s", "k2", "lamp");
+    assert_eq!(declined.content, "card declined");
+    drop(second);
+    let again = on(Answering::afresh("m2", "f2".into()));
+    let shown = orders_in(&shop, &again, "s", "k3", "lamp");
+    says(&shown, true, &["sub-agent", "order #1"]);
+    completes(&shop, again);
+    let next = on(Answering::afresh("m3", "f3".into()));
+    let made = orders_in(&shop, &next, "s", "k4", "lamp");
+    assert_eq!(made.content, "ordered #2");
 }
 
 #[test]
@@ -764,37 +795,130 @@ fn a_turn_asked_to_answer_an_earlier_message_too_is_shown_what_that_one_ordered(
     let other = on(Answering::new("m9"));
     let made = orders_in(&shop, &other, "chat#c", "k9", "lamp");
     assert_eq!(made.content, "ordered #2");
-    completes(other);
+    completes(&shop, other);
     let both = on(Answering::new("m2").along_with(&["m1".into()]));
     let shown = orders_in(&shop, &both, "chat#b", "k2", "lamp");
     says(&shown, true, &["order #1"]);
-    completes(both);
+    completes(&shop, both);
     let next = on(Answering::afresh("m1", "f1".into()));
     let made = orders_in(&shop, &next, "chat#a", "k3", "lamp");
     assert_eq!(made.content, "ordered #3");
+
+    // Two turns asked to answer the same earlier message too, in threads of their own.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let along = |key| on(Answering::new(key).along_with(&["m1".into()]));
+    orders_in(&shop, &along("m2"), "chat#b", "k1", "lamp");
+    let shown = orders_in(&shop, &along("m3"), "chat#a", "k2", "lamp");
+    says(&shown, true, &["order #1"]);
 }
 
 #[test]
 fn a_chat_and_its_side_turns_are_shown_what_the_other_ordered_and_did_not_finish() {
-    let (chat, side) = ("cli:shop", "cli:shop#side");
-    for (from, to) in [(side, chat), (chat, side)] {
-        let dir = tempfile::tempdir().unwrap();
-        let shop = agent(dir.path(), "", "looks");
-        orders_in(&shop, &on(Answering::new("m2")), from, "k1", "lamp");
-        let other = on(Answering::new("m1"));
-        let shown = orders_in(&shop, &other, to, "k2", "lamp");
-        says(&shown, true, &["order #1"]);
-        let made = orders_in(&shop, &other, to, "k2", "lamp");
-        assert_eq!(made.content, "ordered #2");
+    let side = "cli:shop#side";
+    for chat in ["cli:shop", "cli:shop#7"] {
+        for beside_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let shop = agent(dir.path(), "", "looks");
+            let beside = |key| on(Answering::new(key).beside(chat.into()));
+            let own = |key| on(Answering::new(key));
+            let (from, first, to, second) = if beside_first {
+                (side, beside("m2"), chat, own("m1"))
+            } else {
+                (chat, own("m2"), side, beside("m1"))
+            };
+            orders_in(&shop, &first, from, "k1", "lamp");
+            // Another thread of the chat has nothing to do with it.
+            let elsewhere = orders_in(&shop, &own("m9"), "cli:shop#9", "k9", "lamp");
+            assert_eq!(elsewhere.content, "ordered #2");
+            let shown = orders_in(&shop, &second, to, "k2", "lamp");
+            says(&shown, true, &["order #1"]);
+            assert!(!shown.content.contains("order #2"), "{}", shown.content);
+            let made = orders_in(&shop, &second, to, "k2", "lamp");
+            assert_eq!(made.content, "ordered #3");
+        }
     }
     // One that completed holds nobody up.
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), "", "looks");
-    let beside = on(Answering::afresh("m2", "f1".into()));
+    let beside = on(Answering::afresh("m2", "f1".into()).beside("cli:shop".into()));
     orders_in(&shop, &beside, side, "k1", "lamp");
-    completes(beside);
-    let made = orders_in(&shop, &on(Answering::new("m2")), chat, "k2", "lamp");
+    completes(&shop, beside);
+    let made = orders_in(&shop, &on(Answering::new("m2")), "cli:shop", "k2", "lamp");
     assert_eq!(made.content, "ordered #2");
+}
+
+#[test]
+fn a_guest_is_not_shown_what_a_side_turn_ordered_for_another_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let beside = on(Answering::new("m1").beside("cli:shop#7".into()));
+    orders_in(&shop, &beside, "cli:shop#side", "k1", "lamp");
+    for (chat, nth) in [("cli:shop", 2), ("cli:shop#side", 3)] {
+        let made = guest(&shop, chat, chat, "lamp");
+        assert_eq!(made.content, format!("ordered #{nth}"));
+    }
+    let shown = guest(&shop, "cli:shop#7", "k4", "lamp");
+    says(&shown, true, &["was not sent yet", "order #1"]);
+}
+
+#[test]
+fn an_order_whose_turn_completed_or_goes_on_is_not_shown_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || agent(dir.path(), "", "looks");
+    let chat = "cli:shop";
+    let desk = |shop: &McpClientTools, id: &str, nth: &str| {
+        let next = on(Answering::afresh(id, format!("fresh {id}")));
+        let made = orders_in(shop, &next, chat, id, "desk");
+        assert_eq!(made.content, format!("ordered #{nth}"));
+        completes(shop, next);
+    };
+    // It completed.
+    let shop = open();
+    let first = on(Answering::new("m1"));
+    orders_in(&shop, &first, chat, "k1", "lamp");
+    completes(&shop, first);
+    desk(&open(), "m2", "2");
+
+    // It went on after an approval, in another process, and completed.
+    let shop = open();
+    let first = on(Answering::new("m3"));
+    orders_in(&shop, &first, chat, "k3", "lamp");
+    let after = goes_on(&shop, first);
+    completes(&open(), after);
+    desk(&open(), "m4", "4");
+
+    // One that was cut off is shown, and the turn that saw it completes after an approval.
+    let shop = open();
+    let cut_off = on(Answering::new("m5"));
+    orders_in(&shop, &cut_off, chat, "k5", "lamp");
+    let shop = open();
+    let again = on(Answering::afresh("m5", "f5".into()));
+    let shown = orders_in(&shop, &again, chat, "k6", "lamp");
+    says(&shown, true, &["may not have seen the answer", "order #5"]);
+    let after = goes_on(&shop, again);
+    completes(&open(), after);
+    desk(&open(), "m6", "6");
+}
+
+#[test]
+fn an_order_of_a_sub_agent_still_running_waits_for_its_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = on(Answering::new("m1"));
+    let message = first.message().unwrap();
+    for (sub, key) in [("s/sub-1", "k1"), ("s/sub-2", "k2")] {
+        message.starts(sub);
+        orders_in(&shop, &first, sub, key, sub);
+    }
+    completes(&shop, first);
+    message.reported("s/sub-1");
+    message.lost("s/sub-2");
+    drop(message);
+    let next = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &next, "s", "k3", "desk");
+    says(&shown, true, &["sub-agent", "order #2"]);
+    assert!(!shown.content.contains("order #1"), "{}", shown.content);
 }
 
 #[test]

@@ -3041,6 +3041,11 @@ fn running(client: &Client, launch: &Version) -> Option<Version> {
 }
 
 impl McpClientTools {
+    /// Tells the calls that must not happen twice how a turn that answers `message` ended.
+    pub fn turn_ended(&self, message: &Arc<Answering>) {
+        self.unanswered.ended(message);
+    }
+
     /// Whether the bundle configures a server by this name.
     pub fn has_server(&self, server: &str) -> bool {
         self.lock_inner()
