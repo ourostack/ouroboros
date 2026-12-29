@@ -295,7 +295,7 @@ fn serve_connection(state: &State, stream: TcpStream) {
         Err(ReadError::Gone) => return,
     };
     resp.delivery
-        .finish(write_response(&mut stream, &resp).is_ok());
+        .write(|| write_response(&mut stream, &resp).is_ok());
 }
 
 fn host_is_loopback(value: &str) -> bool {

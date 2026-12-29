@@ -76,16 +76,36 @@ pub struct Connection {
 #[derive(Default)]
 struct Delivery(Mutex<Option<Completion>>);
 
-type Completion = Box<dyn FnOnce(bool) + Send>;
+type Completion = Box<dyn FnMut(Stage) + Send>;
+
+/// How far a response has got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Its first byte is about to go out. The caller can read it, and call again, before the
+    /// write returns.
+    Writing,
+    Written,
+    Lost,
+}
 
 impl Delivery {
-    fn on_finish(&self, finish: impl FnOnce(bool) + Send + 'static) {
-        *lock(&self.0) = Some(Box::new(finish));
+    fn on_stage(&self, told: impl FnMut(Stage) + Send + 'static) {
+        *lock(&self.0) = Some(Box::new(told));
+    }
+
+    /// Writes the response with `write`, which says whether it got out.
+    fn write(&self, write: impl FnOnce() -> bool) -> bool {
+        if let Some(told) = lock(&self.0).as_mut() {
+            told(Stage::Writing);
+        }
+        let written = write();
+        self.finish(written);
+        written
     }
 
     fn finish(&self, written: bool) {
-        if let Some(finish) = lock(&self.0).take() {
-            finish(written);
+        if let Some(mut told) = lock(&self.0).take() {
+            told(if written { Stage::Written } else { Stage::Lost });
         }
     }
 }
