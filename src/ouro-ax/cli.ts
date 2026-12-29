@@ -6,10 +6,10 @@ export type { CliIo, RunOptions };
 
 import { checksText, isChecksReport } from "./checks.ts";
 import { doctorText, isDoctorReport } from "./doctor.ts";
-import { checkSwitch, flagsOf, findCommand, invocation, parse, type ArgSpec, type Cli, type CommandDef, type Input, type InputValue, type Parsed, type RunContext } from "./ax-command.ts";
+import { checkSwitch, flagsOf, findCommand, groupCommands, invocation, parse, type ArgSpec, type Cli, type CommandDef, type Input, type InputValue, type Parsed, type RunContext } from "./ax-command.ts";
 import { DRY_RUN_FLAG } from "./effects.ts";
 import { AxError, errorJson, errorLine, errorMessage, isAxError, type AxErrorShape } from "./problem.ts";
-import { commandManifest, helpJson, renderCommand, renderOverview, type OverviewOptions } from "./help.ts";
+import { commandManifest, groupJson, helpJson, renderCommand, renderGroup, renderOverview, type OverviewOptions } from "./help.ts";
 import { isOutcome, nextStep, outcome, outcomeExit, outcomeText, type Outcome } from "./outcome.ts";
 import { render } from "./output.ts";
 import { terminalStyle } from "./terminal.ts";
@@ -203,6 +203,10 @@ async function runCli(cli: Cli, argv: readonly string[], io: CliIo, options: Run
       const text = options.topics && Object.hasOwn(options.topics, topic) ? options.topics[topic] : undefined;
       if (text !== undefined) {
         io.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+        return 0;
+      }
+      if (groupCommands(cli, topic.split(" ")).length) {
+        io.stdout.write(parsed.json ? `${JSON.stringify(groupJson(cli, topic), null, 2)}\n` : renderGroup(cli, topic));
         return 0;
       }
       throw new AxError({ code: "unknown-topic", exit: cli.exits.code("usage"), thing: "help", problem: `there is no help for "${topic}"`, fix: `${cli.name} --help` });
