@@ -758,13 +758,17 @@ impl Book {
         let known = |to_this_turn: &dyn Fn(&Heard) -> bool| {
             let heard = self.heard();
             let mut heard = heard.iter().filter(|h| h.path == call.path);
-            // Sub-agents side by side do different things, so only whoever one works for waits for
-            // its report.
-            let told = |ending: &Ending| match within(&by.session, session) {
-                true => ending.reached(session, &by.session),
-                false => ending.told(session, &by.session),
+            // Sub-agents of one turn do different things side by side, so they don't wait for each
+            // other's reports. One that a later turn starts may be there to do the same.
+            let beside = |h: &Heard| {
+                !within(&by.session, session)
+                    && message.is_none_or(|m| h.turn.as_ptr() == Arc::as_ptr(m))
             };
-            heard.any(|h| to_this_turn(h) && told(&h.ending))
+            let told = |h: &Heard| {
+                h.ending.told(session, &by.session)
+                    && (beside(h) || h.ending.reached(session, &by.session))
+            };
+            heard.any(|h| to_this_turn(h) && told(h))
         };
         if let Some(message) = message.filter(|m| call.heard_by_another(m, session)) {
             // One that goes on after an approval has everything its first part saved, and a later

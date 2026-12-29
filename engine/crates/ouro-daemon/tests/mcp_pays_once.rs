@@ -1477,6 +1477,30 @@ fn a_chat_is_told_of_another_order_of_its_sub_agent_until_it_read_the_report() {
     }
 }
 
+/// The chat may send another one to do the same, in other words.
+#[test]
+fn a_later_sub_agent_is_told_what_one_ordered_whose_report_nobody_read() {
+    for reported in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), "", "looks");
+        let main = on(Answering::new("m1"));
+        main.message().unwrap().starts("s/sub-1");
+        orders_in(&shop, &main, "s/sub-1", "k1", "lamp");
+        completes(&shop, main.clone());
+        if reported {
+            main.message().unwrap().reported("s/sub-1");
+        }
+        let next = on(Answering::new("m2"));
+        next.message().unwrap().starts("s/sub-2");
+        let out = orders_in(&shop, &next, "s/sub-2", "k2", "a lamp");
+        if reported {
+            assert_eq!(out.content, "ordered #2");
+        } else {
+            says(&out, true, &["Another call", "order #1"]);
+        }
+    }
+}
+
 /// Its sub-agent placed the order itself, and is still at work.
 #[test]
 fn a_chat_is_told_what_its_sub_agent_at_work_ordered() {
