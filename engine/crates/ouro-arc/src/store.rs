@@ -655,10 +655,6 @@ fn retry_on_busy(
     Err(err)
 }
 
-fn configure_connection(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
-    configure_with(SYNCHRONOUS, conn, phase)
-}
-
 fn configure_with(synchronous: &str, conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
     // Setting synchronous reads the schema, so it can hit a lock before the first WAL query.
     *phase = OpenPhase::Synchronous;
@@ -1161,7 +1157,7 @@ mod tests {
             &mut wait,
             |_| panic!("reported a recovered lock"),
             |conn, phase| {
-                let result = configure_connection(conn, phase);
+                let result = configure_with(SYNCHRONOUS, conn, phase);
                 if !writer.is_autocommit() {
                     assert!(result.as_ref().is_err_and(ArcError::is_busy));
                     writer.execute_batch("ROLLBACK")?;
