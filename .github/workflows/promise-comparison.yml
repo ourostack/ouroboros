@@ -111,7 +111,7 @@ jobs:
       - run: chmod +x trial/bin/*
       - run: node scripts/promise-trial.cjs observe --out trial --segment 1
       - if: inputs.mode == 'short'
-        run: node scripts/promise-trial.cjs report --out trial | tee comparison-summary.json
+        run: node scripts/promise-trial.cjs report --out trial > comparison-summary.json
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -135,7 +135,7 @@ jobs:
           path: trial
       - run: chmod +x trial/bin/*
       - run: node scripts/promise-trial.cjs observe --out trial --segment 2
-      - run: node scripts/promise-trial.cjs report --out trial | tee comparison-summary.json
+      - run: node scripts/promise-trial.cjs report --out trial > comparison-summary.json
       - uses: actions/upload-artifact@v6
         if: always()
         with:

@@ -1,5 +1,9 @@
 const { test } = require("node:test")
 const assert = require("node:assert/strict")
+const { readFileSync, mkdtempSync, rmSync } = require("node:fs")
+const { spawnSync } = require("node:child_process")
+const { tmpdir } = require("node:os")
+const path = require("node:path")
 const { parse, validateResult, executionErrors, validateCheckpoint, runPair } = require("./promise-trial.cjs")
 
 function fixture() {
@@ -96,4 +100,23 @@ test("one failed lane stops only its owned sibling before returning", async () =
     })
   }), /failed baseline/)
   assert.equal(stopped, true)
+})
+
+test("both hosted report steps preserve a failing reporter's exit status", {
+  skip: process.platform === "win32" ? "GitHub's Linux default shell is checked on the hosted runner" : false,
+}, () => {
+  const workflow = readFileSync(path.join(__dirname, "..", ".github", "workflows", "promise-comparison.yml"), "utf8")
+  const commands = [...workflow.matchAll(/run: (node scripts\/promise-trial\.cjs report --out trial[^\r\n]*)/g)]
+  assert.equal(commands.length, 2)
+  const directory = mkdtempSync(path.join(tmpdir(), "promise-report-status-4984-"))
+  try {
+    for (const [, command] of commands) {
+      const failing = command.replace("node scripts/promise-trial.cjs report --out trial", 'node -e "process.exitCode = 1"')
+      const result = spawnSync("bash", ["-e", "-c", failing], { cwd: directory, encoding: "utf8" })
+      assert.ifError(result.error)
+      assert.equal(result.status, 1, result.stderr)
+    }
+  } finally {
+    rmSync(directory, { recursive: true })
+  }
 })

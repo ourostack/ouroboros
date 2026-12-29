@@ -10,7 +10,8 @@ This command changes no product branch and opens no real issues or messages.
 
 ## One command on hosted Linux
 
-After this workflow is published, run from a checkout with the selected GitHub login:
+Run from a checkout with the selected GitHub login. The command branch can be
+dispatched before the workflow reaches main:
 
 ```powershell
 gh workflow run promise-comparison.yml --ref <command-branch-or-main> -f baseline=<full-main-SHA> -f candidate=<confirmed-full-4112-SHA> -f mode=full
