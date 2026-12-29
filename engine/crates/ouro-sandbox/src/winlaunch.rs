@@ -449,8 +449,13 @@ pub(super) fn create(
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
-    verify_token(&process, bundle.sid(), bundle.capability(), registry.as_ref())
-        .map_err(|e| io::Error::other(format!("checking the AppContainer token: {e}")))?;
+    verify_token(
+        &process,
+        bundle.sid(),
+        bundle.capability(),
+        registry.as_ref(),
+    )
+    .map_err(|e| io::Error::other(format!("checking the AppContainer token: {e}")))?;
     Ok(Suspended {
         process: Process {
             handle: process,
@@ -487,7 +492,13 @@ fn windows_shell_token_rejects_parent_wrong_and_extra_capabilities() {
             .env("OURO_WINDOWS_PROFILE", "synthetic-chat");
         let child = create(&command, &job, None).unwrap();
         assert!(
-            verify_token(&child.process.handle, parent.sid(), parent.capability(), None).is_err()
+            verify_token(
+                &child.process.handle,
+                parent.sid(),
+                parent.capability(),
+                None
+            )
+            .is_err()
         );
         let wrong = RegistryRead::named("Ouro.synthetic.wrong").unwrap();
         assert!(

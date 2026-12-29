@@ -177,7 +177,9 @@ impl Bundle {
     pub(super) fn open(root: &Path, change: bool) -> io::Result<Self> {
         let path = real_directory(root)?;
         if path.extension().is_none_or(|s| s != "ouro") || !path.join("agent.json").is_file() {
-            return Err(io::Error::other("expected a real .ouro bundle with agent.json"));
+            return Err(io::Error::other(
+                "expected a real .ouro bundle with agent.json",
+            ));
         }
         let file = File::options()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | if change { WRITE_DAC } else { 0 })
@@ -482,7 +484,11 @@ impl Bundle {
                 SECURITY_DESCRIPTOR_REVISION,
             ))?;
             let (mut control, mut revision) = (0, 0);
-            check(GetSecurityDescriptorControl(sd, &mut control, &mut revision))?;
+            check(GetSecurityDescriptorControl(
+                sd,
+                &mut control,
+                &mut revision,
+            ))?;
             check(SetSecurityDescriptorDacl(ptr, 1, new_acl, defaulted))?;
             // Preserve how NTFS treats every other entry, including inherited and
             // protected entries. A fresh descriptor otherwise resets that policy.

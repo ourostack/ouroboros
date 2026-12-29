@@ -170,7 +170,12 @@ fn windows_shell_friend() {
     std::fs::write(root.join("state/private"), "daemon-only").unwrap();
     std::fs::write(dir.path().join("outside"), "outside-only").unwrap();
     let sandbox = Arc::new(Sandbox::for_bundle(&root));
-    let shell = ShellTools::new(root.clone(), spec(), sandbox.clone(), manager(&root, sandbox));
+    let shell = ShellTools::new(
+        root.clone(),
+        spec(),
+        sandbox.clone(),
+        manager(&root, sandbox),
+    );
     let friend = |command: &str, background: bool| {
         shell.execute(
             &ToolCall {
@@ -272,7 +277,12 @@ fn windows_shell_guest_temporary_storage_is_private() {
     std::fs::write(root.join("state/private"), "synthetic daemon state").unwrap();
     let make_shell = || {
         let sandbox = Arc::new(Sandbox::for_bundle(&root));
-        ShellTools::new(root.clone(), spec(), sandbox.clone(), manager(&root, sandbox))
+        ShellTools::new(
+            root.clone(),
+            spec(),
+            sandbox.clone(),
+            manager(&root, sandbox),
+        )
     };
     let shell = make_shell();
     let participant = |name: &str| ToolContext {
@@ -301,22 +311,31 @@ fn windows_shell_guest_temporary_storage_is_private() {
         body
     };
     install_windows_shell(&root).unwrap();
+    let mut temp_paths = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let temp = |ctx: &ToolContext| {
+        let mut temp = |ctx: &ToolContext| {
             let body = run(&shell, ctx, "echo %TEMP%");
             assert_eq!(body["exit_code"], 0, "{body}");
-            std::path::PathBuf::from(body["stdout"].as_str().unwrap().trim())
+            let path = std::path::PathBuf::from(body["stdout"].as_str().unwrap().trim());
+            temp_paths.push(path.clone());
+            path
         };
         let alice_temp = temp(&alice);
         let bob_temp = temp(&bob);
         assert!(alice_temp.is_absolute() && bob_temp.is_absolute());
         assert_ne!(alice_temp, bob_temp);
-        let write = run(&shell, &alice, r#"echo alice-only>"%TEMP%\private.txt""#);
+        let write = run(&shell, &alice, r#"echo alice-initial>"%TEMP%\private.txt""#);
         assert_eq!(write["exit_code"], 0, "{write}");
+        let rewrite = run(
+            &make_shell(),
+            &alice,
+            r#"echo alice-only>"%TEMP%\private.txt""#,
+        );
+        assert_eq!(rewrite["exit_code"], 0, "{rewrite}");
         let read = run(&make_shell(), &alice, r#"type "%TEMP%\private.txt""#);
         assert_eq!(read["exit_code"], 0, "{read}");
         assert_eq!(read["stdout"].as_str().unwrap().trim(), "alice-only");
-        let list = run(&shell, &alice, r#"dir /b "%TEMP%""#);
+        let list = run(&shell, &alice, r#"dir /b "%TEMP%\*""#);
         assert_eq!(list["exit_code"], 0, "{list}");
         assert!(list["stdout"].as_str().unwrap().contains("private.txt"));
         let file = alice_temp.join("private.txt");
@@ -324,6 +343,7 @@ fn windows_shell_guest_temporary_storage_is_private() {
             format!(r#"type "{}""#, file.display()),
             format!(r#"echo changed>"{}""#, file.display()),
             format!(r#"dir /b "{}""#, alice_temp.display()),
+            format!(r#"dir /b "{}\*""#, alice_temp.display()),
         ] {
             let denied = run(&shell, &bob, &command);
             assert_eq!(denied["exit_code"], 1, "{denied}");
@@ -340,7 +360,6 @@ fn windows_shell_guest_temporary_storage_is_private() {
         assert_eq!(bundle_denied["exit_code"], 1, "{bundle_denied}");
         let bundle_list = run(&shell, &bob, "dir /b");
         assert_eq!(bundle_list["exit_code"], 1, "{bundle_list}");
-        (alice_temp, bob_temp)
     }));
     uninstall_windows_shell(&root).unwrap();
     uninstall_windows_shell(&root).unwrap();
@@ -351,14 +370,11 @@ fn windows_shell_guest_temporary_storage_is_private() {
         std::fs::read_to_string(root.join("state/private")).unwrap(),
         "synthetic daemon state"
     );
-    match result {
-        Ok((alice, bob)) => {
-            assert!(
-                !alice.exists() && !bob.exists(),
-                "chat temporary folders remain"
-            );
-        }
-        Err(error) => std::panic::resume_unwind(error),
+    for path in temp_paths {
+        assert!(!path.exists(), "chat temporary folder remains: {path:?}");
+    }
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
     }
 }
 
