@@ -1761,6 +1761,7 @@ fn a_retired_refusal_that_cannot_be_saved_is_looked_at_again() {
 fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
     let facts = ["turn", "refusal_stop", "resumed", "resuming", "interrupted"];
     for (fact, attempts) in facts.map(|fact| (fact, 3)).into_iter().chain([
+        ("refusal_stop", 2),
         ("resumed", 2),
         ("resuming", 2),
         ("interrupted", 2),
