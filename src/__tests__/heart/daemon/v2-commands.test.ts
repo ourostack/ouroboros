@@ -416,7 +416,7 @@ describe("commands ouro-v2 does", () => {
       expect(start, `ouro-v2 has no ${name}`).toBeGreaterThan(-1)
       const entry = table.slice(start, table.indexOf("\n    },\n", start))
       if (name !== "approvals") expect(entry, name).toContain(`read_only: ${readOnly === true}`)
-      if (v2 === "machine") expect(entry, name).not.toMatch(/\bBUNDLE\b/)
+      if (v2 === "machine") expect(entry, name).not.toMatch(/\bBUNDLE\b|\bAGENT\b/)
       else expect(entry, name).toMatch(/flags: &\[\s*BUNDLE/)
       if (name === "approvals") continue
       const flags = entry.slice(entry.indexOf("flags: &["), entry.indexOf("refusals:"))
