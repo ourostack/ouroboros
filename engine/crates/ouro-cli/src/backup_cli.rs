@@ -967,8 +967,19 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The bundle's `state/backups/`, beside `state/ouro.db`, where backups are kept.
-fn backups_dir(root: &Path) -> PathBuf {
+pub(crate) fn backups_dir(root: &Path) -> PathBuf {
     bundle_db_path(root).with_file_name(BACKUPS_DIR)
+}
+
+/// The newest backup in `state/backups/`, by the time in its name.
+pub(crate) fn newest(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(backups_dir(root))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| Some((named_ms(entry.file_name().to_str()?)?, entry.path())))
+        .filter(|(_, path)| path.is_file())
+        .max()
+        .map(|(_, path)| path)
 }
 
 /// ` --bundle <path>` for the commands a reply suggests, so running one reaches the same agent;

@@ -45,6 +45,7 @@ mod restart_cli;
 mod sense_connect;
 mod serve;
 mod serve_v1;
+mod start_fix;
 mod startup;
 mod sync;
 mod time_turns;
@@ -2866,7 +2867,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                     "up",
                     &e,
                     "agent-runnable",
-                    "pass a valid loopback `--addr 127.0.0.1:<port>`",
+                    &start_fix::fix(&root, &e),
                 );
                 let text = o
                     .error
