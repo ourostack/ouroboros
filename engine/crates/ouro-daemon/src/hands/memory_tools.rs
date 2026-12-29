@@ -1013,7 +1013,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card, task or one-time reminder. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
@@ -1026,7 +1026,7 @@ impl ToolExecutor for MemoryTools {
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step`: its original number, starting at 1, not its place among the steps left. Give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or a one-time scheduled task's id. A task that sends to their chat closes it on delivery. One that only wakes you doesn't: tell them, then `close` it."},
+                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, or the reminder to check on it, as a desk card's `track/slug` or a one-time scheduled task's id. To open with one attached, schedule it first. A task that sends to their chat closes it on delivery. A reminder that only wakes you never does: tell them, then `close` it."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
