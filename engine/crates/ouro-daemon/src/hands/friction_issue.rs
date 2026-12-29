@@ -54,7 +54,7 @@ pub(super) fn file(
         json!({"result":"unknown","note":format!("{why} Check the repository before retrying.")})
     });
     if let Some(url) = issue["url"].as_str()
-        && Some(url) != previous.as_deref()
+        && issue["result"] != "unknown"
         && let Err(why) = friction::link_issue(bundle, recorded, url)
     {
         issue["link_error"] = json!(format!(
@@ -69,6 +69,32 @@ pub(super) fn check(home: Option<&Path>, url: &str) -> Value {
         .ok_or_else(|| "Desk is unavailable.".to_string())
         .and_then(|root| run(&root, json!({"check":url})))
         .unwrap_or_else(|why| json!({"url":url,"claim":"unknown","note":format!("{why} Check the issue for a claim.")}))
+}
+
+/// A problem came back after its record closed. Links the issue it was handed to if that, or the
+/// issue it was closed as a duplicate of, is still open.
+pub(super) fn returned(bundle: &Path, recorded: &mut Value, home: Option<&Path>) -> Option<Value> {
+    let earlier = recorded.as_object_mut()?.remove("linked_issue")?;
+    let url = earlier.as_str()?;
+    let mut issue = home
+        .and_then(desk::pinned_root)
+        .and_then(|root| run(&root, json!({"returned":url})).ok())
+        .unwrap_or_else(|| json!({"claim":"unknown"}));
+    match issue["claim"].as_str() {
+        Some("closed") => return None,
+        Some("claimed" | "unclaimed") => {}
+        _ => {
+            return Some(json!({"claim":"unknown", "note":format!(
+                "Could not check whether {url}, which had this problem before, is still open. Check it before taking this."
+            )}));
+        }
+    }
+    issue["result"] = json!("known");
+    issue["note"] = json!("The issue that has this problem is still open. No new text sent.");
+    if let Err(why) = friction::link_issue(bundle, recorded, issue["url"].as_str()?) {
+        issue["link_error"] = json!(format!("Could not save the issue link: {why}."));
+    }
+    Some(issue)
 }
 
 fn run(root: &Path, request: Value) -> Result<Value, String> {

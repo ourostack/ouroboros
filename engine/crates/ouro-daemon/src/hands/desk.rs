@@ -494,7 +494,10 @@ mod tests {
         .unwrap();
         fs::write(factory.join("flush.js"), r#"
             import { readFileSync } from "node:fs"
+            export const chooseAccount = async () => ({result:"account_found", account:"kit"})
             export const ghRunner = () => async args => {
+                if (args[0] === "auth") return {code:0, stdout:"fixture"}
+                if (args.includes("graphql")) return {code:0, stdout:JSON.stringify({data:{repository:{issue:{duplicateOf:null}}}})}
                 const route = args.find(a => a.startsWith("repos/"))
                 if (route.includes("/issues?")) return {code:0, stdout:""}
                 const status = readFileSync("status", "utf8")
@@ -596,10 +599,35 @@ mod tests {
             repeat["occurrences"],
             first["occurrences"].as_u64().unwrap() + 1
         );
-        call_tool(
-            "resolve_friction",
-            json!({"fingerprints":[first["fingerprint"]],"status":"drained","resolution":"handed to the issue"}),
+        let close = |status| {
+            call_tool(
+                "resolve_friction",
+                json!({"fingerprints":[first["fingerprint"]],"status":status,"resolution":"see the issue"}),
+            )
+        };
+        let mut quiet = report.clone();
+        quiet["public_title"] = json!(null);
+        close("resolved");
+        fs::write(desk.join("status"), "gone").unwrap();
+        let unsure = call(quiet.clone());
+        assert_eq!(unsure["issue"]["result"], "not_filed", "{unsure}");
+        assert!(unsure["issue"]["note"].as_str().unwrap().contains(url));
+        assert!(unsure["issue"]["url"].is_null());
+        fs::write(desk.join("status"), "closed").unwrap();
+        let alone = call(quiet.clone());
+        assert_eq!(alone["issue"]["result"], "not_filed", "{alone}");
+        assert!(alone["issue"]["url"].is_null());
+        let alone = call(json!({"check":alone["offer"]}));
+        assert!(
+            alone["issue_url"].is_null() && alone["issue"].is_null(),
+            "{alone}"
         );
+        fs::write(desk.join("status"), "open").unwrap();
+        let covered = call(quiet);
+        assert_eq!(covered["issue"]["url"], url, "{covered}");
+        assert_eq!(covered["issue"]["claim"], "claimed");
+        assert_eq!(call(json!({"check":covered["offer"]}))["issue"]["url"], url);
+        close("drained");
         let mut back = report.clone();
         back["public_title"] = json!("Reviews never resume");
         let back = call(back);

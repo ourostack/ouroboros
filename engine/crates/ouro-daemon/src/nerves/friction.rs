@@ -168,6 +168,8 @@ fn receipt(entry: &Value, machine: Option<&str>) -> Value {
         result["offer"] = json!(id);
         if let Some(url) = entry["offer"]["issue_url"].as_str() {
             result["issue_url"] = json!(url);
+        } else if let Some(url) = entry["linked_issue"].as_str() {
+            result["linked_issue"] = json!(url);
         }
         result["open_since_ms"] = entry["reopened_ms"]
             .as_u64()
@@ -260,8 +262,8 @@ pub(crate) fn record(
         let status = existing.get("status").and_then(Value::as_str);
         let reopened = status.is_some_and(|s| CLOSED_STATUSES.contains(&s));
         if reopened {
-            // Work handed to an issue closes here while the issue stays open. If the problem comes
-            // back it belongs on that issue, not on a second one.
+            // Work handed to an issue closes here while the issue may stay open. Kept aside until
+            // someone checks, because a closed issue covers nothing.
             if let Some(url) = existing
                 .remove("offer")
                 .and_then(|o| o.get("issue_url").cloned())
@@ -302,9 +304,6 @@ pub(crate) fn record(
     {
         entry["offer"] =
             json!({"id": random_hex(&OsRng, 8), "title": board.title, "machine":board.machine});
-        if let Some(url) = entry.as_object_mut().and_then(|e| e.remove("linked_issue")) {
-            entry["offer"]["issue_url"] = url;
-        }
     }
     write_entry(&dir, &file_name, &entry)?;
     let mut out = receipt(&entry, report.board.as_ref().map(|b| b.machine.as_str()));
@@ -337,6 +336,7 @@ pub(crate) fn filing(root: &Path, recorded: &Value) -> Result<(File, Option<Stri
     let (_, entry) = open_offer(root, recorded)?;
     let link = entry["offer"]
         .get("issue_url")
+        .or_else(|| entry.get("linked_issue"))
         .map(|link| link.as_str().map(str::to_owned).ok_or("invalid issue link"))
         .transpose()?;
     Ok((filer, link))
@@ -347,6 +347,7 @@ pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(),
     let _writer = writer(root)?;
     let (name, mut entry) = open_offer(root, recorded)?;
     entry["offer"]["issue_url"] = json!(url);
+    entry.as_object_mut().map(|e| e.remove("linked_issue"));
     write_entry(&friction_dir(root), &name, &entry)
 }
 
@@ -703,10 +704,12 @@ mod tests {
         let reopened = record(root, job(), "reporter", 6).unwrap();
         assert_eq!(reopened["ownership"], "unclaimed");
         assert!(link_issue(root, &first, "https://github.com/test/harness/issues/18").is_err());
-        assert_eq!(
-            read(root, fp)["offer"]["issue_url"],
-            "https://github.com/test/harness/issues/17"
-        );
+        assert!(read(root, fp)["offer"]["issue_url"].is_null());
+        let earlier = "https://github.com/test/harness/issues/17";
+        assert_eq!(filing(root, &reopened).unwrap().1.unwrap(), earlier);
+        link_issue(root, &reopened, earlier).unwrap();
+        assert_eq!(read(root, fp)["offer"]["issue_url"], earlier);
+        assert!(read(root, fp)["linked_issue"].is_null());
         assert_ne!(reopened["offer"], id);
         assert!(respond(root, "here", id, Some("late"), 7).is_err());
         assert_eq!(
