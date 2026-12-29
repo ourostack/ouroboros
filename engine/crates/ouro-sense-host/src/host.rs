@@ -24,7 +24,7 @@ use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
-use crate::outage_replay::{Booking, Replays};
+use crate::outage_replay::{Booking, OutageReplayPolicy, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
@@ -777,6 +777,8 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// Senses whose reconnect recovery could not read the turn journal.
+    recovery_retries: Mutex<HashMap<String, (u32, u64)>>,
     /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
     /// agent reads them at the top of its next turn there.
     undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
@@ -1048,6 +1050,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
+                recovery_retries: Mutex::default(),
                 undelivered: Mutex::new(HashMap::new()),
             }),
         };
@@ -3594,7 +3597,17 @@ impl Host {
                     } else {
                         OutboundKind::Message
                     };
-                    if !self.deliver(ctx, kind, stream_id, crate::runner::REFUSAL_REPLY, None) {
+                    let refusal =
+                        crate::runner::refusal_reply(store, &key, &self.inner.config.redactor, now)
+                            .unwrap_or_else(|error| {
+                                self.alert(
+                                    "refusal_request_context_unavailable",
+                                    &key,
+                                    &error.to_string(),
+                                );
+                                crate::runner::REFUSAL_REPLY.to_string()
+                            });
+                    if !self.deliver(ctx, kind, stream_id, &refusal, None) {
                         self.alert(
                             "refusal_reply_undelivered",
                             &key,
@@ -3746,10 +3759,13 @@ impl Host {
                 ("detail", json!(detail)),
             ],
         );
-        if matches!(status, Some(Err(_))) {
+        let clean_start_after_failed_save =
+            retryable && !outage && max > 0 && ctx.attempt >= max && matches!(status, Some(Err(_)));
+        if matches!(status, Some(Err(_))) && !clean_start_after_failed_save {
             self.book_replay(ctx.job, ctx.attempt);
         }
-        let abandoned = matches!(status, Some(Ok(TurnStatus::Abandoned)));
+        let abandoned =
+            matches!(status, Some(Ok(TurnStatus::Abandoned))) || clean_start_after_failed_save;
         // An outage keeps the turn for replay until the attempt bound abandons it.
         let finished = abandoned || status.is_none();
         if matches!(status, Some(Ok(TurnStatus::Pending))) {
@@ -4316,7 +4332,11 @@ impl Host {
     /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
     /// recover first. Says whether it does, which it can't while an answer it sent is in doubt.
     fn goes_on_at_once(&self, job: &Job) -> bool {
-        if self.has_unresolved_approval_outbound(&job.key) || self.answered(&job.key) {
+        if self
+            .has_unresolved_approval_outbound(&job.key)
+            .unwrap_or(true)
+            || self.answered(&job.key)
+        {
             return false;
         }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
@@ -4352,7 +4372,10 @@ impl Host {
                 .map(|inner| {
                     let host = Host { inner };
                     host.sweep_stuck_outbound();
-                    host.poll_outage_replays()
+                    host.poll_outage_replays();
+                    if !lock(&host.inner.recovery_retries).is_empty() {
+                        host.inner.replays.request_sweep();
+                    }
                 })
                 .is_some()
         });
@@ -4364,6 +4387,63 @@ impl Host {
                 &[("error", json!(e.to_string()))],
             );
         }
+    }
+
+    fn book_recovery_retry(&self, sense_id: &str) {
+        let now = self.now();
+        let (attempt, due_ms) = {
+            let mut retries = lock(&self.inner.recovery_retries);
+            let attempt = retries
+                .get(sense_id)
+                .map_or(1, |(attempt, _)| attempt.saturating_add(1));
+            let wait_ms = self.recovery_wait_ms(attempt);
+            let due_ms = now.saturating_add(wait_ms);
+            retries.insert(sense_id.to_string(), (attempt, due_ms));
+            (attempt, due_ms)
+        };
+        self.emit(
+            "turn_recovery_retry_booked",
+            Level::Info,
+            &[
+                ("sense_id", json!(sense_id)),
+                ("attempt", json!(attempt)),
+                ("wait_ms", json!(due_ms.saturating_sub(now))),
+            ],
+        );
+        self.inner.replays.request_sweep();
+        self.start_replay_thread();
+    }
+
+    fn recovery_wait_ms(&self, attempt: u32) -> u64 {
+        self.inner
+            .config
+            .outage_replay
+            .wait_after(attempt)
+            .or_else(|| OutageReplayPolicy::default().wait_after(attempt))
+            .unwrap_or(0)
+    }
+
+    fn poll_recovery_retries(&self) -> usize {
+        let due = {
+            let mut retries = lock(&self.inner.recovery_retries);
+            let due: Vec<_> = retries
+                .iter()
+                .filter(|(_, (_, due_ms))| *due_ms <= self.now())
+                .map(|(sense_id, _)| sense_id.clone())
+                .collect();
+            for sense_id in &due {
+                retries.remove(sense_id);
+            }
+            due
+        };
+        let mut retried = 0;
+        for sense_id in due {
+            if let Ok(link) = self.link_for(&sense_id) {
+                self.recover_for(&link);
+                retried += 1;
+            }
+        }
+        retried
     }
 
     /// Whether the person already heard, on an earlier attempt of this turn, that it failed:
@@ -7184,38 +7264,59 @@ impl Host {
                     && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
             })
         };
-        if let Ok(turns) = turns.inspect_err(|e| {
-            self.alert("turn_recovery_failed", sense_id, &e.to_string());
-        }) {
-            for key in turns.abandoned {
-                self.gave_up(&key, "too many failed attempts");
+        match turns {
+            Ok(turns) => {
+                lock(&self.inner.recovery_retries).remove(sense_id);
+                for key in turns.abandoned {
+                    self.gave_up(&key, "too many failed attempts");
+                }
+                for (key, detail) in turns.unreadable {
+                    self.alert("turn_recovery_unreadable", &key, &detail);
+                }
+                let stale_before = self
+                    .now()
+                    .saturating_sub(self.inner.config.turn_replay_window_ms);
+                for t in turns.replay {
+                    // It waits for the others' word ([`Self::judge`]), when there is any to be had.
+                    // What a session handed over here has no other sender, so it is settled here.
+                    let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
+                    if !handed
+                        && self.inner.copies.get().is_none()
+                        && store.elsewhere()(t.machine_id.as_deref())
+                        && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
+                    {
+                        let _ =
+                            store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
+                        continue;
+                    }
+                    // However late, a handed line is sent or told about, never dropped unsaid.
+                    if !handed && self.is_stale_unanswered(&t, stale_before) {
+                        self.abandon_stale_turn(sense_id, &t.inbound_key);
+                        continue;
+                    }
+                    replays.extend(self.replay_job(sense_id, t));
+                }
             }
-            let stale_before = self
-                .now()
-                .saturating_sub(self.inner.config.turn_replay_window_ms);
-            for t in turns.replay {
-                // It waits for the others' word ([`Self::judge`]), when there is any to be had.
-                // What a session handed over here has no other sender, so it is settled here.
-                let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
-                if !handed
-                    && self.inner.copies.get().is_none()
-                    && store.elsewhere()(t.machine_id.as_deref())
-                    && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
-                {
-                    let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
-                    continue;
-                }
-                // However late, a handed line is sent or told about, never dropped unsaid.
-                if !handed && self.is_stale_unanswered(&t, stale_before) {
-                    let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
-                    self.gave_up(&t.inbound_key, STALE_TURN_REASON);
-                    continue;
-                }
-                replays.extend(self.replay_job(sense_id, t));
+            Err(error) => {
+                self.alert("turn_recovery_failed", sense_id, &error.to_string());
+                self.book_recovery_retry(sense_id);
             }
         }
         self.close_spent_approvals(None);
         (retries, replays)
+    }
+
+    fn abandon_stale_turn(&self, sense_id: &str, key: &str) {
+        if let Err(error) = self.inner.store.fail_turn(key, STALE_TURN_REASON, 0) {
+            self.alert(
+                "turn_recovery_failed",
+                sense_id,
+                &format!("could not save stale-turn disposition: {error}"),
+            );
+            self.book_recovery_retry(sense_id);
+        } else {
+            self.gave_up(key, STALE_TURN_REASON);
+        }
     }
 
     fn execute_recovery(
@@ -7345,13 +7446,25 @@ impl Host {
     /// under an occupied outbound key. A turn whose answer already landed (perhaps through a
     /// same-key retry) is completed instead.
     fn replay(&self, mut job: Job) -> bool {
-        if self.has_unresolved_approval_outbound(&job.key) {
-            self.emit(
-                "turn_replay_deferred_approval_outbound",
-                Level::Info,
-                &[("key", json!(job.key))],
-            );
-            return false;
+        match self.has_unresolved_approval_outbound(&job.key) {
+            Ok(true) => {
+                self.emit(
+                    "turn_replay_deferred_approval_outbound",
+                    Level::Info,
+                    &[("key", json!(job.key))],
+                );
+                return false;
+            }
+            Err(error) => {
+                self.alert(
+                    "turn_recovery_failed",
+                    &job.sense_id,
+                    &format!("could not check approval delivery: {error}"),
+                );
+                self.book_recovery_retry(&job.sense_id);
+                return false;
+            }
+            Ok(false) => {}
         }
         // One a side turn took goes on under the key it comes in again with.
         if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
@@ -7383,16 +7496,13 @@ impl Host {
     /// `LegacyUnknown` payload row with no journal row, an approval payload whose receipt
     /// digest does not match the stored payload, an unsettled journal row lacking a payload
     /// row, or any store read failure).
-    fn has_unresolved_approval_outbound(&self, turn_key: &str) -> bool {
+    fn has_unresolved_approval_outbound(&self, turn_key: &str) -> ouro_arc::Result<bool> {
         let store = &self.inner.store;
         for n in 1u32.. {
             let key = answer_key(turn_key, n);
-            let (journal, payload) = match store.get_side_effect_and_payload(&key) {
-                Ok(pair) => pair,
-                Err(_) => return true,
-            };
+            let (journal, payload) = store.get_side_effect_and_payload(&key)?;
             match (journal, payload) {
-                (None, None) => break,
+                (None, None) => return Ok(false),
                 (None, Some(stored)) => {
                     // Orphan payload row (e.g. legacy DB or interrupted write before the
                     // journal row existed): fail closed and defer replay unless the row is
@@ -7400,7 +7510,7 @@ impl Host {
                     let is_non_approval = matches!(stored.kind, SideEffectPayloadKind::NonApproval)
                         && !payload_carries_approval_digest(&stored.payload);
                     if !is_non_approval {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 (Some(rec), Some(stored)) => {
@@ -7411,7 +7521,7 @@ impl Host {
                         if matches!(stored.kind, SideEffectPayloadKind::Approval(_)) {
                             let stored_digest = digest_of(&stored.payload);
                             if !ct_eq_bytes(rec.digest.as_bytes(), stored_digest.as_bytes()) {
-                                return true;
+                                return Ok(true);
                             }
                         }
                         continue;
@@ -7419,18 +7529,18 @@ impl Host {
                     let is_non_approval = matches!(stored.kind, SideEffectPayloadKind::NonApproval)
                         && !payload_carries_approval_digest(&stored.payload);
                     if !is_non_approval {
-                        return true;
+                        return Ok(true);
                     }
                 }
                 (Some(rec), None) => {
                     if rec.receipt.is_some() || rec.status == SideEffectStatus::Cleared {
                         continue;
                     }
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Replays the turns whose outage wait is over, through the senses that brought them, and
@@ -7444,6 +7554,7 @@ impl Host {
     /// queued is left to its worker, and one whose answer already landed is completed rather
     /// than run again.
     pub fn poll_outage_replays(&self) -> usize {
+        self.poll_recovery_retries();
         let now = self.now();
         let due = self.inner.replays.due(now);
         if due.is_empty() {
@@ -7474,10 +7585,13 @@ impl Host {
         let turns = match turns {
             Ok(turns) => turns,
             Err(e) => {
-                let wait_ms = self.inner.config.outage_replay.wait_after(1).unwrap_or(0);
                 for (key, booking) in &claimed {
+                    let attempt = booking.retry_attempt.saturating_add(1);
+                    let wait_ms = self.recovery_wait_ms(attempt);
                     let due_ms = now.saturating_add(wait_ms);
-                    self.inner.replays.book(key, &booking.sense_id, due_ms);
+                    self.inner
+                        .replays
+                        .book_retry(key, &booking.sense_id, due_ms, attempt);
                     self.alert(
                         "outage_replay_failed",
                         key,
@@ -7491,6 +7605,7 @@ impl Host {
             self.gave_up(&key, "too many failed attempts");
         }
         let mut queued = 0;
+        let stale_before = now.saturating_sub(self.inner.config.turn_replay_window_ms);
         for t in turns.replay {
             let Some(booking) = claimed.get(&t.inbound_key) else {
                 continue;
@@ -7500,6 +7615,12 @@ impl Host {
                 self.inner
                     .replays
                     .book(&t.inbound_key, &booking.sense_id, booking.due_ms);
+                continue;
+            }
+            if !relay::is_relay(&t.payload["params"]["transport_meta"])
+                && self.is_stale_unanswered(&t, stale_before)
+            {
+                self.abandon_stale_turn(&booking.sense_id, &t.inbound_key);
                 continue;
             }
             let attempts = t.attempts;
@@ -7566,7 +7687,9 @@ impl Host {
                 .get_side_effect(&format!("rest:{}", t.inbound_key))
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
-            && !self.has_unresolved_approval_outbound(&t.inbound_key)
+            && !self
+                .has_unresolved_approval_outbound(&t.inbound_key)
+                .unwrap_or(true)
             // However late, they hear that the model refused. While that can't be read, a late
             // answer is better than a refusal nobody hears of.
             && matches!(self.inner.store.only_refusal_left(&t.inbound_key), Ok(false))

@@ -64,6 +64,8 @@ pub(crate) struct Booking {
     pub sense_id: String,
     /// When its wait is over, on the host's clock.
     pub due_ms: u64,
+    /// Consecutive store failures while claiming this replay.
+    pub retry_attempt: u32,
     /// Tells this booking from a later one for the same turn.
     seq: u64,
 }
@@ -178,11 +180,21 @@ impl Replays {
     /// Books `key` to replay through `sense_id` once `due_ms` has passed, in place of any
     /// booking it had.
     pub(crate) fn book(&self, key: &str, sense_id: &str, due_ms: u64) {
+        self.book_with_retry(key, sense_id, due_ms, 0);
+    }
+
+    /// Rebooks after a failed claim without resetting the widening store-failure backoff.
+    pub(crate) fn book_retry(&self, key: &str, sense_id: &str, due_ms: u64, retry_attempt: u32) {
+        self.book_with_retry(key, sense_id, due_ms, retry_attempt);
+    }
+
+    fn book_with_retry(&self, key: &str, sense_id: &str, due_ms: u64, retry_attempt: u32) {
         let mut state = lock(&self.shared.state);
         state.seq += 1;
         let booking = Booking {
             sense_id: sense_id.into(),
             due_ms,
+            retry_attempt,
             seq: state.seq,
         };
         let was_idle = state.booked.is_empty();

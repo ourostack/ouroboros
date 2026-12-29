@@ -119,6 +119,8 @@ pub struct TurnRecovery {
     pub replay: Vec<ReplayTurn>,
     /// Turns that hit the bound; they stay `abandoned` and visible, never silently dropped.
     pub abandoned: Vec<String>,
+    /// Turns whose inbound records were unreadable and could not be replayed.
+    pub unreadable: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1266,8 +1268,23 @@ impl ArcStore {
                     u32::try_from(from_i64(attempts, "turn_attempts", &key, "attempts")?).map_err(
                         |_| corrupt("turn_attempts", &key, "attempts out of range".into()),
                     )?;
-                let payload = serde_json::from_str(&payload)
-                    .map_err(|e| corrupt("inbound_journal", &key, e.to_string()))?;
+                let payload = match serde_json::from_str(&payload) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        let detail = format!("unreadable inbound payload: {error}");
+                        set_turn(
+                            tx,
+                            &key,
+                            TurnStatus::Abandoned,
+                            attempts,
+                            None,
+                            Some(&detail),
+                        )?;
+                        hide_given_up(tx, &key, &detail)?;
+                        out.unreadable.push((key, detail));
+                        continue;
+                    }
+                };
                 let turn = ReplayTurn {
                     inbound_key: key,
                     transport,
