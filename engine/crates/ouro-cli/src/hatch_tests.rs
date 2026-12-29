@@ -331,7 +331,7 @@ fn a_key_kept_from_before_is_put_back() {
     here.stuck.set(true);
     let error = here.hatch(&answers()).error.unwrap();
     assert!(
-        error.problem.contains("still keeps the `anthropic`"),
+        error.problem.contains("still keeps that `anthropic`"),
         "{}",
         error.problem
     );
@@ -885,7 +885,7 @@ fn the_watch_brings_every_code_and_the_end() {
     line("BBBB-2222");
     call("tune_watch", &json!({"id": id, "status": "paused"}));
     assert!(!job().0);
-    call("tune_watch", &json!({"id": id, "status": "active"}));
+    call("tune_watch", &json!({"id": id, "status": "watching"}));
     // Read only now, the first wake names a job that is over. It says to send nothing then.
     let late = call("job_status", &json!({"job_id": first}));
     assert_ne!(late["status"], "running", "{late}");
