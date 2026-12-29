@@ -3518,6 +3518,9 @@ fn a_cut_off_question_nobody_answered_is_answered_when_its_machine_is_back() {
 }
 
 /// Another message in the Teams chat of [`World::in_teams`].
+/// The key the turn of [`also_in_teams`]'s "two" is kept under.
+const TWO: &str = "teams:teams:teams:chat:two";
+
 fn also_in_teams(w: &World, id: &str) -> InboundParams {
     InboundParams {
         idempotency_key: format!("teams:chat:{id}"),
@@ -3538,7 +3541,12 @@ fn a_cut_off_question_and_a_new_one_are_answered_soon_without_any_look() {
     let two = also_in_teams(&w, "two");
     assert!(back.sense.send_inbound(&two).unwrap().accepted);
     let until = std::time::Instant::now() + Duration::from_secs(45);
-    while first.asked("question two") == 0 || sent_by(&back) == 0 {
+    // Either can come first: the new one arrives as the old one is brought in again.
+    while ["question one", "question two"]
+        .iter()
+        .any(|q| first.asked(q) == 0)
+        || sent_by(&back) == 0
+    {
         assert!(std::time::Instant::now() < until, "it still waits");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -3732,8 +3740,8 @@ fn with_a_follow_up_taken_beside() -> (World, Copy, Chatting, Arc<AtomicBool>, A
     *first.model.own_hang.lock().unwrap() = Some(Arc::clone(&side));
     w.clock.advance(46 * SECOND);
     wait_until("a side turn", || first.asked("question two") == 1);
-    let took = "back:teams:chat:two";
-    assert!(first.store.turn_attempt(took).unwrap().is_some());
+    let took = format!("back:{TWO}");
+    assert!(first.store.turn_attempt(&took).unwrap().is_some());
     (w, first, teams, hangs, side)
 }
 
@@ -3768,7 +3776,7 @@ fn a_follow_up_answered_with_a_later_message_is_not_answered_again_by_the_other_
     first.model.declines.store(true, SeqCst);
     side.store(false, SeqCst);
     assert!(first.host.wait_idle(Duration::from_secs(60)));
-    let took = first.store.turn_attempt("back:teams:chat:two").unwrap();
+    let took = first.store.turn_attempt(&format!("back:{TWO}")).unwrap();
     assert!(took.unwrap().last_error.is_some(), "its own turn failed");
     first.model.declines.store(false, SeqCst);
     w.clock.advance(SECOND);
@@ -3796,15 +3804,15 @@ fn a_follow_up_the_busy_turn_only_read_is_not_taken_for_answered_by_the_other_ma
             let turns = copy.store.recent_turns(T0, 50).unwrap();
             turns.into_iter().find(|t| t.key == key).unwrap().state
         };
-        assert_eq!(state(&first, "teams:chat:two"), "done");
-        assert_ne!(state(&first, "back:teams:chat:two"), "done");
+        assert_eq!(state(&first, TWO), "done");
+        assert_ne!(state(&first, &format!("back:{TWO}")), "done");
         first.copies.beat();
         let before = sent_by(&teams);
         let second = w.start("studio");
         let there = w.teams_on(&second);
         if returns {
             w.pass_for_chats_while_busy(3 * MINUTE, &[&first, &second]);
-            assert_ne!(state(&second, "teams:chat:two"), "done", "nobody answered");
+            assert_ne!(state(&second, TWO), "done", "nobody answered");
         } else {
             w.pass_for_chats(8 * MINUTE, &[&second]);
             assert_eq!(second.asked("question two"), 1);
