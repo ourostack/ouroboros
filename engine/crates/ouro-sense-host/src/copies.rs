@@ -234,12 +234,13 @@ impl Host {
         true
     }
 
-    /// Whether another copy answered all of `jobs`, which came in as `keys`: asked before a side
-    /// turn tells their sender how they stand.
-    pub(super) fn answered_beside(&self, jobs: &[Job], keys: &[String]) -> bool {
+    /// Whether another copy answered all of `jobs`: asked before the side turn that is on them
+    /// writes to their sender.
+    pub(super) fn answered_beside(&self, jobs: &[Job]) -> bool {
+        let keys: Vec<String> = jobs.iter().map(|job| job.key.clone()).collect();
         self.inner.copies.get().is_some_and(|copies| {
             jobs.iter().all(Self::comes_to_one_copy)
-                && Arc::clone(copies).answered(keys, jobs.iter().any(Job::is_cut_off), false)
+                && Arc::clone(copies).answered(&keys, jobs.iter().any(Job::is_cut_off), false)
         })
     }
 
@@ -268,14 +269,23 @@ impl Host {
             .is_some_and(|conv| conv.turn.key == key && conv.turn.answered_elsewhere)
     }
 
-    /// Whether the turn that `token` belongs to answers this chat, and another copy has answered
-    /// it: then what the turn is about to write there would be a second answer.
+    /// Whether the turn that `token` belongs to, a side turn included, answers this chat, and
+    /// another copy has answered it: then what the turn is about to write there would be a second answer.
     pub fn turn_answered_elsewhere(
         &self,
         token: &CancelToken,
         sense: &str,
         conversation: &str,
     ) -> bool {
+        let beside = lock(&self.inner.convs).values().find_map(|conv| {
+            let jobs = conv.unheard.beside(token)?;
+            let first = jobs.first()?;
+            let here = first.sense_id == sense && first.params.conversation_id == conversation;
+            here.then(|| jobs.to_vec())
+        });
+        if let Some(jobs) = beside {
+            return self.answered_beside(&jobs);
+        }
         let job = lock(&self.inner.convs).values().find_map(|conv| {
             let turn = &conv.turn;
             let here = turn.sense_id == sense

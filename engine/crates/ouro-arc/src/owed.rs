@@ -15,6 +15,7 @@
 //! context all read.
 
 use crate::error::Result;
+use crate::journals::RecentTurn;
 use crate::store::ArcStore;
 use crate::util::to_i64;
 use rusqlite::{OptionalExtension, params};
@@ -78,6 +79,28 @@ pub fn answers(key: &str) -> &str {
     key.strip_prefix(OWED_REPLAY_PREFIX)
         .and_then(|k| k.split_once(':'))
         .map_or(key, |(_build, inbound)| inbound)
+}
+
+/// Starts the key of a message that a side turn took and handed back, followed by the message's
+/// own.
+pub const HANDED_BACK_PREFIX: &str = "back:";
+
+/// The message `key` came in for, whether its turn answers what was owed or what a side turn
+/// handed back.
+pub fn message_of(key: &str) -> &str {
+    answers(key.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(key))
+}
+
+/// Whether one machine's `turns` say that it gave the message `key` its answer. An answer that
+/// never left it is still to give, and so is one to what its side turn handed back.
+pub fn answered_in(turns: &[RecentTurn], key: &str) -> bool {
+    let message = message_of(key);
+    let mut of_it = turns.iter().filter(|t| message_of(&t.key) == message);
+    let gave = |t: &RecentTurn| t.state == "done" && t.went_out != Some(false);
+    let back = of_it
+        .clone()
+        .find(|t| t.key.starts_with(HANDED_BACK_PREFIX));
+    back.map_or_else(|| of_it.any(gave), gave)
 }
 
 /// A chat's owed messages, oldest first.
@@ -375,6 +398,28 @@ mod tests {
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them
     /// spent on flags of other messages (ouroboros#3530).
+    /// The turn that a side turn's message joined counts as done, whatever is left of the message.
+    #[test]
+    fn a_message_handed_back_is_answered_only_once_that_is_done() {
+        let turn = |key: &str, state: &str| RecentTurn {
+            key: key.into(),
+            chat: "teams:a:chat".into(),
+            started_ms: None,
+            state: state.into(),
+            trail: 0,
+            call: 0,
+            limit_ms: 0,
+            went_out: None,
+        };
+        let joined = turn("teams:two", "done");
+        let left = [joined.clone(), turn("back:teams:two", "queued")];
+        assert!(!answered_in(&left, "teams:two"));
+        let over = [joined.clone(), turn("back:teams:two", "done")];
+        assert!(answered_in(&over, "teams:two"));
+        assert!(answered_in(&[joined], "back:teams:two"));
+        assert!(!answered_in(&over, "teams:three"));
+    }
+
     #[test]
     fn looking_for_owed_messages_costs_no_more_when_many_messages_joined_turns() {
         assert_eq!(steps(0), steps(500));

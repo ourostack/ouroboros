@@ -35,7 +35,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
     ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
-    answers, format_iso8601_utc,
+    answered_in, answers, format_iso8601_utc, message_of,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -403,7 +403,8 @@ impl State {
 
     /// Whether another copy has had any of the messages `keys`.
     fn any_has(&self, keys: &[String]) -> bool {
-        keys.iter().any(|key| self.any_says(key, |_| true))
+        let mut turns = self.peers.values().flat_map(|p| &p.note.turns);
+        turns.any(|t| (keys.iter()).any(|key| message_of(&t.key) == message_of(key)))
     }
 
     /// Why this copy may know less than the other machines' notes say.
@@ -2028,14 +2029,15 @@ impl OtherCopies for Copies {
         up.any(|p| {
             let mut running = p.note.turns.iter().filter(|t| t.state == "running");
             p.has_sense(sense)
-                && running.any(|t| keys.iter().any(|key| answers(&t.key) == answers(key)))
+                && running.any(|t| keys.iter().any(|key| message_of(&t.key) == message_of(key)))
         })
     }
 
     fn answered(self: Arc<Self>, keys: &[String], cut_off: bool, more: bool) -> bool {
-        // An answer that never left the other machine is still to give.
-        let gave = |t: &RecentTurn| t.state == "done" && t.went_out != Some(false);
-        let answered = |state: &State| keys.iter().all(|key| state.any_says(key, gave));
+        let answered = |state: &State| {
+            let mut keys = keys.iter();
+            keys.all(|key| (state.peers.values()).any(|p| answered_in(&p.note.turns, key)))
+        };
         {
             let state = lock(&self.state);
             if answered(&state) {

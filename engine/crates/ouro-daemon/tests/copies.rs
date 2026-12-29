@@ -3672,6 +3672,71 @@ fn a_machine_that_wakes_does_not_say_how_it_stands_once_the_other_one_answered()
     assert_eq!((sent_by(&teams), sent_by(&there)), (0, 1));
 }
 
+/// A side turn on the first machine took a follow-up when that machine fell asleep. Its first
+/// question already had a word from one. What the first machine wrote after it woke, and how often
+/// it was asked the follow-up. With `by_hand` the side turn answers with `send_message`.
+fn wakes_with_a_follow_up_taken_beside(other: bool, by_hand: bool) -> (Vec<String>, usize) {
+    let (w, first, teams, hangs) = copied_with(|w, first| {
+        let asker = w.root("mini").join("friends/asker.json");
+        let known = std::fs::read_to_string(&asker).unwrap();
+        std::fs::write(asker, known.replace("acquaintance", "family")).unwrap();
+        w.teams_with(first, false, sense_teams::capabilities())
+    });
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < until, "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    w.clock.advance(31 * SECOND);
+    until("a word on the first", &|| sent_by(&teams) == 1);
+    w.clock.advance(SECOND);
+    let two = also_in_teams(&w, "two");
+    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+    std::fs::remove_file(w.root("studio").join("state/ouro.db")).unwrap();
+    w.copy_database();
+    let side = Arc::new(AtomicBool::new(true));
+    *first.model.own_hang.lock().unwrap() = Some(Arc::clone(&side));
+    w.clock.advance(46 * SECOND);
+    until("a side turn", &|| first.asked("question two") == 1);
+    let took = "back:teams:chat:two";
+    assert!(first.store.turn_attempt(took).unwrap().is_some());
+    if other {
+        let second = w.start("studio");
+        let there = w.teams_on(&second);
+        w.pass_for_chats(8 * MINUTE, &[&second]);
+        assert!(sent_by(&there) > 0 && second.asked("question two") > 0);
+    }
+    if by_hand {
+        let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
+        *w.tool.lock().unwrap() = Some(("send_message", to));
+    }
+    side.store(false, SeqCst);
+    until("the call", &|| w.tool.lock().unwrap().is_none());
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(60)));
+    let wrote = teams.sent.lock().unwrap()[1..].to_vec();
+    (wrote, first.asked("question two"))
+}
+
+#[test]
+fn a_follow_up_a_side_turn_took_is_not_answered_again_after_the_other_machine_answered() {
+    for by_hand in [false, true] {
+        let (wrote, _) = wakes_with_a_follow_up_taken_beside(true, by_hand);
+        assert!(wrote.is_empty(), "by hand: {by_hand}, {wrote:?}");
+    }
+}
+
+#[test]
+fn a_follow_up_a_side_turn_took_is_answered_when_no_other_machine_did() {
+    let (wrote, asked) = wakes_with_a_follow_up_taken_beside(false, false);
+    assert!(!wrote.is_empty() && asked > 1, "{asked}, {wrote:?}");
+    let (wrote, _) = wakes_with_a_follow_up_taken_beside(false, true);
+    let by_hand = wrote.iter().filter(|said| *said == "By hand").count();
+    assert_eq!(by_hand, 1, "{wrote:?}");
+}
+
 #[test]
 fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
     let (w, first, teams, hangs) = copied_with(World::live_teams_on);

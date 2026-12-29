@@ -12,7 +12,7 @@
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
 //!
-//! What a side turn took comes in again once it ends, as a message of its own ([`BACK`]), with what
+//! What a side turn took comes in again once it ends, as a message of its own ([`HANDED_BACK_PREFIX`]), with what
 //! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
 //! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
 //! restart brings it in too.
@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
+use ouro_arc::HANDED_BACK_PREFIX;
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -62,12 +63,9 @@ pub const HANDED_BACK: [&str; 2] = [
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
-/// Starts the journal key of a message a side turn took, followed by the message's own.
-const BACK: &str = "back:";
-
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
-    format!("{BACK}{key}")
+    format!("{HANDED_BACK_PREFIX}{key}")
 }
 
 /// The session a chat's side turns run in.
@@ -118,6 +116,8 @@ pub(super) struct Unheard {
     followed: Vec<Followed>,
     /// The first message of the side turn that is following up now, and what stops it.
     following: Option<(String, CancelToken)>,
+    /// What the side turn that runs now is on, and what stops it.
+    beside: Option<(CancelToken, Vec<Job>)>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -127,7 +127,7 @@ pub(super) struct Unheard {
 impl Unheard {
     /// `job` came at `now`, and its sender is owed a word. A side turn may have `told` them one.
     pub(super) fn owe(&mut self, job: Job, told: bool, now: u64) {
-        if job.key.starts_with(BACK) {
+        if job.key.starts_with(HANDED_BACK_PREFIX) {
             self.follow(job, if told { NEWS_AFTER_MS } else { ANSWER_AFTER_MS }, now);
             return;
         }
@@ -144,6 +144,12 @@ impl Unheard {
             sides: job.side_turn.iter().cloned().collect(),
             job,
         });
+    }
+
+    /// What the side turn that `token` belongs to is on, if it runs in this chat.
+    pub(super) fn beside(&self, token: &CancelToken) -> Option<&[Job]> {
+        let (stop, jobs) = self.beside.as_ref()?;
+        stop.shares_mailbox(token).then_some(jobs)
     }
 
     /// Keeps the messages that are `still` waiting for a turn.
@@ -300,6 +306,7 @@ impl Conv {
             }
             key += &format!("@{now_ms}");
         }
+        self.unheard.beside = Some((stop.clone(), jobs.clone()));
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -507,15 +514,15 @@ impl Host {
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
         };
-        // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes() && self.reached(p, began).is_some() {
+        // This can take seconds, so what happened here meanwhile is looked at after it.
+        if self.answered_beside(&errand.jobs) {
             return "overtaken";
         }
-        let keys = errand.jobs.iter().map(|job| {
-            let key = job.key.strip_prefix(BACK).unwrap_or(&job.key);
-            key.to_string()
-        });
-        if self.answered_beside(&errand.jobs, &keys.collect::<Vec<_>>()) {
+        if errand.stop.is_cancelled() {
+            return "gave way";
+        }
+        // The busy turn had these too, and has spoken: a second answer would only repeat it.
+        if !errand.takes() && self.reached(p, began).is_some() {
             return "overtaken";
         }
         let handed = Handed {
@@ -645,6 +652,7 @@ impl Host {
             .collect();
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
+            conv.unheard.beside = None;
             // One that gave way said nothing since they wrote, so they don't wait any longer.
             for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);
