@@ -769,8 +769,16 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
         let active = c.track(json!({"action":"ask","id":id})).unwrap();
         assert_eq!(active["state"], "go");
         assert_eq!(active["covers"], json!(["basket"]));
+        assert_eq!(
+            active["next"],
+            "Check these references and what's already been tried before asking. Nothing was sent."
+        );
         if outcome == "kept" {
             c.track(json!({"action":"step","id":id,"step":"basket","note":"built"}))
+                .unwrap();
+        } else {
+            c.track(json!({"action":"decide","id":id,
+                "needs":[{"question":"Which colour?","of":"Nora","by":"Friday","if_no_answer":"wait"}]}))
                 .unwrap();
         }
         c.clock.advance(MIN);
@@ -778,6 +786,10 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
             .unwrap();
         let lookup = c.track(json!({"action":"ask","id":id})).unwrap();
         let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(
+            lookup["next"],
+            "Closed ask: these steps and questions are historical, not work to resume. Check related references for context. Nothing was sent."
+        );
         for view in [&lookup, &detail] {
             assert_eq!(view["state"], "closed");
             assert_eq!(view["covers"], json!([]));
@@ -793,6 +805,9 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
             assert!(line.contains("Build the basket."), "{line}");
             if outcome != "kept" {
                 assert!(line.contains("historical covers: basket"), "{line}");
+                assert!(line.contains("unanswered questions at closure"), "{line}");
+                assert!(!line.contains("wait for answers before starting"), "{line}");
+                assert_eq!(lookup["needs"][0]["question"], "Which colour?");
             }
         }
         assert_eq!(lookup["decision"], detail["decision"]);
@@ -807,5 +822,21 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
                 .is_err()
         );
         println!("outcome={outcome}; {}", detail["decision"]);
+        let store = c.daemon.arc_store().unwrap();
+        let mut body = detail["record"].clone();
+        body["ask"] = json!({"unreadable":true});
+        store
+            .put_record("obligations", id.as_str().unwrap(), &body)
+            .unwrap();
+        let unreadable = c.track(json!({"action":"ask","id":id})).unwrap();
+        assert_eq!(unreadable["state"], "closed");
+        assert_eq!(unreadable["covers"], json!([]));
+        assert!(
+            unreadable["decision"]
+                .as_str()
+                .unwrap()
+                .contains("unreadable historical decision")
+        );
+        assert_eq!(unreadable["next"], lookup["next"]);
     }
 }

@@ -393,9 +393,15 @@ impl MemoryTools {
         reply["needs"] = record.body["ask"]["needs"].clone();
         reply["steps"] = record.body["steps"].clone();
         reply["related"] = matches["hits"].clone();
-        reply["next"] = json!(
-            "Check these references and what's already been tried before asking. Nothing was sent."
-        );
+        reply["next"] = if reply["state"] == "closed" {
+            json!(
+                "Closed ask: these steps and questions are historical, not work to resume. Check related references for context. Nothing was sent."
+            )
+        } else {
+            json!(
+                "Check these references and what's already been tried before asking. Nothing was sent."
+            )
+        };
         Ok(self.redacted_json(&reply))
     }
 }

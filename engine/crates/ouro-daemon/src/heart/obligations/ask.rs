@@ -217,7 +217,11 @@ impl Ask {
             }
         }
         if !self.needs.is_empty() {
-            line.push_str("; wait for answers before starting");
+            line.push_str(if open {
+                "; wait for answers before starting"
+            } else {
+                "; unanswered questions at closure"
+            });
             if whole {
                 for n in &self.needs {
                     line.push_str(&format!(
@@ -245,6 +249,12 @@ pub(crate) fn view(body: &Value, whole: bool) -> Value {
     match Ask::read(body) {
         Ok(Some(ask)) => ask.view(body, whole),
         Ok(None) => json!({}),
+        Err(_) if ouro_arc::lifecycle_open(ouro_arc::KIND_OBLIGATIONS, body) == Some(false) => {
+            json!({
+                "state":"closed", "covers":[],
+                "decision":"closed ask with unreadable historical decision: no current scope; inspect the promise with arc_query"
+            })
+        }
         Err(_) => {
             json!({"decision":"unreadable decision: no go; inspect the promise with arc_query"})
         }

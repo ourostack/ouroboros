@@ -493,10 +493,12 @@ fn promise_lines(shown: &Value) -> Vec<String> {
         id => shown["friend"]["name"].as_str().or(id).map(str::to_string),
     };
     say("To", to);
+    let closed_ask = shown["state"] == "closed";
     for step in record["steps"].as_array().into_iter().flatten() {
         let step_text = step["step"].as_str().unwrap_or_default();
         match step["done"].as_str() {
             Some(done) => say("Step done", Some(format!("{step_text} ({done})"))),
+            None if closed_ask => say("Step not completed", Some(step_text.to_string())),
             None if shown["covers"]
                 .as_array()
                 .is_some_and(|steps| !steps.iter().any(|s| s == step_text)) =>
@@ -534,7 +536,10 @@ fn promise_lines(shown: &Value) -> Vec<String> {
             _ => target.replace('-', " "),
         }),
     );
-    say("Next", text(&record["nextAction"]));
+    say(
+        if closed_ask { "Historical next" } else { "Next" },
+        text(&record["nextAction"]),
+    );
     say(
         "Latest note",
         text(&record["latestNote"]).or_else(|| text(&record["note"])),
