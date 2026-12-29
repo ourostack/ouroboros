@@ -106,6 +106,7 @@ async function main() {
             if (fails) await assert.rejects(result, /fictional operation failure/)
             else assert.equal(await result, "worked")
             if (removal === "delayed") {
+              if (writer) await writer
               assert(attempts >= 2, "cleanup must notice and remove the late writer's directory")
               await assert.rejects(fs.promises.lstat(profile), { code: "ENOENT" })
               assert.deepEqual(warnings, [])
