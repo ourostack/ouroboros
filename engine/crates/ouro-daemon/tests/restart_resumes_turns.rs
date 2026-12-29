@@ -3285,11 +3285,13 @@ fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
     );
 }
 
-/// A provider that can't be reached until `up`, and rejects what says POISON. Keeps what each
-/// request it answered ended with. A wake it answers waits for `go` when `held`.
+/// A provider that can't be reached until `up`, and rejects what says POISON, or everything while
+/// `broken`. It refuses what says TOUCHY. Keeps what each request it took ended with. A wake it
+/// answers waits for `go` when `held`.
 #[derive(Default)]
 struct Outage {
     up: AtomicBool,
+    broken: AtomicBool,
     held: AtomicBool,
     go: AtomicBool,
     answered: Mutex<Vec<String>>,
@@ -3301,15 +3303,19 @@ impl ModelExecutor for Outage {
             return Err(ModelError::Unreachable("connection refused".into()));
         }
         let asked = format!("{:?}", req.messages.last().unwrap().content);
-        if asked.contains("POISON") {
+        if asked.contains("POISON") || self.broken.load(Ordering::SeqCst) {
             return Err(ModelError::InvalidRequest("unreadable".into()));
         }
         let wake = asked.contains("These messages failed");
+        let refuses = asked.contains("TOUCHY");
         self.answered.lock().unwrap().push(asked);
         let give_up = Instant::now() + PATIENCE;
         while wake && self.held.load(Ordering::SeqCst) && !self.go.load(Ordering::SeqCst) {
             assert!(Instant::now() < give_up);
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if refuses {
+            return Err(ModelError::Refused("safety".into()));
         }
         let events = [
             ModelEvent::TextDelta(REPLY.into()),
@@ -3534,4 +3540,96 @@ fn a_message_sent_under_one_key_until_it_is_given_up_is_told_once() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(world.answered().len(), 1);
+}
+
+#[test]
+fn the_same_message_sent_again_settles_the_one_that_failed_however_long_or_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let long = "Tide table. ".repeat(1_000);
+    assert!(say(&server, "desk", "long-1", &long).is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.broken.store(true, Ordering::SeqCst);
+    assert!(say(&server, "desk", "long-2", &long).is_err());
+    world.model.broken.store(false, Ordering::SeqCst);
+    say(&server, "desk", "long-3", &long).unwrap();
+    assert!(world.answered()[0].contains("It said the same as the new message."));
+    world.wait_and_tick();
+    assert_eq!(world.answered().len(), 1, "nothing is left to wake for");
+}
+
+#[test]
+fn the_wake_keeps_trying_when_it_fails_for_another_reason_than_an_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.broken.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        world.wait_and_tick();
+    }
+    assert_eq!(world.wakes()[0].status, "active");
+    world.model.broken.store(false, Ordering::SeqCst);
+    world.wait_and_tick();
+    let answered = world.answered();
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert!(answered[0].contains("`permit`: "), "{answered:?}");
+}
+
+#[test]
+fn a_list_the_model_refused_is_not_put_to_it_again_with_what_failed_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(say(&server, "desk", "TOUCHY-1", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let lists = || {
+        let mut asked = world.answered();
+        asked.retain(|a| a.contains("These messages failed"));
+        asked
+    };
+    let asked = lists().len();
+    assert!(asked > 0 && world.wakes()[0].status == "completed");
+    world.model.up.store(false, Ordering::SeqCst);
+    assert!(say(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let answered = lists();
+    assert_eq!(answered.len(), asked + 1, "{answered:?}");
+    assert!(answered[asked].contains("`guests-1`: "), "{answered:?}");
+    assert!(!answered[asked].contains("TOUCHY"), "{answered:?}");
+}
+
+#[test]
+fn more_failed_messages_than_one_list_takes_are_told_over_several_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    for n in 0..60 {
+        let key = format!("alert-{n:02}");
+        let payload = serde_json::to_value(TurnRequest::new("desk", "note it")).unwrap();
+        let event = InboundEvent {
+            transport: "test",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        world.store.record_inbound(&event, 1).unwrap();
+        world.store.begin_turn(&key, 9, 1).unwrap();
+        world.store.fail_turn(&key, "no route", 3).unwrap();
+    }
+    assert!(say(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    world.wait_and_tick();
+    let answered = world.answered();
+    let listed: Vec<usize> = answered
+        .iter()
+        .map(|a| a.matches("no route").count())
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(listed.iter().sum::<usize>(), 60, "{listed:?}");
+    assert_eq!(world.wakes()[0].status, "completed");
 }
