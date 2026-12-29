@@ -40,6 +40,9 @@ ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
 tiny_http = "0.12"
 
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-spawn = "0.1.0"
 
