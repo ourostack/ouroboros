@@ -47,21 +47,28 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings
-      - name: Released calls source must reproduce the regression
+      - name: Check out the reported release separately
+        uses: actions/checkout@v6
+        with:
+          ref: 06568b6bf3a73f64dd1e23823df8f5fbbef1b791
+          path: calls-released-proof
+      - name: Reported release must reproduce the regression
         env:
           RUSTFLAGS: "-C debuginfo=0"
         run: |
-          git fetch --no-tags --depth=1 origin 06568b6bf3a73f64dd1e23823df8f5fbbef1b791 776c3a268b938ebca9e788d53b9a7600e084abee
-          git show 06568b6bf3a73f64dd1e23823df8f5fbbef1b791:engine/crates/ouro-daemon/src/heart/copies/calls.rs > crates/ouro-daemon/src/heart/copies/calls.rs
-          printf '\n#[cfg(test)]\nmod contention;\n' >> crates/ouro-daemon/src/heart/copies/calls.rs
-          git show 776c3a268b938ebca9e788d53b9a7600e084abee:engine/crates/ouro-daemon/src/heart/copies/calls/contention.rs > crates/ouro-daemon/src/heart/copies/calls/contention.rs
+          git fetch --no-tags --depth=1 origin 776c3a268b938ebca9e788d53b9a7600e084abee
+          released="$GITHUB_WORKSPACE/calls-released-proof/engine"
+          mkdir -p "$released/crates/ouro-daemon/src/heart/copies/calls"
+          printf '\n#[cfg(test)]\nmod contention;\n' >> "$released/crates/ouro-daemon/src/heart/copies/calls.rs"
+          git show 776c3a268b938ebca9e788d53b9a7600e084abee:engine/crates/ouro-daemon/src/heart/copies/calls/contention.rs > "$released/crates/ouro-daemon/src/heart/copies/calls/contention.rs"
+          cd "$released"
           set +e
-          cargo test -p ouro-daemon --lib --locked heart::copies::calls::contention -- --nocapture 2>&1 | tee released-calls-proof.txt
+          cargo test -p ouro-daemon --lib --locked --target-dir "$GITHUB_WORKSPACE/engine/target" heart::copies::calls::contention -- --nocapture 2>&1 | tee "$GITHUB_WORKSPACE/engine/released-calls-proof.txt"
           result=${PIPESTATUS[0]}
           set -e
           test "$result" -eq 101
-          grep 'CALLS_TIMING' released-calls-proof.txt
-          grep "callers queued behind another caller's network read" released-calls-proof.txt
+          grep 'CALLS_TIMING' "$GITHUB_WORKSPACE/engine/released-calls-proof.txt"
+          grep "callers queued behind another caller's network read" "$GITHUB_WORKSPACE/engine/released-calls-proof.txt"
       - name: Save timings
         if: always()
         run: |
