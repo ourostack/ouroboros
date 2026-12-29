@@ -6,7 +6,7 @@
 use crate::sampling::LaneSampler;
 use ouro_arc::{Candidates, MemoryHit, MemorySearchOptions, day_from_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Effort, Message, ModelExecutor, ModelRequest, ModelResponse};
+use ouro_core::{Alive, CancelToken, Effort, Message, ModelExecutor, ModelRequest, ModelResponse};
 use ouro_mind::bundle::LaneName;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -247,7 +247,7 @@ impl MemoryReader {
         limit: Duration,
         cancel: &CancelToken,
     ) -> Result<ModelResponse, String> {
-        let _within = cancel.within(limit);
+        let _within = cancel.within(limit, Alive::ModelOpen);
         let asking = cancel.child();
         let (send, answer) = mpsc::channel();
         let (asker, token) = (Arc::clone(&self.model), asking.clone());
