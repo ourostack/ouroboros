@@ -558,7 +558,8 @@ impl MemoryTools {
         }
     }
 
-    /// Marks one step of what a person asked as done; the last one closes it as kept.
+    /// Marks one step of what a person asked as done; the last one closes it as kept. An earlier
+    /// one they've been told about since stays open the first time, to be compared with that.
     fn finish_step(&self, input: &Value) -> Result<String, String> {
         let done = required_str(input, "note", "what was done, in a sentence")?;
         let (kind, record) = self.find_promise(input)?;
@@ -569,14 +570,31 @@ impl MemoryTools {
                 "`{id}` is not an open promise in a person's `words`, so it has no steps"
             ));
         }
-        let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
+        let steps = body["steps"].as_array().map_or(&[][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
         let number = step_number(input, &id, steps)?;
-        let step = &mut steps[number - 1];
-        let wanted = step["step"].clone();
-        step["done"] = json!(bounded_text(done));
-        let open = steps.iter().filter(|s| left(s)).count();
+        let step = &steps[number - 1];
+        let (wanted, compared) = (step["step"].clone(), !step["comparedAt"].is_null());
         let now = format_iso8601_utc(self.clock.now_ms());
+        let last = steps.iter().filter(|s| left(s)).count() == 1;
+        if !last
+            && !compared
+            && let Some(told) = self.told_about(&body, &wanted)?
+        {
+            body["steps"][number - 1]["comparedAt"] = json!(now);
+            body["updatedAt"] = json!(now);
+            self.store
+                .cas_update(kind, &id, record.generation, &body)
+                .map_err(|e| e.to_string())?;
+            self.after_write();
+            return Ok(self.redacted_json(&json!({
+                "still_open": wanted, "step_number": number, "id": id,
+                "you_told_them": told.said, "next": told.next,
+            })));
+        }
+        let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
+        steps[number - 1]["done"] = json!(bounded_text(done));
+        let open = steps.iter().filter(|s| left(s)).count();
         body["updatedAt"] = json!(now);
         if open == 0
             && let Some(obj) = body.as_object_mut()
@@ -586,7 +604,7 @@ impl MemoryTools {
         let told = if open == 0 {
             self.told(&mut body, input)?
         } else {
-            self.told_about(&body, &wanted)?
+            Value::Null
         };
         self.store
             .cas_update(kind, &id, record.generation, &body)
@@ -901,9 +919,9 @@ impl MemoryTools {
 
     /// What the person has been told about `step` since they asked: a step's own words can be met
     /// with less than a later message said they'd get.
-    fn told_about(&self, body: &Value, step: &Value) -> Result<Value, String> {
+    fn told_about(&self, body: &Value, step: &Value) -> Result<Option<ToldAbout>, String> {
         let Some(person) = self.asker(body) else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
@@ -927,22 +945,30 @@ impl MemoryTools {
         hits.sort_by_key(|(shared, m)| std::cmp::Reverse((*shared, m.at_ms)));
         hits.truncate(MAX_TOLD);
         if hits.is_empty() {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         hits.sort_by_key(|(_, m)| m.at_ms);
         let said: Vec<Value> = (hits.iter())
             .map(|(_, m)| json!({"at": format_iso8601_utc(m.at_ms), "text": bounded_text(&m.text)}))
             .collect();
-        Ok(json!({
-            "you_told_them": said,
-            "next": format!(
-                "compare these with your `note`. If {} was told to expect anything it doesn't \
-                 deliver, tell them what they have now and what is still coming or isn't, and \
-                 `open` a promise for what is still coming",
-                person.name
+        let name = &person.name;
+        Ok(Some(ToldAbout {
+            said,
+            next: format!(
+                "not ticked yet: compare what you told {name} with your `note`. If it gives them \
+                 all of that, call `step` again the same way. If it gives them less or something \
+                 else, first tell {name} in their own chat what they have now, and what is still \
+                 coming or isn't; telling whoever asked you for this doesn't reach {name}. Then \
+                 leave the step open while more is coming, or call `step` again if this is all"
             ),
         }))
     }
+}
+
+/// What a person was told about a step, and what to do with it.
+struct ToldAbout {
+    said: Vec<Value>,
+    next: String,
 }
 
 /// The words of `text` long enough to say what it is about.

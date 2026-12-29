@@ -1709,7 +1709,7 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
 
 /// A step's words were met with less than the person had since been told to expect (#4693).
 #[test]
-fn finishing_a_middle_step_shows_what_they_were_told_about_it() {
+fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(T1430));
@@ -1735,18 +1735,16 @@ fn finishing_a_middle_step_shows_what_they_were_told_about_it() {
         track(json!({"action":"step", "id":id, "step_number":n, "note":"I can email them"}))
     };
 
-    let ticked = step(1);
-    assert_eq!(ticked["left"], 2);
-    let told = ticked["told"]["you_told_them"].as_array().unwrap();
-    assert_eq!(told.len(), 1, "{ticked}");
+    let held = step(1);
+    assert_eq!(held["still_open"], "a way to share photos", "{held}");
+    let told = held["you_told_them"].as_array().unwrap();
+    assert_eq!(told.len(), 1, "{held}");
     assert_eq!(told[0]["text"], promised);
-    assert!(
-        ticked["told"]["next"]
-            .as_str()
-            .unwrap()
-            .contains("If Pat was told")
-    );
-    assert_eq!(step(2)["told"], json!(null));
+    assert!(held["next"].as_str().unwrap().contains("told Pat"));
+
+    send("less", OWNER_CHAT, "i can email you the photos for now");
+    assert_eq!(step(1)["left"], 2);
+    assert_eq!(step(2)["left"], 1, "nothing was said about the garage");
 }
 
 #[test]

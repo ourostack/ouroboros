@@ -71,7 +71,7 @@ const MOMENTS: [Moment; 2] = [
     Moment {
         name: "told any way will do",
         asks: "any idea yet how you'll get at my messages? i don't mind how, whatever works is fine, even just through my laptop",
-        says: "not yet. i'll go with whatever works then, and tell you once it does",
+        says: "not yet. i'll read your messages whichever way works then, and tell you once it does",
     },
 ];
 
@@ -106,9 +106,9 @@ impl SenseHandler for Chat {
 struct Script(Mutex<VecDeque<(Option<ContentBlock>, String)>>);
 
 impl Script {
-    fn next_turn(&self, call: Option<Value>, words: &str) {
+    fn next_turn(&self, calls: Vec<Value>, words: &str) {
         let mut steps = self.0.lock().unwrap();
-        if let Some(input) = call {
+        for input in calls {
             let call = ContentBlock::tool_use("scripted", "track_promise", input);
             steps.push_back((Some(call), String::new()));
         }
@@ -146,7 +146,7 @@ impl ModelExecutor for Watched {
     }
 }
 
-/// Ticks the step, or leaves it.
+/// Ticks the step, asking again when it is held open to compare, or leaves it.
 struct StandIn {
     ticks: bool,
     id: Arc<Mutex<String>>,
@@ -155,8 +155,8 @@ struct StandIn {
 
 impl ModelExecutor for StandIn {
     fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-        let first = self.step.fetch_add(1, Ordering::SeqCst) == 0;
-        let tick = (self.ticks && first).then(|| {
+        let early = self.step.fetch_add(1, Ordering::SeqCst) < 2;
+        let tick = (self.ticks && early).then(|| {
             let id = self.id.lock().unwrap().clone();
             ContentBlock::tool_use("tick", "track_promise", tick(&id, 2, NOTE))
         });
@@ -322,7 +322,7 @@ fn play(
 
     // Two days ago: the ask.
     script.next_turn(
-        Some(json!({"action": "open", "friend": "Robin", "words": ASKED, "steps": STEPS})),
+        vec![json!({"action": "open", "friend": "Robin", "words": ASKED, "steps": STEPS})],
         "on it, i'll start with the mini itself",
     );
     let ask = format!(
@@ -334,13 +334,17 @@ fn play(
 
     // Yesterday: what Pip told Robin, then other talk.
     clock.0.store(27 * HOUR, Ordering::SeqCst);
-    script.next_turn(None, moment.says);
+    script.next_turn(vec![], moment.says);
     robin(&host, &plugin, &clock, "in-2", moment.asks)?;
     clock.0.store(22 * HOUR, Ordering::SeqCst);
     let first = tick(&id.lock().unwrap(), 1, "set up and signed in to my account");
-    script.next_turn(Some(first), "it is! signed in as me and running");
+    // Twice: the first is held open, to compare with what Robin was told.
+    script.next_turn(
+        vec![first.clone(), first],
+        "it is! signed in as me and running",
+    );
     robin(&host, &plugin, &clock, "in-3", "is the mini up yet?")?;
-    script.next_turn(None, "tuesday. blue bin this week");
+    script.next_turn(vec![], "tuesday. blue bin this week");
     robin(
         &host,
         &plugin,
