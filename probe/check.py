@@ -103,7 +103,7 @@ try:
     check('3829 the expired watch leaves the usual list', S not in new.tasks())
     check('3829 one that has not expired stays listed', K in new.tasks())
     r = new.tool('declare_machine_lost', {"machine": "machine_old"}, chat='stranger', trust='friend')
-    check('3606 only Family can declare a machine lost', 'ended_watches' not in str(r) and K in new.tasks(), r)
+    check('3606 only Family can declare a machine lost', 'unknown tool' not in str(r) and 'ended_watches' not in str(r) and K in new.tasks(), r); print('a friend is told:', str(r)[:300])
     r = new.tool('declare_machine_lost', {"machine": "machine_old"}); print('declare:', json.dumps(r)[:2500])
     ended = r.get('ended_watches', {}) if isinstance(r, dict) else {}
     check('3606 the declaration says what the watch was for', 'Look at kept' in str(ended.get(K)), r)
