@@ -54,13 +54,14 @@ pub(crate) fn folder(install_dir: &Path) -> PathBuf {
     install_dir.join(".ouro-v2-previous")
 }
 
+#[cfg(test)]
 fn main_binary() -> String {
     format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX)
 }
 
 /// The kept build, when there is one.
 pub(crate) fn kept(install_dir: &Path) -> Option<Record> {
-    Record::read(&folder(install_dir).join(main_binary()))
+    Record::read(&folder(install_dir).join(updater::current_main_binary().ok()?))
 }
 
 /// A build's release tag, or else its commit.
@@ -80,10 +81,10 @@ pub(crate) fn hold(install_dir: &Path, now_ms: u64) -> Option<Hold> {
     (now_ms < hold.until_ms).then_some(hold)
 }
 
-fn waits_for_a_hold(install_dir: &Path) -> bool {
+fn waits_for_a_hold(install_dir: &Path, main: &str) -> bool {
     // Without the black box the compiler may leave the marker out of the binary.
     let marker = std::hint::black_box(WAITS);
-    std::fs::read(install_dir.join(main_binary()))
+    std::fs::read(install_dir.join(main))
         .is_ok_and(|bytes| bytes.windows(marker.len()).any(|at| at == marker))
 }
 
@@ -95,6 +96,22 @@ pub(crate) fn hold_if_older(
     to: Option<&str>,
     now_ms: u64,
 ) -> Result<Option<Hold>, String> {
+    hold_if_older_named(
+        install_dir,
+        from,
+        to,
+        now_ms,
+        &updater::current_main_binary()?,
+    )
+}
+
+pub(crate) fn hold_if_older_named(
+    install_dir: &Path,
+    from: Option<&str>,
+    to: Option<&str>,
+    now_ms: u64,
+    main: &str,
+) -> Result<Option<Hold>, String> {
     let (Some(from), Some(to)) = (from, to) else {
         return Ok(None);
     };
@@ -102,11 +119,17 @@ pub(crate) fn hold_if_older(
     if !updater::is_newer(to, from) || !folder(install_dir).is_dir() {
         return Ok(None);
     }
-    write_hold(install_dir, from, to, now_ms).map(Some)
+    write_hold(install_dir, from, to, now_ms, main).map(Some)
 }
 
-fn write_hold(install_dir: &Path, from: &str, to: &str, now_ms: u64) -> Result<Hold, String> {
-    if !waits_for_a_hold(install_dir) {
+fn write_hold(
+    install_dir: &Path,
+    from: &str,
+    to: &str,
+    now_ms: u64,
+    main: &str,
+) -> Result<Hold, String> {
+    if !waits_for_a_hold(install_dir, main) {
         return Err(format!("{to} is from before updates could wait"));
     }
     let hold = Hold {
@@ -122,13 +145,21 @@ fn write_hold(install_dir: &Path, from: &str, to: &str, now_ms: u64) -> Result<H
 /// Puts the kept build back. The build it replaces is kept in its place when `swap`, so the same
 /// step undoes this one.
 pub(crate) fn put_back(install_dir: &Path, swap: bool) -> Result<(), String> {
+    put_back_named(install_dir, swap, &updater::current_main_binary()?)
+}
+
+pub(crate) fn put_back_named(install_dir: &Path, swap: bool, main: &str) -> Result<(), String> {
     let staging = tempfile::Builder::new()
         .prefix(".ouro-v2-put-back-")
         .tempdir_in(install_dir)
         .map_err(|e| format!("{}: {e}", install_dir.display()))?;
     let mut staged = Vec::new();
     for binary in ouro_core::build::release_binaries() {
-        let name = format!("{binary}{}", std::env::consts::EXE_SUFFIX);
+        let name = if binary == "ouro-v2" {
+            main.to_owned()
+        } else {
+            format!("{binary}{}", std::env::consts::EXE_SUFFIX)
+        };
         let kept = folder(install_dir).join(&name);
         if kept.is_file() {
             let to = staging.path().join(&name);
@@ -136,7 +167,7 @@ pub(crate) fn put_back(install_dir: &Path, swap: bool) -> Result<(), String> {
             staged.push((name, to));
         }
     }
-    if !staged.iter().any(|(name, _)| *name == main_binary()) {
+    if !staged.iter().any(|(name, _)| name == main) {
         return Err(format!(
             "no earlier build is kept in {}",
             install_dir.display()
@@ -148,7 +179,9 @@ pub(crate) fn put_back(install_dir: &Path, swap: bool) -> Result<(), String> {
 /// What `--version --json` says of the hold and of the build `rollback` would return to.
 pub(crate) fn info(install_dir: &Path, now_ms: u64) -> (Value, Value) {
     let hold = hold(install_dir, now_ms);
-    let installed = Record::read(&install_dir.join(main_binary()));
+    let installed = updater::current_main_binary()
+        .ok()
+        .and_then(|main| Record::read(&install_dir.join(main)));
     // After the hourly job put a failed release back, the kept build is the installed one.
     let earlier =
         kept(install_dir).filter(|build| !installed.as_ref().is_some_and(|i| same_build(i, build)));
@@ -179,8 +212,8 @@ fn refused(code: &str, why: String) -> (OutcomeBuilder, String) {
 }
 
 /// How to undo a step back. The build that is installed now may be from before `rollback`.
-fn undo(dir: &Path, replaced: Option<&Record>) -> String {
-    if waits_for_a_hold(dir) {
+fn undo(dir: &Path, replaced: Option<&Record>, main: &str) -> String {
+    if waits_for_a_hold(dir, main) {
         return format!("`{TOOL_NAME} rollback` again undoes it");
     }
     match replaced.and_then(|build| build.tag.as_deref()) {
@@ -192,7 +225,7 @@ fn undo(dir: &Path, replaced: Option<&Record>) -> String {
 /// Whether going back from the build in `dir` reaches an older release, or why not. After one
 /// `rollback` the kept build is the newer one, and one with no release can't be compared.
 pub(crate) fn kept_is_older(dir: &Path) -> Result<(), String> {
-    let installed = Record::read(&dir.join(main_binary()));
+    let installed = Record::read(&dir.join(updater::current_main_binary()?));
     let (Some(installed), Some(earlier)) = (installed, kept(dir)) else {
         return Err(format!("no earlier build is kept in {}", dir.display()));
     };
@@ -208,7 +241,11 @@ pub(crate) fn kept_is_older(dir: &Path) -> Result<(), String> {
 
 /// `but` is an agent the caller restarts itself.
 pub(crate) fn go_back(dir: &Path, now_ms: u64, but: Option<&Path>) -> (OutcomeBuilder, String) {
-    let installed = Record::read(&dir.join(main_binary()));
+    let main = match updater::current_main_binary() {
+        Ok(main) => main,
+        Err(why) => return refused("rollback_failed", why),
+    };
+    let installed = Record::read(&dir.join(&main));
     let Some(earlier) = kept(dir) else {
         let why = format!("no earlier build is kept in {}", dir.display());
         return refused("no_previous_build", why);
@@ -229,14 +266,14 @@ pub(crate) fn go_back(dir: &Path, now_ms: u64, but: Option<&Path>) -> (OutcomeBu
         from.as_deref().unwrap_or("an unknown build"),
         name(&earlier),
         dir.display(),
-        undo(dir, installed.as_ref())
+        undo(dir, installed.as_ref(), &main)
     );
     let was = installed.as_ref().and_then(|i| i.tag.as_deref());
     let held = match (was, earlier.tag.as_deref()) {
         // A build with no release can't be compared, and the job leaves it alone; it wouldn't leave
         // the release that is back now alone.
         (None, Some(to)) => {
-            write_hold(dir, from.as_deref().unwrap_or("a build"), to, now_ms).map(Some)
+            write_hold(dir, from.as_deref().unwrap_or("a build"), to, now_ms, &main).map(Some)
         }
         (was, to) => hold_if_older(dir, was, to, now_ms),
     };
@@ -247,7 +284,7 @@ pub(crate) fn go_back(dir: &Path, now_ms: u64, but: Option<&Path>) -> (OutcomeBu
         id: name(&earlier),
         name: None,
     });
-    let now = Record::read(&dir.join(main_binary()));
+    let now = Record::read(&dir.join(main));
     out.postcondition = Postcondition {
         checked: true,
         holds: Some(now.is_some_and(|n| same_build(&n, &earlier))),

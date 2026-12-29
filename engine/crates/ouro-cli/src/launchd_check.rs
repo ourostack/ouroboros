@@ -11,7 +11,9 @@
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, runs_this_agent};
+#[cfg(test)]
+use ouro_daemon::heart::launchd::runs_this_agent;
+use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -186,7 +188,7 @@ pub(crate) fn findings(
         let Some(loaded) = job
             .loaded
             .as_ref()
-            .filter(|args| runs_this_agent(args, bundle))
+            .filter(|args| launchd::plist_runs_agent(&job.label, args, bundle))
         else {
             continue;
         };
@@ -274,12 +276,21 @@ pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
 }
 
 fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::Runner<'_>) {
+    check_jobs_in(agent, bundle, report, runner, &launchd::agents_dir());
+}
+
+fn check_jobs_in(
+    agent: &str,
+    bundle: &Path,
+    report: &mut Value,
+    runner: launchd::Runner<'_>,
+    agents_dir: &Path,
+) {
     let run = |program: &str, args: &[&str]| runner(program, args).ok();
     let Some(uid) = run("id", &["-u"]) else {
         return;
     };
     let uid = uid.trim();
-    let agents_dir = launchd::agents_dir();
     let jobs: Vec<Job> = [label_for(agent), V1_LABEL.to_string()]
         .into_iter()
         .map(|label| {
@@ -297,7 +308,7 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
     let ran = jobs.iter().any(|j| {
         j.loaded
             .as_ref()
-            .is_some_and(|a| runs_this_agent(a, bundle))
+            .is_some_and(|a| launchd::plist_runs_agent(&j.label, a, bundle))
     });
     if !ran
         && jobs.iter().any(|job| {
@@ -323,12 +334,12 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
     merge(
         report,
         ran,
-        &findings(agent, bundle, &jobs, uid, &agents_dir),
+        &findings(agent, bundle, &jobs, uid, agents_dir),
     );
     let print = |label: &str| run("launchctl", &["print", &format!("gui/{uid}/{label}")]);
     let daemon = jobs.iter().filter(|j| {
         let loaded = j.loaded.as_ref();
-        loaded.is_some_and(|args| runs_this_agent(args, bundle))
+        loaded.is_some_and(|args| launchd::plist_runs_agent(&j.label, args, bundle))
     });
     let mut running: Vec<_> = daemon
         .map(|j| {
@@ -339,7 +350,7 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
             )
         })
         .collect();
-    let senses = launchd::senses(runner, &agents_dir, bundle);
+    let senses = launchd::senses(runner, agents_dir, bundle);
     running.extend(
         senses
             .into_iter()
@@ -433,6 +444,43 @@ mod tests {
             printed_arguments("gui/501/x = {\n\tprogram = /x\n}\n"),
             None
         );
+    }
+
+    #[test]
+    fn doctor_checks_either_native_name_and_ignores_other_programs_and_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        for (program, root, verb, checked) in [
+            ("/x/ouro", BUNDLE, "up", true),
+            ("/x/ouro-v2", BUNDLE, "up", true),
+            ("/x/ouro", "/b/other.ouro", "up", false),
+            ("/x/ouro-v2-helper", BUNDLE, "up", false),
+            ("/bin/node", BUNDLE, "up", false),
+            ("/bin/sh", BUNDLE, "up", false),
+            ("/x/ouro", BUNDLE, "status", false),
+        ] {
+            let args = [program, verb, "--foreground", "--bundle", root];
+            let run = |program: &str, asked: &[&str]| match (program, asked) {
+                ("id", ["-u"]) => Ok("501".into()),
+                ("launchctl", ["print", "gui/501/bot.ouro.v2.slugger"]) => Ok(format!(
+                    "arguments = {{\n{}\n}}\nspawn type = interactive\n",
+                    args.join("\n")
+                )),
+                ("plutil", [.., path]) if path.ends_with("bot.ouro.v2.slugger.plist") => {
+                    Ok(json!({"ProgramArguments": args}).to_string())
+                }
+                _ => Err("no synthetic job".into()),
+            };
+            let mut report = json!({"ok": true, "diagnostics": []});
+            check_jobs_in("slugger", Path::new(BUNDLE), &mut report, &run, dir.path());
+            assert_eq!(
+                report["checks"]
+                    .as_array()
+                    .is_some_and(|checks| checks.iter().any(|c| c["check"] == "launchd_job")),
+                checked,
+                "{args:?}: {report}"
+            );
+            assert_eq!(report["ok"], true, "{report}");
+        }
     }
 
     #[test]
