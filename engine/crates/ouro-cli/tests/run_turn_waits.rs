@@ -183,6 +183,37 @@ fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
 }
 
 #[test]
+fn up_that_loses_a_start_race_finds_the_winner_and_leaves_no_failure() {
+    use ouro_daemon::control_api::{DaemonPhase, Startup};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let mut owner = Startup::begin(&root).unwrap();
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let server = ControlServer::start(
+        daemon,
+        Arc::new(ouro_daemon::SyntheticModel),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    owner.set_phase(DaemonPhase::Running).unwrap();
+    // Its record shows up only once the loser has looked for it, and seen that a daemon runs.
+    let desc = read_descriptor(&root).unwrap();
+    ouro_daemon::remove_descriptor(&root, desc.pid);
+    let up = cli(&root, "up")
+        .args(["--synthetic", "--foreground", "--addr", "invalid"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    ouro_daemon::write_descriptor(&root, &desc).unwrap();
+    let result = reply(&up.wait_with_output().unwrap());
+    assert_eq!(result["data"]["already_running"], true, "{result}");
+    assert_eq!(result["data"]["addr"], server.local_addr().to_string());
+    assert!(!root.join("state/daemon.start-failed.json").exists());
+}
+
+#[test]
 fn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

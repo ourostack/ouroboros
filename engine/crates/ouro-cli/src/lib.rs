@@ -2615,6 +2615,16 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         }
     };
     let mut starting = None;
+    let give_up = Instant::now() + SOON;
+    // A daemon that won the race runs before we see its record, or while we take the lock.
+    let won = || {
+        let runs = matches!(Startup::active(&root), Some((_, DaemonPhase::Running)));
+        let look_again = runs && Instant::now() < give_up;
+        if look_again {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        look_again
+    };
     let running = loop {
         let running = if previous_daemon_exited(&root) {
             None
@@ -2632,6 +2642,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         if running.is_some() || !has(p, "foreground") || starting.is_some() {
             break running;
         }
+        if won() {
+            continue;
+        }
         if let Some(why) = owning_daemon(&root) {
             return *unavailable(p, &root, why);
         }
@@ -2639,6 +2652,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         // again with the startup lock held before touching the bundle or the sense socket.
         starting = Some(match Startup::begin(&root) {
             Ok(starting) => starting,
+            Err(_) if won() => continue,
             Err(e) => {
                 return refused(Box::new(failure(
                     "up",

@@ -37,6 +37,7 @@ impl Drop for Daemon {
 
 mod final_sync {
     use super::*;
+    use ouro_daemon::control_api::Startup;
     use serde_json::Value;
     use std::fs;
     use std::io::{BufRead, BufReader};
@@ -94,10 +95,14 @@ mod final_sync {
         let root = bundle(dir.path());
         let mut old = launch(&root);
         let pid = old.0.id();
+        assert!(Startup::held(&root), "a running daemon keeps the bundle");
         old.0.kill().unwrap();
         let status = old.0.wait().unwrap();
         assert!(!status.success());
         assert_eq!(read_descriptor(&root).unwrap().pid, pid);
+        wait_for("the bundle to be free", || {
+            (!Startup::held(&root)).then_some(())
+        });
         let mut next = launch(&root);
         eprintln!(
             "CRASH: reaped pid {pid}, descriptor still there, healthy replacement pid {}",

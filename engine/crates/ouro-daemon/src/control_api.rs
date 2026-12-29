@@ -932,12 +932,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
     if state.stop.load(Ordering::SeqCst) && check_bearer(state, &req) {
         let _ = write_http(
             &mut stream,
-            &HttpResp::err(
-                503,
-                "Service Unavailable",
-                "daemon_stopping",
-                "the daemon is stopping; wait for it to finish before trying again",
-            ),
+            &HttpResp::err(503, "Service Unavailable", "daemon_stopping", STOPPING),
         );
         return;
     }
@@ -2977,6 +2972,15 @@ fn expect_200(
     } else {
         Err(status_error(status, &val))
     }
+}
+
+/// What a daemon that is stopping says to everything it is asked.
+const STOPPING: &str = "the daemon is stopping; wait for it to finish before trying again";
+
+/// Whether `error`, from a [`ControlClient`] call, is a stopping daemon's refusal. It did nothing
+/// with the request, so asking again is safe.
+pub fn refused_while_stopping(error: &str) -> bool {
+    error.starts_with("HTTP 503: ") && error.ends_with(STOPPING)
 }
 
 fn status_error(status: u16, val: &Value) -> String {
