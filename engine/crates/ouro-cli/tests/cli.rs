@@ -1957,6 +1957,124 @@ fn up_says_why_a_daemon_ended_while_starting() {
     assert_eq!(std::fs::read_to_string(&taken).unwrap(), "kept");
 }
 
+/// `up` in the background, as a person runs it, and the problem and fix it gives.
+fn failed_up(root: &Path, extra: &[&str]) -> (String, String) {
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--synthetic", "--json", "--bundle"])
+        .arg(root)
+        .args(extra)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!up.status.success());
+    let v: Value = serde_json::from_slice(&up.stdout).unwrap();
+    println!("{}\n  Fix: {}", v["error"]["problem"], v["error"]["fix"]);
+    let said = |key: &str| v["error"][key].as_str().unwrap().to_string();
+    (said("problem"), said("fix"))
+}
+
+#[test]
+fn up_suggests_another_address_only_when_the_address_is_the_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    for addr in [addr.as_str(), "0.0.0.0:0"] {
+        let (problem, fix) = failed_up(&root, &["--addr", addr]);
+        assert!(problem.contains(addr), "{problem}");
+        assert_eq!(fix, "pass a valid loopback `--addr 127.0.0.1:<port>`");
+    }
+}
+
+#[test]
+fn up_says_how_to_keep_and_replace_a_database_it_cannot_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let db = ouro_arc::bundle_db_path(&root);
+    drop(ouro_arc::ArcStore::open_bundle(&root).unwrap());
+    let good = std::fs::read(&db).unwrap();
+    let kept = dir.path().join("kept");
+    std::fs::create_dir(&kept).unwrap();
+
+    // A folder is there, holding something, and there's no backup.
+    std::fs::rename(&db, kept.join("first.db")).unwrap();
+    std::fs::create_dir(&db).unwrap();
+    std::fs::write(db.join("inside"), "kept").unwrap();
+    let (problem, fix) = failed_up(&root, &[]);
+    assert!(
+        problem.contains("unable to open database file"),
+        "{problem}"
+    );
+    for said in [
+        db.to_str().unwrap(),
+        "is a folder",
+        "Don't delete it",
+        "There's no backup",
+        "empty database",
+    ] {
+        assert!(fix.contains(said), "{said}: {fix}");
+    }
+    assert!(!fix.contains("--addr"), "{fix}");
+    assert_eq!(std::fs::read(db.join("inside")).unwrap(), b"kept");
+    std::fs::rename(&db, kept.join("folder")).unwrap();
+
+    // The file there isn't a database, and there are backups.
+    std::fs::write(&db, &good).unwrap();
+    let made = json_of(&call(&["backup", "--bundle", b, "--json"]));
+    let backup = PathBuf::from(made["data"]["path"].as_str().unwrap());
+    let older = backup.with_file_name("ouro-20200101T000000.000Z.db");
+    std::fs::write(&older, &good).unwrap();
+    for sidecar in ["ouro.db-wal", "ouro.db-shm"] {
+        let _ = std::fs::remove_file(db.with_file_name(sidecar));
+    }
+    std::fs::write(&db, "not a database").unwrap();
+    let (problem, fix) = failed_up(&root, &[]);
+    assert!(problem.contains("file is not a database"), "{problem}");
+    let named = backup.file_name().unwrap().to_str().unwrap();
+    for said in [
+        db.to_str().unwrap(),
+        "Don't delete it",
+        "ouro.db-wal",
+        "backup verify",
+        named,
+    ] {
+        assert!(fix.contains(said), "{said}: {fix}");
+    }
+    assert!(!fix.contains("--addr"), "{fix}");
+    assert_eq!(std::fs::read(&db).unwrap(), b"not a database");
+
+    // Doing what it says gets the agent running again.
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    cli(&["down", "--bundle", b]);
+    cli(&["backup", "verify", backup.to_str().unwrap()]);
+    for name in ["ouro.db", "ouro.db-wal", "ouro.db-shm"] {
+        let from = db.with_file_name(name);
+        if from.exists() {
+            std::fs::rename(from, kept.join(name)).unwrap();
+        }
+    }
+    std::fs::copy(&backup, &db).unwrap();
+    cli(&["up", "--synthetic", "--bundle", b]);
+    cli(&["down", "--bundle", b]);
+    assert_eq!(
+        std::fs::read(kept.join("ouro.db")).unwrap(),
+        b"not a database"
+    );
+}
+
 #[test]
 fn a_daemon_that_cannot_open_its_bundle_leaves_its_reason() {
     let dir = tempfile::tempdir().unwrap();

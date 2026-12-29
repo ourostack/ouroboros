@@ -318,6 +318,9 @@ pub enum DaemonError {
     ApprovalStillWaits,
     #[error("control API error: {0}")]
     ControlApi(String),
+    /// The address asked for can't be listened on.
+    #[error("control API error: {0}")]
+    Address(String),
     #[error("unknown action `{0}`")]
     UnknownAction(String),
     #[error("invalid action input: {0}")]
@@ -340,7 +343,9 @@ impl DaemonError {
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
-            Self::ControlApi(_) | Self::ApprovalStillWaits => "control_api_error",
+            Self::ControlApi(_) | Self::ApprovalStillWaits | Self::Address(_) => {
+                "control_api_error"
+            }
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
         }

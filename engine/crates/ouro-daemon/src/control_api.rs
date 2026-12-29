@@ -439,7 +439,7 @@ impl ControlServer {
         config: ControlConfig,
     ) -> std::result::Result<Self, DaemonError> {
         let listener =
-            bind_loopback(&config.bind_addr).map_err(|e| DaemonError::ControlApi(e.to_string()))?;
+            bind_loopback(&config.bind_addr).map_err(|e| DaemonError::Address(e.to_string()))?;
         let addr = listener
             .local_addr()
             .map_err(|e| DaemonError::ControlApi(format!("local_addr failed: {e}")))?;
