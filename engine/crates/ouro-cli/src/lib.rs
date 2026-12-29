@@ -5168,7 +5168,7 @@ fn execute_for_bundle(
                         lines.push(line);
                     }
                     let update = (cfg!(target_os = "macos") && daemon.bundle().agent.auto_update)
-                        .then(auto_update::read_state)
+                        .then(|| auto_update::read_state(user_home_dir().as_deref()))
                         .and_then(|state| auto_update::no_answer(&state));
                     if let Some(says) = update {
                         lines.push(format!("  update: {says}"));
