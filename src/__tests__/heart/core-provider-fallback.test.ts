@@ -342,6 +342,17 @@ describe("automatic provider fallback within a turn", () => {
     expect(notices[0].text).toContain("out of credit")
   })
 
+  it("doesn't blame the request when MiniMax refuses its key with a 400", async () => {
+    vi.useFakeTimers()
+    minimaxFirst([OPUS])
+    mockOpenAICreate.mockRejectedValue(Object.assign(httpError("invalid API Key (2049)", 400), { refusalCode: 2049 }))
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("answered by the backup"))
+
+    expect((await runTurnWithTimers()).callbacks.text.join("")).toContain("answered by the backup")
+    expect(eventsNamed("engine.rejected_request_recovered")).toEqual([])
+    expect(notices[0].text).toContain("rejecting its key")
+  })
+
   it("answers on Claude when MiniMax keeps sending nothing, and says so when there is no backup", async () => {
     vi.useFakeTimers()
     minimaxFirst([OPUS])
