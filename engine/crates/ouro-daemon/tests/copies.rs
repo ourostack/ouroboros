@@ -1918,6 +1918,388 @@ fn cut_off_in(store: &ArcStore, session: &str, key: &str, at_ms: u64) {
     store.recover_incomplete(5).unwrap();
 }
 
+mod machine_loss {
+    use super::*;
+    use ouro_arc::{KIND_JOB_MONITORS, TurnStatus};
+    use ouro_core::{ToolCall, ToolContext, ToolExecutor};
+
+    fn ask(
+        tools: &ouro_daemon::ScheduleTools,
+        machine: &str,
+        trust: Trust,
+    ) -> Result<Value, String> {
+        let result = tools.execute(
+            &ToolCall {
+                id: "lost".into(),
+                name: "declare_machine_lost".into(),
+                input: json!({"machine": machine}),
+            },
+            &ToolContext {
+                bundle_id: "twin".into(),
+                session_id: "desk".into(),
+                trust,
+                approved: true,
+                subagent_depth: 0,
+                action_key: None,
+            },
+        );
+        if result.is_error {
+            Err(result.content)
+        } else {
+            Ok(serde_json::from_str(&result.content).unwrap())
+        }
+    }
+
+    fn declare(copy: &Copy, machine: &str, trust: Trust) -> Result<Value, String> {
+        let tools =
+            ouro_daemon::ScheduleTools::new(Arc::new(copy.store.clone()), copy.daemon.clock())
+                .with_copies(Arc::new(std::sync::OnceLock::from(copy.copies.clone())));
+        ask(&tools, machine, trust)
+    }
+
+    fn watch(copy: &Copy, id: &str, at: u64) {
+        let task: ScheduledTask = serde_json::from_value(json!({
+            "id":id, "title":id, "prompt":format!("report {id}"),
+            "schedule":"an event", "one_shot":true, "enabled":true, "status":"watching",
+            "created_at_ms":at, "machine_id":copy.machine,
+        }))
+        .unwrap();
+        copy.store.create_scheduled_task(&task).unwrap();
+        copy.store.put_record(KIND_JOB_MONITORS, id, &json!({
+            "job_id":"", "command":"", "cwd":"", "wake_on":"event", "pattern":"build finished",
+            "expires_at_ms":at+60*MINUTE, "max_wakes":2
+        })).unwrap();
+    }
+
+    fn status(copy: &Copy, id: &str) -> String {
+        copy.store
+            .get_scheduled_task(id)
+            .unwrap()
+            .unwrap()
+            .body
+            .status
+    }
+
+    #[test]
+    fn unknown_is_a_separate_group_and_a_copied_job_is_only_a_record() {
+        let w = World::new();
+        let old = w.start("mini");
+        watch(&old, "build", T0);
+        watch(&old, "event", T0);
+        watch(&old, "known", T0);
+        old.store
+            .register_job(&ouro_arc::NewJob {
+                job_id: "job".into(),
+                pid: 2_000_000_000,
+                pgid: None,
+                start_time_ns: 0,
+                command: "read-build".into(),
+                sandbox_profile: "none".into(),
+                log_path: w
+                    .dir
+                    .path()
+                    .join("gone/twin.ouro/state/jobs/job/out.log")
+                    .display()
+                    .to_string(),
+            })
+            .unwrap();
+        cut_off_in(&old.store, "scheduled:build", "scheduled:build:1", T0);
+        cut_off_in(&old.store, "terminal", "desk-1", T0);
+        w.copy_database();
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("studio"))).unwrap();
+        db.execute_batch(
+            "DELETE FROM runtime_blobs WHERE key = 'machine';
+            UPDATE jobs SET machine_id = NULL;
+            UPDATE turn_attempts SET machine_id = NULL;
+            UPDATE scheduled_tasks SET body = json_remove(body, '$.machine_id') WHERE id != 'known';
+            UPDATE arc_records SET body = json_set(body, '$.command','read-build', '$.job_id','job',
+                '$.wake_on','line') WHERE kind = 'job_monitors' AND id = 'build';",
+        )
+        .unwrap();
+        drop(db);
+        w.clock.advance(SECOND);
+        let new = w.start("studio");
+        new.daemon.interrupted_turns().unwrap();
+        assert!(
+            new.store
+                .claim_due_scheduled_task(w.clock.now_ms(), "never", false, &[])
+                .unwrap()
+                .is_none()
+        );
+        let doctor = new.daemon.doctor();
+        let messages: Vec<_> = doctor["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "waiting_for_machine")
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("machine unknown")
+            && m.contains("desk-1")
+            && m.contains("scheduled:build:1")
+            && m.contains("event")
+            && !m.contains("`known`")));
+        let tools =
+            ouro_daemon::ScheduleTools::new(Arc::new(new.store.clone()), new.daemon.clock());
+        let said = ask(&tools, "machine unknown", Trust::Family).unwrap();
+        assert_eq!(
+            said["contact_and_warnings"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            "If that machine is ever started again, it will not know."
+        );
+        let build = &said["ended_watches"]["build"];
+        assert_eq!(build["restart"]["input"]["command"], "read-build");
+        assert_eq!(build["turns"], json!(["scheduled:build:1"]));
+        assert_eq!(said["ended_turns"], json!(["desk-1"]));
+        assert_eq!(new.store.running_job_count().unwrap(), 0);
+        assert_eq!(old.store.running_job_count().unwrap(), 1);
+        assert_eq!(status(&new, "known"), "watching");
+        assert_eq!(status(&new, "event"), "cancelled");
+        assert_eq!(status(&new, "build"), "cancelled");
+        assert!(!new.daemon.doctor().to_string().contains("machine unknown"));
+        new.copies.beat();
+        old.copies.beat();
+        assert!(old.store.machine_losses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_family_can_end_earlier_watches_and_a_second_loss_covers_new_work() {
+        let w = World::new();
+        let a = w.start("mini");
+        watch(&a, "before", T0);
+        cut_off_in(&a.store, "scheduled:before", "scheduled:before:1", T0);
+        a.remind("ordinary", T0 + MINUTE);
+        cut_off_in(&a.store, "scheduled:ordinary", "scheduled:ordinary:1", T0);
+        cut_off_in(&a.store, "habit:pulse", "habit:pulse:1", T0);
+        w.copy_database();
+        let b = w.start("studio");
+        w.clock.advance(SECOND);
+        let key = "scheduled:before:2";
+        a.store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: key,
+                    payload: &json!({"session":"scheduled:before"}),
+                },
+                w.clock.now_ms(),
+            )
+            .unwrap();
+        a.store.begin_turn(key, 3, w.clock.now_ms()).unwrap();
+        a.copies.beat();
+        b.copies.beat();
+        watch(&b, "replacement", T0);
+        for trust in Trust::ALL.into_iter().filter(|t| *t != Trust::Family) {
+            assert!(declare(&b, "mini", trust).unwrap_err().contains("Family"));
+        }
+        assert!(
+            declare(&b, "typo", Trust::Family)
+                .unwrap_err()
+                .contains("mini")
+        );
+        assert!(b.store.machine_losses().unwrap().is_empty());
+        assert!(
+            !b.daemon
+                .doctor()
+                .to_string()
+                .contains("waiting_for_machine")
+        );
+        let at = w.clock.now_ms();
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        println!("{said}");
+        assert_eq!(
+            said["contact_and_warnings"][0],
+            "mini was last heard 0 seconds ago."
+        );
+        assert!(
+            said["contact_and_warnings"][1]
+                .as_str()
+                .unwrap()
+                .contains("can act twice")
+        );
+        let ended = &said["ended_watches"]["before"];
+        assert_eq!(ended["turns"], json!(["scheduled:before:1", key]));
+        assert_eq!(ended["restart"]["input"]["on_event"], "build finished");
+        assert_eq!(ended["what"], "report before");
+        assert_eq!(status(&b, "before"), "cancelled");
+        assert_eq!(status(&b, "replacement"), "watching");
+        assert_eq!(status(&a, "before"), "watching");
+        for key in ["scheduled:ordinary:1", "habit:pulse:1"] {
+            assert_eq!(
+                b.store.turn_attempt(key).unwrap().unwrap().status,
+                TurnStatus::Pending
+            );
+        }
+        // The other machine starts a watch at the boundary while partitioned.
+        watch(&a, "after", at);
+        w.clock.advance(SECOND);
+        let repeat = declare(&b, "mini", Trust::Family).unwrap();
+        assert_eq!(repeat["ended_watches"], json!({}));
+        assert_eq!(repeat["work_before_ms"], at);
+        assert!(
+            repeat["contact_and_warnings"]
+                .to_string()
+                .contains("already declared lost"),
+            "{repeat}"
+        );
+        a.copies.beat();
+        assert_eq!(status(&a, "before"), "cancelled");
+        assert_eq!(
+            a.store
+                .turn_attempt("scheduled:before:1")
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::Abandoned
+        );
+        assert_eq!(
+            a.store.turn_attempt(key).unwrap().unwrap().status,
+            TurnStatus::Abandoned
+        );
+        assert_eq!(status(&a, "after"), "watching");
+        w.clock.advance(SECOND);
+        a.copies.beat();
+        b.copies.beat();
+        let again = declare(&b, "mini", Trust::Family).unwrap();
+        assert_eq!(again["ended_watches"]["after"]["what"], "report after");
+        assert!(again["ended_watches"]["before"].is_null());
+        a.copies.beat();
+        assert_eq!(status(&a, "after"), "cancelled");
+        assert_eq!(status(&b, "replacement"), "watching");
+    }
+
+    #[test]
+    fn a_returning_copy_carries_on_only_until_it_reads_the_declaration() {
+        let w = World::new();
+        let a = w.start("mini");
+        watch(&a, "gone", T0);
+        a.copies.beat();
+        w.copy_database();
+        drop(a);
+        let b = w.start("studio");
+        w.clock.advance(4 * MINUTE);
+        b.copies.beat();
+        assert!(
+            b.daemon
+                .doctor()
+                .to_string()
+                .contains("waiting_for_machine")
+        );
+        assert_eq!(status(&b, "gone"), "watching");
+        declare(&b, "mini", Trust::Family).unwrap();
+        watch(&b, "new", w.clock.now_ms());
+        let remote = |at: &str| git(&w.root("mini"), &["remote", "set-url", "origin", at]);
+        remote("missing.git");
+        let back = w.start("mini");
+        back.copies.beat();
+        assert_eq!(status(&back, "gone"), "watching");
+        remote(w.dir.path().join("remote.git").to_str().unwrap());
+        back.copies.beat();
+        assert_eq!(status(&back, "gone"), "cancelled");
+        assert_eq!(status(&b, "new"), "watching");
+        assert!(back.scheduler.tick().monitors_fired.is_empty());
+        let monitor = back
+            .store
+            .get_record(KIND_JOB_MONITORS, "gone")
+            .unwrap()
+            .unwrap();
+        assert_eq!(monitor.body["done"], true);
+        assert_eq!(back.asked("report gone"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_watch_ended_by_a_declaration_never_resumes_on_either_copy() {
+        let w = World::new();
+        let a = w.start("mini");
+        watch(&a, "held", T0);
+        tool_on(&a, "tune_watch", json!({"id":"held", "status":"paused"})).unwrap();
+        a.copies.beat();
+        w.copy_database();
+        drop(a);
+        let b = w.start("studio");
+        w.clock.advance(4 * MINUTE);
+        b.copies.beat();
+        assert_eq!(status(&b, "held"), "paused");
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        let held = &said["ended_watches"]["held"];
+        assert_eq!(
+            (&held["paused"], &held["what"]),
+            (&json!(true), &json!("report held")),
+            "{said}"
+        );
+        let back = w.start("mini");
+        back.copies.beat();
+        for copy in [&b, &back] {
+            assert_eq!(status(copy, "held"), "cancelled", "{}", copy.machine);
+            let resume = json!({"id":"held", "status":"watching"});
+            assert!(tool_on(copy, "tune_watch", resume).is_err());
+            assert_eq!(status(copy, "held"), "cancelled", "{}", copy.machine);
+            assert!(copy.scheduler.tick().monitors_fired.is_empty());
+            assert_eq!(copy.asked("report held"), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_note_corrects_a_backup_from_before_a_pause_and_a_finish() {
+        let w = World::new();
+        let a = w.start("mini");
+        for id in ["held", "finished", "going"] {
+            watch(&a, id, T0);
+        }
+        w.copy_database();
+        tool_on(&a, "tune_watch", json!({"id":"held", "status":"paused"})).unwrap();
+        a.store.cancel_scheduled_task("finished").unwrap();
+        w.clock.advance(5 * MINUTE);
+        a.copies.beat();
+        drop(a);
+        let b = w.start("studio");
+        w.clock.advance(4 * MINUTE);
+        b.copies.beat();
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        let ended = said["ended_watches"].as_object().unwrap();
+        assert_eq!(
+            ended.keys().collect::<Vec<_>>(),
+            ["going", "held"],
+            "{said}"
+        );
+        assert_eq!(ended["held"]["paused"], true, "{said}");
+        assert!(ended["going"]["paused"].is_null(), "{said}");
+        assert_eq!(status(&b, "finished"), "cancelled");
+    }
+
+    #[test]
+    fn a_declaration_does_not_consume_a_message_or_repeat_a_possible_answer() {
+        for sent in [false, true] {
+            let (w, first, teams, hangs) = copied_with_teams_up(sent);
+            if sent {
+                hangs.store(false, SeqCst);
+                assert!(first.host.wait_idle(Duration::from_secs(30)));
+                assert_eq!(sent_by(&teams), 1);
+                // The backup predates the attempt. Its only evidence is the
+                // original machine's last note, as in normal message recovery.
+                w.clock.advance(SECOND);
+                first.copies.beat();
+            }
+            teams.sense.shutdown();
+            until_teams_is_gone(&first);
+            let second = w.start("studio");
+            second.copies.beat();
+            let said = declare(&second, "mini", Trust::Family).unwrap();
+            assert_eq!(said["ended_turns"], json!([]));
+            let there = w.teams_on(&second);
+            w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+            hangs.store(false, SeqCst);
+            assert_eq!(sent_by(&there), usize::from(!sent));
+        }
+    }
+}
+
 #[test]
 fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
     // It was down for long, or next to a copy with much to do.
@@ -4458,6 +4840,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let (ends, _) = watch("while [ ! -f ended ]; do sleep 0.1; done");
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
+    let (early, early_job) = watch("sleep 603");
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -4497,10 +4880,14 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
 
     // Before it has heard from the other machine, it says only whose the watch is.
     assert_eq!(listed(&second, &kept).0, "unknown");
-    let refused = tool_on(&second, "cancel_scheduled_task", json!({"id": kept})).unwrap_err();
-    assert!(refused.contains("Not cancelled"), "{refused}");
+    // A cancel then is kept for that machine, which stops the job once it reads it.
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": early})).unwrap();
+    assert!(done["job"].as_str().unwrap().contains("not confirmed"));
+    assert_eq!(listed(&second, &early).0, "cancelled");
+    assert!(runs(&early_job));
 
     w.pass(MINUTE, &up);
+    assert!(!runs(&early_job));
     for copy in up {
         let as_it_is = (watching.clone(), mini.clone(), json!(false));
         assert_eq!(listed(copy, &kept), as_it_is, "{}", copy.machine);
@@ -4561,22 +4948,152 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
     assert_eq!(over["job"], "had already ended on mini");
 
-    // Its machine can't answer, and then goes quiet: the watch isn't said to be cancelled.
+    // Its machine doesn't get the call, but reads the note.
     let hook = refusing(&w, "calls");
-    let said = until_sent(&w, &up, cancel(&second, &here)).unwrap_err();
-    assert!(said.contains("belongs to mini") && said.contains("may still be running"));
+    let done = until_sent(&w, &up, cancel(&second, &here)).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
     std::fs::remove_file(&hook).unwrap();
-    w.pass(5 * MINUTE, &[&second]);
-    assert_eq!(
-        listed(&second, &here),
-        (json!("unknown"), mini, json!(null))
-    );
-    let said = tool_on(&second, "cancel_scheduled_task", json!({"id": here})).unwrap_err();
-    assert!(said.contains("belongs to mini") && said.contains("can't be reached now"));
-    assert!(runs(&here_job));
-    tool_on(&first, "cancel_scheduled_task", json!({"id": here})).unwrap();
-    w.pass(15 * SECOND, &[&first]);
+    w.pass(MINUTE, &up);
     assert!(!runs(&here_job));
+    assert_eq!(listed(&second, &here).0, "cancelled");
+}
+
+/// #3829: a machine that is gone can't say that its watch is over, or stop one cancelled since.
+#[cfg(unix)]
+#[test]
+fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
+    let w = World::new();
+    let gone = w.start("mini");
+    w.pass(MINUTE, &[&gone]);
+    let watch = |seconds: u64, minutes: u64| {
+        let input = json!({"command": format!("sleep {seconds}"), "wake_on": "exit",
+            "expires_in_minutes": minutes});
+        let made = tool_on(&gone, "shell", input).unwrap();
+        let text = |key: &str| made[key].as_str().unwrap().to_string();
+        (text("watch_id"), text("job_id"))
+    };
+    let (short, _) = watch(600, 20);
+    let (long, long_job) = watch(601, 600);
+    let (noted, noted_job) = watch(602, 600);
+    w.copy_database();
+    w.bundle("laptop");
+    // This one has the watches' records, and the other only what the notes say of them.
+    let (copied, told) = (w.start("studio"), w.start("laptop"));
+    w.pass(2 * MINUTE, &[&gone, &copied, &told]);
+    let status = |copy: &Copy, id: &str| {
+        let all = json!({"include_completed": true});
+        let list = tool_on(copy, "list_scheduled_tasks", all).unwrap();
+        let mut tasks = list["scheduled_tasks"].as_array().unwrap().iter();
+        tasks.find(|t| t["id"] == id).cloned().unwrap()
+    };
+    let shown = |copy: &Copy, id: &str| {
+        let list = tool_on(copy, "list_scheduled_tasks", json!({})).unwrap();
+        list["scheduled_tasks"].to_string().contains(id)
+    };
+
+    // Silence alone ends nothing.
+    w.pass(5 * MINUTE, &[&copied, &told]);
+    for copy in [&copied, &told] {
+        assert_eq!(
+            status(copy, &short)["status"],
+            "unknown",
+            "{}",
+            copy.machine
+        );
+        assert!(shown(copy, &short));
+    }
+    w.pass(20 * MINUTE, &[&copied, &told]);
+    for copy in [&copied, &told] {
+        assert_eq!(status(copy, &short)["status"], "ended", "{}", copy.machine);
+        assert_eq!(status(copy, &long)["status"], "unknown", "{}", copy.machine);
+        assert!(!shown(copy, &short));
+    }
+    assert_eq!(listed(&copied, &short).2, json!(true));
+
+    for (by, id) in [(&copied, &long), (&told, &noted)] {
+        let done = tool_on(by, "cancel_scheduled_task", json!({"id": id})).unwrap();
+        assert_eq!(done["cancelled"], true);
+        let job = done["job"].as_str().unwrap();
+        assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+        assert_eq!(status(by, id)["status"], "cancelled");
+        assert!(!shown(by, id));
+        let again = tool_on(by, "cancel_scheduled_task", json!({"id": id})).unwrap();
+        assert_eq!(again["cancelled"], true);
+    }
+    w.pass(MINUTE, &[&copied, &told]);
+    drop(copied);
+    drop(told);
+    let (copied, told) = (w.start("studio"), w.start("laptop"));
+    w.pass(MINUTE, &[&copied, &told]);
+    for copy in [&copied, &told] {
+        for id in [&long, &noted] {
+            assert_eq!(status(copy, id)["status"], "cancelled", "{}", copy.machine);
+        }
+    }
+    let unsure = status(&told, &noted)["job"].to_string();
+    assert!(unsure.contains("not confirmed stopped"), "{unsure}");
+
+    // It comes back.
+    let runs = |job: &str| {
+        let job = tool_on(&gone, "job_status", json!({"job_id": job})).unwrap();
+        job["status"] == "running"
+    };
+    assert!(runs(&long_job) && runs(&noted_job));
+    w.pass(3 * MINUTE, &[&gone, &copied, &told]);
+    assert!(!runs(&long_job) && !runs(&noted_job));
+    for id in [&long, &noted] {
+        assert_eq!(status(&gone, id)["status"], "cancelled");
+    }
+    // Nothing is left to pass on.
+    for copy in [&copied, &told] {
+        assert!(copy.store.list("watch_cancels").unwrap().is_empty());
+    }
+    let done = status(&copied, &long);
+    assert_eq!(
+        (&done["status"], &done["job"]),
+        (&json!("cancelled"), &Value::Null)
+    );
+}
+
+/// Work on a wake goes on past the watch's expiry, for as long as its machine can be heard.
+#[cfg(unix)]
+#[test]
+fn a_watch_at_work_on_a_wake_is_not_ended_by_its_expiry() {
+    let w = World::new();
+    let busy = w.start("mini");
+    w.pass(MINUTE, &[&busy]);
+    let input = json!({"command": "sleep 600", "wake_on": "exit", "expires_in_minutes": 5});
+    let made = tool_on(&busy, "shell", input).unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    w.copy_database();
+    w.bundle("laptop");
+    let (copied, told) = (w.start("studio"), w.start("laptop"));
+    let change = |kind: &str, key: &str, value: Value| {
+        let mut row = busy.store.get_record(kind, id).unwrap().unwrap();
+        row.body[key] = value;
+        let done = busy.store.cas_update(kind, id, row.generation, &row.body);
+        done.unwrap();
+    };
+    let wake = json!({"reason": "matched", "at_ms": w.clock.now_ms(), "last": true});
+    change("job_monitors", "wake", wake);
+    change("scheduled_tasks", "status", json!("running"));
+    let status = |copy: &Copy| {
+        let all = json!({"include_completed": true});
+        let list = tool_on(copy, "list_scheduled_tasks", all).unwrap();
+        let mut tasks = list["scheduled_tasks"].as_array().unwrap().iter();
+        tasks.find(|t| t["id"] == id).unwrap()["status"].clone()
+    };
+    w.pass(10 * MINUTE, &[&busy, &copied, &told]);
+    assert_eq!(
+        (status(&copied), status(&told)),
+        (json!("watching"), json!("watching"))
+    );
+    w.pass(10 * MINUTE, &[&copied, &told]);
+    assert_eq!(
+        (status(&copied), status(&told)),
+        (json!("ended"), json!("ended"))
+    );
 }
 
 /// A watch that `copy` made, by its task's id and its job's.
@@ -4749,14 +5266,12 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         why.contains("mini can't be asked: it was last heard"),
         "{why}"
     );
-    let said = tool_on(&second, "cancel_scheduled_task", json!({"id": id})).unwrap_err();
-    assert!(
-        said.contains("belongs to mini") && said.contains("can't be reached now"),
-        "{said}"
-    );
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let said = done["job"].as_str().unwrap();
+    assert!(said.starts_with("not confirmed stopped: mini"), "{said}");
     assert!(runs(&first, &job));
-    tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
-    w.pass(15 * SECOND, &[&first]);
+    w.pass(MINUTE, &up);
+    assert!(!runs(&first, &job));
 }
 
 /// The machine that runs a watch can't be heard, and another that can be doesn't list it.
@@ -4780,10 +5295,12 @@ fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_no
     let (second, third) = (w.start("studio"), w.start("air"));
     w.pass(MINUTE, &[&second, &third]);
     assert_eq!(listed(&third, id).0, "unknown");
-    let said = tool_on(&third, "cancel_scheduled_task", json!({"id": id})).unwrap_err();
-    assert!(said.contains("Not cancelled"), "{said}");
-    tool_on(&first, "cancel_scheduled_task", json!({"id": id})).unwrap();
-    w.pass(15 * SECOND, &[&first]);
+    let done = tool_on(&third, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let said = done["job"].as_str().unwrap();
+    assert!(said.starts_with("not confirmed stopped: mini"), "{said}");
+    w.pass(MINUTE, &[&first, &second, &third]);
+    let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
+    assert_ne!(job["status"], "running", "{job}");
 }
 
 /// The line about what people have said is worded afresh each time, so it can't tell calls apart.

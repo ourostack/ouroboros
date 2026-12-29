@@ -485,14 +485,19 @@ impl ScheduleTools {
             let kept_by = monitor
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
+            let (mut unconfirmed, mut waking) = (None, false);
             let theirs = kept_by.map(|by| {
                 self.copies
                     .get()
                     .map_or((by.clone(), None, false), |copies| {
                         let watch = copies.watch(&by, &task.id, task.created_at_ms);
+                        unconfirmed = watch.cancelled.then(|| watch.unconfirmed());
+                        waking = watch.waking;
                         (watch.on, watch.runs, watch.paused)
                     })
             });
+            // Its time is up wherever it ran, whether or not that machine can be heard.
+            let expired = !waking && monitor.as_ref().is_some_and(|m| now_ms >= m.expires_at_ms);
             // Between two wakes a watch's task has ended and the watch goes on.
             let last = |m: &JobMonitor| m.done || m.wake.as_ref().is_some_and(|w| w.last);
             let over = task.status == "cancelled"
@@ -501,12 +506,21 @@ impl ScheduleTools {
                     "active" | "running" | TASK_WATCHING | TASK_PAUSED
                 ) && monitor.as_ref().is_some_and(last);
             let status = match &theirs {
+                _ if unconfirmed.is_some() => "cancelled",
                 // One cancelled here may still run there: an older build didn't pass it on.
                 Some((_, Some(true), true)) => TASK_PAUSED,
+                Some((_, Some(true), false)) if expired => "ended",
                 Some((_, Some(true), false)) => TASK_WATCHING,
                 Some(_) if over => task.status.as_str(),
+                Some(_) if expired => "ended",
                 Some((_, None, _)) => "unknown",
                 Some((_, Some(false), _)) => "ended",
+                None if expired
+                    && task.status == TASK_WATCHING
+                    && monitor.as_ref().is_some_and(|m| m.wake.is_none()) =>
+                {
+                    "ended"
+                }
                 None if !over
                     && monitor.is_some()
                     && !task.enabled
@@ -538,6 +552,9 @@ impl ScheduleTools {
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
                     }));
+                    if let (Some(job), Some(task)) = (&unconfirmed, scheduled_tasks.last_mut()) {
+                        task["job"] = json!(job);
+                    }
                 } else {
                     *left_out.entry(status.to_string()).or_default() += 1;
                 }
@@ -573,12 +590,14 @@ impl ScheduleTools {
                 "created_by_session": task.created_by_session,
                 "runs_as": runs_as,
                 "machine": machine,
+                "job": unconfirmed,
                 "last_receipt": last_receipt,
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
-                        monitor["done"] = json!(runs.map(|runs| !runs));
+                        let ended = (status == "ended").then_some(true);
+                        monitor["done"] = json!(ended.or(runs.map(|runs| !runs)));
                     }
                     monitor
                 }),
@@ -586,18 +605,40 @@ impl ScheduleTools {
         }
 
         let noted = |id: &str, title: &str, watch: &Watch| {
-            let runs = watch.runs == Some(true);
-            json!({
+            let status = if watch.cancelled {
+                "cancelled"
+            } else if watch.runs == Some(true) && watch.paused {
+                TASK_PAUSED
+            } else if !watch.waking && watch.expires_at_ms.is_some_and(|at| now_ms >= at) {
+                "ended"
+            } else if watch.runs == Some(true) {
+                TASK_WATCHING
+            } else {
+                "unknown"
+            };
+            let mut task = json!({
                 "id": id,
                 "title": title,
-                "status": if !runs { "unknown" } else if watch.paused { TASK_PAUSED } else { TASK_WATCHING },
+                "status": status,
                 "machine": watch.on,
-            })
+            });
+            if watch.cancelled {
+                task["job"] = json!(watch.unconfirmed());
+            }
+            task
         };
         if asked.is_none() {
-            for (id, title, watch) in &unknown_here {
-                scheduled_tasks.push(noted(id, &self.brief(title), watch));
-            }
+            unknown_here.retain(|(id, title, watch)| {
+                let task = noted(id, &self.brief(title), watch);
+                let status = task["status"].as_str().unwrap_or_default();
+                let over = matches!(status, "cancelled" | "ended");
+                if over && !include_completed {
+                    *left_out.entry(status.to_string()).or_default() += 1;
+                    return false;
+                }
+                scheduled_tasks.push(task);
+                true
+            });
         }
 
         if asked.is_some()
@@ -878,20 +919,35 @@ impl ScheduleTools {
             };
             job = (monitor.wake_on != WakeOn::Event).then(|| how.to_string());
             if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
-                let copies = copies.ok_or_else(|| {
-                    "Not cancelled. This watch belongs to another machine and can't be cancelled \
-                     from this one, so its job may still be running there. Cancel it there."
-                        .to_string()
-                })?;
-                let watch = copies.watch(&by, id, task.body.created_at_ms);
-                job = Some(if watch.runs == Some(false) {
-                    format!("had already ended on {}", watch.on)
-                } else if task.body.status == "cancelled" && watch.runs.is_none() {
-                    format!("may still be running on {}", watch.on)
+                job = Some(if let Some(copies) = copies {
+                    let watch = copies.watch(&by, id, task.body.created_at_ms);
+                    if watch.runs == Some(false) {
+                        format!("had already ended on {}", watch.on)
+                    } else {
+                        match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
+                            Ok(done) => done["job"].as_str().unwrap_or_default().to_string(),
+                            Err(e) if e.unheard => copies.cancel_unheard(&watch, id)?,
+                            Err(e) => return Err(e.why),
+                        }
+                    }
+                } else if made_for_another {
+                    return Err(
+                        "Not cancelled. This watch belongs to another machine and can't be \
+                         cancelled from this one, so its job may still be running there. Cancel \
+                         it there."
+                            .into(),
+                    );
                 } else {
-                    let done =
-                        copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel)?;
-                    done["job"].as_str().unwrap_or_default().to_string()
+                    crate::heart::copies::cancels::save(&self.store, id, &by, self.clock.now_ms())?;
+                    let synced = |root: &std::path::PathBuf| Place::of(root).is_some();
+                    let told = if self.bundle_root.as_ref().is_some_and(synced) {
+                        "this turn runs without your daemon, which passes the cancel on when it runs"
+                    } else {
+                        "you aren't synced to it from here, so it isn't told"
+                    };
+                    format!(
+                        "not confirmed stopped: this watch runs on another machine, and {told}."
+                    )
                 });
             }
         }
@@ -1223,7 +1279,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1249,7 +1305,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. If that machine can't be heard, the cancel is saved for it and `job` says the job isn't confirmed stopped. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1260,6 +1316,14 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Write, false)
             .in_chat(),
+            ToolDescriptor::new(
+                "declare_machine_lost",
+                "Family turn only. Explicitly declare one machine permanently lost, never because it is quiet. Ends only its earlier watches and stranded turns, and lists how to start watches again. A disconnected copy can still act until it reconnects.",
+                json!({"type":"object", "required":["machine"], "properties":{
+                    "machine":{"type":"string","description":"Machine id or name from doctor, or `machine unknown` for a backup with no origin."}
+                }}),
+            )
+            .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
                 "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
@@ -1307,6 +1371,27 @@ impl ToolExecutor for ScheduleTools {
             "list_scheduled_tasks" => self.list_scheduled_tasks(call, ctx, cancel),
             "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
+            "declare_machine_lost" => match (ctx.trust, text(&call.input, "machine")) {
+                (Trust::Family, Some(machine)) => super::copies::loss::declare(
+                    &self.store,
+                    self.copies.get().map(Arc::as_ref),
+                    machine,
+                    self.clock.now_ms(),
+                )
+                .map(|answer| {
+                    if let Some(hook) = &self.on_arc_write {
+                        hook();
+                    }
+                    self.scrub(&answer)
+                }),
+                (Trust::Family, None) => {
+                    Err("Name the permanently lost `machine` shown by doctor.".into())
+                }
+                _ => Err(
+                    "Nothing declared: only a Family turn can declare a machine permanently lost."
+                        .into(),
+                ),
+            },
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "hand_off" => self.hand_off(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),

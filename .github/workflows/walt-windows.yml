@@ -12,7 +12,7 @@ jobs:
         with: { sparse-checkout: newcomers, persist-credentials: false }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          bash newcomers/get.sh v2-2.0.45 "$PWD/dl"
+          bash newcomers/get.sh v2-2.0.47 "$PWD/dl"
           python -m venv v; v/Scripts/python.exe -m pip -q install cryptography certifi
       # Its own step, so the secret isn't in the environment of anything an agent can see.
       - env: { S: "${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}" }

@@ -1,6 +1,6 @@
 name: five made-up newcomers
 # For #4134. Nobody real takes part: a live model plays each newcomer, and Telegram is a stand-in on the machine.
-on: { push: { branches: ["probe/4134-newcomers"] } }
+on: { push: { branches: ["probe/4134-newcomers"], paths: ["newcomers/play.py"] } }
 permissions: { contents: read }
 jobs:
   relay:
