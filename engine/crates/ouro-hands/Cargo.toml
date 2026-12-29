@@ -24,6 +24,7 @@ url = "2"
 rustix.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true
 
 [lints]
