@@ -48,6 +48,50 @@ fn err(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
     out.content
 }
 
+/// Git replaces the bundle's files only while no tool is between reading one and writing it.
+#[test]
+fn the_file_tools_wait_for_bundle_sync_and_keep_what_it_brought() {
+    // `new.md` is in what the merge brings and not here yet.
+    let patch = "*** Begin Patch\n*** Update File: here.md\n@@\n-end\n+END\n*** End Patch";
+    for (tool, input, file, ending) in [
+        (
+            "append_file",
+            json!({"path": "new.md", "content": "mine"}),
+            "new.md",
+            "mine",
+        ),
+        (
+            "edit_file",
+            json!({"path": "here.md", "old": "end", "new": "END"}),
+            "here.md",
+            "END",
+        ),
+        ("apply_patch", json!({"patch": patch}), "here.md", "END"),
+    ] {
+        let dir = workspace(&[("here.md", "start\nend\n")]);
+        let path = dir.path().join(file);
+        let was = std::fs::read(&path).ok();
+        let sync = ouro_arc::saves_lock(dir.path()).unwrap();
+        sync.lock().unwrap();
+        std::thread::scope(|s| {
+            let saving = s.spawn(|| match tool {
+                "apply_patch" => ok(&PatchTools::new(dir.path()), tool, input),
+                _ => ok(&FsTools::new(dir.path()), tool, input),
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(std::fs::read(&path).ok(), was, "{tool}");
+            std::fs::write(&path, "theirs\nend\n").unwrap();
+            sync.unlock().unwrap();
+            saving.join().unwrap();
+        });
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            now.starts_with("theirs\n") && now.trim_end().ends_with(ending),
+            "{tool}: {now}"
+        );
+    }
+}
+
 /// A workspace holding `files`, each a path and its text.
 fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

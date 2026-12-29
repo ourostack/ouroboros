@@ -42,7 +42,33 @@ pub fn run_until(
 
 /// `run_until`, with stdout as it came. As a string, what isn't UTF-8 in it is replaced.
 pub fn bytes_until(
+    command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let from = match stdin {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
+    bytes_from(command, from, stdin, limit, stop)
+}
+
+/// `bytes_until` for a command that reads nothing and has `lock` open for as long as it runs. On
+/// Unix that keeps it locked if this process dies first.
+pub fn run_holding(
+    command: Command,
+    lock: &std::fs::File,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let lock = lock.try_clone().map_err(|e| e.to_string())?;
+    bytes_from(command, lock.into(), None, limit, stop)
+}
+
+fn bytes_from(
     mut command: Command,
+    from: Stdio,
     stdin: Option<&str>,
     limit: Duration,
     stop: &AtomicBool,
@@ -55,11 +81,7 @@ pub fn bytes_until(
         tempfile::tempfile().map_err(io)?,
     );
     command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(from)
         .stdout(out.try_clone().map_err(io)?)
         .stderr(err.try_clone().map_err(io)?);
     let mut child = command.spawn().map_err(io)?;
@@ -156,4 +178,27 @@ fn unreadable_output_is_not_a_clean_history_check() -> std::io::Result<()> {
     output.write_all(b"state/local\0")?;
     assert!(read_output(&mut output).is_err());
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The command here leaves a program running, as git goes on when a daemon dies.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_lasts_as_long_as_a_program_that_was_started_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let lock = std::fs::File::create(&path).unwrap();
+        lock.lock().unwrap();
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "exec 3<&0; sleep 2 >/dev/null 2>&1 &"]);
+        run_holding(sh, &lock, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        drop(lock);
+        let next = std::fs::File::open(&path).unwrap();
+        assert!(next.try_lock_shared().is_err());
+        next.lock_shared().unwrap();
+    }
 }

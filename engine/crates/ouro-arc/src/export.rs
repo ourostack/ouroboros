@@ -263,10 +263,14 @@ pub fn export_snapshots_with_options(
     bundle_dir: &Path,
     options: ExportOptions,
 ) -> Result<ExportReceipt> {
+    let _saving = crate::saving(bundle_dir);
+    export(store, bundle_dir, options)
+}
+
+fn export(store: &ArcStore, bundle_dir: &Path, options: ExportOptions) -> Result<ExportReceipt> {
     if options.require_state_ignored {
         assert_state_ignored(bundle_dir)?;
     }
-    let _saving = crate::saving(bundle_dir);
     let arc = bundle_dir.join("arc");
     let prev_manifest = load_manifest(store);
     let mut next_manifest = BTreeMap::new();
@@ -392,6 +396,7 @@ impl DebouncedSnapshotExporter {
     }
 
     /// Exports only if dirty and at least `debounce_ms` has elapsed since the latest mutation.
+    /// `None` while bundle sync is replacing files, too: the next flush makes up for it.
     pub fn flush_if_due(&self) -> Result<Option<ExportReceipt>> {
         let gen_before = {
             let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -419,7 +424,12 @@ impl DebouncedSnapshotExporter {
     }
 
     fn run_flush(&self, gen_before: u64) -> Result<Option<ExportReceipt>> {
-        let receipt = export_snapshots_with_options(&self.store, &self.bundle_dir, self.options)?;
+        // The daemon's main loop runs this, and so does stopping it: neither waits for a merge.
+        // The records are in the store, and this stays dirty for the next flush.
+        let Ok(_saving) = crate::bundle::saving_now(&self.bundle_dir) else {
+            return Ok(None);
+        };
+        let receipt = export(&self.store, &self.bundle_dir, self.options)?;
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.dirty_gen == gen_before {
             s.dirty = false;

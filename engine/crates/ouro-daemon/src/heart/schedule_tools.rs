@@ -1018,6 +1018,7 @@ impl ScheduleTools {
                     .into(),
             );
         }
+        let saving = ouro_arc::saving(root);
         let text = std::fs::read_to_string(&path)
             .ok()
             .or_else(|| self.write_out_builtin_habit(id, &path))
@@ -1037,6 +1038,7 @@ impl ScheduleTools {
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
         std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+        drop(saving);
         sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();

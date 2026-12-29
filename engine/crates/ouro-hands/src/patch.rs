@@ -132,6 +132,7 @@ impl PatchTools {
 
         let canonical_root = self.place.root(ctx.trust)?;
 
+        let _saving = ouro_arc::saving(self.place.bundle_path());
         // Phase 1: Validate every path, read existing files, and compute final file states in
         // memory without touching disk.
         let mut staged: BTreeMap<PathBuf, StagedContent> = BTreeMap::new();

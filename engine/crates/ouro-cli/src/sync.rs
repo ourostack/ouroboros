@@ -18,7 +18,7 @@ use std::{fs, thread};
 
 use ouro_arc::{not_live_db, saves_lock};
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{SYNC_STALE_MS, address, bytes_until, git_in};
+use ouro_daemon::heart::git::{SYNC_STALE_MS, address, bytes_until, git_in, run_holding};
 use serde_json::{Value, json};
 
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -37,6 +37,11 @@ const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 /// How long a step waits for another git command to let go of the index.
 // 10 s: slugger-mini-ouroboros-4104 2026-12-28, #4426 proposed it and three commits in a row there took 6; guess, not measured
 const INDEX_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a merge waits for the engine's saves that are under way. Each takes milliseconds.
+// 10 s: slugger-mini-ouroboros-4113 2026-12-29, the same as INDEX_WAIT, so a stuck one shows in `doctor`; guess, not measured
+const SAVES_WAIT: Duration = Duration::from_secs(10);
+const STOPPED: &str = "the daemon stopped before this was done";
 
 /// Where the files a merge is replacing have their second names meanwhile.
 const HOLD: &str = "state/bundle-sync-hold";
@@ -206,8 +211,12 @@ impl Repo<'_> {
         stop: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Err("the daemon stopped before this was done".into());
+            return Err(STOPPED.into());
         }
+        bytes_until(self.command(env, args), stdin, limit, stop)
+    }
+
+    fn command(&self, env: &[(&str, &str)], args: &[&str]) -> Command {
         let mut c: Command = git_in(self.root);
         // The owner's own settings must not sign, stash or watch here.
         for set in [
@@ -226,7 +235,7 @@ impl Repo<'_> {
         // What git says is read here, so it says it untranslated.
         c.env("LC_ALL", "C");
         c.envs(env.iter().copied());
-        bytes_until(c, stdin, limit, stop)
+        c
     }
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
@@ -259,10 +268,35 @@ impl Repo<'_> {
     }
 
     /// A step that changes files or the index and may take minutes, let finish when the daemon
-    /// stops: git killed in the middle leaves files half changed or its lock behind.
+    /// stops: git killed in the middle leaves files half changed or its lock behind. When this
+    /// process dies git goes on, and so do the saves that wait for it.
     fn whole(&self, args: &[&str]) -> Result<(), String> {
-        self.run(args, None, LONG, &AtomicBool::new(false))
-            .map(drop)
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(STOPPED.into());
+        }
+        let none = AtomicBool::new(false);
+        run_holding(self.command(&[], args), &self.saves, LONG, &none).map(drop)
+    }
+
+    /// Keeps the engine's saves out until `saves` is unlocked, once those under way are done.
+    fn hold_off_saves(&self) -> Result<(), String> {
+        let since = Instant::now();
+        loop {
+            match self.saves.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(format!("could not hold off saves: {e}"));
+                }
+                Err(_) if self.stopped.load(Ordering::SeqCst) => return Err(STOPPED.into()),
+                Err(_) if since.elapsed() > SAVES_WAIT => {
+                    return Err(format!(
+                        "an `ouro-v2` process or a git it started has held `state/bundle-sync.lock` for {} s, so sync didn't replace any files",
+                        SAVES_WAIT.as_secs()
+                    ));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 
     /// A step that may take minutes, and that a stopping daemon ends.
@@ -1585,9 +1619,7 @@ impl Repo<'_> {
             to,
         ])?;
         // The engine's own saves wait here, so none can land in the middle.
-        self.saves
-            .lock()
-            .map_err(|e| format!("could not hold off saves: {e}"))?;
+        self.hold_off_saves()?;
         self.hold(&changing);
         let result = apply();
         let _ = self.saves.unlock();
@@ -1598,8 +1630,9 @@ impl Repo<'_> {
 
     /// Gives each file a merge is about to replace a second name. Git checks them all for edits
     /// first and then replaces them one by one, so an edit in between would be in no file and no
-    /// commit. This catches one made in place. The engine's own saves rename a new file in, and wait
-    /// for the merge ([`ouro_arc::saving`]). Another program's rename in that moment is still lost.
+    /// commit. This catches one made in place. The engine's own saves wait for the merge
+    /// ([`ouro_arc::saving`]). What another program then renames in, or writes to a path that the
+    /// merge adds, is still lost.
     fn hold(&self, paths: &[String]) {
         for path in paths {
             let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));

@@ -4,7 +4,7 @@ use crate::error::{ArcError, Result, io_err};
 use crate::store::bundle_db_path;
 use crate::util::{pretty_json, write_atomic};
 use serde_json::{Map, Value};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 pub const ENGINE_V2: &str = "rust-v2";
@@ -57,6 +57,18 @@ pub fn saving(bundle_dir: &Path) -> Option<File> {
     let lock = File::open(bundle_dir.join("state").join(SAVES_LOCK)).ok()?;
     lock.lock_shared().ok()?;
     Some(lock)
+}
+
+/// [`saving`] for one that can be made later: `Err` right away while sync replaces files.
+pub(crate) fn saving_now(bundle_dir: &Path) -> std::result::Result<Option<File>, TryLockError> {
+    let Ok(lock) = File::open(bundle_dir.join("state").join(SAVES_LOCK)) else {
+        return Ok(None);
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        Err(TryLockError::Error(_)) => Ok(None),
+    }
 }
 
 /// Writes only when the bytes would change, so an idempotent re-run touches nothing.

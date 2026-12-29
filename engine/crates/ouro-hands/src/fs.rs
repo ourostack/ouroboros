@@ -844,6 +844,7 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
+        let _saving = ouro_arc::saving(self.place.bundle_path());
         let made = self.place.make(&path, ctx.trust);
         made.map_err(|e| e.to_string())?;
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -930,6 +931,7 @@ impl FsTools {
         if old.is_empty() {
             return Err("`old` must not be empty".into());
         }
+        let _saving = ouro_arc::saving(self.place.bundle_path());
         let text = text_of(&self.place, ctx.trust, requested, &path)?;
         let display = rel(&self.place.root(ctx.trust)?, &path);
 

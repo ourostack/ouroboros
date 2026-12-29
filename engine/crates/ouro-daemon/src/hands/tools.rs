@@ -2294,6 +2294,7 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
                 .and_then(|text| {
+                    let _saving = ouro_arc::saving(&self.bundle_root);
                     self.desk
                         .append(
                             DeskKind::Diary,
@@ -2305,15 +2306,17 @@ impl ToolExecutor for DaemonTools {
                 }),
             "friend_note_write" => {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
-                    (Some(friend), Some(text)) => self
-                        .desk
-                        .append(
-                            DeskKind::Notes,
-                            &format!("friend-{friend}"),
-                            &self.dated(text),
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string()),
+                    (Some(friend), Some(text)) => {
+                        let _saving = ouro_arc::saving(&self.bundle_root);
+                        self.desk
+                            .append(
+                                DeskKind::Notes,
+                                &format!("friend-{friend}"),
+                                &self.dated(text),
+                            )
+                            .map(|p| format!("appended to {}", p.display()))
+                            .map_err(|e| e.to_string())
+                    }
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }

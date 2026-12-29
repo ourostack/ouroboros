@@ -2766,6 +2766,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         // while to finish its step.
         drop(server);
         syncing.stop();
+        // The one above is put off while sync replaces files.
+        let _ = daemon.flush_snapshots_now();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));

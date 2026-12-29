@@ -235,12 +235,34 @@ fn member(text: &str, object: usize, key: &str) -> Option<Range<usize>> {
 mod tests {
     use super::*;
 
-    /// Every save the daemon renames into a synced file, held back while sync replaces files and
-    /// then made on what sync put there.
+    fn clock() -> std::sync::Arc<dyn ouro_core::Clock> {
+        std::sync::Arc::new(ouro_core::ManualClock::new(1))
+    }
+
+    fn run(tools: &dyn ouro_core::ToolExecutor, name: &str, input: Value) {
+        let call = ouro_core::ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            input,
+        };
+        let ctx = ouro_core::ToolContext {
+            bundle_id: "b".into(),
+            session_id: "s".into(),
+            trust: ouro_core::Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let done = tools.execute(&call, &ctx);
+        assert!(!done.is_error, "{name}: {}", done.content);
+    }
+
+    /// Saves the daemon makes to synced files, held back while sync replaces files and then made on
+    /// what sync put there.
     #[test]
     fn saves_wait_for_bundle_sync_and_keep_what_it_brought() {
         type Save = fn(&Path);
-        let saves: [(&str, &str, &str, Save); 5] = [
+        let saves: [(&str, &str, &str, Save); 8] = [
             ("agent.json", r#"{"note": 1}"#, r#"{"note": 2}"#, |root| {
                 assert!(enable_sense(root, "teams", None).unwrap())
             }),
@@ -287,6 +309,41 @@ mod tests {
                     crate::nerves::friction::record(root, report, "chat", 1).unwrap();
                 },
             ),
+            (
+                "psyche/TACIT.md",
+                "1\nDrop me.\n",
+                "2\nDrop me.\n",
+                |root| {
+                    let file = root.join("psyche/TACIT.md");
+                    crate::heart::notes::drop_line(root, &file, "Drop me.", "it is over", 1)
+                        .unwrap();
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "2\n");
+                },
+            ),
+            ("desk/_record/diary/1970-01-01.md", "1\n", "2\n", |root| {
+                let tools = crate::DaemonTools::new(root.into(), clock());
+                run(
+                    &tools,
+                    "desk_record_write",
+                    serde_json::json!({"text": "Mine."}),
+                );
+            }),
+            (
+                "habits/walk.md",
+                "---\nnote: 1\ncadence: 1h\n---\nWalk.\n",
+                "---\nnote: 2\ncadence: 1h\n---\nWalk.\n",
+                |root| {
+                    let store = ouro_arc::ArcStore::open(&root.join("state/ouro.db")).unwrap();
+                    let tools =
+                        crate::heart::schedule_tools::ScheduleTools::new(store.into(), clock())
+                            .with_bundle_root(root.into());
+                    run(
+                        &tools,
+                        "tune_habit",
+                        serde_json::json!({"id": "walk", "cadence": "2h"}),
+                    );
+                },
+            ),
         ];
         for (file, before, merged, save) in saves {
             let dir = tempfile::tempdir().unwrap();
@@ -303,9 +360,14 @@ mod tests {
                 sync.unlock().unwrap();
                 saving.join().unwrap();
             });
-            let now: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(now["note"], 2, "{file}: {now}");
+            let now = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                now.contains('2') && now != merged || file == "agent.json",
+                "{file}: {now}"
+            );
+            if let Ok(now) = serde_json::from_str::<Value>(&now) {
+                assert_eq!(now["note"], 2, "{file}: {now}");
+            }
         }
     }
 

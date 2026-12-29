@@ -664,6 +664,13 @@ fn debounced_exporter_waits_for_clock_and_flushes_on_shutdown() {
     // Shutdown flush runs immediately even before debounce elapses.
     s.delete_record(KIND_OBLIGATIONS, "obl-deb", 1).unwrap();
     exporter.mark_dirty();
+    // But while bundle sync replaces files it is put off, not waited for.
+    let sync = ouro_arc::saves_lock(b.path()).unwrap();
+    sync.lock().unwrap();
+    assert!(exporter.flush_now().unwrap().is_none());
+    assert!(exporter.is_dirty());
+    assert!(b.path().join("arc/obligations/obl-deb.json").exists());
+    sync.unlock().unwrap();
     let shutdown = exporter.flush_now().unwrap().unwrap();
     assert_eq!(shutdown.removed, vec!["obligations/obl-deb.json"]);
     assert!(!exporter.is_dirty());
