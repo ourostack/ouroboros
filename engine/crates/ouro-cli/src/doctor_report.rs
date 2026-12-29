@@ -779,6 +779,8 @@ pub(crate) struct Line {
     /// When a sign-in that a red line is about ends. The agent is told each such date once.
     pub ends_ms: Option<u64>,
     pub owner: Option<crate::doctor_fleet::Owner>,
+    /// This report actually completed the live lane probe.
+    pub probed: bool,
 }
 
 impl Line {

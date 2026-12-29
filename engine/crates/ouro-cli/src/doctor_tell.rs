@@ -244,10 +244,11 @@ pub(crate) fn tell(
     again: &dyn Fn(&[Member]) -> Read,
     send: &dyn Fn(&str) -> Result<(), String>,
 ) -> Value {
-    let own = match target_of(target, members) {
-        Ok(m) => m.local_root(Some(home)),
+    let own_member = match target_of(target, members) {
+        Ok(m) => m,
         Err(error) => return json!({"agent": target, "sent": false, "error": error}),
     };
+    let own = own_member.local_root(Some(home));
     let path = peers::doctor_said(&own);
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let recorded_at = modified(&path);
@@ -323,7 +324,7 @@ pub(crate) fn tell(
         if !held {
             at.insert(k.clone(), now);
         }
-        probed.insert(k.clone(), run.probe);
+        probed.insert(k.clone(), run.probe || probed.get(&k) == Some(&true));
         told.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
         ends.insert(k, (date, Some(quiet.into())));
     }
@@ -409,6 +410,13 @@ pub(crate) fn tell(
         let read: Vec<&str> = read.map(|(m, _)| m.agent.as_str()).collect();
         let _ = peers::told(&own, &read, now_ms());
     };
+    let record_probe = || {
+        !run.probe
+            || !results
+                .iter()
+                .any(|(m, lines)| m == own_member && lines.iter().any(|l| l.probed))
+            || std::fs::write(peers::doctor_probed(&own), []).is_ok()
+    };
     // Another run told the agent while this one read: the next one looks at what is left.
     if modified(&path) != recorded_at {
         return json!({"agent": target, "sent": false, "new_red": fresh.len(),
@@ -416,7 +424,7 @@ pub(crate) fn tell(
     }
     if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
         heard();
-        let recorded = record(&told, &at, &probed, &ends);
+        let recorded = record(&told, &at, &probed, &ends) && record_probe();
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
             "recorded": recorded});
     }
@@ -457,6 +465,7 @@ pub(crate) fn tell(
             "new_red": fresh.len(), "cleared": cleared.len(), "starting": waiting});
     }
     heard();
+    let recorded = recorded && record_probe();
     json!({"agent": target, "sent": true, "new_red": fresh.len(), "cleared": cleared.len(),
         "starting": waiting, "recorded": recorded})
 }
@@ -1400,43 +1409,86 @@ mod tests {
 
     #[test]
     fn frequent_unprobed_tells_do_not_postpone_the_dead_backup() {
-        let runs = runs();
-        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        let red = vec![(
-            member("slugger"),
-            vec![
-                line("lanes", true, "ok"),
-                line("lanes", false, "backup made-up/model did not answer"),
-            ],
-        )];
-        let mut due = 0;
-        let mut asked = 0;
-        let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        for minute in 0..=120 {
-            let now = start + std::time::Duration::from_secs(minute * 60);
-            if minute % 15 == 0 {
-                runs.probe.set(false);
-                runs.run(None, &green, &green);
+        for scheduled_probe in [false, true] {
+            let runs = runs();
+            let root = member("slugger").local_root(Some(runs.home.path()));
+            let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+            let report = json!({"data": {"lanes": {}, "senses": [],
+                "probe": {"lanes": [{"lane": "outward", "provider": "made-up", "model": "model", "fallback": true}]},
+                "diagnostics": [{"severity": "error", "code": "lane_model_unanswered",
+                    "message": "backup made-up/model did not answer"}]}});
+            let red = vec![(
+                member("slugger"),
+                crate::doctor_fleet::lines_of_outcome(&member("slugger"), &report),
+            )];
+            let mut watch = peers::OwnDoctorWatch::default();
+            let mut own_probes = 0;
+            let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            let probe = |now| {
+                runs.probe.set(true);
+                runs.run(None, &red, &red);
                 std::fs::File::options()
                     .write(true)
-                    .open(said(runs.home.path()))
+                    .open(peers::doctor_probed(&root))
                     .unwrap()
                     .set_modified(now)
                     .unwrap();
+            };
+            for minute in 0..=120 {
+                let now = start + std::time::Duration::from_secs(minute * 60);
+                if minute % 15 == 0 {
+                    if scheduled_probe {
+                        probe(now);
+                    } else {
+                        runs.probe.set(false);
+                        assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
+                    }
+                }
+                if watch.check(&root, now) {
+                    own_probes += 1;
+                    probe(now);
+                }
             }
-            let heard = std::fs::metadata(said(runs.home.path()))
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age < peers::READ_EVERY));
-            due = if heard { 0 } else { due + 1 };
-            if due == 10 {
-                due = 0;
-                asked += 1;
-                runs.probe.set(true);
-                runs.run(None, &red, &red);
+            if scheduled_probe {
+                assert_eq!(own_probes, 0);
+            } else {
+                assert!(own_probes > 0, "the dead backup was never asked");
             }
+            assert_eq!(runs.sent.borrow().len(), 1);
+            assert!(runs.sent.borrow()[0].contains("made-up/model"));
         }
-        assert!(asked > 0, "the dead backup was never asked");
-        assert_eq!(runs.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn only_a_recorded_own_probe_that_could_be_told_advances_the_watch() {
+        let runs = runs();
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        runs.probe.set(true);
+        let incomplete = vec![(member("slugger"), vec![line("doctor", false, "no report")])];
+        runs.run(None, &incomplete, &incomplete);
+        assert!(!peers::doctor_probed(&root).exists());
+
+        let mut backup = line("lanes", false, "backup did not answer");
+        backup.probed = true;
+        let red = vec![(member("slugger"), vec![backup])];
+        let mut found = red.clone();
+        let did = tell(
+            "slugger",
+            &[member("slugger")],
+            &mut found,
+            runs.home.path(),
+            Run {
+                probe: true,
+                read_ms: now_ms(),
+                ..Run::default()
+            },
+            &|_| red.clone(),
+            &|_| Err("send failed".into()),
+        );
+        assert_eq!(did["error"], "send failed");
+        assert!(!peers::doctor_probed(&root).exists());
+        assert_eq!(runs.run(None, &red, &red)["sent"], true);
+        assert!(peers::doctor_probed(&root).exists());
     }
 
     const FAILED: &str =

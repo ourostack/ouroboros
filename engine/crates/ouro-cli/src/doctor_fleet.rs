@@ -383,6 +383,9 @@ pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
         )];
     }
     let mut lines = doctor_report::lines(data);
+    if let Some(line) = lines.first_mut() {
+        line.probed = data["probe"]["lanes"].is_array();
+    }
     let did = data["fix"]["did"].as_array().into_iter().flatten();
     lines.extend(did.filter_map(|d| Some(Line::green(REPAIRED, d.as_str()?))));
     if data.get("senses").is_none() {

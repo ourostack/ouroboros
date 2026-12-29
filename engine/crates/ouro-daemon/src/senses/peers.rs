@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How often each peer is asked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -811,6 +811,11 @@ pub fn doctor_said(root: &Path) -> PathBuf {
     root.join("state/doctor-said.json")
 }
 
+/// When a live model probe was last recorded and told, independently of other doctor runs.
+pub fn doctor_probed(root: &Path) -> PathBuf {
+    root.join("state/doctor-probed")
+}
+
 /// A sign-in that ends soon, as [`doctor_said`] holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ending {
@@ -847,7 +852,28 @@ pub fn endings(root: &Path, now_ms: u64) -> Vec<Ending> {
     said.into_iter().filter_map(ending).collect()
 }
 
-/// Runs `tell` when nothing has run the agent's own doctor for [`READ_EVERY`], looking every
+/// The stand-back counter for the agent's own live doctor.
+#[derive(Default)]
+pub struct OwnDoctorWatch {
+    due: u32,
+}
+
+impl OwnDoctorWatch {
+    /// Whether a live doctor is due at this look.
+    pub fn check(&mut self, root: &Path, now: SystemTime) -> bool {
+        let probed = std::fs::metadata(doctor_probed(root)).and_then(|m| m.modified());
+        let heard = probed.is_ok_and(|at| now.duration_since(at).is_ok_and(|ago| ago < READ_EVERY));
+        self.due = if heard { 0 } else { self.due + 1 };
+        if self.due == STAND_BACK {
+            self.due = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Runs `tell` when nothing has probed the agent's own doctor for [`READ_EVERY`], looking every
 /// `check` until `stop` is set. It waits for [`STAND_BACK`] such looks in a row, and as many again
 /// after a run that couldn't tell what it had.
 pub fn watch_own(
@@ -856,13 +882,9 @@ pub fn watch_own(
     check: Duration,
     tell: &mut dyn FnMut(),
 ) {
-    let mut due = 0;
+    let mut watch = OwnDoctorWatch::default();
     while !crate::senses::events::wait_stopped(stop, check) {
-        let said = std::fs::metadata(doctor_said(root)).and_then(|m| m.modified());
-        let heard = said.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < READ_EVERY));
-        due = if heard { 0 } else { due + 1 };
-        if due == STAND_BACK {
-            due = 0;
+        if watch.check(root, SystemTime::now()) {
             tell();
         }
     }
