@@ -1585,6 +1585,13 @@ fn own_mark(
     Ok(read_release(transport, api, current)?.and_then(|release| release.bad.ok().flatten()))
 }
 
+/// Whether release `tag` isn't marked bad. False when its mark, or GitHub, couldn't be read.
+pub(crate) fn unmarked(transport: &dyn ReleaseTransport, repo: &str, tag: &str) -> bool {
+    let api = format!("https://api.github.com/repos/{repo}");
+    let release = read_release(transport, &api, tag);
+    release.is_ok_and(|release| release.is_none_or(|release| matches!(release.bad, Ok(None))))
+}
+
 /// The newest published `v2-*` release that isn't marked bad, and the marked ones passed over on
 /// the way, with `current` when it is one. When it is, those in `failed` don't count, nor any
 /// before the one its mark says works, and with `older` one before it goes first.
@@ -2722,7 +2729,9 @@ pub(crate) mod tests {
         let empty = tempfile::tempdir().unwrap();
         let six = tempfile::tempdir().unwrap();
         install(six.path(), "v2-2.0.6");
-        for dir in [empty.path(), six.path()] {
+        let seven = tempfile::tempdir().unwrap();
+        install(seven.path(), "v2-2.0.7");
+        for dir in [empty.path(), six.path(), seven.path()] {
             let named = update_in(dir, Some("v2-2.0.7"), &github).unwrap();
             let UpdateResult::Installed(ins) = named else {
                 panic!("it was asked for by name: {named:?}");
