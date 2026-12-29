@@ -233,11 +233,6 @@ pub(super) struct Unanswered {
     /// one that is the same reader.
     #[serde(default)]
     kept: Option<String>,
-    /// The conversations where a later turn was shown it answered and completed. Whoever orders
-    /// the same thing there is still shown it, since nobody may have been told, but it no longer
-    /// holds up orders of other things.
-    #[serde(default)]
-    passed_in: Vec<String>,
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
@@ -282,12 +277,6 @@ impl Unanswered {
         own.chain(&self.with).any(|key| message.is_on(key))
     }
 
-    /// It holds up no order of another thing by a turn in `session` on `message`.
-    fn passed(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
-        self.passed_in.iter().any(|s| s == top(session))
-            && !message.is_some_and(|message| self.was_for(message))
-    }
-
     /// Nobody has its answer now.
     fn unhear(&mut self) {
         self.heard = None;
@@ -295,7 +284,6 @@ impl Unanswered {
         self.heard_for.clear();
         self.seen.clear();
         self.kept = None;
-        self.passed_in.clear();
     }
 }
 
@@ -494,14 +482,9 @@ impl Book {
             let knows = |s: &Shown| !ending.awaits(&s.session) && ending.told("", &s.session);
             let its = |s: &Shown| s.message.as_deref() == Some(reader);
             let seen = call.seen.iter().any(|s| its(s) && knows(s));
+            // Any other turn that saw it may have been about something else and told nobody.
             if ending.completed() && (kept || (seen && own)) {
                 call.unhear();
-                self.keep_answered(&call);
-            } else if ending.completed() && seen {
-                let mine = call.seen.iter().filter(|s| its(s) && knows(s));
-                for session in mine.map(|s| top(&s.session).to_owned()).collect::<Vec<_>>() {
-                    add(&mut call.passed_in, &session);
-                }
                 self.keep_answered(&call);
             } else if ending.paused() && call.seen.iter().any(|s| its(s) && !knows(s)) {
                 call.seen.retain(|s| !its(s) || knows(s));
@@ -562,9 +545,7 @@ impl Book {
             .filter(|u| !guest || u.placed_for(session, message))
             .filter(|u| self.concerns(u, session, message))
             .partition(|u| u.thing == thing);
-        others.retain(|u| {
-            !u.answered() || (self.lost_on(u, session, message) && !u.passed(session, message))
-        });
+        others.retain(|u| !u.answered() || self.lost_on(u, session, message));
         (same, others)
     }
 
@@ -708,7 +689,6 @@ impl Book {
             heard_for: String::new(),
             seen: Vec::new(),
             kept: None,
-            passed_in: Vec::new(),
             under_way: false,
             path: self.dir.join(format!("{name}.json")),
         };
