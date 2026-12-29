@@ -360,20 +360,21 @@ function shellSegmentLooksUp(segment: string): boolean {
   return shellSegmentOnlyReads(words.join(" "))
 }
 
-/** The command with each `$(…)` in it cut to `${_}`, and the commands that were inside, brackets of their own included. */
+/** The command with each `$(…)` and backtick command in it cut to `${_}`, and the commands that were inside, brackets of their own included. */
 export function shellSubstitutions(command: string): { outer: string; inner: string[] } {
   const inner: string[] = []
   let outer = ""
   for (let index = 0; index < command.length; index++) {
-    if (!command.startsWith("$(", index)) {
+    const ticked = command[index] === "`"
+    if (!ticked && !command.startsWith("$(", index)) {
       outer += command[index]
       continue
     }
-    const from = index + 2
+    const from = index + (ticked ? 1 : 2)
     let open = 1
     for (index = from; index < command.length; index++) {
-      if (command[index] === "(") open++
-      if (command[index] === ")" && --open === 0) break
+      if (!ticked && command[index] === "(") open++
+      if (command[index] === (ticked ? "`" : ")") && --open === 0) break
     }
     inner.push(command.slice(from, index))
     outer += "${_}"
@@ -385,7 +386,7 @@ export function shellSubstitutions(command: string): { outer: string; inner: str
 export function shellCommandLooksUp(command: string): boolean {
   const { outer, inner } = shellSubstitutions(shellWithoutComments(command))
   const streams = shellQuotesMasked(outer).replace(/(?:\d|&)?>\s*\/dev\/null|\d>&\d/g, "")
-  return !/>|\btee\b|`/.test(streams) && streams.split(PSYCHE_SHELL_SEPARATORS).filter(Boolean).every(shellSegmentLooksUp) && inner.every(shellCommandLooksUp)
+  return !/>|\btee\b/.test(streams) && streams.split(PSYCHE_SHELL_SEPARATORS).filter(Boolean).every(shellSegmentLooksUp) && inner.every(shellCommandLooksUp)
 }
 
 // The harness writes the friends store (each friend's trust); the file tools refuse a model's write there

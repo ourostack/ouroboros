@@ -120,43 +120,65 @@ function agentSaid(answer: string): unknown {
 }
 
 /** A command that prints the time it is now, with its format. `date -r` and `date -d` print another time, which can be news. */
-const TIME_PRINTED = /(?:^|[;&|(\n]|\b(?:do|then)\s)\s*(?:\w+=\S*\s+)*date(?:\s+-(?:u|R|I\w*|-utc))*(?:\s+["']?\+["']?([^"';&|)\n]+)["']?)?\s*(?=$|[;&|)\n])/g
-const TIME_DIGITS: Record<string, string> = { Y: "\\d{4}", s: "\\d{10}", N: "\\d+", T: "\\d\\d:\\d\\d:\\d\\d", R: "\\d\\d:\\d\\d", F: "\\d{4}-\\d\\d-\\d\\d", m: "\\d\\d", d: "\\d\\d", H: "\\d\\d", I: "\\d\\d", M: "\\d\\d", S: "\\d\\d", y: "\\d\\d", j: "\\d{3}" }
+const TIME_PRINTED = /(?:^|[;&|(`\n]|\b(?:do|then)\s)\s*(?:\w+=\S*\s+)*date(?:\s+-(?:u|R|I\w*|-utc))*(?:\s+["']?\+["']?([^"'`;&|)\n]+)["']?)?\s*(?=$|[;&|)`\n])/g
+/** What each field of a time looks like. Every pattern is short, so a long answer is still read at once. */
+const TIME_FIELDS: Record<string, string> = {
+  Y: "\\d{4}", s: "\\d{10}", N: "\\d{1,9}", T: "\\d\\d:\\d\\d:\\d\\d", R: "\\d\\d:\\d\\d", F: "\\d{4}-\\d\\d-\\d\\d", D: "\\d\\d/\\d\\d/\\d\\d", j: "\\d{1,3}",
+  ...Object.fromEntries([..."mdHIMSyekl"].map((field) => [field, " ?\\d{1,2}"])),
+  ...Object.fromEntries([..."abh"].map((field) => [field, "[A-Za-z]{3}"])),
+  A: "[A-Z][a-z]{5,8}", B: "[A-Z][a-z]{2,8}", p: "[AP]M", Z: "[A-Z]{3,5}", z: "[+-]\\d{4}",
+}
 
-/** What a time printed in this format looks like, so a count beside it isn't taken for one. */
-function timePrinted(format: string | undefined): RegExp {
-  if (!format) return /\b\d{1,2}:\d{2}:\d{2}\b/g
-  const shape = format.trim().replace(/%(.)|[^%\w\s]/g, (char, field: string | undefined) => field ? TIME_DIGITS[field] ?? "\\S+" : `\\${char}`)
-  return new RegExp(`(?<!\\d)${shape}(?!\\d)`, "g")
+/** What a time printed in this format looks like, if it is one that is new at each look. A day isn't, and a field not known here is left alone. */
+function timePrinted(format: string | undefined): RegExp | null {
+  if (!format) return /(?<![\d:])\d{1,2}:\d{2}:\d{2}(?!\d)/
+  const fields = [...format.matchAll(/%[-_0^#]?\d*(.)/g)].map(([, field]) => field!)
+  if (!fields.some((field) => "sNTRMS".includes(field)) || !fields.every((field) => Object.hasOwn(TIME_FIELDS, field))) return null
+  const shape = format.trim().replace(/%[-_0^#]?\d*(.)|[^\w\s]/g, (char, field: string | undefined) => field ? TIME_FIELDS[field]! : `\\${char}`)
+  return new RegExp(`(?<!\\d)${shape}(?!\\d)`)
+}
+
+/** What a command prints itself: the text after each `echo` or `printf`, with the variables it set filled in. */
+function shellHeadings(command: string): string[] {
+  let outer = shellSubstitutions(command).outer
+  for (const [, name, value] of outer.matchAll(/(?:^|[;&\n])\s*(\w+)=("[^"]*"|'[^']*'|[^\s;&|]*)(?=\s*(?:$|[;&\n]))/g)) {
+    outer = outer.replace(new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, "g"), () => value!.replace(/["']/g, ""))
+  }
+  return [...outer.matchAll(/\b(?:echo|printf)\s+((?:"[^"]*"|'[^']*'|[^\s;&|"']+|[ \t]+)*)/g)]
+    .flatMap(([, printed]) => printed!.replace(/^(?:-\w+\s+)+/, "").split(/["']|\\n|%\w|\$\{?\w+\}?/))
+    .map((text) => text.trim()).filter(Boolean)
 }
 
 /** A shell answer without what is new in it each time: the headings its own command prints, the time when it asks for one, and ages ("5 minutes ago"), which only say that time passed. */
 function shellSaid(command: string, answer: string): string {
-  let said = answer
-  let place = 0xe000
-  for (const [, printed] of shellSubstitutions(command).outer.matchAll(/\b(?:echo|printf)\s+((?:"[^"]*"|'[^']*'|[^\s;&|"']+|[ \t]+)*)/g)) {
-    for (const piece of printed!.replace(/^(?:-\w+\s+)+/, "").split(/["']|\\n|%\w|\$\{?\w+\}?/).map((text) => text.trim()).filter(Boolean)) {
-      // Its place in the command stands in for its words: a new heading says nothing, but `echo done` where `echo waiting` was does.
-      const mark = String.fromCharCode(place++)
-      said = said.replace(piece, () => mark)
-    }
-  }
+  // A heading's place in the command stands in for its words: a new one says nothing, but `echo done` where `echo waiting` was does.
+  let said = shellHeadings(command).reduce((left, heading, place) => left.replace(heading, () => String.fromCharCode(0xe000 + place)), answer)
   said = said.replace(/\b(?:an?|\d+) (?:second|minute|hour|day)s? ago\b/g, "")
-  for (const [, format] of command.matchAll(TIME_PRINTED)) said = said.replace(timePrinted(format), "")
+  // One time for each `date`: another that looks like it is part of the answer.
+  for (const [, format] of command.matchAll(TIME_PRINTED)) {
+    const time = timePrinted(format)
+    if (time) said = said.replace(time, "")
+  }
   return said
 }
 
 /** The arguments that hold the words a search looks for. */
 const SEARCHED_FOR = ["query", "q", "search", "term", "terms", "text", "pattern", "keyword", "keywords"]
 
-const NOTHING_FOUND = /\b(?:no|0|zero) (?:[\w-]+ ){0,3}(?:found|match(?:es|ed|ing)?|results?|hits)\b|\b(?:not|nothing|none) found\b|"(?:results|items|matches|hits|data)":\s*\[\s*\]/i
+const NOTHING_FOUND = /\b(?:no|0|zero) (?:[\w-]+ ){0,3}(?:found|match(?:es|ed|ing)?|results?|hits|named|called|for|with)\b|\b(?:not|nothing|none) (?:found|match(?:es|ed))\b|\b(?:could|can|did|was|were) ?(?:not|n['’]t) (?:able to )?(?:find|locate|match)\b|"(?:total|count)":\s*0\b/i
+
+/** Whether an answer says it found nothing: in words, or with an empty list of what the tool looks for (`guests` from `guest_lookup`). */
+function foundNothing(toolName: string, answer: string): boolean {
+  const name = toolName.toLowerCase()
+  return NOTHING_FOUND.test(answer) || [...answer.matchAll(/"(\w+)":\s*\[\s*\]/g)].some(([, list]) => /^(?:results|items|matches|hits|data)$/.test(list!) || name.includes(list!.toLowerCase().replace(/s$/, "")))
+}
 
 /**
  * A search's answer without the words it searched for, which an empty answer often repeats (`no guests found for "sam"`).
  * When it found nothing, any of its arguments may be those words. Otherwise an argument such as an id can be part of what was found.
  */
-function searchSaid(args: Record<string, unknown>, answer: string): string {
-  const names = NOTHING_FOUND.test(answer) ? Object.keys(args) : SEARCHED_FOR
+function searchSaid(toolName: string, args: Record<string, unknown>, answer: string): string {
+  const names = foundNothing(toolName, answer) ? Object.keys(args) : SEARCHED_FOR
   const words = names.map((name) => args[name]).filter((value): value is string => typeof value === "string" && value.length > 1)
   return words.reduce((said, word) => said.replaceAll(JSON.stringify(word).slice(1, -1), "").replaceAll(word, ""), answer)
 }
@@ -167,7 +189,7 @@ function whatItSays(toolName: string, args: Record<string, string>, shown: strin
   if (toolName === "shell") return shellSaid(String(args.command), shown)
   // Each look at a terminal is stamped with the time of the look.
   if (toolName === "shepherd_overview") return full.replace(/("currentScreen":\s*\{\s*"at":\s*)"[^"]*"/g, "$1\"\"")
-  return changesState ? shown : searchSaid(args, shown)
+  return changesState ? shown : searchSaid(toolName, args, shown)
 }
 
 function isKnownPollTool(toolName: string, args: Record<string, string>): boolean {

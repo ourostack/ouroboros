@@ -2170,7 +2170,7 @@ describe("shell commands that only look, for what counts as progress", () => {
     "STATE=$(gh pr view 1 --json state --jq .state); echo \"$STATE\"", "echo $(date +$(cat fmt))", "npm view sample version 2>/dev/null", "git fetch origin && git rev-parse origin/main",
     "/usr/bin/lsof -i :80 2>&1 | head", "cat notes # > not a write", "grep it\\'s notes", "ouro-v2 doctor", "FOO=1", "time cat notes", "grep x notes \\",
     `echo "$(gh pr view 1 --json state --jq '.state | select(. != null)')"`,
-    `echo "$(gh pr view "$(cat number)"`,
+    `echo "$(gh pr view "$(cat number)"`, "echo \"at `date`\"; gh pr checks 1",
   ])("sees that %s only looks", async (command) => {
     const { shellCommandLooksUp } = await import("../../repertoire/guardrails")
     expect(shellCommandLooksUp(command)).toBe(true)
