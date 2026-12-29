@@ -1,4 +1,5 @@
 import * as fs from "node:fs"
+import { createHash } from "node:crypto"
 import { Socket } from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -14,7 +15,7 @@ import { getCredentialStore } from "../../../repertoire/credential-access"
 
 vi.mock("@ouro.bot/friends", async original => ({
   ...await original<typeof import("@ouro.bot/friends")>(),
-  machineOwnerUsername: () => "fixture-owner",
+  machineOwnerUsername: () => login,
 }))
 
 const items = new Map<string, string>()
@@ -39,6 +40,7 @@ const args = ["--agent", "fixture", "--item", item]
 const get = ["vault", "item", "get", ...args]
 const output = vi.fn()
 const pipe = vi.fn(async (_text: string) => {})
+let login = "fixture-owner"
 let root: string
 let deps: OuroCliDeps
 
@@ -52,6 +54,7 @@ function linkOwner(trustLevel: string, admissionState?: string) {
 }
 
 beforeEach(() => {
+  login = "fixture-owner"
   root = fs.mkdtempSync(path.join(os.tmpdir(), "vault-item-get-"))
   linkOwner("family")
   deps = {
@@ -70,6 +73,29 @@ afterEach(() => {
 })
 
 describe("ouro vault item get", () => {
+  it("pipes the saved value when untrusted records also match the owner, but not for another login", async () => {
+    await runOuroCli(["vault", "item", "set", ...args, "--secret-field", "sample"], deps)
+    const friends = path.join(root, "fixture.ouro", "friends")
+    for (const [id, externalId] of [["stray-one", "fixture-owner@host-one"], ["stray-two", "fixture-owner@host-two"]]) {
+      fs.writeFileSync(path.join(friends, `${id}.json`), JSON.stringify({
+        id, name: id, trustLevel: "stranger",
+        externalIds: [{ provider: "local", externalId, linkedAt: "2026-12-27" }],
+      }))
+    }
+    let hash = ""
+    await runOuroCli(get, { ...deps, writePipe: async text => { hash = createHash("sha256").update(text).digest("hex") } })
+    expect(hash).toBe(createHash("sha256").update(value).digest("hex"))
+    login = "unrelated-login"
+    await expect(runOuroCli(get, deps)).rejects.toMatchObject({
+      code: "vault-item-denied", message: expect.stringMatching(/local.*family|family.*local/i),
+    })
+    expect(pipe).not.toHaveBeenCalled()
+    expect(JSON.stringify(output.mock.calls)).not.toContain(value)
+    fs.unlinkSync(path.join(friends, "owner.json"))
+    login = "fixture-owner"
+    await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-item-denied" })
+  })
+
   it("follows status after a save and pipes only the exact UTF-8 bytes, without a second copy", async ({ onTestFinished }) => {
     const events: string[] = []
     onTestFinished(registerGlobalLogSink(entry => { events.push(JSON.stringify(entry)) }))
@@ -121,8 +147,8 @@ describe("ouro vault item get", () => {
     await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
     linkOwner("family", "revoked")
     await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
-    fs.copyFileSync(path.join(root, "fixture.ouro", "friends", "owner.json"), path.join(root, "fixture.ouro", "friends", "duplicate.json"))
     linkOwner("family")
+    fs.copyFileSync(path.join(root, "fixture.ouro", "friends", "owner.json"), path.join(root, "fixture.ouro", "friends", "duplicate.json"))
     await expect(runOuroCli(get, deps)).rejects.toMatchObject(denied)
     fs.unlinkSync(path.join(root, "fixture.ouro", "friends", "duplicate.json"))
     fs.unlinkSync(path.join(root, "fixture.ouro", "friends", "owner.json"))

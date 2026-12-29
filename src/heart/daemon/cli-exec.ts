@@ -4174,8 +4174,9 @@ async function ownsVaultItem(agent: string, deps: OuroCliDeps): Promise<boolean>
   if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || !fs.lstatSync(friends, { throwIfNoEntry: false })?.isDirectory()) return false
   const owner = machineOwnerUsername()
   const records = await new FileFriendStore(friends).listAll()
-  const matches = records.filter(record => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
-  return matches.length === 1 && matches[0]!.trustLevel === "family" && matches[0]!.kind !== "agent" && matches[0]!.admissionState !== "revoked"
+  const matches = records.filter(record => record.trustLevel === "family" && record.kind !== "agent" && record.admissionState !== "revoked"
+    && record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
+  return matches.length === 1
 }
 
 function porkbunAccountForCompatibility(command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" | "vault.item.status" }>): string | undefined {
@@ -4505,8 +4506,11 @@ async function executeVaultItemGet(
   if (deps.isTTY || !deps.writePipe) {
     throw Object.assign(new Error(`A vault value goes only to a pipe, never to a terminal or file. Run: ${vaultItemPipeline(command)}`), { code: "private-protocol-required" })
   }
-  if (!ordinaryItemPath(item) || !(await ownsVaultItem(agent, deps).catch(() => false))) {
-    throw Object.assign(new Error("Only the linked local owner can pipe an ordinary item from this agent's vault. Check the agent and path with ouro vault item list."), { code: "vault-item-denied" })
+  if (!ordinaryItemPath(item)) {
+    throw Object.assign(new Error("This path is reserved or invalid, not an ordinary item. Find an ordinary path with ouro vault item list."), { code: "vault-item-denied" })
+  }
+  if (!(await ownsVaultItem(agent, deps).catch(() => false))) {
+    throw Object.assign(new Error(`Could not verify access: the agent context must match, and exactly one active family owner must be linked to this local login. Run ouro friend list --agent ${shellArg(agent)} and check the owner's local link and trust, or run as the linked owner.`), { code: "vault-item-denied" })
   }
 
   // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
