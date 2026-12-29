@@ -1108,6 +1108,11 @@ class HelperTests(unittest.TestCase):
                 version = subprocess.check_output([program, "-version"], env=world.env, text=True)
                 self.assertRegex(version, rf"^{tool} version 7\.1\b")
                 self.assertEqual(subprocess.check_output([program, "input"], env=world.env), b"")
+        with li.World("photo", li.Context(Path(".")), stub_ffmpeg=False) as world:
+            tools = world.home / ".local/bin"
+            self.assertTrue((tools / "whisper-cli").is_file())
+            for tool in ("ffmpeg", "ffprobe"):
+                self.assertFalse((tools / tool).exists())
 
     def test_temp_roots_fit_a_unix_socket_path(self) -> None:
         root = li.make_temp_root("t")

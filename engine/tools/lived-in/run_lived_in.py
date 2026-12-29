@@ -1777,6 +1777,7 @@ class World:
                  habits: Optional[Dict[str, str]] = None,
                  extra_senses: Tuple[str, ...] = (), a2a: bool = False,
                  stub_ffmpeg: bool = True) -> None:
+        self.stub_ffmpeg = stub_ffmpeg
         self.ctx = ctx
         self.label = label
         self.root = make_temp_root(label.lower())
@@ -1814,16 +1815,16 @@ class World:
         self.a2a_key_dir = self.root / "a2a-keys"
         self.env = isolated_env(self.home)
         # Only the isolated Linux package check needs real photo tools.
-        names = ("whisper-cli", "ffmpeg", "ffprobe") if stub_ffmpeg else ("whisper-cli",)
+        names = ("whisper-cli", "ffmpeg", "ffprobe") if self.stub_ffmpeg else ("whisper-cli",)
         tools = [self.home / ".local" / "bin" / t for t in names]
         model = self.state / "tools" / "whisper-cpp" / "models" / "ggml-base.en.bin"
         for path in (*tools, model):
             path.parent.mkdir(parents=True, exist_ok=True)
-            script = "#!/bin/sh\n"
+            path.write_text("#!/bin/sh\n")
             if path.name in ("ffmpeg", "ffprobe"):
                 # Both daemon setup and a stopped agent's doctor probe the pair.
-                script += f'if [ "$1" = -version ]; then echo "{path.name} version 7.1"; fi\n'
-            path.write_text(script)
+                with path.open("a") as script:
+                    script.write(f'if [ "$1" = -version ]; then echo "{path.name} version 7.1"; fi\n')
             path.chmod(0o755)
         if ctx.desk is not None:
             shutil.copytree(ctx.desk, self.home / DESK_CACHE)
