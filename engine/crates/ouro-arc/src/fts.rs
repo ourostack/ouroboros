@@ -1085,6 +1085,11 @@ pub fn record_due_ms(body: &Value) -> Option<u64> {
     extract_due(body).1
 }
 
+/// A record's first due field as written, and its parsed instant. A bare date retains its precision.
+pub fn record_due(body: &Value) -> (Option<String>, Option<u64>) {
+    extract_due(body)
+}
+
 /// A record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), as epoch milliseconds.
 pub fn record_time_ms(body: &Value) -> Option<u64> {
     extract_timestamp(body).map(|(at_ms, _)| at_ms)

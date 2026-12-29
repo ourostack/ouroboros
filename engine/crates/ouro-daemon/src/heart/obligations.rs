@@ -12,8 +12,8 @@
 
 use crate::heart::hand_off;
 use ouro_arc::{
-    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, format_iso8601_utc,
-    lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
+    ArcStore, Calendar, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due, record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -48,6 +48,51 @@ pub(crate) fn step_refs(brief: &str) -> impl Iterator<Item = &str> {
 /// time. `None` when it has neither.
 pub fn due_ms(due: Option<u64>, changed_ms: Option<u64>) -> Option<u64> {
     due.or_else(|| changed_ms.map(|t| t.saturating_add(DEFAULT_DUE_MS)))
+}
+
+/// Date-only deadlines expire at the following midnight; timestamps, including midnight ones,
+/// remain instants. Reading an old promise never rewrites its precision.
+pub(crate) struct Deadline {
+    pub at_ms: u64,
+    pub day: String,
+    pub date_only: bool,
+}
+
+impl Deadline {
+    pub fn overdue(&self, now_ms: u64) -> bool {
+        if self.date_only {
+            now_ms >= self.at_ms
+        } else {
+            now_ms > self.at_ms
+        }
+    }
+}
+
+pub(crate) fn deadline(body: &Value, owner_calendar: &Calendar) -> Option<Deadline> {
+    let explicit = body["dueZone"]
+        .as_str()
+        .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
+        .map(Calendar::new);
+    let calendar = explicit.as_ref().unwrap_or(owner_calendar);
+    let (raw, instant) = record_due(body);
+    if let Some(day) = raw.as_deref().map(str::trim).filter(|day| day.len() == 10)
+        && day.parse::<jiff::civil::Date>().is_ok()
+    {
+        return Some(Deadline {
+            at_ms: calendar.end(day)?.checked_add(1)?,
+            day: day.to_string(),
+            date_only: true,
+        });
+    }
+    let at_ms = due_ms(
+        instant,
+        record_time_ms(body).filter(|_| body["status"] != ASKED),
+    )?;
+    Some(Deadline {
+        at_ms,
+        day: calendar.day(at_ms),
+        date_only: false,
+    })
 }
 
 /// How a promise can end. The outcome is stored as the record's `status`.
