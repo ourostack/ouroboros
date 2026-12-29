@@ -280,8 +280,14 @@ pub(crate) fn acting(arc: &ArcStore, session: &str, message: Answering) -> Answe
     // What a wake orders itself, the chat hears of only if it gets through.
     match of(arc, of_wake(id).unwrap_or(id)) {
         Some(job) => job.acting(message).for_job(id).knowing(job.since_ms),
-        // Whose reminder it is isn't known.
-        None => message.sent_by(Some(String::new())),
+        // Whose reminder it is isn't known. It was asked for when it was made, and one that repeats
+        // means another each time.
+        None => {
+            let task = arc.get_scheduled_task(id).ok().flatten();
+            let made_ms = task.and_then(|t| t.body.created_at_ms.filter(|_| t.body.one_shot));
+            let knows_ms = made_ms.map_or(message.knows_ms(), |at| at.min(message.knows_ms()));
+            message.sent_by(Some(String::new())).knowing(knows_ms)
+        }
     }
 }
 
@@ -1277,11 +1283,18 @@ mod tests {
             ..HandOff::default()
         };
         keep(&arc, "handoff-2-cd", &old);
+        for (id, one_shot) in [("order-on-friday", true), ("order-every-friday", false)] {
+            let mut task = arc.wake_task(id.into(), "t".into(), "p".into(), "friend", 2);
+            task.one_shot = one_shot;
+            arc.create_scheduled_task(&task).unwrap();
+        }
         for (session, chat, by, job, since) in [
             ("handoff-1-ab", Some("teams:group"), "nora", true, 7),
             ("wake-handoff-1-ab-3", Some("teams:group"), "nora", true, 7),
             ("handoff-2-cd", Some("teams:group"), "", true, 0),
             ("water-the-plants", None, "", false, 5),
+            ("order-on-friday", None, "", false, 2),
+            ("order-every-friday", None, "", false, 5),
         ] {
             let message = Answering::new("m").sent_by(Some("kit".into())).knowing(5);
             let message = acting(&arc, &format!("scheduled:{session}"), message);
