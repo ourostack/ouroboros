@@ -16,7 +16,6 @@ use ouro_core::turn::ApprovalDisposition;
 use ouro_sense_sdk::{ComposedUi, OutboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use std::fmt::Display;
 
 /// Exact approval card identity carried across outbound journaling, delivery confirmation,
@@ -140,7 +139,14 @@ enum Card {
         min_trust: Trust,
         expires_at_ms: u64,
         ui: ComposedUi,
+        #[serde(default = "first_reply")]
+        first: usize,
     },
+}
+
+/// The number a card's replies start at when none was kept.
+pub(super) fn first_reply() -> usize {
+    1
 }
 
 /// Approval changes who can authorize the tool, not whose message the turn answers.
@@ -270,6 +276,7 @@ impl Decisions<'_> {
             min_trust: p.min_trust,
             expires_at_ms: p.expires_at_ms,
             ui: pending.ui.clone(),
+            first: pending.first,
         })?;
         Ok(())
     }
@@ -430,13 +437,13 @@ impl Decisions<'_> {
     }
 
     /// The cards still open at `now_ms`, read from the first card not yet settled. On the way,
-    /// it settles the cards that expired, an approval a newer one in its conversation replaced,
+    /// it settles the cards that expired, an approval a newer card in its conversation replaced,
     /// and any card that no longer reads back, then moves the settled mark up to the first card
     /// still open.
     pub fn restore(&self, now_ms: u64) -> Result<Restored> {
         let last = self.0.counter(OPENED)?;
         let settled = self.0.counter(SETTLED)?;
-        let mut approvals: HashMap<String, PendingApproval> = HashMap::new();
+        let mut approvals: Vec<(String, PendingApproval)> = Vec::new();
         let mut stale = Vec::new();
         for id in settled.saturating_add(1)..=last {
             if self.0.side_effect_payload(&fact("closed", id))?.is_some() {
@@ -458,6 +465,7 @@ impl Decisions<'_> {
                     min_trust,
                     expires_at_ms,
                     ui,
+                    first,
                 }) if expires_at_ms > now_ms => {
                     let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
                     let pending = PendingApproval {
@@ -473,11 +481,18 @@ impl Decisions<'_> {
                             expires_at_ms,
                         },
                         ui,
+                        first,
                         delivered,
                     };
-                    if let Some(older) = approvals.insert(conversation, pending) {
-                        stale.push((older.id, "replaced"));
-                    }
+                    approvals.retain(|(chat, older)| {
+                        let replaced = *chat == conversation
+                            && (pending.replaces(older) || pending.shares_numbers(older));
+                        if replaced {
+                            stale.push((older.id, "replaced"));
+                        }
+                        !replaced
+                    });
+                    approvals.push((conversation, pending));
                 }
                 Ok(_) => stale.push((id, "expired")),
                 Err(_) => stale.push((id, "unreadable")),
@@ -486,13 +501,11 @@ impl Decisions<'_> {
         for (id, reason) in &stale {
             self.close(*id, reason)?;
         }
-        let first_open = approvals.values().map(|p| p.id).min();
+        let first_open = approvals.first().map(|(_, p)| p.id);
         let now_settled = first_open.map_or(last, |id| id.saturating_sub(1));
         if now_settled > settled {
             self.0.incr_counter(SETTLED, now_settled - settled)?;
         }
-        let mut approvals: Vec<(String, PendingApproval)> = approvals.into_iter().collect();
-        approvals.sort_by_key(|(_, p)| p.id);
         Ok(Restored {
             approvals,
             settled: stale.len(),

@@ -944,6 +944,94 @@ fn a_pending_approval_still_answers_after_a_restart() {
     third.host.shutdown();
 }
 
+/// A runner whose `/ask <tool>` turns ask to run that tool, and whose others echo.
+fn asking_runner(clock: &Arc<ManualClock>) -> Arc<FnRunner> {
+    let clock = clock.clone();
+    let mut r = FnRunner::new(move |req, _| match req.text.split_once("/ask ") {
+        Some((_, tool)) => TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: format!("cp-{tool}"),
+            digest: format!("dig-{tool}"),
+            summary: format!("Run `{tool}`"),
+            min_trust: Trust::Friend,
+            expires_at_ms: clock.now_ms() + 15 * 60 * 1000,
+        }),
+        None => TurnReply::Text(format!("echo: {}", req.text)),
+    });
+    Arc::get_mut(&mut r).unwrap().resume = Box::new(|d: &ApprovalDecision| {
+        TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+    });
+    r
+}
+
+#[test]
+fn two_requests_waiting_in_one_chat_are_each_answered_by_their_own_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let say = |rig: &Rig, client: &SenseClient, rec: &Recorder, key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(rig));
+        rec.texts().last().unwrap().clone()
+    };
+    let card = say(&rig, &client, &rec, "m1", "/ask deploy");
+    assert!(
+        card.contains("Reply 1 to Approve\nReply 2 to Deny"),
+        "{card}"
+    );
+    let echo = say(&rig, &client, &rec, "m2", "is it raining?");
+    assert!(echo.contains("echo:"), "{echo}");
+    let card = say(&rig, &client, &rec, "m3", "/ask publish");
+    assert!(
+        card.contains("Reply 3 to Approve\nReply 4 to Deny"),
+        "{card}"
+    );
+
+    let which = "I can't tell which request you mean, so I did nothing. Still waiting:\n\n\
+                 - Run `deploy`: reply 1 to approve or 2 to deny\n\
+                 - Run `publish`: reply 3 to approve or 4 to deny";
+    assert_eq!(say(&rig, &client, &rec, "m4", "approve"), which);
+
+    // Both stay open through a restart, under the same numbers.
+    stop(rig, client);
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key, text| say(&rig, &client, &rec, key, text);
+    assert_eq!(said("m5", "approve"), which);
+    assert_eq!(said("m6", "3"), "cp-publish approved=true");
+    let stale = said("m7", "4");
+    assert!(
+        stale.contains("echo:"),
+        "a number no card has is only words"
+    );
+    assert_eq!(said("m8", "deny"), "cp-deploy approved=false");
+    stop(rig, client);
+}
+
+#[test]
+fn a_word_for_a_request_that_expired_never_answers_the_one_still_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    clock.advance(10 * 60 * 1000);
+    said("m2", "/ask publish");
+    clock.advance(6 * 60 * 1000);
+    let which = said("m3", "approve");
+    assert!(
+        which.ends_with("Still waiting:\n\n- Run `publish`: reply 3 to approve or 4 to deny"),
+        "{which}"
+    );
+    assert_eq!(said("m4", "approve"), "cp-publish approved=true");
+    stop(rig, client);
+}
+
 #[test]
 fn an_expired_approval_is_not_opened_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -3417,7 +3505,7 @@ impl FlakyApprovalCardSense {
 
 impl SenseHandler for FlakyApprovalCardSense {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains("Reply 1 to Approve") {
+        if self.fail_cards.load(Ordering::SeqCst) && p.text.contains(" to Approve") {
             return Err(RpcError::new(
                 -1,
                 "simulated outbound card delivery failure",
@@ -3436,6 +3524,36 @@ impl SenseHandler for FlakyApprovalCardSense {
         ActionResult::ok(&r.request_id, json!({"done": true}))
     }
     fn cancel_action(&self, _id: &str) {}
+}
+
+#[test]
+fn a_word_never_answers_the_older_card_while_a_newer_ones_delivery_is_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let sense = FlakyApprovalCardSense::new(false);
+    let client = connect_custom(&rig.host, "chat", "tok-chat", text_caps(), sense.clone());
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        sense.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    sense.fail_cards.store(true, Ordering::SeqCst);
+    said("m2", "/ask publish");
+    // The person may have seen the second card, so the word could mean either.
+    let which = said("m3", "approve");
+    assert!(
+        which.ends_with(
+            "- Run `deploy`: reply 1 to approve or 2 to deny\n\
+             - Run `publish`: I can't tell yet whether its card reached you"
+        ),
+        "{which}"
+    );
+    let early = said("m4", "3");
+    assert!(early.contains("hasn't been delivered yet"), "{early}");
+    assert_eq!(said("m5", "1"), "cp-deploy approved=true");
+    stop(rig, client);
 }
 
 #[test]
