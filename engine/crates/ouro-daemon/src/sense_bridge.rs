@@ -528,6 +528,9 @@ impl TurnRunner for DaemonTurnRunner {
     }
 
     fn run_beside(&self, req: &SenseTurnRequest, beside: &Beside) -> TurnReply {
+        if self.daemon.stopping.is_cancelled() {
+            return TurnReply::Deferred;
+        }
         let mut turn = self.turn(req);
         let chat = self.daemon.canonical_session(&beside.chat);
         let now = self.daemon.clock().now_ms();

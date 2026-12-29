@@ -2878,7 +2878,7 @@ impl Host {
             {
                 return false;
             }
-            if !job.is_control() && !runner.wait_ready() {
+            if !job.is_control() && !job.is_handed() && !runner.wait_ready() {
                 return false;
             }
             // The sense can disconnect while this conversation waits. Its next
@@ -2897,7 +2897,7 @@ impl Host {
         // waits; a failed attempt books the next replay.
         self.inner.replays.remove(&job.key);
         #[cfg(not(windows))]
-        if !job.is_control() && !self.inner.runner.wait_ready() {
+        if !job.is_control() && !job.is_handed() && !self.inner.runner.wait_ready() {
             return false;
         }
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
