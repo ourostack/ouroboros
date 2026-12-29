@@ -1279,8 +1279,7 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false)
-            .in_chat(),
+            .with_effect(Effect::Write, false),
         ]
     }
 

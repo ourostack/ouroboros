@@ -11,6 +11,7 @@ use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, 
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
@@ -678,6 +679,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
         "edit_file",
         "apply_patch",
         "voice_call",
+        "run_habit_now",
         "subagent_spawn",
         "subagent_wait",
     ];
@@ -708,6 +710,14 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             assert!(held.is_empty(), "{sense}: {held:?}");
         }
     }
+    for takes in [true, false] {
+        let mut req = text_from_nora("imessage", Trust::Family, "hello");
+        req.beside = Some(takes);
+        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+        w.daemon.run_turn_arc(&req, model).unwrap();
+        let request = w.model.requests().pop().unwrap();
+        assert!(!newest_prompt(&request).contains("start it with hand_off"));
+    }
     // Nobody's next message waits there, or the turn couldn't hand anything off.
     for (sense, trust) in [
         ("cli", Trust::Family),
@@ -729,6 +739,10 @@ fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
     let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
     let answered = Arc::new(OnceLock::<String>::new());
     let (daemon, heard) = (Arc::clone(&running), Arc::clone(&answered));
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let tried = AtomicBool::new(false);
     let w = world(model(move |prompt, request| {
         if prompt.contains("This job was handed to you") {
             // The job is at work, and Nora writes.
@@ -738,10 +752,13 @@ fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
             heard.set(report.text).unwrap();
             return Ok(say("Tram A is 2 euros cheaper."));
         }
-        Ok(if has_result(request) {
-            say("On it.")
-        } else {
+        // It tries to do the work itself first.
+        Ok(if !has_result(request) {
+            call("own", "shell", json!({"command": command}))
+        } else if !tried.swap(true, Ordering::SeqCst) {
             call("off", "hand_off", comparison())
+        } else {
+            say("On it.")
         })
     }));
     let _ = running.set(Arc::clone(&w.daemon));
@@ -749,6 +766,7 @@ fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
     let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
     let first = w.daemon.run_turn_arc(&req, model).unwrap();
     assert_eq!(first.text, "On it.");
+    assert!(!ran.exists(), "the chat did the work itself");
     assert!(answered.get().is_none());
     w.settle();
     assert_eq!(answered.get().map(String::as_str), Some("At nine."));

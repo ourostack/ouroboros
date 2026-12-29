@@ -5817,7 +5817,8 @@ impl Daemon {
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
         }
-        if hands_off(req) {
+        // A turn beside a busy one leaves the work to that one.
+        if hands_off(req) && req.beside.is_none() {
             lines.push(HANDS_OFF.into());
         }
         match (
