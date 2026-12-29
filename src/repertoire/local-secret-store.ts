@@ -40,7 +40,7 @@ export interface LocalSecretSlot {
 }
 
 export interface LocalSecretStore {
-  /** `haveCopy` says the caller has the secret elsewhere, so macOS Keychain gets seconds to answer, not time for a person to unlock it. */
+  /** `haveCopy` says the caller has the secret elsewhere, so a macOS Keychain that is locked, or can't say, is an error and nobody is asked to unlock it. */
   read(slot: LocalSecretSlot, options?: { haveCopy?: boolean }): string | null
   /** With `replace: false`, a macOS Keychain item that already exists is an error instead of being overwritten. */
   write(slot: LocalSecretSlot, secret: string, options?: { replace?: boolean; haveCopy?: boolean }): void
@@ -97,9 +97,14 @@ export function localSecretFile(kind: keyof typeof FILE_STORES, slot: LocalSecre
 
 type Ran = ReturnType<typeof run>
 
+const LOCKED = "the keychain is locked"
+const LOCK_STATUS_UNKNOWN = "the keychain's lock status could not be checked"
+
 /** What stands between a command and the keychain, in Ouro AX's `Blocked by <by>: <why>. Fix: <fix>.` words. */
 const KEYCHAIN_REFUSALS = [
   { says: /operation not permitted|unable to obtain authorization|SecKeychainSearchCreateFromAttributes: One or more parameters/i, because: "Blocked by the sandbox this command runs in: it closes the keychain. Fix: run it in a terminal, or from the owner's own chat with the agent." },
+  { says: new RegExp(`^${LOCKED}$`), because: "Blocked by macOS: it needs its password first. Fix: unlock it in Keychain Access, then try again." },
+  { says: /^the keychain's lock status could not be checked/, because: "Blocked by macOS: reading it could leave a password dialog behind. Fix: unlock the login keychain in Keychain Access, then try again." },
   { says: /user interaction is not allowed/i, because: "Blocked by macOS: the login keychain is locked, or this process is outside the person's login session (as over ssh). Fix: run it in a terminal on this Mac while its owner is logged in." },
 ]
 
@@ -147,16 +152,38 @@ function quoteSecurityArg(value: string): string {
 const SECURITY_ITEM_NOT_FOUND = 44
 // How long the keychain gets to answer, with macOS's password dialog up: v2's SAVE_WAIT (macos_keychain.rs, Ari's agents, 2026-12-23). Under the identity file lock's 45 s, so a second command outlasts it.
 const KEYCHAIN_WAIT_MS = 30_000
-// How long it gets when the caller has another copy, or it has just left this process waiting: a slugger-mini session 2026-12-29, for #4742; a guess, since an unlocked keychain answers in well under a second.
+// How long it gets with another copy, or after an unanswered request: #4759's author, 2026-12-29; a guess, since an unlocked keychain answers in well under a second.
 const KEYCHAIN_SHORT_WAIT_MS = 5_000
-// Reads block the whole process, and the daemon retries a vault it can't open, so only the first unanswered wait is the long one.
-let keychainSilent = false
+// The daemon retries a vault it can't open, and each read blocks it, so once nobody answered, or somebody pressed Cancel, it isn't asked again until the keychain is open.
+let keychainRefused = false
+const CANCELED = 128
+
+// Asking this opens no dialog, and neither the `security` tool nor Node can ask it: every `security` command that says so asks for the password.
+const KEYCHAIN_STATUS_SCRIPT = `ObjC.import("Security")
+const keychain = Ref(), status = Ref()
+const asked = $.SecKeychainCopyDefault(keychain) === 0 && $.SecKeychainGetStatus(keychain[0], status) === 0
+asked ? (status[0] & 1 ? "open" : "locked") : "unknown"`
+
+/** Only a confirmed open keychain can be read without risking an unlock dialog. */
+function keychainClosed(deps: LocalSecretDeps): Ran | null {
+  const asked = run(deps, "osascript", ["-l", "JavaScript", "-e", KEYCHAIN_STATUS_SCRIPT], undefined, KEYCHAIN_SHORT_WAIT_MS)
+  if (asked.timedOut) return asked
+  if (asked.status === 0 && asked.stdout === "open") return null
+  const detail = asked.status === 0 && asked.stdout === "locked"
+    ? LOCKED
+    : `${LOCK_STATUS_UNKNOWN}${asked.detail ? `: ${asked.detail}` : ""}`
+  return { status: null, stdout: "", detail, timedOut: false }
+}
 
 function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, input?: string): Ran {
-  const ran = run(deps, "security", args, input, haveCopy || keychainSilent ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
+  // The password dialog belongs to macOS. On macOS 26 it stayed up after the command that raised it had ended, however it
+  // ended (measured in run 52607709302). We cannot cancel that system-owned dialog, so only a first request without a copy may raise it.
+  const closed = haveCopy || keychainRefused ? keychainClosed(deps) : null
+  if (closed) return closed
+  const ran = run(deps, "security", args, input, haveCopy || keychainRefused ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
   // Only success shows it is open: a locked keychain still says that an item isn't there.
-  if (ran.timedOut) keychainSilent = true
-  else if (ran.status === 0) keychainSilent = false
+  if (ran.timedOut || ran.status === CANCELED) keychainRefused = true
+  else if (ran.status === 0) keychainRefused = false
   return ran
 }
 
