@@ -9,11 +9,11 @@
 use super::obligations::{PROMISE_KINDS, card_field};
 use ouro_arc::{ArcStore, day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms};
 use ouro_mind::now::ago;
-use ouro_mind::{DeskKind, DeskRecord};
+use ouro_mind::{DeskError, DeskKind, DeskRecord};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -375,24 +375,49 @@ pub(crate) fn past(
     past
 }
 
+/// Adds `text` to a file of the agent's record, and says which. Kept if bundle sync has git replace
+/// that file just then.
+pub(crate) fn record(
+    root: &Path,
+    kind: DeskKind,
+    name: &str,
+    text: &str,
+) -> Result<PathBuf, DeskError> {
+    let desk = DeskRecord::new(root);
+    let saving = ouro_arc::Saving::of(root, &desk.file(kind, name)?);
+    let path = desk.append(kind, name, text)?;
+    let end = if text.ends_with('\n') { "" } else { "\n" };
+    saving.added(format!("{text}{end}").as_bytes());
+    Ok(path)
+}
+
 /// Deletes `line` from `file` as it reads now, and says so in the diary.
-fn drop_line(root: &Path, file: &Path, line: &str, why: &str, now_ms: u64) -> std::io::Result<()> {
+pub(crate) fn drop_line(
+    root: &Path,
+    file: &Path,
+    line: &str,
+    why: &str,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    let saving = ouro_arc::Saving::of(root, file);
     let text = std::fs::read_to_string(file)?;
     let mut left: Vec<&str> = text.split('\n').collect();
     if let Some(at) = left.iter().position(|l| l.trim_end_matches('\r') == line) {
         left.remove(at);
         let mut new = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(root))?;
-        std::io::Write::write_all(&mut new, left.join("\n").as_bytes())?;
+        let left = left.join("\n");
+        std::io::Write::write_all(&mut new, left.as_bytes())?;
         new.as_file()
             .set_permissions(std::fs::metadata(file)?.permissions())?;
         new.persist(file)?;
+        saving.made(left.as_bytes());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let said = format!(
             "- {} dropped a line from psyche/{name} as it asked, since {why}: {line}",
             format_iso8601_utc(now_ms)
         );
         // The line is in the bundle's git history too.
-        let _ = DeskRecord::new(root).append(DeskKind::Diary, &day_from_ms(now_ms), &said);
+        let _ = record(root, DeskKind::Diary, &day_from_ms(now_ms), &said);
     }
     Ok(())
 }

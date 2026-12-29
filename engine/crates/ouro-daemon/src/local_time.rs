@@ -112,8 +112,11 @@ pub(crate) fn set_zone(
     let dir = path.parent().ok_or("no rhythm folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let tmp = dir.join(format!(".{friend_id}.{}.{now_ms}.tmp", std::process::id()));
-    std::fs::write(&tmp, format!("{file:#}\n")).map_err(|e| format!("cannot write: {e}"))?;
+    let text = format!("{file:#}\n");
+    std::fs::write(&tmp, &text).map_err(|e| format!("cannot write: {e}"))?;
+    let saving = ouro_arc::Saving::of(bundle_root, &path);
     std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace the rhythm file: {e}"))?;
+    saving.made(text.as_bytes());
     let r = rhythm(bundle_root, friend_id);
     Ok(serde_json::json!({
         "friend": name,
@@ -132,7 +135,7 @@ pub(crate) fn drop_quiet_hours(bundle_root: &Path, errors: &mut Vec<String>) -> 
     };
     let mut changed = 0;
     for path in entries.flatten().map(|entry| entry.path()) {
-        match drop_quiet_hours_in(&path) {
+        match drop_quiet_hours_in(bundle_root, &path) {
             Ok(did) => changed += usize::from(did),
             Err(e) => errors.push(format!(
                 "cannot drop quiet hours in {}: {e}",
@@ -143,7 +146,7 @@ pub(crate) fn drop_quiet_hours(bundle_root: &Path, errors: &mut Vec<String>) -> 
     changed
 }
 
-fn drop_quiet_hours_in(path: &Path) -> std::io::Result<bool> {
+fn drop_quiet_hours_in(bundle_root: &Path, path: &Path) -> std::io::Result<bool> {
     let Some(id) = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -160,8 +163,11 @@ fn drop_quiet_hours_in(path: &Path) -> std::io::Result<bool> {
         return Ok(false);
     }
     let tmp = path.with_file_name(format!(".{id}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, format!("{:#}\n", Value::Object(file)))?;
+    let text = format!("{:#}\n", Value::Object(file));
+    std::fs::write(&tmp, &text)?;
+    let saving = ouro_arc::Saving::of(bundle_root, path);
     std::fs::rename(&tmp, path)?;
+    saving.made(text.as_bytes());
     Ok(true)
 }
 

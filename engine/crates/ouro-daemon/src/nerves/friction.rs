@@ -96,11 +96,12 @@ fn writer(root: &Path) -> Result<File, String> {
     Ok(lock)
 }
 
-fn write_entry(dir: &Path, file_name: &str, entry: &Value) -> Result<(), String> {
+fn write_entry(root: &Path, file_name: &str, entry: &Value) -> Result<(), String> {
     let pretty = format!(
         "{}\n",
         serde_json::to_string_pretty(entry).map_err(|e| e.to_string())?
     );
+    let dir = friction_dir(root);
     let tmp = dir.join(format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
@@ -108,8 +109,11 @@ fn write_entry(dir: &Path, file_name: &str, entry: &Value) -> Result<(), String>
     ));
     std::fs::write(&tmp, pretty.as_bytes())
         .map_err(|e| format!("failed writing friction entry: {e}"))?;
-    std::fs::rename(&tmp, dir.join(file_name))
-        .map_err(|e| format!("failed committing friction entry: {e}"))
+    let path = dir.join(file_name);
+    let saving = ouro_arc::Saving::of(root, &path);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("failed committing friction entry: {e}"))?;
+    saving.made(pretty.as_bytes());
+    Ok(())
 }
 
 /// One `report_friction` call, its text already scrubbed of secrets.
@@ -289,7 +293,7 @@ pub(crate) fn record(
         entry["offer"] =
             json!({"id": random_hex(&OsRng, 8), "title": board.title, "machine":board.machine});
     }
-    write_entry(&dir, &file_name, &entry)?;
+    write_entry(bundle_root, &file_name, &entry)?;
     let mut out = receipt(&entry, report.board.as_ref().map(|b| b.machine.as_str()));
     out["recorded"] = json!(true);
     out["deduplicated"] = json!(deduplicated);
@@ -333,7 +337,7 @@ pub(crate) fn respond(
         let fp = entry["fingerprint"]
             .as_str()
             .ok_or("missing friction fingerprint")?;
-        write_entry(&friction_dir(root), &format!("{fp}.json"), &entry)?;
+        write_entry(root, &format!("{fp}.json"), &entry)?;
     }
     let mut out = receipt(&entry, Some(machine));
     if accepted_by(&entry).is_none() {
@@ -391,7 +395,7 @@ pub(crate) fn close(
         entry["status"] = json!(status);
         entry["resolution"] = json!(resolution);
         entry["resolved_ms"] = json!(now_ms);
-        write_entry(&dir, &file_name, &entry)?;
+        write_entry(bundle_root, &file_name, &entry)?;
         closed.push(fp.clone());
     }
     let backlog = Backlog::scan(bundle_root);
@@ -692,7 +696,7 @@ mod tests {
         let missing = dir.path().join("nope");
         let err = write_entry(&missing, "x.json", &json!({})).unwrap_err();
         assert!(err.contains("failed writing"), "{err}");
-        std::fs::create_dir_all(dir.path().join("x.json/inner")).unwrap();
+        std::fs::create_dir_all(friction_dir(dir.path()).join("x.json/inner")).unwrap();
         let err = write_entry(dir.path(), "x.json", &json!({})).unwrap_err();
         assert!(err.contains("failed committing"), "{err}");
     }

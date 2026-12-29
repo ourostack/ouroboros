@@ -48,6 +48,40 @@ fn err(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
     out.content
 }
 
+#[test]
+fn the_file_tools_leave_bundle_sync_a_copy_of_what_they_save_during_a_merge() {
+    let patch = "*** Begin Patch\n*** Update File: here.md\n@@\n-end\n+END\n*** End Patch";
+    for (tool, input) in [
+        ("write_file", json!({"path": "here.md", "content": "mine"})),
+        ("append_file", json!({"path": "here.md", "content": "mine"})),
+        (
+            "edit_file",
+            json!({"path": "here.md", "old": "end", "new": "END"}),
+        ),
+        ("apply_patch", json!({"patch": patch})),
+    ] {
+        // Its last line has no end, so `append_file` adds one.
+        let was = "start\nend";
+        let dir = workspace(&[("here.md", was), (".git/HEAD", ""), ("state/x", "")]);
+        let marker = dir.path().join(ouro_arc::MERGING);
+        std::fs::write(marker, ouro_arc::MERGING_FILES).unwrap();
+        match tool {
+            "apply_patch" => ok(&PatchTools::new(dir.path()), tool, input),
+            _ => ok(&FsTools::new(dir.path()), tool, input),
+        };
+        let saves = std::fs::read_dir(dir.path().join(ouro_arc::SAVED)).unwrap();
+        let saves: Vec<_> = saves.map(|save| save.unwrap().path()).collect();
+        let [save] = saves.as_slice() else {
+            panic!("{tool}: {saves:?}")
+        };
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(&save.join("was/here.md")), was, "{tool}");
+        let now = read(&dir.path().join("here.md"));
+        assert_eq!(read(&save.join("now/here.md")), now, "{tool}");
+        assert_ne!(now, was, "{tool}");
+    }
+}
+
 /// A workspace holding `files`, each a path and its text.
 fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

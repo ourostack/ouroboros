@@ -1008,7 +1008,12 @@ impl ScheduleTools {
             .collect();
         let text = format!("---\n{head}---\n{body}");
         std::fs::create_dir_all(path.parent()?).ok()?;
+        let root = self.bundle_root.as_deref();
+        let saving = root.map(|root| ouro_arc::Saving::of(root, path));
         std::fs::write(path, &text).ok()?;
+        if let Some(saving) = saving {
+            saving.made(text.as_bytes());
+        }
         Some(text)
     }
 
@@ -1092,7 +1097,9 @@ impl ScheduleTools {
             })?;
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
-        std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+        let saving = ouro_arc::Saving::of(root, &path);
+        std::fs::write(&path, &updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+        saving.made(updated.as_bytes());
         sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();

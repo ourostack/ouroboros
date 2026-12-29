@@ -74,10 +74,12 @@ pub(crate) fn edit_mcp(
         new.write_all(after.as_bytes()).map_err(write)?;
         let permissions = std::fs::metadata(&path).map_err(write)?.permissions();
         new.as_file().set_permissions(permissions).map_err(write)?;
+        let saving = ouro_arc::Saving::of(root, &path);
         if read()? != before {
             return Err("agent.json changed; no update written".into());
         }
         new.persist(&path).map_err(|e| write(e.error))?;
+        saving.made(after.as_bytes());
         Ok(())
     };
     if edited != text {
@@ -232,6 +234,137 @@ fn member(text: &str, object: usize, key: &str) -> Option<Range<usize>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn clock() -> std::sync::Arc<dyn ouro_core::Clock> {
+        std::sync::Arc::new(ouro_core::ManualClock::new(1))
+    }
+
+    fn run(tools: &dyn ouro_core::ToolExecutor, name: &str, input: Value) {
+        let call = ouro_core::ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            input,
+        };
+        let ctx = ouro_core::ToolContext {
+            bundle_id: "b".into(),
+            session_id: "s".into(),
+            trust: ouro_core::Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let done = tools.execute(&call, &ctx);
+        assert!(!done.is_error, "{name}: {}", done.content);
+    }
+
+    /// The daemon's saves to synced files, while sync may be replacing them.
+    #[test]
+    fn a_save_during_a_merge_leaves_a_copy_for_sync() {
+        type Save = fn(&Path);
+        let saves: [(&str, &str, Save); 11] = [
+            ("agent.json", r#"{"sync": {"enabled": true}}"#, |root| {
+                assert!(enable_sense(root, "teams", None).unwrap());
+            }),
+            (
+                "agent.json",
+                r#"{"sync": {"enabled": true}, "mcpServers": {"x": {"args": []}}}"#,
+                |root| {
+                    let before =
+                        r#"{"sync": {"enabled": true}, "mcpServers": {"x": {"args": []}}}"#;
+                    edit_mcp(root, before, "x", McpEdit::AutoUpdate(true), || true).unwrap();
+                },
+            ),
+            ("bundle-meta.json", r#"{"runtimeVersion": "1"}"#, |root| {
+                assert!(ouro_arc::update_bundle_runtime_version(root, "2").unwrap());
+            }),
+            ("friends/_rhythms/sam.json", "{}", |root| {
+                let zone = "Asia/Tokyo";
+                crate::local_time::set_zone(root, "sam", "Sam", zone, "person", 1).unwrap();
+            }),
+            (
+                "friends/_rhythms/sam.json",
+                r#"{"quietHours": 1}"#,
+                |root| assert_eq!(crate::local_time::drop_quiet_hours(root, &mut vec![]), 1),
+            ),
+            (
+                "desk/_friction/fp-1.json",
+                r#"{"fingerprint": "fp-1"}"#,
+                |root| {
+                    let report = crate::nerves::friction::Report {
+                        component: "door".into(),
+                        severity: "low".into(),
+                        symptom: "It sticks.".into(),
+                        fingerprint: Some("fp-1".into()),
+                        evidence: None,
+                        suggested_fix: None,
+                        board: None,
+                    };
+                    crate::nerves::friction::record(root, report, "chat", 1).unwrap();
+                },
+            ),
+            ("desk/_record/diary/1970-01-01.md", "Before.\n", |root| {
+                let tools = crate::DaemonTools::new(root.into(), clock());
+                let input = serde_json::json!({"text": "Mine."});
+                run(&tools, "desk_record_write", input);
+            }),
+            ("desk/_record/notes/friend-sam.md", "Before.\n", |root| {
+                let tools = crate::DaemonTools::new(root.into(), clock());
+                let input = serde_json::json!({"friend": "sam", "text": "Mine."});
+                run(&tools, "friend_note_write", input);
+            }),
+            (
+                "agent.json",
+                r#"{"was": 1, "sync": {"enabled": true}}"#,
+                |root| {
+                    // How a lane is switched.
+                    crate::models::write_atomically(
+                        &root.join("agent.json"),
+                        r#"{"sync": {"enabled": true}}"#,
+                    )
+                    .unwrap();
+                },
+            ),
+            ("psyche/TACIT.md", "Stay.\nDrop me.\n", |root| {
+                let tacit = root.join("psyche/TACIT.md");
+                crate::heart::notes::drop_line(root, &tacit, "Drop me.", "it is over", 1).unwrap();
+            }),
+            ("habits/walk.md", "---\ncadence: 1h\n---\nWalk.\n", |root| {
+                let store = ouro_arc::ArcStore::open(&root.join("state/ouro.db")).unwrap();
+                let tools = crate::heart::schedule_tools::ScheduleTools::new(store.into(), clock())
+                    .with_bundle_root(root.into());
+                let input = serde_json::json!({"id": "walk", "cadence": "2h"});
+                run(&tools, "tune_habit", input);
+            }),
+        ];
+        for (file, before, save) in saves {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join(file);
+            for folder in [
+                path.parent().unwrap(),
+                &root.join("state"),
+                &root.join(".git"),
+            ] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            std::fs::write(&path, before).unwrap();
+            std::fs::write(root.join(ouro_arc::MERGING), ouro_arc::MERGING_FILES).unwrap();
+            save(root);
+            let now = std::fs::read_to_string(&path).unwrap();
+            assert_ne!(now, before, "{file}");
+            let copied = std::fs::read_dir(root.join(ouro_arc::SAVED))
+                .unwrap()
+                .map(|copy| copy.unwrap().path())
+                .any(|copy| {
+                    let has = |side: &str, text: &str| {
+                        std::fs::read_to_string(copy.join(side).join(file))
+                            .is_ok_and(|copied| copied == text)
+                    };
+                    has("was", before) && has("now", &now)
+                });
+            assert!(copied, "{file}: {now}");
+        }
+    }
 
     #[test]
     fn an_mcp_switch_honours_a_new_pin_and_undoes_a_failed_handoff() {

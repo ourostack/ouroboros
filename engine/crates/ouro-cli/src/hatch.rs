@@ -834,6 +834,7 @@ fn slug(name: &str) -> String {
 fn know_on_telegram(root: &Path, person: &str, id: &str) -> Result<(), String> {
     let path = root.join(format!("friends/friend-{}.json", slug(person)));
     let said = |e: String| format!("{}: {e}", path.display());
+    let saving = ouro_arc::Saving::of(root, &path);
     let text = std::fs::read_to_string(&path).map_err(|e| said(e.to_string()))?;
     let mut friend: Value = serde_json::from_str(&text).map_err(|e| said(e.to_string()))?;
     let Some(ids) = friend["externalIds"].as_array_mut() else {
@@ -842,7 +843,10 @@ fn know_on_telegram(root: &Path, person: &str, id: &str) -> Result<(), String> {
     ids.retain(|known| known["provider"] != "telegram");
     let now = jiff::Timestamp::now().to_string();
     ids.push(json!({"provider": "telegram", "externalId": id, "linkedAt": now}));
-    std::fs::write(&path, format!("{friend:#}\n")).map_err(|e| said(e.to_string()))
+    let text = format!("{friend:#}\n");
+    std::fs::write(&path, &text).map_err(|e| said(e.to_string()))?;
+    saving.made(text.as_bytes());
+    Ok(())
 }
 
 fn mark_finished(root: &Path, person: &str) -> std::io::Result<()> {
