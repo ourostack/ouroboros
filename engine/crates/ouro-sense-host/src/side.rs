@@ -536,6 +536,7 @@ impl Host {
                 "key": key,
                 "params": job.params,
                 "bound_approval": Option::<InboundApprovalBinding>::None,
+                "ask": job.ask,
                 "side_turn": errand.key,
             });
             let event = InboundEvent {
@@ -557,7 +558,12 @@ impl Host {
         let turn = ReplayTurn {
             inbound_key: key.clone(),
             transport: job.params.transport.clone(),
-            payload: json!({"params": job.params, "bound_approval": null, "side_turn": side_turn}),
+            payload: json!({
+                "params": job.params,
+                "bound_approval": null,
+                "ask": job.ask,
+                "side_turn": side_turn,
+            }),
             attempts: 0,
             last_started_ms: None,
             last_error: None,

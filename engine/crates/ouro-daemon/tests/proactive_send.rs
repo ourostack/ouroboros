@@ -2166,3 +2166,181 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
         .collect();
     assert_eq!(names, ["Biscuit", "Biscuit"]);
 }
+
+/// Runs a job that books a table, and answers with what came of the call.
+struct Booker;
+
+impl ModelExecutor for Booker {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+        let blocks = request.messages.iter().flat_map(|m| &m.content);
+        let came_of_it = blocks
+            .into_iter()
+            .any(|b| matches!(b, Block::ToolResult { .. }));
+        let events = match came_of_it {
+            true => [
+                ModelEvent::Block(Block::text("Done with the table.")),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+            false => [
+                ModelEvent::Block(Block::tool_use("book-1", "book", json!({"for": "two"}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Ari's chat, where jobs `ids` were made and each now waits to book, asked about there.
+fn waiting_jobs(
+    ids: &[&str],
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+) {
+    let (world, clock) = World::at_send_time();
+    let store = world.daemon.arc_store().unwrap();
+    let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
+    for id in ids {
+        let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+            "id": id, "title": format!("Book {id}"), "prompt": "Book the table.",
+            "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
+            "enabled": true, "one_shot": true, "status": "active", "trust": "family",
+            "created_by_session": "imessage:ari", "created_at_ms": due,
+        }))
+        .unwrap();
+        store.create_scheduled_task(&task).unwrap();
+    }
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        Arc::new(Booker),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    let asked = world.outbox.wait_for(ids.len());
+    assert!(asked.iter().all(|(to, _)| to == "ari"), "{asked:?}");
+    (world, clock, scheduler)
+}
+
+impl World {
+    /// Ari writes `text`, and the turn that answers it ends. Returns what the model was shown.
+    fn ari_says(&self, text: &str) -> String {
+        let before = self.outbox.sent().len();
+        assert!(self.deliver_from(FAMILY_PHONE, "ari", text));
+        self.outbox.wait_for(before + 1);
+        assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
+        self.model.shown_with(text).pop().unwrap().1
+    }
+
+    fn job_said(&self, id: &str) -> String {
+        let history = self.history(&format!("scheduled:{id}"));
+        history.into_iter().map(|(_, text)| text + "\n").collect()
+    }
+
+    fn waiting(&self) -> usize {
+        let store = self.daemon.arc_store().unwrap();
+        store.list_approvals(None).unwrap().len()
+    }
+}
+
+#[test]
+fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    let asked = world.outbox.sent()[0].1.clone();
+    for part in [
+        "Book dinner",
+        "Run `book`",
+        "two",
+        "approve 101",
+        "deny 101",
+        "15 min",
+    ] {
+        assert!(asked.contains(part), "{part} in {asked}");
+    }
+    // The chat's own history holds the question, so its next turn knows what was asked.
+    assert_eq!(world.records("imessage:ari").len(), 1);
+    // Looking again asks nothing twice.
+    scheduler.tick();
+    assert_eq!(world.outbox.sent().len(), 1);
+
+    let shown = world.ari_says("approve");
+    assert!(
+        shown.contains("[This approved request 101 (Run `book`)."),
+        "{shown}"
+    );
+    assert_eq!(world.waiting(), 1, "the chat's turn ran nothing");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert!(world.job_said("dinner").contains("Done with the table."));
+    assert!(!world.job_said("dinner").contains("denied"));
+}
+
+#[test]
+fn two_jobs_can_each_wait_for_a_yes() {
+    let (world, _, scheduler) = waiting_jobs(&["lunch", "supper"]);
+    let shown = world.ari_says("approve");
+    assert!(shown.contains("approved and denied nothing"), "{shown}");
+    assert!(shown.contains("101") && shown.contains("102"), "{shown}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 2);
+
+    assert!(
+        world
+            .ari_says("deny 102")
+            .contains("[This denied request 102")
+    );
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1, "only the one it names");
+    assert!(world.ari_says("101").contains("[This approved request 101"));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_bare_yes_in_the_talk_approves_nothing() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    assert!(
+        world
+            .ari_says("Yes!")
+            .contains("approved and denied nothing")
+    );
+    // Nor does a stranger to the job, whatever they write.
+    let before = world.outbox.sent().len();
+    assert!(world.deliver_from(GUEST_PHONE, "ari", "approve 101"));
+    world.outbox.wait_for(before + 1);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+
+    // The same word sent as a reply to the question answers it.
+    let reply = InboundParams {
+        idempotency_key: world.next_key("inbound"),
+        transport: "imessage".into(),
+        conversation_id: "ari".into(),
+        thread_id: None,
+        sender_external_id: FAMILY_PHONE.into(),
+        sent_at: 1_000,
+        content_blocks: vec![ContentBlock::Text { text: "yes".into() }],
+        attachments: vec![],
+        transport_meta: json!({"reply_to": {"message_id": "imsg-1"}}),
+    };
+    world.plugin.as_ref().unwrap().send_inbound(&reply).unwrap();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn an_approval_nobody_answers_tells_its_job() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("dinner");
+    assert!(job.contains("Done with the table."), "it went on: {job}");
+    assert!(
+        world
+            .ari_says("approve 101")
+            .contains("approved and denied nothing")
+    );
+}

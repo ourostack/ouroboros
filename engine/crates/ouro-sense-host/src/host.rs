@@ -67,6 +67,10 @@ use std::time::{Duration, Instant};
 mod copies;
 pub use copies::{Copies, Say};
 
+#[path = "asks.rs"]
+mod asks;
+pub use asks::{Ask, AskAnswer, ask_send_key};
+
 #[path = "decisions.rs"]
 mod decisions;
 
@@ -197,6 +201,8 @@ struct Job {
     at: Instant,
     /// Approval card bound at ingress time before queuing.
     bound_approval: IngressApprovalContext,
+    /// What it did about the questions open in its chat; `waited` holds its line.
+    ask: Option<asks::AskReading>,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
     /// The side turn that had it, when it came in again after one.
@@ -989,6 +995,14 @@ fn short_reason(detail: &str, outage: bool) -> String {
 /// The longest reason a failure notice to the owner quotes.
 const SHORT_REASON_CHARS: usize = 80;
 
+/// `words` under the line code wrote about them, if it wrote one.
+fn under(line: Option<&str>, words: String) -> String {
+    match line {
+        Some(line) => format!("{line}\n{words}"),
+        None => words,
+    }
+}
+
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
@@ -1495,6 +1509,7 @@ impl Host {
             at: Instant::now(),
             params,
             bound_approval: IngressApprovalContext::NoneOpen,
+            ask: None,
             came_from: None,
             side_turn: None,
         };
@@ -2491,11 +2506,14 @@ impl Host {
         bound_approval: Option<InboundApprovalBinding>,
     ) -> Result<Option<u64>, String> {
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
+        // Read once, as it comes in, and journaled with it: a replay answers what was open then.
+        let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
         let payload = json!({
             "sense_id": sense_id,
             "key": key,
             "params": p,
             "bound_approval": bound_approval,
+            "ask": ask,
         });
         let outcome = self
             .inner
@@ -2512,16 +2530,22 @@ impl Host {
         let InboundOutcome::Fresh { seq } = outcome else {
             return Ok(None);
         };
+        if let Some(ask) = &mut ask {
+            self.keep_answer(&key, ask);
+        }
+        let waited = ask.as_ref().map(|ask| ask.note.clone());
         let steer = self.steer_guidance(sense_id, &p);
+        let steer = steer.map(|words| under(waited.as_deref(), words));
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
+            ask,
             burst: steer.is_some().then(String::new),
             files: unread_files(&p),
             at: Instant::now(),
             params: p,
             steer,
-            waited: None,
+            waited,
             saved: false,
             told: false,
             bound_approval: match bound_approval {
@@ -3128,7 +3152,9 @@ impl Host {
             {
                 return self.handle_control(ctx, intent);
             }
-            let active_approval = lock(&self.inner.approvals).get(&ck).cloned();
+            // What answers a job's question, or could be one, never answers the chat's own card.
+            let active_approval =
+                (lock(&self.inner.approvals).get(&ck).cloned()).filter(|_| ctx.job.ask.is_none());
             let approval_match = active_approval.as_ref().and_then(|pending| {
                 let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
                 Some((pending.clone(), granted))
@@ -3200,6 +3226,7 @@ impl Host {
                 return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
             }
             if active_approval.is_none()
+                && ctx.job.ask.is_none()
                 && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
                 && is_typed_approval_reply(&text)
             {
@@ -7175,13 +7202,20 @@ impl Host {
             (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
             (back, waited) => back.or(waited),
         };
+        let mut ask = (t.payload.get("ask"))
+            .and_then(|ask| serde_json::from_value::<asks::AskReading>(ask.clone()).ok());
+        if let Some(ask) = &mut ask {
+            self.keep_answer(&t.inbound_key, ask);
+        }
+        let waited = match (&ask, waited) {
+            (Some(ask), Some(waited)) => Some(format!("{waited}\n{}", ask.note)),
+            (Some(ask), None) => Some(ask.note.clone()),
+            (None, waited) => waited,
+        };
         let steer = joins
             .then(|| self.steer_guidance(sense_id, &params))
             .flatten();
-        let steer = steer.map(|words| match &waited {
-            Some(waited) => format!("{waited}\n{words}"),
-            None => words,
-        });
+        let steer = steer.map(|words| under(waited.as_deref(), words));
         Some(Job {
             sense_id: sense_id.to_string(),
             key: t.inbound_key,
@@ -7195,6 +7229,7 @@ impl Host {
             burst: None,
             at: Instant::now(),
             bound_approval,
+            ask,
             came_from: t.payload["came_from"]
                 .as_str()
                 .map(String::from)
