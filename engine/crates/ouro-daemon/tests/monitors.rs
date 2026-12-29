@@ -1394,6 +1394,16 @@ fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
         lines.as_array().unwrap().len()
     );
 
+    // Of long lines it gives only the latest 100 KB, so the answer still fits in the turn.
+    let long = "for n in 1 2; do printf \"READY $n \"; yes x | head -c 120000 | tr -d '\\n'; echo; \
+                done; echo written; sleep 60";
+    let long = watch(long).unwrap();
+    w.wait_output(&long, "written");
+    let lines = cancel(&long)["unsent_lines"].clone();
+    let lines: Vec<String> = serde_json::from_value(lines).unwrap();
+    assert!(lines.len() == 1 && lines[0].starts_with("READY 2 x"));
+    assert_eq!(lines[0].len(), "READY 2 ".len() + 60_000);
+
     // A wake still queued, with more printed since it. The answer may be lost, so asking again
     // gives the lines again, also after a scan.
     let queued =

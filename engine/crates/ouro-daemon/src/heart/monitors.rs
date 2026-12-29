@@ -72,6 +72,9 @@ const MAX_TO_REPEAT: usize = 1_000;
 // 1,000 lines: the agent on #4462 12-28, so a burst is given whole but a job printing nothing but
 // matches can't fill the database; guess, not measured
 const MAX_LAST_MATCHED: usize = 1_000;
+/// How long those lines are together, so that long ones still fit in the turn that asked.
+// 100,000 bytes: agent slugger-mini on #4462 12-29, about 25,000 tokens; guess, not measured
+const MAX_LAST_BYTES: usize = 100_000;
 /// How much of the job's output a wake carries.
 const TAIL_BYTES: usize = 1_500;
 
@@ -625,6 +628,8 @@ pub(super) fn end_cancelled(
         }
         WakeOn::Exit => {}
     }
+    keep_latest(&mut monitor.matched, MAX_LAST_BYTES);
+    keep_latest(&mut monitor.repeats, MAX_LAST_BYTES);
     // A job that couldn't be stopped is tried again by the next scan.
     if stopped {
         monitor.done = true;
@@ -636,6 +641,23 @@ pub(super) fn end_cancelled(
     Unsent {
         lines: monitor.matched,
         repeats: monitor.repeats,
+    }
+}
+
+/// Keeps the latest of `lines` that are at most `max` bytes together, and of a latest one longer
+/// than that, its start.
+fn keep_latest(lines: &mut Vec<String>, max: usize) {
+    let mut left = max;
+    let fit = lines.iter().rev().take_while(|line| {
+        let fits = line.len() <= left;
+        left = left.saturating_sub(line.len());
+        fits
+    });
+    let kept = fit.count().max(1);
+    lines.drain(..lines.len().saturating_sub(kept));
+    if let Some(line) = lines.first_mut().filter(|line| line.len() > max) {
+        let cut = (0..=max).rev().find(|at| line.is_char_boundary(*at));
+        line.truncate(cut.unwrap_or_default());
     }
 }
 

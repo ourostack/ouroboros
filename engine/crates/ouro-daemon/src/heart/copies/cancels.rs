@@ -86,7 +86,12 @@ impl Copies {
             if task.body.status == "cancelled" || (monitor.done && runs_here) {
                 continue;
             }
-            let (was, _) = self.store.cancel_scheduled_task_from(id)?;
+            let (mut was, _) = self.store.cancel_scheduled_task_from(id)?;
+            // A restart may have cut its turn off just before, which the scheduler hasn't seen to
+            // yet: no turn has that wake's lines now.
+            if was.status == "running" && was.claimed_at_ms.is_none_or(|at| at < self.began_ms) {
+                was.status = "interrupted".into();
+            }
             if let (Some(daemon), Some(jobs), true) = (&daemon, &jobs, runs_here) {
                 let (redactor, now_ms) = (daemon.redactor(), self.clock.now_ms());
                 let root = Some(self.place.bundle.as_path());
