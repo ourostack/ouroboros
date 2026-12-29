@@ -247,7 +247,7 @@ fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolEx
         return tools;
     }
     let mut kept = tools.descriptors();
-    kept.retain(|d| (d.effect == Effect::Read || d.in_chat) && !d.confirm);
+    kept.retain(|d| d.effect == Effect::Read || d.in_chat);
     let kept = kept.into_iter().map(|d| d.name).collect();
     Arc::new(NarrowedTools::new(tools, kept))
 }
@@ -7494,6 +7494,7 @@ impl Daemon {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
+        let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let Some(model) = child_model else {
             return base;

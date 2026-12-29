@@ -851,7 +851,8 @@ fn rest_after_approval_remembers_the_group_and_the_question_answered_before_the_
         fn descriptors(&self) -> Vec<ToolDescriptor> {
             vec![
                 ToolDescriptor::new("reserve", "Reserve a seat", json!({"type":"object"}))
-                    .with_effect(Effect::Consequential, true),
+                    .with_effect(Effect::Consequential, true)
+                    .in_chat(),
             ]
         }
         fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {

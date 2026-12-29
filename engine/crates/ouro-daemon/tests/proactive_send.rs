@@ -259,7 +259,8 @@ impl ToolExecutor for Book {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new("book", "Book a table.", json!({"type": "object"}))
-                .with_effect(Effect::Consequential, true),
+                .with_effect(Effect::Consequential, true)
+                .in_chat(),
         ]
     }
 

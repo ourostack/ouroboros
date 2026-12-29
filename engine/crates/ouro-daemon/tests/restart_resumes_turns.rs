@@ -75,13 +75,15 @@ impl ToolExecutor for NoteTool {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new("note", "Writes a note.", json!({"type": "object"}))
-                .with_effect(Effect::Write, false),
+                .with_effect(Effect::Write, false)
+                .in_chat(),
             ToolDescriptor::new(
                 "sign",
                 "Writes a note someone okayed.",
                 json!({"type": "object"}),
             )
-            .with_effect(Effect::Consequential, true),
+            .with_effect(Effect::Consequential, true)
+            .in_chat(),
         ]
     }
 

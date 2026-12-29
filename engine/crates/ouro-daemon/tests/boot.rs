@@ -423,7 +423,8 @@ impl ToolExecutor for Danger {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new("wire_money", "Send money.", json!({"type": "object"}))
-                .with_effect(Effect::Consequential, true),
+                .with_effect(Effect::Consequential, true)
+                .in_chat(),
         ]
     }
 
