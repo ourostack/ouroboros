@@ -1,3 +1,4 @@
+import type { FriendRecord } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../../nerves/runtime"
 import {
   runSenseTurn as defaultRunSenseTurn,
@@ -32,6 +33,8 @@ export type VoiceTtsDelivery =
 export interface VoiceLoopbackTurnOptions {
   agentName: string
   friendId: string
+  /** Who the call is with, when the phone transport has settled it. */
+  person?: FriendRecord
   sessionKey: string
   transcript: VoiceTranscript
   tts: VoiceTtsService
@@ -177,6 +180,7 @@ async function runRecordedVoiceTurn(options: VoiceLoopbackTurnOptions, said: { n
     agentName: options.agentName,
     channel: "voice",
     friendId: options.friendId,
+    ...(options.person ? { person: options.person } : {}),
     sessionKey: options.sessionKey,
     userMessage,
     latencyMode: "live",

@@ -36,6 +36,7 @@ import {
   verifyVoiceCallToken,
   type VoiceCallIdentity,
 } from "./call-auth"
+import { callerSession, callRecord, callRecordPrompt, carrierVouches, vouchedCalls } from "./caller-record"
 import { resolveLocalAudioFriend } from "./local-audio-identity"
 import { DisclosureTracker } from "./local-audio-disclosure"
 import { localAudioGreetingPrompt, localizeRealtimeInstructions } from "./local-audio-prompts"
@@ -635,16 +636,19 @@ function isSafeVoiceFriendId(id: string): boolean {
  * Resolve who is on a call. `friendId` may only come from server-side state (the outbound job
  * record), is validated as a safe id before any store read, and must match a record id exactly
  * (the store's display-name fallback is never used for voice). Everything else resolves from the
- * phone number, or from the call itself when there is none.
+ * phone number, or from the call itself when there is none. An inbound call is with the friend its
+ * number belongs to only when the carrier vouches for the number; any other gets a record of its own.
  */
 function friendHasPhone(friend: FriendRecord, phone: string): boolean {
   return friend.externalIds.some((externalId) => normalizeTwilioE164PhoneNumber(externalId.externalId) === phone)
 }
 
 async function resolveVoiceFriendContext(options: TwilioPhoneBridgeOptions, input: {
+  direction: string
   friendId?: string
   remotePhone?: string
   callSid: string
+  vouched: boolean
 }): Promise<ResolvedVoiceFriendContext> {
   const agentRoot = resolveTwilioPhoneAgentRoot(options)
   const friendStore = new FileFriendStore(path.join(agentRoot, "friends"))
@@ -665,10 +669,19 @@ async function resolveVoiceFriendContext(options: TwilioPhoneBridgeOptions, inpu
 
   const provider: IdentityProvider = remotePhone ? "imessage-handle" : "local"
   const externalId = remotePhone || friendIdFromCaller("", input.callSid)
+  if (input.direction !== "outbound") {
+    const onFile = remotePhone ? await friendStore.findByExternalId(provider, remotePhone) : null
+    // With no friends on file, a call gets its own record.
+    const known = remotePhone && input.vouched && (onFile || await friendStore.hasAnyFriends())
+    if (!known) {
+      const friend = callRecord(safeSegment(input.callSid), onFile)
+      return { friendId: friend.id, friendStore, resolved: { friend, channel: getChannelCapabilities("voice") } }
+    }
+  }
   const resolver = new FriendResolver(friendStore, {
     provider,
     externalId,
-    displayName: remotePhone || externalId,
+    displayName: externalId,
     channel: "voice",
   })
   const resolved = await resolver.resolve()
@@ -676,21 +689,24 @@ async function resolveVoiceFriendContext(options: TwilioPhoneBridgeOptions, inpu
 }
 
 /**
- * The friend id for an inbound call: resolved from the signed caller ID, never from
- * `defaultFriendId`. Falls back to a caller-derived id if the friend store is unreadable.
+ * Who an inbound call is with: resolved from the signed caller ID and the carrier's check, never from
+ * `defaultFriendId`. The call gets its own record if the friend store is unreadable.
  */
-async function inboundVoiceFriendId(options: TwilioPhoneBridgeOptions, from: string, callSid: string): Promise<string> {
+async function inboundVoiceFriend(options: TwilioPhoneBridgeOptions, call: { from: string; callSid: string; vouched: boolean }): Promise<FriendRecord> {
   try {
-    return (await resolveVoiceFriendContext(options, { remotePhone: from || undefined, callSid })).friendId
+    const { resolved } = await resolveVoiceFriendContext(options, {
+      direction: "inbound", remotePhone: call.from || undefined, callSid: call.callSid, vouched: call.vouched,
+    })
+    return resolved.friend
   } catch (error) {
     emitNervesEvent({
       level: "warn",
       component: "senses",
       event: "senses.voice_friend_resolve_error",
       message: "could not resolve the inbound caller to a friend record",
-      meta: { agentName: options.agentName, callSid: safeSegment(callSid), error: errorMessage(error) },
+      meta: { agentName: options.agentName, callSid: safeSegment(call.callSid), error: errorMessage(error) },
     })
-    return friendIdFromCaller(from, callSid)
+    return callRecord(safeSegment(call.callSid), null)
   }
 }
 
@@ -726,7 +742,7 @@ function realtimeGreetingInstructions(agentName: string, prompt: string): string
   return `You are ${agentName}. If you introduce yourself, use that name; never call yourself ChatGPT or an OpenAI assistant.\n${prompt}`
 }
 
-function callConnectedPrompt(params: Record<string, string>): string {
+function callConnectedPrompt(params: Record<string, string>, person?: FriendRecord): string {
   const from = params.From?.trim()
   const to = params.To?.trim()
   return [
@@ -734,8 +750,9 @@ function callConnectedPrompt(params: Record<string, string>): string {
     "This is the first audible turn in the call.",
     from ? `Twilio caller ID: ${from}.` : "Twilio did not provide caller ID.",
     to ? `Dialed line: ${to}.` : "Twilio did not provide the dialed line.",
+    callRecordPrompt(person),
     "Respond through the voice channel as yourself. Greet the caller naturally and briefly, then invite them to speak.",
-  ].join("\n")
+  ].filter(Boolean).join("\n")
 }
 
 export function outboundCallAnsweredPrompt(job: TwilioOutboundCallJob, params: Record<string, string>): string {
@@ -969,6 +986,7 @@ export class TwilioMediaStreamSession {
   private from = ""
   private to = ""
   private friendId = ""
+  private person: FriendRecord | undefined
   private sessionKey = ""
   private callDir = ""
   private utteranceIndex = 0
@@ -1077,7 +1095,9 @@ export class TwilioMediaStreamSession {
         ? this.identity.friendId
         : this.direction === "outbound"
           ? voiceFriendId(this.options, this.from, this.callSid)
-          : await inboundVoiceFriendId(this.options, this.from, this.callSid)
+          : (this.person = await inboundVoiceFriend(this.options, {
+              from: this.from, callSid: this.callSid, vouched: carrierVouches(this.identity.stirVerstat),
+            })).id
       this.sessionKey = twilioPhoneVoiceSessionKey({
         defaultFriendId: this.friendId,
         from: this.from,
@@ -1109,7 +1129,7 @@ export class TwilioMediaStreamSession {
       } else {
         this.enqueuePrompt({
           utteranceId: `twilio-${safeSegment(this.callSid)}-connected`,
-          promptText: callConnectedPrompt({ From: this.from, To: this.to }),
+          promptText: callConnectedPrompt({ From: this.from, To: this.to }, this.person),
           wasBargeIn: false,
         })
       }
@@ -1362,6 +1382,7 @@ export class TwilioMediaStreamSession {
       utterance: hold.turn,
       agentName: this.options.agentName,
       friendId: this.friendId,
+      person: this.person,
       sessionKey: this.sessionKey,
       transcript,
       tts: this.options.tts,
@@ -1668,6 +1689,7 @@ interface OpenAISipCallMetadata {
   outboundId: string
   reason: string
   friendId: string
+  vouched: boolean
 }
 
 interface OpenAISipPhoneSessionRegistry {
@@ -1823,6 +1845,7 @@ function admitOpenAISipCall(
       outboundId: identity.outboundId ?? "",
       reason: identity.reason ?? "",
       friendId: identity.friendId ?? "",
+      vouched: carrierVouches(identity.stirVerstat),
     },
   }
 }
@@ -1861,7 +1884,7 @@ function admitSipCall(options: TwilioPhoneBridgeOptions, pending: PendingVoiceCa
 }
 
 /* v8 ignore start -- unchanged SIP prompt and Realtime config helpers @preserve */
-function openAISipCallConnectedPrompt(metadata: OpenAISipCallMetadata, voiceStyle?: string): string {
+function openAISipCallConnectedPrompt(metadata: OpenAISipCallMetadata, voiceStyle?: string, person?: FriendRecord): string {
   const styleLine = voiceStyle?.trim()
     ? `Phone voice target for this first turn: ${voiceStyle.trim()}`
     : ""
@@ -1882,6 +1905,7 @@ function openAISipCallConnectedPrompt(metadata: OpenAISipCallMetadata, voiceStyl
     styleLine,
     metadata.from ? `Caller phone: ${metadata.from}.` : "Caller phone was not provided.",
     metadata.to ? `Dialed line: ${metadata.to}.` : "Dialed line was not provided.",
+    callRecordPrompt(person),
     "Respond through the voice channel as yourself. Greet the caller naturally and briefly, then invite them to speak.",
   ].filter(Boolean).join("\n")
 }
@@ -2069,6 +2093,7 @@ async function buildRealtimeVoiceInstructions(options: {
     "This is the same agent identity as every other Ouro surface. Voice is not a reduced or alternate self.",
     `Never identify yourself as ChatGPT, GPT, an AI model, an OpenAI assistant, or "powered by" any provider. You are ${options.agentName}. The transport voice and the realtime model are infrastructure, not identity. If a caller asks what you are, answer from your own identity (per IDENTITY/SOUL below); do not name the provider.`,
     options.friend ? `Resolved voice friend: ${options.friend.name || options.friend.id} (friendId=${options.friend.id}, trust=${options.friend.trustLevel ?? "friend"}, role=${options.friend.role ?? "friend"}). Use this same friend record and trust context for relationship awareness and tool permissions across voice, text, mail, and every other sense.` : "",
+    callRecordPrompt(options.friend),
     `Current native Realtime provider config for this call: model=${options.realtimeModel?.trim() || OPENAI_REALTIME_DEFAULT_MODEL}, voice=${options.realtimeVoice?.trim() || OPENAI_REALTIME_DEFAULT_VOICE}${options.realtimeVoiceSpeed === undefined ? "" : `, speed=${options.realtimeVoiceSpeed}`}.`,
     options.realtimeVoiceStyle?.trim()
       ? `Phone voice target: ${options.realtimeVoiceStyle.trim()}`
@@ -2290,9 +2315,11 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
             ownerAlone: local.ownerAlone,
           })
         : await resolveVoiceFriendContext(this.options, {
+            direction: this.direction,
             friendId: this.direction === "outbound" ? this.identity.friendId : undefined,
             remotePhone: this.from || undefined,
             callSid: this.callSid,
+            vouched: carrierVouches(this.identity.stirVerstat),
           })
       if (local && this.closed) return
       this.friendId = voiceContext.friendId
@@ -2595,6 +2622,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
       agentRoot: resolveTwilioPhoneAgentRoot(this.options),
       context: this.resolvedContext,
       friendStore: this.friendStore,
+      ...callerSession(this.direction, this.resolvedContext?.friend, this.sessionKey, this.sessionPath),
       voiceCall: {
         requestEnd: () => this.requestHangupFromTool(),
         playAudio: this.identity.local ? tonesOnly(play) : play,
@@ -2620,7 +2648,7 @@ export class TwilioOpenAIRealtimeMediaStreamSession implements TwilioMediaStream
           reason: this.outboundReason || "Voice call connected.",
           createdAt: new Date().toISOString(),
         }, { From: this.to, To: this.from })
-      : callConnectedPrompt({ From: this.from, To: this.to })
+      : callConnectedPrompt({ From: this.from, To: this.to }, this.resolvedContext?.friend)
     this.requestRealtimeResponse({ instructions: realtimeGreetingInstructions(this.options.agentName, promptText) })
   }
 
@@ -3443,9 +3471,11 @@ class OpenAISipPhoneSession {
       if (!sip) throw new Error("OpenAI SIP options are not configured")
 
       const voiceContext = await resolveVoiceFriendContext(this.options, {
+        direction: this.metadata.direction,
         friendId: this.metadata.friendId || undefined,
         remotePhone: this.metadata.from || undefined,
         callSid: this.metadata.callId,
+        vouched: this.metadata.vouched,
       })
       this.friendId = voiceContext.friendId
       this.friendStore = voiceContext.friendStore
@@ -3745,6 +3775,7 @@ class OpenAISipPhoneSession {
       agentRoot: resolveTwilioPhoneAgentRoot(this.options),
       context: this.resolvedContext,
       friendStore: this.friendStore,
+      ...callerSession(this.metadata.direction, this.resolvedContext?.friend, this.sessionKey, this.sessionPath),
       voiceCall: {
         requestEnd: () => this.requestHangupFromTool(),
         playAudio: (request) => this.playRealtimeAudioCue(request),
@@ -3956,7 +3987,7 @@ class OpenAISipPhoneSession {
     if (!this.openaiWs || this.openaiWs.readyState !== WebSocket.OPEN) return
     this.initialGreetingSent = true
     this.requestRealtimeResponse({
-      instructions: realtimeGreetingInstructions(this.options.agentName, openAISipCallConnectedPrompt(this.metadata, this.options.openaiRealtime?.voiceStyle)),
+      instructions: realtimeGreetingInstructions(this.options.agentName, openAISipCallConnectedPrompt(this.metadata, this.options.openaiRealtime?.voiceStyle, this.resolvedContext?.friend)),
     })
   }
 
@@ -4810,6 +4841,7 @@ async function runPhonePromptTurn(options: {
   safeCallSid: string
   utteranceId: string
   friendId: string
+  person?: FriendRecord
   sessionKey: string
   promptText: string
   afterPlayback: "record" | "redirect"
@@ -4826,6 +4858,7 @@ async function runPhonePromptTurn(options: {
   const turn = await runVoiceLoopbackTurn({
     agentName: options.bridgeOptions.agentName,
     friendId: options.friendId,
+    person: options.person,
     sessionKey: options.sessionKey,
     transcript,
     tts: options.bridgeOptions.tts,
@@ -5137,6 +5170,7 @@ async function handleIncoming(
   params: Record<string, string>,
   jobs: TwilioAudioStreamJobStore,
   pending: PendingVoiceCalls,
+  vouched: RecentIds,
 ): Promise<TwilioPhoneBridgeResponse> {
   const callSid = params.CallSid?.trim() || "incoming"
   const safeCallSid = safeSegment(callSid)
@@ -5146,9 +5180,12 @@ async function handleIncoming(
   const to = params.To?.trim() ?? ""
   // Inbound callers are identified by the signed caller ID, never by defaultFriendId.
   const sessionKey = twilioPhoneVoiceSessionKey({ from, to, callSid })
-  const legacyContext = async (): Promise<{ friendId: string; sessionKey: string }> => {
-    const friendId = await inboundVoiceFriendId(options, from, callSid)
-    return { friendId, sessionKey: twilioPhoneVoiceSessionKey({ defaultFriendId: friendId, from, to, callSid }) }
+  const stirVerstat = params.StirVerstat?.trim()
+  const vouchedFor = carrierVouches(stirVerstat)
+  if (vouchedFor) vouched.add(callSid)
+  const legacyContext = async (): Promise<{ friendId: string; person: FriendRecord; sessionKey: string }> => {
+    const person = await inboundVoiceFriend(options, { from, callSid, vouched: vouchedFor })
+    return { friendId: person.id, person, sessionKey: twilioPhoneVoiceSessionKey({ defaultFriendId: person.id, from, to, callSid }) }
   }
   const admit = (engine: TwilioPhoneConversationEngine, greetingJobId?: string): string => admitMediaStreamCall(options, basePath, pending, {
     callSid: params.CallSid?.trim() ?? "",
@@ -5158,7 +5195,7 @@ async function handleIncoming(
     to,
     engine,
     ...(greetingJobId ? { greetingJobId } : {}),
-    ...(params.StirVerstat?.trim() ? { stirVerstat: params.StirVerstat.trim() } : {}),
+    ...(stirVerstat ? { stirVerstat } : {}),
   })
   emitNervesEvent({
     component: "senses",
@@ -5181,7 +5218,7 @@ async function handleIncoming(
       from,
       to,
       engine: "openai-sip",
-      ...(params.StirVerstat?.trim() ? { stirVerstat: params.StirVerstat.trim() } : {}),
+      ...(stirVerstat ? { stirVerstat } : {}),
     }))
   }
 
@@ -5197,11 +5234,11 @@ async function handleIncoming(
     }
 
     try {
-      const { friendId, sessionKey: legacySessionKey } = await legacyContext()
+      const { friendId, person, sessionKey: legacySessionKey } = await legacyContext()
       await fs.mkdir(callDir, { recursive: true })
       const transcript = buildVoiceTranscript({
         utteranceId,
-        text: callConnectedPrompt(params),
+        text: callConnectedPrompt(params, person),
         source: "loopback",
       })
       const greetingJobId = safeSegment(utteranceId)
@@ -5216,6 +5253,7 @@ async function handleIncoming(
         runTurn: (onAudioChunk) => runVoiceLoopbackTurn({
           agentName: options.agentName,
           friendId,
+          person,
           sessionKey: legacySessionKey,
           transcript,
           tts: options.tts,
@@ -5251,12 +5289,12 @@ async function handleIncoming(
   }
 
   try {
-    const { friendId, sessionKey: legacySessionKey } = await legacyContext()
+    const { friendId, person, sessionKey: legacySessionKey } = await legacyContext()
     await fs.mkdir(callDir, { recursive: true })
     if (normalizeTwilioPhonePlaybackMode(options.playbackMode) === "stream") {
       const transcript = buildVoiceTranscript({
         utteranceId,
-        text: callConnectedPrompt(params),
+        text: callConnectedPrompt(params, person),
         source: "loopback",
       })
       const jobId = safeSegment(utteranceId)
@@ -5271,6 +5309,7 @@ async function handleIncoming(
         runTurn: (onAudioChunk) => runVoiceLoopbackTurn({
           agentName: options.agentName,
           friendId,
+          person,
           sessionKey: legacySessionKey,
           transcript,
           tts: options.tts,
@@ -5296,8 +5335,9 @@ async function handleIncoming(
       safeCallSid,
       utteranceId,
       friendId,
+      person,
       sessionKey: legacySessionKey,
-      promptText: callConnectedPrompt(params),
+      promptText: callConnectedPrompt(params, person),
       afterPlayback: "record",
     })
   } catch (error) {
@@ -5636,6 +5676,7 @@ async function handleRecording(
   params: Record<string, string>,
   jobs: TwilioAudioStreamJobStore,
   utteranceBridge: string,
+  vouched: RecentIds,
 ): Promise<TwilioPhoneBridgeResponse> {
   const recording = parseRecordingParams(params)
   if (!recording) {
@@ -5671,7 +5712,7 @@ async function handleRecording(
       ? streamedReplyTwiml(options, basePath, safeCallSid, jobId)
       : redirectTwiml(options.publicBaseUrl, basePath))
   }
-  const answer = answerRecording(options, basePath, params, jobs, recording, utteranceId, utteranceBridge)
+  const answer = answerRecording(options, basePath, params, jobs, recording, utteranceId, utteranceBridge, vouched)
   recordingsInFlight.set(inFlightKey, answer)
   try {
     return await answer
@@ -5708,6 +5749,7 @@ async function answerRecording(
   recording: NonNullable<ReturnType<typeof parseRecordingParams>>,
   utteranceId: string,
   utteranceBridge: string,
+  vouched: RecentIds,
 ): Promise<TwilioPhoneBridgeResponse> {
   const safeCallSid = safeSegment(recording.callSid)
   const safeRecordingSid = safeSegment(recording.recordingSid)
@@ -5717,9 +5759,12 @@ async function answerRecording(
   // Outbound calls are placed by us (defaultFriendId stays their fallback); inbound callers are
   // identified by the signed caller ID only.
   const outboundCall = (params.Direction ?? "").trim().toLowerCase().startsWith("outbound")
-  const friendId = outboundCall
-    ? voiceFriendId(options, recording.from, recording.callSid)
-    : await inboundVoiceFriendId(options, recording.from, recording.callSid)
+  const person = outboundCall ? undefined : await inboundVoiceFriend(options, {
+    from: recording.from,
+    callSid: recording.callSid,
+    vouched: vouched.has(recording.callSid),
+  })
+  const friendId = person?.id ?? voiceFriendId(options, recording.from, recording.callSid)
   const sessionKey = twilioPhoneVoiceSessionKey({
     defaultFriendId: outboundCall ? options.defaultFriendId : friendId,
     from: recording.from,
@@ -5767,6 +5812,7 @@ async function answerRecording(
             return await runVoiceLoopbackTurn({
               agentName: options.agentName,
               friendId,
+              person,
               sessionKey,
               transcript: turnTranscript,
               tts: options.tts,
@@ -5807,6 +5853,7 @@ async function answerRecording(
         safeCallSid,
         utteranceId: `${utteranceId}-nospeech`,
         friendId,
+        person,
         sessionKey,
         promptText: noSpeechPrompt(),
         afterPlayback: "redirect",
@@ -5819,6 +5866,7 @@ async function answerRecording(
     const turn = await runVoiceLoopbackTurn({
       agentName: options.agentName,
       friendId,
+      person,
       sessionKey,
       transcript,
       tts: options.tts,
@@ -5988,6 +6036,7 @@ export function createTwilioPhoneBridge(options: TwilioPhoneBridgeOptions): Twil
   const activeSipSessions = new ActiveOpenAISipSessions(utteranceBridge)
   const pendingCalls = options.pendingVoiceCalls ?? new PendingVoiceCalls()
   const recentSipWebhooks = new RecentIds()
+  const vouched = vouchedCalls()
 
   mediaStreams.on("connection", (ws: WebSocket) => {
     // A malformed frame makes `ws` emit `error`; with no listener that is an uncaught exception,
@@ -6095,7 +6144,7 @@ export function createTwilioPhoneBridge(options: TwilioPhoneBridgeOptions): Twil
         return textResponse(403, "invalid Twilio signature")
       }
 
-      if (routePath === `${basePath}/incoming`) return handleIncoming(options, basePath, params, jobs, pendingCalls)
+      if (routePath === `${basePath}/incoming`) return handleIncoming(options, basePath, params, jobs, pendingCalls, vouched)
       if (routePath === `${basePath}/stream-ended`) {
         // `<Connect action>` fires when the stream ends. A normal end just hangs up; a call whose
         // stream was refused (or never connected) hears the failure line instead of dead air.
@@ -6119,7 +6168,7 @@ export function createTwilioPhoneBridge(options: TwilioPhoneBridgeOptions): Twil
         if (suffix === undefined) return handleOutgoing(options, basePath, outboundId, params, jobs, pendingCalls)
       }
       if (routePath === `${basePath}/listen`) return handleListen(options, basePath)
-      if (routePath === `${basePath}/recording`) return handleRecording(options, basePath, params, jobs, utteranceBridge)
+      if (routePath === `${basePath}/recording`) return handleRecording(options, basePath, params, jobs, utteranceBridge, vouched)
       return textResponse(404, "not found")
     },
     handleUpgrade(request, socket, head): boolean {

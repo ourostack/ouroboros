@@ -87,9 +87,12 @@ and audit.
 Phone transports resolve the caller into the same friend graph used by text,
 mail, and other senses. An explicit friend id is honored only when it names an
 existing friend record; otherwise a normalized phone number resolves through the
-canonical `imessage-handle` external id. Voice trust and tool permissions must
-therefore follow the known friend record instead of creating a phone-only
-stranger identity.
+canonical `imessage-handle` external id. Voice trust and tool permissions follow
+that friend record on calls the agent places, and on inbound calls whose number
+the carrier confirms (`StirVerstat` is `TN-Validation-Passed-A`). Any other
+inbound call has a session of its own and a record that lasts for that call and
+is never written to the friend store, and the agent is told not to guess who it
+is. Trust on such a call is limited (`src/senses/voice/caller-record.ts`).
 
 Remaining media questions before replacing Twilio Media Streams:
 
@@ -252,7 +255,7 @@ Phone calls reach the agent through two public doors: the signed Twilio webhooks
 - **A short-lived token proves the connection belongs to that webhook.** The webhook mints an HMAC-SHA256 token (purpose `stream` or `sip`, agent, CallSid, direction, expiry and a nonce; SIP tokens also cover the caller and line) and hands it over as the `OuroToken` stream parameter or the `X-Ouro-Call-Token` SIP header. The first `start` message must carry it; the bridge verifies the signature in constant time, checks agent, CallSid, purpose and expiry, and consumes the registry record so the token works once. The session class (cascade or Realtime) is chosen from the consumed record, never from the URL.
 - **Refusals close the connection.** A stream with no valid token, a replayed token, a restart that lost its record, or a second live stream for the same CallSid is closed and logged (`senses.voice_media_stream_rejected`). A stream that never sends `start` is closed after 10 seconds. OpenAI SIP webhooks without a valid token are rejected with a `reject` call to OpenAI and never accepted; duplicate `call_id` and webhook ids are ignored.
 - **A refused call does not go quiet.** The Media Stream `<Connect>` carries an `action` callback (`/stream-ended`). If the stream was refused or never connected, the callback returns a short spoken failure line and hangs up; after a normal call it simply hangs up.
-- **Friend lookup is not path-reachable.** Friend ids are validated (`[A-Za-z0-9._-]`, up to 128 characters, not `.` or `..`) and matched exactly before they touch the friend store. `defaultFriendId` never identifies an inbound caller on any transport; unknown callers become their own friend records.
+- **Friend lookup is not path-reachable.** Friend ids are validated (`[A-Za-z0-9._-]`, up to 128 characters, not `.` or `..`) and matched exactly before they touch the friend store. `defaultFriendId` never identifies an inbound caller on any transport; a caller whose number the carrier confirms but nobody has becomes their own friend record, and a call without that confirmation has a record for that call only.
 - **One bad call cannot kill the process.** A failed transcript save is logged and the call continues, and the voice process logs stray unhandled rejections and exceptions (`senses.voice_process_error`) instead of exiting.
 
 The OpenAI SIP leg depends on OpenAI forwarding the custom `X-Ouro-*` headers from the SIP URI. If they are absent the call fails closed (it is rejected), so confirm header forwarding with a live call before relying on SIP.

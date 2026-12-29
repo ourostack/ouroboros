@@ -265,4 +265,18 @@ describe("RecentIds", () => {
     expect(ids.add("a")).toBe(true)
     expect(new RecentIds().add("x")).toBe(true)
   })
+
+  it("says whether it has an id without adding it", () => {
+    let now = 0
+    const ids = new RecentIds({ ttlMs: 1_000, now: () => now })
+    expect(ids.has("a")).toBe(false)
+    expect(ids.add("a")).toBe(true)
+    expect(ids.has("a")).toBe(true)
+    now = 1_001
+    expect(ids.has("a")).toBe(false)
+    expect(new RecentIds().has("x")).toBe(false)
+    const live = new RecentIds()
+    live.add("x")
+    expect(live.has("x")).toBe(true)
+  })
 })
