@@ -40,6 +40,8 @@ tempfile.workspace = true
 ureq.workspace = true
 url = "2"
 zeroize.workspace = true
+# The control API is plain HTTP on this machine, so its client needs no TLS.
+control-ureq = { version = "3.6.1", package = "ureq", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 uds_windows.workspace = true
