@@ -97,36 +97,52 @@ function normalizeOutcome(result: string, success: boolean): Record<string, unkn
   }
 }
 
-/** What another agent said in its answer. The rest of a task (its id, its times, our own words handed back) is new each time and says nothing, and a history that grows by the same words says nothing new. */
+/** What another agent said in its answer. The rest (ids, times, our own words handed back) is new each time and says nothing, and a history that grows by the same words says nothing new. */
 function agentSaid(answer: string): unknown {
+  type Reply = Partial<A2ATask & A2AMessage>
+  let reply: Reply & { task?: Reply; message?: Reply }
   try {
-    const task = JSON.parse(answer) as A2ATask
-    const said = (message?: A2AMessage) => message && !/user$/i.test(message.role) ? message.parts : []
-    return { state: task.status.state, said: [...new Set([...task.history.flatMap(said), ...said(task.status.message)].map(stableStringify))], made: (task.artifacts ?? []).map((artifact) => artifact.parts) }
+    reply = JSON.parse(answer) as typeof reply
   } catch {
     // A sealed message's receipt, or a refusal, is plain text.
     return answer
   }
+  // Other agents' answers come in the shape they were sent: a task or a message, bare or wrapped, with or without a history.
+  const { status, history = [], artifacts = [], parts } = reply.task ?? reply.message ?? reply
+  if (!status && !parts) return answer
+  const said = [...history, ...(status?.message ? [status.message] : [])].flatMap((message) => /user$/i.test(message.role) ? [] : message.parts)
+  return { state: status?.state, said: [...new Set([...said, ...(parts ?? [])].map(stableStringify))], made: artifacts.map((artifact) => artifact.parts) }
 }
 
-/** A shell answer without what its own command put there: the headings it echoes, and the time when it asks for one. Ages ("5 minutes ago") only say that time passed. */
+/** A shell answer without what its own command put there: the headings it prints, and the time when it asks for one. Ages ("5 minutes ago") only say that time passed. */
 function shellSaid(command: string, answer: string): string {
-  const lines = answer.split("\n").map((line) => line.trim())
-  for (const [, , quoted, bare] of command.matchAll(/\b(?:echo|printf)\s+(?:(["'])(.*?)\1|([^\s;&|"'][^;&|"'\n]*))/g)) {
-    const at = lines.indexOf((quoted ?? bare)!.replace(/\\n$/, "").trim())
-    if (at >= 0) lines.splice(at, 1)
+  let said = answer
+  for (const [, printed] of command.matchAll(/\b(?:echo|printf)\s+((?:"[^"]*"|'[^']*'|[^\s;&|"']+|[ \t]+)*)/g)) {
+    // Each fixed piece goes once, so the same word from the check itself still counts.
+    for (const piece of printed!.replace(/^(?:-\w+\s+)+/, "").split(/["']|\\n|%\w|\$\([^()]*\)|\$\{?\w+\}?/)) said = said.replace(piece.trim(), "")
   }
-  const said = lines.join("\n").replace(/\b(?:an?|\d+) (?:second|minute|hour|day)s? ago\b/g, "")
-  return /\bdate\b/.test(command) ? said.replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\b1\d{9}\b/g, "") : said
+  said = said.replace(/\b(?:an?|\d+) (?:second|minute|hour|day)s? ago\b/g, "")
+  if (!/\bdate\b/.test(command)) return said
+  // `date +%H%M%S` prints a line of nothing but digits.
+  return said.replace(/^[ \t]*\d[\d:._TZ+-]*[ \t]*$/m, "").replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\b1\d{9}\b/g, "")
+}
+
+/** The arguments that hold the words a search looks for. */
+const SEARCHED_FOR = ["query", "q", "search", "term", "terms", "text", "pattern", "keyword", "keywords"]
+
+/** A search's answer without the words it searched for, which an empty answer often repeats (`no guests found for "sam"`). */
+function searchSaid(args: Record<string, unknown>, answer: string): string {
+  const words = SEARCHED_FOR.map((name) => args[name]).filter((value): value is string => typeof value === "string" && value.length > 1)
+  return words.reduce((said, word) => said.replaceAll(JSON.stringify(word).slice(1, -1), "").replaceAll(word, ""), answer)
 }
 
 /** What an answer says, without what is new in it every time whether or not anything happened. */
-function whatItSays(toolName: string, args: Record<string, string>, shown: string, full: string): unknown {
+function whatItSays(toolName: string, args: Record<string, string>, shown: string, full: string, changesState: boolean): unknown {
   if (toolName === "a2a_send_message" || toolName === "a2a_get_task") return agentSaid(full)
   if (toolName === "shell") return shellSaid(String(args.command), shown)
   // Each look at a terminal is stamped with the time of the look.
   if (toolName === "shepherd_overview") return full.replace(/("currentScreen":\s*\{\s*"at":\s*)"[^"]*"/g, "$1\"\"")
-  return shown
+  return changesState ? shown : searchSaid(args, shown)
 }
 
 function isKnownPollTool(toolName: string, args: Record<string, string>): boolean {
@@ -245,17 +261,15 @@ const ADDRESSED_BY: Record<string, readonly string[]> = {
 }
 
 /**
- * What makes a message to another agent a new one: who gets it. Unlike a person, it can answer in the same call, so a
- * message in new words still gets somewhere when its answer is new.
+ * Messages to another agent, which can answer in the same call. New words that get an old answer count as a lookup does:
+ * a run of different questions may well get "yes" each time, but not for ever.
  */
-const ANSWERED_BY: Record<string, string> = { a2a_send_message: "friend_id", coding_send_input: "sessionId" }
+const ANSWERED = new Set(["a2a_send_message", "coding_send_input"])
 
 function askedFor(toolName: string, args: Record<string, string>): Record<string, unknown> {
   const addressed = ADDRESSED_BY[toolName]
-  const answeredBy = ANSWERED_BY[toolName]
   // How long it waited first, or a comment, doesn't make a shell command another command.
   if (toolName === "shell") return { toolName, command: shellWithoutComments(String(args.command)).replace(/\bsleep\s+[\d.]+[smhd]?\s*(?:;|&&)?\s*/g, ""), cwd: args.cwd ?? "" }
-  if (answeredBy) return { toolName, to: args[answeredBy] }
   if (addressed) return { toolName, to: addressed.map((name) => args[name] ?? "") }
   // A reason says why it asks, so another wording of it asks for the same thing.
   const { reason: _reason, ...asked } = args
@@ -266,9 +280,9 @@ function askedFor(toolName: string, args: Record<string, string>): Record<string
  * Records a finished call. Returns whether it got the turn somewhere, which is what lets a turn go on:
  * - an answer its tool had not given this turn does, even to a repeated call (the next page, a job further along);
  * - so does a new call that changes something;
- * - a new lookup with an old answer (a search that finds nothing again) does until NOTHING_NEW_LIMIT of them come in a row;
+ * - a new lookup with an old answer (a search that finds nothing again), or a new message to another agent, does until NOTHING_NEW_LIMIT of them come in a row;
  * - an answer that says the call failed is never something new, however it is worded, so it counts as an old one;
- * - what only looks new (a time, our own words handed back, another wording for the same agent) is not;
+ * - what only looks new (a time, our own words handed back) is not;
  * - a failed call, and one that repeats both an earlier call and an earlier result, does not.
  */
 export function recordToolOutcome(
@@ -284,13 +298,13 @@ export function recordToolOutcome(
 ): boolean {
   const callHash = digest(normalizeArgs(toolName, args))
   const outcomeHash = digest(normalizeOutcome(result, success))
-  const says = whatItSays(toolName, args, result, fullResult)
+  const says = whatItSays(toolName, args, result, fullResult, changesState)
   const outcomeKey = `${toolName}:${digest(normalizeOutcome(typeof says === "string" ? says : stableStringify(says), success))}`
   // Kept apart, so the retry that works after an answer that says it failed is still a new call.
   const askedHash = `${saysItFailed ? "failed:" : ""}${digest(askedFor(toolName, args))}`
   const newCall = !state.askedHashes.has(askedHash)
   const newOutcome = !state.outcomeHashes.has(outcomeKey)
-  const somethingNew = !saysItFailed && (newOutcome || (newCall && changesState))
+  const somethingNew = !saysItFailed && (newOutcome || (newCall && changesState && !ANSWERED.has(toolName)))
   if (success) state.nothingNew = somethingNew ? 0 : state.nothingNew + 1
   // A retry after a failed try is still to be done.
   if (success) state.askedHashes.add(askedHash)

@@ -79,7 +79,8 @@ function mcpToolCard(server: string, tool: McpToolInfo, surfacedName: string, re
 
 const LOOKUP_WORDS = new Set(["search", "find", "get", "list", "lookup", "query", "read", "fetch", "show", "view", "describe", "count", "recall", "status"])
 const LOOKUP_ENDINGS = new Set(["search", "lookup"])
-const CHANGE_WORDS = new Set(["create", "update", "delete", "remove", "set", "add", "save", "start", "stop", "clear"])
+/** Any of these in a name means it may change something, `or` and `and` because they join a second job on. */
+const CHANGE_WORDS = new Set(["create", "update", "delete", "remove", "set", "add", "save", "replace", "insert", "write", "edit", "send", "mark", "execute", "or", "and"])
 
 /**
  * Whether an MCP tool only looks things up: by its own hint, or without one by its name (`search_guests`, `guest_lookup`,
@@ -90,8 +91,7 @@ function mcpToolLooksUp(server: string, tool: McpToolInfo): boolean {
   if (hint !== undefined) return hint === true
   const ownName = tool.name.startsWith(`${server}_`) ? tool.name.slice(server.length + 1) : tool.name
   const words = ownName.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/)
-  if (words.includes("or") || words.includes("and")) return false
-  return LOOKUP_WORDS.has(words[0]!) || (LOOKUP_ENDINGS.has(words.at(-1)!) && !CHANGE_WORDS.has(words[0]!))
+  return !words.some((word) => CHANGE_WORDS.has(word)) && (LOOKUP_WORDS.has(words[0]!) || LOOKUP_ENDINGS.has(words.at(-1)!))
 }
 
 /**

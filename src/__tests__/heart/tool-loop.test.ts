@@ -241,22 +241,51 @@ describe("tool loop guard", () => {
     expect([edit(), edit("/a"), edit("/b"), edit("/a")]).toEqual([true, true, true, false])
   })
 
-  it("counts another agent's new words as progress, not new ids, times, wordings or a longer history of the same words", async () => {
+  /** Whether each of many calls counted, so a loop shows as a run that ends and an exchange as one that doesn't. */
+  const counted = async (toolName: string, calls: number, args: (n: number) => Record<string, string>, answer: (n: number) => string) => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
     const state = createToolLoopState()
-    let asked = 0
-    const history: unknown[] = []
-    const ask = (friend: string, reply: string, status: Record<string, unknown> = {}, more: Record<string, unknown> = {}) => {
-      history.push({ role: "ROLE_USER", messageId: `ask-${++asked}`, parts: [{ text: `any news? ${asked}` }] }, { role: "agent", messageId: `reply-${asked}`, parts: [{ text: reply }] })
-      const task = JSON.stringify({ id: `task-${asked}`, status: { state: "TASK_STATE_COMPLETED", timestamp: `2027-01-01T00:00:0${asked}Z`, ...status }, history, ...more })
-      return recordToolOutcome(state, "a2a_send_message", { friend_id: friend, message: `any news? ${asked}` }, "[cut to fit]", true, true, false, task)
-    }
-    expect([ask("robin", "not yet"), ask("robin", "not yet"), ask("robin", "it's done"), ask("robin", "it's done")]).toEqual([true, false, true, false])
-    expect(ask("robin", "it's done", { message: { role: "ROLE_AGENT", parts: [{ text: "one question" }] } })).toBe(true)
-    expect(ask("robin", "it's done", {}, { artifacts: [{ artifactId: "a", parts: [{ text: "the plan" }] }] })).toBe(true)
-    expect(ask("sky", "it's done")).toBe(true)
-    const sealed = (n: number) => recordToolOutcome(state, "a2a_send_message", { friend_id: "wren", message: `hello ${n}` }, "sealed message delivered to Wren", true)
-    expect([sealed(1), sealed(2)]).toEqual([true, false])
+    return Array.from({ length: calls }, (_, n) => recordToolOutcome(state, toolName, args(n), "[cut to fit]", true, true, false, answer(n))).filter(Boolean).length
+  }
+  const parts = [{ text: "not yet" }]
+  const at = (n: number) => ({ state: "TASK_STATE_COMPLETED", timestamp: `time ${n}` })
+
+  it.each([
+    ["a task whose history grows", (n: number) => ({ id: `t${n}`, status: at(n), history: Array.from({ length: n + 1 }, (_, i) => [{ role: "ROLE_USER", messageId: `a${i}`, parts: [{ text: `any news? ${i}` }] }, { role: "agent", messageId: `b${i}`, parts }]).flat() })],
+    ["a task without a history", (n: number) => ({ id: `t${n}`, status: at(n), artifacts: [{ artifactId: `${n}`, parts }] })],
+    ["a wrapped task", (n: number) => ({ task: { id: `t${n}`, status: { ...at(n), message: { role: "ROLE_AGENT", messageId: `m${n}`, parts } } } })],
+    ["a bare message", (n: number) => ({ kind: "message", role: "agent", messageId: `m${n}`, parts })],
+    ["a wrapped message", (n: number) => ({ message: { role: "agent", messageId: `m${n}`, parts } })],
+    ["another shape", () => ({ ok: true })],
+    ["a receipt", () => "sealed message delivered to Robin"],
+  ])("ends messages to another agent that keeps saying the same in %s", async (_kind, answer) => {
+    const { NOTHING_NEW_LIMIT } = await import("../../heart/tool-loop")
+    const text = (n: number) => { const value = answer(n); return typeof value === "string" ? value : JSON.stringify(value) }
+    expect(await counted("a2a_send_message", 80, (n) => ({ friend_id: "robin", message: `any news? ${n}` }), text)).toBe(NOTHING_NEW_LIMIT + 1)
+  })
+
+  it.each([
+    ["in a sentence", (n: number) => `No guests found for "word \\"${n}\\""`],
+    ["in JSON", (n: number) => JSON.stringify({ query: `word "${n}"`, results: [] })],
+  ])("ends a search whose empty answer repeats its words %s", async (_kind, answer) => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    const progress = Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "guest_lookup", { query: `word "${n}"` }, answer(n), true, false))
+    expect(progress.filter(Boolean)).toHaveLength(NOTHING_NEW_LIMIT + 1)
+    // What an item's answer says of itself is still an answer: 80 orders read are 80 answers.
+    expect(Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "get_order", { id: `order-${n}` }, `order-${n} is open`, true, false)).every(Boolean)).toBe(true)
+  })
+
+  it.each([
+    ["echo", (n: number) => `echo -e "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["bare echo", (n: number) => `echo look ${n}; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["echo around the check", (n: number) => `echo "look ${n}: $(gh pr view 1 --json state)"`, (n: number) => `look ${n}: pending`],
+    ["printf", (n: number) => `printf '%s\\n' "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["a bare time", (n: number) => `date +%H%M%S; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `1000${10 + n}\npending`],
+  ])("ends shell checks headed by %s", async (_kind, command, answer) => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    expect(Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "shell", { command: command(n) }, answer(n), true, false)).filter(Boolean).length).toBeLessThanOrEqual(NOTHING_NEW_LIMIT + 1)
   })
 
   it("tells what a shell check found from its own headings, the time and how long ago it was", async () => {
