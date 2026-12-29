@@ -39,11 +39,13 @@ impl ModelExecutor for Steps {
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
+    /// A tool this turn doesn't hold.
+    without: Option<&'static str>,
 }
 
 impl ToolExecutor for Tools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        vec![
+        let mut all = vec![
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
@@ -53,7 +55,9 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("report_friction", "report", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("pay", "pay", json!({})).with_effect(Effect::Consequential, true),
-        ]
+        ];
+        all.retain(|tool| Some(tool.name.as_str()) != self.without);
+        all
     }
 
     fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
@@ -403,6 +407,8 @@ struct Look {
     wrote_again: Option<usize>,
     /// What the turn is told as it reads the second look.
     news: Option<&'static str>,
+    /// A tool the turn doesn't hold.
+    without: Option<&'static str>,
 }
 
 impl Look {
@@ -414,6 +420,7 @@ impl Look {
             step_budget: None,
             wrote_again: None,
             news: None,
+            without: None,
         }
     }
 
@@ -447,7 +454,10 @@ impl Look {
             steps: Mutex::new(self.steps.into()),
             until: Mutex::new(self.wrote_again),
         };
-        let tools = Tools::default();
+        let tools = Tools {
+            without: self.without,
+            ..Tools::default()
+        };
         let clock = ManualClock::new(0);
         let (hooks, policy, approvals, sink) = (
             Hooks::empty(),
@@ -916,7 +926,7 @@ fn a_tool_that_let_the_turn_down_is_offered_as_a_report() {
     ];
     let (text, history, ran, _) = Look::new(steps).run();
     assert!(looked_at(&history).contains("report_friction"));
-    assert_eq!(ran, ["s", "r", "done"]);
+    assert_eq!(ran, ["s", "r"]);
     assert_eq!(text, "I couldn't see that.\n\nI've reported it.");
 }
 
@@ -926,11 +936,9 @@ fn a_report_is_not_offered_when_no_tool_was_used_or_one_was_made() {
     let end = || Ok(calls("", &[rest("done")]));
     let quiet = vec![Ok(says("At 10.")), kept(), end()];
     let only_wrote = vec![Ok(calls("", &[word("w", false), rest("r")])), kept(), end()];
+    let made = json!({"component": "shell"});
     let reported = vec![
-        Ok(calls(
-            "",
-            &[shell("s"), ("r", "report_friction", json!({}))],
-        )),
+        Ok(calls("", &[shell("s"), ("r", "report_friction", made)])),
         Ok(says("I've reported it.")),
         kept(),
         end(),
@@ -940,6 +948,50 @@ fn a_report_is_not_offered_when_no_tool_was_used_or_one_was_made() {
         let look = looked_at(&history);
         assert!(!look.contains("report_friction"), "{look}");
     }
+}
+
+#[test]
+fn a_look_at_a_report_is_not_one_and_a_turn_that_cannot_report_is_not_told_to() {
+    let steps = || {
+        let check = ("c", "report_friction", json!({"check": "0123456789abcdef"}));
+        vec![
+            Ok(calls("", &[shell("s"), check])),
+            Ok(says("I couldn't see that.")),
+            Ok(calls("", &[word("more", false)])),
+            Ok(calls("", &[rest("done")])),
+        ]
+    };
+    for (without, offered) in [(None, true), (Some("report_friction"), false)] {
+        let mut look = Look::new(steps());
+        look.without = without;
+        let (_, history, ..) = look.run();
+        assert_eq!(looked_at(&history).contains("report_friction"), offered);
+    }
+}
+
+#[test]
+fn a_turn_that_goes_on_after_a_restart_still_offers_what_let_it_down_before() {
+    let ask = |id: &str, text: &str| Message::user_text(text).with_id(format!("turn:{id}"));
+    let used = |tool: &str, input: Value| {
+        [
+            Message::assistant(vec![ContentBlock::tool_use("a", tool, input)]),
+            Message::user(vec![ContentBlock::tool_result("a", "half of it", false)]),
+        ]
+    };
+    let look = |history: Vec<Message>| {
+        let mut look = Look::new(vec![
+            Ok(says("I couldn't see that.")),
+            Ok(calls("", &[word("more", false)])),
+            Ok(calls("", &[rest("done")])),
+        ]);
+        look.history = history;
+        looked_at(&look.run().1)
+    };
+    let mut cut_off = vec![ask("k", "go")];
+    cut_off.extend(used("shell", json!({})));
+    assert!(look(cut_off.clone()).contains("report_friction"));
+    cut_off.extend(used("report_friction", json!({"component": "shell"})));
+    assert!(!look(cut_off).contains("report_friction"));
 }
 
 /// Two turns of a chat were cut off, and the other was picked up and answered first.

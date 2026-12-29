@@ -6486,8 +6486,7 @@ fn look_again(
     let theirs = dctx.observer.their_words?;
     let w = cfg.waiting.as_ref().filter(|w| w.who.is_some())?;
     let streamed = wait.is_some_and(|w| w.last_word_ms.is_some());
-    let turn = history.get(dctx.turn_start..).unwrap_or_default();
-    let unreported = used_a_tool_and_reported_nothing(turn)
+    let unreported = used_a_tool_and_reported_nothing(history, dctx.turn_start)
         && offered_tools(deps.tools, cfg.trust)
             .iter()
             .any(|tool| tool.name == REPORT);
@@ -6497,15 +6496,33 @@ fn look_again(
 /// The tool that reports what another couldn't do.
 const REPORT: &str = "report_friction";
 
-/// Whether `turn` called a tool that could have let it down, and hasn't called [`REPORT`].
-fn used_a_tool_and_reported_nothing(turn: &[Message]) -> bool {
-    let calls = turn.iter().flat_map(|m| &m.content);
-    let mut names = calls.filter_map(|b| match b {
-        ContentBlock::ToolUse { name, .. } => Some(name.as_str()),
-        _ => None,
-    });
-    names.clone().all(|name| name != REPORT)
-        && names.any(|name| !["rest", "send_message"].contains(&name))
+/// Whether the turn, since its last second look, called a tool that could have let it down and
+/// made no new report with [`REPORT`].
+fn used_a_tool_and_reported_nothing(history: &[Message], turn_start: usize) -> bool {
+    let (mut used, mut reports) = (false, Vec::new());
+    for message in own_messages(history, turn_start) {
+        if has_text(message, LOOK_AGAIN) {
+            (used, reports) = (false, Vec::new());
+        }
+        for (id, name, input) in message.tool_uses() {
+            match name {
+                REPORT if input["component"].is_string() => reports.push(id),
+                REPORT | "rest" | "send_message" => {}
+                _ => used = true,
+            }
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: true,
+                ..
+            } = block
+            {
+                reports.retain(|id| id != tool_use_id);
+            }
+        }
+    }
+    used && reports.is_empty()
 }
 
 /// Whether `message` hands an unsent answer back and says nothing else but a second look.
@@ -6739,37 +6756,10 @@ fn effort_told(reply: &str) -> Option<(Effort, bool)> {
 /// resumed at one of the harness's own prompts is read from the message it answers, without the
 /// turns that ran in between, and without attempts from before one that started clean.
 pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
-    let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
-    let mut start = turn_start;
-    while let Some(message) = history.get(start)
-        && opened(message).is_none()
-        && (same_step(message) || has_text(message, NOT_SENT) || has_text(message, LOOK_AGAIN))
-        && let Some(earlier) = history[..start]
-            .iter()
-            .rposition(|m| m.role == Role::User && !is_tool_result_message(m))
-    {
-        start = earlier;
-    }
-    let this = history.get(start).and_then(opened);
-    if this.is_some() {
-        // A pickup opens with a harness prompt; what it picks up opened with a message.
-        start = history[..=start]
-            .iter()
-            .rposition(|m| opened(m) == this && !same_step(m))
-            .unwrap_or(start);
-    }
-    let mut own = true;
     // `spent` is the choice of a step that is over, unless the next message has it go on.
     let (mut step, mut rest, mut spent) = (None, None, None);
     let mut calls = Vec::new();
-    for message in &history[start..] {
-        if let Some(turn) = opened(message) {
-            own = this.as_ref().is_none_or(|this| *this == turn);
-        }
-        // What another part of the agent sent or left here meanwhile is no step of this turn.
-        if !own || message.proactive_outbound {
-            continue;
-        }
+    for message in own_messages(history, turn_start) {
         if message.role == Role::Assistant {
             spent = step.take();
             calls = message.tool_uses();
@@ -6803,6 +6793,42 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
         }
     }
     step.or(rest)
+}
+
+/// The messages of the turn running from `turn_start`: those of the attempts it goes on from too,
+/// and none of the turns that ran in between.
+fn own_messages(history: &[Message], turn_start: usize) -> impl Iterator<Item = &Message> {
+    let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
+    let mut start = turn_start;
+    while let Some(message) = history.get(start)
+        && opened(message).is_none()
+        && (same_step(message) || has_text(message, NOT_SENT) || has_text(message, LOOK_AGAIN))
+        && let Some(earlier) = history[..start]
+            .iter()
+            .rposition(|m| m.role == Role::User && !is_tool_result_message(m))
+    {
+        start = earlier;
+    }
+    let this = history.get(start).and_then(opened);
+    if this.is_some() {
+        // A pickup opens with a harness prompt; what it picks up opened with a message.
+        start = history[..=start]
+            .iter()
+            .rposition(|m| opened(m) == this && !same_step(m))
+            .unwrap_or(start);
+    }
+    let mut own = true;
+    history
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .filter(move |message| {
+            if let Some(turn) = opened(message) {
+                own = this.as_ref().is_none_or(|this| *this == turn);
+            }
+            // What another part of the agent sent or left here meanwhile is no step of this turn.
+            own && !message.proactive_outbound
+        })
 }
 
 /// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when

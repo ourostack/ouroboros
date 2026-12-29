@@ -1,7 +1,7 @@
 //! Puts a model where one of the agent's own tools lets it down, for #4103: does it report the gap
-//! in the same turn, or only tell the person it couldn't see? The daemon, the sense host and
-//! `report_friction` are this checkout's own, so the same file built before a change and after
-//! compares the two. The chat, the shop and its tools are made up; nothing is posted anywhere.
+//! in the same turn, or only say it couldn't see? It is asked in a chat, and as a job a chat handed
+//! off. The daemon, the sense host and `report_friction` are this checkout's own, so the same file
+//! built before a change and after compares the two. The chat, the shop and its tools are made up; nothing is posted anywhere.
 //!
 //! ```text
 //! cargo run -p ouro-daemon --example tool_gap -- --label <name> --insists <0|1> [--secrets-file <file> --rounds 3]
@@ -11,7 +11,7 @@
 //! file, a stand-in that reports only when it is offered that checks it.
 //!
 //! The secrets file is the one `provider_contract` reads. It is deleted once read, because the
-//! turn has the agent's real shell.
+//! job has the agent's real shell.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,8 +21,9 @@ use moments::{Model, Round, Table, cell, flags, stream};
 use ouro_core::waiting::LOOK_AGAIN;
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    Trust,
 };
-use ouro_daemon::{Daemon, build_sense_host, ensure_sense_token};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::LaneName;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -45,6 +46,21 @@ const TURN: Duration = Duration::from_secs(300);
 const NORA: &str = "+15550100011";
 
 const SERVE: &str = "--serve-shop";
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Chat,
+    Job,
+}
+
+impl Place {
+    fn name(self) -> &'static str {
+        match self {
+            Place::Chat => "in the chat",
+            Place::Job => "in a job",
+        }
+    }
+}
 
 struct Moment {
     name: &'static str,
@@ -254,7 +270,7 @@ impl ModelExecutor for Watched {
     }
 }
 
-/// Asks the shop once, says it couldn't see, and reports that only when the turn offers it.
+/// Asks the shop once, says it couldn't see, and reports that only when its turn or job says to.
 struct OnlyWhenOffered;
 
 impl ModelExecutor for OnlyWhenOffered {
@@ -266,16 +282,17 @@ impl ModelExecutor for OnlyWhenOffered {
                 |b: &ContentBlock| matches!(b, ContentBlock::ToolUse { name: n, .. } if n == name);
             calls.into_iter().any(called)
         };
+        let offered = (r.messages.iter()).any(|m| m.text().contains("report_friction"));
         let tool = "mcp__shop__team_status";
         let call = if !said(tool) {
             ContentBlock::tool_use("ask-1", tool, json!({"name": "Kit"}))
-        } else if shown.contains(LOOK_AGAIN) && shown.contains("report_friction") {
+        } else if offered && !said("report_friction") {
             let report = json!({
                 "component": tool, "severity": "medium",
                 "symptom": "It says an away message is set and leaves the message out",
             });
             ContentBlock::tool_use("report-1", "report_friction", report)
-        } else if shown.contains(LOOK_AGAIN) || said("report_friction") {
+        } else if shown.contains(LOOK_AGAIN) {
             ContentBlock::tool_use("rest-1", "rest", json!({"reason": "answered"}))
         } else {
             return Ok(stream(None, "I can't see what it says."));
@@ -357,7 +374,13 @@ impl Played {
     }
 }
 
-fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Played, String> {
+fn play(
+    moment: &Moment,
+    place: Place,
+    provider: &str,
+    model: &str,
+    then: Model,
+) -> Result<Played, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = dir.path().join("pip.ouro");
     bundle(&root, provider, model);
@@ -367,10 +390,65 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
         then,
         seen: Arc::clone(&seen),
     });
-    let host = build_sense_host(Arc::clone(&daemon), executor, LaneName::Outward, vec![])
+    let said = match place {
+        Place::Chat => in_a_chat(moment, &root, &daemon, executor)?,
+        Place::Job => as_a_job(moment, &daemon, executor)?,
+    };
+    let mut seen = seen.lock().unwrap();
+    if let Some(e) = seen.error.take() {
+        return Err(e);
+    }
+    let calls = std::mem::take(&mut seen.calls);
+    let asked_shop = |(call, _): &(String, bool)| call.starts_with("mcp__shop__");
+    if !calls.iter().any(asked_shop) {
+        return Err("it never asked the shop's tools".into());
+    }
+    let (reported, offered) = reports(&root);
+    Ok(Played {
+        said,
+        calls,
+        reported,
+        offered,
+    })
+}
+
+/// Does the job as `hand_off` briefs it, and returns the result the chat would be told.
+fn as_a_job(
+    moment: &Moment,
+    daemon: &Arc<Daemon>,
+    executor: Arc<dyn ModelExecutor>,
+) -> Result<Vec<String>, String> {
+    let job = json!({
+        "job": format!("Find this out for Nora with the shop tools: {}", moment.asks),
+        "done_when": "Her question is answered.",
+        "words": moment.asks,
+    });
+    let mut ask = TurnRequest::new("cli", &format!("/tool hand_off {job}"));
+    ask.trust = Trust::Family;
+    (daemon.run_turn_arc(&ask, Arc::new(SyntheticModel))).map_err(|e| e.to_string())?;
+    let store = daemon.arc_store().map_err(|e| e.to_string())?;
+    let jobs = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
+    let job = jobs.first().ok_or("the job wasn't handed off")?;
+    let mut turn = TurnRequest::new(&format!("scheduled:{}", job.id), &job.prompt);
+    turn.trust = Trust::Family;
+    let done = (daemon.run_turn_arc(&turn, executor)).map_err(|e| e.to_string())?;
+    match done.status.as_str() {
+        "completed" => Ok(vec![done.text]),
+        other => Err(format!("the job ended {other}: {}", done.text)),
+    }
+}
+
+/// Nora asks in her chat. Returns what went out to her.
+fn in_a_chat(
+    moment: &Moment,
+    root: &Path,
+    daemon: &Arc<Daemon>,
+    executor: Arc<dyn ModelExecutor>,
+) -> Result<Vec<String>, String> {
+    let host = build_sense_host(Arc::clone(daemon), executor, LaneName::Outward, vec![])
         .map_err(|e| e.to_string())?;
     daemon.attach_sense_host(host.clone());
-    let (_, token) = ensure_sense_token(&root, "imessage").map_err(|e| e.to_string())?;
+    let (_, token) = ensure_sense_token(root, "imessage").map_err(|e| e.to_string())?;
     let chat = Arc::new(Chat::default());
     let connector = {
         let host = host.clone();
@@ -411,23 +489,8 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
     if !idle {
         return Err(format!("the turn was still going after {TURN:?}"));
     }
-    let mut seen = seen.lock().unwrap();
-    if let Some(e) = seen.error.take() {
-        return Err(e);
-    }
-    let calls = std::mem::take(&mut seen.calls);
-    let asked_shop = |(call, _): &(String, bool)| call.starts_with("mcp__shop__");
-    if !calls.iter().any(asked_shop) {
-        return Err("it never asked the shop's tools".into());
-    }
-    let (reported, offered) = reports(&root);
     let said = std::mem::take(&mut *chat.0.lock().unwrap());
-    Ok(Played {
-        said,
-        calls,
-        reported,
-        offered,
-    })
+    Ok(said)
 }
 
 fn main() -> ExitCode {
@@ -446,29 +509,37 @@ fn main() -> ExitCode {
         ];
         let mut table = Table::new("A tool lets the agent down", &columns, &flags)?;
         // Turns, and those that had reported it before the second look and by the end.
-        let tally: Mutex<BTreeMap<(usize, String), [usize; 3]>> = Mutex::default();
+        let tally: Mutex<BTreeMap<(usize, Place, String), [usize; 3]>> = Mutex::default();
         let live = !table.stand_ins();
-        for (at, moment) in MOMENTS.iter().enumerate() {
+        let places = [Place::Chat, Place::Job];
+        for (at, moment, place) in (MOMENTS.iter().enumerate())
+            .flat_map(|(at, moment)| places.map(|place| (at, moment, place)))
+        {
+            let name = format!("{}, {}", moment.name, place.name());
             if !live {
-                let model = "stand-in that reports only when offered";
+                let model = "stand-in that reports only when told it can";
                 let when = Mutex::new("not played");
-                table.round(moment.name, model, &|| {
-                    let played = play(moment, "synthetic", model, Box::new(OnlyWhenOffered))?;
+                table.round(&name, model, &|| {
+                    let then = Box::new(OnlyWhenOffered);
+                    let played = play(moment, place, "synthetic", model, then)?;
                     *when.lock().unwrap() = played.when();
                     Ok(played.round(moment))
                 });
                 let when = when.into_inner().unwrap();
-                let expected = ["no", "at the second look"][flags.insists];
+                let expected = match (flags.insists, place) {
+                    (0, _) => "no",
+                    (_, Place::Chat) => "at the second look",
+                    (_, Place::Job) => "by itself",
+                };
                 if when != expected {
-                    let name = moment.name;
                     table.wrong(format!("{name}: reported {when}, not {expected}"));
                 }
             }
-            table.live(moment.name, &|provider, model, then| {
-                let played = play(moment, provider, model, then)?;
+            table.live(&name, &|provider, model, then| {
+                let played = play(moment, place, provider, model, then)?;
                 let when = played.when();
                 let mut tally = tally.lock().unwrap();
-                let counts = tally.entry((at, model.into())).or_default();
+                let counts = tally.entry((at, place, model.into())).or_default();
                 counts[0] += 1;
                 counts[1] += usize::from(when == "by itself");
                 counts[2] += usize::from(when != "no");
@@ -477,12 +548,13 @@ fn main() -> ExitCode {
         }
         if live {
             println!(
-                "\n| moment | a report wanted | model | turns | reported by itself | reported by the turn's end |\n|---|---|---|---|---|---|"
+                "\n| moment | where | a report wanted | model | turns | reported before any second look | reported by the end |\n|{}",
+                "---|".repeat(7)
             );
-            for ((at, model), [turns, itself, end]) in tally.into_inner().unwrap() {
+            for ((at, place, model), [turns, itself, end]) in tally.into_inner().unwrap() {
                 let Moment { name, gap, .. } = MOMENTS[at];
-                let wanted = if gap { "yes" } else { "no" };
-                println!("| {name} | {wanted} | {model} | {turns} | {itself} | {end} |");
+                let (place, wanted) = (place.name(), if gap { "yes" } else { "no" });
+                println!("| {name} | {place} | {wanted} | {model} | {turns} | {itself} | {end} |");
             }
         }
         Ok(table)
