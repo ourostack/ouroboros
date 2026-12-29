@@ -854,16 +854,19 @@ fn a_recovery_turn_is_told_all_of_what_a_lost_reply_to_an_owed_message_said() {
 
 /// An order placed for messages of several people isn't one person's.
 #[test]
-fn a_turn_says_whether_somebody_else_wrote_a_message_it_answers_too() {
-    for (second, others) in [("juno-ext", false), ("alice-ext", true)] {
+fn a_turn_says_who_wrote_the_messages_it_answers_when_that_is_several_people() {
+    for (second, others) in [
+        ("juno-ext", &[][..]),
+        ("alice-ext", &["alice-ext", "juno-ext"][..]),
+    ] {
         let (runner, seen) = poisoned_build();
         let d = start(None, "v1", runner, T15);
         let (client, _) = connected(&d);
         send(&d, &client, &in_group("e1", "juno-ext", "first"));
         send(&d, &client, &in_group("e2", second, "second"));
         let turns = seen.lock().unwrap();
-        let said: Vec<_> = turns.iter().map(|req| req.others_asked).collect();
-        assert_eq!(said, [false, false, others, others], "{second}");
+        let said: Vec<_> = turns.iter().map(|req| req.askers.clone()).collect();
+        assert_eq!(said, [&[][..], &[], others, others], "{second}");
         drop(turns);
         stop(d, client);
     }

@@ -507,7 +507,7 @@ impl Host {
                 .iter()
                 .map(|j| asked_in(&j.key).into())
                 .collect(),
-            others_asked: false,
+            askers: Vec::new(),
             inbound_key: Some(errand.key.clone()),
         };
         let beside = Beside {

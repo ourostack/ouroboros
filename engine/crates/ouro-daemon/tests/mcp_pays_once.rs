@@ -36,6 +36,8 @@ const BREAKS: &str = "breaks";
 const BUSY: &str = "busy";
 /// Takes its first order and turns the second down.
 const SECOND_DECLINED: &str = "second_declined";
+/// Takes its first order and exits before answering, and turns the third try down.
+const THIRD_DECLINED: &str = "third_declined";
 /// Turns every order down.
 const DECLINES: &str = "declines";
 
@@ -85,12 +87,14 @@ fn mock_shop() {
                         let orders = orders(&dir);
                         orders.iter().position(|o| o["idempotency_key"] == number)
                     });
-                    let declined = mode == DECLINES || (mode == SECOND_DECLINED && before == 1);
+                    let declined = mode == DECLINES
+                        || (mode == SECOND_DECLINED && before == 1)
+                        || (mode == THIRD_DECLINED && before == 2);
                     if !declined && known.is_none() {
                         add(&dir.join("orders"), args);
                     }
                     match mode.as_str() {
-                        DROPS | BUSY if first => std::process::exit(1),
+                        DROPS | BUSY | THIRD_DECLINED if first => std::process::exit(1),
                         HANGS if first => {
                             std::thread::sleep(Duration::from_secs(60));
                             return;
@@ -403,7 +407,7 @@ fn an_order_answered_after_another_conversation_saw_it_open_is_told_there() {
     says(&order(&mcp, "m1-3", "lamp"), false, &["ordered #1"]);
 
     let told = order(&mcp, "kit-2", "lamp");
-    let news = "was answered since you were shown it";
+    let news = "was answered since, in another conversation";
     says(&told, true, &[news, "order #1", "goes out as a new one"]);
     assert_eq!(orders(dir.path()).len(), 1);
     assert_eq!(order(&mcp, "kit-3", "lamp").content, "ordered #2");
@@ -1114,6 +1118,72 @@ fn a_later_message_is_shown_what_a_turn_that_was_cut_off_ordered() {
     drop(waits);
 }
 
+/// Nobody there has heard that the shop took it after all.
+#[test]
+fn the_chat_that_placed_an_order_is_told_that_another_one_got_the_answer() {
+    for restarted in [false, true] {
+        for next in [
+            Answering::new("m2"),
+            Answering::afresh("m1", "f1".into()),
+            Answering::new("m2").beside("s".into()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut shop = agent(dir.path(), DROPS, "looks");
+            orders_in(&shop, &on(Answering::new("m1")), "s", "k1", "lamp");
+            let kit = on(Answering::new("m9"));
+            let shown = orders_in(&shop, &kit, "kit", "k2", "lamp");
+            says(&shown, true, &["never answered", "order #1"]);
+            let made = orders_in(&shop, &kit, "kit", "k2", "lamp");
+            says(&made, false, &["ordered #1"]);
+            // It isn't news where the answer came.
+            let made = orders_in(&shop, &kit, "kit", "k3", "lamp");
+            assert_eq!(made.content, "ordered #2");
+            completes(&shop, kit);
+            if restarted {
+                shop = agent(dir.path(), DROPS, "looks");
+            }
+            let session = next.chat().map_or("s", |_| "s#side");
+            let turn = on(next);
+            let shown = orders_in(&shop, &turn, session, "k4", "lamp");
+            says(&shown, true, &["was answered since", "order #1"]);
+            let made = orders_in(&shop, &turn, session, "k4", "lamp");
+            assert_eq!(made.content, "ordered #3");
+        }
+    }
+}
+
+/// The turn that was told so may fail, and the one in its place starts with nothing.
+#[test]
+fn news_that_an_order_was_answered_elsewhere_outlives_a_turn_that_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), THIRD_DECLINED, "looks");
+    orders_in(&shop, &on(Answering::new("m1")), "s", "k1", "lamp");
+    let second = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &second, "s", "k2", "lamp");
+    says(&shown, true, &["never answered"]);
+    completes(&shop, second);
+    let kit = on(Answering::new("m9"));
+    orders_in(&shop, &kit, "kit", "k3", "lamp");
+    let made = orders_in(&shop, &kit, "kit", "k3", "lamp");
+    says(&made, false, &["ordered #1"]);
+    completes(&shop, kit);
+    let third = on(Answering::new("m3"));
+    let news = "was answered since";
+    let shown = orders_in(&shop, &third, "s", "k4", "lamp");
+    says(&shown, true, &[news, "order #1"]);
+    let declined = orders_in(&shop, &third, "s", "k4", "lamp");
+    assert_eq!(declined.content, "card declined");
+    drop(third);
+    let again = on(Answering::afresh("m3", "f3".into()));
+    let shown = orders_in(&shop, &again, "s", "k5", "lamp");
+    says(&shown, true, &[news, "order #1"]);
+    completes(&shop, again);
+    // The chat knows now.
+    let last = on(Answering::new("m4"));
+    let made = orders_in(&shop, &last, "s", "k6", "lamp");
+    assert_eq!(made.content, "ordered #2");
+}
+
 /// Another conversation's try, turned down, says nothing of what a turn that is gone was shown.
 #[test]
 fn a_try_turned_down_does_not_count_for_a_turn_that_was_cut_off() {
@@ -1196,8 +1266,12 @@ fn a_guest_in_a_group_is_not_shown_the_details_of_what_somebody_else_ordered() {
 }
 
 /// A guest's turn in the group `cli:group`. `others` wrote some of the messages it answers.
-fn in_group(answering: Answering, who: &str, others: bool) -> CancelToken {
-    let turn = on(answering.sent_by(Some(who.into())).shared_with(others));
+fn in_group(answering: Answering, who: &str, others: &[&str]) -> CancelToken {
+    let mut askers: Vec<String> = others.iter().map(|other| (*other).into()).collect();
+    if !askers.is_empty() {
+        askers.push(who.into());
+    }
+    let turn = on(answering.sent_by(Some(who.into())).written_by(&askers));
     turn.asked_by(Trust::Friend);
     turn
 }
@@ -1216,23 +1290,23 @@ fn whoever_asked_learns_of_their_order_whoever_heard_of_it_first() {
     for bob_first in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let shop = agent(dir.path(), "", "looks");
-        let first = in_group(Answering::new("m1"), "nora", false);
+        let first = in_group(Answering::new("m1"), "nora", &[]);
         group_orders(&shop, &first, "k1", lamp());
         drop(first);
         if bob_first {
             // His turn answers her message too, and wasn't told what became of it.
-            let bob = in_group(Answering::new("m2").along_with(&m1), "bob", true);
+            let bob = in_group(Answering::new("m2").along_with(&m1), "bob", &["nora"]);
             let shown = group_orders(&shop, &bob, "k2", lamp());
             says(&shown, true, &[HIDDEN]);
             completes(&shop, bob);
         }
         let also = if bob_first { &[][..] } else { &m1[..] };
-        let nora = in_group(Answering::new("m3").along_with(also), "nora", false);
+        let nora = in_group(Answering::new("m3").along_with(also), "nora", &[]);
         let shown = group_orders(&shop, &nora, "k3", lamp());
         says(&shown, true, &["order #1"]);
         completes(&shop, nora);
         // Now she knows.
-        let nora = in_group(Answering::new("m4"), "nora", false);
+        let nora = in_group(Answering::new("m4"), "nora", &[]);
         let made = group_orders(&shop, &nora, "k4", lamp());
         says(&made, false, &["ordered #2"]);
     }
@@ -1245,11 +1319,11 @@ fn a_notice_without_details_does_not_use_up_the_news() {
     let lamp = || json!({"item": "lamp"});
     group_orders(
         &shop,
-        &in_group(Answering::new("m1"), "nora", false),
+        &in_group(Answering::new("m1"), "nora", &[]),
         "k1",
         lamp(),
     );
-    let nora = in_group(Answering::new("m2"), "nora", false);
+    let nora = in_group(Answering::new("m2"), "nora", &[]);
     let shown = group_orders(&shop, &nora, "k2", lamp());
     says(&shown, true, &["never answered"]);
     completes(&shop, nora);
@@ -1259,7 +1333,7 @@ fn a_notice_without_details_does_not_use_up_the_news() {
     let made = orders_in(&shop, &owner, "cli:owner", "k3", "lamp");
     says(&made, false, &["ordered #1"]);
     completes(&shop, owner);
-    let bob = in_group(Answering::new("m3"), "bob", false);
+    let bob = in_group(Answering::new("m3"), "bob", &[]);
     let shown = group_orders(&shop, &bob, "k4", lamp());
     says(&shown, true, &[HIDDEN]);
     says(
@@ -1268,7 +1342,7 @@ fn a_notice_without_details_does_not_use_up_the_news() {
         &["ordered #2"],
     );
     completes(&shop, bob);
-    let nora = in_group(Answering::new("m4"), "nora", false);
+    let nora = in_group(Answering::new("m4"), "nora", &[]);
     let shown = group_orders(&shop, &nora, "k5", lamp());
     says(&shown, true, &["was answered since", "order #1"]);
 }
@@ -1281,11 +1355,11 @@ fn a_guest_is_told_which_order_a_try_on_somebody_elses_message_makes() {
     let lamp = || json!({"item": "lamp"});
     group_orders(
         &shop,
-        &in_group(Answering::new("m1"), "nora", false),
+        &in_group(Answering::new("m1"), "nora", &[]),
         "k1",
         lamp(),
     );
-    let bob = in_group(Answering::new("m2").along_with(&m1), "bob", true);
+    let bob = in_group(Answering::new("m2").along_with(&m1), "bob", &["nora"]);
     let own = json!({"item": "lamp", "idempotency_key": "bob-1"});
     let shown = group_orders(&shop, &bob, "k2", own);
     says(&shown, true, &[HIDDEN, "it goes out as a new one"]);
@@ -1296,6 +1370,78 @@ fn a_guest_is_told_which_order_a_try_on_somebody_elses_message_makes() {
     says(&made, false, &["ordered #2"]);
 }
 
+/// It wasn't saved, so nobody can read of it in the group.
+#[test]
+fn a_guest_hears_of_somebody_elses_order_whose_turn_was_cut_off() {
+    let lamp = || json!({"item": "lamp"});
+    for cut in ["dead", "failed", "restarted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shop = agent(dir.path(), "", "looks");
+        let nora = in_group(Answering::new("m1"), "nora", &[]);
+        group_orders(&shop, &nora, "k1", lamp());
+        match cut {
+            "dead" => nora.abandon(),
+            "failed" => {}
+            _ => shop = agent(dir.path(), "", "looks"),
+        }
+        let kept = (cut == "dead").then_some(nora);
+        let bob = in_group(Answering::new("m2"), "bob", &[]);
+        let shown = group_orders(&shop, &bob, "k2", lamp());
+        says(&shown, true, &[HIDDEN]);
+        assert!(!shown.content.contains("order #1"), "{}", shown.content);
+        drop(kept);
+    }
+}
+
+#[test]
+fn somebody_elses_order_holds_a_guest_up_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let first = in_group(Answering::new("m1"), "nora", &[]);
+    group_orders(&shop, &first, "k1", json!({"item": "lamp"}));
+    let bob = |shop: &McpClientTools, message: &str, item: &str| {
+        let turn = in_group(Answering::new(message), "bob", &[]);
+        let made = group_orders(shop, &turn, message, json!({"item": item}));
+        (turn, made)
+    };
+    // The turn that heard of it was cut off, so the next one hears of it too.
+    let (cut_off, shown) = bob(&shop, "m2", "desk");
+    says(&shown, true, &[HIDDEN]);
+    drop(cut_off);
+    let (turn, shown) = bob(&shop, "m3", "desk");
+    says(&shown, true, &[HIDDEN]);
+    let made = group_orders(&shop, &turn, "m3", json!({"item": "desk"}));
+    says(&made, false, &["ordered #2"]);
+    completes(&shop, turn);
+    let shop = agent(dir.path(), DROPS, "looks");
+    let (turn, made) = bob(&shop, "m4", "chair");
+    says(&made, false, &["ordered #3"]);
+    completes(&shop, turn);
+    // The same thing may be the same order.
+    let (_turn, shown) = bob(&shop, "m5", "lamp");
+    says(&shown, true, &[HIDDEN]);
+    let nora = in_group(Answering::new("m6"), "nora", &[]);
+    let shown = group_orders(&shop, &nora, "k6", json!({"item": "lamp"}));
+    says(&shown, true, &["never answered", "order #1"]);
+}
+
+#[test]
+fn a_third_guest_is_not_shown_the_details_of_an_order_for_two_others() {
+    let (m1, both) = (["m1".to_string()], ["m1".to_string(), "m2".to_string()]);
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let lamp = || json!({"item": "lamp"});
+    let first = Answering::new("m2").along_with(&m1);
+    let first = in_group(first, "nora", &["bob"]);
+    group_orders(&shop, &first, "k1", lamp());
+    drop(first);
+    let carol = Answering::new("m3").along_with(&both);
+    let carol = in_group(carol, "carol", &["bob", "nora"]);
+    let shown = group_orders(&shop, &carol, "k2", lamp());
+    says(&shown, true, &[HIDDEN]);
+    assert!(!shown.content.contains("order #1"), "{}", shown.content);
+}
+
 /// An order of a turn that answered several people is for whoever answers the same messages.
 #[test]
 fn an_order_for_several_people_is_shown_to_the_turn_that_takes_over() {
@@ -1303,14 +1449,14 @@ fn an_order_for_several_people_is_shown_to_the_turn_that_takes_over() {
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), "", "looks");
     let lamp = || json!({"item": "lamp"});
-    let both = in_group(Answering::new("m2").along_with(&m1), "nora", true);
+    let both = in_group(Answering::new("m2").along_with(&m1), "nora", &["bob"]);
     group_orders(&shop, &both, "k1", lamp());
     drop(both);
-    let bob = in_group(Answering::afresh("m3", "f3".into()), "bob", false);
+    let bob = in_group(Answering::afresh("m3", "f3".into()), "bob", &[]);
     says(&group_orders(&shop, &bob, "k2", lamp()), true, &[HIDDEN]);
     drop(bob);
     let again = Answering::afresh("m2", "f2".into()).along_with(&m1);
-    let again = in_group(again, "nora", true);
+    let again = in_group(again, "nora", &["bob"]);
     says(
         &group_orders(&shop, &again, "k3", lamp()),
         true,

@@ -250,9 +250,9 @@ pub struct Answers {
     /// Who in a group wrote the message it answers first, empty when that isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asker: Option<String>,
-    /// Somebody else wrote one of the others.
-    #[serde(default)]
-    shared: bool,
+    /// Who wrote its messages, when that is several people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    askers: Vec<String>,
     /// One of its messages stays unanswered, for another turn, unless this one replies.
     #[serde(default)]
     owes: bool,
@@ -267,7 +267,7 @@ impl Answering {
             afresh: None,
             chat: None,
             asker: None,
-            shared: false,
+            askers: Vec::new(),
             owes: false,
         })
     }
@@ -280,7 +280,7 @@ impl Answering {
             afresh: Some(id),
             chat: None,
             asker: None,
-            shared: false,
+            askers: Vec::new(),
             owes: false,
         })
     }
@@ -304,9 +304,9 @@ impl Answering {
         self
     }
 
-    /// Whether `others` wrote some of the messages it answers.
-    pub fn shared_with(mut self, others: bool) -> Self {
-        self.who.shared = others;
+    /// The `askers` wrote the messages it answers: nobody is named when that is one person.
+    pub fn written_by(mut self, askers: &[String]) -> Self {
+        self.who.askers = askers.to_vec();
         self
     }
 
@@ -349,7 +349,12 @@ impl Answering {
     /// Who asked for what it does: empty when that can be any of several people.
     pub fn asked_by(&self) -> Option<&str> {
         self.asker()
-            .map(|one| if self.who.shared { "" } else { one })
+            .map(|one| if self.askers().is_empty() { one } else { "" })
+    }
+
+    /// Who wrote its messages, when that is several people.
+    pub fn askers(&self) -> &[String] {
+        &self.who.askers
     }
 
     pub fn owes(&self) -> bool {

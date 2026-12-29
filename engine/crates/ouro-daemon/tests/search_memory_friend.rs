@@ -305,7 +305,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         reply_to: None,
         clean_context: false,
         answers: Vec::new(),
-        others_asked: false,
+        askers: Vec::new(),
         inbound_key: None,
     };
     let reply1 = runner.run(&sense_req_ari, &mut |_| {});
@@ -332,7 +332,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         reply_to: None,
         clean_context: false,
         answers: Vec::new(),
-        others_asked: false,
+        askers: Vec::new(),
         inbound_key: None,
     };
     let reply2 = runner.run(&sense_req_other, &mut |_| {});

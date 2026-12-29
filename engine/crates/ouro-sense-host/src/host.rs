@@ -2910,7 +2910,7 @@ impl Host {
             stalled: false,
             preface: None,
             owed: Vec::new(),
-            others_asked: false,
+            askers: Vec::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -3247,7 +3247,7 @@ impl Host {
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
             answers,
-            others_asked: ctx.others_asked,
+            askers: ctx.askers.clone(),
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
@@ -7667,15 +7667,21 @@ struct Ctx<'a> {
     preface: Option<String>,
     /// The chat's owed messages it was asked to answer too, by key.
     owed: Vec<String>,
-    /// Somebody else wrote one of those.
-    others_asked: bool,
+    /// Who wrote its message and those, when that is several people.
+    askers: Vec<String>,
 }
 
 impl Ctx<'_> {
     fn owes(&mut self, owed: &[owed::OwedMessage]) {
-        let sender = &self.job.params.sender_external_id;
-        let another = |m: &owed::OwedMessage| m.payload["params"]["sender_external_id"] != **sender;
-        self.others_asked = owed.iter().any(another);
+        let mut askers = vec![self.job.params.sender_external_id.clone()];
+        let wrote = |m: &owed::OwedMessage| {
+            let who = m.payload["params"]["sender_external_id"].as_str();
+            who.unwrap_or_default().to_string()
+        };
+        askers.extend(owed.iter().map(wrote));
+        askers.sort();
+        askers.dedup();
+        self.askers = if askers.len() > 1 { askers } else { Vec::new() };
         self.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
     }
 }
