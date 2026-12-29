@@ -3272,6 +3272,11 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
             shortest_name(root)
         )
+    } else if startup::at_sign_in(agent, root) {
+        format!(
+            " Windows starts it again at the next sign-in, unless Task Manager's Startup apps has it off. To start it before then: `{TOOL_NAME} up {}`.",
+            shortest_name(root)
+        )
     } else {
         String::new()
     };
