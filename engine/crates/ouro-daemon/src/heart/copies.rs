@@ -51,8 +51,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod calls;
-pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) use calls::{FOR_ANOTHER, NO_FILES};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 

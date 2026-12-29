@@ -3989,8 +3989,14 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     }
     let hook = refusing(&w, "answers");
     let send = sending_to(&second, "a:chat", "ready", "call-1");
-    let until = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < until {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    // The other machine keeps it under a key of its own, made from who asked and the call.
+    let handed = "SELECT payload FROM inbound_journal WHERE idempotency_key LIKE 'teams:%:relay:%'";
+    while first.store.find_payload(handed, &[]).unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "it was never handed over"
+        );
         first.copies.make_calls();
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -6073,6 +6079,76 @@ mod only_one_has {
         timed("text-3", &both[1..]);
     }
 
+    /// The end of the read `asked` began on `from`, asked for again while it goes on.
+    fn until_read(
+        (w, up): (&World, &[&Copy]),
+        from: &Copy,
+        input: &Value,
+        mut asked: JoinHandle<Result<Value, String>>,
+    ) -> Result<Value, String> {
+        loop {
+            let said = until_sent(w, up, asked);
+            let goes_on = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("Still reading"));
+            if !said.as_ref().is_ok_and(goes_on) {
+                return said;
+            }
+            asked = asks(from, "read_chat", input.clone());
+        }
+    }
+
+    #[test]
+    fn a_slow_read_on_another_machine_goes_on_there_and_its_answer_arrives() {
+        let w = World::new();
+        let folder = w.home("mini").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let (held, methods) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(Vec::new())));
+        let (hold, log) = (Arc::clone(&held), Arc::clone(&methods));
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(request["method"].clone());
+                drop(hold.lock().unwrap());
+                let chat = json!({"id": 7, "display_name": "Ski trip", "participants": ["Pat"]});
+                let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                writeln!(stream, "{answer}").unwrap();
+            }
+        });
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&second, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Far past the two minutes a read used to have, and what one call to another Mac has.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It is out of reach for a while, and the read ends meanwhile.
+        w.pass(6 * MINUTE, &[&second]);
+        drop(holding);
+        w.pass(MINUTE, &up);
+        let asked = asks(&second, "read_chat", input.clone());
+        let said = until_read((&w, &up), &second, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(*methods.lock().unwrap(), ["chats.list", "messages.history"]);
+        assert_eq!(left_of_calls(&w), "");
+    }
+
     #[test]
     fn a_persons_chats_are_read_from_either_machine_on_the_one_that_has_them() {
         let w = World::new();
@@ -6108,7 +6184,13 @@ mod only_one_has {
         let up = [&first, &second];
         w.pass(MINUTE, &up);
 
-        let out = until_sent(&w, &up, asks(&second, "read_chat", json!({}))).unwrap();
+        let out = until_read(
+            (&w, &up),
+            &second,
+            &json!({}),
+            asks(&second, "read_chat", json!({})),
+        );
+        let out = out.unwrap();
         let out = out.as_str().unwrap();
         assert!(
             out.starts_with("Read on mini") && out.contains("chat 7: \"Ski trip\""),
@@ -6117,8 +6199,9 @@ mod only_one_has {
         let here = tool_on(&first, "read_chat", json!({})).unwrap();
         assert!(!here.as_str().unwrap().contains("Read on"), "{here}");
         // A chat's files come along, and nothing of them stays on the way.
-        let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
-        let out = until_sent(&w, &up, asked).unwrap();
+        let files_of = json!({"chat": 7, "files": "all"});
+        let asked = asks(&second, "read_chat", files_of.clone());
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let (list, brought) = out.as_str().unwrap().rsplit_once(": ").unwrap();
         assert!(
             list.contains("gone.heic: gone from this Mac's Messages\n"),
@@ -6150,7 +6233,7 @@ mod only_one_has {
         };
         // What an answer cut short by a restart left is replaced, never taken for this one's.
         put(files);
-        let out = until_sent(&w, &up, asked).unwrap();
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let brought = out.as_str().unwrap().rsplit_once(": ").unwrap().1;
         assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
         std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
@@ -6161,8 +6244,9 @@ mod only_one_has {
         first.copies.make_calls();
         assert_eq!(left_of_calls(&w), "");
         // What the reader says of a chat it doesn't have is about that machine.
-        let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
-        let why = until_sent(&w, &up, asked).unwrap_err();
+        let club = json!({"chat": "book club"});
+        let asked = asks(&second, "read_chat", club.clone());
+        let why = until_read((&w, &up), &second, &club, asked).unwrap_err();
         assert!(
             why.starts_with("mini said: no chat on this Mac is called"),
             "{why}"
