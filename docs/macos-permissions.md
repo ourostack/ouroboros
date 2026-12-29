@@ -23,7 +23,7 @@ Jobs that are still running when one signed release replaces another keep Automa
 
 ## When macOS kills a program as it starts
 
-After a macOS update, macOS has killed `ouro-v2` and some senses two to three seconds after their first start, over their code signature. launchd starts a killed program again, and they stayed up. `ouro-v2 doctor` names each one macOS killed since the Mac started, in a green `macos_kills` line, with the command to run if one is still down. An update that this happens to isn't put back, as long as everything is up again within 12 minutes.
+After a macOS update, macOS has killed `ouro-v2` and some senses two to three seconds after their first start, over their code signature. launchd starts a killed program again, and they stayed up. `ouro-v2 doctor` names each one macOS killed since the Mac started, in a green `macos_kills` line, with the command to run if one is still down. An update that this happens to isn't put back, as long as everything is up again within 12 minutes. The check that a new build starts, made before a restart, is asked again when macOS kills it once.
 
 ## Folders file search stays out of
 

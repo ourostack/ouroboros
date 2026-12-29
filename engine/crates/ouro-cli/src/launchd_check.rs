@@ -108,7 +108,11 @@ fn launch_kill(labels: &[String], report: &str) -> Option<Kill> {
     let job = report["coalitionName"].as_str()?;
     if why["namespace"] != "CODESIGNING"
         || why["indicator"] != "Launch Constraint Violation"
-        || !labels.iter().any(|label| label == job)
+        || !labels.iter().any(|label| {
+            let rest = job.strip_prefix(label.as_str());
+            // The job that restarts a daemon runs the same program, to check that it starts.
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(".restart."))
+        })
     {
         return None;
     }
@@ -527,10 +531,15 @@ mod tests {
         write(moved, &kill("sense-teams", teams_job, teams));
         let here = dir.path().join("ouro-v2-now.ips");
         write(here, &kill("ouro-v2", job, daemon));
+        let job = "bot.ouro.v2.ada.restart.7";
+        write(
+            dir.path().join("ouro-v2-restart.ips"),
+            &kill("ouro-v2", job, teams),
+        );
         let says = says().unwrap();
         assert!(says.contains("killed ouro-v2, sense-teams since"), "{says}");
         assert!(
-            says.contains("(2 times, last at 2026-12-23 10:20)"),
+            says.contains("(3 times, last at 2026-12-23 10:20)"),
             "{says}"
         );
         assert!(says.contains("`ouro-v2 restart --agent ada`"), "{says}");
