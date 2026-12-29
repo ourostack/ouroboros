@@ -777,8 +777,6 @@ struct Inner {
     /// When the shared wait runs out, start with the skipped send next time.
     next_check: Mutex<HashMap<String, String>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
-    /// The answered approvals an attempt left behind may still hold (see `leave_behind`).
-    left_approvals: Mutex<HashSet<String>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -1056,7 +1054,6 @@ impl Host {
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
                 next_check: Mutex::default(),
                 approvals: Mutex::new(HashMap::new()),
-                left_approvals: Mutex::default(),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
@@ -2619,7 +2616,7 @@ impl Host {
     /// `first` is the job its turn record was opened with.
     fn drain(&self, ck: &str, first: Job) {
         let mut next = Some(first);
-        // One that expired unanswered would keep this turn from hearing of the chat's sends.
+        // One that expired would keep what was sent here out of the chat past this turn's end.
         self.close_spent_approvals(None);
         while let Some(mut job) = next {
             self.gather(&mut job, ck);
@@ -3901,12 +3898,8 @@ impl Host {
             let answer = Some(first.approved);
             return Ok((!at_work(&answers)).then_some(Spent { answer }));
         }
-        let begun = matches!(
-            cp.stage,
-            ApprovalStage::Executing { .. } | ApprovalStage::Executed { .. }
-        );
-        // One that began was answered somewhere else, where it may still be finished.
-        let mut over = !begun && cp.expires_at_ms <= self.now();
+        // Answered somewhere else, it may still be at work there: then its owner keeps it.
+        let mut over = cp.expires_at_ms <= self.now();
         if let Some(before) = &cp.predecessor_id {
             // Asked for by a step whose turn ended before it could show the card.
             let answers = store.approval_answers(before)?;
@@ -3922,24 +3915,16 @@ impl Host {
         Ok(over.then_some(Spent { answer: None }))
     }
 
-    /// Closes approval `id` unless somebody still holds it. An attempt this host left behind
-    /// holds nothing any more, though it may still renew its claim. Says whether it is closed.
+    /// Closes approval `id` unless somebody still holds it, and says whether it is closed. An
+    /// attempt this host left behind holds nothing, though it may still renew its claim.
     fn close_approval(&self, id: &str, answer: Option<bool>) -> ouro_arc::Result<bool> {
-        use ouro_core::turn::{approval_owner, is_owner_live, is_owner_this_process};
+        use ouro_core::turn::{approval_owner, is_owner_live};
         let store = &self.inner.store;
         // That attempt can change the row between the read and the write.
         while let Some(open) = store.get_approval_with_generation(id)? {
             let cp = &open.checkpoint;
-            if let Some(owner) = approval_owner(cp) {
-                let left = {
-                    let left = lock(&self.inner.left_approvals);
-                    left.contains(id)
-                        || cp.predecessor_id.as_ref().is_some_and(|p| left.contains(p))
-                };
-                let left_behind = left && is_owner_this_process(&owner);
-                if !left_behind && is_owner_live(&owner, self.now()) {
-                    return Ok(false);
-                }
+            if approval_owner(cp).is_some_and(|owner| is_owner_live(&owner, self.now())) {
+                return Ok(false);
             }
             let came_of_it = ouro_core::turn::spent_disposition(cp, answer, self.now());
             let generation = open.generation;
@@ -3947,7 +3932,6 @@ impl Host {
                 break;
             }
         }
-        lock(&self.inner.left_approvals).remove(id);
         Ok(true)
     }
 
@@ -4664,7 +4648,6 @@ impl Host {
                 }
                 let session = &approved.session_id;
                 self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
-                lock(&self.inner.left_approvals).insert(approved.checkpoint_id.clone());
                 left
             }
         };
