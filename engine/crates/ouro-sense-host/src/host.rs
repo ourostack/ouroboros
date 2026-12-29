@@ -3444,7 +3444,11 @@ impl Host {
         {
             return;
         }
-        if self.answered_meanwhile(ctx.job, stream.id.is_none()) {
+        if stream.held || self.answered_meanwhile(ctx.job, stream.id.is_some()) {
+            return;
+        }
+        if stream.id.is_none() && self.answered_in_parallel(ctx.job) {
+            stream.held = true;
             return;
         }
         let kind = if stream.id.is_none() {
@@ -3481,7 +3485,7 @@ impl Host {
         }
         if !stream.buffer.trim().is_empty()
             && !ouro_core::is_silent_reply(&stream.buffer)
-            && self.answered_meanwhile(ctx.job, stream.id.is_none())
+            && self.answered_meanwhile(ctx.job, false)
         {
             return;
         }
@@ -3524,7 +3528,7 @@ impl Host {
         );
         let stopped = matches!(reply, TurnReply::Silent | TurnReply::Sent)
             && self.was_answered(ck, &ctx.job.key);
-        if stopped || answers && self.answered_meanwhile(ctx.job, stream_id.is_none()) {
+        if stopped || answers && self.answered_meanwhile(ctx.job, false) {
             if let (Some(id), Some(started)) = (stream_id, stream) {
                 // What the person already saw of this answer stays, finished.
                 let _ = self.send_outbound_unjournaled(
@@ -3606,7 +3610,8 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
-                let notice = (!receipt)
+                let elsewhere = self.answered_meanwhile(ctx.job, false);
+                let notice = (!receipt && !elsewhere)
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -3646,6 +3651,7 @@ impl Host {
                 ctx.refusal_settled = true;
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
+                    || elsewhere
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -7753,6 +7759,8 @@ struct StreamState {
     buffer: String,
     /// What of it the person can see.
     shown: String,
+    /// It is shown only once it is whole ([`Host::answered_in_parallel`]).
+    held: bool,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

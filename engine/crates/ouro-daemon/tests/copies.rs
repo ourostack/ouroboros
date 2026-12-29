@@ -66,6 +66,8 @@ struct Model {
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+    /// It refuses to answer what this copy asks.
+    declines: AtomicBool,
 }
 
 struct ModelCall {
@@ -112,6 +114,9 @@ impl ModelExecutor for Model {
         let hang = self.hang.lock().unwrap().take();
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.declines.load(SeqCst) {
+            return Err(ModelError::Refused("refusal".into()));
         }
         if let Some((tool, input)) = self.tool.lock().unwrap().take() {
             let call = ouro_core::ContentBlock::tool_use("call-1", tool, input);
@@ -316,6 +321,7 @@ impl World {
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
             refused: AtomicBool::new(false),
+            declines: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host =
@@ -3556,21 +3562,32 @@ enum Waking {
     WithoutNetwork,
     /// The model then answers with `send_message`.
     ToSendMessage,
+    /// The model then refuses to answer.
+    Refused,
 }
 
 /// The same for a machine that sleeps for `asleep` while it answers in a Teams that shows an
-/// answer as it is written. `other` says whether the other machine is up meanwhile. Also the last
-/// that the first one showed.
-fn answers_after_a_sleep(asleep: u64, other: bool, waking: Waking) -> (usize, usize, String) {
-    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
+/// answer as it is written. `other` says whether the other machine is up meanwhile. What the first
+/// one showed after it woke, and how many answers the other one gave.
+fn answers_after_a_sleep(other: bool, waking: Waking) -> (Vec<String>, usize) {
+    let asleep = 8 * MINUTE;
+    let (w, first, teams, hangs) = copied_with(|w, first| {
+        if waking == Waking::ToSendMessage {
+            // An acquaintance's turn can't use it.
+            let asker = w.root("mini").join("friends/asker.json");
+            let known = std::fs::read_to_string(&asker).unwrap();
+            assert!(known.contains("acquaintance"));
+            std::fs::write(asker, known.replace("acquaintance", "family")).unwrap();
+        }
+        w.live_teams_on(first)
+    });
     let second = other.then(|| w.start("studio"));
     let there = second.as_ref().map(|second| w.teams_on(second));
     match &second {
         Some(second) => w.pass_for_chats_while_busy(asleep, &[second]),
         None => w.clock.advance(asleep),
     }
-    let shown = |teams: &Chatting| teams.sent.lock().unwrap().len();
-    let before = shown(&teams);
+    let before = teams.sent.lock().unwrap().len();
     match waking {
         Waking::Quietly => {}
         Waking::WithoutNetwork => {
@@ -3584,13 +3601,13 @@ fn answers_after_a_sleep(asleep: u64, other: bool, waking: Waking) -> (usize, us
             let to = json!({"sense": "teams", "conversation_id": "a:chat", "text": "By hand"});
             *w.tool.lock().unwrap() = Some(("send_message", to));
         }
+        Waking::Refused => first.model.declines.store(true, SeqCst),
     }
     // Its answer is ready before its next beat.
     hangs.store(false, SeqCst);
     assert!(first.host.wait_idle(Duration::from_secs(60)));
-    let last = teams.sent.lock().unwrap().last().cloned();
-    let there = there.map_or(0, |there| sent_by(&there));
-    (shown(&teams) - before, there, last.unwrap_or_default())
+    let shown = teams.sent.lock().unwrap()[before..].to_vec();
+    (shown, there.map_or(0, |there| sent_by(&there)))
 }
 
 #[test]
@@ -3599,30 +3616,33 @@ fn a_machine_that_wakes_shows_nothing_of_an_answer_the_other_one_gave() {
         Waking::Quietly,
         Waking::WithoutNetwork,
         Waking::ToSendMessage,
+        Waking::Refused,
     ] {
-        let (here, there, _) = answers_after_a_sleep(8 * MINUTE, true, waking);
-        assert_eq!((here, there), (0, 1));
+        let (here, there) = answers_after_a_sleep(true, waking);
+        assert_eq!((here, there), (vec![], 1));
     }
 }
 
 #[test]
 fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes() {
-    let (here, _, last) = answers_after_a_sleep(8 * MINUTE, false, Waking::Quietly);
-    assert!(here > 0);
-    assert!(last.contains("question one"), "{last}");
-    let (here, _, _) = answers_after_a_sleep(8 * MINUTE, false, Waking::ToSendMessage);
-    assert!(here > 0);
+    let (here, _) = answers_after_a_sleep(false, Waking::Quietly);
+    assert!(here.last().unwrap().contains("question one"), "{here:?}");
+    let (here, _) = answers_after_a_sleep(false, Waking::ToSendMessage);
+    assert!(here.iter().any(|said| said == "By hand"), "{here:?}");
+    let (here, _) = answers_after_a_sleep(false, Waking::Refused);
+    assert_eq!(here.len(), 1, "{here:?}");
 }
 
 #[test]
 fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
-    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
     let second = w.start("studio");
-    let there = w.teams_on(&second);
+    let there = w.live_teams_on(&second);
     let hangs_there = w.hang_next();
     w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
     assert_eq!(second.asked("question one"), 1, "the other took it over");
-    // The first wakes, answers, and has no beat before the second is ready.
+    // The first wakes, answers, and has no beat before the second is ready. Its answer comes
+    // whole, for the second could have finished while it was being written.
     hangs.store(false, SeqCst);
     assert!(first.host.wait_idle(Duration::from_secs(30)));
     assert_eq!(sent_by(&teams), 1);
@@ -3630,6 +3650,31 @@ fn of_two_machines_on_the_same_question_only_the_first_to_finish_answers() {
     hangs_there.store(false, SeqCst);
     assert!(second.host.wait_idle(Duration::from_secs(30)));
     assert_eq!((sent_by(&teams), sent_by(&there)), (1, 0));
+}
+
+#[test]
+fn a_follow_up_the_other_machine_never_had_is_answered_by_the_turn_that_read_it() {
+    let (w, first, teams, hangs) = copied_with(World::live_teams_on);
+    let two = also_in_teams(&w, "two");
+    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+    // It reads the follow-up after a tool call, and then its machine sleeps.
+    *w.tool.lock().unwrap() = Some(("no_such_tool", json!({})));
+    let again = w.hang_next();
+    hangs.store(false, SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question two") == 0 {
+        assert!(std::time::Instant::now() < until, "it never read it");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(sent_by(&teams), 0);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    again.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(sent_by(&teams) > 0);
+    assert_eq!(first.asked("question two"), 1, "one turn answers it");
 }
 
 #[test]

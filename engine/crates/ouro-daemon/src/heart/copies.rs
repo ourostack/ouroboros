@@ -482,10 +482,12 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
-    /// How long looks that brought nothing held up answers, and since when that is counted.
+    /// How long looks held up answers, and since when that is counted.
     held_up: (Duration, u64),
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
+    /// Its last note, which says goodbye, is on its way or out.
+    leaving: bool,
     notes: u32,
     settle_until: u64,
     /// Since when each sense every copy hears has not been connected here.
@@ -1129,7 +1131,7 @@ impl Copies {
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
-        if !stopped && self.stop.load(Ordering::SeqCst) {
+        if !stopped && (self.stop.load(Ordering::SeqCst) || lock(&self.state).leaving) {
             // It would take back the note that says this copy stopped.
             return Ok(());
         }
@@ -1481,7 +1483,6 @@ impl Copies {
         }
     }
 
-    /// Has the note go out now.
     /// Reads the other copies' notes now, for as long as [`LOOK_LIMIT`] allows. Not left to the
     /// beat, which may be waiting for the vault.
     fn look_now(self: &Arc<Self>) {
@@ -1502,11 +1503,11 @@ impl Copies {
         std::thread::spawn(move || {
             let _ = done.send(copies.open().and_then(|()| copies.read(&[])));
         });
-        if !matches!(read.recv_timeout(left), Ok(Ok(()))) {
-            lock(&self.state).held_up.0 += began.elapsed();
-        }
+        let _ = read.recv_timeout(left);
+        lock(&self.state).held_up.0 += began.elapsed();
     }
 
+    /// Has the note go out now.
     fn kick(&self) {
         *lock(&self.kicked.0) = true;
         self.kicked.1.notify_all();
@@ -1817,6 +1818,7 @@ impl Copies {
         }
         let reached = lock(&self.state).blind_since.is_none();
         if reached {
+            lock(&self.state).leaving = true;
             self.stop.store(false, Ordering::SeqCst);
             let _ = self.publish(true);
         }
@@ -2000,7 +2002,17 @@ impl OtherCopies for Copies {
         others.all(|p| p.moved_ms >= since_ms + BEAT && !p.trails.contains_key(key))
     }
 
-    fn answered(self: Arc<Self>, key: &str, look: bool) -> bool {
+    fn answering(&self, key: &str) -> bool {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let mut up = state.peers.values().filter(|p| p.alive(now));
+        up.any(|p| {
+            let mut turns = p.note.turns.iter();
+            turns.any(|t| answers(&t.key) == answers(key) && t.state == "running")
+        })
+    }
+
+    fn answered(self: Arc<Self>, key: &str, cut_off: bool, more: bool) -> bool {
         // An answer that never left the other machine is still to give.
         let answered =
             |state: &State| state.any_says(key, |t| t.state == "done" && t.went_out != Some(false));
@@ -2010,7 +2022,8 @@ impl OtherCopies for Copies {
                 return true;
             }
             let away = self.clock.now_ms().saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
-            if !(look || away || state.any_says(key, |_| true)) {
+            let shared = cut_off || state.any_says(key, |_| true);
+            if !away && (more || !shared) {
                 return false;
             }
         }
@@ -2019,7 +2032,12 @@ impl OtherCopies for Copies {
     }
 
     fn tell(self: Arc<Self>, key: &str, cut_off: bool) {
-        if cut_off || lock(&self.state).any_says(key, |_| true) {
+        let shared = {
+            let state = lock(&self.state);
+            // Before its first note there is nothing to correct: that one says it.
+            state.noted_ms > 0 && (cut_off || state.any_says(key, |_| true))
+        };
+        if shared {
             // Not left to the beat, which may be waiting for the vault.
             std::thread::spawn(move || self.publish(false));
         }
