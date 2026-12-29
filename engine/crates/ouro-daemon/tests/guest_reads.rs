@@ -28,8 +28,8 @@ struct World {
     daemon: Arc<Daemon>,
 }
 
-/// A tool the owner must approve.
-struct SendMoney;
+/// A tool that needs approval at the given trust level.
+struct SendMoney(Trust);
 
 impl ToolExecutor for SendMoney {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
@@ -37,7 +37,7 @@ impl ToolExecutor for SendMoney {
         let tool = ToolDescriptor::new("send_money", "Send money.", takes);
         vec![
             tool.with_effect(Effect::Consequential, true)
-                .needing(Trust::Family),
+                .needing(self.0),
         ]
     }
 
@@ -54,6 +54,10 @@ fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
 }
 
 fn world() -> World {
+    world_with_payment(Trust::Friend)
+}
+
+fn world_with_payment(minimum: Trust) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("guests.ouro");
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
@@ -94,7 +98,7 @@ fn world() -> World {
     );
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney)));
+    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney(minimum))));
     for (who, dir, text) in [("robin", "r1", &*note), ("sam", "s1", "Here is my list.")] {
         let path = root.join(format!("state/senses/chat-staging/{dir}/list.txt"));
         let payload = json!({"sense_id": "chat", "params": {
@@ -252,7 +256,7 @@ fn a_guest_turn_answers_from_its_own_chat() {
 fn a_turn_is_shown_only_tools_that_can_answer_it() {
     use std::io::Write;
 
-    let w = world();
+    let w = world_with_payment(Trust::Family);
     let all = w.offered(Trust::Family);
     let visible = |tools: &[ToolDescriptor], name: &str| tools.iter().any(|t| t.name == name);
     assert!(visible(&all, "peek_session"));
@@ -745,7 +749,7 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
 
 #[test]
 fn approving_one_call_does_not_open_the_rest_of_the_turn() {
-    let w = world();
+    let w = world_with_payment(Trust::Family);
     let model = Arc::new(ScriptedModel::new(Box::new(|request, _| {
         let said = serde_json::to_string(&request.messages).unwrap();
         let done = |id: &str| said.contains(&format!("\"tool_use_id\":\"{id}\""));
@@ -1057,7 +1061,7 @@ fn check_group_approval(family_only: bool) {
     let daemon = Daemon::open(root)
         .unwrap()
         .with_clock(clock)
-        .with_extra_tools(Arc::new(SendMoney));
+        .with_extra_tools(Arc::new(SendMoney(Trust::Friend)));
     daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();
