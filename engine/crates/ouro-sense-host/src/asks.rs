@@ -38,6 +38,9 @@ pub struct Ask {
     pub checkpoint_id: String,
     pub digest: String,
     pub min_trust: Trust,
+    /// The job's session, and whose trust it runs with.
+    pub session: String,
+    pub asker_trust: Trust,
     pub summary: String,
     /// The whole message, kept so that a retry sends the same words.
     pub text: String,
@@ -110,7 +113,7 @@ fn words_of(text: &str) -> Option<Words> {
 impl Host {
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
     /// gives the same one.
-    pub fn ask(
+    pub fn put_question(
         &self,
         checkpoint: &ApprovalCheckpoint,
         title: &str,
@@ -147,6 +150,8 @@ impl Host {
             checkpoint_id: prompt.checkpoint_id,
             digest: prompt.digest,
             min_trust: prompt.min_trust,
+            session: checkpoint.session_id.clone(),
+            asker_trust: checkpoint.asker_trust,
             summary: prompt.summary,
             text,
         };
