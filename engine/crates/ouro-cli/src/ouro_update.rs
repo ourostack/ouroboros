@@ -591,7 +591,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     }
 
     #[test]
-    fn an_ouro_that_cannot_run_or_hangs_is_red() {
+    fn a_start_failure_is_red_even_if_it_mentions_a_timeout() {
         let agents = [v2(json!({}))];
         let home = Home::new("echo 'ouro needs Node 22' >&2; exit 1", &agents);
         let said = home.run().unwrap();
@@ -599,15 +599,74 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let line = says(kept(home.path()).as_ref(), 0, 2_000);
         assert!(!line.ok && line.fix.unwrap().contains("brew install node"));
 
-        let hangs = Home::new("exec sleep 60", &agents);
-        let time = Duration::from_millis(200);
-        let said = run_within(hangs.path(), &[], &no_job, 1_000, time).unwrap();
-        assert!(said.contains("was stopped"), "{said}");
-        assert!(hangs.red());
+        home.install("echo 'failed: was stopped after 45 min' >&2; exit 1");
+        home.run().unwrap();
+        assert!(home.red());
     }
 
     #[test]
-    fn only_consecutive_all_source_install_timeouts_get_three_passes() {
+    fn a_whole_pass_deadline_is_red_only_on_the_third_pass() {
+        let home = Home::new("exec sleep 60", &[v2(json!({}))]);
+        let red = [1, 2, 3].map(|hour| {
+            let now = hour * 3_600_000;
+            let detail = run_within(home.path(), &[], &no_job, now, Duration::ZERO).unwrap();
+            assert!(detail.contains("was stopped"), "{detail}");
+            !says(kept(home.path()).as_ref(), 0, now).ok
+        });
+        assert_eq!(red, [false, false, true]);
+    }
+
+    #[test]
+    fn slow_passes_count_together_across_stages_and_reset_on_success_or_error() {
+        let offline = "echo 'self-update: unreachable: no source answered'; exit 1";
+        let slow = "echo 'self-update: install-timed-out: every source timed out installing b; staying on a'; exit 1";
+        let check = "echo 'self-update: check-timed-out: --version timed out'; exit 1";
+        let home = Home::new(offline, &[v2(json!({}))]);
+        home.run().unwrap();
+        assert!(!home.red());
+        home.install(slow);
+        home.run().unwrap();
+        assert!(!home.red());
+        run_within(home.path(), &[], &no_job, 1_000, Duration::ZERO).unwrap();
+        assert!(home.red());
+        home.install("echo 'self-update: updated: a -> b'");
+        home.run().unwrap();
+        assert!(!home.red());
+        for (script, red) in [
+            (check, false),
+            (offline, false),
+            (slow, true),
+            (
+                "echo 'self-update: install-failed: permission denied'; exit 1",
+                true,
+            ),
+            (slow, false),
+            (check, false),
+            (offline, true),
+        ] {
+            home.install(script);
+            home.run().unwrap();
+            assert_eq!(home.red(), red, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_saved_check_streak_carries_over_to_the_next_slow_pass() {
+        let home = Home::new(
+            "echo 'self-update: unreachable: offline'; exit 1",
+            &[v2(json!({}))],
+        );
+        std::fs::write(
+            kept_file(home.path()),
+            r#"{"at_ms":500,"ok":false,"says":"check-timed-out: --version timed out","unreachable":0,"check_timeouts":2}"#,
+        ).unwrap();
+        assert!(!home.red());
+        home.run().unwrap();
+        assert!(home.red());
+    }
+
+    #[test]
+    fn all_source_install_timeouts_get_three_passes_but_a_mixed_error_is_red_at_once() {
         let slow = "echo 'self-update: install-timed-out: every source timed out installing b; staying on a'; exit 1";
         let mixed = "echo 'self-update: install-failed: npm-registry timed out; npmjs: permission denied'; exit 1";
         let home = Home::new(slow, &[v2(json!({}))]);
@@ -640,9 +699,9 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(pass().ok);
         assert!(pass().ok);
         home.install("echo 'self-update: check-timed-out: --version timed out'; exit 1");
-        assert!(pass().ok);
+        assert!(!pass().ok);
         home.install(slow);
-        assert!(pass().ok);
+        assert!(!pass().ok);
     }
 
     #[test]
@@ -675,9 +734,9 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         assert!(pass().ok);
         assert!(pass().ok);
         home.install("echo 'self-update: unreachable: offline'; exit 1");
-        assert!(pass().ok);
+        assert!(!pass().ok);
         home.install(slow);
-        assert!(pass().ok);
+        assert!(!pass().ok);
     }
 
     #[test]
