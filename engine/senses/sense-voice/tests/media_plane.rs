@@ -1409,7 +1409,12 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
         "One more thing.",
         vec![Said::LateOutage(rest)],
     );
-    assert!(wait_until(WAIT, || asked() == before + 1));
+    assert!(
+        wait_until(WAIT, || asked() == before + 1),
+        "before={before}; requests={:?}; events={:?}",
+        cloud.speech.lock().unwrap(),
+        telemetry.events()
+    );
     cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
     go_on.send(()).unwrap();
@@ -1492,6 +1497,16 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
         assert!(!log.contains(private), "{private} leaked into telemetry");
     }
     sense.stop();
+}
+
+#[test]
+#[ignore = "Bounded synthetic Windows investigation for #4786"]
+fn speech_request_windows_investigation() {
+    // 16: this investigation's author, 2026-12-29, a bounded first sample, not a reliability claim.
+    for trial in 1..=16 {
+        eprintln!("speech request trial {trial}");
+        a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to();
+    }
 }
 
 #[test]
