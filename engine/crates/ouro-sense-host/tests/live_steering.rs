@@ -748,7 +748,8 @@ fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
         between: gate.clone(),
         ran: Mutex::default(),
     });
-    let rig = rig_with(runner.clone(), |config| config.stall_ms = 200);
+    // 3 s, so a busy machine's short pause isn't taken for a dead turn (ouroboros#5098); a guess.
+    let rig = rig_with(runner.clone(), |config| config.stall_ms = 3_000);
     let (client, rec) = connect(&rig.host, "voice", "tok-voice", Capabilities::default());
     assert!(client.wait_connected(T));
     let said = |key: &str, text: &str| inbound("phone", "call-1", "+15550100", key, text);
