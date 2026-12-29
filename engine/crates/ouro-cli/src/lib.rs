@@ -5283,7 +5283,7 @@ fn execute_for_bundle(
                         lines.push(line);
                     }
                     if live {
-                        let restarting = auto_update::restarting_now();
+                        let restarting = auto_update::restarting_now(user_home_dir().as_deref());
                         let build = doctor_build::report(Some(&data), None, restarting.as_ref());
                         lines.push(format!(
                             "  build: {}",
