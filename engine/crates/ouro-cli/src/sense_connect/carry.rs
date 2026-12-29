@@ -533,6 +533,8 @@ impl Connect<'_> {
                     public: option("--public-base-url"),
                     number: None,
                     voice: option("--voice"),
+                    // A line that had none comes as it was, not as a new one.
+                    speech_model: option("--speech-model").or((!set_up).then_some("none")),
                 };
                 let given = json!({"twilioToken": secret(voice::TWILIO_ACCOUNT)?,
                     "openaiKey": secret(voice::OPENAI_ACCOUNT)?});
