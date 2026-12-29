@@ -403,7 +403,7 @@ fn doctor_gives_the_remote_s_own_words_for_a_note_it_refuses_until_it_takes_one(
             let (line, since) = copies(a);
             let says = line["says"].as_str().unwrap();
             says.contains(words)
-                .then_some((line.clone(), since.unwrap()))
+                .then(|| (line.clone(), since.unwrap()))
         })
     };
     let logged = |a: &Machine, what: &str| {
