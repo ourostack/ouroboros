@@ -201,7 +201,7 @@ const METRICS = [
  */
 function medianBaseline(results) {
   const merged = { host: results[0]?.host }
-  const errors = results.flatMap((result) => result.errors ?? [])
+  const errors = results.flatMap(measurementErrors)
   if (errors.length) merged.errors = errors
   for (const [key] of METRICS) {
     const value = median(results.map((result) => metricValue(result, key)))
@@ -216,7 +216,10 @@ function medianBaseline(results) {
 
 function readBaseline(location) {
   if (!location || !fs.existsSync(location)) return null
-  if (!fs.statSync(location).isDirectory()) return JSON.parse(fs.readFileSync(location, "utf8"))
+  if (!fs.statSync(location).isDirectory()) {
+    const result = JSON.parse(fs.readFileSync(location, "utf8"))
+    return { ...result, errors: measurementErrors(result) }
+  }
   const files = fs.readdirSync(location, { recursive: true }).filter((name) => String(name).endsWith(".json"))
   if (files.length === 0) return null
   return medianBaseline(files.map((name) => JSON.parse(fs.readFileSync(path.join(location, String(name)), "utf8"))))
@@ -294,6 +297,60 @@ function comparisonProblem(current, baseline) {
   const missing = rows.find((row) => row.current === null || row.baseline === null)
   if (missing) return `Missing ${missing.label} in the ${missing.current === null ? "current run" : "baseline"}. Measure both builds again.`
   return null
+}
+
+function timingScenarios(current, baseline) {
+  if (comparisonProblem(current, baseline)) return []
+  const violations = ratchetViolations(current, baseline)
+  if (!violations.length || violations.some((row) => !TIMINGS.includes(row.key))) return []
+  return [...new Set(violations.map(({ key }) => key.startsWith("turn.") ? "stack" : key.split(".")[0]))]
+}
+
+/** One paired confirmation, only for complete timing-only failures (#4775). Never retry a failed workload. */
+async function confirmTimings(current, baseline, take) {
+  const scenarios = timingScenarios(current, baseline)
+  if (!scenarios.length) return null
+  try {
+    const [repeatBaseline, repeatCurrent] = await take(scenarios)
+    return { scenarios, initialBaseline: baseline, baseline: repeatBaseline, current: repeatCurrent }
+  } catch (error) {
+    const message = `timing confirmation: ${error instanceof Error ? error.message : String(error)}`
+    process.stderr.write(`edge-benchmark: ${message}\n`)
+    return { scenarios, initialBaseline: baseline, current: { errors: [message] }, baseline: { errors: [message] } }
+  }
+}
+
+function timingConfirmationProblem(current, baseline, confirmation) {
+  if (!baseline) return "Missing the initial timing baseline. Measure both builds again."
+  const scenarios = timingScenarios(current, baseline)
+  if (!scenarios.length) return "The initial measurement is not a complete timing-only regression."
+  if (!Array.isArray(confirmation.scenarios) || JSON.stringify(confirmation.scenarios) !== JSON.stringify(scenarios)) {
+    return "Timing confirmation scenarios do not match the initial regressions. Measure both builds again."
+  }
+  if (!confirmation.current || !confirmation.baseline) return "Missing a timing confirmation result. Measure both builds again."
+  // Compare each side with its initial result as well: two equally incomplete confirmations must not pass.
+  return comparisonProblem(current, confirmation.current)
+    || comparisonProblem(baseline, confirmation.baseline)
+    || comparisonProblem({ ...confirmation.current, host: current.host }, confirmation.baseline)
+}
+
+function measurementErrors(result) {
+  const errors = [...(result.errors ?? [])]
+  const confirmation = result.timingConfirmation
+  if (confirmation) {
+    const problem = timingConfirmationProblem(result, confirmation.initialBaseline, confirmation)
+    if (problem) errors.push(`timing confirmation: ${problem}`)
+    for (const [name, repeat] of [["current", confirmation.current], ["baseline", confirmation.baseline]]) {
+      for (const error of repeat?.errors ?? []) errors.push(`timing confirmation ${name}: ${error}`)
+    }
+  }
+  return errors
+}
+
+function sameBaseline(left, right) {
+  return left && right
+    && left.host?.platform === right.host?.platform && left.host?.arch === right.host?.arch
+    && METRICS.every(([key]) => metricValue(left, key) === metricValue(right, key))
 }
 
 function renderRatchet(violations, accepted) {
@@ -920,21 +977,7 @@ async function measureStacks(sides, options, take = measureStack) {
   return parts
 }
 
-async function run(options) {
-  const sides = runSides(options).map((side) => {
-    // No side name in the path: a macOS temp dir leaves little room under the Unix socket path limit.
-    const workDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ouro-edge-"))
-    const result = { schemaVersion: 1, at: new Date().toISOString(), host: hostInfo(options), errors: [] }
-    let root = side.root ? path.resolve(side.root) : null
-    if (side.tarball) {
-      const installed = install(side.tarball, workDir)
-      root = installed.root
-      result.install = installed.install
-    }
-    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))
-    result.package = { version: pkg.version, source: side.tarball ? "packed" : "checkout" }
-    return { ...side, workDir, root, result }
-  })
+async function measureScenarios(sides, options, names) {
   const roots = sides.map((side) => side.root)
   const workDirs = sides.map((side) => side.workDir)
 
@@ -950,9 +993,39 @@ async function run(options) {
       process.stderr.write(`edge-benchmark: ${name} FAILED: ${error instanceof Error ? error.stack : error}\n`)
     }
   }
-  await scenario("cli", async () => (await measureCli(roots, workDirs, options.runs)).map((cli) => ({ cli })))
-  await scenario("daemon", async () => (await measureDaemon(roots, workDirs, options.idleSeconds)).map((daemon) => ({ daemon })))
-  await scenario("stack", () => measureStacks(sides, options))
+  if (names.includes("cli")) await scenario("cli", async () => (await measureCli(roots, workDirs, options.runs)).map((cli) => ({ cli })))
+  if (names.includes("daemon")) await scenario("daemon", async () => (await measureDaemon(roots, workDirs, options.idleSeconds)).map((daemon) => ({ daemon })))
+  if (names.includes("stack")) await scenario("stack", () => measureStacks(sides, options))
+}
+
+async function run(options) {
+  const sides = runSides(options).map((side) => {
+    // No side name in the path: a macOS temp dir leaves little room under the Unix socket path limit.
+    const workDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ouro-edge-"))
+    const result = { schemaVersion: 1, at: new Date().toISOString(), host: hostInfo(options), errors: [] }
+    let root = side.root ? path.resolve(side.root) : null
+    if (side.tarball) {
+      const installed = install(side.tarball, workDir)
+      root = installed.root
+      result.install = installed.install
+    }
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))
+    result.package = { version: pkg.version, source: side.tarball ? "packed" : "checkout" }
+    return { ...side, workDir, root, result }
+  })
+  await measureScenarios(sides, options, ["cli", "daemon", "stack"])
+  const current = sides.at(-1).result
+  const confirmation = await confirmTimings(current, sides.length === 2 ? sides[0].result : null, async (names) => {
+    process.stderr.write(`edge-benchmark: confirming timing-only regressions in ${names.join(", ")} once\n`)
+    const repeats = sides.map((side) => {
+      // Keep socket paths as short as the initial measurement's; each scenario gets fresh homes and snapshots.
+      const workDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ouro-edge-"))
+      return { ...side, workDir, result: { ...side.result, errors: [] } }
+    })
+    await measureScenarios(repeats, options, names)
+    return repeats.map((side) => side.result)
+  })
+  if (confirmation) current.timingConfirmation = confirmation
 
   for (const side of sides) {
     fs.writeFileSync(side.out, `${JSON.stringify(side.result, null, 2)}\n`)
@@ -963,14 +1036,38 @@ async function run(options) {
 
 function report(options) {
   if (!options.current) throw new Error("--current is required")
-  const current = JSON.parse(fs.readFileSync(options.current, "utf8"))
+  const rawCurrent = JSON.parse(fs.readFileSync(options.current, "utf8"))
+  const current = { ...rawCurrent, errors: measurementErrors(rawCurrent) }
   const baseline = readBaseline(options.baseline)
   const gated = options.gate === "on"
-  const problem = gated && comparisonProblem(current, baseline)
-  const violations = gated && !problem ? ratchetViolations(current, baseline) : []
-  let markdown = renderReport(current, baseline, options.baselineLabel)
+  let problem = gated && comparisonProblem(current, baseline)
+  let violations = gated && !problem ? ratchetViolations(current, baseline) : []
+  const confirmation = current.timingConfirmation
+  const confirmationProblem = confirmation && timingConfirmationProblem(rawCurrent, confirmation.initialBaseline, confirmation)
+  const confirmed = confirmation && !confirmationProblem && sameBaseline(baseline, confirmation.initialBaseline)
+  let markdown = (confirmation ? "## Initial measurement\n\n" : "") + renderReport(current, baseline, options.baselineLabel)
+  if (confirmation) {
+    markdown += "\n## Timing confirmation\n\n"
+    if (!confirmationProblem) {
+      markdown += `Remeasured ${confirmation.scenarios.join(", ")} once, both builds taking turns. Other scenarios retain their initial readings.\n\n`
+    }
+    if (confirmation.current && confirmation.baseline) {
+      markdown += renderReport(confirmation.current, confirmation.baseline, "the recorded confirmation baseline")
+    }
+    if (confirmationProblem) {
+      markdown += `\n**Timing confirmation: incomplete.** ${confirmationProblem}\n`
+    } else if (!confirmed) {
+      markdown += "\nThis confirmation applies only to its original paired baseline, not this comparison. The initial readings still decide this gate.\n"
+    } else {
+      const repeatedViolations = ratchetViolations({ ...confirmation.current, host: current.host }, confirmation.baseline)
+      if (gated && !problem) violations = repeatedViolations
+      if (!repeatedViolations.length) {
+        markdown += "\n**Initial timing regression not repeated.** The confirmation is within the unchanged noise allowances; both measurements are retained above.\n"
+      }
+    }
+  }
   if (problem) markdown += `\n**Ratchet: incomplete.** ${problem}\n`
-  else if (gated) markdown += `\n${renderRatchet(violations, options.accepted)}`
+  else if (gated && !(confirmed && !violations.length)) markdown += `\n${renderRatchet(violations, options.accepted)}`
   process.stdout.write(markdown)
   if (options.summary) fs.appendFileSync(options.summary, markdown)
   // A scenario that could not run is a broken benchmark, not a slow harness.
@@ -992,4 +1089,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, confirmTimings, unixSocketPath, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
