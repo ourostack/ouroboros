@@ -1572,6 +1572,11 @@ struct Places {
     warnings: usize,
 }
 
+/// How many of `limit` places warnings may take in a word search: a third, and one of any two.
+pub fn warning_places(limit: usize) -> usize {
+    (limit / 3).max(usize::from(limit > 1))
+}
+
 /// What a model reads to pick from. Chosen 28 December 2026 by the agent building #4118: in a
 /// made-up year of 20,000 lines, the line that mattered was among the first 500 for 46 of 50
 /// English questions and among the first 1,000 for 48, at about 80 KB a search. Sure of it for
@@ -2076,7 +2081,7 @@ impl ArcStore {
         let query = query.map(str::trim).filter(|q| !q.is_empty());
         self.read_transaction(|tx| match query {
             Some(q) => {
-                let warnings = (limit / 3).max(usize::from(limit > 1));
+                let warnings = warning_places(limit);
                 let places = Places { limit, warnings };
                 worded_recall(tx, q, also, &kinds, places, options.now_ms, keep)
                     .map(|found| found.hits)

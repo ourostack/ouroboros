@@ -1060,3 +1060,81 @@ fn a_stopped_turn_ends_the_search_without_waiting_for_the_model() {
     );
     assert!(model.asked.lock().unwrap().len() <= 1);
 }
+
+#[test]
+fn a_model_reads_only_what_the_filters_let_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    write(
+        &h.root,
+        "desk/_record/diary/2026-08-01.md",
+        "- Cedric hides an interview cake before ten",
+    );
+    let found = h.ok(
+        "recall_memory",
+        json!({"query": "Cedric interview", "also": ["late"], "limit": 5, "since": "2026-11-01"}),
+    );
+    assert!(found["order"].as_str().unwrap().contains("reading"));
+    assert!(!found.to_string().contains("cake"), "{found}");
+    let asked = model.asked.lock().unwrap();
+    assert!(asked[0].contains("before ten") && !asked[0].contains("cake"));
+}
+
+#[test]
+fn a_guests_search_never_reaches_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let outcome = h.tools.execute(
+        &ToolCall {
+            id: "call-1".into(),
+            name: "recall_memory".into(),
+            input: json!({"query": "Cedric interview", "also": ["late"], "limit": 5}),
+        },
+        &ToolContext {
+            bundle_id: "continuity-agent".into(),
+            session_id: "imessage:chat-sam".into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        },
+    );
+    assert!(outcome.is_error, "{}", outcome.content);
+    assert!(model.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_search_with_one_place_says_nothing_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 1});
+    let found = h.ok("recall_memory", search);
+    assert_eq!(found["hit_count"], 1);
+    let why = found["searched"].as_str().unwrap();
+    assert!(why.contains("matching words alone"), "{why}");
+    assert!(model.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_daemons_own_turn_has_its_inner_model_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let daemon = Daemon::open(&h.root)
+        .unwrap()
+        .with_clock(Arc::clone(&h.clock) as Arc<dyn Clock>);
+    let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::new(SyntheticModel));
+    daemon.set_lane_executors(lanes.with_inner(Arc::clone(&model) as _));
+    let mut turn = TurnRequest::new(
+        "cli:owner",
+        r#"/tool recall_memory {"query":"Cedric interview","also":["late"],"limit":5}"#,
+    );
+    turn.trust = Trust::Own;
+    let report = daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    assert_eq!(report.status, "completed");
+    let (raw, is_err) = last_tool_result(&h.root, "cli_owner");
+    assert!(!is_err, "{raw}");
+    let found: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(model.asked.lock().unwrap().len(), 1, "{found}");
+    let first = found["hits"][0]["snippet"].as_str().unwrap();
+    assert!(first.contains("before ten"), "{found}");
+}
