@@ -227,7 +227,11 @@ impl MemoryReader {
             );
             let picked = named(&answer.text(), lines);
             if picked.is_empty() {
-                return Err("its answer named none of them".into());
+                return Err(format!(
+                    "its answer named none of them: {:?} {:?}",
+                    answer.stop,
+                    answer.text()
+                ));
             }
             Ok(picked)
         });

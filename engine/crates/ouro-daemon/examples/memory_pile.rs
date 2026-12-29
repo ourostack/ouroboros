@@ -142,6 +142,12 @@ fn play() -> Result<Table, String> {
             continue;
         }
         table.live(id, &|_, name: &str, model: Model| {
+            if !name.contains("sonnet") {
+                return Ok(Round {
+                    cells: vec!["skipped".into()],
+                    stuck: None,
+                });
+            }
             let lanes = LaneExecutorRegistry::new(Arc::from(model));
             let sampler = LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), name);
             let reader = MemoryReader::new(Arc::new(sampler), Arc::new(MemorySink::default()));
