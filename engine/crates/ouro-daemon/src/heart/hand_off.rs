@@ -43,6 +43,9 @@ pub(crate) struct HandOff {
     /// What the person wrote, letter for letter.
     #[serde(skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    /// The plan it belongs to and which part, or where one was looked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part_of: Option<String>,
     /// Who asked for it and where, for a habit it makes. `None` when that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) origin: Option<HabitOrigin>,
@@ -139,6 +142,9 @@ impl HandOff {
     fn body(&self, id: &str, trust: Trust, kind: Kind, text: &str) -> String {
         let mut body = format!("{text}\n\nThe job: {}\n", self.job);
         body.push_str(&format!("Done means: {}\n", self.done_when));
+        if let Some(part_of) = &self.part_of {
+            body.push_str(&format!("Part of: {part_of}\n"));
+        }
         if let Some(words) = &self.words {
             body.push_str(&format!("What they asked, in their words:\n{words}\n"));
         }
@@ -337,6 +343,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     }
     let need = |key: &str| text(input, key).ok_or_else(|| format!("`{key}` is required"));
     let (job, done_when, words) = (need("job")?, need("done_when")?, text(input, "words"));
+    let part_of = text(input, "part_of");
     let answer_to = match &input["answer_to"] {
         Value::Null => None,
         to if text(to, "sense").is_some() && text(to, "conversation_id").is_some() => {
@@ -374,6 +381,12 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             "This job was handed to you from a conversation. Do it here, on your own, until it is \
              done.\n\nThe job: {job}\nDone means: {done_when}\n"
         );
+        if let Some(part_of) = part_of {
+            prompt.push_str(&format!(
+                "Part of: {part_of}\nIf that names a plan, read it first and do this as part of it, not \
+                 beside it.\n"
+            ));
+        }
         if let Some(words) = words {
             prompt.push_str(&format!("What they asked, in their words:\n{words}\n"));
         }
@@ -403,6 +416,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             job: job.into(),
             done_when: done_when.into(),
             words: words.map(Into::into),
+            part_of: part_of.map(Into::into),
             group: (tries > 1).then(|| made.clone()),
             nth,
             ..HandOff::default()
@@ -422,11 +436,18 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         Some(_) => "to be told to the person where they asked",
         None => "in a turn of your own, since `answer_to` names no chat",
     };
+    let unplaced = match part_of {
+        Some(_) => "",
+        None => {
+            " You didn't say which plan this is part of: look for one, and tell the job with `id` and \
+             `say`."
+        }
+    };
     Ok(json!({
         "handed_off": ids,
         "next": format!(
             "It works on its own now. You are woken once each when it ends, asks something or goes \
-             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it."
+             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{unplaced}"
         ),
     }))
 }
