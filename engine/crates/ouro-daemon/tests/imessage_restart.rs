@@ -47,13 +47,15 @@ enum Send {
     Shutdown,
     File,
     Files,
+    /// A file and its text in one message.
+    Together,
 }
 
 impl Send {
     fn files(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Reply | Self::Tool | Self::Startup | Self::Shutdown => &[],
-            Self::File | Self::StartupFile => &FILES[..1],
+            Self::File | Self::StartupFile | Self::Together => &FILES[..1],
             Self::Files => FILES,
         }
     }
@@ -674,6 +676,22 @@ impl Chat {
                 "guid": format!("blob-{}", self.posts.len()), "transferName": name, "mimeType": "text/plain",
                 "totalBytes": bytes.len()
             }]);
+        } else if req.url().starts_with("/api/v1/message/multipart?") {
+            let sent: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(sent["chatGuid"], CHAT);
+            assert_eq!(sent["selectedMessageGuid"], json!(reply_to));
+            let (name, bytes) = send.files()[0];
+            assert_eq!(sent["parts"][0]["name"], name);
+            self.uploads.push((self.posts.len(), name.into()));
+            self.posts.push(bytes.into());
+            row["text"] = json!(format!(
+                "\u{fffc}{}",
+                sent["parts"][1]["text"].as_str().unwrap()
+            ));
+            row["attachments"] = json!([{
+                "guid": format!("blob-{}", self.posts.len()), "transferName": name, "mimeType": "text/plain",
+                "totalBytes": bytes.len()
+            }]);
         } else {
             let sent: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(sent["chatGuid"], CHAT);
@@ -745,7 +763,12 @@ impl Chat {
                     .unwrap();
                 return None;
             }
-            "/api/v1/message/text" | "/api/v1/message/attachment" => {
+            "/api/v1/attachment/upload" if send == Send::Together => {
+                (200, json!({"path": "kept/meeting.txt"}))
+            }
+            // Without it, files and text go out apart.
+            "/api/v1/attachment/upload" => (404, Value::Null),
+            "/api/v1/message/text" | "/api/v1/message/attachment" | "/api/v1/message/multipart" => {
                 let row = self.accept(&mut req, send);
                 if self.posts.len() == stop_at {
                     return Some(req);
@@ -793,8 +816,9 @@ impl Chat {
                 )
             }
             p if p.ends_with("/typing") => (200, Value::Null),
-            "/api/v1/icloud/account" | "/api/v1/server/info" if req.method() == &Method::Get => {
-                (200, json!({}))
+            "/api/v1/icloud/account" if req.method() == &Method::Get => (200, json!({})),
+            "/api/v1/server/info" if req.method() == &Method::Get => {
+                (200, json!({"server_version": "1.9.9"}))
             }
             _ => panic!("unexpected BlueBubbles request: {path}"),
         };
@@ -1053,6 +1077,49 @@ fn live_send_with_context(
         chat.posts.len() - chat.uploads.len(),
         chat.reads_after
     );
+}
+
+#[test]
+fn an_agent_hears_that_a_picture_and_its_text_arrived_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("testagent.ouro");
+    setup(&root);
+    let (name, bytes) = FILES[0];
+    std::fs::write(root.join(name), bytes).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let host = new_host(
+        &root,
+        Arc::new(Agent::default()),
+        Arc::new(MemorySink::default()),
+    );
+    let daemon = daemon(&root, &host);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let receiver = std::thread::spawn(move || {
+        let mut chat = Chat::default();
+        while stopped.try_recv().is_err() {
+            if let Some(req) = server.recv_timeout(POLL).unwrap() {
+                let held = chat.answer(req, Send::Together, &History::Actual, usize::MAX);
+                assert!(held.is_none());
+            }
+        }
+        chat
+    });
+    let sense = connect_with_timeout(&root, port, &host, Some(WAIT));
+    let input = json!({
+        "sense":"imessage", "conversation_id":CHAT, "in_reply_to":"original",
+        "text":"Map attached.", "attachments":[root.join(name)]
+    });
+    let (error, result) = tool(&daemon, "share", "send_message", input);
+    assert!(!error, "it arrived but the caller heard: {result}");
+    let receipt: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["message_id"], "message-1");
+    assert_eq!(peek(&daemon, "peek")["id"], "message-1");
+    sense.stop();
+    host.shutdown();
+    stop.send(()).unwrap();
+    assert_eq!(receiver.join().unwrap().posts.len(), 1);
 }
 
 fn peek(daemon: &Daemon, id: &str) -> Value {
@@ -1799,6 +1866,21 @@ fn matching_file_bytes_release_the_caption() {
     let matched = restart("Map attached.", Send::File, 1, History::Actual);
     assert_eq!(matched.posts, [FILE, "Map attached."]);
     matched.confirmed("message-2", &["message-1"]);
+}
+
+#[test]
+fn a_file_and_its_text_sent_as_one_are_found_after_a_crash() {
+    let matched = restart("Map attached.", Send::Together, 1, History::Actual);
+    assert_eq!(matched.posts, [FILE]);
+    matched.confirmed("message-1", &[]);
+    for view in [
+        History::OtherFile,
+        History::Changed("text", json!("\u{fffc}Other words.")),
+    ] {
+        let other = restart("Map attached.", Send::Together, 1, view);
+        assert_eq!(other.posts, [FILE]);
+        other.uncertain();
+    }
 }
 
 #[test]

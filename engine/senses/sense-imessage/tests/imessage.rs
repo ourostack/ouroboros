@@ -1689,17 +1689,23 @@ fn send_text_timeouts_leave_delivery_unknown_without_counting_as_failures_or_lea
 
 type Rows = Arc<Mutex<Vec<Value>>>;
 
-/// A handler whose every text send gets no answer in time. The chat holds `rows`.
+/// A handler whose every text, alone or with files, gets no answer in time. The chat holds `rows`.
 fn unanswered_sends(
     health: Arc<sense_imessage::SendHealth>,
 ) -> (sense_imessage::IMessageHandler, Rows) {
     let rows = Rows::default();
     let chat = Arc::clone(&rows);
     let (addr, _, _) = mock_with(move |path, _| match path {
-        "/api/v1/message/text" => Some(json!({"status": 504, "message": "Timeout"})),
+        "/api/v1/message/text" | "/api/v1/message/multipart" => {
+            Some(json!({"status": 504, "message": "Timeout"}))
+        }
+        "/api/v1/server/info" => Some(json!({"status": 200, "data": {"server_version": "1.9.9"}})),
+        "/api/v1/attachment/upload" => Some(json!({"status": 200, "data": {"path": "kept/file"}})),
         path if path.starts_with("/api/v1/chat/") && path.ends_with("/message") => {
             Some(json!({"status": 200, "data": *chat.lock().unwrap()}))
         }
+        // Each attachment's id is what is in it.
+        path if path.ends_with("/download") => Some(json!(path.split('/').nth(4))),
         _ => None,
     })
     .unwrap();
@@ -1788,6 +1794,64 @@ fn a_slow_send_that_was_delivered_is_unproven_until_its_own_receipt() {
     assert_eq!(settled.unproven_since_ms, None);
     let restarted = sense_imessage::SendHealth::kept_in(file).snapshot();
     assert_eq!(restarted.unanswered_sends, 0);
+}
+
+#[test]
+fn a_slow_send_of_files_and_text_together_is_found_by_all_it_held() {
+    use ouro_sense_sdk::SenseHandler;
+    let health = Arc::new(sense_imessage::SendHealth::new());
+    let (handler, rows) = unanswered_sends(Arc::clone(&health));
+    let folder = tempfile::tempdir().unwrap();
+    let mut out = stream_frame(OutboundKind::Message, "trip", "Here are both maps");
+    out.stream_id = None;
+    for (name, inside) in [("a.png", "\"north\""), ("b.png", "\"south\"")] {
+        let path = folder.path().join(name);
+        std::fs::write(&path, inside).unwrap();
+        out.attachments.push(ouro_sense_sdk::AttachmentRef {
+            handle: name.into(),
+            name: Some(name.into()),
+            mime: "image/png".into(),
+            path: Some(path.to_string_lossy().into()),
+            bytes: inside.len() as u64,
+        });
+    }
+    assert_eq!(handler.outbound(out).unwrap_err().code, code::UNCONFIRMED);
+    assert_eq!(health.snapshot().unanswered_sends, 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let now = ouro_sense_sdk::now_ms();
+    let file =
+        |name: &str, inside: &str| json!({"guid": inside, "transferName": name, "totalBytes": 7});
+    let row = |text: &str, files: Value| {
+        json!({"guid": "row-trip", "isFromMe": true, "text": text, "attachments": files,
+            "error": 0, "isSent": true, "dateCreated": now, "dateDelivered": now})
+    };
+    let words = "\u{fffc}\u{fffc}Here are both maps";
+    let both = json!([file("b.png", "south"), file("a.png", "north")]);
+    let others = [
+        row("\u{fffc}\u{fffc}Here are two maps", both.clone()),
+        row(words, json!([file("a.png", "north")])),
+        row(
+            words,
+            json!([file("b.png", "south"), file("a.png", "north"), {"guid": "x"}]),
+        ),
+        row(
+            words,
+            json!([file("b.png", "south"), file("a.png", "other")]),
+        ),
+    ];
+    // A receipt no send accounts for makes the next tick look again.
+    let look = |held: Value| {
+        *rows.lock().unwrap() = vec![held];
+        health.record_verdict("row-trip", &Ok(now));
+        handler.tick(now + 61_000);
+        health.snapshot().unanswered_sends
+    };
+    for other in others {
+        assert_eq!(look(other.clone()), 1, "another message: {other}");
+    }
+    assert_eq!(look(row(words, both)), 0);
+    assert!(health.snapshot().ok);
 }
 
 #[test]
