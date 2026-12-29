@@ -90,19 +90,20 @@ impl Reader {
     }
 }
 
-/// The readers of other logins that made a door for the login whose home folder is `home`.
+/// The readers of other logins that made a door for the login whose home folder is `home`, which
+/// said yes to them ([`super::read_from`]).
 #[cfg(unix)]
 fn let_in_by(home: &Path) -> Vec<Reader> {
-    let doors = super::door::doors(home);
+    let (doors, _) = super::door::sorted(home, name_of);
     if doors.is_empty() {
         return Vec::new();
     }
     let me = login_of(home).unwrap_or_default();
     doors
         .into_iter()
-        .map(|door| Reader {
+        .map(|(login, door)| Reader {
             socket: door.socket,
-            login: Some(name_of(door.uid).unwrap_or_else(|| format!("login {}", door.uid))),
+            login: Some(login),
             me: me.clone(),
             wait: READ_TIMEOUT,
         })
@@ -114,6 +115,25 @@ fn let_in_by(_: &Path) -> Vec<Reader> {
     Vec::new()
 }
 
+/// What to know of the logins that made a door for the login whose home folder is `home`, which
+/// hasn't said yes to them. Any login on the Mac can make one.
+#[cfg(unix)]
+pub fn unanswered(home: &Path) -> Option<String> {
+    let (_, others) = super::door::sorted(home, name_of);
+    let others = others.iter().map(|login| {
+        format!(
+            "The login `{login}` on this Mac offers you its Messages. If that is your person's, `ouro-v2 connect-messages --from {login}` has `read_chat` read them; if you don't know it, leave it."
+        )
+    });
+    let said = others.collect::<Vec<_>>().join(" ");
+    (!said.is_empty()).then_some(said)
+}
+
+#[cfg(not(unix))]
+pub fn unanswered(_: &Path) -> Option<String> {
+    None
+}
+
 #[cfg(unix)]
 fn name_of(uid: u32) -> Option<String> {
     let name = crate::heart::launchd::system("/usr/bin/id", &["-un", &uid.to_string()]);
@@ -122,23 +142,19 @@ fn name_of(uid: u32) -> Option<String> {
 
 /// The login whose home folder is `home`.
 #[cfg(unix)]
-fn login_of(home: &Path) -> Option<String> {
+pub(super) fn login_of(home: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     name_of(home.metadata().ok()?.uid())
 }
 
 #[cfg(not(unix))]
-fn login_of(_: &Path) -> Option<String> {
+pub(super) fn login_of(_: &Path) -> Option<String> {
     None
 }
 
 /// Whether some reader on this Mac may answer the login whose home folder is `home`.
 pub fn can_ask_here(home: &Path) -> bool {
-    #[cfg(unix)]
-    let others = super::door::doors(home).iter().any(|d| d.socket.exists());
-    #[cfg(not(unix))]
-    let others = false;
-    is_set_up(home) || others
+    is_set_up(home) || let_in_by(home).iter().any(|r| r.socket.exists())
 }
 
 /// How another login's reader stands.
@@ -148,7 +164,7 @@ pub struct Offered {
     pub found: Result<Option<String>, String>,
 }
 
-/// Every other login on this Mac that lets the one whose home folder is `home` read its Messages.
+/// Every other login on this Mac whose Messages the one whose home folder is `home` reads.
 /// Without `probe`, each is only looked at for whether its login is open.
 pub fn offered(home: &Path, kvm: Kvm, now_ms: u64, probe: bool) -> Vec<Offered> {
     let readers = let_in_by(home).into_iter();
@@ -247,6 +263,10 @@ impl MessagesTools {
         let input = &call.input;
         check(input, ctx.trust)?;
         self.read_places(self.readers(), call, ctx, cancel)
+            .map_err(|why| match unanswered(&self.home) {
+                Some(offered) if !why.contains(CHOOSE) => format!("{why}\n{offered}"),
+                _ => why,
+            })
     }
 
     pub(super) fn read_places(

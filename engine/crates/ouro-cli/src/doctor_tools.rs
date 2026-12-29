@@ -189,14 +189,24 @@ fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<On
         }
     });
     let here: Vec<OneMac> = own.into_iter().chain(others).collect();
-    joined(here).or_else(|| {
+    let found = joined(here).or_else(|| {
         elsewhere(copies, tool).or_else(|| {
             let how = "no machine says it can read your person's own chats; `ouro-v2 connect-messages` does that on the Mac where they, not you, are signed in to Messages";
             let mut found = works(tool, how);
             found.lacking = true;
             texts.then_some(found)
         })
-    })
+    });
+    let Some(offer) = messages::unanswered(home) else {
+        return found;
+    };
+    let mut found = found.unwrap_or_else(|| {
+        let mut none = works(tool, "nothing reads your person's own chats yet");
+        none.lacking = true;
+        none
+    });
+    found.line.says += &format!(". {offer}");
+    Some(found)
 }
 
 /// The reader of the login the agent runs as, if it was ever set up.
@@ -511,11 +521,19 @@ mod tests {
         let agent = homes.path().join("agent");
         std::fs::create_dir(&agent).unwrap();
         let me = agent.metadata().unwrap().uid();
-        let theirs = homes.path().join(format!("Shared/ouro-messages-{me}"));
+        let theirs = homes
+            .path()
+            .join(format!("Shared/ouro-messages-{me}-for-{me}"));
         std::fs::create_dir_all(&theirs).unwrap();
         let only_owner = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&theirs, only_owner).unwrap();
-        std::fs::write(theirs.join("for"), me.to_string()).unwrap();
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output();
+        let login = String::from_utf8(id.unwrap().stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
         let listener = UnixListener::bind(theirs.join("sock")).unwrap();
         // Without an answer nobody listens, and the socket's file is still there.
         if let Some(answer) = answer {
@@ -547,7 +565,7 @@ mod tests {
         }
 
         let chats = json!([{"id": 1, "last_message_at": "2026-12-22T09:16:16Z"}]);
-        let (_homes, agent) = let_in(Some(json!({"result": {"chats": chats}})));
+        let (_homes, agent) = let_in(Some(json!({"result": {"chats": chats.clone()}})));
         let unasked = read_chat(&agent, &json!([]), false, false).unwrap();
         assert!(unasked.line.ok && unasked.line.unread);
         let open = read_chat(&agent, &json!([]), true, false).unwrap();
@@ -560,7 +578,16 @@ mod tests {
             open.line.says
         );
 
+        // One the agent never said yes to isn't asked, and isn't a problem.
+        std::fs::remove_file(agent.join(".ouro-cli/imsg/reads-from")).unwrap();
+        let offered = read_chat(&agent, &json!([]), true, false).unwrap();
+        assert!(offered.line.ok && offered.lacking);
+        let says = offered.line.says;
+        assert!(says.contains("connect-messages --from "), "{says}");
+        assert!(!says.contains("newest message"), "{says}");
+
         // This login's own reader is in the same line, and what is wrong with it is the problem.
+        let (_homes, agent) = let_in(Some(json!({"result": {"chats": chats}})));
         let agents = agent.join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("bot.ouro.imsg.plist"), "").unwrap();

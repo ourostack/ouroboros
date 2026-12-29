@@ -53,9 +53,15 @@ mod door {
     pub(super) fn close(_: Runner<'_>, _: &Path) -> Result<bool, String> {
         Ok(false)
     }
+    pub(super) fn is_open_to_another(_: &Path, _: Option<&Named>) -> Result<bool, String> {
+        Ok(false)
+    }
+    pub(super) fn accept(_: Runner<'_>, _: &Path, login: &str) -> Result<String, String> {
+        Err(format!("`{login}`'s Messages can only be read on a Mac"))
+    }
 }
 use places::{Page, Reader, Short, Why};
-pub use places::{can_ask_here, offered};
+pub use places::{can_ask_here, offered, unanswered};
 
 const LABEL: &str = "bot.ouro.imsg";
 const RELEASE: &str = "https://github.com/openclaw/imsg/releases/download/v0.22.2/imsg-macos.zip";
@@ -74,6 +80,11 @@ const ACCESS: &str = "given it Full Disk Access";
 /// How long one read may take.
 // 2 min: Claude 12-22, above the 32 s a read took on a Mac at load 187; measured once
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The longest answer taken from another login's reader.
+// 64 MiB: Claude 12-29, a text is about 1 KB in it, so some 60,000 of them; guess
+#[cfg(unix)]
+const ANSWER_LIMIT: usize = 64 * 1024 * 1024;
 
 /// How long hearing one voice note may take.
 /// 9 min: Claude 12-24, `WhisperCpp` gives each of its up to 3 programs 3 min; derived
@@ -101,11 +112,13 @@ fn ignore_gone(closed: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
-/// Closes our side, which tells `imsg` to answer and exit, and reads what it says within `wait`.
+/// Closes our side, which tells `imsg` to answer and exit, and reads what it says within `wait`,
+/// up to `most` bytes.
 #[cfg(unix)]
 fn read_answer(
     mut stream: std::os::unix::net::UnixStream,
     wait: Duration,
+    most: usize,
 ) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind, Read};
     let ends = std::time::Instant::now() + wait;
@@ -124,7 +137,13 @@ fn read_answer(
         }
         match stream.read(&mut part) {
             Ok(0) => break,
+            Ok(n) if answer.len() + n > most => {
+                let why = format!("it sent over {} MB; ask for less", most >> 20);
+                return Err(Error::new(ErrorKind::InvalidData, why));
+            }
             Ok(n) => answer.extend_from_slice(&part[..n]),
+            // One that refused without reading what was asked.
+            Err(e) if e.kind() == ErrorKind::ConnectionReset && !answer.is_empty() => break,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -143,10 +162,11 @@ fn ask(reader: &Reader, kvm: Kvm, method: &str, params: Value) -> Result<Value, 
     let mut stream =
         std::os::unix::net::UnixStream::connect(&reader.socket).map_err(|e| reader.closed(&e))?;
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let most = (reader.login.as_ref()).map_or(usize::MAX, |_| ANSWER_LIMIT);
     let asked = match stream.write_all(format!("{request}\n").as_bytes()) {
         // One that refuses may answer without reading what was asked.
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e),
-        _ => read_answer(stream, reader.wait),
+        _ => read_answer(stream, reader.wait, most),
     };
     let answer = asked.map_err(|e| format!("`imsg` didn't finish answering: {e}. Try again."))?;
     let mut answer: Value = serde_json::from_str(answer.trim()).map_err(|e| {
@@ -156,6 +176,9 @@ fn ask(reader: &Reader, kvm: Kvm, method: &str, params: Value) -> Result<Value, 
             reader.there(),
         )
     })?;
+    if reader.login.is_some() {
+        answer = on_one_line(answer);
+    }
     let error = &answer["error"];
     if let Some(login) = &reader.login {
         if error["code"].as_i64() == Some(door::REFUSED) {
@@ -189,6 +212,23 @@ fn ask(reader: &Reader, kvm: Kvm, method: &str, params: Value) -> Result<Value, 
     match error.is_null() {
         true => Ok(answer["result"].take()),
         false => Err(format!("`imsg` refused `{method}`: {error}")),
+    }
+}
+
+/// `said` with every string but a message's words on one line, so nothing another login says can
+/// pass for a line of ours. The words are indented where they are shown ([`message_line`]).
+#[cfg(unix)]
+fn on_one_line(said: Value) -> Value {
+    match said {
+        Value::String(said) => Value::String(lines_joined(&said, " ")),
+        Value::Array(all) => all.into_iter().map(on_one_line).collect(),
+        Value::Object(all) => (all.into_iter())
+            .map(|(key, value)| match key == "text" && value.is_string() {
+                true => (key, value),
+                false => (key, on_one_line(value)),
+            })
+            .collect(),
+        other => other,
     }
 }
 
@@ -901,39 +941,57 @@ pub fn install(
 ) -> Result<String, String> {
     let named = named.map(|login| door::Named::find(run, home, login));
     let named = named.transpose()?;
-    fetch(run, &folder(home), RELEASE_SHA256)?;
-    start(run, home)?;
-    let others = let_in(run, home, named.as_ref(), program)?;
-    let own = Reader::own(home);
-    let chats = Chats::read(&own, kvm)?;
+    let shut = shut_out(run, home, named.as_ref())?;
+    let rest = || -> Result<_, String> {
+        fetch(run, &folder(home), RELEASE_SHA256)?;
+        start(run, home)?;
+        let others = let_in(run, home, named.as_ref(), program)?;
+        let own = Reader::own(home);
+        Ok((others, Chats::read(&own, kvm)?, own))
+    };
+    let (others, chats, own) = rest().map_err(|why| format!("{why}{shut}"))?;
     Ok(format!(
-        "`read_chat` can read {} chats on this Mac. {}{others}",
+        "`read_chat` can read {} chats on this Mac. {}{others}{shut}",
         chats.list.len(),
         chats.freshness(&own, now_ms)
     ))
 }
 
-/// Lets `named` read too, and any other login no more. Says what changed.
+/// Lets in no login but `named`, before anything that can fail on the way. Says so if one was.
+fn shut_out(
+    run: Runner<'_>,
+    home: &Path,
+    named: Option<&door::Named>,
+) -> Result<&'static str, String> {
+    if !door::is_open_to_another(home, named)? {
+        return Ok("");
+    }
+    door::close(run, home)?;
+    Ok(" The login that could read them until now no longer can; `--for <login>` lets one in.")
+}
+
+/// Lets `named` read too. Says how to go on.
 fn let_in(
     run: Runner<'_>,
     home: &Path,
     named: Option<&door::Named>,
     program: &Path,
 ) -> Result<String, String> {
-    match named {
-        Some(named) => {
-            door::open(run, home, named, program)?;
-            Ok(format!(
-                " The login `{}` can read them too, and can't send or delete. Keep this login open: after a restart, sign in to it again.",
-                named.login
-            ))
-        }
-        None if door::close(run, home)? => Ok(
-            " The login that could read them too no longer can; `--for <login>` lets one in."
-                .into(),
-        ),
-        None => Ok(String::new()),
-    }
+    let Some(named) = named else {
+        return Ok(String::new());
+    };
+    door::open(run, home, named, program)?;
+    let me = places::login_of(home).unwrap_or_else(|| "<this login>".into());
+    Ok(format!(
+        " The login `{0}` may read them too, and can't send or delete. It starts once `ouro-v2 connect-messages --from {me}` is run there, which the agent can do itself. Keep this login open: after a restart, sign in to it again.",
+        named.login
+    ))
+}
+
+/// Has `read_chat` in this login read the Messages of the login `from` too, which lets it with
+/// `connect-messages --for`. Says what comes next.
+pub fn read_from(run: Runner<'_>, home: &Path, from: &str) -> Result<String, String> {
+    door::accept(run, home, from)
 }
 
 /// Downloads the release into `folder`, if it is the one with this checksum and signer.
