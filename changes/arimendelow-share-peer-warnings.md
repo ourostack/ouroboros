@@ -1,0 +1,1 @@
+When one copy of an agent finishes a turn about a peer's red doctor line, the others skip that warning and share its six-hour reminder. A copy that can't read the others' notes still warns the agent. Each machine keeps reporting its own problems.

@@ -123,6 +123,9 @@ struct Note {
     turns: Vec<RecentTurn>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
+    /// When this copy last warned about each peer doctor line in the note window.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    peer_warnings: BTreeMap<String, u64>,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
     /// Where those came from, as it is kept there: a source this build can't read must not cost
@@ -960,6 +963,13 @@ impl Copies {
                 turn.limit_ms = u64::try_from(progress.limit.as_millis()).unwrap_or(u64::MAX);
             }
         }
+        let peer_warnings = peers::completed_warnings(store, since).unwrap_or_else(|error| {
+            self.log.emit(
+                TelemetryEvent::new("copies", "peer_warnings_unread", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+            BTreeMap::new()
+        });
         let mut receipts = store.list_habit_receipts(None).map_err(err)?;
         receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
         for r in &mut receipts {
@@ -1020,6 +1030,7 @@ impl Copies {
             asking: here.asking,
             turns,
             receipts,
+            peer_warnings,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
             turns_since_ms,
@@ -1126,6 +1137,7 @@ impl Copies {
         let (notes, mut unread) = read.unwrap_or_default();
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
+        let mut warnings = BTreeMap::<String, u64>::new();
         let mut state = lock(&self.state);
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
@@ -1140,6 +1152,17 @@ impl Copies {
                     }
                 }
                 continue;
+            }
+            if fetched.is_ok()
+                && !note.stopped
+                && now.checked_sub(note.at_ms).is_some_and(|age| age < SILENT)
+            {
+                for (id, &at) in &note.peer_warnings {
+                    if at <= note.at_ms {
+                        let latest = warnings.entry(id.clone()).or_default();
+                        *latest = (*latest).max(at);
+                    }
+                }
             }
             receipts.extend(note.receipts.iter().cloned());
             let ran = note.turns.iter().filter(|t| t.state == "done");
@@ -1210,6 +1233,12 @@ impl Copies {
         state.acts_blind |= blind;
         let last_note = state.peers.values().map(|p| p.note.at_ms).max();
         drop(state);
+        if let Err(error) = peers::remember_warnings(&self.place.bundle, now, warnings) {
+            self.log.emit(
+                TelemetryEvent::new("copies", "peer_warnings_unrecorded", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
         if let Some(at) = last_note.filter(|_| blind) {
             self.log.emit(
                 TelemetryEvent::new("copies", "acting_without_remote", Level::Warn, now)
