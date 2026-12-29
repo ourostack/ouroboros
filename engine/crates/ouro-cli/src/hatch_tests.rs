@@ -821,9 +821,9 @@ fn the_watch_brings_every_code_and_the_end() {
         assert_eq!(monitor().wakes, times);
     };
 
-    // What the agent was last told: the newest wake in any session the scheduler ran.
-    let told = || {
-        let mut all = Vec::new();
+    // What a woken turn was told, in any session the scheduler ran.
+    let woken_by = |says: &str| {
+        let mut all = Vec::<String>::new();
         for file in std::fs::read_dir(bundle.join("state/sessions")).unwrap() {
             let path = file.unwrap().path();
             if !path.to_string_lossy().ends_with(".history.json") {
@@ -843,8 +843,21 @@ fn the_watch_brings_every_code_and_the_end() {
                 }
             }));
         }
-        all.retain(|text| text.contains("Watch: background job"));
-        all.pop().expect("a woken turn")
+        all.into_iter()
+            .find(|text| text.contains("Watch: background job") && text.contains(says))
+    };
+    // The turn runs a little after the wake is counted.
+    let told = |says: &str| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(woken) = woken_by(says) {
+                return woken;
+            }
+            assert!(std::time::Instant::now() < end, "no turn was told {says}");
+            clock.advance(1_000);
+            scheduler.tick();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     };
     let ends = clock_time(900_000);
 
@@ -852,9 +865,8 @@ fn the_watch_brings_every_code_and_the_end() {
     let first = monitor().job_id;
     let (running, said) = job();
     assert!(running && said.contains("AAAA-1111"), "{said}");
-    let woken = told();
+    let woken = told("AAAA-1111");
     for says in [
-        "AAAA-1111",
         &ends,
         &first,
         "`job_status`",
@@ -881,7 +893,7 @@ fn the_watch_brings_every_code_and_the_end() {
     let (running, said) = job();
     assert!(running && said.contains("BBBB-2222"), "{said}");
     assert!(!said.contains("AAAA-1111"), "{said}");
-    let woken = told();
+    let woken = told("BBBB-2222");
     assert!(
         woken.contains("BBBB-2222") && woken.contains(&ends),
         "{woken}"
@@ -891,11 +903,10 @@ fn the_watch_brings_every_code_and_the_end() {
     wakes(3);
     let (running, said) = job();
     assert!(!running && said.contains("all set up"), "{said}");
-    let woken = told();
+    let woken = told("The watch is finished");
     for says in [
         "the watch is over",
         "all set up",
-        "The watch is finished",
         "the watch is finished, no code works any more",
     ] {
         assert!(woken.contains(says), "{says}: {woken}");
