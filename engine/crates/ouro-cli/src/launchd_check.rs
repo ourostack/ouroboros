@@ -278,22 +278,28 @@ pub(crate) fn merge(report: &mut Value, ran: bool, found: &[Diagnostic]) {
 
 /// Reads this Mac's launchd jobs for `agent` and adds what is wrong to `report`.
 #[cfg(target_os = "macos")]
-pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) -> UpdateJob {
-    check_jobs(agent, bundle, report, &launchd::system)
+pub(crate) fn extend_doctor(
+    agent: &str,
+    bundle: &Path,
+    home: Option<&Path>,
+    report: &mut Value,
+) -> UpdateJob {
+    check_jobs(agent, bundle, home, report, &launchd::system)
 }
 
 fn check_jobs(
     agent: &str,
     bundle: &Path,
+    home: Option<&Path>,
     report: &mut Value,
     runner: launchd::Runner<'_>,
 ) -> UpdateJob {
     let run = |program: &str, args: &[&str]| runner(program, args).ok();
-    let Some(uid) = run("id", &["-u"]) else {
+    let (Some(home), Some(uid)) = (home, run("id", &["-u"])) else {
         return UpdateJob::Unreadable;
     };
     let uid = uid.trim();
-    let agents_dir = launchd::agents_dir();
+    let agents_dir = home.join("Library/LaunchAgents");
     let (jobs, update) = daemon_jobs(
         agent,
         bundle,
@@ -367,7 +373,12 @@ fn check_jobs(
 
 /// launchd is macOS only.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn extend_doctor(_agent: &str, _bundle: &Path, _report: &mut Value) -> UpdateJob {
+pub(crate) fn extend_doctor(
+    _agent: &str,
+    _bundle: &Path,
+    _home: Option<&Path>,
+    _report: &mut Value,
+) -> UpdateJob {
     UpdateJob::Unsupported
 }
 
@@ -583,13 +594,15 @@ mod tests {
 
     #[test]
     fn doctor_explains_an_unavailable_desktop_only_for_a_configured_launch_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/bot.ouro.v2.slugger.plist");
         let report = |configured: bool, desktop: Result<String, String>| {
             let mut report = json!({"ok": true, "diagnostics": []});
             let run = |program: &str, args: &[&str]| match (program, args) {
                 ("id", ["-u"]) => Ok("501\n".into()),
-                ("plutil", [.., path])
-                    if configured && path.ends_with("bot.ouro.v2.slugger.plist") =>
-                {
+                ("plutil", [.., path]) if configured && Path::new(path) == plist => {
                     Ok(json!({"ProgramArguments": v2_args()}).to_string())
                 }
                 ("plutil", _) => Err("no plist".into()),
@@ -600,7 +613,13 @@ mod tests {
                 ("launchctl", ["print", _]) => Err("Could not find service".into()),
                 _ => unreachable!(),
             };
-            let update = check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
+            let update = check_jobs(
+                "slugger",
+                Path::new(BUNDLE),
+                Some(home.path()),
+                &mut report,
+                &run,
+            );
             if configured {
                 assert_eq!(update, UpdateJob::Unloaded);
             }
