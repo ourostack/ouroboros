@@ -7068,10 +7068,9 @@ impl Daemon {
         }
         let user_message = match cut_off {
             Some((_, mut ask)) => {
-                let notice = self.copies().and_then(|c| c.takeover_notice(&req.session));
-                // An `ask` that repeats the message has it already.
-                if let Some(notice) = notice.filter(|notice| !ask.contains(notice)) {
-                    ask.insert_str(0, &notice);
+                if let Some(notice) = self.copies().and_then(|c| c.takeover_notice(&req.session)) {
+                    // An `ask` that repeats the message has it already, further down.
+                    ask = notice.clone() + &ask.replace(&notice, "");
                 }
                 Message::user_text(ask)
             }

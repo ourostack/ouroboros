@@ -151,7 +151,13 @@ impl Copies {
             (active, last_done(notes, &req.session))
         };
         // A habit's earlier run that a later one has since made good is no longer taken over.
-        if let Some(since) = active.peers.iter().filter_map(Started::began).min() {
+        if let Some(since) = active
+            .peers
+            .iter()
+            .filter(|p| p.key != key)
+            .filter_map(Started::began)
+            .min()
+        {
             let here = self
                 .store
                 .recent_turns(since, u32::MAX)
