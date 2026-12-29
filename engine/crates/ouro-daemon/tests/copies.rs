@@ -5,7 +5,7 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
-use ouro_arc::{ArcStore, ScheduledTask};
+use ouro_arc::{ArcStore, ScheduledTask, extract_habit_status};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -651,8 +651,127 @@ fn copies_started_together_run_each_habit_and_task_once() {
     for once in ["Take the pulse", "remember bins", "remember post"] {
         assert_eq!(total(&[&a, &b], once), 1, "{once}");
     }
+
     w.pass(74 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    let daemon = Arc::clone(&first.daemon);
+    let pause = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "paused"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !pause.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "habit pause did not reach both copies"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = pause.join().unwrap().unwrap();
+    assert_eq!(result["status"], "paused");
+    assert_eq!(result["also_on"], json!(["studio"]));
+    for copy in up {
+        let habit = copy
+            .store
+            .get_record(ouro_arc::KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            extract_habit_status(&habit.body),
+            "paused",
+            "{}",
+            copy.machine
+        );
+    }
+
+    w.pass(2 * 60 * MINUTE, &up);
+    for copy in up {
+        assert!(
+            copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
+            "{} started the paused habit again",
+            copy.machine
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_habit_status_changes_converge_on_both_copies() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    w.clock.advance(SECOND);
+    second.copies.beat();
+    first.copies.beat();
+
+    let first_daemon = Arc::clone(&first.daemon);
+    let second_daemon = Arc::clone(&second.daemon);
+    let pause = std::thread::spawn(move || {
+        tool_by(
+            &first_daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "paused"}),
+        )
+    });
+    let resume = std::thread::spawn(move || {
+        tool_by(
+            &second_daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "active"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !pause.is_finished() || !resume.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "concurrent habit status changes did not settle"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = pause.join().unwrap();
+    let _ = resume.join().unwrap();
+
+    let first_habit = first
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "pulse")
+        .unwrap()
+        .unwrap();
+    let second_habit = second
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "pulse")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        extract_habit_status(&first_habit.body),
+        extract_habit_status(&second_habit.body)
+    );
+    assert_eq!(
+        first_habit.body["frontmatter"]["_ouro_status_revision"],
+        second_habit.body["frontmatter"]["_ouro_status_revision"]
+    );
 }
 
 #[test]
