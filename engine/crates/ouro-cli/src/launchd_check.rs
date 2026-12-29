@@ -76,6 +76,8 @@ fn matches_install(args: &[String], agent: &str, bundle: &Path, exe: &Path, prin
         && !crate::has(&command, "check")
         && crate::flag(&command, "bundle").is_none_or(|b| same(Path::new(b), bundle))
         && crate::flag(&command, "agent").is_none_or(|a| a == agent)
+        // The Mac updater replaces ouro-v2, not a renamed copy beside it.
+        && exe.ends_with(crate::TOOL_NAME)
         && same(Path::new(program), exe)
         && launched.is_none_or(|p| same(Path::new(p), exe))
 }
@@ -513,6 +515,15 @@ mod tests {
             mismatch.contains("unproven") && mismatch.contains("doesn't start this copy"),
             "{mismatch}"
         );
+        let mut renamed = matching.clone();
+        renamed[0].push_str("-local");
+        assert!(!matches_install(
+            &renamed,
+            "slugger",
+            Path::new(BUNDLE),
+            Path::new(&renamed[0]),
+            &print(&renamed),
+        ));
         assert_eq!(
             check(Ok(&live.replacen(V2, &other[0], 1)), Ok(&disk)),
             mismatch
