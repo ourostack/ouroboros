@@ -1,0 +1,1 @@
+- When the agent sends two answers in one reply thread at almost the same moment, your next reply there is read as answering the later one. Before, it could be read as answering the one before it.
