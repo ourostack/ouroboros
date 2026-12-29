@@ -241,6 +241,74 @@ fn a_late_lookup_keeps_its_binding_when_the_reopened_journal_becomes_unreadable(
 }
 
 #[test]
+fn an_unreadable_journal_cannot_rebind_an_old_receipt_to_a_new_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    attempted(&store, "still-uncertain");
+    assert_eq!(store.retry_with_same_key("still-uncertain", 2).unwrap(), 2);
+    db.execute_batch("ALTER TABLE side_effect_journal RENAME TO hidden_journal")
+        .unwrap();
+    assert!(
+        store
+            .record_attempt_receipt("still-uncertain", 1, &json!({"id": "old"}), 3)
+            .is_err()
+    );
+    assert!(!store.has_saved_receipt("still-uncertain").unwrap());
+    drop(store);
+    db.execute_batch("ALTER TABLE hidden_journal RENAME TO side_effect_journal")
+        .unwrap();
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    assert_eq!(store.retry_saved_receipts().unwrap(), 0);
+    let row = store.get_side_effect("still-uncertain").unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Attempted);
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.receipt, None);
+}
+
+#[test]
+fn an_unverified_strict_receipt_does_not_block_a_reopened_newer_attempt() {
+    for expected in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        attempted(&store, "reopened");
+        store.retry_with_same_key("reopened", 2).unwrap();
+        drop(store);
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        db.execute_batch("ALTER TABLE side_effect_journal RENAME TO hidden_journal")
+            .unwrap();
+        let receipt = json!({"id": "returned"});
+        assert!(
+            store
+                .record_attempt_receipt("reopened", expected, &receipt, 3)
+                .is_err()
+        );
+        db.execute_batch("ALTER TABLE hidden_journal RENAME TO side_effect_journal")
+            .unwrap();
+        if expected == 1 {
+            assert!(!store.has_saved_receipt("reopened").unwrap());
+            assert_eq!(store.retry_saved_receipts().unwrap(), 0);
+            assert_eq!(store.retry_planned_attempt("reopened", 2, 4).unwrap(), 3);
+            assert!(
+                store
+                    .get_side_effect("reopened")
+                    .unwrap()
+                    .unwrap()
+                    .receipt
+                    .is_none()
+            );
+        } else {
+            assert_eq!(store.retry_saved_receipts().unwrap(), 1);
+            assert_eq!(
+                store.get_side_effect("reopened").unwrap().unwrap().receipt,
+                Some(receipt)
+            );
+        }
+    }
+}
+
+#[test]
 fn unknown_expiry_leaves_returned_delivery_evidence_recoverable() {
     let dir = tempfile::tempdir().unwrap();
     let store = ArcStore::open_bundle(dir.path()).unwrap();

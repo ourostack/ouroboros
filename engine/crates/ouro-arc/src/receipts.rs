@@ -70,11 +70,19 @@ impl ArcStore {
     }
 
     pub(crate) fn has_saved_receipt_in(&self, state: &ReceiptState, key: &str) -> Result<bool> {
-        if state.pending.contains_key(key) {
-            return Ok(true);
+        if let Some(pending) = state.pending.get(key) {
+            return Ok(!self.stale_unbound_receipt(key, pending));
         }
         let path = self.receipt_path(key);
         path.try_exists().map_err(|e| io_err(&path, e))
+    }
+
+    fn stale_unbound_receipt(&self, key: &str, pending: &PendingReceipt) -> bool {
+        let PendingReceipt::Returned(_, _, Some(expected)) = pending else {
+            return false;
+        };
+        matches!(self.get_side_effect(key), Ok(Some(rec))
+            if rec.attempts != *expected || rec.status != SideEffectStatus::Attempted)
     }
 
     pub(crate) fn check_receipt_reentry(&self, state: &ReceiptState, key: &str) -> Result<()> {
@@ -197,6 +205,15 @@ impl ArcStore {
             });
         }
         let binding = binding.or_else(|| state.attempts.get(key).cloned());
+        if binding
+            .as_ref()
+            .is_some_and(|(_, number)| attempt.is_some_and(|expected| expected != *number))
+        {
+            return Err(ArcError::Invalid {
+                what: "attempt receipt",
+                detail: "the receipt belongs to a different attempt".into(),
+            });
+        }
         let pending = match binding {
             Some((digest, number)) => PendingReceipt::Bound(SavedReceipt {
                 key: key.into(),
@@ -346,6 +363,15 @@ impl ArcStore {
                     error.get_or_insert(e);
                 }
             }
+        }
+        let stale: Vec<_> = state
+            .pending
+            .iter()
+            .filter(|(key, pending)| self.stale_unbound_receipt(key, pending))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            state.pending.remove(&key);
         }
         let keys: Vec<_> = state.pending.keys().cloned().collect();
         for key in keys {
