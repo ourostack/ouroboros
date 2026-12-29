@@ -12,6 +12,7 @@ use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust, deed};
+use ouro_mind::context::OUTPUT_LEFT;
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -69,12 +70,15 @@ impl ChatHistory {
         &self.shown
     }
 
-    /// Marks in `history`, the history about to be saved, each item this turn removed or put
-    /// back. An item is found where it was stored, or else (an earlier trim moved it) as the
-    /// same message nearest there; one trimmed away since needs nothing.
-    pub fn apply(&self, history: &mut [Message]) {
+    /// Marks in `history`, the history about to be saved without the first `dropped` stored
+    /// items, each item this turn removed or put back. One trimmed away since needs nothing.
+    pub fn apply(&self, history: &mut [Message], dropped: usize) {
         for (&item, mark) in self.edits().iter() {
-            if let Some(at) = locate(history, &self.stored[item], item) {
+            // Where it is now: results whose output left can look the same everywhere else.
+            let Some(near) = item.checked_sub(dropped) else {
+                continue;
+            };
+            if let Some(at) = locate(history, &self.stored[item], near) {
                 history[at].removed = mark.clone();
             }
         }
@@ -228,13 +232,59 @@ impl ChatHistory {
     }
 }
 
+/// Which of a turn's items the saved history holds. Items are counted from the start of what was
+/// stored before the turn, with the results a restart added in their place.
+#[derive(Clone, Copy)]
+pub struct OnDisk {
+    /// How many of the first items a trim has taken out of it.
+    pub dropped: usize,
+    /// Where the items it holds end.
+    pub end: usize,
+    /// An item before `end` that no save holds yet.
+    pub unsaved: Option<usize>,
+}
+
+impl OnDisk {
+    /// Where the saved history holds `item`, if it does.
+    pub fn place(&self, item: usize) -> Option<usize> {
+        if item >= self.end || self.unsaved == Some(item) {
+            return None;
+        }
+        let skipped = usize::from(self.unsaved.is_some_and(|unsaved| unsaved < item));
+        item.checked_sub(self.dropped + skipped)
+    }
+}
+
 /// Where `message` is in `history`: at `near` when it is there, or else the same message
-/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out.
+/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out, nor
+/// what a call returned once that has left the chat.
 pub fn locate(history: &[Message], message: &Message, near: usize) -> Option<usize> {
+    let left = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { content, .. } if content.starts_with(OUTPUT_LEFT));
+    let same_block = |a: &ContentBlock, b: &ContentBlock| match (a, b) {
+        (
+            ContentBlock::ToolResult {
+                tool_use_id: a_id,
+                is_error: a_error,
+                ..
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: b_id,
+                is_error: b_error,
+                ..
+            },
+        ) if left(a) || left(b) => (a_id, a_error) == (b_id, b_error),
+        _ => a == b,
+    };
     let said = |m: &Message| -> Vec<ContentBlock> {
         (m.content.iter().filter(|b| !b.is_thinking()).cloned()).collect()
     };
-    let same = |m: &Message| m.role == message.role && said(m) == said(message);
+    let wanted = said(message);
+    let same = |m: &Message| {
+        let blocks = said(m);
+        m.role == message.role
+            && blocks.len() == wanted.len()
+            && blocks.iter().zip(&wanted).all(|(a, b)| same_block(a, b))
+    };
     if history.get(near).is_some_and(same) {
         return Some(near);
     }
@@ -355,7 +405,7 @@ mod tests {
             "This chat has no stored history."
         );
         let mut saved = stored();
-        t.apply(&mut saved);
+        t.apply(&mut saved, 0);
         assert_eq!(saved, stored());
     }
 
@@ -376,13 +426,13 @@ mod tests {
 
         // A trim since moved it: it is found as the same message.
         let mut saved = stored()[1..].to_vec();
-        t.apply(&mut saved);
+        t.apply(&mut saved, 1);
         assert_eq!(saved[1].removed.as_deref(), Some("refused"));
         assert_eq!(saved[1].text(), "the refused one");
 
         let said = t.run(&json!({"restore": 3})).unwrap();
         assert!(said.contains("3 user: the refused one"), "{said}");
-        t.apply(&mut saved);
+        t.apply(&mut saved, 1);
         assert_eq!(saved[1].removed, None);
         assert!(t.run(&json!({})).unwrap().contains("Around item 4:"));
     }
@@ -398,12 +448,12 @@ mod tests {
             assert_eq!(t.run(&filled).unwrap(), shown, "{filled}");
         }
         let mut saved = stored();
-        t.apply(&mut saved);
+        t.apply(&mut saved, 0);
         assert_eq!(saved, stored());
 
         let said = t.run(&json!({"around": 0, "remove": 1, "restore": 0}));
         assert!(said.unwrap().starts_with("Removed item 1."));
-        t.apply(&mut saved);
+        t.apply(&mut saved, 0);
         assert!(saved[0].removed.is_some());
         assert_eq!(saved[1..], stored()[1..]);
     }
@@ -415,5 +465,48 @@ mod tests {
         )])]);
         let said = t.run(&json!({})).unwrap();
         assert!(said.contains("1 user: [unknown block \"later\"]"), "{said}");
+    }
+
+    /// With one id for every call, results whose output has left differ only in where they are.
+    #[test]
+    fn an_edit_marks_its_own_item_after_a_trim_moved_it() {
+        let step = |said: &str| Message::user(vec![ContentBlock::tool_result("c", said, false)]);
+        let tool = tool(["hay", "oats", "barn", "shed", "loft"].map(step).to_vec());
+        for item in [1, 3] {
+            tool.run(&json!({"remove": item})).unwrap();
+        }
+        let mut saved = vec![step(OUTPUT_LEFT); 4];
+        tool.apply(&mut saved, 1);
+        let marked: Vec<_> = saved.iter().map(|m| m.removed.is_some()).collect();
+        assert_eq!(marked, [false, true, false, false]);
+    }
+
+    #[test]
+    fn an_item_no_save_holds_has_no_place_and_the_ones_after_it_move_up() {
+        let places = |disk: OnDisk| [0, 1, 2, 3, 4].map(|item| disk.place(item));
+        let loaded = OnDisk {
+            dropped: 0,
+            end: 4,
+            unsaved: Some(2),
+        };
+        assert_eq!(places(loaded), [Some(0), Some(1), None, Some(2), None]);
+        let saved = OnDisk {
+            dropped: 1,
+            end: 5,
+            unsaved: None,
+        };
+        assert_eq!(places(saved), [None, Some(0), Some(1), Some(2), Some(3)]);
+    }
+
+    /// A provider can use a call's id again, so only output that has left matches any other.
+    #[test]
+    fn a_result_is_found_by_its_output_until_that_leaves() {
+        let result =
+            |said: &str| Message::user(vec![ContentBlock::tool_result("call-1", said, false)]);
+        let history = [result("barn"), result("shed")];
+        assert_eq!(locate(&history, &result("shed"), 0), Some(1));
+        assert_eq!(locate(&history, &result("loft"), 0), None);
+        let history = [result("barn"), result(OUTPUT_LEFT)];
+        assert_eq!(locate(&history, &result("shed"), 0), Some(1));
     }
 }

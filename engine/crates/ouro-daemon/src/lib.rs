@@ -74,13 +74,15 @@ use ouro_core::{
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
+use ouro_mind::context::{
+    SESSION_MEDIA_SCHEME, drop_tool_outputs, session_media_estimate_gap, session_media_path,
+    trim_report,
+};
 use ouro_mind::prompt::{
     TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
     turn_context_of,
 };
-use ouro_mind::{
-    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity, trim_messages,
-};
+use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
     HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
@@ -1386,21 +1388,12 @@ fn counts(diagnostics: &[Diagnostic]) -> Value {
     json!({"error": n(Severity::Error), "warning": n(Severity::Warning), "info": n(Severity::Info)})
 }
 
-/// Saved session history names each image by a `session-media:<sha256 hex>` handle for a
-/// checked file under `state/session-media/`, so no base64 is written to `state/sessions/`.
-const SESSION_MEDIA_SCHEME: &str = "session-media:";
 /// The largest attachment a session keeps (the providers' own limit for a document).
 const MAX_SESSION_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
 /// How much base64 a request's images may add up to.
 /// 24 MB: Claude 2026-12-23, below what Copilot takes with room for the text; measured: a step
 /// with 31.5 MB of images passed and the next, with 33.1 MB, was refused.
 const MAX_REQUEST_IMAGE_BYTES: usize = 24_000_000;
-/// What context estimates count for one inline image; a saved handle stands in for one.
-const INLINE_MEDIA_ESTIMATE_BYTES: usize = 6_400;
-
-fn session_media_path(bundle_root: &Path, digest: &str) -> PathBuf {
-    bundle_root.join("state").join("session-media").join(digest)
-}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -1730,18 +1723,6 @@ fn prepare_media_compacted_history<'a>(
     Cow::Owned(saved)
 }
 
-/// The tokens context estimates miss for saved image handles: core counts an inline image as
-/// [`INLINE_MEDIA_ESTIMATE_BYTES`] but a handle as a short URL, and each is sent inline.
-fn session_media_estimate_gap(history: &[Message]) -> usize {
-    history
-        .iter()
-        .flat_map(Message::media_handles)
-        .filter(|handle| handle.starts_with(SESSION_MEDIA_SCHEME))
-        .map(|handle| INLINE_MEDIA_ESTIMATE_BYTES.saturating_sub(handle.len() + 256))
-        .sum::<usize>()
-        .div_ceil(4)
-}
-
 /// Reads one saved image back for a request: the handle must name a stored file whose bytes
 /// still match its digest and type.
 fn load_session_media(
@@ -2030,18 +2011,22 @@ impl TurnGuard {
 
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
-/// output), it trims the oldest messages before the turn as if the session measured twice the
-/// window, and sends the step once more (docs/design/context.md). The loop's own history keeps
-/// every message; the trimmed session, with the sender's look-alike tags defused
-/// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
-/// ([`TrimmingExecutor::saved`]).
+/// output), it trims what came before the turn as if the session measured twice the window, old
+/// tool output first and then the oldest messages, and sends the step once more
+/// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
+/// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
+/// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
 struct TrimmingExecutor<'a> {
-    inner: &'a dyn ModelExecutor,
+    inner: &'a SessionMediaExecutor<'a>,
     budget: ContextBudget,
     session_id: &'a str,
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
+    /// Where the turn's own steps start. A turn that goes on after a restart or an approval has
+    /// some from before `guard.start`: their output goes only when taking all that is older isn't
+    /// enough, and their messages never do.
+    keep_from: usize,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
@@ -2053,6 +2038,8 @@ struct TrimmingExecutor<'a> {
 struct TrimState {
     /// Messages dropped from the front of the loop's history.
     dropped: usize,
+    /// Where in the loop's history the tool results that still have their output start.
+    outputs_before: usize,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2073,7 +2060,11 @@ struct TrimNotice {
 }
 
 impl TrimState {
+    /// Notes the messages a trim dropped, if any: an output that left has a line of its own.
     fn note_cut(&mut self, dropped: &[Message]) {
+        if dropped.is_empty() {
+            return;
+        }
         let notice = self.notice.get_or_insert_default();
         notice.told_at = None;
         // Only the harness's opening clock dates a turn, never a timestamp in someone's words.
@@ -2146,7 +2137,7 @@ impl TrimNotice {
 
 impl<'a> TrimmingExecutor<'a> {
     fn new(
-        inner: &'a dyn ModelExecutor,
+        inner: &'a SessionMediaExecutor<'a>,
         budget: ContextBudget,
         session_id: &'a str,
         sink: &'a dyn TelemetrySink,
@@ -2160,6 +2151,7 @@ impl<'a> TrimmingExecutor<'a> {
             session_id,
             sink,
             clock,
+            keep_from: guard.start,
             guard,
             viewer,
             state: Mutex::new(TrimState::default()),
@@ -2172,13 +2164,12 @@ impl<'a> TrimmingExecutor<'a> {
 
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
-        let dropped = self.state().dropped;
+        let state = self.state();
         match self.guard.apply(history) {
-            Cow::Borrowed(h) => Cow::Borrowed(h.get(dropped..).unwrap_or_default()),
-            Cow::Owned(mut h) => {
-                h.drain(..dropped.min(h.len()));
-                Cow::Owned(h)
+            Cow::Borrowed(h) if state.outputs_before <= state.dropped => {
+                Cow::Borrowed(h.get(state.dropped..).unwrap_or_default())
             }
+            h => Cow::Owned(self.trimmed(&state, &h)),
         }
     }
 
@@ -2197,6 +2188,19 @@ impl<'a> TrimmingExecutor<'a> {
                 trust: self.viewer.0,
             });
         }
+    }
+
+    /// The loop's `history` without what its steps trimmed.
+    fn trimmed(&self, state: &TrimState, history: &[Message]) -> Vec<Message> {
+        let mut kept = history.get(state.dropped..).unwrap_or_default().to_vec();
+        let outputs_before = state.outputs_before.saturating_sub(state.dropped);
+        drop_tool_outputs(&mut kept, outputs_before, self.inner.bundle_root);
+        kept
+    }
+
+    /// How many of the loop's messages its steps have dropped.
+    fn dropped(&self) -> usize {
+        self.state().dropped
     }
 
     /// The prompt tokens the provider measured for the turn's last request, if it reported any
@@ -2316,9 +2320,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // A refused item is looked up in the stored history, which holds it whole.
         let stored = heard.is_some().then_some(&*guarded);
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
-        let session = (state.dropped > 0 || differs).then(|| {
-            without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
-        });
+        let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
+            .then(|| without_cache_marks(self.trimmed(&state, &history)));
         let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
@@ -2328,20 +2331,23 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        let keep_from = self.guard.start.saturating_sub(state.dropped);
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
-        let mut whole = guarded.get(state.dropped..).unwrap_or_default().to_vec();
-        let trim = trim_messages(
-            &mut whole,
+        let whole = self.trimmed(&state, &guarded);
+        let trim = trim_report(
+            &whole,
+            &working,
             &self.budget,
             self.budget.context_window.saturating_mul(2),
-            keep_from,
+            self.keep_from.saturating_sub(state.dropped),
+            self.guard.start.saturating_sub(state.dropped),
         );
         if !trim.trimmed() {
             return Err(overflow);
         }
         state.note_cut(&working[..trim.messages_dropped]);
+        drop_tool_outputs(&mut working, trim.outputs_before, self.inner.bundle_root);
         working.drain(..trim.messages_dropped);
+        state.outputs_before = (state.outputs_before).max(state.dropped + trim.outputs_before);
         state.dropped += trim.messages_dropped;
         state.overflow_retries += 1;
         self.sink.emit(
@@ -2354,7 +2360,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("session_id", self.session_id)
             .attr("error", overflow.to_string())
             .attr("messages_before", trim.messages_before)
-            .attr("messages_dropped", trim.messages_dropped),
+            .attr("messages_dropped", trim.messages_dropped)
+            .attr("outputs_dropped", trim.outputs_dropped),
         );
         let sent = self.send(request, Some(&working), cancel, &mut state);
         let first = state.dropped;
@@ -6891,9 +6898,14 @@ impl Daemon {
                 }
             }
         }
+        // The results a restart just added are in no saved history yet.
+        let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
-            Found::Steps { start, ask } => Some((start, ask)),
+            Found::Steps { start, ask, added } => {
+                unsaved = added;
+                Some((start, ask))
+            }
             Found::Reply(text) => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
@@ -7052,10 +7064,11 @@ impl Daemon {
         };
         // Where the turn's own messages start: at its first step when it goes on from one.
         let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
-        let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
+        // `dropped` is how many stored items `turn` no longer holds.
+        let stored = |turn: Cow<'_, [Message]>, dropped: usize| -> Vec<Message> {
             let mut saved: Vec<Message> =
                 kept.iter().cloned().chain(turn.iter().cloned()).collect();
-            chat_history.apply(&mut saved);
+            chat_history.apply(&mut saved, dropped);
             saved
         };
         let hooks = Arc::new(self.hooks()?);
@@ -7181,8 +7194,10 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_messages(&mut history, &budget, measured, own);
+        let trim = trim_report(&history, &history, &budget, measured, own, own);
         if trim.trimmed() {
+            drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
+            history.drain(..trim.messages_dropped);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7195,14 +7210,15 @@ impl Daemon {
                 .attr("measured_tokens", trim.measured_tokens)
                 .attr("measured_by", measured_by)
                 .attr("messages_before", trim.messages_before)
-                .attr("messages_dropped", trim.messages_dropped),
+                .attr("messages_dropped", trim.messages_dropped)
+                .attr("outputs_dropped", trim.outputs_dropped),
             );
         }
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             budget,
             &req.session,
@@ -7223,6 +7239,8 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        // A retry adds a new opening, and the steps of its earlier attempts are still its own.
+        looped.keep_from = mine;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7242,11 +7260,23 @@ impl Daemon {
             self.steering.note_ran(&req.session, tools);
         };
         note_ran(&history);
+        let before = kept.len() + trim.messages_dropped;
+        let on_disk = Cell::new(chat_history::OnDisk {
+            dropped: 0,
+            end: before + turn_start,
+            unsaved,
+        });
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            let mut saved = stored(looped.saved(history));
+            let dropped = trim.messages_dropped + looped.dropped();
+            let mut saved = stored(looped.saved(history), dropped);
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
+                on_disk.set(chat_history::OnDisk {
+                    dropped,
+                    end: before + history.len(),
+                    unsaved: None,
+                });
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7329,10 +7359,10 @@ impl Daemon {
         if outcome.is_err() && waits.left() {
             return Ok(report(key, "in_progress", ""));
         }
-        let before = kept.len() + trim.messages_dropped;
-        let outcome =
-            outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
-        let mut saved = stored(looped.saved(&history));
+        let outcome = outcome
+            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
+        let dropped = trim.messages_dropped + looped.dropped();
+        let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, &mut saved, key);
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
@@ -7362,13 +7392,16 @@ impl Daemon {
 
     /// `error` naming the stored history item a provider refused the request for, when it
     /// pointed at one (`messages.N`), so a recovery turn can remove it (`chat_history`).
-    /// `before` is how many stored items come before the loop's history.
+    /// `before` is how many stored items came before the loop's history, and `on_disk` which
+    /// items the saved history holds. An item it doesn't hold isn't named: an older one can look
+    /// the same.
     fn name_refused_item(
         &self,
         session: &str,
         error: TurnError,
         looped: &TrimmingExecutor<'_>,
         before: usize,
+        on_disk: chat_history::OnDisk,
     ) -> TurnError {
         let TurnError::Model(ModelError::InvalidRequest(detail)) = &error else {
             return error;
@@ -7377,7 +7410,10 @@ impl Daemon {
         else {
             return error;
         };
-        match chat_history::locate(&history, &message, before + at) {
+        let Some(place) = on_disk.place(before + at) else {
+            return error;
+        };
+        match chat_history::locate(&history, &message, place) {
             Some(item) => TurnError::Model(ModelError::InvalidRequest(
                 ouro_core::message::with_stored_item(detail, item + chat_history::FIRST),
             )),
@@ -7832,7 +7868,7 @@ impl Daemon {
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
             &req.session,
@@ -7855,6 +7891,10 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.keep_from = original_key
+            .as_deref()
+            .and_then(|key| resume::span(&history, key))
+            .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
