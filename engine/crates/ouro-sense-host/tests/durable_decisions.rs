@@ -1215,11 +1215,11 @@ fn an_approve_sent_again_while_a_card_is_acted_on_never_answers_a_job() {
     stop(rig, client);
 }
 
-/// A runner like [`asking_runner`] that holds each turn told that it approved a job's request.
-fn holding_job_answers(clock: &Arc<ManualClock>, gate: &Arc<Gate>) -> Arc<FnRunner> {
+/// A runner like [`asking_runner`] that holds each turn whose text has `told`.
+fn holding(told: &'static str, clock: &Arc<ManualClock>, gate: &Arc<Gate>) -> Arc<FnRunner> {
     let (asks, held) = (asking_runner(clock), gate.clone());
     let mut r = FnRunner::new(move |req, ctx| {
-        if req.text.contains("[This approved request") {
+        if req.text.contains(told) {
             held.pass();
         }
         asks.run(req, ctx)
@@ -1235,7 +1235,11 @@ fn an_approve_sent_again_after_a_jobs_answer_never_answers_a_card() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let gate = Arc::new(Gate::default());
-    let rig = host_on(dir.path(), &clock, holding_job_answers(&clock, &gate));
+    let rig = host_on(
+        dir.path(),
+        &clock,
+        holding("[This approved request", &clock, &gate),
+    );
     let (client, rec) = connected(&rig);
     client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
@@ -1269,7 +1273,11 @@ fn an_approve_sent_again_after_a_jobs_answer_never_answers_the_next_job() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let gate = Arc::new(Gate::default());
-    let rig = host_on(dir.path(), &clock, holding_job_answers(&clock, &gate));
+    let rig = host_on(
+        dir.path(),
+        &clock,
+        holding("[This approved request", &clock, &gate),
+    );
     let (client, _rec) = connected(&rig);
     let first = job_asks(&rig, &clock, "book");
     client.send_inbound(&dm("m1", "approve")).unwrap();
@@ -1356,6 +1364,43 @@ fn a_word_for_a_job_that_ran_out_never_answers_the_next_job() {
     );
     assert!(second.contains("[This approved request 102"), "{second}");
     rig.host.shutdown();
+}
+
+#[test]
+fn a_word_for_a_card_that_ran_out_never_answers_a_job_before_they_are_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let rig = host_on(dir.path(), &clock, holding("denied nothing", &clock, &gate));
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    clock.advance(10 * 60 * 1000);
+    let job = job_asks(&rig, &clock, "book");
+    clock.advance(6 * 60 * 1000);
+    client.send_inbound(&dm("m2", "approve")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("m3", "approve")).unwrap();
+    wait_for("the second word is in", || {
+        rig.store.turn_attempt(&turn_key("m3")).unwrap().is_some()
+    });
+    // The second word may get a turn of its own, which is held too.
+    gate.release();
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &job), None);
+    let texts = rec.texts();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("on a card (Run `deploy`), which ended")),
+        "{texts:?}"
+    );
+
+    client.send_inbound(&dm("m4", "approve")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &job), Some(true));
+    stop(rig, client);
 }
 
 #[test]

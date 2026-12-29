@@ -25,7 +25,7 @@ fn answer_key(checkpoint_id: &str) -> String {
     format!("decisions:ask_answer:{checkpoint_id}")
 }
 
-/// Holds the turn that says the question ended without an answer.
+/// Holds the turn that says the question or card ended without an answer.
 fn told_key(checkpoint_id: &str) -> String {
     format!("decisions:ask_told:{checkpoint_id}")
 }
@@ -68,7 +68,7 @@ pub(super) struct AskReading {
     pub answers: Option<(String, AskAnswer)>,
     /// The line the agent reads above the person's words.
     pub note: String,
-    /// Questions that ended without an answer, which the note says.
+    /// Questions and cards that ended without an answer, which the note says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ended: Vec<String>,
 }
@@ -270,11 +270,20 @@ impl Host {
                 && self.ask_answer(id)?.is_none()
                 && self.ask_sent(id)?.is_some()
                 && !self.told_ended(id)?
+                && !self.still_waits(id)?
             {
                 ended.push(ask);
             }
         }
         Ok(ended)
+    }
+
+    fn still_waits(&self, checkpoint_id: &str) -> Result<bool, String> {
+        let now = self.now();
+        let kept = self.inner.store.get_approval_with_generation(checkpoint_id);
+        Ok(kept.map_err(|e| e.to_string())?.is_some_and(|kept| {
+            kept.checkpoint.stage.is_pending() && kept.checkpoint.expires_at_ms > now
+        }))
     }
 
     /// Every question `p`'s chat was ever asked.
@@ -291,14 +300,15 @@ impl Host {
         Ok(asks)
     }
 
-    /// Whether the turn that says a question ended has reached the chat, or is over.
-    fn told_ended(&self, checkpoint_id: &str) -> Result<bool, String> {
+    /// Whether the turn that says a question or card ended has reached the chat, or is over.
+    pub(super) fn told_ended(&self, checkpoint_id: &str) -> Result<bool, String> {
         let Some(turn) = self.ask_fact::<String>(&told_key(checkpoint_id))? else {
             return Ok(false);
         };
         let over = self.inner.store.turn_attempt(&turn);
         let over = over.map_err(|e| e.to_string())?;
-        Ok(over.is_some_and(|t| t.status == TurnStatus::Completed) || self.reply_landed(&turn))
+        let running = |status| matches!(status, TurnStatus::Pending | TurnStatus::Running);
+        Ok(over.is_some_and(|t| !running(t.status)) || self.reply_landed(&turn))
     }
 
     /// Whether `p` is an inline reply to a question that no longer waits.
@@ -365,8 +375,9 @@ impl Host {
             .and_then(|id| open.iter().find(|o| o.sent.as_ref() == Some(id)));
         let has_card = !matches!(cards, IngressApprovalContext::NoneOpen);
         let now = self.now();
-        let mut live = self.waiting_cards(&conv_key(&p.transport, &p.conversation_id));
-        live.retain(|card| !card.expired(now));
+        let cards_here = self.waiting_cards(&conv_key(&p.transport, &p.conversation_id));
+        let (ran_out, live): (Vec<_>, Vec<_>) =
+            cards_here.into_iter().partition(|card| card.expired(now));
 
         // What a bare word may be for besides the one request that waits.
         let bare = words.outright && words.number.is_none() && replied.is_none();
@@ -377,6 +388,7 @@ impl Host {
                 ended = self.ended_asks(sense, p, &open, since)?;
             }
             another = !ended.is_empty()
+                || (!open.is_empty() && !ran_out.is_empty())
                 || match &target {
                     Some(id) => self.replies_to_a_closed_ask(sense, p, id)?,
                     None => false,
@@ -451,11 +463,21 @@ impl Host {
         if !waiting.is_empty() {
             note += &format!(" Waiting for an answer here: {}.", waiting.join("; "));
         }
-        for ask in &ended {
-            note += &format!(
-                " They may mean request {} ({}), which ended without an answer.",
-                ask.number, ask.summary
-            );
+        let asks = ended.into_iter().map(|ask| {
+            (
+                ask.checkpoint_id,
+                format!("{} ({})", ask.number, ask.summary),
+            )
+        });
+        let cards = ran_out.into_iter().filter(|_| bare);
+        let cards = cards.map(|card| {
+            let summary = format!("on a card ({})", card.prompt.summary);
+            (card.prompt.checkpoint_id, summary)
+        });
+        let mut ended = Vec::new();
+        for (id, request) in asks.chain(cards) {
+            note += &format!(" They may mean request {request}, which ended without an answer.");
+            ended.push(id);
         }
         if let Some(first) = open.first() {
             note += &format!(
@@ -471,7 +493,7 @@ impl Host {
             note += " If they meant one of these, ask which.";
         }
         Ok(Some(AskReading {
-            ended: ended.into_iter().map(|ask| ask.checkpoint_id).collect(),
+            ended,
             ..AskReading::nothing(note + "]")
         }))
     }

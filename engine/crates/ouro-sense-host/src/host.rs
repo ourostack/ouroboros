@@ -2685,7 +2685,17 @@ impl Host {
     ) -> IngressApprovalContext {
         // Read before the answers: an answer is recorded before its card is let go, so a card
         // answered meanwhile is in one or the other.
-        let cards = self.waiting_cards(&conv_key(transport, conversation));
+        let ck = conv_key(transport, conversation);
+        let (mut cards, now) = (self.waiting_cards(&ck), self.now());
+        cards.retain(|card| {
+            // Told that it ran out, they can't mean it any more.
+            let done = card.expired(now)
+                && (self.told_ended(&card.prompt.checkpoint_id)).is_ok_and(|told| told);
+            if done {
+                self.let_go(&ck, card.id, "expired");
+            }
+            !done
+        });
         if !cards.iter().any(|p| p.delivered) {
             return IngressApprovalContext::NoneOpen;
         }
@@ -3349,16 +3359,10 @@ impl Host {
                 return self.handle_control(ctx, intent);
             }
             // What answers a job's question, or could be one, never answers the chat's own card.
-            if ctx.job.ask.is_none() {
-                if let Some(settled) = self.typed_answer(ctx, &ck, &text) {
-                    return settled;
-                }
-            } else if (ctx.job.ask.as_ref()).is_some_and(|ask| ask.answers.is_none()) {
-                // The agent answers this one, so a card that ran out stops counting here.
-                let now = self.now();
-                for card in self.waiting_cards(&ck).iter().filter(|p| p.expired(now)) {
-                    self.let_go(&ck, card.id, "expired");
-                }
+            if ctx.job.ask.is_none()
+                && let Some(settled) = self.typed_answer(ctx, &ck, &text)
+            {
+                return settled;
             }
         }
         if !has_words && media_notes.is_empty() {
