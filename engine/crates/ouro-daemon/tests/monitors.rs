@@ -2836,3 +2836,153 @@ fn a_watch_with_nothing_to_start_again_says_why() {
     refused(&expired, "it has expired");
     w.call("cancel_scheduled_task", json!({"id": expired}));
 }
+
+/// A crashed script is a likely reason to fix one.
+#[test]
+fn a_wake_turn_restarts_a_script_that_had_ended_while_wakes_were_left() {
+    let w = Arc::new(world());
+    w.touch("more");
+    let Some(id) = watch_of_a_script(&w, "exit 1") else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    tune_in_its_own_wake(&w, &id, "restart", |w, step, sent| {
+        if step == 1 {
+            assert!(sent.contains("1 of 5 wakes used"), "{sent}");
+            assert!(sent.contains("status `restart`"), "{sent}");
+            w.fix_the_script();
+        } else {
+            assert!(sent.contains("starts again by itself"), "{sent}");
+        }
+    });
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.wait_output(&id, "end");
+    let news = (lines(&["READY three"]), lines(&["READY one"]));
+    assert_eq!(w.next_wake(&id), news);
+    assert_eq!((w.record(&id).wakes, w.record(&id).done), (2, false));
+    assert_eq!(w.starts(), "old\nfixed\n");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+/// Starts the job as `shell` does, and then does `race` before the watch can note the new job.
+struct RacedShell {
+    shell: ouro_hands::ShellTools,
+    race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl ouro_core::ToolExecutor for RacedShell {
+    fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
+        self.shell.descriptors()
+    }
+
+    fn execute(
+        &self,
+        call: &ouro_core::ToolCall,
+        ctx: &ouro_core::ToolContext,
+    ) -> ouro_core::ToolOutcome {
+        let started = self.shell.execute(call, ctx);
+        if let Some(race) = self.race.lock().unwrap().take() {
+            race();
+        }
+        started
+    }
+}
+
+/// The new copy was stopped unread and a second one started. A script that notes in a file what
+/// it has said then never said it to anyone.
+#[test]
+fn a_turn_that_ends_while_its_watch_starts_again_costs_no_line() {
+    for ending in ["completed", "cancelled"] {
+        let w = world();
+        let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+            return;
+        };
+        let now = w.daemon.clock().now_ms();
+        assert_eq!(scan(&w.daemon, now).fired, [id.as_str()]);
+        let claim = w.arc().claim_due_scheduled_task(now, "turn", false, &[]);
+        assert!(claim.unwrap().is_some());
+        let script = "echo fixed >> starts; if [ ! -f said ]; then echo READY three; touch said; \
+                      fi; sleep 60";
+        std::fs::write(w.root.join("watch.sh"), script).unwrap();
+        let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+        assert!(!failed, "{reply}");
+
+        let (arc, said, watch) = (w.arc(), w.root.join("said"), id.clone());
+        let race = move || {
+            assert!(wait_for(|| said.exists()));
+            if ending == "completed" {
+                arc.complete_scheduled_task(&watch, "turn", ending).unwrap();
+            } else {
+                arc.cancel_scheduled_task(&watch).unwrap();
+            }
+        };
+        let shell = ouro_hands::ShellTools::new(
+            w.root.as_path(),
+            ouro_sandbox::SandboxSpec::locked_down("test"),
+            Arc::new(ouro_sandbox::Sandbox::detect()),
+            w.daemon.job_manager().unwrap(),
+        );
+        let daemon = Daemon::open(&w.root)
+            .unwrap()
+            .with_clock(w.clock.clone())
+            .with_tools(Box::new(RacedShell {
+                shell,
+                race: Mutex::new(Some(Box::new(race))),
+            }));
+        let seen = scan(&daemon, w.daemon.clock().now_ms());
+        if ending == "completed" {
+            assert_eq!(seen, Default::default());
+            assert_eq!(w.next_wake(&id), (lines(&["READY three"]), vec![]));
+            w.call("cancel_scheduled_task", json!({"id": id}));
+        }
+        w.scheduler.tick();
+        assert!(w.record(&id).done);
+        assert_eq!(w.starts(), "old\nfixed\n");
+        let jobs = w.arc().list_jobs(None).unwrap();
+        assert!(jobs.iter().all(|j| j.status == JobStatus::Killed));
+    }
+}
+
+#[test]
+fn restarting_a_watch_of_a_paused_agent_says_it_starts_once_unpaused() {
+    let w = world();
+    let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+        return;
+    };
+    assert_eq!(w.next_wake(&id).0, ["READY one"]);
+    w.fix_the_script();
+    w.daemon.set_paused(true).unwrap();
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(!failed, "{reply}");
+    let note = reply["note"].as_str().unwrap();
+    assert!(note.contains("once you are unpaused"), "{note}");
+    assert!(!note.contains("seconds"), "{note}");
+    assert_eq!(w.job(&id).status, JobStatus::Killed);
+    w.scheduler.tick();
+    assert_eq!(w.starts(), "old\n");
+    w.daemon.set_paused(false).unwrap();
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.wait_output(&id, "end");
+    assert_eq!(w.starts(), "old\nfixed\n");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+/// Losses of the old script say nothing about the new one.
+#[test]
+fn a_restarted_script_has_all_its_tries() {
+    let w = world();
+    let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+        return;
+    };
+    assert_eq!(w.next_wake(&id).0, ["READY one"]);
+    let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let mut body = saved.body;
+    body["relaunches"] = json!(MAX_RELAUNCHES);
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+        .unwrap();
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(!failed, "{reply}");
+    assert_eq!(w.record(&id).relaunches, 0);
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
