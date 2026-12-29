@@ -2169,6 +2169,8 @@ describe("shell commands that only look, for what counts as progress", () => {
     "for i in 1 2; do sleep 5; ps aux | grep build; done", "until test -f /tmp/done; do sleep 1; done", "timeout 30 gh run watch 7",
     "STATE=$(gh pr view 1 --json state --jq .state); echo \"$STATE\"", "echo $(date +$(cat fmt))", "npm view sample version 2>/dev/null", "git fetch origin && git rev-parse origin/main",
     "/usr/bin/lsof -i :80 2>&1 | head", "cat notes # > not a write", "grep it\\'s notes", "ouro-v2 doctor", "FOO=1", "time cat notes", "grep x notes \\",
+    `echo "$(gh pr view 1 --json state --jq '.state | select(. != null)')"`,
+    `echo "$(gh pr view "$(cat number)"`,
   ])("sees that %s only looks", async (command) => {
     const { shellCommandLooksUp } = await import("../../repertoire/guardrails")
     expect(shellCommandLooksUp(command)).toBe(true)
@@ -2178,6 +2180,8 @@ describe("shell commands that only look, for what counts as progress", () => {
     "gh pr merge 12", "gh api -X POST repos/sample/repo/issues", "gh api --method=DELETE repos/sample/repo", "gh api repos/sample/repo/issues -f title=x", "gh api graphql -f query='mutation { x }'",
     "curl -d a=b https://example.com", "curl -X POST https://example.com", "curl -o page https://example.com", "curl https://example.com -X", "curl -sX DELETE https://example.com/1", "curl -sSX PUT https://example.com/1", "{ gh issue close 5; }", "awk '{system(\"gh issue close \" $1)}' f", "gh api graphql -F query=@close.graphql",
     "for i in 1 2; do rm $i; done", "timeout rm notes", "echo $(rm notes)", "echo `rm notes`", "echo hi > notes", "ps aux | tee notes", "find . -delete", "npm install", "git push", "books library remove 4",
+    `echo "$(echo "$(rm -rf out)" | sort)"`,
+    `echo "$(gh pr merge 1 --jq '.state | select(. != null)')"`,
   ])("sees that %s may change something", async (command) => {
     const { shellCommandLooksUp } = await import("../../repertoire/guardrails")
     expect(shellCommandLooksUp(command)).toBe(false)

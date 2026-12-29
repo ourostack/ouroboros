@@ -62,7 +62,7 @@ describe("mcpToolsAsDefinitions", () => {
   it("marks a tool that only looks things up, by its hint or its name, and leaves what it may do as it was", () => {
     const tool = (name: string, readOnlyHint?: boolean) => ({ name, description: name, inputSchema: { type: "object" }, ...(readOnlyHint === undefined ? {} : { annotations: { readOnlyHint } }) })
     const lookups = [tool("anything", true), tool("search_guests"), tool("getRun"), tool("guest_lookup"), tool("guests_list")]
-    const changes = [tool("search_guests_and_tell", undefined), tool("find_or_create_guest"), tool("list_guests_once", false), tool("create_search"), tool("invite_guest"), tool("status_update"), tool("search_replace"), tool("query_execute")]
+    const changes = [tool("search_guests_and_tell", undefined), tool("find_or_create_guest"), tool("list_guests_once", false), tool("create_search"), tool("invite_guest"), tool("status_update"), tool("search_replace"), tool("query_execute"), tool("start_search"), tool("clear_search")]
     for (const source of ["plugin", "builtin"] as const) {
       const definitions = mcpToolsAsDefinitions(makeMockMcpManager([{ server: "guests", source, ...(source === "plugin" ? { pluginId: "guests" } : {}), tools: [...lookups, ...changes] }]))
       expect(definitions.filter((definition) => definition.looksUp).map((definition) => definition.mcpBinding!.rawName)).toEqual(lookups.map(({ name }) => name))

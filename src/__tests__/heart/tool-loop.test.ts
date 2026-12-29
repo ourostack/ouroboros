@@ -256,7 +256,10 @@ describe("tool loop guard", () => {
     ["a wrapped task", (n: number) => ({ task: { id: `t${n}`, status: { ...at(n), message: { role: "ROLE_AGENT", messageId: `m${n}`, parts } } } })],
     ["a bare message", (n: number) => ({ kind: "message", role: "agent", messageId: `m${n}`, parts })],
     ["a wrapped message", (n: number) => ({ message: { role: "agent", messageId: `m${n}`, parts } })],
+    ["a task with empty and broken fields", (n: number) => ({ id: `t${n}`, status: { ...at(n), message: null }, history: null, artifacts: {}, parts: null })],
+    ["a task with gaps in its lists", (n: number) => ({ id: `t${n}`, status: at(n), history: [null, { role: "agent", messageId: `m${n}`, parts: null }], artifacts: [null] })],
     ["another shape", () => ({ ok: true })],
+    ["nothing", () => null],
     ["a receipt", () => "sealed message delivered to Robin"],
   ])("ends messages to another agent that keeps saying the same in %s", async (_kind, answer) => {
     const { NOTHING_NEW_LIMIT } = await import("../../heart/tool-loop")
@@ -267,10 +270,11 @@ describe("tool loop guard", () => {
   it.each([
     ["in a sentence", (n: number) => `No guests found for "word \\"${n}\\""`],
     ["in JSON", (n: number) => JSON.stringify({ query: `word "${n}"`, results: [] })],
-  ])("ends a search whose empty answer repeats its words %s", async (_kind, answer) => {
+    ["under a name of its own", (n: number) => `No guests found for "word \\"${n}\\""`, "name"],
+  ])("ends a search whose empty answer repeats its words %s", async (_kind, answer, name = "query") => {
     const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
     const state = createToolLoopState()
-    const progress = Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "guest_lookup", { query: `word "${n}"` }, answer(n), true, false))
+    const progress = Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "guest_lookup", { [name]: `word "${n}"` }, answer(n), true, false))
     expect(progress.filter(Boolean)).toHaveLength(NOTHING_NEW_LIMIT + 1)
     // What an item's answer says of itself is still an answer: 80 orders read are 80 answers.
     expect(Array.from({ length: 80 }, (_, n) => recordToolOutcome(state, "get_order", { id: `order-${n}` }, `order-${n} is open`, true, false)).every(Boolean)).toBe(true)
@@ -280,7 +284,9 @@ describe("tool loop guard", () => {
     ["echo", (n: number) => `echo -e "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
     ["bare echo", (n: number) => `echo look ${n}; gh pr checks 12`, (n: number) => `look ${n}\npending`],
     ["echo around the check", (n: number) => `echo "look ${n}: $(gh pr view 1 --json state)"`, (n: number) => `look ${n}: pending`],
+    ["echo around a check with brackets", (n: number) => `echo "look ${n}: $(gh pr view 1 --json state --jq '.state | select(. != null)')"`, (n: number) => `look ${n}: pending`],
     ["printf", (n: number) => `printf '%s\\n' "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
+    ["a time in its own format", (n: number) => `date "+%d %b, %H.%M"; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `29 Dec, 10.${10 + n % 50}\npending`],
     ["a bare time", (n: number) => `date +%H%M%S; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `1000${10 + n}\npending`],
   ])("ends shell checks headed by %s", async (_kind, command, answer) => {
     const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
@@ -303,6 +309,26 @@ describe("tool loop guard", () => {
     // Without `date`, a time is part of the answer.
     expect(look("cat next-train", "10:00")).toBe(true)
     expect(look("cat next-train", "10:30")).toBe(true)
+  })
+
+  it.each([
+    ["counts down beside the time", "date; ls queue | wc -l", (n: number) => `Fri Jan  1 10:00:01 UTC 2027\n${90 - n}`],
+    ["counts down beside a bare time", "ls queue | wc -l; date +%s", (n: number) => `${90 - n}\n1${800000000 + n}`],
+    ["counts commits by date", "git log --date=short --oneline | wc -l", (n: number) => `${n}`],
+    ["reads when a file last changed", "date -r build.log", (n: number) => `Fri Jan  1 10:00:${10 + n} UTC 2027`],
+  ])("keeps going while a shell check %s", async (_kind, command, answer) => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    expect(Array.from({ length: 30 }, (_, n) => recordToolOutcome(state, "shell", { command }, answer(n), true, false)).every(Boolean)).toBe(true)
+  })
+
+  it.each([
+    "test -f /tmp/done && echo done || echo waiting",
+    "if test -f /tmp/done; then echo done; else echo waiting; fi",
+  ])("sees a check that prints its own result change: %s", async (command) => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    expect(["waiting", "waiting", "done"].map((answer) => recordToolOutcome(state, "shell", { command }, answer, true, false))).toEqual([true, false, true])
   })
 
   it("counts a message as progress once for each person it goes to, whatever it says", async () => {
