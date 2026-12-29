@@ -808,6 +808,14 @@ fn a_restart_during_the_second_look_keeps_the_reply() {
         .unwrap();
     history.truncate(looked + 1);
     assert_eq!(finished_reply(&history), None);
+    // One picked up that adds nothing leaves no word of a reply still owed.
+    let quiet = Look {
+        history: history.clone(),
+        ..Look::new(vec![Ok(says("NO_REPLY"))])
+    };
+    let (text, quiet, ..) = quiet.run();
+    assert_eq!(text, "The van is back at 10.");
+    assert_eq!(quiet, history[..2]);
     let again = Look {
         history,
         ..Look::new(vec![Ok(says("Marek comes Wednesday."))])

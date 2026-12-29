@@ -6548,6 +6548,12 @@ fn forget_quiet_look(history: &mut Vec<Message>, reply: &str) -> bool {
     let is_result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
     let is_look = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN));
     let is_line = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if crate::waiting::is_line(text));
+    // A pickup's prompt answers for nothing once the reply is out, and would read as one owed.
+    let only_goes_on = |m: &Message| {
+        m.read_notes.is_empty()
+            && (m.content.iter())
+                .all(|b| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(GO_ON)))
+    };
     let (before, after) = (&history[..look], &history[look + 1..]);
     let blocks = &history[look].content;
     if blocks.iter().all(is_look) {
@@ -6558,7 +6564,7 @@ fn forget_quiet_look(history: &mut Vec<Message>, reply: &str) -> bool {
                 && match m.role {
                     Role::Assistant => (m.tool_uses().iter())
                         .all(|(_, name, input)| *name == "rest" && only_ends(input)),
-                    _ => m.content.iter().all(is_result),
+                    _ => m.content.iter().all(is_result) || only_goes_on(m),
                 }
         };
         if !same || !after.iter().all(quiet) {
