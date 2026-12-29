@@ -405,6 +405,14 @@ fn set_side_effect(
     receipt: Option<&Value>,
     now_ms: u64,
 ) -> Result<()> {
+    // Replace an older warning only when the new attempt actually becomes unknown.
+    // A pause can still withdraw a booked send and leave its earlier verdict in force.
+    if status == SideEffectStatus::Unknown {
+        tx.conn().execute(
+            "DELETE FROM runtime_blobs WHERE key = 'send-check:' || ?1",
+            [key],
+        )?;
+    }
     tx.conn().execute(
         "UPDATE side_effect_journal SET status = ?1, receipt = COALESCE(?2, receipt), \
          resolved_at_ms = ?3, generation = generation + 1 WHERE idempotency_key = ?4",
@@ -1594,11 +1602,8 @@ impl ArcStore {
             {
                 return Ok(false);
             }
-            if let Some((detail, partial)) = detail {
-                note_send_check(tx, key, detail, partial)?;
-            }
             match rec.status {
-                SideEffectStatus::Unknown => Ok(true),
+                SideEffectStatus::Unknown => {}
                 SideEffectStatus::Attempted => {
                     set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
@@ -1607,14 +1612,19 @@ impl ArcStore {
                         "side_effect.unknown",
                         &require_side_effect(tx, key)?,
                     )?;
-                    Ok(true)
                 }
-                _ => Err(not_allowed(
-                    key,
-                    &rec,
-                    "only `attempted` records can be quarantined",
-                )),
+                _ => {
+                    return Err(not_allowed(
+                        key,
+                        &rec,
+                        "only `attempted` records can be quarantined",
+                    ));
+                }
             }
+            if let Some((detail, partial)) = detail {
+                note_send_check(tx, key, detail, partial)?;
+            }
+            Ok(true)
         })
     }
 
@@ -1870,6 +1880,7 @@ impl ArcStore {
                 } else if rec.can_reconcile {
                     RecoveryDecision::NeedsReconcile
                 } else {
+                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     // Any sense can be the first to reconnect. This row won't be
                     // offered to iMessage again once it leaves `attempted`.
                     if rec.action == "sense.outbound"
@@ -1885,7 +1896,6 @@ impl ArcStore {
                     {
                         note_send_check(tx, &key, INTERRUPTED_IMESSAGE, false)?;
                     }
-                    set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
                         tx,
                         now_ms,
@@ -2083,11 +2093,6 @@ fn begin_side_effect_in_tx(
                 && !terminal_refusal(tx, a.idempotency_key)? =>
         {
             let attempt = rec.attempts + 1;
-            // A fresh attempt must not inherit the last send's partial or timeout verdict.
-            tx.conn().execute(
-                "DELETE FROM runtime_blobs WHERE key = 'send-check:' || ?1",
-                [a.idempotency_key],
-            )?;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
                  attempted_at_ms = ?2, resolved_at_ms = NULL, generation = generation + 1 \

@@ -333,15 +333,28 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
 fn a_new_attempt_does_not_inherit_a_previous_send_warning() {
     let b = bundle();
     let store = store_in(b.path());
-    let send = attempt("restart", false, false);
-    store.begin_side_effect(&send, 1).unwrap();
+    let mut send = attempt("restart", false, false);
+    send.action = "sense.outbound";
+    let payload = json!({"transport":"imessage","conversation_id":"room","text":"hello"});
+    let begin = |at| {
+        store
+            .begin_side_effect_with_payload(&send, &payload, None, at)
+            .unwrap()
+    };
+    begin(1);
     store
         .unconfirmed_send("restart", "first timeout", true, 2)
         .unwrap();
     store.clear_side_effect("restart", 3).unwrap();
-    store.begin_side_effect(&send, 4).unwrap();
+    begin(4);
+    store.withdraw_side_effect("restart", 5).unwrap();
+    let prior = store.checked_sends("imessage:room").unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    assert!(prior[0].text.contains("first timeout"));
+    begin(6);
     store
-        .unconfirmed_send("restart", "connection closed", false, 5)
+        .unconfirmed_send("restart", "connection closed", false, 7)
         .unwrap();
     let (_, warnings) = store.failures_since(1).unwrap();
     assert_eq!(warnings.len(), 1);
