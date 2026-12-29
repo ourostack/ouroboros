@@ -863,6 +863,9 @@ pub struct ToolDescriptor {
     /// the owner uses, so [`crate::exec::offered_tools`] keeps it from the guests it would refuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuses_guests: bool,
+    /// It changes something and is still quick enough for the turn that talks with a person.
+    #[serde(default)]
+    pub in_chat: bool,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -896,6 +899,7 @@ impl ToolDescriptor {
             defer_loading: false,
             takes_repeatable: false,
             refuses_guests: false,
+            in_chat: false,
         }
     }
 
@@ -919,6 +923,12 @@ impl ToolDescriptor {
 
     pub fn refusing_guests(mut self) -> Self {
         self.refuses_guests = true;
+        self
+    }
+
+    /// Lets the turn in a chat hold this tool though it changes something.
+    pub fn in_chat(mut self) -> Self {
+        self.in_chat = true;
         self
     }
 

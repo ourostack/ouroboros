@@ -2039,7 +2039,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "friend_note_write",
                 "Append a note about one person, dated today unless it starts with a date, to `desk/_record/notes/friend-<friend>.md` and return the file path. Earlier notes are kept.",
@@ -2052,7 +2053,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "desk_search",
                 "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, newest first, each with its `date` and where it came from. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history.",
@@ -2112,7 +2114,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "resolve_friction",
                 "Close friction records in `desk/_friction/` so the queue stays honest. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when handed to tracked work), and a resolution naming the fix or linking the tracked work. An issue or queued message is not a worker's acceptance. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
@@ -2126,7 +2129,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "send_message",
                 "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
@@ -2155,7 +2159,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
@@ -2185,7 +2190,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "set_time_zone",
                 "Set where someone is in time, so every session shows their local time and schedules in their time. Set it as soon as you can tell, from when they write, their locale or what they say (\"off to bed\", \"just landed in Tokyo\"); don't wait to be told. Your own judgement holds until they or their device say otherwise. Returns their local time now.",
@@ -2199,7 +2205,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "whereabouts",
                 "Where someone is now, when they share their location with you in Find My. No need to ask them for a pin; it opens and quits Find My, here or on the one of your machines that can (`on`), in 10 seconds to a few minutes. Returns `place` as Find My words it, `status` (`Live`, or how old it is), `source` and `read_at`. When Find My can't say, it returns the last location they sent in a message, with its age and why the live one failed. `matched_by: name only` means Find My showed a name, not their number, so it could be a namesake. Family trust.",
@@ -2224,7 +2231,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
                 "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
