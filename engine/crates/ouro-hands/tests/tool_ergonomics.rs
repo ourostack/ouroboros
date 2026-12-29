@@ -92,6 +92,18 @@ fn the_file_tools_wait_for_bundle_sync_and_keep_what_it_brought() {
     }
 }
 
+#[test]
+fn a_file_outside_the_bundle_never_waits_for_its_sync() {
+    let bundle = workspace(&[("agent.json", "{}")]);
+    let other = workspace(&[("a.md", "end\n")]);
+    let sync = ouro_arc::saves_lock(bundle.path()).unwrap();
+    sync.lock().unwrap();
+    let path = other.path().join("a.md");
+    let input = json!({"path": path, "old": "end", "new": "END"});
+    ok(&FsTools::new(bundle.path()), "edit_file", input);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "END\n");
+}
+
 /// A workspace holding `files`, each a path and its text.
 fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

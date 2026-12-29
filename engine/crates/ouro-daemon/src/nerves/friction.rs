@@ -93,7 +93,8 @@ fn writer(root: &Path) -> Result<(File, Option<File>), String> {
         .map_err(|e| format!("cannot open the friction queue lock: {e}"))?;
     lock.lock()
         .map_err(|e| format!("cannot lock the friction queue: {e}"))?;
-    Ok((lock, ouro_arc::saving(root)))
+    let saving = ouro_arc::saving(root).map_err(|e| e.to_string())?;
+    Ok((lock, saving))
 }
 
 fn write_entry(dir: &Path, file_name: &str, entry: &Value) -> Result<(), String> {

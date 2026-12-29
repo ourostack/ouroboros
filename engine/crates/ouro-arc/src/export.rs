@@ -263,7 +263,7 @@ pub fn export_snapshots_with_options(
     bundle_dir: &Path,
     options: ExportOptions,
 ) -> Result<ExportReceipt> {
-    let _saving = crate::saving(bundle_dir);
+    let _saving = crate::saving(bundle_dir).map_err(|e| io_err(bundle_dir, e))?;
     export(store, bundle_dir, options)
 }
 
@@ -426,7 +426,7 @@ impl DebouncedSnapshotExporter {
     fn run_flush(&self, gen_before: u64) -> Result<Option<ExportReceipt>> {
         // The daemon's main loop runs this, and so does stopping it: neither waits for a merge.
         // The records are in the store, and this stays dirty for the next flush.
-        let Ok(_saving) = crate::bundle::saving_now(&self.bundle_dir) else {
+        let Ok(_saving) = crate::saving_now(&self.bundle_dir) else {
             return Ok(None);
         };
         let receipt = export(&self.store, &self.bundle_dir, self.options)?;

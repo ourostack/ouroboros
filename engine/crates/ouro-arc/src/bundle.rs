@@ -6,6 +6,7 @@ use crate::util::{pretty_json, write_atomic};
 use serde_json::{Map, Value};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const ENGINE_V2: &str = "rust-v2";
 /// Only ever locked, never read. It stays, since a new one would be another lock.
@@ -47,26 +48,40 @@ pub fn saves_lock(bundle_dir: &Path) -> std::io::Result<File> {
     open.open(state.join(SAVES_LOCK))
 }
 
+/// How long a save that someone asked for waits. A merge replaces files within seconds.
+// 30 s: slugger-mini-ouroboros-4113 2026-12-29, so that a git that hangs holds up nobody for long; guess, not measured
+const SAVES_WAIT: Duration = Duration::from_secs(30);
+
 /// Waits until bundle sync isn't replacing files, and keeps it from starting until the result is
 /// dropped. Take it before you read a file you will write back, or the save undoes what sync put
 /// there meanwhile. Git compares a file with what it expects and then replaces it, so a file
 /// renamed into place between the two would be gone.
 ///
-/// `None` when sync never ran here, and when the lock can't be had: then the save goes on.
-pub fn saving(bundle_dir: &Path) -> Option<File> {
-    let lock = File::open(bundle_dir.join("state").join(SAVES_LOCK)).ok()?;
-    lock.lock_shared().ok()?;
-    Some(lock)
+/// `Ok(None)` when sync never ran here, and when this system can't lock: then the save goes on.
+/// An error says that sync is still at it, and nothing may be saved.
+pub fn saving(bundle_dir: &Path) -> std::io::Result<Option<File>> {
+    let since = Instant::now();
+    loop {
+        match saving_now(bundle_dir) {
+            Err(_) if since.elapsed() < SAVES_WAIT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
 }
 
-/// [`saving`] for one that can be made later: `Err` right away while sync replaces files.
-pub(crate) fn saving_now(bundle_dir: &Path) -> std::result::Result<Option<File>, TryLockError> {
+/// [`saving`] for one that the daemon can make later: an error at once while sync replaces files.
+/// So a merge holds up neither its start nor its stop.
+pub fn saving_now(bundle_dir: &Path) -> std::io::Result<Option<File>> {
     let Ok(lock) = File::open(bundle_dir.join("state").join(SAVES_LOCK)) else {
         return Ok(None);
     };
     match lock.try_lock_shared() {
         Ok(()) => Ok(Some(lock)),
-        Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+        Err(TryLockError::WouldBlock) => Err(std::io::Error::other(
+            "bundle sync is replacing the bundle's files, so nothing was saved. Try again in a moment; if it goes on, look for a `git` that hangs in the bundle",
+        )),
         Err(TryLockError::Error(_)) => Ok(None),
     }
 }
@@ -81,13 +96,17 @@ pub(crate) fn write_meta(path: &Path, meta: Map<String, Value>) -> Result<()> {
 }
 
 /// Updates `bundle-meta.json`'s `runtimeVersion` to `version` while preserving every existing
-/// field. Returns `Ok(true)` when the file was written and `Ok(false)` when already up to date.
+/// field. Returns `Ok(true)` when the file was written and `Ok(false)` when already up to date
+/// or while bundle sync replaces files.
 pub fn update_bundle_runtime_version(bundle_dir: &Path, version: &str) -> Result<bool> {
     let version = version.trim();
     if version.is_empty() {
         return Ok(false);
     }
-    let _saving = saving(bundle_dir);
+    // The next start does it too.
+    let Ok(_saving) = saving_now(bundle_dir) else {
+        return Ok(false);
+    };
     let path = meta_path(bundle_dir);
     let existed = path.is_file();
     let mut meta = read_meta(&path)?;
@@ -112,7 +131,7 @@ pub struct RollbackReceipt {
 /// snapshots first if v2-only records should stay reviewable. Close every [`crate::ArcStore`]
 /// on the bundle before calling (Windows cannot delete an open database).
 pub fn rollback_to_v1(bundle_dir: &Path) -> Result<RollbackReceipt> {
-    let _saving = saving(bundle_dir);
+    let _saving = saving(bundle_dir).map_err(|e| io_err(bundle_dir, e))?;
     let path = meta_path(bundle_dir);
     let mut meta = read_meta(&path)?;
     let mut restored = None;

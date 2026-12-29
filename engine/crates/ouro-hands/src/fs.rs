@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::fs::Permissions;
+use std::fs::{File, Permissions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -188,6 +188,17 @@ impl Place {
         let real = path.canonicalize().unwrap_or_else(|_| path.into());
         let rel = real.strip_prefix(self.bundle()).ok()?;
         Some(rel.iter().next()?.to_string_lossy().into())
+    }
+
+    /// Keeps bundle sync from replacing files while one of `paths` that is in the bundle is changed.
+    pub(crate) fn saving<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<Option<File>, String> {
+        if !paths.into_iter().any(|path| self.top(path).is_some()) {
+            return Ok(None);
+        }
+        ouro_arc::saving(&self.bundle).map_err(|e| e.to_string())
     }
 
     /// Whether `path` is one of the bundle's [`OWNERS`]. Names are compared without case, since a new
@@ -844,7 +855,7 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
-        let _saving = ouro_arc::saving(self.place.bundle_path());
+        let _saving = self.place.saving([&path])?;
         let made = self.place.make(&path, ctx.trust);
         made.map_err(|e| e.to_string())?;
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -931,7 +942,7 @@ impl FsTools {
         if old.is_empty() {
             return Err("`old` must not be empty".into());
         }
-        let _saving = ouro_arc::saving(self.place.bundle_path());
+        let _saving = self.place.saving([&path])?;
         let text = text_of(&self.place, ctx.trust, requested, &path)?;
         let display = rel(&self.place.root(ctx.trust)?, &path);
 

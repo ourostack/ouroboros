@@ -834,6 +834,7 @@ fn slug(name: &str) -> String {
 fn know_on_telegram(root: &Path, person: &str, id: &str) -> Result<(), String> {
     let path = root.join(format!("friends/friend-{}.json", slug(person)));
     let said = |e: String| format!("{}: {e}", path.display());
+    let _saving = ouro_arc::saving(root).map_err(|e| said(e.to_string()))?;
     let text = std::fs::read_to_string(&path).map_err(|e| said(e.to_string()))?;
     let mut friend: Value = serde_json::from_str(&text).map_err(|e| said(e.to_string()))?;
     let Some(ids) = friend["externalIds"].as_array_mut() else {

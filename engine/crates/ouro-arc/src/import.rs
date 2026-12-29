@@ -555,7 +555,7 @@ pub fn import_v1_arc(bundle_dir: &Path, store: &ArcStore) -> Result<ImportReceip
 /// Merges the engine marker and receipt into `bundle-meta.json`, keeping every other key and
 /// remembering the v1 engine value under `previousEngine` so rollback can restore it.
 fn write_engine_marker(bundle_dir: &Path, receipt: &Value) -> Result<()> {
-    let _saving = crate::saving(bundle_dir);
+    let _saving = crate::saving(bundle_dir).map_err(|e| io_err(bundle_dir, e))?;
     let path = meta_path(bundle_dir);
     let mut meta = read_meta(&path)?;
     let engine = meta.get("engine").cloned();

@@ -389,7 +389,7 @@ pub(crate) fn drop_line(
     why: &str,
     now_ms: u64,
 ) -> std::io::Result<()> {
-    let _saving = ouro_arc::saving(root);
+    let _saving = ouro_arc::saving_now(root)?;
     let text = std::fs::read_to_string(file)?;
     let mut left: Vec<&str> = text.split('\n').collect();
     if let Some(at) = left.iter().position(|l| l.trim_end_matches('\r') == line) {

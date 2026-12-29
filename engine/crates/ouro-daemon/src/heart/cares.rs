@@ -19,9 +19,8 @@ pub(super) fn move_to_page(arc: &ArcStore, root: &Path, now: &str) -> (usize, Op
         Err(e) => return (0, Some(e.to_string())),
     };
     records.retain(|r| r.body["movedTo"] != PAGE);
-    let saving = ouro_arc::saving(root);
-    let added = append(&root.join(PAGE), &records);
-    drop(saving);
+    let saving = ouro_arc::saving_now(root).map_err(|e| e.to_string());
+    let added = saving.and_then(|_saving| append(&root.join(PAGE), &records));
     if let Err(e) = added {
         return (0, Some(e));
     }

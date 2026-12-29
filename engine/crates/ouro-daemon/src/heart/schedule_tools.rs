@@ -1018,7 +1018,7 @@ impl ScheduleTools {
                     .into(),
             );
         }
-        let saving = ouro_arc::saving(root);
+        let saving = ouro_arc::saving(root).map_err(|e| e.to_string())?;
         let text = std::fs::read_to_string(&path)
             .ok()
             .or_else(|| self.write_out_builtin_habit(id, &path))

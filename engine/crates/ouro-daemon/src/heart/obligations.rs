@@ -331,12 +331,13 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     if !swept.kept.is_empty() {
         // The closures are in the store either way; a diary that cannot be written only loses
         // the lines, which the records' `latestNote` also says.
-        let _saving = ouro_arc::saving(bundle_root);
-        let _ = DeskRecord::new(bundle_root).append(
-            DeskKind::Diary,
-            &day_from_ms(now_ms),
-            &swept.kept.join("\n"),
-        );
+        if let Ok(_saving) = ouro_arc::saving(bundle_root) {
+            let _ = DeskRecord::new(bundle_root).append(
+                DeskKind::Diary,
+                &day_from_ms(now_ms),
+                &swept.kept.join("\n"),
+            );
+        }
     }
     swept
 }

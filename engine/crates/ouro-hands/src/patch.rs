@@ -132,7 +132,17 @@ impl PatchTools {
 
         let canonical_root = self.place.root(ctx.trust)?;
 
-        let _saving = ouro_arc::saving(self.place.bundle_path());
+        let mut named = Vec::new();
+        for op in &ops {
+            let (path, to) = match op {
+                FileOp::Add { path, .. } | FileOp::Delete { path, .. } => (path, None),
+                FileOp::Update { path, move_to, .. } => (path, move_to.as_ref()),
+            };
+            for path in [Some(path), to].into_iter().flatten() {
+                named.push(self.contain_file(&canonical_root, path, ctx)?);
+            }
+        }
+        let _saving = self.place.saving(&named)?;
         // Phase 1: Validate every path, read existing files, and compute final file states in
         // memory without touching disk.
         let mut staged: BTreeMap<PathBuf, StagedContent> = BTreeMap::new();

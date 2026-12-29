@@ -45,7 +45,7 @@ pub use backup::{
 };
 pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, saves_lock, saving,
-    update_bundle_runtime_version,
+    saving_now, update_bundle_runtime_version,
 };
 pub use error::{ArcError, Result};
 pub use export::{

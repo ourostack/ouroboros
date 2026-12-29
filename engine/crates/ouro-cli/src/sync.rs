@@ -40,7 +40,7 @@ const INDEX_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a merge waits for the engine's saves that are under way. Each takes milliseconds.
 // 10 s: slugger-mini-ouroboros-4113 2026-12-29, the same as INDEX_WAIT, so a stuck one shows in `doctor`; guess, not measured
-const SAVES_WAIT: Duration = Duration::from_secs(10);
+const SAVES_WAIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 const STOPPED: &str = "the daemon stopped before this was done";
 
 /// Where the files a merge is replacing have their second names meanwhile.
@@ -268,8 +268,9 @@ impl Repo<'_> {
     }
 
     /// A step that changes files or the index and may take minutes, let finish when the daemon
-    /// stops: git killed in the middle leaves files half changed or its lock behind. When this
-    /// process dies git goes on, and so do the saves that wait for it.
+    /// stops: git killed in the middle leaves files half changed or its lock behind. Git has
+    /// `saves` open. So on Unix, when this process dies and git goes on, saves still wait for it.
+    /// On Windows they don't, and one that git then replaces is lost.
     fn whole(&self, args: &[&str]) -> Result<(), String> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(STOPPED.into());
@@ -290,7 +291,7 @@ impl Repo<'_> {
                 Err(_) if self.stopped.load(Ordering::SeqCst) => return Err(STOPPED.into()),
                 Err(_) if since.elapsed() > SAVES_WAIT => {
                     return Err(format!(
-                        "an `ouro-v2` process or a git it started has held `state/bundle-sync.lock` for {} s, so sync didn't replace any files",
+                        "an `ouro-v2` process, or a git that one started, holds `state/bundle-sync.lock`. Sync waited {} s for it and replaced no files",
                         SAVES_WAIT.as_secs()
                     ));
                 }
@@ -2105,15 +2106,18 @@ git rev-parse HEAD > state/writer"#;
     #[test]
     fn a_save_while_git_replaces_files_lands_on_the_merged_one() {
         let w = World::new();
-        w.sh(r#"cd other && echo 1 > a.md && echo '{"note": 1, "runtimeVersion": "1"}' > bundle-meta.json
-                git add -A && git commit -qm 1 && git push -q && git -C ../twin.ouro pull -q origin main
-                echo 2 > a.md && echo '{"note": 2, "runtimeVersion": "1"}' > bundle-meta.json
-                git commit -qam 2 && git push -q"#);
-        // Git writes a.md through this after it has compared bundle-meta.json and before it
-        // replaces it. It gives the save three seconds to land in between.
+        w.sh(
+            r#"cd other && echo 1 > a.md && git add -A && git commit -qm 1 && git push -q
+                git -C ../twin.ouro pull -q origin main && echo 2 > a.md
+                echo '{"sync": {"enabled": true}, "theirs": 1}' > agent.json
+                git commit -qam 2 && git push -q"#,
+        );
+        // Git writes a.md through this after it has compared agent.json and before it replaces it.
+        // It gives the save three seconds to land in between.
         fs::write(
             w.bundle().join("state/gap.sh"),
             "touch state/gap
+             for up in $PPID $(cut -d' ' -f4 /proc/$PPID/stat); do readlink /proc/$up/fd/0; done > state/held
              for i in 1 2 3 4 5 6; do test -e state/saved || sleep 0.5; done
              exec cat",
         )
@@ -2130,16 +2134,38 @@ git rev-parse HEAD > state/writer"#;
                     assert!(since.elapsed() < Duration::from_secs(60), "no merge began");
                     thread::sleep(Duration::from_millis(10));
                 }
-                ouro_arc::update_bundle_runtime_version(&bundle, "2").unwrap();
+                assert!(ouro_daemon::agent_json::enable_sense(&bundle, "mail", None).unwrap());
                 fs::write(bundle.join("state/saved"), "").unwrap();
             });
             assert!(w.sync(), "{:?}", w.line());
             save.join().unwrap();
         });
         assert!(w.sync(), "{:?}", w.line());
-        let meta = w.sh("git -C remote.git show main:bundle-meta.json");
-        let meta: Value = serde_json::from_str(&meta).unwrap();
-        assert_eq!(meta, json!({"note": 2, "runtimeVersion": "2"}));
+        let now = w.sh("git -C remote.git show main:agent.json");
+        let now: Value = serde_json::from_str(&now).unwrap();
+        let both = (&now["theirs"], &now["senses"]["mail"]["enabled"]);
+        assert_eq!(both, (&json!(1), &json!(true)), "{now}");
+        // Git had the lock open itself, so a daemon that dies doesn't let saves in.
+        if cfg!(target_os = "linux") {
+            assert!(
+                w.sh("cat twin.ouro/state/held")
+                    .contains("bundle-sync.lock")
+            );
+        }
+    }
+
+    #[test]
+    fn a_save_that_hangs_leaves_the_files_alone_and_is_named() {
+        let w = World::new();
+        w.diverge();
+        let saving = saves_lock(&w.bundle()).unwrap();
+        saving.lock_shared().unwrap();
+        assert!(!w.sync());
+        assert!(w.line().1.contains("bundle-sync.lock"), "{:?}", w.line());
+        assert_eq!(w.sh("cat twin.ouro/a.md"), "base");
+        drop(saving);
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("cat twin.ouro/a.md"), "remote");
     }
 
     #[test]

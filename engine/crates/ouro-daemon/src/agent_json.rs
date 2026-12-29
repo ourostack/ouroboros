@@ -70,7 +70,7 @@ pub(crate) fn edit_mcp(
         || std::fs::read_to_string(&path).map_err(|e| format!("cannot read agent.json: {e}"));
     let save = |before: &str, after: &str| -> Result<(), String> {
         let write = |e| format!("cannot write agent.json: {e}");
-        let _saving = ouro_arc::saving(root);
+        let _saving = ouro_arc::saving(root).map_err(write)?;
         let mut new = tempfile::NamedTempFile::new_in(root).map_err(write)?;
         new.write_all(after.as_bytes()).map_err(write)?;
         let permissions = std::fs::metadata(&path).map_err(write)?.permissions();
@@ -102,7 +102,7 @@ pub fn enable_sense(
     sense: &str,
     setting: Option<(&str, &str)>,
 ) -> Result<bool, String> {
-    let _saving = ouro_arc::saving(root);
+    let _saving = ouro_arc::saving(root).map_err(|e| e.to_string())?;
     let path = root.join("agent.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn saves_wait_for_bundle_sync_and_keep_what_it_brought() {
         type Save = fn(&Path);
-        let saves: [(&str, &str, &str, Save); 8] = [
+        let saves: [(&str, &str, &str, Save); 6] = [
             (
                 "agent.json",
                 r#"{"note": "ours"}"#,
@@ -290,12 +290,6 @@ mod tests {
                 },
             ),
             (
-                "friends/_rhythms/sam.json",
-                r#"{"note": "ours", "quietHours": 1}"#,
-                r#"{"note": "theirs", "quietHours": 1}"#,
-                |root| assert_eq!(crate::local_time::drop_quiet_hours(root, &mut vec![]), 1),
-            ),
-            (
                 "desk/_friction/fp-1.json",
                 r#"{"fingerprint": "fp-1", "note": "ours"}"#,
                 r#"{"fingerprint": "fp-1", "note": "theirs"}"#,
@@ -310,17 +304,6 @@ mod tests {
                         board: None,
                     };
                     crate::nerves::friction::record(root, report, "chat", 1).unwrap();
-                },
-            ),
-            (
-                "psyche/TACIT.md",
-                "ours\nDrop me.\n",
-                "theirs\nDrop me.\n",
-                |root| {
-                    let file = root.join("psyche/TACIT.md");
-                    crate::heart::notes::drop_line(root, &file, "Drop me.", "it is over", 1)
-                        .unwrap();
-                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs\n");
                 },
             ),
             (
@@ -376,6 +359,40 @@ mod tests {
                 "{file}: {now}"
             );
         }
+    }
+
+    /// The daemon makes these again later, so that a merge holds up neither its start nor its stop.
+    #[test]
+    fn its_own_upkeep_is_put_off_while_bundle_sync_replaces_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = [
+            ("bundle-meta.json", r#"{"runtimeVersion": "1"}"#),
+            ("friends/_rhythms/sam.json", r#"{"quietHours": 1}"#),
+            ("psyche/TACIT.md", "Stay.\nDrop me.\n"),
+        ];
+        for (file, text) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let sync = ouro_arc::saves_lock(root).unwrap();
+        let upkeep = || {
+            let mut errors = vec![];
+            let tacit = root.join("psyche/TACIT.md");
+            (
+                ouro_arc::update_bundle_runtime_version(root, "2").unwrap(),
+                crate::local_time::drop_quiet_hours(root, &mut errors) == 1 && errors.is_empty(),
+                crate::heart::notes::drop_line(root, &tacit, "Drop me.", "it is over", 1).is_ok(),
+            )
+        };
+        sync.lock().unwrap();
+        assert_eq!(upkeep(), (false, false, false));
+        for (file, text) in files {
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+        }
+        sync.unlock().unwrap();
+        assert_eq!(upkeep(), (true, true, true));
     }
 
     #[test]

@@ -194,11 +194,15 @@ mod tests {
         let lock = std::fs::File::create(&path).unwrap();
         lock.lock().unwrap();
         let mut sh = Command::new("sh");
-        sh.args(["-c", "exec 3<&0; sleep 2 >/dev/null 2>&1 &"]);
+        sh.current_dir(&dir).args([
+            "-c",
+            "exec 3<&0; while ! test -e done; do sleep 0.1; done >/dev/null 2>&1 &",
+        ]);
         run_holding(sh, &lock, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
         drop(lock);
         let next = std::fs::File::open(&path).unwrap();
         assert!(next.try_lock_shared().is_err());
+        std::fs::write(dir.path().join("done"), "").unwrap();
         next.lock_shared().unwrap();
     }
 }
