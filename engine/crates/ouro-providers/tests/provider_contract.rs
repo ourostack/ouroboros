@@ -280,3 +280,57 @@ fn accepted_shapes_pass_and_a_dead_credential_fails_the_run() {
     let outcome = live::check(&bad_copilot, Arc::new(FakeTransport::new()), &shapes()[0]);
     assert!(matches!(outcome, Outcome::Unchecked(_)));
 }
+
+#[test]
+fn a_change_of_effort_sends_the_earlier_thinking_back() {
+    let thinks = [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"synthetic"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ]
+    .iter()
+    .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+    .collect::<String>();
+    let target = Target {
+        model: "claude-opus-4-6".into(),
+        ..anthropic()
+    };
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(&thinks));
+    t.push(FakeResponse::sse(SSE_OK));
+    t.push(FakeResponse::sse(SSE_OK));
+    assert_eq!(
+        live::effort_change(&target, t.clone()),
+        Some(("effort_changed_mid_turn_after_thinking", Outcome::Accepted))
+    );
+    let sent: Vec<Value> = t
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let efforts: Vec<&Value> = sent.iter().map(|b| &b["output_config"]["effort"]).collect();
+    assert_eq!(efforts, ["high", "low", "max"]);
+    for body in &sent[1..] {
+        assert_eq!(body["messages"][1]["content"][0]["signature"], "c2ln");
+    }
+
+    let refuses = Arc::new(FakeTransport::new());
+    refuses.push(FakeResponse::sse(&thinks));
+    refuses.push(FakeResponse::json(400, &json!({"error":{"message":"no"}})));
+    refuses.push(FakeResponse::sse(SSE_OK));
+    let (_, outcome) = live::effort_change(&target, refuses).unwrap();
+    assert!(matches!(
+        outcome,
+        Outcome::Refused {
+            status: 400,
+            repaired: true,
+            ..
+        }
+    ));
+}

@@ -2185,3 +2185,63 @@ fn a_message_has_the_same_key_however_its_line_is_worded() {
     // The word means nothing special to any other tool.
     assert_ne!(key("write_note", "one"), key("write_note", "two"));
 }
+
+#[test]
+fn a_chosen_effort_lasts_through_a_cut_off_and_a_pickup() {
+    let set = |id: &str, input: Value| {
+        [
+            Message::assistant(vec![ContentBlock::tool_use(id, SET_EFFORT, input)]),
+            Message::user(vec![ContentBlock::tool_result(id, "ok", false)]),
+        ]
+    };
+    let looked = [
+        Message::assistant(vec![ContentBlock::tool_use("look", "look", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result("look", "seen", false)]),
+    ];
+    let (medium, high) = (Some(Effort::Medium), Some(Effort::High));
+    let mut history = vec![Message::user_text("Nora's puzzle")];
+    history.extend(set("a", json!({"effort": "medium", "for": "turn"})));
+    history.extend(set("b", json!({"effort": "high"})));
+    assert_eq!(chosen_effort(&history, 0), high);
+
+    // The step it was raised for is still under way, wherever the turn is read from.
+    for prompt in [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON] {
+        let mut cut = history.clone();
+        cut.push(Message::user_text(format!("{prompt} And more.")));
+        assert_eq!(chosen_effort(&cut, 0), high, "{prompt}");
+        assert_eq!(chosen_effort(&cut, cut.len() - 1), high, "{prompt}");
+        cut.extend(looked.clone());
+        assert_eq!(chosen_effort(&cut, 0), medium, "{prompt}");
+        // That step is done, so a later pickup doesn't bring its effort back.
+        cut.push(Message::user_text(GO_ON));
+        assert_eq!(chosen_effort(&cut, cut.len() - 1), medium, "{prompt}");
+    }
+    let mut cut_call = history.clone();
+    cut_call.push(looked[0].clone());
+    cut_call.push(Message::user(vec![
+        ContentBlock::tool_result("look", "cut", true),
+        ContentBlock::text(CUT_CALL_PROMPT),
+    ]));
+    assert_eq!(chosen_effort(&cut_call, 0), high);
+
+    // A turn picked up after another one ran goes on with its own choice, not that one's.
+    let opens = |text: &str, id: &str| Message::user_text(text).with_id(id);
+    let mut between = history.clone();
+    between[0] = opens("Nora's puzzle", "turn:nora");
+    between.push(opens("Kit's question", "turn:kit"));
+    between.extend(set("c", json!({"effort": "low", "for": "turn"})));
+    between.push(Message::assistant_text("done"));
+    between.push(opens(GO_ON, "turn:nora"));
+    assert_eq!(chosen_effort(&between, between.len() - 1), high);
+    between.extend(looked.clone());
+    assert_eq!(chosen_effort(&between, between.len() - 3), medium);
+    between.push(opens(GO_ON, "turn:frank"));
+    assert_eq!(chosen_effort(&between, between.len() - 1), None);
+
+    // Handing an answer back is a new step of the same turn.
+    history.push(Message::assistant_text("four"));
+    history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
+    assert_eq!(chosen_effort(&history, history.len() - 1), medium);
+    history.push(Message::user_text("Kit's next question"));
+    assert_eq!(chosen_effort(&history, history.len() - 1), None);
+}

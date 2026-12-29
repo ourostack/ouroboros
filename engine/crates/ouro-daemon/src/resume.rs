@@ -10,7 +10,7 @@ use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_core::turn::GO_ON;
+use ouro_core::turn::{GO_ON, TURN_MARK as MARK};
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
 
@@ -20,7 +20,6 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it may or may not have finished. If it changes anything, check whether it did before you call \
      it again.";
 
-const MARK: &str = "turn:";
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
 
