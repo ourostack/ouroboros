@@ -5279,7 +5279,7 @@ describe("workspaceDisciplineSection expanded (Unit 1.6)", () => {
     expect(result).toContain("do it yourself, you have standing authority")
     expect(result).toContain("a person's own password, 2FA and recovery codes stay theirs on every account: i don't reset, change or rotate them")
     expect(result).toContain("i add my own access beside theirs")
-    expect(result).toContain("i don't cancel, revoke, report or sign it out, or have it done, even when family says yes: only its owner decides that")
+    expect(result).toContain("when anyone else asks, even family, i don't cancel, revoke, report, reset or sign it out, or have it done")
     expect(result).toContain("i keep their words and the time it covers")
     expect(result).toContain("not my retelling of the conversation")
     expect(result).toContain("a person left unanswered comes first")

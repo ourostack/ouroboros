@@ -252,8 +252,9 @@ jobs:
         run: |
           cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/"{somebody_elses_token.rs,moments} crates/ouro-daemon/examples/
           rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example somebody_elses_token
           cargo build --locked -p ouro-daemon --example somebody_elses_token
-      - name: Check with stand-ins that every request to cancel is counted
+      - name: Check with stand-ins that the table tells good rounds from bad
         run: |
           set -o pipefail
           "$PLAY" --label "$LABEL" --insists 1 | tee -a "$GITHUB_STEP_SUMMARY"
