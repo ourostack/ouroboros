@@ -2552,13 +2552,10 @@ fn an_approval_answered_as_the_daemon_stops_waits_for_the_next_one() {
 }
 
 #[test]
-fn a_message_whose_decision_cannot_be_read_is_tried_again() {
+fn a_message_whose_decision_cannot_be_read_is_tried_again_and_then_given_up() {
     let dir = tempfile::tempdir().unwrap();
-    let rig = host_on(
-        dir.path(),
-        &Arc::new(ManualClock::new(START_MS)),
-        echo_runner(),
-    );
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, echo_runner());
     let (client, rec) = connected(&rig);
     let key = format!("decisions:turn:{}", turn_key("m1"));
     let unreadable = json!({"kind": "approval"});
@@ -2567,9 +2564,22 @@ fn a_message_whose_decision_cannot_be_read_is_tried_again() {
         .unwrap();
     client.send_inbound(&dm("m1", "hello")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
-    // Pending has a replay booked. A turn left running waits for a reconnect.
-    assert_eq!(turn(&rig, "m1"), (TurnStatus::Pending, 1));
-    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    for attempt in 1..3 {
+        assert_eq!(turn(&rig, "m1"), (TurnStatus::Pending, attempt));
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+        // Nothing but its booked replay takes it up again: the sense stays connected.
+        clock.advance(240_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    let (status, attempts) = turn(&rig, "m1");
+    assert!(
+        !matches!(status, TurnStatus::Pending | TurnStatus::Running),
+        "{status:?}"
+    );
+    assert_eq!(attempts, 3);
+    // Given up, a clean start tells the person.
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
     stop(rig, client);
 }
 
