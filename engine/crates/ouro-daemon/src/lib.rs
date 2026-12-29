@@ -246,8 +246,13 @@ fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolEx
     if !hands_off(req) {
         return tools;
     }
+    held_in_chat(tools, None)
+}
+
+/// Those of `tools` a chat's turn holds, and `approved`, the one it waited for a yes to call.
+fn held_in_chat(tools: Arc<dyn ToolExecutor>, approved: Option<&str>) -> Arc<dyn ToolExecutor> {
     let mut kept = tools.descriptors();
-    kept.retain(|d| d.effect == Effect::Read || d.in_chat);
+    kept.retain(|d| d.effect == Effect::Read || d.in_chat || Some(d.name.as_str()) == approved);
     let kept = kept.into_iter().map(|d| d.name).collect();
     Arc::new(NarrowedTools::new(tools, kept))
 }
@@ -7768,19 +7773,24 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
+        // The yes can come from anywhere, so the session says which chat goes on.
+        let sense = req.session.split(':').next().unwrap_or_default();
+        let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let mut tools = self.tools_with_subagents(
+            habit_origin,
+            shared,
+            &hooks,
+            self.subagent_turn_config(req, &model_name, &evidence),
+            child_model.filter(|_| !in_chat),
+        );
+        if in_chat {
+            let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
+            tools = held_in_chat(tools, approved);
+        }
         let active_tools = self.with_experiments(
             shared,
             &req.session,
-            Arc::new(CompositeTools::new(vec![
-                rest.clone(),
-                rest.watch(self.tools_with_subagents(
-                    habit_origin,
-                    shared,
-                    &hooks,
-                    self.subagent_turn_config(req, &model_name, &evidence),
-                    child_model,
-                )),
-            ])),
+            Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
