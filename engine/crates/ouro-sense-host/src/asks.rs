@@ -4,7 +4,7 @@
 //! The question and its answer are write-once facts beside the host's other decisions
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
-use super::{Host, InboundApprovalBinding, reply_target};
+use super::{Host, InboundApprovalBinding, reply_target, unified_threads};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
 use ouro_core::exec::Trust;
@@ -226,9 +226,12 @@ impl Host {
                 return None;
             }
         };
-        let target = reply_target(p);
+        // iMessage names only the message that opened the thread, so a yes there may answer
+        // anything said in it since.
+        let exact = !unified_threads(&p.transport);
+        let target = reply_target(p).filter(|_| exact);
+        let replies = target.is_some();
         let replied = target.and_then(|id| open.iter().find(|(_, sent)| *sent == id));
-        let replies = reply_target(p).is_some();
         let chosen = match (words.number, words.says) {
             (Some(n), _) => open.iter().find(|(ask, _)| ask.number == n),
             (None, Some(_)) if replied.is_some() => replied,
@@ -269,10 +272,14 @@ impl Host {
             answers: None,
             note: format!(
                 "[This approved and denied nothing. Waiting for an answer here: {}. An answer \
-                 needs the number, such as \"approve {}\", or a reply to that very message. If \
-                 they meant one of these, ask which.]",
+                 needs the number, such as \"approve {}\"{}. If they meant one of these, ask \
+                 which.]",
                 waiting.join("; "),
                 open[0].0.number,
+                match exact {
+                    true => ", or a reply to that very message",
+                    false => "",
+                },
             ),
         })
     }

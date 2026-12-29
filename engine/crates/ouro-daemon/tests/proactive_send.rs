@@ -60,6 +60,7 @@ fn bundle(dir: &Path) -> PathBuf {
             "senses": {
                 "cli": {"enabled": true},
                 "imessage": {"enabled": true},
+                "telegram": {"enabled": true},
                 "a2a": {"enabled": true},
             },
         })
@@ -73,7 +74,10 @@ fn bundle(dir: &Path) -> PathBuf {
             "id": "friend-ari",
             "name": "Ari",
             "trustLevel": "family",
-            "externalIds": [{"provider": "imessage", "externalId": FAMILY_PHONE}],
+            "externalIds": [
+                {"provider": "imessage", "externalId": FAMILY_PHONE},
+                {"provider": "telegram", "externalId": "7"},
+            ],
         })
         .to_string(),
     );
@@ -2167,8 +2171,9 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
     assert_eq!(names, ["Biscuit", "Biscuit"]);
 }
 
-/// Runs a job that books a table, and answers with what came of the call.
-struct Booker;
+/// Runs a job that books a table, and answers with what came of the call, but first fails that
+/// answer as often as it is told to.
+struct Booker(Arc<AtomicUsize>);
 
 impl ModelExecutor for Booker {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
@@ -2182,7 +2187,16 @@ impl ModelExecutor for Booker {
                 .last()
                 .unwrap()
                 .text()
-                .contains("this didn't run");
+                .contains("didn't run");
+        let left = |n: usize| n.checked_sub(1);
+        if came_of_it
+            && self
+                .0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+                .is_ok()
+        {
+            return Err(ModelError::Invalid("no answer today".into()));
+        }
         let events = match came_of_it {
             true => [
                 ModelEvent::Block(Block::text("Done with the table.")),
@@ -2206,6 +2220,21 @@ fn waiting_jobs(
     ouro_daemon::BackgroundScheduler,
 ) {
     let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", ids, &world, &clock, Arc::default());
+    let asked = world.outbox.wait_for(ids.len());
+    assert!(asked.iter().all(|(to, _)| to == "ari"), "{asked:?}");
+    (world, clock, scheduler)
+}
+
+/// Jobs `ids`, made in the session `made_by`, after the look that runs each up to its question
+/// and asks it. Going on with one fails `fails` times.
+fn jobs_made_in(
+    made_by: &str,
+    ids: &[&str],
+    world: &World,
+    clock: &Arc<ouro_core::ManualClock>,
+    fails: Arc<AtomicUsize>,
+) -> ouro_daemon::BackgroundScheduler {
     let store = world.daemon.arc_store().unwrap();
     let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
     for id in ids {
@@ -2213,20 +2242,18 @@ fn waiting_jobs(
             "id": id, "title": format!("Book {id}"), "prompt": "Book the table.",
             "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
             "enabled": true, "one_shot": true, "status": "active", "trust": "family",
-            "created_by_session": "imessage:ari", "created_at_ms": due,
+            "created_by_session": made_by, "created_at_ms": due,
         }))
         .unwrap();
         store.create_scheduled_task(&task).unwrap();
     }
     let scheduler = ouro_daemon::BackgroundScheduler::new(
         Arc::clone(&world.daemon),
-        Arc::new(Booker),
+        Arc::new(Booker(fails)),
         ouro_daemon::SchedulerConfig::default(),
     );
     scheduler.tick();
-    let asked = world.outbox.wait_for(ids.len());
-    assert!(asked.iter().all(|(to, _)| to == "ari"), "{asked:?}");
-    (world, clock, scheduler)
+    scheduler
 }
 
 impl World {
@@ -2320,7 +2347,7 @@ fn a_bare_yes_in_the_talk_approves_nothing() {
     scheduler.tick();
     assert_eq!(world.waiting(), 1);
 
-    // The same word sent as a reply to the question answers it.
+    // Nor a yes in the question's iMessage thread, which may answer anything said there since.
     let reply = InboundParams {
         idempotency_key: world.next_key("inbound"),
         transport: "imessage".into(),
@@ -2335,7 +2362,119 @@ fn a_bare_yes_in_the_talk_approves_nothing() {
     world.plugin.as_ref().unwrap().send_inbound(&reply).unwrap();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
     scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+}
+
+#[test]
+fn a_yes_that_replies_to_the_very_question_approves_it() {
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "telegram").unwrap();
+    let plugin = connect(&host, "telegram", &token, Arc::clone(&world.outbox));
+    let scheduler = jobs_made_in("telegram:77", &["dinner"], &world, &clock, Arc::default());
+    assert_eq!(world.outbox.wait_for(1)[0].0, "77");
+    let yes_to = |message: &str| {
+        let reply = InboundParams {
+            idempotency_key: world.next_key("inbound"),
+            transport: "telegram".into(),
+            conversation_id: "77".into(),
+            thread_id: None,
+            sender_external_id: "7".into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text { text: "yes".into() }],
+            attachments: vec![],
+            transport_meta: json!({"reply_to": {"message_id": message}}),
+        };
+        plugin.send_inbound(&reply).unwrap();
+        assert!(host.wait_idle(WAIT));
+        scheduler.tick();
+        world.waiting()
+    };
+    assert_eq!(yes_to("another"), 1);
+    assert_eq!(yes_to("imsg-1"), 0);
+}
+
+#[test]
+fn a_job_made_in_a_thread_of_its_own_is_left_to_approvals() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("telegram:77#5", &["dinner"], &world, &clock, Arc::default());
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+    assert!(!world.job_said("dinner").contains("in time"));
+}
+
+#[test]
+fn a_job_whose_model_fails_after_the_yes_still_goes_on() {
+    let (world, clock) = World::at_send_time();
+    let fails = Arc::new(AtomicUsize::new(5));
+    let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, fails.clone());
+    world.ari_says("approve 101");
+    for _ in 0..6 {
+        assert!(!world.job_said("dinner").contains("Done with the table."));
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    assert_eq!(fails.load(Ordering::SeqCst), 0);
+    let job = world.job_said("dinner");
+    assert!(job.contains("Done with the table."), "{job}");
+    assert_eq!(
+        world.outbox.sent().len(),
+        2,
+        "the question and the chat's reply"
+    );
+}
+
+#[test]
+fn a_job_that_never_goes_on_says_so_in_its_chat_once() {
+    let (world, clock) = World::at_send_time();
+    let fails = Arc::new(AtomicUsize::new(usize::MAX));
+    let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, fails);
+    world.ari_says("approve 101");
+    for _ in 0..14 {
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    let stopped = |(_, text): &(String, String)| text.contains("stopped before it was done");
+    assert_eq!(world.outbox.sent().iter().filter(|s| stopped(s)).count(), 1);
+}
+
+#[test]
+fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    world.ari_says("approve 101");
+    let store = world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    // As the daemon that claimed it left it.
+    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    let left = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
+        .unwrap()
+        .execute(
+            "UPDATE approvals SET body = json_set(body, '$.stage', json(?1))",
+            [r#"{"stage":"executing","approved":true}"#],
+        );
+    assert_eq!(left.unwrap(), 1);
+    scheduler.tick();
     assert_eq!(world.waiting(), 0);
+    assert!(world.job_said("dinner").contains("Done with the table."));
+}
+
+#[test]
+fn a_job_nobody_could_be_asked_about_is_told_so() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    // As if the daemon had stopped before it asked.
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM side_effect_payloads WHERE idempotency_key LIKE '%ask:%'; \
+             DELETE FROM side_effect_journal WHERE idempotency_key LIKE '%ask:%';",
+        )
+        .unwrap();
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Done with the table."), "{job}");
 }
 
 #[test]
