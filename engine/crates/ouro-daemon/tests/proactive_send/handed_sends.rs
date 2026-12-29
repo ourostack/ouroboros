@@ -651,6 +651,59 @@ fn check_refused_send(world: &World) {
 }
 
 #[test]
+fn a_refused_replay_of_an_owed_message_keeps_the_send_its_first_turn_took() {
+    // Every attempt and its clean start break, so the person is still owed an answer.
+    let world = after_live_send(ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta("PRIVATE repeating".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ])
+    })));
+    let store = world.daemon.arc_store().unwrap();
+    let owed = store.owed_inbound(0).unwrap().remove(0).messages.remove(0);
+    let now = world.daemon.clock().now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
+    assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
+    a_note(&world.daemon);
+
+    // The next build answers for it under a key of its own, and that is refused.
+    let replay = format!("{}next:{}", ouro_arc::OWED_REPLAY_PREFIX, owed.inbound_key);
+    let event = ouro_arc::InboundEvent {
+        transport: "imessage",
+        idempotency_key: &replay,
+        payload: &owed.payload,
+    };
+    store.record_inbound(&event, now).unwrap();
+    store.begin_turn(&replay, 3, now).unwrap();
+    let notes = CancelToken::new().steer_notes();
+    let refused = store.refuse_turn(&replay, "safety", None, &[], &notes, now);
+    refused.unwrap();
+    DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+        .refusal_settled(CHAT);
+    assert_eq!(waiting(&world), 0);
+    check_refused_send(&world);
+}
+
+#[test]
+fn an_owed_message_answered_later_leaves_no_send_waiting() {
+    let world = after_live_send(ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta("repeating".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ])
+    })));
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, _| Ok(reply(0)))));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "Are you there?"));
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    a_note(&world.daemon);
+    assert_eq!(waiting(&world), 0);
+    let now = world.daemon.clock().now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
+    assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
+}
+
+#[test]
 fn interrupted_approval_recovery_keeps_the_delivered_send() {
     let (world, clock) = World::at_send_time();
     let host = world.daemon.sense_host().unwrap();
