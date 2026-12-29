@@ -361,7 +361,7 @@ impl Host {
             return None;
         }
         let words = words_of(text)?;
-        self.read_words(sense, p, cards, text, &words)
+        self.read_words(sense, p, cards, &words)
             .unwrap_or_else(|e| {
                 self.alert("asks_unread", &p.idempotency_key, &e);
                 // It may be for a question, so it can't be left to answer a card either. A low
@@ -389,7 +389,6 @@ impl Host {
         sense: &str,
         p: &InboundParams,
         cards: &IngressApprovalContext,
-        text: &str,
         words: &Words,
     ) -> Result<Option<AskReading>, String> {
         let open = self.open_asks(sense, p)?;
