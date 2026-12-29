@@ -423,7 +423,7 @@ fn stalled_lookup_stops_and_reaps_the_helper() {
         .trim()
         .parse()
         .unwrap();
-    assert!(ouro_sandbox::inspect_process(pid).is_none());
+    assert!(ouro_sandbox::inspect_process(pid).unwrap().is_none());
 }
 
 #[cfg(all(test, target_os = "linux"))]
