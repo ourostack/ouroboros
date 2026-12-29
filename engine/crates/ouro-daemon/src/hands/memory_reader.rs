@@ -134,12 +134,13 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
             .all(only)
             .then(|| digits.map(|n| n.parse().unwrap_or(0)).collect())
     };
-    // A last list that can't be read replaced the ones before it, so those aren't the answer.
+    // A last list that can't be read, or "PICKS none", replaced the ones before it, so those aren't
+    // the answer. "Those PICKS cover both days" replaces nothing.
     let marked = answer.rmatch_indices(MARK).find_map(|(at, _)| {
         let after = answer[at + MARK.len()..].trim_start_matches([' ', ':', '*', '`', '\n']);
-        after
-            .starts_with(|c: char| c == '[' || c.is_ascii_digit())
-            .then_some(after)
+        let before = answer[..at].trim_end_matches([' ', '*', '`']);
+        let own_line = before.is_empty() || before.ends_with('\n');
+        (own_line || after.starts_with(|c: char| c == '[' || c.is_ascii_digit())).then_some(after)
     });
     let in_marked = |after: &str| numbers(after.strip_prefix('[')?.split_once(']')?.0);
     let unmarked = || {
@@ -601,6 +602,7 @@ mod tests {
             "PICKS [3, 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS 3, 1",
+            "PICKS [5, 2]\n\nOn reflection, none matters.\nPICKS none",
             "",
         ] {
             assert_eq!(named(answer, 50), None, "{answer}");
