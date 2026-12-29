@@ -1,0 +1,40 @@
+name: probe-rollback
+on:
+  push:
+    branches: ["probe/busy-peer-7"]
+permissions:
+  contents: read
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo build --locked -p ouro-cli -p sense-a2a
+        working-directory: engine
+      - name: Fetch the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p old dl
+          gh release download v2-2.0.30 -p '*x86_64-unknown-linux-gnu.tar.gz' -D dl
+          tar -xzf dl/*.tar.gz -C old
+          find old -maxdepth 3 | head -40
+      - name: Run every case at once
+        run: |
+          old=$(dirname "$(find "$PWD/old" -type f -name ouro-v2 | head -1)")
+          ls "$old"
+          "$old/ouro-v2" --version; engine/target/debug/ouro-v2 --version
+          export BACKPRESSURE=$(grep -oP 'BACKPRESSURE: i64 = \K-?\d+' engine/crates/ouro-sense-sdk/src/protocol.rs)
+          echo "code $BACKPRESSURE"
+          pids=""
+          for c in arrives rollback rollback-return gives-up upgrade; do
+            python3 probe/rollback.py engine/target/debug "$old" "$RUNNER_TEMP/$c" "$c" > "$c.log" 2>&1 & pids="$pids $c:$!"
+          done
+          bad=0
+          for p in $pids; do wait "${p#*:}" || bad=1; done
+          for p in $pids; do echo "::group::${p%%:*}"; cat "${p%%:*}.log"; echo "::endgroup::"; done
+          grep -H PASS ./*.log || true
+          { echo "bad=$bad"; grep -H PASS ./*.log; grep -H 'AssertionError' ./*.log; } >> "$GITHUB_STEP_SUMMARY" || true
+          echo "VERDICT bad=$bad"
