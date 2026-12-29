@@ -341,6 +341,14 @@ describe("frontend approval runtime", () => {
     await expect(cancelling).resolves.toMatchObject({ response: "cancelled" })
     expect(runtime.resolvePermission(cancelled.suspension.approvalId, "allow-once")).toBe(false)
 
+    const abandoned = await create("abandoned")
+    runtime.cancelTurn("abandoned", "abandoned")
+    await expect(runtime.resumeApproval({
+      ...abandoned,
+      signal: AbortSignal.abort("frontend_abandoned"),
+      frontendEventSink: { onEvent: vi.fn() },
+    })).resolves.toMatchObject({ response: "abandoned" })
+
     const aborted = await create("aborted")
     const controller = new AbortController()
     controller.abort()
@@ -356,7 +364,7 @@ describe("frontend approval runtime", () => {
       signal: new AbortController().signal,
       frontendEventSink: { onEvent: vi.fn() },
     })).resolves.toMatchObject({ response: "expired" })
-    expect(settledOptions).toEqual(["cancelled", "cancelled", "expired"])
+    expect(settledOptions).toEqual(["cancelled", "abandoned", "cancelled", "expired"])
     runtime.close()
   })
 
