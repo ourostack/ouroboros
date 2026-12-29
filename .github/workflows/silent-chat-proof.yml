@@ -2,7 +2,7 @@ name: silent-chat-proof
 
 on:
   push:
-    branches: [lane/silent-chat-4823-current]
+    branches: [lane/silent-chat-4823]
     paths:
       - "engine/**"
       - ".github/workflows/silent-chat-proof.yml"
@@ -87,6 +87,7 @@ jobs:
                   "silent_chat::a_cancelled_loser_cannot_keep_the_winning_turn_alive",
                   "silent_chat::jobs_keep_the_slow_initial_request_without_a_concurrent_attempt",
                   "silent_chat::a_silent_request_after_a_transient_refusal_is_also_asked_again",
+                  "silent_chat::a_failure_before_any_output_is_what_the_request_returns",
                   "silent_chat::an_empty_terminal_response_cannot_displace_the_other_answer",
                   "silent_chat::a_cancelled_losers_known_partial_usage_is_counted_as_incomplete",
                   "silent_chat::dropping_a_selected_stream_keeps_its_delayed_usage",
@@ -100,6 +101,9 @@ jobs:
               ])
               run(f"{label}-liveness", ["-p", "ouro-core", "--lib", "a_cancelled_model_cannot_restart_the_surviving_turns_stillness_clock"], [
                   "exec::cancelled_model_tests::a_cancelled_model_cannot_restart_the_surviving_turns_stillness_clock",
+              ])
+              run(f"{label}-sign-in", ["-p", "ouro-daemon", "--test", "ouro-daemon", "a_chats_turn_waits_out_a_refused_sign_in_too"], [
+                  "waits_for_a_credential::a_chats_turn_waits_out_a_refused_sign_in_too",
               ])
               run(f"{label}-ledger", ["-p", "ouro-daemon", "--test", "ouro-daemon", "discarded_model_usage_is_durable_even_after_the_winning_turn_ends"], [
                   "surface_usage::discarded_model_usage_is_durable_even_after_the_winning_turn_ends",

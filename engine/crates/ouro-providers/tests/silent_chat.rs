@@ -55,6 +55,48 @@ impl TelemetrySink for Sink {
     }
 }
 
+/// A request asked on its own thread, because `complete` waits for the first output.
+/// Dropped before that, it is given up on.
+struct Asked {
+    asking: Option<std::thread::JoinHandle<Result<ModelStream, ModelError>>>,
+    stream: Option<ModelStream>,
+    cancel: CancelToken,
+}
+
+fn ask(executor: &RetryingExecutor, request: ModelRequest, cancel: &CancelToken) -> ModelStream {
+    let executor = executor.clone();
+    let token = cancel.clone();
+    Box::new(Asked {
+        asking: Some(std::thread::spawn(move || {
+            executor.complete(&request, &token)
+        })),
+        stream: None,
+        cancel: cancel.clone(),
+    })
+}
+
+impl Iterator for Asked {
+    type Item = Result<ModelEvent, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(asking) = self.asking.take() {
+            match asking.join().unwrap() {
+                Ok(stream) => self.stream = Some(stream),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        self.stream.as_mut()?.next()
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if self.asking.is_some() {
+            self.cancel.cancel();
+        }
+    }
+}
+
 struct Controlled {
     refuse: AtomicBool,
     incoming: Mutex<Vec<mpsc::Receiver<EventMessage>>>,
@@ -138,7 +180,7 @@ impl Rig {
         let mut request =
             ModelRequest::new("outward", "synthetic", vec![Message::user_text("hello")]);
         request.silent_chat = chat.then(|| "synthetic-chat".into());
-        self.executor.complete(&request, &self.cancel).unwrap()
+        ask(&self.executor, request, &self.cancel)
     }
 
     fn start(&self) -> (ModelRequest, CancelToken) {
@@ -225,7 +267,7 @@ fn streamed_tool_arguments_disarm_the_second_attempt_before_a_model_event() {
     );
     let mut request = ModelRequest::new("outward", "synthetic", vec![]);
     request.silent_chat = Some("synthetic-chat".into());
-    let stream = model.complete(&request, &CancelToken::new()).unwrap();
+    let stream = ask(&model, request, &CancelToken::new());
     requests.recv_timeout(WATCHDOG).unwrap();
     reads.recv_timeout(WATCHDOG).unwrap();
     let event = |value: serde_json::Value| format!("data: {value}\n\n");
@@ -395,6 +437,34 @@ fn a_silent_request_after_a_transient_refusal_is_also_asked_again() {
         7
     );
     assert!(rig.started.try_recv().is_err());
+}
+
+/// Whatever waits for a new sign-in or trims a too long request acts on what `complete` returns.
+#[test]
+fn a_failure_before_any_output_is_what_the_request_returns() {
+    for asked_twice in [false, true] {
+        let rig = Rig::new(None);
+        let executor = rig.executor.clone();
+        let cancel = rig.cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut request = ModelRequest::new("outward", "synthetic", vec![]);
+            request.silent_chat = Some("synthetic-chat".into());
+            executor.complete(&request, &cancel).map(drop)
+        });
+        rig.start();
+        if asked_twice {
+            rig.clock.set(30_000);
+            rig.start();
+        }
+        let refused = ModelError::SignInRefused {
+            provider: Some("synthetic".into()),
+            why: "HTTP 401".into(),
+        };
+        for events in rig.events.iter().take(1 + usize::from(asked_twice)) {
+            events.send(Some(Err(refused.clone()))).unwrap();
+        }
+        assert_eq!(worker.join().unwrap(), Err(refused));
+    }
 }
 
 #[test]

@@ -116,7 +116,8 @@ impl ToolExecutor for Record {
                 "Record the requested note",
                 json!({"type":"object"}),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
         ]
     }
 

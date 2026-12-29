@@ -290,7 +290,7 @@ impl RetryingStream {
                 return Err(ModelError::Cancelled);
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
-            let opened = if request.silent_chat.is_some() {
+            let opening = if request.silent_chat.is_some() {
                 crate::silent_chat::start(
                     Arc::clone(&self.executor.inner),
                     request,
@@ -299,12 +299,9 @@ impl RetryingStream {
                     Arc::clone(&self.executor.sink),
                 )
             } else {
-                self.executor
-                    .inner
-                    .complete(request, &self.cancel)
-                    .and_then(prime_stream)
+                self.executor.inner.complete(request, &self.cancel)
             };
-            match opened {
+            match opening.and_then(prime_stream) {
                 Ok(stream) => {
                     self.current = Some(stream);
                     return Ok(());

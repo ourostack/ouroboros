@@ -1,6 +1,7 @@
 use crate::common::*;
 use ouro_core::exec::{
-    CancelToken, Effort, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage,
+    CancelToken, Effort, ModelError, ModelEvent, ModelExecutor, StopReason, SystemBlock,
+    ThinkingConfig, Usage,
 };
 use ouro_core::message::{ContentBlock, Message, ToolDescriptor};
 use ouro_providers::{
