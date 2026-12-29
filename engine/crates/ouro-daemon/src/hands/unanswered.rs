@@ -7,9 +7,11 @@
 //! process: a call whose lock nobody holds is one nobody is waiting on any more. One that is
 //! answered after another conversation was shown it stays until that conversation knows, and any
 //! answered one stays until its turn completes: a turn that fails or is cut off by a restart is
-//! followed by one that may not have the answer.
+//! followed by one that may not have the answer. What a job that a chat handed off ordered stays
+//! until that chat has heard how a job that knew of it ended.
 
 use ouro_core::exec::{Answering, Ending, within};
+use ouro_core::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -178,6 +180,13 @@ struct Shown {
     message: Option<String>,
 }
 
+/// A handed-off job, and when a turn of it that knew what became of a call had ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Learned {
+    job: String,
+    at_ms: u64,
+}
+
 /// Who a call is shown to.
 #[derive(Clone, Copy)]
 pub(super) struct Reader<'a> {
@@ -207,6 +216,9 @@ pub(super) struct Unanswered {
     /// The conversation it was placed for.
     #[serde(default)]
     placed: String,
+    /// The session that sent it first.
+    #[serde(default)]
+    sent_in: String,
     /// Who asked for it, and in which messages.
     #[serde(default)]
     asker: Option<String>,
@@ -232,6 +244,9 @@ pub(super) struct Unanswered {
     /// The conversations whose saved history says it was answered: their later turns read that.
     #[serde(default)]
     known: Vec<String>,
+    /// The jobs that ended a turn knowing it was answered, for the chat that handed them off.
+    #[serde(default)]
+    learned: Vec<Learned>,
     /// The turn that got its answer, until that turn completes.
     #[serde(default)]
     heard: Option<Shown>,
@@ -310,9 +325,26 @@ impl Unanswered {
     /// that placed it or was shown it may have been at work since before that.
     fn is_known_to(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
         let chat = top(session);
-        message.is_some_and(|m| !m.is_afresh() && m.chat().is_none())
+        message.is_some_and(|m| m.goes_on())
             && self.known.iter().any(|known| known == chat)
             && (session == chat || !self.saw.iter().any(|s| s == session))
+    }
+
+    /// Another session of the conversation that a turn in `session` on `message` is part of sent it,
+    /// as when a chat hands the same thing to a second job in other words.
+    pub fn sent_beside(&self, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        self.placed_for(session, message) && top(&self.sent_in) != top(session)
+    }
+
+    /// A turn of `job` in `session` completed knowing that it was answered. The job goes on from
+    /// that, and the chat it is for hears of it when the job is over.
+    fn learned_by(&mut self, job: &str, session: &str) {
+        add(&mut self.known, top(session));
+        self.learned.retain(|l| l.job != job);
+        self.learned.push(Learned {
+            job: job.into(),
+            at_ms: SystemClock.now_ms(),
+        });
     }
 
     /// Whoever the sub-agent that got its answer works for has its report.
@@ -371,6 +403,7 @@ impl Unanswered {
     /// Everyone it was shown to is shown it again.
     fn forget_shown(&mut self) -> Had {
         self.known.clear();
+        self.learned.clear();
         Had {
             shown: std::mem::take(&mut self.shown),
             noticed: std::mem::take(&mut self.noticed),
@@ -529,6 +562,7 @@ struct Heard {
     session: String,
     turn: Weak<Answering>,
     reader: String,
+    job: Option<String>,
     ending: Ending,
 }
 
@@ -598,16 +632,20 @@ impl Book {
             let done = done(heard);
             if done && (heard.ending.completed() || heard.ending.paused()) {
                 let (reader, ending) = (heard.reader.clone(), heard.ending.clone());
-                over.push((heard.path.clone(), heard.session.clone(), reader, ending));
+                let who = (heard.session.clone(), heard.job.clone());
+                over.push((heard.path.clone(), who, reader, ending));
             }
             !done
         });
-        for (path, session, reader, ending) in over {
+        for (path, (session, job), reader, ending) in over {
             let Some(mut call) = read(&path).filter(Unanswered::answered) else {
                 continue;
             };
             match (ending.told("", &session), ending.completed()) {
                 (true, true) => {
+                    if let Some(job) = &job {
+                        call.learned_by(job, &session);
+                    }
                     call.reported();
                     call.unhear();
                 }
@@ -644,7 +682,7 @@ impl Book {
         let reader = turn.reader();
         // Later turns in the chat read what this one saved. Side turns and those that start afresh
         // don't, and only the chat's own turns read each other.
-        let read = !turn.is_afresh() && turn.chat().is_none();
+        let read = turn.goes_on();
         for mut call in self.every() {
             let mine: Vec<_> = shown.iter().filter(|t| t.path == call.path).collect();
             for told in &mine {
@@ -694,6 +732,13 @@ impl Book {
                     .filter_map(|by| by.message.as_ref())
                     .any(|key| turn.is_on(key));
                 let kept = call.kept.as_deref() == Some(reader);
+                if let Some(job) = turn.job().filter(|_| ending.completed()) {
+                    let own = call.heard.as_ref().filter(|_| kept).map(|by| &by.session);
+                    if let Some(session) = own.or(news.first()).cloned() {
+                        call.learned_by(job, &session);
+                        changed = true;
+                    }
+                }
                 // Any other turn that saw it may have been about something else and told nobody.
                 if ending.completed() && (kept || (seen && (own || (call.passed && here)))) {
                     if kept {
@@ -715,6 +760,29 @@ impl Book {
                     let _ = write(&call);
                 }
             }
+        }
+    }
+
+    /// Lets go of the answered calls that the conversation `chat` knows of by now: it `has_heard`
+    /// how a job that knew of the call since then ended.
+    pub fn chat_has_heard(&self, chat: &str, has_heard: impl Fn(&str, u64) -> bool) {
+        if !self.dir.is_dir() {
+            return;
+        }
+        let _turn = self.turn();
+        self.forget_heard();
+        for mut call in self.every().filter(Unanswered::answered) {
+            let its = call.heard_in() == Some(chat);
+            if !(its || call.saw.iter().any(|s| s == chat))
+                || !call.learned.iter().any(|l| has_heard(&l.job, l.at_ms))
+            {
+                continue;
+            }
+            call.saw.retain(|s| s != chat);
+            if its {
+                call.unhear();
+            }
+            self.keep_answered(&call);
         }
     }
 
@@ -818,7 +886,10 @@ impl Book {
             })
             .filter(|u| self.concerns(u, session, message))
             .partition(|u| u.thing == thing);
-        others.retain(|u| !u.answered() || self.lost_on(u, session, message));
+        // Of what a job got done, its chat has heard nothing yet, so it may ask in other words.
+        others.retain(|u| {
+            !u.answered() || !u.learned.is_empty() || self.lost_on(u, session, message)
+        });
         (same, others)
     }
 
@@ -983,11 +1054,13 @@ impl Book {
                 .map(Into::into)
                 .collect(),
             askers: new.message.map_or_else(Vec::new, |m| m.askers().to_vec()),
+            sent_in: new.session.into(),
             open: 1,
             shown: Vec::new(),
             noticed: Vec::new(),
             saw: vec![new.session.into()],
             known: Vec::new(),
+            learned: Vec::new(),
             heard: None,
             with: Vec::new(),
             heard_for: String::new(),
@@ -1026,6 +1099,10 @@ impl Book {
             let placed = now.placed.clone();
             add(&mut now.saw, &placed);
         }
+        // Nor has the chat that handed the job off.
+        if let Some(turn) = turn.filter(|t| t.job().is_some()) {
+            add(&mut now.saw, home(&sent.session, Some(turn.as_ref())));
+        }
         // A sub-agent tells whoever it works for, once they read its report. Without a turn nobody
         // would see that they did.
         if turn.is_some() {
@@ -1054,6 +1131,7 @@ impl Book {
                 session: sent.session.clone(),
                 turn: Arc::downgrade(turn),
                 reader: turn.reader().into(),
+                job: turn.job().map(Into::into),
                 ending: turn.ending(),
             });
         }

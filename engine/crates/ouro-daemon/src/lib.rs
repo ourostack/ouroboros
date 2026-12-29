@@ -7094,10 +7094,19 @@ impl Daemon {
             .sent_by(asker)
             .written_by(&req.askers)
             .owing(owes);
-        cfg.message = Some(Arc::new(match &req.beside_in {
-            Some(chat) => answering.beside(chat.clone()),
-            None => answering,
-        }));
+        // A job acts for the chat that handed it off, and that chat may have heard of it by now.
+        let job = heart::hand_off::job_in(&req.session)
+            .and_then(|id| Some((id, heart::hand_off::of(&shared.arc, id)?)));
+        let answering = match (&job, &req.beside_in) {
+            (Some((id, job)), _) => job.acting(id, answering),
+            (None, Some(chat)) => answering.beside(chat.clone()),
+            (None, None) => answering,
+        };
+        let chat = answering.chat().unwrap_or(&req.session);
+        self.mcp_tools.chat_has_heard(chat, |id, since_ms| {
+            heart::hand_off::has_heard(&shared.arc, chat, id, since_ms)
+        });
+        cfg.message = Some(Arc::new(answering));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -7357,7 +7366,11 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
-        handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        handed_off.end(
+            &history,
+            outcome.as_ref().is_ok_and(answered_or_waits),
+            self.clock.now_ms(),
+        );
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -7569,7 +7582,8 @@ impl Daemon {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
-        let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
+        let message = cfg_preview.message.as_deref();
+        let base = heart::hand_off::asked_by(origin.clone(), message, &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let Some(model) = child_model else {
             return base;
@@ -8068,7 +8082,7 @@ impl Daemon {
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
-        handed_off.end(&history, finished);
+        handed_off.end(&history, finished, self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

@@ -15,6 +15,7 @@ use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_WATCHING,
 };
+use ouro_core::exec::Answering;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -45,6 +46,17 @@ pub(crate) struct HandOff {
     /// Who asked for it and where, for a habit it makes. `None` when that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) origin: Option<HabitOrigin>,
+    /// Whose message it was handed off for. `None` when that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked: Option<Asked>,
+    made_ms: u64,
+    /// How it ended last says what it did: it finished.
+    finished: bool,
+    /// When the asker was last told how it ended, or how the try `told_with` did, which told of
+    /// both.
+    told_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    told_with: Option<String>,
     /// Shared by the tries at one job until they have all been told of together.
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
@@ -77,6 +89,20 @@ pub(crate) struct HandOff {
     news_n: u32,
     /// Nothing is left to do or tell, unless it is told to go on.
     pub(crate) done: bool,
+}
+
+/// Whose message a job was handed off for, as [`Answering`] tells it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Asked {
+    /// The chat it belongs to, when a side turn handed the job off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat: Option<String>,
+    /// Who in a group wrote it, empty when that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    writers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,11 +145,28 @@ impl HandOff {
     }
 
     /// The news has reached the asker, or is on its way in a reminder of its own.
-    fn told(&mut self) {
+    fn told(&mut self, now_ms: u64) {
         if self.news.take().is_some_and(|n| n.kind == Kind::Ended) {
+            self.told_ms = now_ms;
             self.done = true;
             self.ended = None;
         }
+    }
+
+    /// The conversation it was handed off in.
+    fn chat(&self) -> &str {
+        let chat = self.asked.as_ref().and_then(|asked| asked.chat.as_ref());
+        chat.unwrap_or(&self.asker)
+    }
+
+    /// `message`, a turn of this job `id`, as one that acts for whoever asked for the job.
+    pub(crate) fn acting(&self, id: &str, message: Answering) -> Answering {
+        let asked = self.asked.as_ref();
+        let by = asked.map_or_else(|| Some(String::new()), |asked| asked.by.clone());
+        message
+            .sent_by(by)
+            .written_by(asked.map_or(&[][..], |asked| &asked.writers))
+            .for_job(id, self.chat().into())
     }
 
     /// How the news begins, which is how a history is seen to hold it.
@@ -222,24 +265,51 @@ pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
     monitors::of(arc, id).is_some() || of(arc, id).is_some()
 }
 
-/// `hand_off` from a turn that would give a habit it makes `origin`. The jobs keep it.
+/// Whether the conversation `chat` knows what job `id` had done by `since_ms`: it was told that the
+/// job finished, and none it handed off before that is still at work, which may not know.
+pub(crate) fn has_heard(arc: &ArcStore, chat: &str, id: &str, since_ms: u64) -> bool {
+    let Some(job) = of(arc, id) else {
+        return true;
+    };
+    let with = job.told_with.as_deref().and_then(|id| of(arc, id));
+    let told_ms = with.as_ref().unwrap_or(&job).told_ms;
+    if !job.finished || told_ms < since_ms {
+        return false;
+    }
+    let mut others = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
+    !others.any(|rec| {
+        let other: HandOff = serde_json::from_value(rec.body).unwrap_or_default();
+        rec.id != id && !other.done && other.chat() == chat && other.made_ms <= told_ms
+    })
+}
+
+/// `hand_off` from a turn that would give a habit it makes `origin` and answers what was `asked`.
+/// The jobs keep both.
 struct HandingOff {
-    origin: HabitOrigin,
+    origin: Option<HabitOrigin>,
+    asked: Option<Asked>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
 
-/// `tools`, with a job handed off through them keeping `origin`.
+/// `tools`, with a job handed off through them keeping `origin` and whose `message` it is for.
 pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
+    message: Option<&Answering>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
-    let Some(origin) = origin else {
+    let asked = message.map(|m| Asked {
+        chat: m.chat().map(Into::into),
+        by: m.asker().map(Into::into),
+        writers: m.askers().to_vec(),
+    });
+    if origin.is_none() && asked.is_none() {
         return tools;
-    };
+    }
     let handing = HandingOff {
         origin,
+        asked,
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
@@ -258,9 +328,10 @@ impl ToolExecutor for HandingOff {
         let made: Value = serde_json::from_str(&done.content).unwrap_or_default();
         let ids = made["handed_off"].as_array().into_iter().flatten();
         for id in ids.filter_map(Value::as_str) {
-            // The job runs without it too: only who asked would be missing from its habits.
+            // The job runs without them too: only who asked would be missing.
             let _ = update(&self.store, id, |job, _| {
-                job.origin = Some(self.origin.clone());
+                job.origin.clone_from(&self.origin);
+                job.asked.clone_from(&self.asked);
                 Ok(())
             });
         }
@@ -396,6 +467,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             job: job.into(),
             done_when: done_when.into(),
             words: words.map(Into::into),
+            made_ms: now_ms,
             group: (tries > 1).then(|| made.clone()),
             nth,
             ..HandOff::default()
@@ -685,8 +757,12 @@ pub(crate) fn scan(
             }
         };
         rows[at].job.tell(Kind::Ended, text);
+        let told_with = rows[at].id.clone();
         for i in tries {
-            rows[i].job.group = None;
+            let job = &mut rows[i].job;
+            job.group = None;
+            job.finished = job.ended.as_ref().is_some_and(|e| e.stopped.is_none());
+            job.told_with = (i != at).then(|| told_with.clone());
             if i != at {
                 rows[i].job.done = true;
                 rows[i].job.ended = None;
@@ -870,7 +946,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
         wake.target_sense = text(to, "sense").map(Into::into);
         wake.target_conversation_id = text(to, "conversation_id").map(Into::into);
     }
-    row.job.told();
+    row.job.told(now_ms);
     save(arc, &[row], Some(&wake))?;
     scan.fired.push(wake.id);
     Ok(())
@@ -951,9 +1027,9 @@ impl<'a> InTurn<'a> {
 
     /// Ends the hold. When the turn `finished` its work, what the model answered after is told;
     /// the rest is told by the next scan.
-    pub(crate) fn end(self, history: &[Message], finished: bool) {
+    pub(crate) fn end(self, history: &[Message], finished: bool, now_ms: u64) {
         if finished {
-            settle(self.arc, &self.key.1, self.trust, history);
+            settle(self.arc, &self.key.1, self.trust, history, now_ms);
         }
     }
 }
@@ -1006,7 +1082,7 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
 }
 
 /// Marks what the model of a turn that finished in `session` answered after as told.
-fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
+fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message], now_ms: u64) {
     // Unsaved, it is told again: twice rather than never.
     if let Some(id) = session.strip_prefix("scheduled:")
         && of(arc, id).is_some_and(|job| !job.said.is_empty())
@@ -1021,7 +1097,7 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
         if job.news.is_some() && answered(history, &head) == Some(true) {
             let _ = update(arc, &id, |job, _| {
                 if job.head(&id) == head {
-                    job.told();
+                    job.told(now_ms);
                 }
                 Ok(())
             });

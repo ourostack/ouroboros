@@ -4,8 +4,11 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
+use crate::mcp_pays_once::shop_server;
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
-use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
+use ouro_core::{
+    Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, SystemClock, Trust,
+};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
@@ -63,8 +66,12 @@ fn has_result(request: &ModelRequest) -> bool {
 }
 
 fn world(model: Arc<ScriptedModel>) -> World {
+    world_with(model, json!({}))
+}
+
+fn world_with(model: Arc<ScriptedModel>, agent: Value) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "handy", json!({}));
+    let root = make_bundle(dir.path(), "handy", agent);
     let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     let (daemon, scheduler) = open(&root, &clock, &model);
     let teams = Some(TeamsSense::connect(&daemon, &root));
@@ -813,4 +820,62 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
         origin.contains("Nora (friend_id: friend-nora)") && origin.contains("teams:conv-nora"),
         "{origin}"
     );
+}
+
+/// A made-up shop took the first job's order, and then that job's model failed for good.
+#[test]
+fn a_job_for_the_same_order_is_shown_it_until_the_chat_was_told_by_one_that_finished() {
+    let results = |request: &ModelRequest| -> Vec<String> {
+        let blocks = request.messages.iter().flat_map(|m| m.content.iter());
+        let results = blocks.filter_map(|b| match b {
+            ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        results.collect()
+    };
+    let shop = tempfile::tempdir().unwrap();
+    let servers = json!({"mcpServers": {"shop": shop_server(shop.path())}});
+    let does = model(move |prompt, request| {
+        if results(request).is_empty() {
+            let lamp = json!({"item": "lamp"});
+            return Ok(call("buy", "mcp__shop__place_order", lamp));
+        }
+        if prompt.contains("Order a lamp, badly") {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        Ok(say("Done."))
+    });
+    let w = world_with(does, servers);
+    // An order is dated by the real clock.
+    let now = SystemClock.now_ms() + 24 * 60 * MINUTE;
+    w.clock.advance(now - w.clock.now_ms());
+    let order = |job: &str| {
+        let mut input = comparison();
+        input["job"] = json!(job);
+        w.hand_off(&input);
+        for _ in 0..4 {
+            w.settle();
+            w.clock.advance(6 * MINUTE);
+        }
+        let requests = w.model.requests();
+        let its = requests
+            .iter()
+            .rev()
+            .filter(|r| newest_prompt(r).contains(job));
+        let told = its.map(results).find(|r| !r.is_empty());
+        told.expect("the job never called the shop").remove(0)
+    };
+    let placed = || {
+        let orders = std::fs::read_to_string(shop.path().join("orders"));
+        orders.unwrap().lines().count()
+    };
+    assert_eq!(order("Order a lamp, badly"), "ordered #1");
+    assert_eq!(placed(), 1);
+    let shown = order("Order a lamp, please");
+    assert!(shown.contains("was answered"), "{shown}");
+    assert!(shown.contains("order #1"), "{shown}");
+    assert_eq!(placed(), 1);
+    assert_eq!(w.sent().len(), 2);
+    // The chat was told of it, so the next one is another order.
+    assert_eq!(order("Order one more lamp"), "ordered #2");
 }

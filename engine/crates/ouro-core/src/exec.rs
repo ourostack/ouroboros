@@ -244,9 +244,12 @@ pub struct Answers {
     also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
-    /// For a turn beside a busy one: the session its messages belong to.
+    /// For a turn beside a busy one, or of a job: the session its messages belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<String>,
+    /// The job it works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<String>,
     /// Who in a group wrote the message it answers first, empty when that isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asker: Option<String>,
@@ -266,6 +269,7 @@ impl Answering {
             also: Vec::new(),
             afresh: None,
             chat: None,
+            job: None,
             asker: None,
             askers: Vec::new(),
             owes: false,
@@ -279,6 +283,7 @@ impl Answering {
             also: Vec::new(),
             afresh: Some(id),
             chat: None,
+            job: None,
             asker: None,
             askers: Vec::new(),
             owes: false,
@@ -296,6 +301,13 @@ impl Answering {
     pub fn beside(mut self, chat: String) -> Self {
         self.who.chat = Some(chat);
         self
+    }
+
+    /// It works on the `job` that the session `chat` handed off, which hears what it did only when
+    /// it is told how the job ended.
+    pub fn for_job(mut self, job: &str, chat: String) -> Self {
+        self.who.job = Some(job.into());
+        self.beside(chat)
     }
 
     /// `asker` sent the message it answers.
@@ -340,6 +352,17 @@ impl Answering {
     /// The session its messages belong to, when that isn't the one it runs in.
     pub fn chat(&self) -> Option<&str> {
         self.who.chat.as_deref()
+    }
+
+    /// The job it works on.
+    pub fn job(&self) -> Option<&str> {
+        self.who.job.as_deref()
+    }
+
+    /// Whether it is given what the turns before it in its session saved, and gives them what it
+    /// saves: a side turn's session is read by nobody.
+    pub fn goes_on(&self) -> bool {
+        !self.is_afresh() && (self.chat().is_none() || self.job().is_some())
     }
 
     pub fn asker(&self) -> Option<&str> {
