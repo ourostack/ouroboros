@@ -6,7 +6,6 @@ permissions:
   contents: read
 jobs:
   updater:
-    if: false # Only the Rust controls changed for the red run.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,3 +48,4 @@ jobs:
           restore-keys: rust-v2-ubuntu-latest-
       - run: cargo fmt -p ouro-cli --check
       - run: cargo test --locked -p ouro-cli --lib ouro_update::tests -- --nocapture
+      - run: cargo clippy --locked -p ouro-cli --lib --tests --no-deps -- -D warnings
