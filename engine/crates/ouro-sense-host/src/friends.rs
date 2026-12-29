@@ -160,6 +160,45 @@ pub fn owner_of(records: impl IntoIterator<Item = FriendRecord>) -> Option<Frien
     owners.all(|o| o.id == first.id).then_some(first)
 }
 
+/// The one of `records` that `claims` a sender. Several can, since a sync brings in whole files:
+/// then it is the one with the lowest access, and it has none if any of them was shut out.
+fn claimant(
+    records: impl IntoIterator<Item = FriendRecord>,
+    claims: impl Fn(&FriendRecord) -> bool,
+) -> Option<FriendRecord> {
+    let mut found: Vec<_> = records.into_iter().filter(claims).collect();
+    let shared = found.len() > 1;
+    found.sort_by_key(|f| (!f.revoked(), f.trust_level));
+    let mut lowest = found.into_iter().next()?;
+    if shared && lowest.revoked() {
+        lowest.trust_level = Trust::Stranger;
+    }
+    Some(lowest)
+}
+
+/// The channels whose names for an id [`ExternalId::matches`] knows, as well as a provider's own.
+const CHANNELS: [&str; 6] = ["teams", "imessage", "mail", "a2a", "telegram", "voice"];
+
+/// The kind of id with which `a` and `b` both claim one sender, if they do.
+pub fn shared_sender(a: &FriendRecord, b: &FriendRecord) -> Option<String> {
+    let claims = |on: &FriendRecord, channel: &str, id: &ExternalId| {
+        (on.external_ids.iter())
+            .any(|e| e.matches(channel, &id.external_id, id.tenant_id.as_deref()))
+    };
+    [(a, b), (b, a)].into_iter().find_map(|(from, to)| {
+        from.external_ids.iter().find_map(|id| {
+            let own = id.provider.as_str();
+            (CHANNELS.into_iter().chain([own]))
+                .find(|channel| {
+                    !id.external_id.trim().is_empty()
+                        && id.matches(channel, &id.external_id, id.tenant_id.as_deref())
+                        && claims(to, channel, id)
+                })
+                .map(str::to_string)
+        })
+    })
+}
+
 pub trait FriendDirectory: Send + Sync {
     fn lookup_in_tenant(
         &self,
@@ -214,14 +253,11 @@ impl FriendDirectory for StaticFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        self.0
-            .iter()
-            .find(|f| {
-                f.external_ids
-                    .iter()
-                    .any(|e| e.matches(transport, external_id, tenant))
-            })
-            .cloned()
+        claimant(self.0.iter().cloned(), |f| {
+            f.external_ids
+                .iter()
+                .any(|e| e.matches(transport, external_id, tenant))
+        })
     }
 
     fn records(&self) -> Vec<FriendRecord> {
@@ -260,7 +296,7 @@ impl FriendDirectory for BundleFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        self.read_all().into_iter().find(|record| {
+        claimant(self.read_all(), |record| {
             record
                 .external_ids
                 .iter()

@@ -1,0 +1,1 @@
+When two friend files share a phone number, email or other sender id, a message from it now gets the lower access of the two, and none if either person's access was taken away. Before, whichever file name sorted first decided, so a revoked person could be let back in after a sync. `ouro-v2 doctor` names both files so the agent can settle whose it is.
