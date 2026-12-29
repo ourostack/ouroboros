@@ -610,7 +610,8 @@ impl PendingRecord {
                     refused = Some(index);
                     continue;
                 }
-                if awaiting {
+                // Another turn may still answer for a failed one, and a refusal hides both.
+                if awaiting || (finished != Some(key) && arc.is_owed(key)?) {
                     return Ok(Settlement::AwaitingDecision);
                 }
             }
