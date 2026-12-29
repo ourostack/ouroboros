@@ -181,12 +181,25 @@ pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
     serde_json::from_str(&text).ok()
 }
 
-/// The foreground process holds this from preparation until the control API accepts requests.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonPhase {
+    #[default]
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StartupOwner(u32, u64, #[serde(default)] DaemonPhase);
+
+/// The foreground process holds this from preparation through its final cleanup.
 /// A lock alone could belong to another program. Its owner's identity lives beside it because
 /// Windows doesn't allow a second process to read an exclusively locked file.
 pub struct Startup {
     lock: std::fs::File,
     owner: PathBuf,
+    identity: (u32, u64),
 }
 
 impl Startup {
@@ -211,23 +224,41 @@ impl Startup {
         let info = ouro_sandbox::inspect_process(pid)?
             .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
         let owner = root.join(Self::OWNER);
-        let mut stamp = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut stamp, &(pid, info.start_token))?;
-        stamp.persist(&owner)?;
-        Ok(Self { lock, owner })
+        let mut starting = Self {
+            lock,
+            owner,
+            identity: (pid, info.start_token),
+        };
+        starting.set_phase(DaemonPhase::Starting)?;
+        Ok(starting)
+    }
+
+    pub fn set_phase(&mut self, phase: DaemonPhase) -> std::io::Result<()> {
+        let mut stamp = tempfile::NamedTempFile::new_in(
+            self.owner
+                .parent()
+                .ok_or_else(|| std::io::Error::other("no state folder"))?,
+        )?;
+        serde_json::to_writer(
+            &mut stamp,
+            &StartupOwner(self.identity.0, self.identity.1, phase),
+        )?;
+        stamp.persist(&self.owner)?;
+        Ok(())
     }
 
     pub fn in_progress(root: &Path) -> bool {
-        let Ok(bytes) = std::fs::read(root.join(Self::OWNER)) else {
-            return false;
-        };
-        let Ok((pid, started)) = serde_json::from_slice::<(u32, u64)>(&bytes) else {
-            return false;
-        };
+        matches!(Self::active(root), Some((_, DaemonPhase::Starting)))
+    }
+
+    pub fn active(root: &Path) -> Option<(u32, DaemonPhase)> {
+        let bytes = std::fs::read(root.join(Self::OWNER)).ok()?;
+        let StartupOwner(pid, started, phase) = serde_json::from_slice(&bytes).ok()?;
         // The lock alone answers when the process can't be looked at.
-        ouro_sandbox::inspect_process(pid).map_or(true, |found| {
+        let runs = ouro_sandbox::inspect_process(pid).map_or(true, |found| {
             found.is_some_and(|p| !p.zombie && p.start_token == started)
-        }) && Self::held(root)
+        });
+        (runs && Self::held(root)).then_some((pid, phase))
     }
 
     /// Whether any program holds the lock.
@@ -588,6 +619,10 @@ impl ControlServer {
     }
 
     pub fn is_stopped(&self) -> bool {
+        self.is_stopping() && self.state.accept.get().is_some_and(AcceptLoop::is_stopped)
+    }
+
+    pub fn is_stopping(&self) -> bool {
         self.state.stop.load(Ordering::SeqCst)
     }
 
@@ -3499,6 +3534,40 @@ mod tests {
         let _copied = starting.lock.try_clone().unwrap();
         drop(starting);
         assert!(Startup::begin(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn startup_ownership_outlasts_the_descriptor_and_ignores_stale_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = Startup::begin(dir.path()).unwrap();
+        assert!(Startup::in_progress(dir.path()));
+        for phase in [DaemonPhase::Running, DaemonPhase::Stopping] {
+            owner.set_phase(phase).unwrap();
+            assert!(!Startup::in_progress(dir.path()));
+            assert!(read_descriptor(dir.path()).is_none());
+            assert!(Startup::begin(dir.path()).is_err());
+            assert!(
+                matches!(Startup::active(dir.path()), Some((pid, p)) if pid == std::process::id() && p == phase)
+            );
+        }
+        let stamp = fs::read(&owner.owner).unwrap();
+        drop(owner);
+        fs::write(dir.path().join(Startup::OWNER), stamp).unwrap();
+        assert!(
+            Startup::active(dir.path()).is_none(),
+            "a leftover stamp is not ownership"
+        );
+        let next = Startup::begin(dir.path()).unwrap();
+        let wrong = StartupOwner(
+            std::process::id(),
+            next.identity.1.wrapping_add(1),
+            DaemonPhase::Stopping,
+        );
+        fs::write(&next.owner, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(
+            Startup::active(dir.path()).is_none(),
+            "a reused pid is not the owner"
+        );
     }
 
     #[test]

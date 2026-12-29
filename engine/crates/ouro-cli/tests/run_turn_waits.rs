@@ -112,18 +112,26 @@ fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
     )
     .unwrap();
     let owner = read_descriptor(&root).unwrap();
-    // The initial probe sees a dead address. While it is in flight another start publishes
-    // its descriptor, just as if this `up` had been suspended before taking the lock.
+    // Keep the old port open: it can still accept while another start publishes its record.
+    // Its failed health request must not be attributed to the replacement.
     let old = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut stale = owner.clone();
     stale.addr = old.local_addr().unwrap().to_string();
     ouro_daemon::write_descriptor(&root, &stale).unwrap();
     let bundle = root.clone();
+    let accepting = old.try_clone().unwrap();
     let other = std::thread::spawn(move || {
-        let (probe, _) = old.accept().unwrap();
-        drop(old);
+        let (mut probe, _) = accepting.accept().unwrap();
+        let mut reader = BufReader::new(probe.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
         ouro_daemon::write_descriptor(&bundle, &owner).unwrap();
-        drop(probe);
+        probe.write_all(b"not an HTTP status line\r\n\r\n").unwrap();
     });
     // A bad bind address makes a missed check fail instead of leaving a second daemon running.
     let out = cli(&root, "up")
@@ -131,6 +139,7 @@ fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
         .output()
         .unwrap();
     other.join().unwrap();
+    drop(old);
     let result = reply(&out);
     assert_eq!(result["data"]["already_running"], true, "{result}");
     assert_eq!(result["data"]["addr"], server.local_addr().to_string());
