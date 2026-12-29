@@ -1184,14 +1184,19 @@ impl Copies {
         }))
     }
 
-    /// Whether the call `key` of `session` was left for another machine and is still there to ask
-    /// about. Fails when the remote can't be asked for as long as a call waits.
+    /// Whether the call `key` of `session`, with this `input`, was left for another machine and
+    /// making it again brings its receipt: it is still there to ask about, or this machine is the
+    /// one that made it. Fails when the remote can't be asked for as long as a call waits.
     pub(crate) fn was_left(
         &self,
         session: &str,
         key: &str,
+        input: &Value,
         cancel: &CancelToken,
     ) -> Result<bool, String> {
+        if matches!(self.as_receiver(session, key, input), Ok(Some(_))) {
+            return Ok(true);
+        }
         let limit = Duration::from_millis(WAIT) + GIT_LIMIT;
         let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
         let left = self.left_before(&call_id(session, key), true, cancel);
