@@ -1,7 +1,7 @@
 use crate::common::{Response, Script, TestBackend, init_result, server};
 use ouro_mcp::{
     BearerSource, Client, ClientEvent, ClientOptions, DefaultHandler, HttpServer, HttpTransport,
-    HttpTransportOptions, McpError,
+    HttpTransportOptions, McpError, Transport,
 };
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -262,8 +262,12 @@ fn a_reply_that_stays_silent_times_out_and_is_not_a_lost_server() {
         read_timeout: Duration::from_millis(300),
         ..quiet()
     };
-    let client = connect(&script.url("/mcp"), options).unwrap();
-    let error = client.call_tool("build", json!({})).unwrap_err();
+    // #5119: the short read limit belongs to the silent reply, not a healthy handshake.
+    let http = HttpTransport::new(&script.url("/mcp"), options);
+    let error = http
+        .send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"build","arguments":{}}}))
+        .unwrap_err();
     assert!(matches!(&error, McpError::Timeout { .. }), "{error}");
 }
 
@@ -273,24 +277,33 @@ fn expired_discovery_cannot_request_another_page() {
         let body = req.json();
         match body["method"].as_str() {
             Some("initialize") => Response::json(200, &init_result(&body["id"])),
-            Some("tools/list") => Response::json(
-                200,
-                &json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[],"nextCursor":"more"}}),
-            ),
+            Some("tools/list") => {
+                // Healthy discovery may outlast the old one-second test budget (#5119).
+                std::thread::sleep(Duration::from_millis(1100));
+                Response::json(
+                    200,
+                    &json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[],"nextCursor":"more"}}),
+                )
+            }
             _ => Response::empty(202),
         }
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    let http = HttpTransport::new(&script.url("/mcp"), quiet()).start_before(deadline);
-    let client = Client::connect(
-        Box::new(http),
-        Arc::new(DefaultHandler),
-        ClientOptions::default(),
-    )
-    .unwrap();
-    let page = client.request("tools/list", Value::Null).unwrap();
-    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-    let next = client.request("tools/list", json!({"cursor":page["nextCursor"]}));
+    // #5119, 2026-12-29: allow healthy discovery ten seconds, then expire only its next page.
+    let http = HttpTransport::new(&script.url("/mcp"), quiet())
+        .start_before(std::time::Instant::now() + Duration::from_secs(10));
+    let replies = http.take_inbound().unwrap();
+    http.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+        .unwrap();
+    replies.recv_timeout(Duration::from_secs(10)).unwrap();
+    http.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .unwrap();
+    http.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":null}))
+        .unwrap();
+    let page = replies.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(page["result"]["nextCursor"], "more");
+    let http = http.start_before(std::time::Instant::now());
+    let next = http.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list",
+        "params":{"cursor":page["result"]["nextCursor"]}}));
     assert!(matches!(next, Err(McpError::Timeout { .. })));
     assert_eq!(script.count("POST"), 3);
 }

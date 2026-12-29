@@ -259,33 +259,8 @@ impl BlueBubblesApi {
         to: SendTo<'_>,
         temp: Option<&str>,
     ) -> Result<Value, RpcError> {
-        let send = temp.map(|temp| (to.chat, temp));
-        let mut timed_out = false;
-        json_response(path, resp, &self.password, send, || timed_out = true).map_err(|mut error| {
-            let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
-            let uncertain =
-                timed_out || ((message_post || to.reply.is_some()) && error.is_retryable());
-            if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
-                return error;
-            }
-            // Only report what the service said. A disconnected helper is
-            // not proof of a crash, and neither proves non-delivery.
-            if timed_out
-                && self
-                    .read("api/v1/server/info", Some(self.lookup_budget()))
-                    .is_ok_and(|info| {
-                        info["status"] == 200 && info["data"]["helper_connected"] == false
-                    })
-            {
-                error
-                    .message
-                    .push_str(". BlueBubbles reports its Messages helper is disconnected");
-            }
-            error.code = code::UNCONFIRMED;
-            error
-                .message
-                .push_str(". Delivery is unknown. Check the chat before sending again.");
-            error
+        message_response(path, resp, &self.password, to, temp, || {
+            self.read("api/v1/server/info", Some(self.lookup_budget()))
         })
     }
 
@@ -1094,6 +1069,41 @@ fn no_delivery_evidence(message: &Value) -> bool {
             .all(|&k| message[k].is_null() || message[k] == false)
 }
 
+fn message_response(
+    path: &str,
+    resp: Result<ureq::Response, ureq::Error>,
+    password: &str,
+    to: SendTo<'_>,
+    temp: Option<&str>,
+    server_info: impl FnOnce() -> Result<Value, RpcError>,
+) -> Result<Value, RpcError> {
+    let send = temp.map(|temp| (to.chat, temp));
+    let mut timed_out = false;
+    json_response(path, resp, password, send, || timed_out = true).map_err(|mut error| {
+        let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
+        let uncertain = timed_out || ((message_post || to.reply.is_some()) && error.is_retryable());
+        if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
+            return error;
+        }
+        // Only report what the service said. A disconnected helper is
+        // not proof of a crash, and neither proves non-delivery.
+        if timed_out
+            && server_info().is_ok_and(|info| {
+                info["status"] == 200 && info["data"]["helper_connected"] == false
+            })
+        {
+            error
+                .message
+                .push_str(". BlueBubbles reports its Messages helper is disconnected");
+        }
+        error.code = code::UNCONFIRMED;
+        error
+            .message
+            .push_str(". Delivery is unknown. Check the chat before sending again.");
+        error
+    })
+}
+
 fn handle_json_response(
     path: &str,
     resp: Result<ureq::Response, ureq::Error>,
@@ -1343,6 +1353,63 @@ pub fn canonical_to_tapback(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_reports_a_disconnected_helper_but_only_an_explicit_error_reports_a_crash() {
+        let to = SendTo::new("orchard", None, Instant::now(), 1);
+        // #5119: classify synthetic replies, without making a healthy status lookup
+        // race the send's short timeout or its smaller lookup budget.
+        let reply = |status, body: Value| {
+            let response = ureq::Response::new(status, "test reply", &body.to_string()).unwrap();
+            ureq::Error::Status(status, response)
+        };
+        for info in [
+            Ok(json!({"status":200,"data":{"helper_connected":false}})),
+            Ok(json!({"status":200,"data":{"helper_connected":true}})),
+            Err(RpcError::new(code::RETRYABLE, "status unavailable")),
+        ] {
+            let disconnected = info
+                .as_ref()
+                .is_ok_and(|v| v["data"]["helper_connected"] == false);
+            let mut looked_up = false;
+            let timeout = message_response(
+                "api/v1/message/text",
+                Err(reply(408, json!({"status":408}))),
+                "test",
+                to,
+                Some("first"),
+                || {
+                    looked_up = true;
+                    info
+                },
+            )
+            .unwrap_err();
+            assert!(looked_up);
+            assert_eq!(timeout.code, code::UNCONFIRMED);
+            assert_eq!(
+                timeout.message.contains("helper is disconnected"),
+                disconnected
+            );
+            assert!(
+                timeout.message.contains("Delivery is unknown")
+                    && !timeout.message.contains("crash")
+            );
+        }
+        let crash = message_response(
+            "api/v1/message/text",
+            Err(reply(
+                500,
+                json!({"status":500,"error":{"message":"Messages crashed"}}),
+            )),
+            "test",
+            to,
+            Some("second"),
+            || panic!("an explicit error must not be called a timeout"),
+        )
+        .unwrap_err();
+        assert!(crash.message.contains("Messages crashed"));
+        assert_eq!(crash.data, None);
+    }
 
     #[test]
     fn a_shorter_request_budget_also_stops_the_tcp_connect() {
