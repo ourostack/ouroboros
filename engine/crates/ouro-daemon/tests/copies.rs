@@ -14,8 +14,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Kind, Place, Turn,
+    had_elsewhere_at, health, report, report_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -1691,6 +1691,94 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     let mut studio = said.as_array().unwrap().iter();
     let studio = studio.find(|c| c["name"] == "studio").unwrap();
     assert_eq!(studio["stopped"], true, "{studio}");
+}
+
+/// A daemon that stops has closed its senses, and the machine an agent left may be gone for good.
+#[test]
+fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
+    const DAYS: u64 = 24 * 60 * MINUTE;
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // It comes up again with nothing connected, and says so.
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(2 * DAYS);
+    again.beat();
+    // It is up, which is no word that it still does what it did two days ago.
+    let a = w.start("mini");
+    a.copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    let texts = found.find(Kind::Sense, "imessage").unwrap();
+    assert!(texts.ago_ms >= 2 * DAYS && !texts.alive, "{texts:?}");
+    w.clock.advance(30 * DAYS);
+
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.machines, ["studio"]);
+    let texts = found.had.iter().find(|h| h.name == "imessage").unwrap();
+    assert_eq!((texts.kind, texts.on.as_str()), (Kind::Sense, "studio"));
+    assert!(texts.ago_ms >= 32 * DAYS && !texts.alive, "{texts:?}");
+    // Every machine lists its own tasks, so a move can't lose that.
+    let tasks = For::ListScheduledTasks.tool();
+    assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
+}
+
+/// A copy on its own seldom writes a note, and its machine may stop without a last one.
+#[test]
+fn a_copy_on_its_own_says_at_once_what_newly_works() {
+    let w = World::new();
+    let b = w.start("studio");
+    let servers = Arc::new(Mutex::new(vec![("notes".to_string(), false)]));
+    let up = Arc::clone(&servers);
+    let copies = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(move || Here {
+            servers: Some(up.lock().unwrap().clone()),
+            ..Here::default()
+        }),
+        b.daemon.telemetry_sink(),
+    );
+    copies.beat();
+    w.clock.advance(5 * MINUTE);
+    copies.beat();
+    assert!(copies.alone());
+    copies.beat();
+    servers.lock().unwrap()[0].1 = true;
+    w.clock.advance(MINUTE);
+    copies.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Server, "notes").is_some(), "{found:?}");
+}
+
+/// Migration Assistant copies the home folder, so both Macs have the same machine id.
+#[test]
+fn a_machine_copied_from_another_says_what_worked_on_that_one() {
+    let w = World::new();
+    let old = w.start_as("studio", "studio", "host-studio");
+    old.copies.beat();
+    let new = w.start_as("mini", "studio", "host-mini");
+    let place = w.place("mini", "studio", "host-mini");
+    // Its own notes replace the old one's, and keep what that one said.
+    for _ in 0..3 {
+        new.copies.beat();
+        w.clock.advance(MINUTE);
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        let texts = found.find(Kind::Sense, "imessage").unwrap();
+        assert!(texts.on.contains("copied from"), "{found:?}");
+        assert!(!texts.alive, "{found:?}");
+    }
 }
 
 /// Copies on one machine go down together, and two that share a machine id share one note, so
