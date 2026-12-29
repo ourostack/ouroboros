@@ -8,7 +8,7 @@
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, Calendar};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -37,6 +37,29 @@ pub fn rhythm(bundle_root: &Path, friend_id: &str) -> Rhythm {
             .filter(|z| TimeZone::get(z).is_ok())
             .map(str::to_string),
     }
+}
+
+/// The owner's days, in their zone, or this machine's until it is known.
+pub(crate) fn owner_calendar(bundle_root: &Path) -> Calendar {
+    let owner = BundleFriends::new(bundle_root).owner();
+    let zone = owner.and_then(|owner| rhythm(bundle_root, &owner.id).time_zone);
+    let zone = zone.and_then(|zone| TimeZone::get(&zone).ok());
+    Calendar::new(zone.unwrap_or_else(TimeZone::system))
+}
+
+/// Makes a bundle whose owner is in `zone`.
+#[cfg(test)]
+pub(crate) fn owner_in(bundle_root: &Path, zone: &str) {
+    let friends = bundle_root.join("friends");
+    std::fs::create_dir_all(friends.join("_rhythms")).unwrap();
+    let robin = serde_json::json!({
+        "id": "friend-robin", "name": "Robin", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "local", "externalId": "robin"}],
+    });
+    std::fs::write(friends.join("friend-robin.json"), robin.to_string()).unwrap();
+    let rhythm = serde_json::json!({"timeZone": zone});
+    let file = friends.join("_rhythms/friend-robin.json");
+    std::fs::write(file, rhythm.to_string()).unwrap();
 }
 
 fn rhythm_path(bundle_root: &Path, friend_id: &str) -> Option<std::path::PathBuf> {
@@ -426,6 +449,23 @@ pub fn ago(ms: u64) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn the_owners_days_are_in_their_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Wednesday 10 June 2026, 01:00 in UTC.
+        let at = 1_781_053_200_000;
+        for (zone, day) in [
+            ("America/Los_Angeles", "2026-06-09"),
+            ("Asia/Tokyo", "2026-06-10"),
+        ] {
+            owner_in(dir.path(), zone);
+            assert_eq!(owner_calendar(dir.path()).day(at), day, "{zone}");
+        }
+        std::fs::remove_file(dir.path().join("friends/_rhythms/friend-robin.json")).unwrap();
+        let here = Calendar::new(TimeZone::system());
+        assert_eq!(owner_calendar(dir.path()), here);
+    }
 
     #[test]
     fn local_times_read_as_people_write_them() {
