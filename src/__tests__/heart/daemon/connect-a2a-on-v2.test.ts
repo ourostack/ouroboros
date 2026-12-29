@@ -232,6 +232,59 @@ describe("ouro connect a2a on ouro-v2", () => {
     expect(on.asked()).toEqual(["--listen [::1]:18999 --public-url https://ada.example", "--listen [::1]:19000", "--listen [::]:18999"])
   })
 
+  it("leaves the agent unchanged when its saved address cannot be read", async () => {
+    const own = await key()
+    known(own.did)
+    store.key = own.seed
+    agentJson({ vault: { email: "ada@example.com" } })
+    store.vault = { ok: false, reason: "unavailable", error: "vault is locked." }
+    const files = [path.join(root, "agent.json"), path.join(root, "a2a", "public-identity.json"), path.join(dir, ".ouro-cli", "machine.json")]
+    const before = files.map((file) => fs.readFileSync(file))
+    const here = mac()
+
+    for (const args of [[], ["--host", "0.0.0.0"], ["--port", "19000"]]) {
+      await expect(here.connect("a2a", ...args)).rejects.toMatchObject({
+        code: "v1-vault-unread",
+        message: expect.stringMatching(/A2A address.*vault is locked.*Nothing was changed.*ouro vault unlock --agent ada/),
+      })
+    }
+    expect(here.runV2Command).not.toHaveBeenCalled()
+    expect(here.deps.writeStdout).not.toHaveBeenCalled()
+    expect(files.map((file) => fs.readFileSync(file))).toEqual(before)
+    expect(store.key).toBe(own.seed)
+  })
+
+  it("uses defaults when no address is saved, and accepts an explicit public URL if the vault is unreadable", async () => {
+    const own = await key()
+    known(own.did)
+    store.key = own.seed
+    agentJson({ vault: { email: "ada@example.com" } })
+    const here = mac()
+
+    await here.connect("a2a")
+    store.vault = { ok: false, reason: "unavailable", error: "vault is locked." }
+    await here.connect("a2a", "--public-url", "https://ada.example")
+    await here.connect("a2a", "--host", "0.0.0.0", "--port", "19000", "--public-url", "https://ada.example")
+    expect(here.asked()).toEqual([
+      `--listen 127.0.0.1:${defaultA2APort("ada")}`,
+      `--listen 127.0.0.1:${defaultA2APort("ada")} --public-url https://ada.example`,
+      "--listen 0.0.0.0:19000 --public-url https://ada.example",
+    ])
+    expect(here.deps.writeStdout).toHaveBeenCalledWith(expect.stringContaining("Couldn't read ada's saved A2A address"))
+  })
+
+  it("uses an existing v2 listener without reading the saved v1 address", async () => {
+    const own = await key()
+    known(own.did)
+    store.key = own.seed
+    agentJson({ vault: { email: "ada@example.com" }, senses: { a2a: { enabled: true, listen: "127.0.0.1:18999" } } })
+    store.vault = { ok: false, reason: "unavailable", error: "vault is locked." }
+    const here = mac(works)
+    await here.connect("a2a", "--port", "19000")
+    expect(here.asked()).toEqual(["--listen 127.0.0.1:19000"])
+    expect(refreshMachineRuntimeCredentialConfig).not.toHaveBeenCalled()
+  })
+
   it("stays the agent others know, at the address it had on v1", async () => {
     const own = await key()
     known(own.did)
@@ -241,11 +294,12 @@ describe("ouro connect a2a on ouro-v2", () => {
     await moved.connect("a2a")
     expect(store.key).toBe(own.seed)
     expect(moved.deps.writeStdout).toHaveBeenCalledWith(expect.stringMatching(/^Copied ada's A2A key from its vault to macos-keychain \(test\)/))
-    // With the key settled it is not copied again, and an unreadable vault stops nothing.
+    // With the key settled it is not copied again.
     await moved.connect("a2a")
+    await moved.connect("a2a", "--port", "18999")
     store.vault = { ok: false, reason: "unavailable", error: "vault is locked." }
-    await moved.connect("a2a")
-    expect(moved.asked()).toEqual([...Array(2).fill("--listen 127.0.0.1:18888 --public-url https://ada.example"), `--listen 127.0.0.1:${defaultA2APort("ada")}`])
+    await expect(moved.connect("a2a")).rejects.toThrow(/vault is locked/)
+    expect(moved.asked()).toEqual([...Array(2).fill("--listen 127.0.0.1:18888 --public-url https://ada.example"), "--listen 127.0.0.1:18999 --public-url https://ada.example"])
     expect(moved.deps.writeStdout).toHaveBeenCalledTimes(1)
   })
 
