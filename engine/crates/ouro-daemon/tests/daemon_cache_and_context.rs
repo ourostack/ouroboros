@@ -1436,9 +1436,7 @@ fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
         let model = Scripted::new(move |n, _| match n {
             0 => reply("Noted.", usage(40_000, 10, 0, 0)),
             1 => tool_call("call-1", "fetch_report", after_cut),
-            // The refused request is sent again once, repaired.
-            2 | 3 => Err(ModelError::InvalidRequest("no".into())),
-            3 => Err(ModelError::InvalidRequest("no".into())),
+            2 | 3 => Err(ModelError::Unavailable("synthetic outage".into())),
             _ => reply("Here.", usage(10_000, 10, 0, 0)),
         });
 
