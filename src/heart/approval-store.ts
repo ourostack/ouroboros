@@ -329,9 +329,8 @@ function validStateShape(record: ApprovalRecord): boolean {
       && record.suspendedSessionRevision === null && record.transportMessageId === null
     const validPromptBindingRecovery = !hasOwner && record.epoch === 0
       && hasSuspension && record.transportMessageId === null
-    const validUnansweredPrompt = !hasOwner && record.epoch === 0 && hasSuspension && hasPromptBinding
     const validClaimRecovery = hasOwner && record.epoch > 0 && hasSuspension && hasPromptBinding
-    return (validPreparingRecovery || validPromptBindingRecovery || validUnansweredPrompt || validClaimRecovery)
+    return (validPreparingRecovery || validPromptBindingRecovery || validClaimRecovery)
       && !hasAttempt && record.result === null && isNonEmpty(record.reason)
   }
   if (record.state === "drifted") {
@@ -849,7 +848,8 @@ export function openApprovalStore(options: ApprovalStoreOptions): ApprovalStore 
           return cas(previous, { ...previous, state: "denied", updatedAt: timestamp() })
         }
         if (input.decision === "abandon") {
-          return cas(previous, { ...previous, state: "abandoned_before_attempt", reason: "frontend approval interrupted", updatedAt: timestamp() })
+          // Without the question it was bound to, the record is one that older releases can read too.
+          return cas(previous, { ...previous, state: "abandoned_before_attempt", transportMessageId: null, reason: "frontend approval interrupted", updatedAt: timestamp() })
         }
         if (input.decision !== "approve") fail("invalid_decision")
         if (!isNonEmpty(input.ownerId)) fail("invalid_owner")

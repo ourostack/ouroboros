@@ -18,7 +18,7 @@ import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
-import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal } from "./session-events";
+import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal, withoutCutOff } from "./session-events";
 import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
@@ -1138,7 +1138,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]
     if (message?.role !== "user") continue
-    const text = messageContentText(message.content).replace(/\s+/g, " ").trim()
+    const text = withoutCutOff(messageContentText(message.content)).replace(/\s+/g, " ").trim()
     if (!text) continue
     userRequests.push({ index, text })
   }

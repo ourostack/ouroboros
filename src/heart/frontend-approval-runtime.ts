@@ -526,7 +526,7 @@ export function createFrontendApprovalRuntime(options: {
     },
 
     resolvePermission(requestId, optionId) {
-      if (closed || (optionId !== "allow-once" && optionId !== "reject-once" && optionId !== "cancelled")) return false
+      if (closed || (optionId !== "allow-once" && optionId !== "reject-once" && optionId !== "cancelled" && optionId !== "abandoned")) return false
       const item = pending.get(requestId)
       return item ? settlePending(item, optionId) : false
     },

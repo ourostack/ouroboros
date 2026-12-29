@@ -243,9 +243,10 @@ describe("frontend approval runtime", () => {
     }
   })
 
-    it.each(["disconnect", "shutdown", "stop", "reject"] as const)(
+    it.each(["disconnect", "shutdown", "leaving", "unasked", "stop", "reject"] as const)(
       "saves the right approval record when a frontend question ends by %s",
       async (ending) => {
+        const refused = ending === "stop" || ending === "reject"
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-interrupted-"))
         roots.push(root)
         const request = turn()
@@ -286,16 +287,17 @@ describe("frontend approval runtime", () => {
           const approvalId = runtime.pendingPermissions(request)[0]!.requestId
           if (ending === "disconnect") socket.destroy()
           else if (ending === "shutdown") { service.cancelAllTurns(); await server.stop(); service.close() }
-          else if (ending === "stop") service.cancelTurn(request.turnId)
+          else if (ending === "leaving") socket.write(`${JSON.stringify({ protocolVersion: 1, id: "leave", method: "turn.cancel", params: { turnId: request.turnId, leaving: true } })}\n`)
+          else if (ending === "unasked") service.resolvePermission(approvalId, "abandoned")
+          else if (ending === "stop") socket.write(`${JSON.stringify({ protocolVersion: 1, id: "stop", method: "turn.cancel", params: { turnId: request.turnId } })}\n`)
           else service.resolvePermission(approvalId, "reject-once")
           await vi.waitFor(() => expect(service.hasTurn(request.turnId)).toBe(false))
           const store = openApprovalStore({ databasePath: path.join(root, "state", "approvals", "approvals.sqlite") })
           try {
-            expect(store.read(approvalId)?.state).toBe(ending === "disconnect" || ending === "shutdown" ? "abandoned_before_attempt" : "denied")
+            expect(store.read(approvalId)?.state).toBe(refused ? "denied" : "abandoned_before_attempt")
           } finally { store.close() }
           const history = loadSession(sessionPath)
-          expect(JSON.stringify(history)).toContain(ending === "disconnect" || ending === "shutdown"
-            ? "approval was abandoned before execution" : "approval-denied:")
+          expect(JSON.stringify(history)).toContain(refused ? "approval-denied:" : "approval was abandoned before execution")
         } finally {
           socket.destroy()
           await server.stop()
