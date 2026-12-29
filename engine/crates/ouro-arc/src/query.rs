@@ -77,11 +77,19 @@ const DOCUMENTS: &[&str] = &["body", "payload", "receipt"];
 const SESSION: &str = "coalesce(payload->>'$.session', transport || ':' || \
      (payload->>'$.params.conversation_id') || CASE WHEN transport = 'imessage' \
      THEN '' ELSE coalesce('#' || (payload->>'$.params.thread_id'), '') END)";
-/// What the agent answered a message with, where no sense sent it (`ArcStore::list_answer`).
-const ANSWER: &str = "(SELECT given.body->>'$.text' FROM main.runtime_blobs AS given \
-     WHERE given.key = 'answer:' || idempotency_key AND NOT EXISTS (\
-     SELECT 1 FROM main.control_flags AS flag \
-     WHERE flag.name = 'turn-refused:' || idempotency_key AND flag.value = 1))";
+/// What the agent answered a message with, where no sense sent it (`ArcStore::list_answer`). One
+/// turn can answer several messages, and its words stand under the one it began with. A row with
+/// nothing recorded says so: empty would read as "I never replied".
+const ANSWER: &str = "coalesce((SELECT given.body->>'$.text' FROM main.runtime_blobs AS given \
+     WHERE given.key = 'answer:' || coalesce((\
+     SELECT substr(flag.name, length(idempotency_key) + 9) FROM main.control_flags AS flag \
+     WHERE (flag.name > 'waited:' || idempotency_key || char(10) \
+     AND flag.name < 'waited:' || idempotency_key || char(11)) \
+     OR (flag.name > 'joined:' || idempotency_key || char(10) \
+     AND flag.name < 'joined:' || idempotency_key || char(11)) LIMIT 1), idempotency_key) \
+     AND NOT EXISTS (SELECT 1 FROM main.control_flags AS flag \
+     WHERE flag.name = 'turn-refused:' || substr(given.key, 8) AND flag.value = 1)), \
+     '[not recorded here; you may have answered. What you sent is in side_effect_journal]')";
 /// Where a `turn_attempts` row's message is.
 const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key";
 /// Where what a `side_effect_journal` row sent is.

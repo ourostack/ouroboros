@@ -666,27 +666,50 @@ mod tests {
         list("May I? Done.", 8_000);
         list("May I?", 9_000);
         assert_eq!(listed(), answered("May I? Done.", 7_000));
-        // A query of what was written to the agent can ask for its answer too.
-        let read = || {
-            let sql = "SELECT text, answer FROM inbound_journal";
-            let read = crate::query_readonly_sql(store.path(), sql, Default::default());
-            read.unwrap().rows
-        };
-        let row = |answer| serde_json::json!([{"text": "what now?", "answer": answer}]);
-        assert_eq!(serde_json::json!(read()), row(Some("May I? Done.")));
-        let refused = "INSERT INTO control_flags VALUES ('turn-refused:cli:sam:1', ?1, 9000)
-                       ON CONFLICT (name) DO UPDATE SET value = ?1";
-        let refuse = |on: bool| {
-            let db = rusqlite::Connection::open(store.path()).unwrap();
-            db.execute(refused, [on]).unwrap();
-        };
-        refuse(true);
-        assert_eq!(serde_json::json!(read()), row(None));
-        refuse(false);
         let own = Span {
             own: true,
             ..Span::default()
         };
         assert!(store.timeline(&own).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_query_reads_the_answer_beside_every_message_it_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let write = |key, text| {
+            let event = crate::InboundEvent {
+                idempotency_key: key,
+                transport: "cli",
+                payload: &serde_json::json!({"session": "sam", "message": text}),
+            };
+            store.record_inbound(&event, 5_000).unwrap();
+        };
+        write("first", "Can you book it?");
+        write("second", "For four people");
+        write("again", "Can you book it?");
+        write("old", "Are you there?");
+        assert_eq!(
+            store.wait_together("first", &["second"], 6_000).unwrap(),
+            ["second"]
+        );
+        store.join_turn("first", "again", 6_000).unwrap();
+        let answers = || -> Vec<String> {
+            let sql = "SELECT i.answer FROM inbound_journal i ORDER BY i.seq";
+            let read = crate::query_readonly_sql(store.path(), sql, Default::default());
+            let rows = read.unwrap().rows.into_iter();
+            rows.map(|row| row["answer"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let none = "[not recorded here; you may have answered. \
+                    What you sent is in side_effect_journal]";
+        assert_eq!(answers(), [none; 4]);
+        store.begin_turn("first", 1, 6_000).unwrap();
+        store.list_answer("first", "sam", "Booked.", 7_000).unwrap();
+        assert_eq!(answers(), ["Booked.", "Booked.", "Booked.", none]);
+        store
+            .refuse_turn("first", "safety", None, &[], &Default::default(), 8_000)
+            .unwrap();
+        assert_eq!(answers(), [none; 4]);
     }
 }

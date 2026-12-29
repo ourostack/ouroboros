@@ -2097,7 +2097,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Look something up in your own memory, `state/ouro.db`, secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text, answer FROM inbound_journal` (what people wrote to you, and your answer in a terminal or MCP chat; elsewhere you sent it). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, or `appstore <app> build` for TestFlight.",
+                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text, answer FROM inbound_journal` (what people wrote to you, and your answer where one was recorded). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, or `appstore <app> build` for TestFlight.",
                 json!({
                     "type": "object",
                     "properties": {
