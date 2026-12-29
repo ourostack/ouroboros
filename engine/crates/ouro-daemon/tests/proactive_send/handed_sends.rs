@@ -1,17 +1,23 @@
-use super::{FAMILY_PHONE, HOLD, WAIT, World, sent_by};
-use ouro_arc::{ArcStore, QueryOptions};
+use super::{FAMILY_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
+use ouro_arc::QueryOptions;
 use ouro_core::message::sendable_messages;
 use ouro_core::policy::ApprovalAnswer;
+use ouro_core::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust, Usage,
+    CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, Trust, Usage,
 };
+use ouro_daemon::hands::outbound_record::SessionRecord;
 use ouro_daemon::recent_exchange::recent_exchange;
-use ouro_daemon::sense_bridge::DaemonTurnRunner;
-use ouro_daemon::{Daemon, TurnReport, TurnRequest};
+use ouro_daemon::{Daemon, DaemonTurnRunner, TurnReport, TurnRequest, host_config_from_daemon};
 use ouro_mind::LaneName;
 use ouro_mind::testing::ScriptedModel;
+use ouro_sense_host::friends::BundleFriends;
+use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::runner::TurnRunner;
 use serde_json::json;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const CHAT: &str = "imessage:bridge";
 const LINE: &str = "The bridge is open.";
@@ -348,7 +354,11 @@ fn a_turn_left_behind_does_not_keep_the_send_out_of_its_chat() {
 
 /// How many sends are still to be put into their chats.
 fn waiting(world: &World) -> usize {
-    let chats = std::fs::read_dir(world.root.join("state/outbound-records")).unwrap();
+    waiting_in(&world.root)
+}
+
+fn waiting_in(root: &Path) -> usize {
+    let chats = std::fs::read_dir(root.join("state/outbound-records")).unwrap();
     let files = chats.flat_map(|chat| std::fs::read_dir(chat.unwrap().path()).unwrap());
     files
         .filter(|f| f.as_ref().unwrap().path().extension() == Some("json".as_ref()))
@@ -387,20 +397,83 @@ fn check_busy_chat(left_behind: bool) {
     check_refused_send(&world);
 }
 
-/// The turn that is running has had its last attempt.
-fn give_up(store: &ArcStore) {
-    let running = "SELECT inbound_key FROM turn_attempts WHERE status = 'running'";
-    let turns = store.query_readonly(running, QueryOptions::default());
-    let turns = turns.unwrap().rows;
-    assert_eq!(turns.len(), 1, "{turns:?}");
-    let key = turns[0]["inbound_key"].as_str().unwrap();
-    let status = store.fail_turn(key, "stood still", 0).unwrap();
-    assert_eq!(status, ouro_arc::TurnStatus::Abandoned);
+/// Reads the send and says nothing more, each time it is asked with it in the chat's history.
+struct StandsStill(Arc<SeeingModel>);
+
+impl ModelExecutor for StandsStill {
+    fn complete(&self, req: &ModelRequest, on: &CancelToken) -> Result<ModelStream, ModelError> {
+        let clean = req.messages.len() == 1;
+        if clean || !req.messages.iter().any(|m| m.text().contains(LINE)) {
+            return self.0.complete(req, on);
+        }
+        self.0.requests.lock().unwrap().push(req.clone());
+        let begun = std::iter::once(Ok(ModelEvent::TextDelta("PRIVATE so far".into())));
+        Ok(Box::new(begun.chain(std::iter::from_fn(|| {
+            std::thread::sleep(WAIT);
+            None
+        }))))
+    }
+}
+
+/// Runs its step once a turn's attempts are spent, just before the clean start that answers.
+struct BeforeCleanStart(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl TelemetrySink for BeforeCleanStart {
+    fn emit(&self, event: TelemetryEvent) {
+        if event.name == "recovery_turn" {
+            let step = self.0.lock().unwrap().take();
+            step.expect("one clean start")();
+        }
+    }
+}
+
+/// A chat whose turns stand still after reading the send, until their attempts are spent. Then
+/// `drain` has somebody else put the chat's waiting sends into its history: the turn can still be
+/// refused, so this one keeps waiting.
+fn standing_still(drain: fn(&Arc<Daemon>)) -> (World, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::hosted(dir, clock.clone(), |daemon, model| {
+        let mut config = host_config_from_daemon(&daemon, vec![]);
+        config.stall_ms = 2_000;
+        let own = Arc::clone(&daemon);
+        let drained = Box::new(move || {
+            let root = own.bundle().root();
+            assert_eq!(waiting_in(root), 1);
+            drain(&own);
+            assert_eq!(waiting_in(root), 1);
+        });
+        let model = Arc::new(StandsStill(model));
+        Host::new(HostParts {
+            config,
+            store: daemon.arc_store().unwrap(),
+            friends: Arc::new(BundleFriends::new(daemon.bundle().root())),
+            clock: daemon.clock(),
+            runner: Arc::new(DaemonTurnRunner::new(daemon, model, LaneName::Outward)),
+            telemetry: Arc::new(BeforeCleanStart(Mutex::new(Some(drained)))),
+        })
+    });
+    (world, clock)
+}
+
+fn another_turn(daemon: &Arc<Daemon>) {
+    let mut request = TurnRequest::new(CHAT, "Anything new?");
+    request.inbound_key = Some("another".into());
+    request.trust = Trust::Friend;
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
+    let ended = daemon.run_turn(&request, &model).unwrap();
+    assert_eq!(ended.status, "completed");
+}
+
+fn a_note(daemon: &Arc<Daemon>) {
+    let now = daemon.clock().now_ms();
+    let notes = daemon.outbound_recorder("steer_session");
+    let (_, _, kept) = notes.note(CHAT, "cli:w", "1", "The tide is out.", now);
+    assert_eq!(kept, SessionRecord::Recorded);
 }
 
 fn after_live_send(model: ScriptedModel) -> World {
-    let (world, _) = World::at_send_time();
-    after_live_send_in(world, model)
+    after_live_send_in(World::at_send_time().0, model)
 }
 
 fn after_live_send_in(world: World, model: ScriptedModel) -> World {
@@ -444,36 +517,33 @@ fn a_broken_loop_followed_by_a_refused_recovery_keeps_the_send() {
 
 #[test]
 fn a_refused_clean_start_after_the_last_attempt_keeps_the_send() {
-    for refused in [true, false] {
-        let (world, _) = World::at_send_time();
-        let store = world.daemon.arc_store().unwrap();
-        let world = after_live_send_in(
-            world,
-            ScriptedModel::new(Box::new(move |request, _| {
-                if request.messages.len() > 1 {
-                    give_up(&store);
-                    return Err(ModelError::Invalid("PRIVATE interrupted".into()));
-                }
-                if refused {
-                    return Err(ModelError::Refused("safety".into()));
-                }
-                Ok(reply(0))
-            })),
-        );
-        let last = world.outbox.sent().last().unwrap().1.clone();
-        if refused {
-            assert_eq!(last, ouro_sense_host::runner::REFUSAL_REPLY);
-            check_refused_send(&world);
-        } else {
-            assert_eq!(last, "Noted.");
-            let now = world.daemon.clock().now_ms();
-            let exchange = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
-            assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
-            assert_eq!(waiting(&world), 0);
-        }
-        let delivered = world.outbox.sent();
-        assert_eq!(delivered.iter().filter(|(_, text)| text == LINE).count(), 1);
-    }
+    let refused = ScriptedModel::failing(ModelError::Refused("safety".into()));
+    let world = after_live_send_in(standing_still(another_turn).0, refused);
+    assert_eq!(
+        world.outbox.sent().last().unwrap().1,
+        ouro_sense_host::runner::REFUSAL_REPLY
+    );
+    check_refused_send(&world);
+    assert_eq!(waiting(&world), 0);
+}
+
+#[test]
+fn an_answered_clean_start_after_the_last_attempt_keeps_the_send() {
+    let answered = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
+    let world = after_live_send_in(standing_still(another_turn).0, answered);
+    let delivered = world.outbox.sent();
+    assert_eq!(delivered.last().unwrap().1, "Noted.");
+    assert_eq!(delivered.iter().filter(|(_, text)| text == LINE).count(), 1);
+    let now = world.daemon.clock().now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
+    assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
+    assert_eq!(waiting(&world), 0);
+    let store = world.daemon.arc_store().unwrap();
+    let spent = "SELECT count(*) AS n FROM turn_attempts WHERE status = 'abandoned'";
+    let spent = store
+        .query_readonly(spent, QueryOptions::default())
+        .unwrap();
+    assert_eq!(spent.rows[0]["n"], 1, "its attempts are still spent");
 }
 
 /// Another attempt has the turn, so the one left behind settles nothing when it comes back.
@@ -565,19 +635,17 @@ fn check_refused_send(world: &World) {
 
 #[test]
 fn interrupted_approval_recovery_keeps_the_delivered_send() {
-    check_refused_approval_recovery(false);
+    check_refused_approval_recovery(World::at_send_time());
 }
 
 #[test]
 fn approval_recovery_after_the_last_attempt_keeps_the_delivered_send() {
-    check_refused_approval_recovery(true);
+    check_refused_approval_recovery(standing_still(a_note));
 }
 
-fn check_refused_approval_recovery(last_attempt: bool) {
-    let (world, clock) = World::at_send_time();
+fn check_refused_approval_recovery((world, clock): (World, Arc<ManualClock>)) {
     let host = world.daemon.sense_host().unwrap();
-    let journal = world.daemon.arc_store().unwrap();
-    let script = ScriptedModel::new(Box::new(move |request, step| {
+    let script = ScriptedModel::new(Box::new(|request, step| {
         if step == 0 {
             return Ok(vec![
                 ModelEvent::Block(ContentBlock::tool_use("reserve", "book", json!({}))),
@@ -586,9 +654,6 @@ fn check_refused_approval_recovery(last_attempt: bool) {
         }
         if request.messages.len() == 1 {
             return Err(ModelError::Refused("safety".into()));
-        }
-        if last_attempt && step == 1 {
-            give_up(&journal);
         }
         Ok(vec![
             ModelEvent::TextDelta("PRIVATE repeating".into()),
@@ -620,6 +685,7 @@ fn check_refused_approval_recovery(last_attempt: bool) {
     assert_eq!(calls.last().unwrap().messages.len(), 1);
     assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
     check_refused_send(&world);
+    assert_eq!(waiting(&world), 0);
 }
 
 #[test]

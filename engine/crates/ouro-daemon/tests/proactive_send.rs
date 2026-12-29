@@ -726,6 +726,17 @@ impl World {
     }
 
     fn in_dir(dir: tempfile::TempDir, clock: Arc<dyn ouro_core::Clock>) -> Self {
+        Self::hosted(dir, clock, |daemon, model| {
+            build_sense_host(daemon, model, LaneName::Outward, vec![]).unwrap()
+        })
+    }
+
+    /// With the sense host that `host` makes.
+    fn hosted(
+        dir: tempfile::TempDir,
+        clock: Arc<dyn ouro_core::Clock>,
+        host: impl FnOnce(Arc<Daemon>, Arc<SeeingModel>) -> Host,
+    ) -> Self {
         let root = bundle(dir.path());
         let daemon = Arc::new(
             Daemon::open(&root)
@@ -734,14 +745,7 @@ impl World {
                 .with_extra_tools(Arc::new(Book)),
         );
         let model = Arc::new(SeeingModel::default());
-        let executor: Arc<dyn ModelExecutor> = model.clone();
-        let host = build_sense_host(
-            Arc::clone(&daemon),
-            Arc::clone(&executor),
-            LaneName::Outward,
-            vec![],
-        )
-        .unwrap();
+        let host = host(Arc::clone(&daemon), Arc::clone(&model));
         // A control server would attach it too, and start a scheduler that takes the due tasks a
         // test means to run with its own.
         daemon.attach_sense_host(host.clone());
