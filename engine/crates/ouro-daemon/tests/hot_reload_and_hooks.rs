@@ -623,7 +623,8 @@ fn doctor_names_friend_files_that_claim_one_sender() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let friend = |name: &str, ids: &str| {
-        format!(r#"{{"id":"{name}","name":"{name}","trustLevel":"friend","externalIds":[{ids}]}}"#)
+        let trust = if name == "noa" { "stranger" } else { "friend" };
+        format!(r#"{{"id":"{name}","name":"{name}","trustLevel":"{trust}","externalIds":[{ids}]}}"#)
     };
     let phone = |provider: &str, number: &str| {
         format!(r#"{{"provider":"{provider}","externalId":"{number}"}}"#)
@@ -636,6 +637,9 @@ fn doctor_names_friend_files_that_claim_one_sender() {
         ("kim", phone("telegram", "15550100004")),
         ("lee", in_tenant("tenant-a")),
         ("sam", in_tenant("tenant-b")),
+        // The same access, so it changes nobody's: people share phones.
+        ("pat", phone("phone", "+15550100005")),
+        ("rob", phone("imessage", "+15550100005")),
     ] {
         write(&root, &format!("friends/{file}.json"), &friend(file, &ids));
     }
@@ -644,7 +648,9 @@ fn doctor_names_friend_files_that_claim_one_sender() {
     let named: Vec<_> = (found.iter())
         .filter(|x| x["code"] == "friends_share_a_sender")
         .collect();
-    assert_eq!(named.len(), 1, "{found:?}");
+    assert_eq!(named.len(), 2, "{found:?}");
+    let severity = [&named[0]["severity"], &named[1]["severity"]];
+    assert_eq!(severity, ["error", "warning"], "{found:?}");
     let says = named[0]["message"].as_str().unwrap();
     assert!(
         says.contains("friends/max.json") && says.contains("friends/noa.json"),
