@@ -104,6 +104,11 @@ fn a_turn_too_long_for_the_model_leaves_out_its_own_steps_and_stays_masked() {
 }
 
 #[test]
+fn a_turn_too_long_behind_older_chat_leaves_out_both() {
+    check_refused_approval(Refusal::OwnStepsToo);
+}
+
+#[test]
 fn a_send_between_approval_retirement_and_host_settlement_cannot_erase_another() {
     check_refused_approval(Refusal::HostWindow);
 }
@@ -119,13 +124,17 @@ enum Refusal {
     Overflow,
     Retry,
     OwnSteps,
+    /// Its own steps are still too long once the older chat is left out.
+    OwnStepsToo,
     HostWindow,
     LiveWindow,
 }
 
 fn check_refused_approval(case: Refusal) {
     let (world, clock) = World::at_send_time();
-    let overflow = matches!(case, Refusal::Overflow | Refusal::Retry | Refusal::OwnSteps);
+    let own_steps = matches!(case, Refusal::OwnSteps | Refusal::OwnStepsToo);
+    let overflow = own_steps || matches!(case, Refusal::Overflow | Refusal::Retry);
+    let overflows = 1 + usize::from(case == Refusal::OwnStepsToo);
     if overflow {
         // In the retry case the overflow cut lands just after the first opening.
         let earlier = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
@@ -190,14 +199,16 @@ fn check_refused_approval(case: Refusal) {
     let refusing = ScriptedModel::new(Box::new(move |request, step| {
         if overflow {
             match step {
-                0 => return Err(ModelError::ContextOverflow("too long".into())),
-                1 => {
+                n if n < overflows => {
+                    return Err(ModelError::ContextOverflow("too long".into()));
+                }
+                n if n == overflows => {
                     return Ok(vec![
                         ModelEvent::TextDelta("PRIVATE checkpoint".into()),
                         ModelEvent::Stop(StopReason::MaxTokens),
                     ]);
                 }
-                2 => assert!(
+                n if n == overflows + 1 => assert!(
                     request
                         .messages
                         .last()
@@ -306,7 +317,10 @@ fn check_refused_approval(case: Refusal) {
             .unwrap()
     };
     assert_eq!(report.status, "refused");
-    assert_eq!(refusing.call_count(), if overflow { 3 } else { 1 });
+    assert_eq!(
+        refusing.call_count(),
+        if overflow { overflows + 2 } else { 1 }
+    );
     assert!(store.turn_refused(&original.inbound_key).unwrap());
     let calls = refusing.requests();
     assert!(
@@ -324,11 +338,15 @@ fn check_refused_approval(case: Refusal) {
             calls[0].messages.len(),
             calls[1].messages.len()
         );
-        assert!(calls[1].messages.len() < calls[0].messages.len());
+        for pair in calls[..=overflows].windows(2) {
+            assert!(pair[1].messages.len() < pair[0].messages.len());
+        }
         // Whatever was cut, the model still has the question and the call it goes on from.
-        let retried = &calls[1].messages;
+        let retried = &calls[overflows].messages;
         let partial = |m: &ouro_core::Message| m.text().contains("PRIVATE partial reply");
-        assert_eq!(retried.iter().any(partial), case != Refusal::OwnSteps);
+        assert_eq!(retried.iter().any(partial), !own_steps);
+        let told = |m: &ouro_core::Message| m.text().contains("This turn's oldest steps");
+        assert_eq!(retried.iter().any(told), own_steps);
         assert!(retried.iter().any(|m| m.text().contains("PRIVATE booking")));
         assert!(retried.iter().any(|m| {
             let mut blocks = m.content.iter();
