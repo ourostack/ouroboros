@@ -31,8 +31,10 @@ pub struct Written {
     pub moves: u64,
     /// When it last had an answer to a request, even one whose asker had given up.
     pub answered_ms: u64,
-    /// When its scheduler last went round.
+    /// When its scheduler last went round, or got through a step of a round.
     pub ticked_ms: u64,
+    /// When this was written.
+    pub written_ms: u64,
 }
 
 impl Progress {
@@ -46,6 +48,8 @@ impl Progress {
         self.moved();
     }
 
+    /// The scheduler went round, or got through a step of a round. Only its own thread may say so,
+    /// or another that still moves would hide that it is stuck.
     pub(crate) fn ticked(&self, now_ms: u64) {
         self.ticked_ms.store(now_ms, Ordering::Relaxed);
     }
@@ -57,12 +61,18 @@ impl Progress {
     }
 
     /// Writes it whole or not at all, so a reader never finds half of it.
-    pub(crate) fn write(&self, bundle: &Path, started_at_ms: u64) -> std::io::Result<()> {
+    pub(crate) fn write(
+        &self,
+        bundle: &Path,
+        started_at_ms: u64,
+        now_ms: u64,
+    ) -> std::io::Result<()> {
         let now = Written {
             started_at_ms,
             moves: self.moves.load(Ordering::Relaxed),
             answered_ms: self.answered_ms.load(Ordering::Relaxed),
             ticked_ms: self.ticked_ms.load(Ordering::Relaxed),
+            written_ms: now_ms,
         };
         let (path, new) = (bundle.join(FILE), bundle.join("state/progress.json.new"));
         std::fs::write(&new, serde_json::to_vec(&now)?)?;
@@ -87,7 +97,10 @@ mod tests {
     fn a_daemons_progress_is_read_back_and_never_taken_for_anothers() {
         let dir = tempfile::tempdir().unwrap();
         let progress = Progress::default();
-        assert!(progress.write(dir.path(), 7).is_err(), "no state folder");
+        assert!(
+            progress.write(dir.path(), 7, 50).is_err(),
+            "no state folder"
+        );
         std::fs::create_dir(dir.path().join("state")).unwrap();
         assert_eq!(read(dir.path(), 7), None);
         assert_eq!(progress.ticked_ms_ago(50), None);
@@ -95,12 +108,13 @@ mod tests {
         progress.answered(30);
         progress.ticked(40);
         assert_eq!(progress.ticked_ms_ago(50), Some(10));
-        progress.write(dir.path(), 7).unwrap();
+        progress.write(dir.path(), 7, 50).unwrap();
         let written = Written {
             started_at_ms: 7,
             moves: 2,
             answered_ms: 30,
             ticked_ms: 40,
+            written_ms: 50,
         };
         assert_eq!(read(dir.path(), 7), Some(written));
         assert_eq!(read(dir.path(), 8), None);

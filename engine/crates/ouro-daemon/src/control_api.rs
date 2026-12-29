@@ -474,6 +474,9 @@ impl ControlServer {
             turns: ApiTurns::default(),
         });
 
+        // It has kept nobody waiting yet.
+        state.daemon.progress.answered(started_at_ms);
+
         // Notes a grant, so a build that loses it can tell.
         state.full_disk_access();
 
@@ -499,6 +502,9 @@ impl ControlServer {
             write_descriptor(daemon.bundle().root(), &desc).map_err(|e| {
                 DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
             })?;
+            // A minder can look from here on.
+            let shown = Arc::downgrade(&state);
+            std::thread::spawn(move || show_progress(&shown));
         }
 
         let sched_handle =
@@ -538,24 +544,6 @@ impl ControlServer {
                 }
             }
         });
-
-        // It has kept nobody waiting yet.
-        state.daemon.progress.answered(started_at_ms);
-        if config.write_descriptor {
-            let shown = Arc::downgrade(&state);
-            std::thread::spawn(move || {
-                while let Some(state) = shown.upgrade() {
-                    if state.stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let bundle = state.daemon.bundle().root().to_path_buf();
-                    // Unwritten, it only shows a minder no progress; the next one may do.
-                    let _ = state.daemon.progress.write(&bundle, started_at_ms);
-                    drop(state);
-                    std::thread::sleep(crate::heart::progress::WRITE_EVERY);
-                }
-            });
-        }
 
         let (conn_state, busy) = (Arc::clone(&state), Arc::clone(&state));
         let accept = AcceptLoop::start(
@@ -617,6 +605,31 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Keeps `state/progress.json` up to date until the daemon stops.
+fn show_progress(shown: &Weak<ServerState>) {
+    let mut failed = false;
+    while let Some(state) = shown.upgrade() {
+        if state.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let (daemon, now) = (&state.daemon, state.daemon.clock().now_ms());
+        let bundle = daemon.bundle();
+        let wrote = daemon
+            .progress
+            .write(bundle.root(), state.started_at_ms, now);
+        // Told once, not at every try. A minder sees by the record's age that it is behind.
+        if let (Err(error), false) = (&wrote, failed) {
+            daemon.telemetry_sink().emit(
+                TelemetryEvent::new("control_api", "progress_not_written", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
+        failed = wrote.is_err();
+        drop(state);
+        std::thread::sleep(crate::heart::progress::WRITE_EVERY);
     }
 }
 
@@ -3218,7 +3231,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, clock, daemon, server) = serve(dir.path());
         let shown = || {
-            daemon.progress.write(&root, T0).unwrap();
+            daemon.progress.write(&root, T0, T0).unwrap();
             crate::heart::progress::read(&root, T0).unwrap()
         };
         assert_eq!(shown().answered_ms, T0, "it has kept nobody waiting yet");
@@ -3238,6 +3251,34 @@ mod tests {
         }
         assert_eq!(shown().answered_ms, T0 + 1_000);
         assert!(shown().moves >= 2, "{:?}", shown());
+    }
+
+    #[test]
+    fn progress_that_cannot_be_written_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        // In the way of the file.
+        fs::create_dir_all(root.join("state/progress.json/taken")).unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        daemon.capture_test_telemetry();
+        let _server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let told = || {
+            let events = daemon.telemetry();
+            let told = events.iter().filter(|e| e.name == "progress_not_written");
+            told.count()
+        };
+        let began = Instant::now();
+        while told() == 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), 1);
     }
 
     #[test]
