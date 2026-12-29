@@ -81,12 +81,17 @@ function killGroups(): void {
   for (const group of groups) refusal(-group, "SIGKILL")
 }
 
+/** Whether we run in the daemon's launchd job. When that ends, even by a crash, launchd ends what is left in its group. */
+export function inLaunchdJob(): boolean {
+  return process.env.XPC_SERVICE_NAME === DAEMON_PLIST_LABEL
+}
+
 /**
  * Under the daemon's launchd job, kills `group` when this process exits: launchd ends what is left in the job's own
  * group, and would miss a command in a group of its own. Call what it returns once the command has ended.
  */
 export function endWithUs(group: number): () => void {
-  if (process.env.XPC_SERVICE_NAME !== DAEMON_PLIST_LABEL) return () => undefined
+  if (!inLaunchdJob()) return () => undefined
   if (groups.size === 0) process.on("exit", killGroups)
   groups.add(group)
   return () => {
