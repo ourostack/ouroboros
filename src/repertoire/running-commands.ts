@@ -38,11 +38,11 @@ export function commandIsKept(pid: number): boolean {
 export function commandStarted(pid: number, stop: () => void, isKept?: () => boolean): () => void {
   let done!: () => void
   const over = new Promise<void>((resolve) => { done = resolve })
-  if (onTermToo && running.size === 0) process.on("SIGTERM", onTerm)
+  if (onTermToo && running.size === 0) for (const signal of ENDINGS) process.on(signal, onTerm)
   running.set(pid, { stop, over, isKept })
   return () => {
     running.delete(pid)
-    if (running.size === 0) process.removeListener("SIGTERM", onTerm)
+    if (running.size === 0) stopListening()
     done()
   }
 }
@@ -82,17 +82,24 @@ async function endAll(): Promise<void> {
   process.removeListener("exit", killLeft)
 }
 
-function onTerm(): void {
+// SIGHUP is what closing a terminal's window sends.
+const ENDINGS = ["SIGTERM", "SIGHUP"] as const
+
+function stopListening(): void {
+  for (const signal of ENDINGS) process.removeListener(signal, onTerm)
+}
+
+function onTerm(signal: NodeJS.Signals): void {
   if (ending) return
   void endCommands().then(() => {
-    process.removeListener("SIGTERM", onTerm)
-    process.kill(process.pid, "SIGTERM")
+    stopListening()
+    process.kill(process.pid, signal)
   })
 }
 
 /**
- * For a process that has no other answer to SIGTERM: its commands end before it does. Nothing listens while no command
- * runs, so a stuck process still ends at once.
+ * For a process that has no other answer to SIGTERM or SIGHUP: its commands end before it does. Nothing listens while no
+ * command runs, so a stuck process still ends at once.
  */
 export function endCommandsOnTerm(): void {
   onTermToo = true
