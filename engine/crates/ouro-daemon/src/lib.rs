@@ -103,8 +103,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 pub use control_api::{
-    ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus, read_descriptor,
-    remove_descriptor, write_descriptor,
+    BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
+    read_descriptor, remove_descriptor, write_descriptor,
 };
 pub use conversations::{ConversationPage, ConversationSummary};
 pub use credentials::{

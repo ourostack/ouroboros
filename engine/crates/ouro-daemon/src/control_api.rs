@@ -2525,6 +2525,14 @@ pub struct ControlClient {
     turn_timeout: Duration,
     agent: ureq::Agent,
     turn_agent: ureq::Agent,
+    backup_agent: ureq::Agent,
+}
+
+/// A daemon's rejection is distinct from a backup whose result the caller did not receive.
+#[derive(Debug)]
+pub enum BackupError {
+    Rejected(String),
+    Unconfirmed(String),
 }
 
 impl ControlClient {
@@ -2543,6 +2551,11 @@ impl ControlClient {
             turn_timeout,
             agent: build_control_agent(read_timeout),
             turn_agent: build_control_agent(turn_timeout),
+            // A database copy has no turn deadline; connect and write remain bounded.
+            backup_agent: ureq::AgentBuilder::new()
+                .timeout_connect(CONTROL_CONNECT_TIMEOUT)
+                .timeout_write(CONTROL_WRITE_TIMEOUT)
+                .build(),
         }
     }
 
@@ -2559,6 +2572,13 @@ impl ControlClient {
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
         self.turn_agent = build_control_agent(timeout);
+        self
+    }
+
+    /// Bounds waiting for a backup response without changing any turn or status deadline.
+    /// A timeout does not cancel the daemon's backup.
+    pub fn with_backup_timeout(mut self, timeout: Duration) -> Self {
+        self.backup_agent = build_control_agent(timeout);
         self
     }
 
@@ -2686,9 +2706,37 @@ impl ControlClient {
     /// verified copy at `state/backups/ouro-<UTC time>.db`, keeping the newest `keep` backups
     /// (default 7, at most 100). Returns the receipt: `path`, `bytes`, `sha256`, `integrity_ok`,
     /// `created_at_ms`, `keep`, `pruned` and a one-line `summary`.
-    pub fn backup(&self, keep: Option<usize>) -> std::result::Result<Value, String> {
+    /// Waits for the real receipt, independently of the turn timeout. If the connection
+    /// breaks, the backup may still finish: list and verify existing backups, rather than
+    /// requesting another one.
+    pub fn backup(&self, keep: Option<usize>) -> std::result::Result<Value, BackupError> {
         let body = keep.map_or_else(|| json!({}), |keep| json!({"keep": keep}));
-        expect_200(self.post_turn("/v1/backup", &body))
+        let response = self
+            .backup_agent
+            .post(&format!("{}/v1/backup", self.base_url))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        let response = match response {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(BackupError::Unconfirmed(t.to_string()));
+            }
+        };
+        let status = response.status();
+        let confirmed = (200..300).contains(&status);
+        let (_, value) = parse_client_resp(Ok(response)).map_err(|problem| {
+            if confirmed {
+                BackupError::Unconfirmed(problem)
+            } else {
+                BackupError::Rejected(problem)
+            }
+        })?;
+        if confirmed {
+            Ok(value)
+        } else {
+            Err(BackupError::Rejected(status_error(status, &value)))
+        }
     }
 
     /// Counts one use of an agent-facing surface in the daemon's usage ledger.
