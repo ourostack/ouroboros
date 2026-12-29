@@ -1,12 +1,21 @@
 // Run from the pinned Desk root. No report file, session, or bundle is passed to Node.
 import { readFileSync } from "node:fs"
 import { withoutFences } from "./mcp/src/desk/card-text.js"
-import { ghRunner } from "./mcp/src/factory/flush.js"
+import { chooseAccount, ghRunner } from "./mcp/src/factory/flush.js"
 import { isGeneric, normalizeTitle, rewritePrivate } from "./mcp/src/factory/kaizen-file.js"
 import { fileToolIssue, ownedToolFor, OWNED_TOOLS, toolIssueFingerprint } from "./mcp/src/factory/tool-issue-file.js"
 
 const gh = ghRunner()
-const runner = (args, options) => gh(args[0] === "api" ? [...args, "--hostname", "github.com"] : args, options)
+let token
+const runner = (args, options) => args[0] === "api" ? gh([...args, "--hostname", "github.com"], { token, ...options }) : gh(args, options)
+
+// gh's active account may be signed out while another one works. Without one, gh's own stays in use.
+async function signIn(repo) {
+  const chosen = await chooseAccount({ store: repo, runner })
+  if (chosen.result !== "account_found") return
+  const auth = await runner(["auth", "token", "--user", chosen.account])
+  if (auth.code === 0) token = auth.stdout.trim() || undefined
+}
 const local = note => ({ result: "not_filed", note: `Nothing filed publicly. ${note}` })
 const unknown = { claim: "unknown", claim_note: "Could not verify the claim. Check the issue before taking it." }
 
@@ -75,7 +84,14 @@ async function claim({ repo, number, route }) {
   }
 }
 
-const holdsPrivate = text => !isGeneric(text) || rewritePrivate(text).text !== text
+// Places on a person's machine that Desk's rewrite leaves in.
+const PLACES = [
+  /(?<![\w./~}>])\/(?:root|var\/root|mnt|media|run\/media|net|cygdrive)\//u,
+  /(?<![\w./:])\/\/[\w.-]+\/[^\s/]/u,
+  /\b(?:smb|afp|nfs|cifs|file):\/\//iu,
+  /(?<![\w-])-(?:home|root|mnt|media|Volumes)-\w/u,
+]
+const holdsPrivate = text => !isGeneric(text) || rewritePrivate(text).text !== text || PLACES.some(place => place.test(text))
 
 // Desk's own look finds only issues it labelled, and GitHub drops the label when the account
 // can't push to the repository. A person's issue never had one.
@@ -101,10 +117,28 @@ async function covering({ repo, number }) {
   return issue?.state === "OPEN" ? issue.url : undefined
 }
 
-async function report({ check, product, title, body, previous }) {
-  if (check !== undefined) {
-    const issue = target(check)
-    return issue ? { url: check, ...await claim(issue) } : unknown
+async function checked(url) {
+  const issue = target(url)
+  if (!issue) return unknown
+  let found = await claim(issue)
+  if (found === unknown) {
+    await signIn(issue.repo)
+    found = await claim(issue)
+  }
+  return { url, ...found }
+}
+
+async function report({ check, returned, product, title, body, previous }) {
+  if (check !== undefined) return checked(check)
+  if (returned !== undefined) {
+    const issue = await checked(returned)
+    if (issue.claim !== "closed") return issue
+    try {
+      const open = await covering(target(returned))
+      return target(open) ? await checked(open) : issue
+    } catch {
+      return { url: returned, ...unknown }
+    }
   }
   const tool = ownedToolFor(product)
   if (!tool) return local("No owned queue for this component. Keep it on your desk.")
@@ -112,6 +146,7 @@ async function report({ check, product, title, body, previous }) {
   const repo = OWNED_TOOLS[tool]
   const prior = target(previous)
   if (previous != null && !prior) return local("Check the invalid issue link on this offer before retrying.")
+  await signIn(repo)
   if (prior) {
     if (prior.repo !== repo) return local("This report already links to a different repository. Check its fingerprint.")
     const issue = await read(prior.route).catch(() => null)

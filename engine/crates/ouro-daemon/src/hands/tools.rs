@@ -1934,6 +1934,10 @@ impl DaemonTools {
             )?;
             if let Some(url) = result["issue_url"].as_str() {
                 result["issue"] = friction_issue::check(desk().as_deref(), url);
+            } else if let Some(issue) =
+                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+            {
+                result["issue"] = issue;
             }
             return Ok(self.friction_receipt(result));
         }
@@ -1985,6 +1989,18 @@ impl DaemonTools {
                 friction_issue::local("To file publicly, supply both public_title and public_body.")
             }
         };
+        if issue["url"].is_string() {
+            result.as_object_mut().map(|r| r.remove("linked_issue"));
+        } else if let Some(earlier) =
+            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+        {
+            if earlier["url"].is_string() {
+                issue = earlier;
+            } else {
+                let note = [&issue["note"], &earlier["note"]].map(|n| n.as_str().unwrap_or(""));
+                issue["note"] = json!(note.join(" "));
+            }
+        }
         // A slow or failed lookup must never lose an already confirmed issue link.
         if let Some(url) = issue["url"].as_str()
             && issue["claim"].is_null()
