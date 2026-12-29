@@ -510,19 +510,22 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn refusal_settled(&self, session: &str) {
         let session = self.daemon.canonical_session(session).into_owned();
-        let lock = self.daemon.session_lock(&session);
-        if let Ok(_guard) = lock.try_lock() {
-            return self.daemon.drain_outbound_records(&session);
+        let drained = |daemon: &Daemon, session: &str| {
+            let lock = daemon.session_lock(session);
+            let free = daemon.take_session(&lock, session);
+            if free.is_some() {
+                daemon.drain_outbound_records(session);
+            }
+            free.is_some()
+        };
+        if drained(&self.daemon, &session) {
+            return;
         }
         // Another turn has the chat, and can keep it for as long as its model's sign-in is
-        // refused. It need not drain, so this still takes its own turn, but no one waits for it.
+        // refused, or die holding it. It need not drain, so this still takes its own turn, but
+        // no one waits for it.
         let daemon = Arc::clone(&self.daemon);
-        std::thread::spawn(move || {
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            daemon.drain_outbound_records(&session);
-        });
+        std::thread::spawn(move || while !drained(&daemon, &session) {});
     }
 
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
