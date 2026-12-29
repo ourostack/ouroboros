@@ -861,15 +861,17 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
     // Made up: it opens nothing. The companion a person reads gets the working link; what an agent
     // reads of its promises hides the key and says how to read it.
     let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
     let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
     let mut owed = store.list("obligations").unwrap().remove(0);
     owed.body["title"] = json!(format!("Update {link}"));
     owed.body["steps"] = json!([{"step": format!("read {link}"), "done": null}]);
-    owed.body["note"] = json!(format!("it is at {link}"));
+    owed.body["note"] = json!(format!("it is at {link}, key {secret}"));
     store
         .put_record("obligations", &owed.id, &owed.body)
         .unwrap();
     let whole = client.obligations().unwrap();
+    assert!(!whole.to_string().contains(&secret), "{whole}");
     assert_eq!(whole["outward"][0]["title"], format!("Update {link}"));
     let acted = client.action("inspect_obligations", &json!({})).unwrap();
     for shown in [&acted["data"], &daemon.obligations_snapshot().unwrap()] {

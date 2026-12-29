@@ -4201,11 +4201,10 @@ impl Daemon {
 
     /// Every promise, for an agent's session to read: the keys in its links are hidden.
     pub fn obligations_snapshot(&self) -> Result<Value> {
-        let whole = self.redactor.redact_value(&self.promises_whole()?);
-        Ok(recent_exchange::records_elsewhere(&whole))
+        Ok(recent_exchange::records_elsewhere(&self.promises_whole()?))
     }
 
-    /// Every promise with its links whole, for the companion apps a person reads.
+    /// Every promise with its links whole and secrets redacted, for the companion apps a person reads.
     pub(crate) fn promises_whole(&self) -> Result<Value> {
         let Some(arc) = self.open_arc_readonly()? else {
             return Ok(json!({"outward": [], "inner": [], "total": 0}));
@@ -4251,7 +4250,8 @@ impl Daemon {
             .map(|r| map_rec("inner", r))
             .collect();
         let total = outward.len() + inner.len();
-        Ok(json!({"outward": outward, "inner": inner, "total": total}))
+        let promises = json!({"outward": outward, "inner": inner, "total": total});
+        Ok(self.redactor.redact_value(&promises))
     }
 
     /// What the agent cares about, as it wrote it in `cares.md`, for the companions: `{"text"}`
