@@ -354,14 +354,27 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
     if fs::read_to_string(&file).map_err(|e| e.to_string())? != definition(bundle, &exe)? {
         return Ok(None);
     }
-    let run = &launchd::system;
-    if run("systemctl", &["--user", "is-active", &name]).is_err() {
+    stop_unit(&launchd::system, &name, &file)
+}
+
+/// The unit, if it was running or on its way to. One that failed waits a moment before systemd
+/// starts it again, and that wait isn't `active`.
+fn stop_unit(run: Runner<'_>, name: &str, file: &Path) -> Result<Option<String>, String> {
+    let Ok(state) = run(
+        "systemctl",
+        &["--user", "show", "--property=ActiveState", "--value", name],
+    ) else {
         // An interrupted install may have left only a file and a detached daemon.
         return Ok(None);
+    };
+    let idle = matches!(state.trim(), "" | "inactive" | "failed");
+    match check_unit(run, name, file) {
+        Err(_) if idle => return Ok(None),
+        checked => checked?,
     }
-    check_unit(run, &name, &file)?;
-    run("systemctl", &["--user", "stop", &name])?;
-    Ok(Some(name))
+    // Even an idle one: it may have been between two tries when it was asked.
+    run("systemctl", &["--user", "stop", name])?;
+    Ok((!idle).then(|| name.to_string()))
 }
 
 /// The installed systemd unit, if any, and what to tell the caller. `launchd::start` loads
