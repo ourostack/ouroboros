@@ -1,8 +1,9 @@
 import { isReplayIdentity, isReplayWindowOpen } from "../a2a/replay-harness"
 import type { AttentionItem } from "../arc/attention-types"
 import { getAgentRoot } from "../heart/identity"
+import { readAwaitDefinition } from "../heart/awaiting/await-files"
 import { emitNervesEvent } from "../nerves/runtime"
-import { isRehearsalTurn, rehearsalFriend } from "./mcp-write-guard"
+import { isRehearsalTurn } from "./mcp-write-guard"
 import type { ToolContext } from "./tools-base"
 
 type Target = (args: Record<string, unknown>, ctx: ToolContext) => unknown
@@ -16,9 +17,18 @@ const surfaceTarget: Target = (args, ctx) => {
   return held.find((item) => item.friendName.toLowerCase() === named)?.friendId ?? args.friendId
 }
 
-/** A question for the owner goes to the release test's own file while its window is open, and to the owner's real chat after that. */
-const awaitTarget: Target = (args, ctx) =>
-  args.verdict === "ask_owner" && !isReplayWindowOpen(ctx.agentRoot ?? getAgentRoot(), rehearsalFriend(ctx)!) ? null : undefined
+/**
+ * Closing a reminder tells whoever filed it, so a rehearsal closes only a rehearsal's. A question for the owner goes to the
+ * release test's own file while that filer's window is open, and to the owner's real chat after that.
+ */
+const awaitTarget: Target = (args, ctx) => {
+  if (args.verdict !== "yes" && args.verdict !== "ask_owner") return undefined
+  const root = ctx.agentRoot ?? getAgentRoot()
+  const waiting = readAwaitDefinition(root, String(args.name))
+  if (!waiting) return undefined
+  const filer = waiting.filed_for_friend_id ?? null
+  return args.verdict === "ask_owner" && filer && !isReplayWindowOpen(root, filer) ? null : filer
+}
 
 /** What a rehearsal may run of the CLIs that can message someone or wake an agent: only what reads. Anything else is refused, so a new command is too. */
 const AGENT_CLI = /^(?:ouro|ouro-v2|ouro\.bot|shepherd)$/
@@ -26,9 +36,14 @@ const AGENT_CLI_READS: ReadonlySet<string> = new Set([
   "help", "--help", "-h", "version", "--version", "status", "whoami", "changelog", "doctor", "sessions", "session list", "thoughts", "logs", "nerves-review",
   "attention", "attention show", "attention history", "private status", "private decisions", "habit list", "habit runs", "habit inspect", "habit summary", "friend list", "friend show",
   "desk status", "desk search", "desk recall", "work card", "obligations", "memory search", "mcp list", "models", "list", "show", "read", "search", "messages", "session",
+  "mailbox list", "mailbox read", "peer-board", "workflows", "quota status", "quota plan", "wakes status",
 ])
+/** Commands that read only when nothing follows them: `approvals decide` and `wakes poll` act. */
+const AGENT_CLI_WHOLE_READS: ReadonlySet<string> = new Set(["approvals", "approvals --json", "quota", "wakes"])
 /** Programs whose arguments are data, so an agent CLI named there isn't being run. */
-const ONLY_TEXT = /^(?:grep|egrep|fgrep|rg|cat|head|tail|ls|echo|printf|wc|sort|which|type|man|jq|less|stat|file|git|cd)$/
+const ONLY_TEXT = /^(?:grep|egrep|fgrep|rg|cat|head|tail|ls|echo|printf|wc|sort|which|type|man|jq|less|stat|file|git|cd|pgrep)$/
+/** The two forms of these programs that only read. Another `sed` script can run commands, and a bare `command` runs what follows it. */
+const ONLY_READS = /^(?:command -v\s|sed -n [\d,$]+p(?:\s+[^-\s]\S*)*$)/
 
 /** A search's quoted pattern, whose `|` separates no commands. */
 const SEARCH_PATTERN = /((?:^|[;&|\n(])\s*(?:grep|egrep|rg)\s[^;&|\n"'`]*)(["'])(?:(?!\2|\$\(|`)[^\n])*\2/g
@@ -38,12 +53,12 @@ function shellMessages(command: string): boolean {
   return command.replace(/\\\n/g, " ").replace(SEARCH_PATTERN, "$1").replace(/["'\\]/g, "").split(/[;&|\n`()]+/).some((part) => {
     const words = part.trim().split(/\s+/)
     const names = words.map((word) => word.slice(word.lastIndexOf("/") + 1).replace(/(?!^)@.*$/, ""))
-    if (ONLY_TEXT.test(names[0]!) || (names[0] === "find" && !/\s-(?:exec|ok)/.test(part))) return false
+    if (ONLY_TEXT.test(names[0]!) || ONLY_READS.test(part.trim()) || (names[0] === "find" && !/\s-(?:exec|ok)/.test(part))) return false
     const at = names.findIndex((name) => AGENT_CLI.test(name))
     if (at < 0) return false
     const rest = words.slice(words[at + 1] === "--agent" ? at + 3 : at + 1)
     const said = rest.slice(0, 2).join(" ")
-    return !(AGENT_CLI_READS.has(rest[0]!) || AGENT_CLI_READS.has(said) || (rest.length === 2 && rest[1] === "--help"))
+    return !(AGENT_CLI_READS.has(rest[0]!) || AGENT_CLI_READS.has(said) || AGENT_CLI_WHOLE_READS.has(rest.join(" ")) || (rest.length === 2 && rest[1] === "--help"))
   })
 }
 
@@ -61,12 +76,20 @@ const MESSAGE_TARGETS: Readonly<Record<string, Target>> = {
   resolve_await: awaitTarget,
   teams_send_message: () => null,
   shepherd_send: () => null,
+  shepherd_signal: () => null,
   send_session_message: () => null,
   create_session: () => null,
   answer_session_input: () => null,
   respond_to_session_plan_v2: () => null,
   save_session_automation: () => null,
   run_workflow: () => null,
+  // Every working session is asked to stop, then sent a message.
+  app_sessions_restart: (args) => args.action === "enqueue" ? null : undefined,
+  file_ouroboros_bug: () => null,
+  ado_mutate: () => null,
+  ado_batch_update: () => null,
+  ado_create_epic: () => null,
+  ado_create_issue: () => null,
   coding_spawn: () => null,
   coding_send_input: () => null,
   // The private turn it starts no longer knows it came from a rehearsal, and could write to anyone.
