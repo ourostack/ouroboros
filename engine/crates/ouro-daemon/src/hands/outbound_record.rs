@@ -1165,7 +1165,7 @@ mod tests {
             keep_split_turn(dropped, kept);
             assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
             let sends = sends_cut(dropped, kept, &unsettled, true);
-            assert_eq!(sends, [send.clone()]);
+            assert_eq!(sends, std::slice::from_ref(&send));
             history.splice(..at, sends);
         }
         // One that takes the send alone leaves the rest as it was.
