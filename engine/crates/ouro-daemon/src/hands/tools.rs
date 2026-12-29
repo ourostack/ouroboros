@@ -3336,12 +3336,12 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)
                 });
-                match message {
-                    Some(message) if result.status == SubagentStatus::Completed => {
-                        message.reported(&session);
-                    }
-                    Some(message) => message.lost(&session),
-                    None => {}
+                // What it did is known to the conversation only once `subagent_wait` hands over its
+                // report.
+                if let Some(message) = message
+                    && result.status != SubagentStatus::Completed
+                {
+                    message.lost(&session);
                 }
                 let finished_at = rt.clock.now_ms();
                 rt.telemetry.emit(

@@ -7,14 +7,15 @@
 use ouro_core::exec::Answering;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, StopReason, ToolCall, ToolContext,
-    ToolExecutor, ToolOutcome, Trust,
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
-use ouro_daemon::{Daemon, TurnRequest};
+use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -991,22 +992,27 @@ fn an_order_shown_to_a_turn_that_a_restart_cut_off_is_shown_to_it_again() {
     assert_eq!(made.content, "ordered #2");
 }
 
-/// A message whose turns failed or never replied goes to another one, which must learn what was
-/// ordered for it.
-#[test]
-fn an_order_stays_until_a_turn_on_its_message_replies() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("mock.ouro");
+/// An agent's folder in `dir`, with the shop as its server.
+fn shop_agent(dir: &Path) -> PathBuf {
+    let root = dir.join("mock.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
     let agent = json!({"name": "mock", "outward": lane, "inner": lane, "mcpServers": {"shop": {
         "command": std::env::current_exe().unwrap(),
         "args": ["--ignored", "--exact", "mcp_pays_once::mock_shop", "--nocapture"],
-        "env": {"SHOP_DIR": dir.path(), "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
+        "env": {"SHOP_DIR": dir, "SHOP_MODE": "", "SHOP_TOOLS": "looks"},
     }}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-    let daemon = Daemon::open(&root).unwrap();
+    root
+}
+
+/// A message whose turns failed or never replied goes to another one, which must learn what was
+/// ordered for it.
+#[test]
+fn an_order_stays_until_a_turn_on_its_message_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(shop_agent(dir.path())).unwrap();
     // Orders a lamp and ends with `says`, or fails. Returns what it was told of the order.
     let turn = |answers: &[&str], clean: bool, says: Option<&'static str>| {
         let model = ScriptedModel::new(Box::new(move |_, step| {
@@ -1356,6 +1362,104 @@ fn a_chat_is_told_what_its_sub_agent_got_until_that_reports() {
                 assert_eq!(own.content, "ordered #2", "{later}");
             }
         }
+    }
+}
+
+/// Calls the tool its message names, and replies with that tool's whole result.
+struct Echoes;
+
+impl ModelExecutor for Echoes {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let last = request.messages.last().unwrap();
+        let result = last.content.iter().find_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        let Some(result) = result else {
+            return SyntheticModel.complete(request, cancel);
+        };
+        let said = [
+            Ok(ModelEvent::TextDelta(result)),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ];
+        Ok(Box::new(said.into_iter()))
+    }
+}
+
+/// A sub-agent that is done has told nobody until its result is read. The chat never tried the
+/// order itself.
+#[test]
+fn a_chat_is_told_what_a_sub_agent_ordered_unless_it_read_the_result() {
+    for reads in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(shop_agent(dir.path())).unwrap();
+        let model: Arc<dyn ModelExecutor> = Arc::new(Echoes);
+        let turn = |key: &str, tool: &str, input: Value| {
+            let mut req = TurnRequest::new("cli:shop", &format!("/tool {tool} {input}"));
+            req.trust = Trust::Family;
+            req.inbound_key = Some(key.into());
+            req.answers = vec![key.into()];
+            let report = daemon.run_turn_arc(&req, Arc::clone(&model)).unwrap();
+            assert_eq!(report.status, "completed", "{report:?}");
+            report.text
+        };
+        let order = "mcp__shop__place_order";
+        let task = format!("/tool {order} {}", json!({"item": "lamp"}));
+        let spawn = json!({"task": task, "allowed_tools": [order]});
+        let spawned = turn("m1", "subagent_spawn", spawn);
+        let spawned: Value = serde_json::from_str(&spawned).expect(&spawned);
+        let id = spawned["id"].as_str().unwrap();
+        let store = daemon.arc_store().unwrap();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        loop {
+            let child = store.get_record(SUBAGENT_ARC_KIND, id).unwrap().unwrap();
+            if child.body["state"] == "finished" {
+                break;
+            }
+            assert!(Instant::now() < give_up, "{:?}", child.body);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(orders(dir.path()).len(), 1);
+        if reads {
+            let result = turn("m2", "subagent_wait", json!({"id": id}));
+            assert!(result.contains("ordered #1"), "{result}");
+        }
+        let said = turn("m3", order, json!({"item": "lamp"}));
+        if reads {
+            assert_eq!(said, "ordered #2");
+        } else {
+            assert!(said.contains("was answered since"), "{said}");
+            assert!(said.contains("order #1"), "{said}");
+            assert_eq!(orders(dir.path()).len(), 1);
+        }
+    }
+}
+
+/// Its sub-agent placed the order itself, and is still at work.
+#[test]
+fn a_chat_is_told_what_its_sub_agent_at_work_ordered() {
+    for later in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), "", "looks");
+        let main = on(Answering::new("m1"));
+        main.message().unwrap().starts("s/sub-1");
+        let made = orders_in(&shop, &main, "s/sub-1", "k1", "lamp");
+        assert_eq!(made.content, "ordered #1");
+        let next = if later {
+            completes(&shop, main.clone());
+            on(Answering::new("m2"))
+        } else {
+            main.clone()
+        };
+        let shown = orders_in(&shop, &next, "s", "k2", "lamp");
+        says(&shown, true, &["was answered since", "order #1"]);
+        // Its next one isn't held up.
+        let made = orders_in(&shop, &main, "s/sub-1", "k3", "lamp");
+        assert_eq!(made.content, "ordered #2");
     }
 }
 

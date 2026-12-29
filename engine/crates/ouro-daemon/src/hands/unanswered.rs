@@ -532,6 +532,17 @@ struct Heard {
     ending: Ending,
 }
 
+/// Nothing more will come of the turn that got the answer. When it is saved, a sub-agent's report
+/// may still be read, in it or in a later turn.
+fn is_over(heard: &Heard) -> bool {
+    let ending = &heard.ending;
+    if ending.completed() || ending.paused() {
+        let settled = ending.completed() || is_gone(&heard.turn);
+        return !heard.path.exists() || (settled && !ending.awaits(&heard.session));
+    }
+    is_gone(&heard.turn)
+}
+
 /// The bundle's `state/mcp/unanswered/`, a file for each call.
 pub(super) struct Book {
     dir: PathBuf,
@@ -573,14 +584,10 @@ impl Book {
         at_work
     }
 
-    /// Settles the answered calls of turns that are gone, or completed before the sub-agent that
-    /// got the answer reported. One whose turn neither completed nor
+    /// Settles the answered calls of turns that are gone. One whose turn neither completed nor
     /// waits for an approval stays written down for the turn that answers the message in its place.
     fn forget_heard(&self) {
-        self.let_go(|heard| {
-            is_gone(&heard.turn)
-                || (heard.ending.completed() && !heard.ending.awaits(&heard.session))
-        });
+        self.let_go(is_over);
     }
 
     /// Forgets the turns of the answered calls that are `done`, and writes down what is left to
@@ -621,7 +628,7 @@ impl Book {
         }
         let _turn = self.turn();
         self.let_go(|heard| {
-            is_gone(&heard.turn)
+            is_over(heard)
                 || (heard.turn.as_ptr() == Arc::as_ptr(turn) && !ending.awaits(&heard.session))
         });
         // What its sessions were shown, now that it is saved.
@@ -1009,8 +1016,15 @@ impl Book {
             let placed = now.placed.clone();
             add(&mut now.saw, &placed);
         }
-        // A sub-agent tells whoever it works for, once it reports. Without a turn nobody would see
-        // that it did.
+        // A sub-agent tells whoever it works for, once they read its report. Without a turn nobody
+        // would see that they did.
+        if turn.is_some() {
+            let mut session = sent.session.as_str();
+            while let Some((parent, _)) = session.rsplit_once("/sub-") {
+                add(&mut now.saw, parent);
+                session = parent;
+            }
+        }
         let knows = |s: &str| match turn {
             Some(_) => s == sent.session,
             None => within(&sent.session, s),

@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
@@ -394,9 +394,12 @@ impl Answering {
     /// A sub-agent starts in `session`, and may go on after the turn has ended.
     pub fn starts(&self, session: &str) {
         self.ending.running().push(session.into());
+        let mut unread = unread();
+        unread.retain(|(_, running)| running.strong_count() > 0);
+        unread.push((session.into(), Arc::downgrade(&self.ending.running)));
     }
 
-    /// The sub-agent in `session` ended and reported what it did.
+    /// Whoever the sub-agent in `session` works for has read what it did.
     pub fn reported(&self, session: &str) {
         self.ending.running().retain(|s| s != session);
     }
@@ -416,6 +419,29 @@ impl Answering {
     }
 }
 
+/// Sub-agents by session, each still among those its turn is waiting to hear from.
+type Unread = Vec<(String, Weak<Mutex<Vec<String>>>)>;
+
+/// Every sub-agent of this process whose report nobody read, since a later turn may be the one
+/// that does.
+fn unread() -> MutexGuard<'static, Unread> {
+    static UNREAD: Mutex<Unread> = Mutex::new(Vec::new());
+    UNREAD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The report of the sub-agent with this `id`, the last part of its session, was read by whoever it
+/// works for.
+pub(crate) fn report_read(id: &str) {
+    let is_it = |session: &str| session.rsplit('/').next() == Some(id);
+    let read: Vec<_> = (unread().extract_if(.., |(session, _)| is_it(session))).collect();
+    for (session, running) in read {
+        if let Some(running) = running.upgrade() {
+            let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
+            running.retain(|s| *s != session);
+        }
+    }
+}
+
 const PAUSED: u8 = 1;
 const COMPLETED: u8 = 2;
 const LEFT: u8 = 3;
@@ -426,7 +452,7 @@ pub struct Ending {
     saved: Arc<AtomicU8>,
     /// The sessions of the sub-agents that ended without a report.
     lost: Arc<Mutex<Vec<String>>>,
-    /// Those of the sub-agents that haven't ended.
+    /// Those of the sub-agents that haven't ended, or whose report nobody has read.
     running: Arc<Mutex<Vec<String>>>,
 }
 
