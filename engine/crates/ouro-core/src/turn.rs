@@ -3310,7 +3310,6 @@ fn run_fenced_executed_turn(
         caller_cancel: deps.cancel,
     };
     with_checkpoint_heartbeat(hcfg, |fence| {
-        let picked_up = initial_commit.is_none();
         if let Some(init) = initial_commit {
             fence.verify_still_owner()?;
             if init.needs_restore {
@@ -3338,24 +3337,6 @@ fn run_fenced_executed_turn(
             }
         } else {
             fence.verify_still_owner()?;
-        }
-        // An attempt that was cut off in its second look left a finished reply. It goes out now:
-        // another look could be cut off too, until the turn is given up and the reply lost.
-        if picked_up
-            && history.last().is_some_and(|m| has_text(m, LOOK_AGAIN))
-            && let Some(text) = held_reply(history)
-        {
-            if forget_quiet_look(history, &text) {
-                persist_step(history, commit_history, Some(fence))?;
-            }
-            return Ok(FencedDriveOutcome {
-                outcome: TurnOutcome::Completed {
-                    text,
-                    steps: 0,
-                    usage: *usage,
-                },
-                suspended_successor_generation: None,
-            });
         }
         let fenced_deps = TurnDeps {
             model: deps.model,

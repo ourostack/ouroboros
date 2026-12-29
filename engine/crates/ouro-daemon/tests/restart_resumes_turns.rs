@@ -3073,8 +3073,8 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
     host.shutdown();
 }
 
-/// Stands still in every second look.
-struct StuckLook(Arc<Scene>);
+/// Stands still in every second look, at once or after it noted something.
+struct StuckLook(Arc<Scene>, bool);
 
 impl ModelExecutor for StuckLook {
     fn complete(
@@ -3085,6 +3085,16 @@ impl ModelExecutor for StuckLook {
         let asked = serde_json::to_string(&req.messages).unwrap();
         if !asked.contains(ouro_core::waiting::LOOK_AGAIN) {
             return self.0.complete(req, cancel);
+        }
+        let starts = (req.messages.last())
+            .is_some_and(|m| m.text().contains(ouro_core::waiting::LOOK_AGAIN));
+        if self.1 && starts {
+            let note = ContentBlock::tool_use("looked", "note", json!({}));
+            let events = [
+                ModelEvent::Block(note),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.map(Ok).into_iter()));
         }
         let begun = std::iter::once(Ok(ModelEvent::TextDelta("And".into())));
         Ok(Box::new(begun.chain(std::iter::from_fn(|| {
@@ -3099,7 +3109,7 @@ fn a_reply_goes_out_though_every_second_look_at_it_stands_still() {
     let dir = tempfile::tempdir().unwrap();
     let root = chat_bundle(dir.path());
     let scene = Scene::new(vec![Act::Say(REPLY), Act::Say("What did you ask?")]);
-    let brain = Arc::new(StuckLook(Arc::clone(&scene))) as Arc<dyn ModelExecutor>;
+    let brain = Arc::new(StuckLook(Arc::clone(&scene), false)) as Arc<dyn ModelExecutor>;
     let hands = QuietTools::new(&root) as Arc<dyn ToolExecutor>;
     let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
     say(&sense, "m1", "note it", NOON);
@@ -3113,6 +3123,12 @@ fn a_reply_goes_out_though_every_second_look_at_it_stands_still() {
 
 #[test]
 fn an_approved_turns_reply_goes_out_though_every_second_look_at_it_stands_still() {
+    for notes in [false, true] {
+        approved_with_a_stuck_look(notes);
+    }
+}
+
+fn approved_with_a_stuck_look(notes: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = chat_bundle(dir.path());
     let scene = Scene::new(vec![
@@ -3120,8 +3136,9 @@ fn an_approved_turns_reply_goes_out_though_every_second_look_at_it_stands_still(
         Act::Say(REPLY),
         Act::Say("What did you ask?"),
     ]);
-    let brain = Arc::new(StuckLook(Arc::clone(&scene))) as Arc<dyn ModelExecutor>;
-    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::new(StuckLook(Arc::clone(&scene), notes)) as Arc<dyn ModelExecutor>;
+    let noted = root.join("notes.txt");
+    let hands = Arc::new(NoteTool(noted.clone(), Arc::new(Stuck(None))));
     let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
     let sent = || outbox.0.lock().unwrap().len();
     say(&sense, "m1", "note it", NOON);
@@ -3132,6 +3149,8 @@ fn an_approved_turns_reply_goes_out_though_every_second_look_at_it_stands_still(
     assert!(host.wait_idle(PATIENCE));
     assert_eq!(outbox.0.lock().unwrap()[1], REPLY);
     assert_eq!(scene.asked().len(), 2, "it was not written again");
+    let ran = std::fs::read_to_string(noted).unwrap().lines().count();
+    assert_eq!(ran, 1 + usize::from(notes), "each call ran once");
     sense.shutdown();
     host.shutdown();
 }

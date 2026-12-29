@@ -635,13 +635,19 @@ fn a_turn_with_only_the_spare_notices_a_new_primary_even_if_already_cached() {
 
 #[test]
 fn a_finished_reply_does_not_wait_for_a_sign_in_to_be_looked_at_again() {
-    use ouro_core::Message;
+    use ouro_core::{ContentBlock, Message};
     let r = Revoked::new();
     // Only a daemon that serves has its turns wait for a sign-in.
     let _server = serve(&r.w);
     let look = format!("{} Nora wrote]", ouro_core::waiting::LOOK_AGAIN);
+    // A saved opening says whose turn it was, and a guest's retry reads only a turn of theirs.
+    let evidence = ouro_mind::prompt::render_turn_context("trust: Friend (source unknown)");
+    let opening = vec![
+        ContentBlock::text(evidence.unwrap()),
+        ContentBlock::text("is the van back?"),
+    ];
     let history = [
-        Message::user_text("is the van back?").with_id("turn:van"),
+        Message::user(opening).with_id("turn:van"),
         Message::assistant_text("At 10."),
         Message::user_text(look),
     ];
