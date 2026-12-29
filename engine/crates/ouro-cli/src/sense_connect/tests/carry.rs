@@ -299,13 +299,13 @@ fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
     assert!(said.contains("run this again in 14 minutes"), "{said}");
     new.untouched();
 
-    // One that runs says so, however many are quiet.
-    let runs = json!({"name": "Desk Mac", "here": false, "senses": ["telegram"], "seen_s_ago": 200,
+    // One heard from just now has it, however many are quiet; after a minute it says how long ago.
+    let runs = json!({"name": "Desk Mac", "here": false, "senses": ["telegram"], "seen_s_ago": 100,
         "alive": true});
     new.copies = json!([quiet("Old Mac", 190), runs]);
     let (said, _) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert!(
-        said.contains("stays on Desk Mac, which has it now"),
+        said.contains("stays on Desk Mac, which has it now (last heard from 2 minutes ago)."),
         "{said}"
     );
 

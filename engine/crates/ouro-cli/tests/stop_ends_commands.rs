@@ -136,11 +136,11 @@ fn a_daemon_told_to_stop_writes_its_last_changes_first() {
     assert!(grep.status.success(), "{reply}");
 }
 
-/// Its other machines wait for one that only went quiet, so launchd's signal has to end in the
-/// same last note as an ordinary stop.
+/// Its other machines wait for one that only went quiet, and launchd's signal ends the daemon
+/// before it can say more, so `down` leaves word for them itself.
 #[cfg(unix)]
 #[test]
-fn a_daemon_told_to_stop_tells_its_other_machines() {
+fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
     let git = |dir: &Path, args: &[&str]| {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output();
         let out = out.unwrap();
@@ -196,7 +196,7 @@ fn a_daemon_told_to_stop_tells_its_other_machines() {
             let said = ouro_daemon::heart::copies::report_at(&place, now.as_millis() as u64);
             said.as_array()?.first().cloned()
         };
-        let desc = wait_for("it answers", || read_descriptor(&root));
+        wait_for("it answers", || read_descriptor(&root));
         let before = wait_for("its first note", doctor_reads);
         assert_eq!(
             (&before["stopped"], &before["alive"]),
@@ -204,15 +204,42 @@ fn a_daemon_told_to_stop_tells_its_other_machines() {
             "{before}"
         );
 
+        let down = || -> serde_json::Value {
+            let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .args(["down", "--json", "--bundle"])
+                .arg(&root)
+                .env("HOME", dir.path())
+                .output()
+                .unwrap();
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
         if by_signal {
+            // As launchd and systemd do, which leaves the note as it was.
             assert!(signal("-TERM", &daemon.0.id().to_string()));
+            assert_eq!(daemon.0.wait().unwrap().signal(), Some(15));
+            assert_eq!(doctor_reads().unwrap()["stopped"], false);
+
+            // Word that can't be left now is left by the next try.
+            let away = dir.path().join("away.git");
+            std::fs::rename(&remote, &away).unwrap();
+            let said = down();
+            assert_eq!(said["data"]["other_machines"], "not_told", "{said}");
+            assert_eq!(said["ok"], true, "{said}");
+            std::fs::rename(&away, &remote).unwrap();
+            down();
         } else {
-            ControlClient::from_descriptor(&desc).shutdown().unwrap();
+            // Its process is this test's to clear away once it ends.
+            let ends = std::thread::spawn(move || daemon.0.wait().unwrap().code());
+            down();
+            assert_eq!(ends.join().unwrap(), Some(0));
         }
-        let ended = daemon.0.wait().unwrap();
-        assert_eq!(ended.signal(), by_signal.then_some(15));
         let after = doctor_reads().unwrap();
         assert_eq!(after["stopped"], true, "{after}");
+        // It is said once: the note stays as it was left.
+        let note = || git(&remote, &["for-each-ref", "refs/ouro/copies/"]);
+        let left = note();
+        down();
+        assert_eq!(note(), left);
     }
 }
 

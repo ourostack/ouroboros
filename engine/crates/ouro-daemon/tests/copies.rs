@@ -15,7 +15,7 @@ use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, turn_of,
+    report_at, say_stopped_from, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -1667,6 +1667,34 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
         (&json!(true), &json!(false))
     );
     assert_eq!(studio["senses"], json!(["imessage"]));
+}
+
+/// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk: with
+/// the turns that ended since the last beat, or another copy would do them again.
+#[test]
+fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    b.copies.beat();
+    a.copies.beat();
+    b.copies.beat();
+    let studio = |w: &World| {
+        let said = report(&w.root("mini"), w.clock.now_ms());
+        let mut all = said.as_array().unwrap().iter();
+        all.find(|c| c["name"] == "studio").unwrap().clone()
+    };
+    a.copies.beat();
+    let before = studio(&w);
+    assert_eq!(before["stopped"], false, "{before}");
+
+    let (place, store) = (w.place("studio", "studio", "host-studio"), b.store.clone());
+    let say = || say_stopped_from(&place, store.clone(), w.clock.clone());
+    assert_eq!(say(), Ok(true));
+    a.copies.beat();
+    let after = studio(&w);
+    assert_eq!(after["stopped"], true, "{after}");
+    assert_eq!(after["senses"], before["senses"]);
+    assert_eq!(say(), Ok(false), "they know already");
 }
 
 /// The read it cuts off itself doesn't mean that its last note can't get through.

@@ -309,12 +309,19 @@ struct Connect<'a> {
 /// The other machine that has a channel.
 struct Holder {
     machine: String,
-    /// How long ago it was last heard from, once it has gone quiet without saying that it stopped.
-    silent_s: Option<u64>,
+    /// How long ago it was last heard from.
+    seen_s: u64,
 }
 
-/// Which of the other `copies` has the channel `id`: one that runs, or else the one heard from
-/// last, whose silence is the longest to wait out.
+impl Holder {
+    /// Whether it has gone quiet, without saying that it stopped.
+    fn silent(&self) -> bool {
+        self.seen_s >= copies::SILENT / 1000
+    }
+}
+
+/// Which of the other `copies` has the channel `id`: the one heard from last, whose
+/// silence is also the longest to wait out.
 fn holder(copies: &[Value], id: &str) -> Option<Holder> {
     let has = |c: &&Value| {
         let senses = c["senses"].as_array();
@@ -323,13 +330,10 @@ fn holder(copies: &[Value], id: &str) -> Option<Holder> {
             && senses.is_some_and(|all| all.iter().any(|s| s == id))
     };
     let seen = |c: &Value| c["seen_s_ago"].as_u64().unwrap_or_default();
-    let found = copies
-        .iter()
-        .filter(has)
-        .min_by_key(|c| (c["alive"] != true, seen(c)))?;
+    let found = copies.iter().filter(has).min_by_key(|c| seen(c))?;
     Some(Holder {
         machine: found["name"].as_str()?.into(),
-        silent_s: (found["alive"] != true).then(|| seen(found)),
+        seen_s: seen(found),
     })
 }
 
@@ -1007,20 +1011,17 @@ impl Connect<'_> {
     fn no_other_machine(&self) -> Result<(), Stop> {
         match self.elsewhere()? {
             None => Ok(()),
-            Some(Holder {
-                machine,
-                silent_s: None,
-            }) => Err((
-                format!(
-                    "`{}` is on {} from {machine}; nothing was changed",
-                    self.agent, self.channel.name
-                ),
-                format!("leave it off here, or run this on {machine} to change it"),
-            )),
-            Some(Holder {
-                machine,
-                silent_s: Some(s),
-            }) => Err((
+            Some(holder) if !holder.silent() => {
+                let machine = holder.machine;
+                Err((
+                    format!(
+                        "`{}` is on {} from {machine}; nothing was changed",
+                        self.agent, self.channel.name
+                    ),
+                    format!("leave it off here, or run this on {machine} to change it"),
+                ))
+            }
+            Some(Holder { machine, seen_s: s }) => Err((
                 format!(
                     "{machine} had `{}` on {} and may still; it was last heard from {} ago. Nothing was changed",
                     self.agent,
@@ -2615,8 +2616,9 @@ mod tests {
         };
         for (copies, started, hears, says) in [
             (stopped(20), 100, true, "can't hear its copies"),
-            (copy(900), 100, true, "from new-mac"),
-            (copy(900), 100, false, "from new-mac"),
+            (copy(100), 100, true, "from new-mac"),
+            (copy(900), 100, true, "new-mac had"),
+            (copy(900), 100, false, "new-mac had"),
             // Old notes say nothing of now, so a daemon has to be up and hear the others.
             (copy(7200), 0, false, "isn't running here"),
             (copy(7200), 100, false, "can't hear its copies"),

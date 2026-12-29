@@ -2631,7 +2631,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         }
         // Before anything can arrive or fall due.
         ouro_arc::close_state(&root);
-        let mut beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
+        let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
             .map(PathBuf::from)
@@ -2734,12 +2734,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| {
-                drop(daemon.flush_snapshots_now());
-                // The signal ends this process, so nothing after this loop runs. Without the last
-                // note, the agent's other machines would wait for this one as if it had gone quiet.
-                drop(beating.take());
-            });
+            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
@@ -3233,6 +3228,47 @@ fn after(sentence: &str) -> String {
     format!("{stop}{sentence}")
 }
 
+/// How long `down` waits for the stopped daemon's process to be gone before it tells the agent's
+/// other machines. 45 s: worker 3590 2026-12-29, the last read and the last push of a daemon that
+/// ends on its own, which git may take 20 s each for, and some to spare; a sum.
+const ENDS_WITHIN: Duration = Duration::from_secs(45);
+
+/// Tells the agent's other machines that it stopped here. The daemon does so itself only when it
+/// is asked to stop: the signal launchd and systemd send ends it at once. Gives what to add to
+/// `down`'s answer, and the same as data: `told`, `not_told`, or null with nobody to tell.
+fn tell_other_machines(
+    daemon: &Daemon,
+    ending: Option<&ouro_daemon::DaemonDescriptor>,
+) -> (String, Value) {
+    let end = Instant::now() + ENDS_WITHIN;
+    let ended = ending.is_none_or(|desc| {
+        while !process_exited(desc) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        process_exited(desc)
+    });
+    let told = if ended {
+        ouro_daemon::heart::copies::say_stopped(daemon)
+    } else {
+        Err("its process is still ending".into())
+    };
+    match told {
+        Ok(true) => (
+            " Its other machines can see that it stopped.".into(),
+            json!("told"),
+        ),
+        Ok(false) => (String::new(), Value::Null),
+        Err(why) => (
+            format!(
+                " It couldn't leave word for its other machines ({}), so they wait for it as if it had gone quiet. Run `{TOOL_NAME} down {}` again to leave it.",
+                daemon.redactor().redact(&why),
+                shortest_name(daemon.bundle().root())
+            ),
+            json!("not_told"),
+        ),
+    }
+}
+
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
@@ -3281,12 +3317,14 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         String::new()
     };
     let Some(desc) = read_descriptor(root) else {
+        let (heard, other_machines) = tell_other_machines(daemon, None);
+        let stays = stays + &heard;
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
         out.data = Some(
-            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit, "other_machines": other_machines}),
         );
         out.next = vec![next_step(
             format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -3364,6 +3402,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     }
     #[cfg(not(windows))]
     ouro_daemon::remove_descriptor(root, desc.pid);
+    // One that was gone before may have left its process id to another program.
+    let ending = (shut_ok || by_service).then_some(&desc);
+    let (heard, other_machines) = tell_other_machines(daemon, ending);
+    let stays = stays + &heard;
     let mut out = OutcomeBuilder::done(
         "down",
         if shut_ok || by_service {
@@ -3394,6 +3436,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "was_running": shut_ok || by_service,
         "launch_agent": launch_agent,
         "systemd_unit": systemd_unit,
+        "other_machines": other_machines,
     }));
     out.next = vec![next_step(
         format!("{TOOL_NAME} up --bundle {} --json", root.display()),

@@ -504,6 +504,7 @@ struct State {
 }
 
 /// Where the notes go.
+#[derive(Clone)]
 pub struct Place {
     pub bundle: PathBuf,
     pub remote: String,
@@ -1891,6 +1892,58 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     let mut beating = copies.start();
     beating.teams = teams.map(|t| t.watch(Arc::downgrade(&copies)));
     Some(beating)
+}
+
+/// Leaves word for the other machines that the agent stopped here, once its daemon's process is
+/// gone: one that a signal ended left none, and they would wait for it as for one that went quiet.
+/// Whether another machine has it to read; `false` too when they already know.
+pub fn say_stopped(daemon: &Daemon) -> Result<bool, String> {
+    let Some(place) = Place::of(daemon.bundle().root()) else {
+        return Ok(false);
+    };
+    if !place.repo().join("HEAD").exists() {
+        return Ok(false);
+    }
+    let store = daemon.arc_store().map_err(|e| e.to_string())?;
+    say_stopped_from(&place, store, daemon.clock())
+}
+
+/// [`say_stopped`] for a place given by hand, as a test makes one.
+pub fn say_stopped_from(
+    place: &Place,
+    store: ArcStore,
+    clock: Arc<dyn Clock>,
+) -> Result<bool, String> {
+    let last = |place: &Place| {
+        let (notes, _) = read_notes(place)?;
+        notes.into_iter().find(|n| n.machine == place.machine)
+    };
+    let own = place.clone();
+    // What only the daemon that ran could tell is as it last said.
+    let here = move || {
+        last(&own).map_or_else(Here::default, |n| Here {
+            senses: n.senses,
+            teams: n.teams,
+            addresses: n.addresses,
+            asking: n.asking,
+            ..Here::default()
+        })
+    };
+    let log = Arc::new(ouro_core::telemetry::NullSink);
+    let copies = Copies::new(place.clone(), store, clock, Box::new(here), log);
+    let read = copies.read(&[]);
+    let Some(note) = last(place).filter(|n| !n.stopped) else {
+        // It never left a note, or the last one says so already.
+        return Ok(false);
+    };
+    read?;
+    let others = {
+        let mut state = lock(&copies.state);
+        state.shown = note.shown;
+        state.heard_within(copies.clock.now_ms(), FORGOTTEN) || !state.unread.is_empty()
+    };
+    copies.publish(true)?;
+    Ok(others)
 }
 
 /// The running beats; dropping it stops them after a last note.
