@@ -1550,6 +1550,132 @@ fn a_session_keeps_its_step_when_its_call_is_approved_after_another_message() {
     });
 }
 
+/// Each saved message's text with the key of the turn it is in.
+fn by_turn(d: &Daemon, session: &str) -> Vec<(String, String)> {
+    let saved = d.arc_store().unwrap().session_history_blob(session);
+    let saved: Vec<Message> = serde_json::from_str(&saved.unwrap().unwrap()).unwrap();
+    let mut turn = String::new();
+    let mut texts = Vec::new();
+    for message in saved {
+        if let Some(key) = message.id.as_deref().and_then(|i| i.strip_prefix("turn:")) {
+            turn = key.into();
+        }
+        texts.push((turn.clone(), message.text()));
+    }
+    texts
+}
+
+/// The going-on turn used to look back for the nearest opening message, which could be another
+/// turn's: its words and its refusal then went to somebody else's question.
+#[test]
+fn a_turn_that_waits_twice_keeps_its_own_key_whoever_speaks_meanwhile() {
+    use ouro_core::{ModelEvent, StopReason};
+    let session = "mcp:local:orchard";
+    let turn = |key: &str, text: &str| {
+        let mut req = TurnRequest::new(session, text);
+        req.inbound_key = Some(key.into());
+        req.transport = Some("mcp".into());
+        req.trust = Trust::Family;
+        req
+    };
+    let says = |text: &str, asks: Option<&str>| {
+        let mut events = vec![ModelEvent::TextDelta(text.into())];
+        if let Some(id) = asks {
+            let call = ContentBlock::tool_use(id, "deploy", json!({"site": id}));
+            events.push(ModelEvent::Block(call));
+        }
+        events.push(ModelEvent::Stop(match asks {
+            Some(_) => StopReason::ToolUse,
+            None => StopReason::EndTurn,
+        }));
+        let events = Mutex::new(Some(events));
+        ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            Ok(events.lock().unwrap().take().expect("one call too many"))
+        }))
+    };
+    let yes = |approval: Option<serde_json::Value>| {
+        let approval = approval.expect("the turn waits for a yes");
+        ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        }
+    };
+    for (first, second) in [(true, false), (false, true), (true, true)] {
+        for refused in [false, true] {
+            let case = format!("spoke at first {first}, at second {second}, refused {refused}");
+            let dir = tempfile::tempdir().unwrap();
+            let clock = Arc::new(ManualClock::new(T1430));
+            let d = Daemon::open(bundle(dir.path()))
+                .unwrap()
+                .with_clock(clock.clone())
+                .with_tools(Box::new(Deploy));
+            let speaks = |key: &str, spoke: bool| {
+                if spoke {
+                    clock.advance(MIN);
+                    let reply = says(&format!("REPLY_{key}"), None);
+                    let other = turn(key, &format!("ASK_{key}"));
+                    assert_eq!(d.run_turn(&other, &reply).unwrap().status, "completed");
+                    clock.advance(MIN);
+                }
+            };
+            let asker = turn("asker", "ASK_asker");
+            let waits = d.run_turn(&asker, &says("BEFORE", Some("one"))).unwrap();
+            speaks("rain", first);
+            let waits = d
+                .resume(&asker, &yes(waits.approval), &says("BETWEEN", Some("two")))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            speaks("wind", second);
+            let model = if refused {
+                ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()))
+            } else {
+                says("AFTER", None)
+            };
+            let done = d
+                .resume(&asker, &yes(waits.approval), &model)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+            let mut own = vec!["BEFORE", "BETWEEN"];
+            if refused {
+                assert_eq!(done.status, "refused", "{case}");
+                assert_eq!(done.inbound_key, "asker", "{case}");
+            } else {
+                assert_eq!(done.status, "completed", "{case}");
+                own.push("AFTER");
+            }
+            let others: Vec<&str> = [("rain", first), ("wind", second)]
+                .into_iter()
+                .filter_map(|(key, spoke)| spoke.then_some(key))
+                .collect();
+            let saved = by_turn(&d, session);
+            let in_turn = |words: &str| -> Vec<&str> {
+                (saved.iter().filter(|(_, text)| text.contains(words)))
+                    .map(|(key, _)| key.as_str())
+                    .collect()
+            };
+            for words in own {
+                assert_eq!(in_turn(words), ["asker"], "{case}: {words}");
+            }
+            for key in &others {
+                assert_eq!(in_turn(&format!("REPLY_{key}")), [*key], "{case}");
+            }
+
+            // Whichever turn the model refused is the only one it hides.
+            let keys: Vec<&str> = others.iter().copied().chain(["asker"]).collect();
+            let hidden = d.arc_store().unwrap().refused_keys(&keys).unwrap();
+            let expected = refused.then(|| "asker".to_string());
+            assert_eq!(hidden, expected.into_iter().collect(), "{case}");
+            let peek = call(&d, "cli", "peek_session", json!({"session": session})).to_string();
+            for key in &others {
+                assert!(peek.contains(&format!("ASK_{key}")), "{case}: {peek}");
+                assert!(peek.contains(&format!("REPLY_{key}")), "{case}: {peek}");
+            }
+            assert_eq!(peek.contains("ASK_asker"), !refused, "{case}: {peek}");
+        }
+    }
+}
+
 /// A person should not have to ask which part of their request fell through.
 #[test]
 fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
