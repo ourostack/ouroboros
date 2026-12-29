@@ -485,7 +485,10 @@ fn doing(history: &[Message], redactor: &SecretRedactor) -> String {
     let open: Vec<String> = calls
         .filter(|(id, ..)| !answered(id))
         .map(|(_, name, input)| {
-            let arg = brief(redactor, &telling_arg(&deed(name, input)));
+            // Hidden while each secret still stands beside its key.
+            let clean = redactor.redact_json(&deed(name, input));
+            let arg = serde_json::from_str(&clean).map_or(clean, |input| telling_arg(&input));
+            let arg = brief(redactor, &arg);
             let name = redactor.redact(name);
             match arg.is_empty() {
                 true => format!("`{name}`"),
@@ -746,12 +749,19 @@ fn step(
                 job.quiet = true;
                 let minutes = now_ms.saturating_sub(since) / 60_000;
                 let history = saved_history(arc, &session);
-                // Until its turn saves a step, the history is of the turn before it.
-                let saved_since = job.moved_ms >= task.claimed_at_ms.unwrap_or_default();
-                let why = job.stuck.as_ref().map_or_else(
-                    || doing(if saved_since { &history } else { &[] }, redactor),
-                    |why| format!("Its last try failed ({why}), and it will be tried again."),
-                );
+                // Until its turn saves a step, the history is of the turn before it. A tick looks
+                // for new history before it claims, at the same time.
+                let saved_since = job.moved_ms > task.claimed_at_ms.unwrap_or_default();
+                let now = || doing(if saved_since { &history } else { &[] }, redactor);
+                let why = match &job.stuck {
+                    None => now(),
+                    Some(why) if task.status == "running" => {
+                        format!("The try before this one failed ({why}). {}", now())
+                    }
+                    Some(why) => {
+                        format!("Its last try failed ({why}), and it will be tried again.")
+                    }
+                };
                 let wrote = last_text(&history);
                 let wrote = match wrote.trim() {
                     "" => String::new(),
