@@ -1131,9 +1131,8 @@ impl ArcStore {
                 (TurnStatus::Pending, TurnStatus::Pending)
             };
             set_turn(tx, inbound_key, kept, turn.attempts, None, Some(error))?;
-            // Its approval may have been refused while its clean start was still ending.
-            if kept == TurnStatus::Abandoned && flag_in(tx, &unsettled_refusal_flag(inbound_key))? {
-                end_as_refused(tx, inbound_key, error)?;
+            if kept == TurnStatus::Abandoned {
+                hide_given_up(tx, inbound_key, error)?;
             }
             Ok(next)
         })
@@ -1290,6 +1289,7 @@ impl ArcStore {
                         None,
                         None,
                     )?;
+                    hide_given_up(tx, &turn.inbound_key, "too many failed attempts")?;
                     out.abandoned.push(turn.inbound_key);
                 } else {
                     set_turn(
@@ -2207,6 +2207,14 @@ fn end_as_refused(tx: &Tx<'_>, key: &str, reason: &str) -> Result<()> {
          generation = generation + 1 WHERE inbound_key = ?1 AND status IN ('completed','abandoned')",
         params![key, reason],
     )?;
+    Ok(())
+}
+
+/// Hides a turn given up after its approval was refused, while its clean start was still ending.
+fn hide_given_up(tx: &Tx<'_>, key: &str, reason: &str) -> Result<()> {
+    if flag_in(tx, &unsettled_refusal_flag(key))? {
+        end_as_refused(tx, key, reason)?;
+    }
     Ok(())
 }
 
