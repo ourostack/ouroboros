@@ -185,29 +185,41 @@ fn covered(
         if task.id.starts_with(PREFIX) || !monitors::assigned_steps(task).any(|s| s == key) {
             continue;
         }
-        // A deliberate pause is not permission to start a replacement.
-        if task.status == ouro_arc::TASK_PAUSED {
-            return Ok(true);
-        }
-        let watch = arc
-            .get_record(ouro_arc::KIND_JOB_MONITORS, &task.id)?
-            .map(|r| serde_json::from_value::<ouro_arc::JobMonitor>(r.body))
-            .transpose()?;
-        if watch
-            .as_ref()
-            .is_some_and(|w| monitors::kept_by(arc, task, w).is_some())
-        {
-            continue;
-        }
-        if monitors::live_on_board(task, watch.as_ref(), false)
-            && watch
-                .as_ref()
-                .is_none_or(|w| !w.done && monitors::deadline(w).is_none_or(|at| now < at))
-        {
+        if task_live(arc, task, now, false)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn task_live(
+    arc: &ArcStore,
+    task: &ScheduledTask,
+    now: u64,
+    keep_remote: bool,
+) -> ouro_arc::Result<bool> {
+    // A deliberate pause is not permission to start a replacement.
+    if task.status == ouro_arc::TASK_PAUSED {
+        return Ok(true);
+    }
+    if task.status == "active" && task.next_run_ms.is_none() {
+        return Ok(false);
+    }
+    let watch = arc
+        .get_record(ouro_arc::KIND_JOB_MONITORS, &task.id)?
+        .map(|r| serde_json::from_value::<ouro_arc::JobMonitor>(r.body))
+        .transpose()?;
+    if !keep_remote
+        && watch
+            .as_ref()
+            .is_some_and(|w| monitors::kept_by(arc, task, w).is_some())
+    {
+        return Ok(false);
+    }
+    Ok(monitors::live_on_board(task, watch.as_ref(), false)
+        && watch
+            .as_ref()
+            .is_none_or(|w| !w.done && monitors::deadline(w).is_none_or(|at| now < at)))
 }
 
 fn stem(ask: &str, step: usize) -> String {
@@ -269,6 +281,18 @@ fn carry(
 ) -> ouro_arc::Result<usize> {
     let stem = stem(&ask.id, step);
     let evidence = evidence(arc, &ask.body, sessions, &stem)?;
+    if let Some(record) = arc.get_record(KIND, &stem)? {
+        let state: Carry = serde_json::from_value(record.body)?;
+        if let Some(id) = state.task
+            && let Some(task) = arc.get_scheduled_task(&id)?
+            && matches!(task.body.status.as_str(), "active" | "running" | "watching")
+            // A shared continuation may be watched on another copy. Its dated wake remains
+            // live there; ownership alone is not a reason to cancel it here.
+            && !task_live(arc, &task.body, now, true)?
+        {
+            arc.cancel_scheduled_task(&id)?;
+        }
+    }
     let changed = arc.transaction(|tx| {
         let Some(current) = tx.get_record(KIND_OBLIGATIONS, &ask.id)? else { return Ok(0) };
         if current.generation != ask.generation {
@@ -738,6 +762,45 @@ mod tests {
         scan(&w.daemon).unwrap();
         let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
         assert_eq!(state.body["unchanged"], 0);
+    }
+
+    #[test]
+    fn a_continuations_own_expired_wait_does_not_keep_it_alive_after_restart() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let task = w.wakes().pop().unwrap();
+        let record = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, &task.id)
+            .unwrap()
+            .unwrap();
+        let mut body = record.body;
+        body["status"] = json!("watching");
+        body["next_run_ms"] = Value::Null;
+        w.arc
+            .cas_update(KIND_SCHEDULED_TASKS, &task.id, record.generation, &body)
+            .unwrap();
+        w.arc.put_record(ouro_arc::KIND_JOB_MONITORS, &task.id, &json!({
+            "job_id":"synthetic-carry-job", "command":"synthetic", "cwd":".", "wake_on":"exit",
+            "expires_at_ms":NOW+1_000, "max_wakes":1
+        })).unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        w.clock.advance(1_001);
+        let restarted = Daemon::open(w.dir.path())
+            .unwrap()
+            .with_clock(w.clock.clone() as Arc<dyn Clock>);
+        assert_eq!(scan(&restarted).unwrap(), 1);
+        assert_eq!(
+            w.arc
+                .get_scheduled_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "cancelled"
+        );
+        assert_eq!(w.wakes().iter().filter(|t| t.enabled).count(), 1);
     }
 
     #[test]
