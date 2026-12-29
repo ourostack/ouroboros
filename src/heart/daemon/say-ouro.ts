@@ -23,6 +23,8 @@ const RENAMED: Readonly<Record<string, Translate>> = {
     if (rest === "") return `ouro doctor --agent ${agent}`
     return rest === "--fix" || rest === "--fix --probe" ? `ouro repair --agent ${agent}` : null
   },
+  // It names its file, and an agent only inside it.
+  "hatch": (rest) => (/^--answers \S/.test(rest) ? `ouro hatch ${rest}` : null),
   "down": alone((agent) => `ouro stop --agent ${agent}`),
   "status": alone((agent) => `ouro status --agent ${agent}`),
   "time-turns": (rest) => `ouro time-turns ${rest}`.trimEnd(),
