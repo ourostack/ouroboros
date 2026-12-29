@@ -35,7 +35,7 @@ pub(super) fn check(
     query: &dyn Fn(&str) -> Result<Value, String>,
     installed: &str,
     tag: &str,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     sha(&json!(installed))?;
     validate_tag(tag)?;
     let comparison = transport.get_json(&format!(
@@ -49,12 +49,13 @@ pub(super) fn check(
     {
         return Err(INCOMPLETE.into());
     }
+    let candidate = sha(&commits.last().ok_or(INCOMPLETE)?["sha"])?.to_owned();
     let commits: BTreeSet<&str> = commits
         .iter()
         .map(|commit| sha(&commit["sha"]))
         .collect::<Result<_, _>>()?;
-    // #4858, 2026-12-29: ten commits per query keeps nested GitHub connections below its
-    // node budget. PR/issue fan-out is conservative; a truncated connection stays unknown.
+    // #4858 worker, 2026-12-29: ten commits per query keeps nested GitHub connections below
+    // its node budget. Conservative fan-out estimate; a truncated connection stays unknown.
     let commits: Vec<&str> = commits.into_iter().collect();
     for batch in commits.chunks(10) {
         let fields: String = batch
@@ -95,24 +96,24 @@ pub(super) fn check(
                     continue;
                 }
                 if labelled(&pr["labels"])? {
-                    return Ok(true);
+                    return Ok(Some(candidate));
                 }
                 for issue in nodes(&pr["closingIssuesReferences"])? {
                     if issue["repository"]["nameWithOwner"] == DEFAULT_REPO
                         && labelled(&issue["labels"])?
                     {
-                        return Ok(true);
+                        return Ok(Some(candidate));
                     }
                 }
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Reuse the updater's credential custody and bounded JSON reads. A machine without GitHub
 /// access still gets ordinary quiet updates and the existing daily fallback.
-pub(crate) fn released(installed: &str, tag: &str) -> Result<bool, String> {
+pub(crate) fn released(installed: &str, tag: &str) -> Result<Option<String>, String> {
     let transport = HttpsReleaseTransport::new(crate::cli_version());
     check(
         &transport,
@@ -220,8 +221,23 @@ mod tests {
                 OLD,
                 TAG,
             );
-            assert_eq!(result, Ok(urgent));
+            assert_eq!(result, Ok(urgent.then(|| NEW.to_owned())));
         }
+    }
+
+    #[test]
+    fn priority_witness_names_the_release_head_not_the_earlier_fix() {
+        let head = "3333333333333333333333333333333333333333";
+        let mut range = comparison();
+        range["total_commits"] = json!(2);
+        range["commits"] = json!([{"sha": NEW}, {"sha": head}]);
+        let mut metadata = answer(pr(true, false));
+        metadata["data"]["repository"]["c1"] = json!({"oid": head,
+            "associatedPullRequests": connection(vec![])});
+        assert_eq!(
+            check(&Metadata(range), &|_| Ok(metadata.clone()), OLD, TAG),
+            Ok(Some(head.into()))
+        );
     }
 
     #[test]
@@ -249,7 +265,7 @@ mod tests {
                     OLD,
                     TAG
                 ),
-                Ok(false),
+                Ok(None),
                 "{key}"
             );
         }
@@ -263,7 +279,7 @@ mod tests {
                 OLD,
                 TAG
             ),
-            Ok(false)
+            Ok(None)
         );
     }
 
