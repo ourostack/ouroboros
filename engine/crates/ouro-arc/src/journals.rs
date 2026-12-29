@@ -90,6 +90,8 @@ pub type ForwardedReminder = (String, String, Option<u64>);
 #[derive(Default)]
 pub struct ReminderHandoffs {
     pub outcome: Option<ReminderRelay>,
+    /// Why a chat's turn chose not to pass a line on. That settles the line, unsaid.
+    pub left: Option<String>,
     pub forwarded: Vec<ForwardedReminder>,
 }
 
@@ -654,15 +656,26 @@ impl ArcStore {
         })
     }
 
-    /// A relay that woke the agent about a missing line also ends `completed`. Look for
-    /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
+    /// Where the line journaled as `relay`, given to a chat's own turn (relay version 2) to say as
+    /// `send`, stands, and why that turn left it out if it did. It is delivered once the turn that
+    /// read it has ended well, wrote something and nothing it wrote is still on its way or lost.
+    pub fn handed_line(&self, relay: &str, send: &str) -> Result<(ReminderRelay, Option<String>)> {
+        self.read_transaction(|tx| handed_line_in(tx, relay, send))
+    }
+
+    /// An older relay that woke the agent about a missing line also ends `completed`, so for one
+    /// look for the host's confirmation or the exact outbound receipt, even after a crash mid-send.
+    /// [`Self::handed_line`] tells how a newer one ended.
     pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {
         self.read_transaction(|tx| {
             let sql = "SELECT t.status, coalesce(f.value, 0) OR j.receipt IS NOT NULL, \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
-                 json_extract(r.value, '$.start_before') \
+                 json_extract(r.value, '$.start_before'), \
+                 json_extract(i.payload, '$.params.transport_meta.relay.version') IS 2, \
+                 t.inbound_key \
                  FROM runtime_blobs b, json_each(b.body) r \
                  LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
+                 LEFT JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
                    AND j.action = 'sense.outbound' AND j.status = 'receipt' \
@@ -684,11 +697,19 @@ impl ArcStore {
                 }
                 let status: Option<String> = row.get(0)?;
                 let sent: bool = row.get(1)?;
-                result.include(match (sent, status.as_deref()) {
+                let own_turn: bool = row.get(6)?;
+                let outcome = match (sent, status.as_deref()) {
                     (true, _) => ReminderRelay::Delivered,
+                    _ if own_turn => {
+                        let (relay, send): (String, String) = (row.get(7)?, row.get(3)?);
+                        let (outcome, left) = handed_line_in(tx, &relay, &send)?;
+                        result.left = left.or(result.left);
+                        outcome
+                    }
                     (_, Some("running" | "pending")) => ReminderRelay::Waiting,
                     _ => ReminderRelay::Unconfirmed,
-                });
+                };
+                result.include(outcome);
             }
             Ok(result)
         })
@@ -1313,6 +1334,18 @@ impl ArcStore {
                 None,
                 Some(error),
             )
+        })
+    }
+
+    /// Forgets why an earlier attempt at a message failed: the turn it joined has answered it.
+    pub fn clear_turn_error(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE turn_attempts SET last_error = NULL, generation = generation + 1 \
+                 WHERE inbound_key = ?1 AND last_error IS NOT NULL",
+                [inbound_key],
+            )?;
+            Ok(())
         })
     }
 
@@ -2382,6 +2415,50 @@ fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
         [key],
         |r| r.get(0),
     )?)
+}
+
+/// See [`ArcStore::handed_line`].
+fn handed_line_in(tx: &Tx<'_>, relay: &str, send: &str) -> Result<(ReminderRelay, Option<String>)> {
+    let Some(turn) = load_turn(tx, relay)? else {
+        return Ok((ReminderRelay::Unconfirmed, None));
+    };
+    match turn.status {
+        TurnStatus::Pending | TurnStatus::Running => return Ok((ReminderRelay::Waiting, None)),
+        TurnStatus::Abandoned => return Ok((ReminderRelay::Unconfirmed, None)),
+        TurnStatus::Completed => {}
+    }
+    if let Some(left) = tx.get_record("handoff_left", send)? {
+        let why = left.body["why"].as_str().unwrap_or_default().to_string();
+        return Ok((ReminderRelay::Delivered, Some(why)));
+    }
+    let answerer = ArcStore::joined_turn_in(tx, relay)?.unwrap_or_else(|| relay.to_string());
+    // A turn that wrote with `send_message` has no `out:` row, and that send was its own to check.
+    let (silent, coming, lost): (bool, bool, bool) = tx.conn().query_row(
+        "WITH answers AS ( \
+           SELECT j.receipt IS NOT NULL AS arrived, j.status AS status, \
+             (SELECT w.receipt IS NOT NULL OR w.status = 'attempted' FROM side_effect_journal w \
+              WHERE w.idempotency_key = j.idempotency_key || ':whole') AS again \
+           FROM side_effect_journal j \
+           WHERE j.idempotency_key > 'out:' || ?1 || ':' \
+           AND j.idempotency_key < 'out:' || ?1 || ';') \
+         SELECT EXISTS (SELECT 1 FROM control_flags \
+             WHERE name IN ('unanswered:' || ?1, 'unanswered:' || ?2) AND value = 1), \
+           EXISTS (SELECT 1 FROM answers WHERE NOT arrived AND status = 'attempted'), \
+           EXISTS (SELECT 1 FROM answers \
+             WHERE NOT arrived AND status <> 'attempted' AND NOT coalesce(again, 0))",
+        [answerer.as_str(), relay],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let outcome = if turn.last_error.is_some() || silent {
+        ReminderRelay::Unconfirmed
+    } else if coming {
+        ReminderRelay::Waiting
+    } else if lost {
+        ReminderRelay::Unconfirmed
+    } else {
+        ReminderRelay::Delivered
+    };
+    Ok((outcome, None))
 }
 
 fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {

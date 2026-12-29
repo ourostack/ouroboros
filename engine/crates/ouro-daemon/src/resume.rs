@@ -359,7 +359,14 @@ pub(crate) fn find(
         ContentBlock::Text { text, .. } if relay::holds_handed(text) => Some(text),
         _ => None,
     });
-    if let Some(last) = handed.next()
+    let chat_owned = store
+        .find_payload(
+            "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1",
+            &[key],
+        )?
+        .is_some_and(|p| p["params"]["transport_meta"]["relay"]["version"] == 2);
+    if !chat_owned
+        && let Some(last) = handed.next()
         && !left_with(store, key)?
             .iter()
             .any(|kept| last.contains(kept))

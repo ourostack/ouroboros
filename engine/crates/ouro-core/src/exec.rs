@@ -656,7 +656,12 @@ impl CancelToken {
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None, None);
+        self.note_with_media(text, Vec::new());
+    }
+
+    /// Adds evidence for the next step without interrupting work already in flight.
+    pub fn note_with_media(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
+        self.queue(text.into(), pictures, false, None, None);
     }
 
     fn queue(

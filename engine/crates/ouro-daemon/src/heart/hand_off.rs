@@ -30,9 +30,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// A job handed off, kept under the id of the scheduled task that runs it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct HandOff {
+    requester: Option<ouro_sense_sdk::InboundParams>,
     /// The session to wake: the chat the job was handed off in.
     asker: String,
     /// The `send_message` arguments that reach the person where they asked.
@@ -171,8 +172,9 @@ impl HandOff {
                 "Write to them with `send_message` and exactly these arguments, plus `text`: {to}\n"
             ),
             None => format!(
-                "It was handed off in session `{}`, which has no chat to answer in. If someone \
-                 waits for this, `send_message` it to them where they talk with you.\n",
+                "It was handed off in session `{}`. If this is that conversation, answer here. \
+                 Otherwise, if someone waits for this, `send_message` it to them where they talk \
+                 with you.\n",
                 self.asker
             ),
         });
@@ -226,6 +228,71 @@ const PREFIX: &str = "handoff-";
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
     serde_json::from_value(rec.body).ok()
+}
+
+pub(crate) fn requester(
+    arc: &ArcStore,
+    session: &str,
+) -> Result<Option<ouro_sense_sdk::InboundParams>, String> {
+    let Some(id) = job_in(session) else {
+        return Ok(None);
+    };
+    let Some(record) = arc
+        .get_record(KIND_HAND_OFFS, id)
+        .map_err(|e| format!("could not read the job's requester: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let job: HandOff = serde_json::from_value(record.body)
+        .map_err(|e| format!("could not decode the job's requester: {e}"))?;
+    Ok(job.requester)
+}
+
+/// Tells a job, once, that the chat left out its handoff, and why.
+///
+/// A job and the chat turn that reads its news are on one machine ([`stays`]), so one with no
+/// record here is gone and needn't hear.
+pub(crate) fn left(arc: &ArcStore, source: &str, handoff: &str, why: &str) -> Result<(), String> {
+    let id = job_in(source).ok_or("the handoff source is not a job")?;
+    arc.transaction(|tx| {
+        if tx.get_record("handoff_left", handoff)?.is_some() {
+            return Ok(());
+        }
+        tx.put_record("handoff_left", handoff, &json!({"why":why}))?;
+        let (Some(rec), Some(task)) = (
+            tx.get_record(KIND_HAND_OFFS, id)?,
+            tx.get_record(KIND_SCHEDULED_TASKS, id)?,
+        ) else {
+            return Ok(());
+        };
+        let mut job: HandOff = serde_json::from_value(rec.body)?;
+        let task: ScheduledTask = serde_json::from_value(task.body)?;
+        if task.status == "cancelled" || job.done && job.question.is_none() {
+            return Ok(());
+        }
+        if job.question.is_none()
+            && !matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING)
+        {
+            return Ok(());
+        }
+        job.said_n += 1;
+        job.said.push(Said {
+            n: job.said_n,
+            text: format!("Handoff {handoff} was not asked or passed on: {why}"),
+            tried: false,
+        });
+        if handoff == format!("handoff-news:{id}:{}", job.news_n) {
+            job.question = None;
+        }
+        tx.cas_update(
+            KIND_HAND_OFFS,
+            id,
+            rec.generation,
+            &serde_json::to_value(job)?,
+        )?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Whether task `id` is a handed-off job or the wake that tells of one.
@@ -336,11 +403,12 @@ pub(crate) fn call(
     now_ms: u64,
     input: &Value,
     ctx: &ToolContext,
+    requester: Option<ouro_sense_sdk::InboundParams>,
 ) -> Result<Value, String> {
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, now_ms, input, ctx),
+        (true, false, false) => start(store, now_ms, input, ctx, requester),
         (false, true, false) => say(store, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
@@ -351,7 +419,13 @@ pub(crate) fn call(
     }
 }
 
-fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn start(
+    store: &ArcStore,
+    now_ms: u64,
+    input: &Value,
+    ctx: &ToolContext,
+    requester: Option<ouro_sense_sdk::InboundParams>,
+) -> Result<Value, String> {
     if job_in(&ctx.session_id).is_some_and(|id| of(store, id).is_some()) {
         return Err(
             "you are in a job that was handed off, and nothing would come back to it from another; \
@@ -431,6 +505,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         // The scan starts it. A build that doesn't know this kind of job leaves it alone.
         task.status = TASK_WATCHING.into();
         let record = HandOff {
+            requester: requester.clone(),
             asker: asker.clone(),
             answer_to: answer_to.clone(),
             job: job.into(),
@@ -454,7 +529,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     saved.map_err(|e| e.to_string())?;
     let back = match &answer_to {
         Some(_) => "to be told to the person where they asked",
-        None => "in a turn of your own, since `answer_to` names no chat",
+        None => "in this conversation if it is a chat, else in a turn of your own",
     };
     let unplaced = match part_of {
         Some(_) => "",
@@ -715,6 +790,7 @@ pub(crate) fn scan(
     now_ms: u64,
     quiet_after_ms: u64,
     scan: &mut Scan,
+    host: Option<&ouro_sense_host::host::Host>,
 ) -> ouro_arc::Result<()> {
     let elsewhere = arc.elsewhere();
     let mut rows = Vec::new();
@@ -808,10 +884,10 @@ pub(crate) fn scan(
         // Together, so no try is told of twice or lost.
         let rows: Vec<&Row> = rows.iter().filter(|r| r.job != r.kept).collect();
         save(arc, &rows, None)?;
-        return self::scan(arc, redactor, now_ms, quiet_after_ms, scan);
+        return self::scan(arc, redactor, now_ms, quiet_after_ms, scan, host);
     }
     for row in &mut rows {
-        if let Err(e) = wake(arc, row, now_ms, scan) {
+        if let Err(e) = wake(arc, row, now_ms, scan, host) {
             scan.errors.push(format!("job `{}`: {e}", row.id));
         }
     }
@@ -996,11 +1072,114 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
 
 /// Makes the reminder that tells the asker the job's news, unless a turn of theirs is running,
 /// which reads it itself.
-fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc::Result<()> {
+fn wake(
+    arc: &ArcStore,
+    row: &mut Row,
+    now_ms: u64,
+    scan: &mut Scan,
+    host: Option<&ouro_sense_host::host::Host>,
+) -> ouro_arc::Result<()> {
     let (Some(news), Some(task)) = (row.job.news.clone(), &row.task) else {
         return Ok(());
     };
     let trust = resolve_task_trust(&task.body);
+    // A thread with a session of its own has no `reply_to` to give as `answer_to`.
+    let home = host
+        .zip(row.job.requester.as_ref())
+        .filter(|_| row.job.answer_to.is_none())
+        .and_then(|(host, p)| Some((host.home_of(&row.job.asker, p)?, p)))
+        .map(|(sense, p)| json!({"sense": sense, "conversation_id": p.conversation_id}));
+    // Its running turn is told as it goes on.
+    if home.is_some() && turn_that_may_hear(arc, &row.job.asker, trust) {
+        return Ok(());
+    }
+    if let Some(to) = row.job.answer_to.as_ref().or(home.as_ref()) {
+        let Some(host) = host else {
+            scan.errors.push(format!(
+                "job `{}` has news but its chat relay is not attached",
+                row.id
+            ));
+            return Ok(());
+        };
+        let (Some(sense), Some(chat)) = (text(to, "sense"), text(to, "conversation_id")) else {
+            scan.errors
+                .push(format!("job `{}` has no valid answer destination", row.id));
+            return Ok(());
+        };
+        let from = format!("scheduled:{}", row.id);
+        let key = format!("handoff-news:{}:{}", row.id, row.job.news_n);
+        let history = saved_history(arc, &from);
+        let ran = crate::proprioception::receipts::ran(&history);
+        let body = row.job.body(&row.id, trust, news.kind, &news.text);
+        // By its head a later turn there sees that it has read this.
+        let body = match home.is_some() {
+            true => format!("{}\n{body}", row.job.head(&row.id)),
+            false => body,
+        };
+        let body = crate::proprioception::receipts::with(&body, &ran);
+        // The job may have ended, or asked, long before its chat could be told.
+        let iso = ouro_arc::format_iso8601_utc;
+        let seen_at = match (news.kind, task.body.last_run_ms) {
+            (Kind::Asks, _) if row.job.moved_ms > 0 => {
+                format!("no later than {}", iso(row.job.moved_ms))
+            }
+            (Kind::Ended, Some(ran)) => format!("between {} and {}", iso(ran), iso(now_ms)),
+            _ => format!("no later than {}", iso(now_ms)),
+        };
+        let handed = ouro_sense_host::relay::Handed {
+            from: &from,
+            text: &body,
+            in_reply_to: text(to, "in_reply_to"),
+            key: &key,
+        };
+        let (transport, address) = host.goes_to(sense, chat);
+        let source = row.job.requester.as_ref().filter(|p| {
+            text(to, "for").is_none_or(|who| {
+                who == p.sender_external_id
+                    && p.transport == transport
+                    && p.conversation_id == address
+            })
+        });
+        // News for nobody the chat knows is still told, as a post with no one named is.
+        let requester = match (source, text(to, "for")) {
+            (Some(p), _) => host.requester_for_chat(sense, chat, p),
+            (None, Some(who)) => host.requester_in_chat(sense, chat, who).map(Some),
+            (None, None) => Ok(None),
+        };
+        let requester = requester.unwrap_or_else(|why| {
+            scan.errors
+                .push(format!("job `{}` has an invalid requester: {why}", row.id));
+            None
+        });
+        let context = ouro_sense_host::relay::RelayContext {
+            thread_id: requester.as_ref().and_then(|p| p.thread_id.clone()),
+            requester,
+            origin: row.job.requester.clone(),
+            seen_at: Some(json!(seen_at)),
+            ran,
+            own_turn: true,
+            ..Default::default()
+        };
+        match host.relay_with(sense, chat, &handed, trust, &context) {
+            Ok(
+                ouro_sense_host::relay::Relayed::Handed
+                | ouro_sense_host::relay::Relayed::AlreadyHanded,
+            ) => {
+                row.job.told();
+                save(arc, &[row], None)?;
+                return Ok(());
+            }
+            // No turn of that chat can carry it, so a reminder does.
+            Ok(ouro_sense_host::relay::Relayed::NoRunningTurn) => {}
+            Err(why) => {
+                scan.errors.push(format!(
+                    "job `{}` could not hand its news to the chat: {why}",
+                    row.id
+                ));
+                return Ok(());
+            }
+        }
+    }
     if turn_that_may_hear(arc, &row.job.asker, trust) {
         return Ok(());
     }
@@ -1030,10 +1209,11 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     Ok(())
 }
 
-/// Whether the model has answered since `history` showed the text beginning with `head`; `None`
+/// Whether the model has answered since `history` showed the text that holds `head`; `None`
 /// when it doesn't show it.
 fn answered(history: &[Message], head: &str) -> Option<bool> {
-    answered_since(history, |text| text.starts_with(head))
+    // News its chat was handed has a line above it.
+    answered_since(history, |text| text.contains(head))
 }
 
 fn answered_since(history: &[Message], shows: impl Fn(&str) -> bool) -> Option<bool> {
@@ -1188,7 +1368,7 @@ fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandO
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
-        if job.done || job.asker != session {
+        if job.done || job.asker != session || job.answer_to.is_some() {
             return None;
         }
         let task = arc.get_scheduled_task(&rec.id).ok()??.body;
@@ -1198,4 +1378,25 @@ fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandO
         may.then_some((rec.id, job))
     });
     jobs.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sub_agents_job_hears_what_its_chat_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let task = json!({"id": "trams", "title": "trams", "prompt": "trams", "schedule": "1h",
+            "next_run_ms": null, "enabled": true, "one_shot": true, "status": "active"});
+        arc.put_record(KIND_SCHEDULED_TASKS, "trams", &task)
+            .unwrap();
+        arc.put_record(KIND_HAND_OFFS, "trams", &json!(HandOff::default()))
+            .unwrap();
+        left(&arc, "scheduled:trams/sub-2", "news", "Nobody asked.").unwrap();
+        let job = arc.get_record(KIND_HAND_OFFS, "trams").unwrap().unwrap();
+        let said = job.body["said"][0]["text"].as_str().unwrap();
+        assert!(said.contains("Nobody asked."), "{said}");
+    }
 }

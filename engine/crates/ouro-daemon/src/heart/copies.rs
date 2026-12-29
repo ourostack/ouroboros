@@ -1020,6 +1020,8 @@ impl Copies {
                 .reminder_handoffs(&format!("forwarded:{send}"))
                 .map_err(err)?;
             let outcome = match relays.outcome {
+                // An older copy only knows these three words, and this one was never said.
+                Some(_) if relays.left.is_some() => ouro_arc::ReminderRelay::Unconfirmed,
                 Some(outcome) => outcome,
                 // A caller that stopped before receiving its answer can ask about a
                 // direct send as well. A reaction or a queued tool result proves nothing.

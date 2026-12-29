@@ -12,8 +12,9 @@
 
 use crate::heart::hand_off;
 use ouro_arc::{
-    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
-    format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
+    ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, ReminderRelay,
+    ScheduledTask, TurnStatus, day_from_ms, format_iso8601_utc, lifecycle_open,
+    parse_iso8601_utc_ms, record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -187,6 +188,11 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         return gone("watches a job and can wake more than once");
     }
     let ran = || task.last_run_ms.map(format_iso8601_utc).unwrap_or_default();
+    if matches!(task.status.as_str(), "completed" | "rested")
+        && let Some(stands) = handed_over(arc, &task)
+    {
+        return stands;
+    }
     match task.status.as_str() {
         // A run proves only that a turn ended, unless it had someone to reach.
         "completed" if task.target_sense.is_none() || task.target_conversation_id.is_none() => {
@@ -201,6 +207,79 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         "active" | "running" => gone("repeats, so it never completes"),
         other => gone(&format!("ended {other}")),
     }
+}
+
+/// Where a promise stands when reminder `task` gave its message to a chat, until that chat's own
+/// turn has dealt with it. `None` once it has, or when the reminder gave no chat anything.
+fn handed_over(arc: &ArcStore, task: &ScheduledTask) -> Option<Keeper> {
+    let gone = |why: &str| {
+        Some(Keeper::Gone(format!(
+            "scheduled task {} gave it to the chat, {why}",
+            task.id
+        )))
+    };
+    let sql = "SELECT json_object('key', idempotency_key, \
+            'params', json_extract(payload, '$.params')) \
+        FROM inbound_journal WHERE received_at_ms >= CAST(?2 AS INTEGER) \
+        AND (json_extract(payload, '$.params.transport_meta.relay.from') = ?1 \
+            OR substr(json_extract(payload, '$.params.transport_meta.relay.from'), \
+                1, length(?1) + 5) = ?1 || '/sub-') \
+        ORDER BY json_extract(payload, '$.params.conversation_id') = ?3 DESC, seq DESC LIMIT 1";
+    let from = format!("scheduled:{}", task.id);
+    let since = task.created_at_ms.unwrap_or_default().to_string();
+    let chat = task.target_conversation_id.as_deref().unwrap_or_default();
+    // Unread, it is no proof that they were told.
+    let Ok(row) = arc.find_payload(sql, &[&from, &since, chat]) else {
+        return Some(Keeper::Working);
+    };
+    let Some(row) = row else {
+        // The task ends `completed` with this receipt only once that machine said it was passed on.
+        let settled = arc.latest_habit_receipt(&task.id).ok().flatten();
+        if settled.is_some_and(|r| r.id.ends_with("-relay") && r.outcome == "completed") {
+            return None;
+        }
+        let other = handed_elsewhere(arc, &from)?;
+        return gone(&format!(
+            "on your machine {other}, which doesn't say here whether it was passed on"
+        ));
+    };
+    let p: ouro_sense_sdk::InboundParams = serde_json::from_value(row["params"].clone()).ok()?;
+    let handed = ouro_sense_host::relay::Handed::of(&p)?;
+    let key = row["key"].as_str()?;
+    let Ok((stands, left)) = arc.handed_line(key, handed.key) else {
+        return Some(Keeper::Working);
+    };
+    if let Some(why) = left {
+        return gone(&format!("which didn't pass it on: {why}"));
+    }
+    match stands {
+        ReminderRelay::Waiting => Some(Keeper::Working),
+        ReminderRelay::Delivered => None,
+        ReminderRelay::Unconfirmed => {
+            let turn = arc.turn_attempt(key).ok()??;
+            match (turn.status, turn.last_error) {
+                (TurnStatus::Abandoned, _) => gone("whose turn never finished"),
+                (_, Some(why)) => gone(&format!("whose turn failed: {why}")),
+                _ => gone("whose turn said nothing, or whose answer never arrived"),
+            }
+        }
+    }
+}
+
+/// The other machine whose chat was given a message by `session`, from the receipt it holds.
+fn handed_elsewhere(arc: &ArcStore, session: &str) -> Option<String> {
+    let blob = arc.session_history_blob(session).ok()??;
+    let history: Vec<ouro_core::Message> = serde_json::from_str(&blob).ok()?;
+    let results = history.iter().rev().flat_map(|m| &m.content);
+    results
+        .filter_map(|block| match block {
+            ouro_core::ContentBlock::ToolResult { content, .. } => {
+                serde_json::from_str::<Value>(content).ok()
+            }
+            _ => None,
+        })
+        .find(|said| said["handed"] == true)
+        .and_then(|said| Some(said["via"].as_str()?.to_string()))
 }
 
 /// Why the promise in `body` is the agent's to act on now, or `None` while something is set to
@@ -503,6 +582,87 @@ mod tests {
             let body = json!({"keptBy": id, "origin": {"friendId": "friend-sam"}});
             assert_eq!(unkept(&arc, root, &body), None, "{id}");
         }
+    }
+
+    #[test]
+    fn a_reminder_given_to_a_chat_keeps_its_promise_only_once_the_chat_has_dealt_with_it() {
+        use ouro_arc::InboundEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let give = |id: &str, from: &str| {
+            let task = json!({"id": id, "title": id, "prompt": id, "schedule": "1h",
+                "next_run_ms": null, "enabled": true, "one_shot": true, "status": "completed",
+                "last_run_ms": NOW, "target_sense": "teams", "target_conversation_id": "sam"});
+            arc.put_record("scheduled_tasks", id, &task).unwrap();
+            let key = format!("teams:teams:relay:{id}");
+            let payload = json!({"params": {
+                "idempotency_key": format!("relay:{id}"), "transport": "teams",
+                "conversation_id": "sam", "thread_id": null, "sender_external_id": "sam-ext",
+                "sent_at": 0, "content_blocks": [{"kind": "text", "text": "[from]\nThe van is ready."}],
+                "attachments": [],
+                "transport_meta": {"relay": {"from": from, "version": 2, "context": {}}},
+            }});
+            let ev = InboundEvent {
+                idempotency_key: &key,
+                transport: "teams",
+                payload: &payload,
+            };
+            arc.record_inbound(&ev, NOW).unwrap();
+            key
+        };
+        let stands = |id: &str| keeper(&arc, dir.path(), id);
+
+        let key = give("told", "scheduled:told/sub-2");
+        assert!(matches!(stands("told"), Keeper::Working));
+        arc.begin_turn(&key, 3, NOW).unwrap();
+        assert!(matches!(stands("told"), Keeper::Working));
+        arc.complete_turn(&key).unwrap();
+        assert!(matches!(stands("told"), Keeper::Told(_)));
+
+        let key = give("left", "scheduled:left");
+        arc.begin_turn(&key, 3, NOW).unwrap();
+        hand_off::left(&arc, "scheduled:left", "left", "Sam is asleep.").unwrap();
+        arc.complete_turn(&key).unwrap();
+        let Keeper::Gone(why) = stands("left") else {
+            panic!("a message its chat left out kept the promise");
+        };
+        assert!(why.contains("Sam is asleep."), "{why}");
+
+        let key = give("silent", "scheduled:silent");
+        arc.begin_turn(&key, 3, NOW).unwrap();
+        arc.mark_unanswered(&key, NOW).unwrap();
+        arc.complete_turn(&key).unwrap();
+        assert!(matches!(stands("silent"), Keeper::Gone(_)));
+
+        let key = give("away", "scheduled:someone-else");
+        arc.begin_turn(&key, 3, NOW).unwrap();
+        arc.complete_turn(&key).unwrap();
+        assert!(matches!(stands("away"), Keeper::Told(_)));
+        let receipt = json!({"handed": true, "via": "studio"}).to_string();
+        let history = json!([{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "send", "content": receipt, "is_error": false}
+        ]}]);
+        arc.put_session_history_blob_cas("scheduled:away", &history.to_string(), 0)
+            .unwrap();
+        let Keeper::Gone(why) = stands("away") else {
+            panic!("another machine's chat kept the promise unheard");
+        };
+        assert!(why.contains("studio"), "{why}");
+        // That machine has said since that its chat passed it on.
+        let id = "rcpt-away-1-relay".to_string();
+        let said = "The chat's own turn read the reminder and answered.";
+        let told = ouro_arc::HabitReceipt::new(
+            id,
+            "away",
+            "scheduled_task",
+            NOW,
+            "completed",
+            0,
+            said,
+            false,
+        );
+        arc.record_habit_receipt(&told).unwrap();
+        assert!(matches!(stands("away"), Keeper::Told(_)));
     }
 
     #[test]
