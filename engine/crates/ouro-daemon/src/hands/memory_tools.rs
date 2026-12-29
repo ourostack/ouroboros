@@ -32,8 +32,8 @@ const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
 const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close"];
 /// What `told` says when the person needs no message.
 const NOT_NEEDED: &str = "not needed";
-/// Messages a finished step shows. 5: Copilot session on #4693, 2026-12-28, enough to compare
-/// with one note at a glance; guess, not measured.
+/// Messages a finished step shows.
+/// 5: Copilot 2026-12-28, enough to compare with one note at a glance; guess, not measured
 const MAX_TOLD: usize = 5;
 const MS_PER_DAY: u64 = 86_400_000;
 
