@@ -311,7 +311,7 @@ pub(super) struct Sent {
     session: String,
     /// Who had been shown the earlier try this one repeats.
     had_shown: Vec<Shown>,
-    _under_way: File,
+    _under_way: Held,
 }
 
 /// A first try of something, about to be sent.
@@ -370,10 +370,10 @@ impl Book {
     }
 
     /// Held while the files are read or written, by every `Book` of this bundle in any process.
-    fn turn(&self) -> Option<File> {
+    fn turn(&self) -> Option<Held> {
         let file = open_lock(&self.dir.join("book.lock"))?;
         file.lock().ok()?;
-        Some(file)
+        Some(Held(file))
     }
 
     fn told(&self) -> std::sync::MutexGuard<'_, Vec<Told>> {
@@ -687,6 +687,16 @@ fn add(sessions: &mut Vec<String>, session: &str) {
     }
 }
 
+/// A lock that ends when this is dropped. Closing the file isn't enough: a program started at that
+/// moment has a copy of it until it runs, and would keep the lock that long.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn lock_path(path: &Path) -> PathBuf {
     path.with_extension("lock")
 }
@@ -701,6 +711,7 @@ fn open_lock(path: &Path) -> Option<File> {
 fn sending(call: Unanswered, session: &str, had_shown: Vec<Shown>) -> Option<Sent> {
     let lock = open_lock(&lock_path(&call.path))?;
     lock.try_lock_shared().ok()?;
+    let lock = Held(lock);
     if write(&call).is_err() {
         if !call.path.exists() {
             let _ = std::fs::remove_file(lock_path(&call.path));
@@ -716,8 +727,16 @@ fn sending(call: Unanswered, session: &str, had_shown: Vec<Shown>) -> Option<Sen
 }
 
 fn under_way(path: &Path) -> bool {
-    let lock = File::open(lock_path(path));
-    lock.is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    let Ok(file) = File::open(lock_path(path)) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(Held(file));
+            false
+        }
+        Err(why) => matches!(why, TryLockError::WouldBlock),
+    }
 }
 
 fn read(path: &Path) -> Option<Unanswered> {
@@ -906,6 +925,19 @@ mod tests {
         assert_eq!(left(&book), open);
         book.settle(&book.again(&open[0], "a").unwrap(), None);
         assert_eq!(left(&book), []);
+    }
+
+    /// Started while the call ran, a program has its open files for a moment.
+    #[test]
+    fn a_call_that_ended_is_not_under_way_for_a_program_that_was_just_started() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let sent = shop(&book, "k").unwrap();
+        let copy = sent._under_way.0.try_clone().unwrap();
+        assert!(left(&book)[0].under_way);
+        drop(sent);
+        assert!(!left(&book)[0].under_way);
+        drop(copy);
     }
 
     #[test]
