@@ -728,6 +728,16 @@ fn a_heart_goes_out_when_the_second_look_ends_with_a_bare_rest() {
     }
 }
 
+#[test]
+fn a_put_off_rest_that_fails_can_be_corrected() {
+    let bad = ("r1", "rest", json!({"reason": "answered", "fail": true}));
+    let steps = [vec![bad], vec![rest("r2")], vec![rest("r3")]];
+    let steps = steps.iter().map(|step| Ok(calls("", step))).collect();
+    let (text, _, ran, _) = Look::new(steps).run();
+    assert_eq!(text, ouro_core::SILENT_REPLY);
+    assert_eq!(ran, ["r2", "r3"]);
+}
+
 /// Their next message can share a message with the hand-back, in a group too.
 #[test]
 fn an_answer_to_what_they_said_after_a_hand_back_is_not_lost() {
