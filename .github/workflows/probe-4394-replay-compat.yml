@@ -17,7 +17,7 @@ jobs:
           build() {
             git clone -q --depth=1 --branch "v$1" https://github.com/git/git.git "$1"
             test "$(git -C "$1" rev-parse HEAD)" = "$2"
-            make -s -C "$1" -j"$(sysctl -n hw.ncpu)" git CFLAGS=-O0 NO_RUST=1 NO_OPENSSL=1 NO_CURL=1 NO_ICONV=1 NO_GETTEXT=1
+            make -s -C "$1" -j"$(sysctl -n hw.ncpu)" git CFLAGS=-O0 NO_RUST=1 NO_OPENSSL=1 NO_CURL=1 NO_GETTEXT=1
             "$1/git" --version
           }
           build 2.54.0 94f057755b7941b321fd11fec1b2e3ca5313a4e0
