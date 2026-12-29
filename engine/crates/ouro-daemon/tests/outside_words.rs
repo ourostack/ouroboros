@@ -23,6 +23,7 @@ const OWN: &[&str] = &[
     "desk_record_write",
     "desk_search",
     "edit_file",
+    "family_request",
     "friend_note_write",
     "list_scheduled_tasks",
     "list_skills",
