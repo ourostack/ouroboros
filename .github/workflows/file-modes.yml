@@ -1,0 +1,42 @@
+# Throwaway check of published builds for #4097. Not for merging.
+name: file-modes
+on:
+  push:
+    branches: [probe/4097-file-modes]
+    paths: ["modes/**", ".github/workflows/file-modes.yml"]
+permissions:
+  contents: read
+jobs:
+  files:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        tag: [v2-2.0.47, v2-2.0.49]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    name: ${{ matrix.os }} ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: modes
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.tag }}
+          path: harness
+          sparse-checkout: engine/tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: bash modes/get.sh "${{ matrix.tag }}" "$PWD/dl"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: |
+          mkdir -p out
+          python -m pip install --quiet websockets
+          PYTHONPATH=harness/engine/tools/lived-in python modes/files.py "$PWD/dl/bin" "${{ matrix.tag }}" out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.os }}-${{ matrix.tag }}
+          path: out
