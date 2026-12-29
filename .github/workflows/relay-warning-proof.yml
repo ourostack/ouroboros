@@ -1,0 +1,94 @@
+name: relay-warning-proof
+on:
+  push:
+    branches: [probe/relay-delay-4821-proof]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Pinned dependencies and release preflight
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run release:preflight
+      - name: Pinned Rust
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Format and focused positive proof
+        working-directory: engine
+        run: |
+          cargo --version
+          cargo fmt --all -- --check
+          cargo test -p ouro-daemon --lib source_ -- --nocapture
+          cargo test -p ouro-daemon --test ouro-daemon events:: -- --nocapture
+      - name: Reproduce the original assertion with a held refusal
+        working-directory: engine
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/ouro-daemon/tests/events.rs")
+          text = p.read_text()
+          old = 'warning.contains("couldn\'t verify") && warning.contains("the relay check failed")'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'warning.contains("won\'t fire")'))
+          PY
+          set +e
+          cargo test -p ouro-daemon --test ouro-daemon events::setup_reports_unknown_when_a_refusal_arrives_after_the_check_finishes -- --exact --nocapture > original-assertion.log 2>&1
+          code=$?
+          set -e
+          cat original-assertion.log
+          test "$code" -ne 0
+          grep -F "I couldn't verify" original-assertion.log
+          grep -F "test result: FAILED" original-assertion.log
+          git restore -- crates/ouro-daemon/tests/events.rs
+          echo "Original refusal assertion fails deterministically on the held fixture; actual unknown warning printed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Reject an explicit refusal mislabeled unknown
+        working-directory: engine
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/ouro-daemon/src/heart/schedule_tools.rs")
+          text = p.read_text()
+          old = "The relay doesn't accept `{source}` for this agent. This watch won't fire on relayed `{source}` events."
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, "I couldn't verify `{source}` for this agent: the relay check failed."))
+          PY
+          set +e
+          cargo test -p ouro-daemon --lib heart::schedule_tools::source_warning_tests::setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown -- --exact --nocapture > mislabeled-refusal.log 2>&1
+          code=$?
+          set -e
+          cat mislabeled-refusal.log
+          test "$code" -ne 0
+          grep -F "I couldn't verify" mislabeled-refusal.log
+          grep -F "test result: FAILED" mislabeled-refusal.log
+          git restore -- crates/ouro-daemon/src/heart/schedule_tools.rs
+          echo "The strict named-source assertion rejects an explicit refusal mislabeled unknown; actual warning printed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve bounded proof logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: relay-warning-negative-controls
+          path: |
+            engine/original-assertion.log
+            engine/mislabeled-refusal.log
