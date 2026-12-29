@@ -645,7 +645,7 @@ pub fn dated_lines<'a>(
     };
     let stamps = || text.lines().filter_map(&line_written);
     let mut written = stamps().next().unwrap_or(file);
-    let last = stamps().last().filter(|last| {
+    let last = stamps().next_back().filter(|last| {
         let bare = calendar.start(&last.day.to_string());
         file.day <= last.day && bare.map(|at| at.min(file_ms)) == Some(last.at_ms)
     });
