@@ -24,7 +24,7 @@ jobs:
         with:
           ref: ${{ matrix.tag }}
           path: harness
-          sparse-checkout: engine/tools
+          sparse-checkout: engine
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
