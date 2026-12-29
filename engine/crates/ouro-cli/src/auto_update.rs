@@ -1481,6 +1481,7 @@ pub(crate) fn read_state(home: Option<&Path>) -> State {
 /// This Mac, with the install the job's own program is in.
 struct Mac {
     dir: PathBuf,
+    main: String,
     /// The bundle of the agent whose daemon started the job, which may live outside
     /// `~/AgentBundles`.
     starter: Option<PathBuf>,
@@ -1492,7 +1493,7 @@ struct Mac {
 
 impl Mac {
     fn main_binary(&self) -> PathBuf {
-        self.dir.join(self.target.main_binary_name())
+        self.dir.join(&self.main)
     }
 
     fn update(&self, pinned: Option<(&str, &str)>) -> Result<updater::UpdateResult, String> {
@@ -1553,7 +1554,19 @@ impl Host for Mac {
                 .first()
                 .and_then(|p| Path::new(p).parent())
                 .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
-            if launchd::runs_this_agent(&args, &root) && program_dir.as_ref() == Some(&here) {
+            let same_program = args.first().is_some_and(|program| {
+                let path = Path::new(program);
+                path == self.main_binary()
+                    || path.canonicalize().is_ok_and(|path| {
+                        self.main_binary()
+                            .canonicalize()
+                            .is_ok_and(|main| path == main)
+                    })
+            });
+            if launchd::runs_this_agent(&args, &root)
+                && program_dir.as_ref() == Some(&here)
+                && same_program
+            {
                 found.push(Agent {
                     name,
                     auto_update: bundle.is_some_and(|b| b.agent.auto_update),
@@ -1805,6 +1818,7 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
     }
     let mac = Mac {
         dir: updater::default_install_dir()?,
+        main: updater::current_main_binary()?,
         starter,
         state: state_dir().ok_or("no home folder to keep the update's state in")?,
         target: updater::current_target()?,
@@ -4259,6 +4273,7 @@ mod tests {
         let trial = Trial {
             mac: Mac {
                 dir: dir.join("bin"),
+                main: target.main_binary_name(),
                 starter: Some(root.clone()),
                 state: dir.join("kept"),
                 target,
