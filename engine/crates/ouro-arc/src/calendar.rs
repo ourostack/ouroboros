@@ -2,8 +2,18 @@
 //! is Tuesday's, though UTC already has Wednesday.
 
 use crate::util::is_day;
-use jiff::civil::{Date, Time};
+use jiff::civil::{Date, DateTime, Time};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
+
+const HOUR_MS: u64 = 3_600_000;
+
+/// When something was written, and the day it is kept under. The day is where its writer was then,
+/// so in the owner's zone today the time can fall on the day before or after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    pub at_ms: u64,
+    pub day: Date,
+}
 
 /// Turns times into days, and days into times, in one time zone. UTC until told otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +42,26 @@ impl Calendar {
         self.date(at_ms).to_string()
     }
 
+    pub fn written(&self, at_ms: u64) -> Written {
+        let day = self.date(at_ms);
+        Written { at_ms, day }
+    }
+
+    /// When a text that starts with a day or a time says it was written. A time with a zone is that
+    /// moment; a day, or a time without one, keeps the day it says.
+    pub(crate) fn stamped(&self, text: &str) -> Option<Written> {
+        let day = day_named(text)?;
+        let stamp = text.split([' ', '"', ')', ']']).next()?;
+        let stamp = stamp.trim_end_matches([':', ',', '.', ';']);
+        if let Ok(at) = stamp.parse::<Timestamp>() {
+            let at_ms = u64::try_from(at.as_millisecond()).ok()?;
+            return Some(self.written(at_ms));
+        }
+        let time = stamp.parse::<DateTime>().map(|said| said.time());
+        let at_ms = self.at(day, time.unwrap_or(Time::midnight()))?;
+        Some(Written { at_ms, day })
+    }
+
     /// When the day `text` starts with begins, if it starts with one.
     pub fn start(&self, text: &str) -> Option<u64> {
         self.at(day_named(text)?, Time::midnight())
@@ -54,9 +84,21 @@ impl Calendar {
     }
 }
 
-fn day_named(text: &str) -> Option<Date> {
+pub(crate) fn day_named(text: &str) -> Option<Date> {
     let day = text.get(..10).filter(|day| is_day(day))?;
     day.parse().ok()
+}
+
+/// Whether it was `day` somewhere in the world at `at_ms`: its first zone is 14 hours ahead of UTC,
+/// and its last 12 behind.
+pub(crate) fn was_day_somewhere(day: Date, at_ms: u64) -> bool {
+    began_somewhere(day, at_ms)
+        && Calendar::default().date(at_ms.saturating_sub(12 * HOUR_MS)) <= day
+}
+
+/// Whether `day` had begun somewhere in the world at `at_ms`.
+pub(crate) fn began_somewhere(day: Date, at_ms: u64) -> bool {
+    day <= Calendar::default().date(at_ms.saturating_add(14 * HOUR_MS))
 }
 
 #[cfg(test)]
@@ -83,6 +125,50 @@ mod tests {
             havana.day(havana.start("2026-03-08").unwrap()),
             "2026-03-08"
         );
+    }
+
+    #[test]
+    fn a_stamp_keeps_the_day_it_says_and_a_zone_is_a_moment() {
+        // Wednesday 10 June 2026, 01:00 in UTC: Tuesday evening in Los Angeles.
+        let at = 1_781_053_200_000;
+        for (zone, day, midnight) in [
+            ("America/Los_Angeles", "2026-06-09", at + 6 * HOUR),
+            ("Asia/Tokyo", "2026-06-10", at - 10 * HOUR),
+        ] {
+            let calendar = Calendar::new(TimeZone::get(zone).unwrap());
+            for moment in [
+                "2026-06-10T01:00:00.000Z",
+                "2026-06-10T01:00Z: rang",
+                "2026-06-10T03:00:00+02:00 rang",
+            ] {
+                let said = calendar.stamped(moment).unwrap();
+                assert_eq!(
+                    (said.at_ms, said.day.to_string().as_str()),
+                    (at, day),
+                    "{moment}"
+                );
+            }
+            for (local, hours) in [
+                ("2026-06-10", 0),
+                ("2026-06-10: rang", 0),
+                ("2026-06-10T03:00:00 rang", 3),
+                ("2026-06-10T03:00", 3),
+            ] {
+                let said = calendar.stamped(local).unwrap();
+                assert_eq!(said.at_ms, midnight + hours * HOUR, "{local}");
+                assert_eq!(said.day.to_string(), "2026-06-10", "{local}");
+            }
+        }
+    }
+
+    #[test]
+    fn it_is_a_day_somewhere_for_fifty_hours() {
+        let day = day_named("2026-06-10").unwrap();
+        let noon = Calendar::default().noon("2026-06-10").unwrap();
+        let was = |at: u64| was_day_somewhere(day, at);
+        assert!(!was(noon - 26 * HOUR - 1) && was(noon - 26 * HOUR));
+        assert!(was(noon + 24 * HOUR - 1) && !was(noon + 24 * HOUR));
+        assert!(began_somewhere(day, u64::MAX) && !began_somewhere(day, 0));
     }
 
     #[test]

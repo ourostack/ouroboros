@@ -347,7 +347,9 @@ mod tests {
     const NOW: u64 = 1_797_681_600_000;
 
     fn diary(root: &Path) -> String {
-        std::fs::read_to_string(root.join("desk/_record/diary/2026-12-19.md")).unwrap_or_default()
+        let day = crate::local_time::owner_calendar(root).day(NOW);
+        let file = format!("desk/_record/diary/{day}.md");
+        std::fs::read_to_string(root.join(file)).unwrap_or_default()
     }
 
     #[test]

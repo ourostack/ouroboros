@@ -661,7 +661,8 @@ mod tests {
                 && left.ends_with("- Today. Drop this line after 2026-12-22.\n"),
             "{left}"
         );
-        let diary = dir.path().join("desk/_record/diary/2026-12-22.md");
+        let day = crate::local_time::owner_calendar(dir.path()).day(NOW);
+        let diary = dir.path().join(format!("desk/_record/diary/{day}.md"));
         let diary = fs::read_to_string(diary).unwrap();
         assert!(
             diary.contains("since a/tool#1 merged: - Old way."),

@@ -86,18 +86,44 @@ fn parse_when(key: &str, raw: &str) -> Result<u64, String> {
     })
 }
 
-/// The first millisecond of a day in `calendar`, or its last; a date-time is itself.
-fn parse_edge(key: &str, raw: &str, last: bool, calendar: &Calendar) -> Result<u64, String> {
+/// Where a range of memories starts or ends: a day compares with the day a memory is kept under, and
+/// a time with when it was written.
+struct Edge {
+    at_ms: u64,
+    day: Option<String>,
+}
+
+impl Edge {
+    fn is_before(&self, hit: &MemoryHit) -> bool {
+        match &self.day {
+            Some(day) => hit.day.as_ref() >= Some(day),
+            None => hit.updated_at_ms >= self.at_ms,
+        }
+    }
+
+    fn is_after(&self, hit: &MemoryHit) -> bool {
+        hit.updated_at_ms > 0
+            && match &self.day {
+                Some(day) => hit.day.as_ref() <= Some(day),
+                None => hit.updated_at_ms <= self.at_ms,
+            }
+    }
+}
+
+fn parse_edge(key: &str, raw: &str, last: bool, calendar: &Calendar) -> Result<Edge, String> {
     let at = parse_when(key, raw)?;
-    let day = Some(raw.trim()).filter(|raw| raw.len() == 10);
-    let edge = day.and_then(|day| {
+    let day = Some(raw.trim().to_string()).filter(|raw| raw.len() == 10);
+    let edge = day.as_deref().and_then(|day| {
         if last {
             calendar.end(day)
         } else {
             calendar.start(day)
         }
     });
-    Ok(edge.unwrap_or(at))
+    Ok(Edge {
+        at_ms: edge.unwrap_or(at),
+        day,
+    })
 }
 
 fn normalize_status(raw: &str) -> String {
@@ -285,15 +311,15 @@ impl MemoryTools {
             .collect()
     }
 
-    fn hit_json(&self, hit: &MemoryHit, calendar: &Calendar) -> Value {
+    fn hit_json(&self, hit: &MemoryHit) -> Value {
         let mut obj = Map::new();
-        obj.insert("cite".into(), json!(cite(hit, calendar)));
+        obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
         obj.insert("id".into(), json!(self.redactor.redact(&hit.id)));
         obj.insert("title".into(), json!(self.redactor.redact(&hit.title)));
         obj.insert("snippet".into(), json!(self.redactor.redact(&hit.snippet)));
-        if hit.updated_at_ms > 0 {
-            obj.insert("when".into(), json!(calendar.day(hit.updated_at_ms)));
+        if let Some(day) = &hit.day {
+            obj.insert("when".into(), json!(day));
         }
         if let Some(day) = &hit.newer_entry {
             obj.insert("newer_entry".into(), json!(day));
@@ -344,8 +370,8 @@ impl MemoryTools {
         let until = until_raw
             .map(|raw| parse_edge("until", raw, true, &calendar))
             .transpose()?;
-        if let (Some(from), Some(to)) = (since, until)
-            && from > to
+        if let (Some(from), Some(to)) = (&since, &until)
+            && from.at_ms > to.at_ms
         {
             return Err("`since` is after `until`".into());
         }
@@ -357,8 +383,8 @@ impl MemoryTools {
         let keep = |hit: &MemoryHit| {
             status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
-                && since.is_none_or(|from| hit.updated_at_ms >= from)
-                && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
+                && since.as_ref().is_none_or(|from| from.is_before(hit))
+                && until.as_ref().is_none_or(|to| to.is_after(hit))
         };
         let options = MemorySearchOptions {
             kinds: kinds.clone(),
@@ -431,11 +457,7 @@ impl MemoryTools {
         payload.insert("hit_count".into(), json!(hits.len()));
         payload.insert(
             "hits".into(),
-            Value::Array(
-                hits.iter()
-                    .map(|h| self.hit_json(h, &options.calendar))
-                    .collect(),
-            ),
+            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
         );
         let mut lesser = Vec::new();
         match chosen {
@@ -1217,7 +1239,7 @@ mod tests {
         let hour = 3_600_000;
         let utc = Calendar::default();
         let la = Calendar::new(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
-        let edge = |raw, last, calendar| parse_edge("since", raw, last, calendar).unwrap();
+        let edge = |raw, last, calendar| parse_edge("since", raw, last, calendar).unwrap().at_ms;
         let (first, last) = ("2026-10-31", "2026-11-01");
         let day = edge(last, false, &utc);
         assert_eq!(day, 1_793_491_200_000);
@@ -1230,7 +1252,7 @@ mod tests {
         let time = "2026-11-01T17:00:00Z";
         assert_eq!(edge(time, true, &la), day + 17 * hour);
         assert_eq!(parse_when("due", last).unwrap(), day);
-        let err = parse_edge("since", "last week", false, &la).unwrap_err();
+        let err = parse_edge("since", "last week", false, &la).err().unwrap();
         assert!(err.contains("ISO date like 2026-12-01"), "{err}");
 
         let hit = |status: Option<&str>, open: Option<bool>| MemoryHit {
@@ -1239,6 +1261,7 @@ mod tests {
             title: String::new(),
             snippet: String::new(),
             updated_at_ms: 0,
+            day: None,
             score: 0.0,
             status: status.map(str::to_string),
             open,

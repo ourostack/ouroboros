@@ -39,7 +39,7 @@ use ouro_arc::{
     KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
     MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
     SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter, dated_lines, format_iso8601_utc,
-    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_written,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -1987,7 +1987,9 @@ impl DaemonTools {
     /// A note that starts with its day, today's unless it names one, so a search can tell its age.
     fn dated(&self, text: &str) -> String {
         let first = text.lines().next().unwrap_or_default();
-        if dated_lines("", first, u64::MAX, &self.calendar()).any(|(at_ms, _)| at_ms < u64::MAX) {
+        if dated_lines("", first, u64::MAX, &self.calendar())
+            .any(|(written, _)| written.at_ms < u64::MAX)
+        {
             return text.to_string();
         }
         let note = text.trim_start().trim_start_matches("- ");
@@ -2010,9 +2012,9 @@ impl DaemonTools {
                 let file_ms = record_file_ms(&entry.name, &entry.path, &calendar).unwrap_or(0);
                 let lines =
                     dated_lines(&entry.name, &entry.content, file_ms, &calendar).enumerate();
-                for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
+                for (idx, (written, line)) in lines.filter(|(_, (_, line))| hit(line)) {
                     let source = format!("desk/{label}/{}", entry.name);
-                    found.push((calendar.day(at_ms), source, idx + 1, line.to_string()));
+                    found.push((written.day.to_string(), source, idx + 1, line.to_string()));
                 }
             }
         }
@@ -2029,8 +2031,8 @@ impl DaemonTools {
             for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {
-                    let day =
-                        record_time_ms(&r.body).map_or_else(String::new, |at| calendar.day(at));
+                    let day = record_written(&r.body, &calendar)
+                        .map_or_else(String::new, |w| w.day.to_string());
                     found.push((day, format!("arc/{kind}/{}", r.id), 0, body));
                 }
             }

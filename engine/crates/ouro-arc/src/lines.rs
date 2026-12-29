@@ -10,7 +10,7 @@
 //! It reads English, Spanish and Hebrew dates and warnings; every other language is matched by its
 //! words. It needs no network, model or index, and costs one pass over the text.
 
-use crate::calendar::Calendar;
+use crate::calendar::Written;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use std::borrow::Cow;
@@ -34,7 +34,7 @@ const OFFERED: f64 = 0.6;
 pub(crate) struct Line<'a> {
     pub title: &'a str,
     pub text: &'a str,
-    pub at_ms: u64,
+    pub written: Written,
     /// The line before this one is from the same file and was written at the same time.
     pub follows: bool,
 }
@@ -589,7 +589,6 @@ struct Written {
 
 fn read(
     line: &Line<'_>,
-    calendar: &Calendar,
     terms: &[Term],
     pronouns: &HashSet<&str>,
     written: &mut [Written],
@@ -632,7 +631,7 @@ fn read(
     };
     in_title(line.title);
     if terms.iter().any(|t| t.day) {
-        let said_on = calendar.date(line.at_ms);
+        let said_on = line.written.day;
         let named = days_named(&found, said_on, false);
         let that_day = day_from(said_on, 0);
         for (i, term) in terms.iter().enumerate().filter(|(_, t)| t.day) {
@@ -666,7 +665,12 @@ fn sorted(mut found: Vec<Match>, lines: &[Line<'_>]) -> Vec<Match> {
     found.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then_with(|| lines[b.line].at_ms.cmp(&lines[a.line].at_ms))
+            .then_with(|| {
+                lines[b.line]
+                    .written
+                    .at_ms
+                    .cmp(&lines[a.line].written.at_ms)
+            })
             .then_with(|| a.line.cmp(&b.line))
     });
     found
@@ -685,19 +689,13 @@ fn alarm(word: &Word) -> Option<String> {
 }
 
 /// Every line that shares something with the question, the closest first.
-pub(crate) fn rank(
-    lines: &[Line<'_>],
-    query: &str,
-    also: &[String],
-    now_ms: u64,
-    calendar: &Calendar,
-) -> Ranked {
-    let terms = terms(query, also, calendar.date(now_ms));
+pub(crate) fn rank(lines: &[Line<'_>], query: &str, also: &[String], today: Date) -> Ranked {
+    let terms = terms(query, also, today);
     let pronouns: HashSet<&str> = PRONOUNS.split_whitespace().collect();
     let mut written = vec![Written::default(); terms.len()];
     let said: Vec<Said> = lines
         .iter()
-        .map(|line| read(line, calendar, &terms, &pronouns, &mut written))
+        .map(|line| read(line, &terms, &pronouns, &mut written))
         .collect();
     let total_words: usize = said.iter().map(|s| s.length).sum();
     let usual_length = (count(total_words) / count(lines.len().max(1))).max(1.0);

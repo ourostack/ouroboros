@@ -18,7 +18,7 @@
 //! that provenance *before* ranking and truncation, so narrow questions ("what did I promise
 //! Jordan?") never lose matches that rank below the limit.
 
-use crate::calendar::Calendar;
+use crate::calendar::{Calendar, Written, began_somewhere, day_named, was_day_somewhere};
 use crate::error::{ArcError, Result};
 use crate::lines::{self, Line, Match};
 use crate::schedule::format_iso8601_utc;
@@ -225,6 +225,9 @@ pub struct MemoryHit {
     /// The record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), else when the index
     /// first saw it; `0` when neither is known.
     pub updated_at_ms: u64,
+    /// The day it is kept under, as `YYYY-MM-DD`: the one it was where it was written. `None` when
+    /// its time isn't known.
+    pub day: Option<String>,
     /// BM25 relevance with recency boost; `0.0` when listed by recency without a query.
     pub score: f64,
     /// Lifecycle status exactly as the canonical record states it (`pending`, `fulfilled`, ...);
@@ -450,7 +453,8 @@ fn extract_timestamp_value(v: &Value) -> Option<u64> {
     None
 }
 
-fn extract_timestamp_ms(body: &Value) -> Option<u64> {
+/// A record's own time, and how it is written.
+fn extract_timestamp(body: &Value) -> Option<(u64, &Value)> {
     let obj = body.as_object()?;
     for key in [
         "updatedAtMs",
@@ -470,11 +474,7 @@ fn extract_timestamp_ms(body: &Value) -> Option<u64> {
         if let Some(val) = obj.get(key)
             && let Some(ts) = extract_timestamp_value(val)
         {
-            // A day alone is its noon in UTC, which is that day for nearly everybody.
-            if val.as_str().is_some_and(|day| is_day(day.trim())) {
-                return Some(ts + 12 * 3_600_000);
-            }
-            return Some(ts);
+            return Some((ts, val));
         }
     }
     None
@@ -591,50 +591,60 @@ fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
         .to_string()
 }
 
-/// When a diary or notes file was written: the day its name starts with, else its mtime. The time
-/// always falls on the day in the name, so a day keeps its entries wherever the owner goes.
+/// When a diary or notes file was last written: its mtime, unless its name starts with a day the
+/// mtime can't have been anywhere, as a copy's can't. Then noon that day.
 pub fn record_file_ms(rel_path: &str, full_path: &Path, calendar: &Calendar) -> Option<u64> {
-    let stem = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_path);
     let mtime = file_mtime_ms(full_path);
-    let Some(noon) = calendar.noon(stem) else {
+    let Some((day, noon)) = day_named(file_name(rel_path)).zip(calendar.noon(file_name(rel_path)))
+    else {
         return mtime;
     };
-    // An mtime on another day is a copy's, or from before the owner travelled.
     mtime
-        .filter(|ms| stem.starts_with(&calendar.day(*ms)))
+        .filter(|ms| was_day_somewhere(day, *ms))
         .or(Some(noon))
+}
+
+fn file_name(rel_path: &str) -> &str {
+    rel_path.rsplit('/').next().unwrap_or(rel_path)
+}
+
+/// When a file was written and the day it is kept under: the one its name starts with, wherever
+/// the owner is now.
+fn file_written(rel_path: &str, file_ms: u64, calendar: &Calendar) -> Written {
+    let written = calendar.written(file_ms);
+    let day = day_named(file_name(rel_path)).unwrap_or(written.day);
+    Written { day, ..written }
 }
 
 /// Each line of a diary or notes file with when it was written. A file named for a day was written
 /// that day. Any other is dated by the ISO day or time that starts a line, or a JSON line's
-/// `createdAt`, at or above this one, never later than the file itself, so an old line in a note I
-/// still add to keeps its age.
+/// `createdAt`, at or above this one, so an old line in a note I still add to keeps its age. One
+/// from after the file was written isn't when the line was: the file's own time is.
 pub fn dated_lines<'a>(
     rel_path: &str,
     text: &'a str,
     file_ms: u64,
     calendar: &Calendar,
-) -> impl Iterator<Item = (u64, &'a str)> {
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    let by_name = calendar.start(name).is_some();
-    let line_ms = move |line: &str| {
+) -> impl Iterator<Item = (Written, &'a str)> {
+    let file = file_written(rel_path, file_ms, calendar);
+    let by_name = day_named(file_name(rel_path)).is_some();
+    let line_written = move |line: &str| {
         let stamp = line
             .split_once("\"createdAt\":\"")
             .map_or(line, |(_, stamp)| stamp);
         let stamp = stamp.trim_start_matches(['-', '*', '#', '[', '(', ' ']);
-        let start = calendar.start(stamp)?;
-        let time = stamp.split([' ', '"', ')', ']']).next();
-        let time = time.filter(|time| time.len() >= 19 && time.get(10..11) == Some("T"));
-        let ms = time.and_then(parse_iso_timestamp_ms).unwrap_or(start);
-        (!by_name).then_some(ms.min(file_ms))
+        let said = calendar.stamped(stamp).filter(|_| !by_name)?;
+        let at_ms = said.at_ms.min(file_ms);
+        Some(if began_somewhere(said.day, file_ms) {
+            Written { at_ms, ..said }
+        } else {
+            file
+        })
     };
-    let mut at_ms = text.lines().find_map(line_ms).unwrap_or(file_ms);
+    let mut written = text.lines().find_map(line_written).unwrap_or(file);
     text.lines().map(move |line| {
-        at_ms = line_ms(line).unwrap_or(at_ms);
-        (at_ms, line)
+        written = line_written(line).unwrap_or(written);
+        (written, line)
     })
 }
 
@@ -728,7 +738,7 @@ pub fn without_forgotten(mut entries: Vec<Value>) -> Vec<Value> {
 /// What a friend works on and what matters to them, one line each with the day it last held, from
 /// the impressions `@ouro.bot/friends` keeps beside the friend records, in a file it names by hash:
 /// `.jsonl`, or `.json` from before it kept one entry a line. Either is one JSON array.
-fn friend_world(friends_dir: &Path, id: &str) -> String {
+fn friend_world(friends_dir: &Path, id: &str, calendar: &Calendar) -> String {
     let mut name = sha256_hex(format!("person:{id}").as_bytes());
     name.truncate(32);
     let kept = ["jsonl", "json"].iter().find_map(|kind| {
@@ -745,7 +755,7 @@ fn friend_world(friends_dir: &Path, id: &str) -> String {
             "matters" => "what matters to them",
             _ => return None,
         };
-        let day = i["lastConfirmedAt"].as_str()?.get(..10)?;
+        let day = calendar.stamped(i["lastConfirmedAt"].as_str()?)?.day;
         Some(format!("{label} (as of {day}): {}\n", i["text"].as_str()?))
     });
     lines.collect()
@@ -777,7 +787,7 @@ fn collect_bundle_docs(bundle_root: &Path, calendar: &Calendar) -> Vec<PendingDo
             && !text.trim().is_empty()
         {
             let title = extract_markdown_title(&text, &rel);
-            let ts = file_mtime_ms(&path);
+            let ts = record_file_ms(&rel, &path, calendar);
             docs.push(PendingDoc::new(KIND_NOTES, &rel, title, text, ts));
         }
     }
@@ -825,13 +835,14 @@ fn collect_bundle_docs(bundle_root: &Path, calendar: &Calendar) -> Vec<PendingDo
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&id)
                 .to_string();
-            let world = friend_world(&friends_dir, &id);
+            let world = friend_world(&friends_dir, &id, calendar);
             let body = format!("{}\n{world}", format_friend_body(&val));
             let body = body.trim().to_string();
             if body.is_empty() && title.is_empty() {
                 continue;
             }
-            let ts = extract_timestamp_ms(&val).or_else(|| file_mtime_ms(&path));
+            let ts = record_written(&val, calendar).map(|written| written.at_ms);
+            let ts = ts.or_else(|| file_mtime_ms(&path));
             docs.push(PendingDoc::new(KIND_FRIENDS, &id, title, body, ts));
         }
     }
@@ -1066,7 +1077,31 @@ pub fn record_due_ms(body: &Value) -> Option<u64> {
 
 /// A record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), as epoch milliseconds.
 pub fn record_time_ms(body: &Value) -> Option<u64> {
-    extract_timestamp_ms(body)
+    extract_timestamp(body).map(|(at_ms, _)| at_ms)
+}
+
+/// When a record was written, by its own time. One that has only a day is kept under that day.
+pub fn record_written(body: &Value, calendar: &Calendar) -> Option<Written> {
+    let (at_ms, said) = extract_timestamp(body)?;
+    let day = said.as_str().map(str::trim).filter(|said| is_day(said));
+    let noon = day.and_then(|day| Some((calendar.noon(day)?, day_named(day)?)));
+    Some(match noon {
+        Some((at_ms, day)) => Written { at_ms, day },
+        None => calendar.written(at_ms),
+    })
+}
+
+/// When a document was written, as the index dates it: a file named for a day is kept under it.
+fn indexed_written(kind: &str, id: &str, at_ms: u64, calendar: &Calendar) -> Written {
+    if is_file(kind) {
+        file_written(id, at_ms, calendar)
+    } else {
+        calendar.written(at_ms)
+    }
+}
+
+fn shown_day(written: Written) -> Option<String> {
+    (written.at_ms > 0).then(|| written.day.to_string())
 }
 
 /// The record's status as written, bounded for display.
@@ -1185,7 +1220,14 @@ fn note_person(rel_path: &str) -> Option<String> {
 }
 
 /// A hit for a continuity record, with provenance read from its canonical body.
-fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit {
+fn record_hit(
+    kind: &str,
+    id: &str,
+    body: &Value,
+    fallback_ms: u64,
+    calendar: &Calendar,
+) -> MemoryHit {
+    let written = record_written(body, calendar).unwrap_or_else(|| calendar.written(fallback_ms));
     let title = whole_words(&extract_json_title(body, id), MAX_TITLE_CHARS - 3);
     let (due, due_at_ms) = extract_due(body);
     let (friend_ids, people) = extract_links(body);
@@ -1194,7 +1236,8 @@ fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit
         id: id.to_string(),
         title,
         snippet: String::new(),
-        updated_at_ms: extract_timestamp_ms(body).unwrap_or(fallback_ms),
+        updated_at_ms: written.at_ms,
+        day: shown_day(written),
         score: 0.0,
         status: extract_status(body),
         open: lifecycle_open(kind, body),
@@ -1208,7 +1251,7 @@ fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit
 }
 
 /// A hit for a diary entry, note or friend profile, whose canonical copy is a bundle file.
-fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHit {
+fn bundle_hit(kind: &str, id: &str, title: &str, written: Written) -> MemoryHit {
     let (friend_ids, people) = match kind {
         KIND_FRIENDS => {
             let mut people = Vec::new();
@@ -1225,7 +1268,8 @@ fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHi
         id: id.to_string(),
         title: title.to_string(),
         snippet: String::new(),
-        updated_at_ms,
+        updated_at_ms: written.at_ms,
+        day: shown_day(written),
         score: 0.0,
         status: None,
         open: None,
@@ -1371,24 +1415,24 @@ fn latest_line(
     body: &str,
     file_ms: u64,
     calendar: &Calendar,
-) -> Option<(u64, String)> {
+) -> Option<(Written, String)> {
     let words: Vec<String> = extract_alnum_tokens(fts_query)
         .into_iter()
         .filter(|w| w != "OR")
         .map(|w| w.to_lowercase())
         .collect();
-    let weighed: Vec<(usize, u64, &str)> = dated_lines(name, body, file_ms, calendar)
-        .map(|(at_ms, line)| {
+    let weighed: Vec<(usize, Written, &str)> = dated_lines(name, body, file_ms, calendar)
+        .map(|(written, line)| {
             let lower = line.to_lowercase();
             let matched = words.iter().filter(|w| lower.contains(w.as_str()));
-            (matched.map(|w| w.len().pow(2)).sum(), at_ms, line)
+            (matched.map(|w| w.len().pow(2)).sum(), written, line)
         })
         .collect();
     let best = weighed.iter().map(|(weight, ..)| *weight).max()?;
-    let (_, at_ms, line) = weighed
+    let (_, written, line) = weighed
         .into_iter()
         .rfind(|(weight, ..)| weight * 2 > best)?;
-    Some((at_ms, around_match(line, &words)?))
+    Some((written, around_match(line, &words)?))
 }
 
 /// A line as a snippet, cut to keep the longest word it has in view. `None` when it has none.
@@ -1511,15 +1555,18 @@ fn fill_ranked_snippet(
     let line = is_file(&hit.kind)
         .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms, calendar))
         .flatten();
-    (hit.updated_at_ms, hit.snippet) = line.unwrap_or_else(|| {
+    if let Some((written, snippet)) = line {
+        hit.updated_at_ms = written.at_ms;
+        hit.day = shown_day(written);
+        hit.snippet = snippet;
+    } else {
         // Not FTS5's own `snippet`, which cuts at a hyphen and so inside a key.
         let whole = collapse_ws(&body);
-        let snippet = said_at(&whole, words)
+        hit.snippet = said_at(&whole, words)
             .map(|at| around(&whole, at))
             .or_else(|| around_match(&whole, words))
             .unwrap_or_else(|| clean_snippet(&whole, "", &hit.title));
-        (hit.updated_at_ms, snippet)
-    });
+    }
     true
 }
 
@@ -1620,8 +1667,9 @@ fn worded_recall(
     for (at, text) in texts.iter().enumerate() {
         let title = text.title.as_str();
         if is_file(&text.kind) {
-            let mut last_ms = None;
-            for (at_ms, line) in dated_lines(&text.id, &text.body, text.at_ms, &options.calendar) {
+            let mut last = None;
+            for (written, line) in dated_lines(&text.id, &text.body, text.at_ms, &options.calendar)
+            {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -1629,17 +1677,17 @@ fn worded_recall(
                 lines.push(Line {
                     title,
                     text: line,
-                    at_ms,
-                    follows: last_ms == Some(at_ms),
+                    written,
+                    follows: last == Some(written),
                 });
-                last_ms = Some(at_ms);
+                last = Some(written);
             }
         } else {
             text_of.push(at);
             lines.push(Line {
                 title,
                 text: &text.body,
-                at_ms: text.at_ms,
+                written: options.calendar.written(text.at_ms),
                 follows: false,
             });
         }
@@ -1657,10 +1705,12 @@ fn worded_recall(
             return Ok(None);
         };
         let mut hit = if is_bundle_kind(&text.kind) {
-            bundle_hit(&text.kind, &text.id, &text.title, line.at_ms)
+            bundle_hit(&text.kind, &text.id, &text.title, line.written)
         } else {
             match canonical_body(tx, &text.kind, &text.id)? {
-                Some(body) => record_hit(&text.kind, &text.id, &body, text.at_ms),
+                Some(body) => {
+                    record_hit(&text.kind, &text.id, &body, text.at_ms, &options.calendar)
+                }
                 None => return Ok(None),
             }
         };
@@ -1686,7 +1736,7 @@ fn worded_recall(
         Ok(Some(hit))
     };
 
-    let ranked = lines::rank(&lines, query, also, options.now_ms, &options.calendar);
+    let ranked = lines::rank(&lines, query, also, options.calendar.date(options.now_ms));
     let mut warnings: Vec<(usize, MemoryHit)> = Vec::new();
     for found in &ranked.warnings {
         if warnings.len() >= places.warnings {
@@ -1786,10 +1836,11 @@ fn every_word_recall(
                 continue;
             }
             let mut hit = if is_bundle_kind(&row.kind) {
-                bundle_hit(&row.kind, &row.id, &row.title, row.indexed_ms)
+                let written = indexed_written(&row.kind, &row.id, row.indexed_ms, calendar);
+                bundle_hit(&row.kind, &row.id, &row.title, written)
             } else {
                 match canonical_body(tx, &row.kind, &row.id)? {
-                    Some(body) => record_hit(&row.kind, &row.id, &body, row.indexed_ms),
+                    Some(body) => record_hit(&row.kind, &row.id, &body, row.indexed_ms, calendar),
                     // The index is ahead of a deletion; never cite a record that is gone.
                     None => continue,
                 }
@@ -1814,10 +1865,13 @@ fn every_word_recall(
             }
             hits.push(hit);
         }
-        hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated_at_ms));
-        let newest = calendar.day(newest_ms);
+        hits.sort_by(|a, b| (b.updated_at_ms, &b.day).cmp(&(a.updated_at_ms, &a.day)));
+        let newest = hits.iter().find(|hit| is_news(&hit.kind));
+        let newest = newest.and_then(|hit| hit.day.clone());
         for hit in &mut hits {
-            hit.newer_entry = (calendar.day(hit.updated_at_ms) < newest).then(|| newest.clone());
+            hit.newer_entry = newest
+                .clone()
+                .filter(|newest| hit.day.as_ref() < Some(newest));
         }
         if !hits.is_empty() {
             return Ok(hits);
@@ -1835,6 +1889,7 @@ fn listed_recall(
     tx: &Tx<'_>,
     kinds: &[String],
     limit: usize,
+    calendar: &Calendar,
     keep: &dyn Fn(&MemoryHit) -> bool,
 ) -> Result<Vec<MemoryHit>> {
     let conn = tx.conn();
@@ -1876,7 +1931,8 @@ fn listed_recall(
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             for (doc_id, title, ts, rowid) in rows {
                 let id = doc_local_id(&doc_id, kind);
-                let hit = bundle_hit(kind, id, &title, u64::try_from(ts).unwrap_or(0));
+                let at_ms = u64::try_from(ts).unwrap_or(0);
+                let hit = bundle_hit(kind, id, &title, indexed_written(kind, id, at_ms, calendar));
                 if keep(&hit) {
                     listed.push((hit, ListedSource::Indexed(rowid)));
                 }
@@ -1887,7 +1943,7 @@ fn listed_recall(
                     .get(&format!("{kind}:{}", rec.id))
                     .copied()
                     .unwrap_or(0);
-                let hit = record_hit(kind, &rec.id, &rec.body, seen);
+                let hit = record_hit(kind, &rec.id, &rec.body, seen, calendar);
                 if keep(&hit) {
                     listed.push((hit, ListedSource::Record(rec.body)));
                 }
@@ -1961,7 +2017,7 @@ impl ArcStore {
                 for rec in tx.list_records(kind)? {
                     let title = extract_json_title(&rec.body, &rec.id);
                     let body = flatten_json_text(&rec.body);
-                    let explicit_ts = extract_timestamp_ms(&rec.body);
+                    let explicit_ts = record_written(&rec.body, calendar).map(|w| w.at_ms);
                     docs.push(PendingDoc::new(kind, &rec.id, title, body, explicit_ts));
                 }
             }
@@ -2116,7 +2172,7 @@ impl ArcStore {
         }
         let kinds = normalize_kinds(&options.kinds)?;
         let limit = effective_limit(options.limit);
-        self.read_transaction(|tx| listed_recall(tx, &kinds, limit, keep))
+        self.read_transaction(|tx| listed_recall(tx, &kinds, limit, &options.calendar, keep))
     }
 
     /// [`ArcStore::recall_memory_worded`] for a query, saying whether `options.limit` left any

@@ -87,10 +87,16 @@ impl Home {
         self.tool("desk_record_write", &json!({"text": line}));
         let text = self.diary(day);
         assert!(text.is_some_and(|t| t.contains(line)), "{line}: {day}");
-        let file = self.root.join(format!("desk/_record/diary/{day}.md"));
+        self.saved_now(&format!("desk/_record/diary/{day}.md"));
+    }
+
+    /// Dates a file by this home's clock.
+    fn saved_now(&self, rel: &str) {
         let now = UNIX_EPOCH + Duration::from_millis(self.clock.now_ms());
-        let file = std::fs::File::options().append(true).open(file).unwrap();
-        file.set_modified(now).unwrap();
+        let file = std::fs::File::options()
+            .append(true)
+            .open(self.root.join(rel));
+        file.unwrap().set_modified(now).unwrap();
     }
 
     /// The day and text of what a search finds, in its order.
@@ -153,6 +159,79 @@ fn a_note_carries_the_day_it_was_written() {
     assert!(home.finds(&oboe).contains(&line), "{:?}", home.finds(&oboe));
 }
 
+/// In Tokyo a note says Wednesday; so does one from when a note was dated by the UTC day. Both were
+/// written while Los Angeles had Tuesday.
+#[test]
+fn a_note_keeps_its_day_when_its_owner_flies_west() {
+    let file = "desk/_record/notes/friend-robin.md";
+    let line = "- 2026-06-10: Robin's oboe exam is tomorrow.";
+    for old in [false, true] {
+        let home = Home::new("Asia/Tokyo", TUESDAY_EVENING);
+        if old {
+            write(&home.root, file, &format!("{line}\n"));
+        } else {
+            let note = json!({"friend": "friend-robin", "text": "Robin's oboe exam is tomorrow."});
+            home.tool("friend_note_write", &note);
+        }
+        home.saved_now(file);
+        home.moves_to("America/Los_Angeles");
+        for later in [false, true] {
+            if later {
+                home.clock.advance(48 * HOUR);
+                let note = json!({"friend": "friend-robin", "text": "Robin likes figs."});
+                home.tool("friend_note_write", &note);
+                home.saved_now(file);
+            }
+            let on = |day: &str| {
+                let within = json!({"query": "oboe", "kinds": ["notes"], "since": day, "until": day});
+                home.finds(&within).contains(&day_and("2026-06-10", line))
+            };
+            assert!(!on("2026-06-09") && on("2026-06-10"), "{old} {later}");
+            let exam = home.finds(&json!({"query": "11 June", "also": ["x"], "kinds": ["notes"]}));
+            assert!(exam.contains(&day_and("2026-06-10", line)), "{exam:?}");
+            let found = home.tool("desk_search", &json!({"query": "oboe"}));
+            assert_eq!(found["matches"][0]["date"], "2026-06-10", "{found}");
+        }
+    }
+}
+
+/// A record that has only a day, and an impression confirmed at a time, are the owner's days too.
+#[test]
+fn what_is_kept_about_somebody_goes_by_the_owners_days() {
+    for (zone, confirmed) in [
+        ("America/Los_Angeles", "2026-06-09"),
+        ("Asia/Tokyo", "2026-06-10"),
+        ("Pacific/Auckland", "2026-06-10"),
+        ("Pacific/Kiritimati", "2026-06-10"),
+    ] {
+        let home = Home::new(zone, TUESDAY_EVENING);
+        let odile = json!({"id": "friend-odile", "name": "Odile", "updatedAt": "2026-06-03"});
+        write(&home.root, "friends/friend-odile.json", &odile.to_string());
+        let mut name = sha256("person:friend-odile");
+        name.truncate(32);
+        let at = "2026-06-10T01:00:00Z";
+        let kept = json!([{"kind": "works_on", "text": "a harp", "lastConfirmedAt": at}]);
+        let file = format!("friends/_impressions/{name}.json");
+        write(&home.root, &file, &kept.to_string());
+        let day = "2026-06-03";
+        let within = json!({"query": "harp", "since": day, "until": day});
+        let found = home.tool("recall_memory", &within);
+        let hit = &found["hits"][0];
+        assert_eq!(hit["when"], day, "{zone}: {found}");
+        let snippet = hit["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains(&format!("as of {confirmed}")),
+            "{zone}: {snippet}"
+        );
+    }
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(text.as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn an_early_line_east_of_utc_belongs_to_that_morning() {
     // Wednesday 7am in Tokyo and 10am in Auckland, where UTC still has Tuesday.
@@ -176,12 +255,17 @@ fn what_was_filed_under_the_utc_day_stays_there_and_is_found() {
     let old = "- Lent Odile the ladder.\n";
     let file = "desk/_record/diary/2026-06-10.md";
     write(&home.root, file, old);
+    home.saved_now(file);
+    home.clock.advance(HOUR);
     home.notes("2026-06-09", "Odile rang.");
     assert_eq!(home.diary("2026-06-10").as_deref(), Some(old));
-    let found = home.finds(&json!({"query": "Odile"}));
-    assert_eq!(found.len(), 2, "{found:?}");
-    assert!(found.contains(&day_and("2026-06-10", "- Lent Odile the ladder.")));
-    assert!(found.contains(&day_and("2026-06-09", "Odile rang.")));
+    // The last thing written comes first, though its day is the earlier one.
+    let lent = day_and("2026-06-10", "- Lent Odile the ladder.");
+    let rang = day_and("2026-06-09", "Odile rang.");
+    let found = home.finds(&json!({"query": "Odile", "kinds": ["diary"]}));
+    assert_eq!(found, [rang.clone(), lent]);
+    let first = home.finds(&json!({"query": "Odile", "kinds": ["diary"], "limit": 1}));
+    assert_eq!(first, [rang]);
     // Wednesday's own lines go after it, in the same file.
     home.clock.advance(12 * HOUR);
     home.notes("2026-06-10", "Odile brought it back.");
@@ -196,6 +280,16 @@ fn an_owner_who_travels_leaves_every_day_where_it_was() {
     home.clock.advance(HOUR);
     home.moves_to("America/Los_Angeles");
     home.notes("2026-06-09", "Landed with the kite.");
+    let landed = home.tool(
+        "recall_memory",
+        &json!({"query": "kite", "kinds": ["diary"]}),
+    );
+    let hits = landed["hits"].as_array().unwrap();
+    assert_eq!(hits[0]["snippet"], "Landed with the kite.", "{landed}");
+    assert!(
+        hits.iter().all(|hit| hit["newer_entry"].is_null()),
+        "{landed}"
+    );
     home.clock.advance(14 * HOUR);
     home.notes("2026-06-10", "Flew the kite.");
     let wednesday = home.diary("2026-06-10").unwrap();
