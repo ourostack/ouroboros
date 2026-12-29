@@ -29,8 +29,7 @@ use std::time::{Duration, SystemTime};
 const SERVER: &str = "desk";
 /// The record, friend notes and friction have tools of their own that write to the same folder,
 /// so this says what Desk's are for and rules nothing out.
-const CARDS: &str =
-    "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools.";
+const CARDS: &str = include!("../../../../words/desk.inc");
 /// Names the tree a copy holds.
 const STAMP: &str = ".ouro-desk.json";
 /// Written beside a release's plugins when a daemon starts with it, so its age says how long ago
@@ -391,7 +390,9 @@ mod tests {
             system.iter().any(|block| block.text.contains("mcp__desk"))
         };
         assert!(!told(ouro_core::Trust::Friend));
-        told(ouro_core::Trust::Family)
+        let owner = told(ouro_core::Trust::Family);
+        assert_eq!(owner, daemon.instructions.contains("mcp__desk"));
+        owner
     }
 
     fn server_names(daemon: &Daemon) -> Vec<String> {

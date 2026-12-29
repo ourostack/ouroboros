@@ -36,29 +36,28 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MAX_PARALLEL_READS: usize = 8;
 
 /// Sent as the user's next message when a step hit the output token limit in its text.
-pub const CONTINUE_PROMPT: &str = "[harness: cut off] Your reply was cut off at the output token limit. Continue exactly where it stopped, without repeating anything.";
+pub const CONTINUE_PROMPT: &str = include!("../../../words/turn/cut-text.inc");
 
 /// Sent instead when the step had only thought: no text and no call came out of it. Either
 /// prompt goes on with the last words of the reply so far.
-pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used its whole output token limit on thinking, so it said nothing and called nothing. That thinking is gone. Go on with a smaller piece of the work: thinking, text and calls share one limit per step.";
+pub const THOUGHT_ONLY_PROMPT: &str = include!("../../../words/turn/cut-thought.inc");
 
 /// Sent beside the results of a step whose call was cut. Told only in the call's own result, a
 /// model often gave up there (15 of 16 replays with gpt-oss-20b; none with this).
-pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off at the output token limit and did not run, so nothing in it was saved. Go on with the task now: make that call again from its start, in smaller parts.";
+pub const CUT_CALL_PROMPT: &str = include!("../../../words/turn/cut-call.inc");
 
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
-pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
+pub const GO_ON: &str = include!("../../../words/turn/continue.inc");
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
-const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
+const STEERED_SKIP: &str = include!("../../../words/turn/steer.inc");
 
 /// Added when the skipped call could have said it is safe to finish first.
-const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
+const STEERED_FINISH: &str = include!("../../../words/turn/safe-to-finish.inc");
 
 /// Prefix and text recorded when an approved tool call was interrupted mid-flight by a crash.
 const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
-const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
-    call was executing; its outcome is unknown — verify state before retrying";
+const INTERRUPTED_TOOL_RESULT: &str = include!("../../../words/turn/interrupted.inc");
 
 /// Result text recorded when a tool call was skipped because the turn was cancelled before start.
 const CANCELLED_TOOL_RESULT: &str = "skipped: cancelled";
@@ -6399,9 +6398,7 @@ fn go_on(calls: &[ToolCall]) -> Option<ContentBlock> {
 }
 
 /// Why a `rest` beside other calls didn't end the turn: there is something the agent hasn't seen.
-const NOT_RESTED: &str = "a call beside this one failed or waited for an approval, or a message came \
-                          while they ran, so the turn goes on and you can read it. Call rest again \
-                          to end it";
+const NOT_RESTED: &str = include!("../../../words/turn/not-rested.inc");
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {
     let why = cut_off_call(&call.input).unwrap_or_else(|| format!("skipped: {why}"));
@@ -6523,8 +6520,8 @@ fn execute_group(
                 } else {
                     crate::panics::catch(work).unwrap_or_else(|said| {
                         ToolOutcome::error(format!(
-                            "the tool hit a bug and stopped, maybe partway: {said}. Check what it \
-                             did before you call it again."
+                            include!("../../../words/turn/tool-stopped.inc"),
+                            said = said
                         ))
                     })
                 };

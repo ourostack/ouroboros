@@ -15,10 +15,7 @@ pub(crate) const PEERS: &str = "a2a";
 const TALK: [&str; 3] = ["send_message", "rest", "track_promise"];
 
 /// What a turn that answers another agent is asked to do with what they claim.
-pub(crate) const COUNT: &str = "with another agent, count receipts, not voices: you make the same \
-    mistakes, so agreeing proves nothing. Don't ask whether you agree; ask what would make it \
-    false, and check that. When you agree about the state of the world, cite the command and its \
-    output from this turn, or say you don't know. Agreeing within one message is a sign to slow down.";
+pub(crate) const COUNT: &str = include!("../../../../words/chat/peer.inc");
 
 /// The tools `turn` called to find something out or change it, each once, in order.
 pub(crate) fn ran(turn: &[Message]) -> Vec<String> {

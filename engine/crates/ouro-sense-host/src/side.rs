@@ -49,9 +49,7 @@ const NEWS_AFTER_MS: u64 = 600_000;
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Added to a message the busy turn hasn't read when a side turn takes it.
-const TAKEN: &str = "[Your side turn is on this one, because you were busy. What it says to them \
-     shows up here, so leave it be for now: when that turn ends, this comes to you again with what \
-     it said and did, for you to do what is left.]";
+const TAKEN: &str = include!("../../../words/side/taken.inc");
 
 /// How the note on a message a side turn hands back starts and ends.
 pub const HANDED_BACK: [&str; 2] = [
@@ -83,10 +81,10 @@ fn back_note(wrote: &str, did: &str) -> String {
         .replace(start, "…")
         .replace(end, "…");
     format!(
-        "{start} That turn is over, so what is left of it is yours now.{told} They may have \
-         written since. If anything newer changes or cancels this, go by that. Otherwise do what \
-         they ask that isn't done, such as something they were told comes next. If they have \
-         their answer and nothing is left to do, don't write to them about it again: {end}"
+        include!("../../../words/side/back.inc"),
+        start = start,
+        told = told,
+        end = end
     )
 }
 
@@ -594,10 +592,7 @@ impl Host {
         let text = clip(&text, RECOVERY_SEND_CHARS);
         Some(match arrived {
             true => format!("It told them \"{text}\"."),
-            false => format!(
-                "It wrote \"{text}\", which may have arrived: look in the chat first, and say it \
-                 again only if you know it didn't."
-            ),
+            false => format!(include!("../../../words/side/side-wrote.inc"), text = text),
         })
     }
 
@@ -607,11 +602,10 @@ impl Host {
         let did = match self.inner.runner.did_beside(&side, key) {
             Some(calls) if calls.is_empty() => "It called no tools.".to_string(),
             Some(calls) => format!(
-                "It made these calls, which may have taken effect, so check before you do any of \
-                 it again: {}.",
+                include!("../../../words/side/side-calls.inc"),
                 calls.join("; ")
             ),
-            None => "What it did can't be known, so check before you do what they ask.".into(),
+            None => include!("../../../words/side/side-unknown.inc").into(),
         };
         let wrote = self.side_wrote(key).map(|wrote| format!(" {wrote}"));
         back_note(&wrote.unwrap_or_default(), &did)
@@ -686,29 +680,23 @@ impl Host {
             n => format!("{n} minutes"),
         };
         let may = if errand.again {
-            "A side turn wrote to them about these messages before, or tried to. That turn has \
-             them and may be doing what they ask, so start nothing: look something up if it helps, \
-             and tell them how it stands, above all if something they were told comes next hasn't \
-             happened. If they have since heard all there is to tell, say nothing."
+            include!("../../../words/side/again.inc")
         } else if errand.takes() {
-            "Answer what you know or can look up, and do something small if they ask for it. Leave \
-             anything long, and anything that spends, books, needs approval or writes to someone \
-             else, to that turn, and tell them it comes next."
+            include!("../../../words/side/side-small.inc")
         } else {
-            "That turn has read these messages and may be doing what they ask, so start nothing: \
-             look something up if it helps, and tell them how it stands."
+            include!("../../../words/side/side-wait.inc")
         };
         let mut brief = format!(
-            "{BRIEF} Your turn in this chat has been busy for {}, and \
-             last moved {} ago{}. Write one short \
-             message that is true now. Your final text goes straight to them, and that turn is \
-             told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
+            include!("../../../words/side/side.inc"),
             minutes(errand.ran_ms),
             minutes(errand.still_ms),
             match errand.again {
                 true => "",
-                false => ", so they have heard nothing since they wrote",
+                false => include!("../../../words/side/unheard.inc"),
             },
+            BRIEF = BRIEF,
+            may = may,
+            SILENT_REPLY = SILENT_REPLY,
         );
         if let Some(asked) = &errand.asked {
             brief += &format!(

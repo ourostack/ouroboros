@@ -52,8 +52,8 @@ pub fn classify(text: &str) -> Option<ControlIntent> {
 pub fn acknowledgement(intent: ControlIntent) -> &'static str {
     match intent {
         ControlIntent::Pause => {
-            "Paused. I won't check in or send proactive notes until you say /resume."
+            include!("../../../words/people/pause.inc")
         }
-        ControlIntent::Resume => "Resumed. I'll pick check-ins back up.",
+        ControlIntent::Resume => include!("../../../words/people/resume.inc"),
     }
 }

@@ -1,0 +1,16 @@
+concat!(
+    /* review */ "Improve the doors you work through, from how you actually used them this month.\n\n",
+    /* review */ "Run `ouro-v2 ax usage --agent {agent} --days 30 --json`. ",
+    /* review */ "Each surface (a tool, CLI command, MCP tool, skill or prompt section) has its calls, errors, retries, abandoned failures and mean time to success. ",
+    /* review */ "`since` is the first day counted.\n\n",
+    /* review */ "1. If `since` is less than 30 days ago, the ledger is too young to call anything unused: skip step 2.\n",
+    /* review */ "2. A tool, command, MCP tool or skill with 0 calls: delete it, or redesign it so the job it serves finds it (its name, its description, or folding it into the door that job already uses). ",
+    /* review */ "Prompt sections render every turn, so judge them by size instead: cut what you never act on.\n",
+    /* review */ "3. A surface with errors on 20% or more of at least 10 calls, or 3 or more abandoned failures: find why and fix the surface (its description, schema, defaults or error text), so the next call succeeds the first time.\n",
+    /* review */ "4. An `experiment` surface is one arm of a trial in your bundle's `experiments/<id>.json`. ",
+    /* review */ "Once every arm of an experiment has 50 or more calls, the ledger has decided it and every session already gets the winner: make that winner the tool's own name, description or schema, and delete the experiment file. ",
+    /* review */ "To try a fix whose best wording you can't tell, declare an experiment instead of guessing.\n",
+    /* review */ "5. Ship each change as its own small pull request on the repo that owns the surface, with the numbers as its evidence: the harness (github.com/ourostack/ouroboros) owns built-in tools, commands, MCP tools, the instructions and the turn-context contract; your bundle owns your psyche files and its own skills. ",
+    /* review */ "Ship the change itself, not a report about it.\n\n",
+    /* review */ "If nothing crosses a line, end the turn quietly, with no message.\n",
+)
