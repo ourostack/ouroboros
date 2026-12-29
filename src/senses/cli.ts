@@ -1040,7 +1040,9 @@ export async function main(agentName?: string, options?: {
   let sigintCount = 0
   const sigintHandler = () => {
     sigintCount++
-    if (sigintCount >= 2) process.exit(1)
+    // A third press doesn't wait for the commands to end.
+    if (sigintCount === 2) void endCommands().finally(() => process.exit(1))
+    if (sigintCount > 2) process.exit(1)
   }
   if (!options?._testInputSource) {
     process.on("SIGINT", sigintHandler)

@@ -33,6 +33,7 @@ vi.mock("child_process", () => ({
 vi.mock("../../repertoire/stop-process-tree", () => ({
   endWithUs: vi.fn(() => vi.fn()),
   groupRemains: vi.fn(() => true),
+  inLaunchdJob: vi.fn(() => false),
   stopProcessTree: vi.fn(async () => undefined),
 }))
 
@@ -206,7 +207,7 @@ describe("shell tool", () => {
     it.each([false, true])("surfaces unavailable explicit-owner configuration without a foreground effect: explicit=%s", async (explicit) => {
       const error = new Error("configuration unavailable")
       vi.mocked(loadAgentConfig).mockImplementation(() => { throw error })
-      spawnPrinting(() => "legacy foreground")
+      mockShellOutput("legacy foreground")
       if (explicit) {
         await expect(execTool("shell", { command: "pwd" }, { ...SHELL_OWNER, signin: async () => undefined })).rejects.toBe(error)
         expect(exec).not.toHaveBeenCalled()

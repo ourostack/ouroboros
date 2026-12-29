@@ -3,7 +3,7 @@ import { randomUUID } from "crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { valueHider } from "./hidden-values"
 import { commandStarted, commandsHaveEnded } from "./running-commands"
-import { endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree"
+import { groupRemains, inLaunchdJob, stopProcessTree } from "./stop-process-tree"
 import { TOOL_MAX_CHARS } from "./tool-limits"
 
 export interface ShellSession {
@@ -40,7 +40,9 @@ function lineTail(text: string, owner: ShellSessionOwner): string {
 export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, cwd?: string): ShellSession {
   if (commandsHaveEnded()) throw new Error("the command did not start because Ouro is stopping")
   const id = randomUUID()
-  const grouped = process.platform !== "win32"
+  // A group of its own lets us find what the command leaves running. In launchd's job it stays in ours, which launchd
+  // clears even after a crash.
+  const grouped = process.platform !== "win32" && !inLaunchdJob()
   // A shell around the command's own leads the group, for the reason `runTurnCommand` gives.
   const proc = spawn("sh", grouped ? ["-c", 'sh -c "$1"; exit $?', "sh", command] : ["-c", command], {
     cwd: cwd ?? owner.agentRoot,
@@ -66,10 +68,8 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
     const pid = proc.pid
     let stopping = false
     let look: NodeJS.Timeout | undefined
-    const ended = grouped ? endWithUs(pid) : undefined
     const over = (): void => {
       clearInterval(look)
-      ended?.()
       commandOver()
     }
     const commandOver = commandStarted(pid, () => {
