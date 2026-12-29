@@ -22,6 +22,8 @@ struct Here {
     stuck: Cell<bool>,
     /// What GitHub says once somebody has the code, or None while Ouro has no app there.
     github: Option<Value>,
+    /// What was printed while it ran.
+    said: RefCell<Vec<u8>>,
 }
 
 impl Here {
@@ -34,7 +36,18 @@ impl Here {
             held: None,
             stuck: Cell::new(false),
             github: None,
+            said: RefCell::default(),
         }
+    }
+
+    /// Where `ouro-v2` is here: a folder no `PATH` has, with a space in its name.
+    fn program(&self) -> PathBuf {
+        let name = if cfg!(windows) {
+            "ouro-v2.cmd"
+        } else {
+            "ouro-v2"
+        };
+        self.home.path().join("Nora's programs").join(name)
     }
 
     fn step(&self, name: &'static str, said: String) -> bool {
@@ -90,6 +103,11 @@ impl Here {
         };
         let by_code = |show: &dyn Fn(&Code)| {
             self.did.borrow_mut().push("asked for a code".into());
+            // Somebody else's setup can go ahead while this one waits on a phone.
+            let turn = self.home.path().join("AgentBundles/.hatching.lock");
+            if let Ok(turn) = std::fs::File::open(turn) {
+                turn.try_lock().unwrap();
+            }
             let web = FakeTransport::new();
             let code =
                 json!({"device_code": "dev-half", "user_code": "WDJB-MJHT", "expires_in": 900});
@@ -102,6 +120,8 @@ impl Here {
         let hands = Hands {
             sign_in: self.github.as_ref().map(|_| &by_code as SignIn),
             computer: "noras-mac",
+            program: self.program(),
+            says: &self.said,
             bundles: self.home.path().join("AgentBundles"),
             account: "nora".into(),
             mac: self.mac,
@@ -564,22 +584,15 @@ fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
             .unwrap()
             .contains("--sign-in --json")
     );
-    let line = code_line(
-        "Nora Ek",
-        &Code {
-            user_code: "WDJB-MJHT".into(),
-            minutes: 15,
-        },
-    );
-    assert!(
-        line.contains("WDJB-MJHT") && line.contains("15 minutes"),
-        "{line}"
-    );
-    let pattern = watch["match"].as_str().unwrap().replace('\\', "");
-    assert!(line.contains(&pattern), "{pattern}");
-
     let out = here.sign_in(&by_code());
     assert!(out.error.is_none(), "{out:?}");
+    // The clock in this test starts at 0, and the code lasts 900 seconds.
+    let line = String::from_utf8(here.said.take()).unwrap();
+    assert_eq!(line.lines().count(), 1, "{line}");
+    let ends = format!("until {}", clock_time(900_000));
+    assert!(line.contains("WDJB-MJHT") && line.contains(&ends), "{line}");
+    let pattern = watch["match"].as_str().unwrap().replace('\\', "");
+    assert!(line.contains(&pattern), "{pattern}");
     assert_eq!(
         here.did.borrow()[..3],
         [
@@ -597,7 +610,10 @@ fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
 #[test]
 fn a_sign_in_that_ends_without_a_yes_leaves_nothing_behind() {
     for (github, says) in [
-        (json!({"error": "expired_token"}), "ran out"),
+        (
+            json!({"error": "expired_token"}),
+            "the code ended before a yes",
+        ),
         (json!({"error": "access_denied"}), "Nora Ek said no"),
         (
             json!({"access_token": "gho_made_up", "expires_in": 28800}),
@@ -615,10 +631,7 @@ fn a_sign_in_that_ends_without_a_yes_leaves_nothing_behind() {
         assert_eq!(error.code, "sign_in_ended");
         assert!(error.problem.contains(says), "{}", error.problem);
         let fix = error.fix.unwrap();
-        assert!(
-            fix.contains("another provider") || fix.contains("--sign-in"),
-            "{fix}"
-        );
+        assert!(fix.contains("run `ouro-v2 hatch --answers "), "{fix}");
         assert_eq!(*here.did.borrow(), ["asked for a code"]);
         assert!(!here.home.path().join("AgentBundles").exists());
     }
@@ -632,7 +645,10 @@ fn a_github_account_without_copilot_keeps_the_sign_in_from_before() {
     here.fails.set("answers");
     let error = here.sign_in(&by_code()).error.unwrap();
     assert_eq!(error.code, "model_not_ready");
-    assert!(error.fix.unwrap().contains("they signed in to has Copilot"));
+    let fix = error.fix.unwrap();
+    for says in ["outage", "has Copilot", "--sign-in`", "types a new code"] {
+        assert!(fix.contains(says), "{fix}");
+    }
     assert_eq!(
         here.did.borrow().last().unwrap(),
         "put back github-copilot from-before"
@@ -652,7 +668,162 @@ fn a_code_is_offered_only_while_ouro_can_ask_for_one() {
     }
     here.github = None;
     let human = here.sign_in(&by_code()).human.unwrap();
-    assert!(human.reason.contains("gh auth token"), "{}", human.reason);
+    for says in ["gh auth token", "`--sign-in` can't get a code yet"] {
+        assert!(human.reason.contains(says), "{}", human.reason);
+    }
+}
+
+#[test]
+fn asking_for_a_code_the_answers_have_no_use_for_makes_nothing() {
+    let mut here = Here::new();
+    here.github = Some(json!({"access_token": "gho_made_up"}));
+    let own = json!({"provider": "github-copilot", "credentials": {"githubToken": "sk-secret-1"}});
+    for answers in [with(json!({})), with(own)] {
+        let error = here.sign_in(&answers).error.unwrap();
+        assert!(error.problem.contains("--sign-in"), "{}", error.problem);
+        assert!(here.did.borrow().is_empty() && !here.root().exists());
+    }
+}
+
+/// The skill is what an agent reads before anybody chooses, so it says what Copilot takes today.
+#[test]
+fn the_skill_says_what_copilot_takes() {
+    let skill = include_str!("../../ouro-hands/skills/set-up-an-agent/SKILL.md");
+    assert_eq!(
+        skill.contains("gh auth token"),
+        CLIENT_ID.is_none(),
+        "with a GitHub app, the skill's Copilot line is: a GitHub account that has Copilot; they allow it by typing a code on their phone, so leave `credentials` out"
+    );
+}
+
+/// Makes the call in `data.watch` with the real `shell` tool of an agent that works in another
+/// folder. A stand-in for `ouro-v2` prints a code, waits and ends.
+#[test]
+fn the_watch_brings_every_code_and_the_end() {
+    use ouro_core::Trust;
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig, SyntheticModel, TurnRequest};
+
+    let mut here = Here::new();
+    here.github = Some(json!({}));
+    let watch = here.hatch(&by_code()).data.unwrap()["watch"].clone();
+    let program = here.program();
+    let folder = program.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    let line = |code: &str| {
+        let code = Code {
+            user_code: code.into(),
+            ends_ms: 900_000,
+        };
+        std::fs::write(
+            folder.join("line"),
+            format!("{}\n", code_line("Nora Ek", &code)),
+        )
+        .unwrap();
+    };
+    line("AAAA-1111");
+    let script = if cfg!(windows) {
+        "@echo off\r\n>\"%~dp0args\" echo %~1 %~2 %~3 %~4 %~5\r\ntype \"%~dp0line\" 1>&2\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\nping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho all set up\r\n"
+    } else {
+        "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$*\" > \"$here/args\"\ncat \"$here/line\" >&2\nwhile [ ! -f \"$here/go\" ]; do sleep 0.1; done\necho all set up\n"
+    };
+    std::fs::write(&program, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let bundle = here.home.path().join("helper.ouro");
+    write_bundle(
+        &Answers {
+            agent: "helper".into(),
+            person: "Ada".into(),
+            help_with: "setting up agents".into(),
+            manner: None,
+            provider: SYNTHETIC_PROVIDER.into(),
+            model: "synthetic".into(),
+            credential: None,
+            by_code: false,
+            talk: None,
+        },
+        &bundle,
+        "ada",
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(
+        jiff::Timestamp::now().as_millisecond() as u64
+    ));
+    let daemon = Arc::new(Daemon::open(&bundle).unwrap().with_clock(clock.clone()));
+    let call = |tool: &str, input: &Value| {
+        clock.advance(1_000);
+        let mut turn = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        turn.trust = Trust::Family;
+        let model = Arc::new(SyntheticModel);
+        daemon.run_turn_arc(&turn, model).unwrap();
+        let history = bundle.join("state/sessions/cli.history.json");
+        let history: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(history).unwrap()).unwrap();
+        let results = history.iter().rev().filter_map(|m| m["content"].as_array());
+        let result = results
+            .flatten()
+            .find(|block| block["type"] == "tool_result")
+            .unwrap();
+        assert_ne!(result["is_error"], true, "{result}");
+        serde_json::from_str::<Value>(result["content"].as_str().unwrap()).unwrap()
+    };
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    );
+    let id = call("shell", &watch)["watch_id"].clone();
+    let id = id.as_str().unwrap();
+    let monitor = || {
+        let arc = daemon.arc_store().unwrap();
+        let kept = arc.get_record(ouro_arc::KIND_JOB_MONITORS, id).unwrap();
+        serde_json::from_value::<ouro_arc::JobMonitor>(kept.unwrap().body).unwrap()
+    };
+    let job = || {
+        let jobs = daemon.job_manager().unwrap();
+        let job = jobs.status(&monitor().job_id).unwrap();
+        (
+            job.status == ouro_arc::JobStatus::Running,
+            jobs.log_tail(&job, 4_000),
+        )
+    };
+    let wakes = |times: u32| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while monitor().wakes < times {
+            assert!(std::time::Instant::now() < end, "wake {times}: {:?}", job());
+            clock.advance(1_000);
+            scheduler.tick();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(monitor().wakes, times);
+    };
+
+    wakes(1);
+    let (running, said) = job();
+    assert!(running && said.contains("AAAA-1111"), "{said}");
+    let args = std::fs::read_to_string(folder.join("args")).unwrap();
+    assert_eq!(
+        args.trim(),
+        format!("hatch --answers {} --sign-in --json", here.file())
+    );
+    // Stopped and started again, it has a new code, and still somebody waiting for its answer.
+    line("BBBB-2222");
+    call("tune_watch", &json!({"id": id, "status": "paused"}));
+    assert!(!job().0);
+    call("tune_watch", &json!({"id": id, "status": "active"}));
+    wakes(2);
+    let (running, said) = job();
+    assert!(running && said.contains("BBBB-2222"), "{said}");
+    assert!(!said.contains("AAAA-1111"), "{said}");
+    std::fs::write(folder.join("go"), "").unwrap();
+    wakes(3);
+    let (running, said) = job();
+    assert!(!running && said.contains("all set up"), "{said}");
+    assert_eq!(monitor().ended.unwrap().exit_code, Some(0));
 }
 
 #[test]

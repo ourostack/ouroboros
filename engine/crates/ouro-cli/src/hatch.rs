@@ -6,8 +6,7 @@ use crate::ax::{
     AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState, Postcondition, TOOL_NAME,
     next_step,
 };
-use crate::copilot_sign_in::{CLIENT_ID, Code, NoToken, TYPE_IT_AT, sign_in};
-use crate::memory_cli::shell_word;
+use crate::copilot_sign_in::{ANSWER_MS, CLIENT_ID, Code, NoToken, TYPE_IT_AT, sign_in};
 use crate::{
     ExecResult, Parsed, agent_folders, env_agent_home, failure, flag, refused, run_up,
     sense_connect, user_home_dir,
@@ -20,7 +19,9 @@ use ouro_daemon::{CredentialError, Daemon, SYNTHETIC_PROVIDER};
 use ouro_mind::LaneName;
 use ouro_providers::{ThreadSleeper, TransportConfig, UreqTransport};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -106,6 +107,10 @@ type SignIn<'a> = &'a dyn Fn(&dyn Fn(&Code)) -> Result<Zeroizing<String>, NoToke
 /// What a hatch reaches outside the bundle for. A test stands in for each.
 struct Hands<'a> {
     computer: &'a str,
+    /// This program, for a command that has to work in any folder and with any `PATH`.
+    program: PathBuf,
+    /// Where the line with the code goes. The reply goes elsewhere, so it stays JSON.
+    says: &'a RefCell<dyn Write + 'a>,
     bundles: PathBuf,
     /// The person's account name here, which the agent's record of them keeps.
     account: String,
@@ -138,12 +143,17 @@ pub(crate) fn run(p: &Parsed) -> ExecResult {
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()));
     let by_code = CLIENT_ID.map(|app| {
         move |show: &dyn Fn(&Code)| {
-            let web = UreqTransport::new(&TransportConfig::default());
+            let web = UreqTransport::new(&TransportConfig {
+                read_timeout_ms: ANSWER_MS,
+                ..TransportConfig::default()
+            });
             sign_in(app, &web, &SystemClock, &ThreadSleeper, show)
         }
     });
     let hands = Hands {
         computer: ouro_core::turn::local_host_id(),
+        program: std::env::current_exe().unwrap_or_else(|_| TOOL_NAME.into()),
+        says: &RefCell::new(std::io::stderr()),
         bundles,
         account: account.unwrap_or_else(|| "me".into()),
         mac: cfg!(target_os = "macos"),
@@ -190,11 +200,31 @@ fn held(daemon: &Daemon, provider: &str) -> Held {
 
 /// `sign_in_now` shows the code and waits, where otherwise the reply says how to ask for one.
 fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Stop> {
-    let again = format!("{TOOL_NAME} hatch --answers {}", shell_word(file));
-    let mut answers = match read(file, &again, hands)? {
+    // From the root, so it works in any folder.
+    let path = std::path::absolute(file).unwrap_or_else(|_| file.into());
+    let path = shell_word(&path.to_string_lossy());
+    let again = format!("{TOOL_NAME} hatch --answers {path}");
+    let mut answers = match read(file, &again, sign_in_now, hands)? {
         Ok(answers) => answers,
         Err(needs) => return Ok(needs),
     };
+    if sign_in_now && !answers.by_code {
+        return Err(stop(
+            "answers_wrong",
+            format!(
+                "`--sign-in` gets a code for `github-copilot` when the answers have no token, and these have what `{}` needs; nothing was changed",
+                answers.provider
+            ),
+            format!(
+                "run `{again}` to use what they have; for a code instead, set `provider` to github-copilot and take `credentials` out"
+            ),
+        ));
+    }
+    let watched = format!(
+        "{} hatch --answers {path} --sign-in --json",
+        shell_word(&hands.program.to_string_lossy())
+    );
+    let for_code = format!("{again} --sign-in");
     let root = hands.bundles.join(format!("{}.ouro", answers.agent));
     let marker = root.join(MARKER);
     if hands.bundles.join("agent.json").exists() {
@@ -213,17 +243,32 @@ fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Sto
         && let Some(sign_in) = hands.sign_in
     {
         if !sign_in_now {
-            return Ok(needs_code(&answers, &again));
+            return Ok(needs_code(&answers, &again, &watched, hands));
         }
         let person = &answers.person;
-        let token = sign_in(&|code| eprintln!("{}", code_line(person, code)));
+        let token = sign_in(&|code| {
+            // A reader that has gone away can't be told; the wait still ends by itself.
+            let _ = writeln!(hands.says.borrow_mut(), "{}", code_line(person, code));
+        });
         answers.credential = Some(token.map_err(|why| no_token(&answers, why, &again))?);
     }
     let Answers { agent, person, .. } = &answers;
     let word = shell_word(agent);
+    let signed_in = answers.by_code && answers.credential.is_some();
+    // Their yes is used up, so the next try takes another code.
+    let used_up = |mut why: Stop| {
+        if signed_in && let Some(error) = &mut why.error {
+            let fix = error.fix.take().unwrap_or_default();
+            error.fix = Some(format!(
+                "{fix}. {person} then types a new code. Clear the cause first: GitHub keeps ten sign-ins of theirs for Ouro and ends one when there are more, which can stop an agent they already have"
+            ));
+        }
+        why
+    };
     // One at a time, so two never share a folder or a credential. A second run waits, and then
     // finds the agent made.
-    let _turn = take_turn(&hands.bundles).map_err(|e| not_made(agent, e))?;
+    let next = if signed_in { &for_code } else { &again };
+    let _turn = take_turn(&hands.bundles).map_err(|e| used_up(not_made(agent, e, next)))?;
     let resumed = root.exists();
     let mut replaced = false;
     if resumed {
@@ -244,9 +289,9 @@ fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Sto
             return running(&answers, &root, hands, &word);
         }
     } else if answers.by_code && answers.credential.is_none() {
-        return Ok(needs_code(&answers, &again));
+        return Ok(needs_code(&answers, &again, &watched, hands));
     } else {
-        replaced = make(&answers, &root, hands, &again)?;
+        replaced = make(&answers, &root, hands, next).map_err(used_up)?;
     }
 
     let half = |problem: String, fix: &str| {
@@ -437,7 +482,12 @@ fn same_computer(chosen: &str, here: &str, windows: bool) -> bool {
 
 /// The answers, checked against each other and this computer before anything is written; or, with
 /// no account for a model, what the person has to get.
-fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecResult>, Stop> {
+fn read(
+    file: &str,
+    again: &str,
+    sign_in_now: bool,
+    hands: &Hands,
+) -> Result<Result<Answers, ExecResult>, Stop> {
     let bad = |problem: String, fix: String| {
         stop(
             "answers_wrong",
@@ -588,10 +638,25 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
         (Some(provider), Some(credential)) => (provider, Some(credential)),
         (Some(provider), None) if by_code => (provider, None),
         (provider, _) => {
+            let mut lead = match &provider {
+                Some(provider) => format!("The answers have no credential for `{provider}`."),
+                None => "The answers name no account for a model.".into(),
+            };
+            if sign_in_now {
+                lead.push_str(match hands.sign_in {
+                    None => {
+                        " `--sign-in` can't get a code yet: Ouro has no GitHub app to ask with."
+                    }
+                    Some(_) => {
+                        " `--sign-in` gets a code only for `github-copilot` with no `credentials`."
+                    }
+                });
+            }
             return Ok(Err(needs_account(
                 &agent,
                 &person,
                 provider.as_deref(),
+                &lead,
                 hands.sign_in.is_some(),
                 again,
             )));
@@ -623,29 +688,54 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
 /// The one line that says what the person does. A watcher finds it by [`TYPE_IT_AT`].
 fn code_line(person: &str, code: &Code) -> String {
     format!(
-        "{person} opens {TYPE_IT_AT} on their phone, signs in to the GitHub account that has Copilot and types {}. It works for {} minutes.",
-        code.user_code, code.minutes
+        "{person} opens {TYPE_IT_AT} on their phone, signs in to the GitHub account that has Copilot and types {}. It works until {}.",
+        code.user_code,
+        clock_time(code.ends_ms)
     )
 }
 
+/// A time by this computer's clock, with its zone and day: it may be read late, or somewhere else.
+fn clock_time(ms: u64) -> String {
+    let at = jiff::Timestamp::from_millisecond(ms.try_into().unwrap_or(i64::MAX));
+    at.unwrap_or(jiff::Timestamp::MAX)
+        .to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%H:%M %Z on %-d %B")
+        .to_string()
+}
+
+/// `text` as one word for the shell an agent's `shell` tool uses here: `cmd` on Windows, which
+/// knows only double quotes, and no file's name there has one.
+fn shell_word(text: &str) -> String {
+    let quoted = crate::memory_cli::shell_word(text);
+    match cfg!(windows) && quoted != text {
+        true => format!("\"{text}\""),
+        false => quoted,
+    }
+}
+
 /// What to run for a code. Its `watch` wakes an agent when there is a code and when it is over.
-fn needs_code(answers: &Answers, again: &str) -> ExecResult {
+fn needs_code(answers: &Answers, again: &str, watched: &str, hands: &Hands) -> ExecResult {
     let Answers { agent, person, .. } = answers;
     let command = format!("{again} --sign-in");
     let reason = format!(
         "{person} allows {agent} to use their GitHub Copilot by typing a code on their phone. It gives {agent} no access to their repositories, and their other GitHub sign-ins stay as they are. Nothing was changed yet."
     );
     let watch = json!({
-        "command": format!("{command} --json"),
+        "command": watched,
         "background": true,
         "wake_on": "line",
         "match": regex_for(TYPE_IT_AT),
-        "max_wakes": 2,
-        "prompt": format!("{agent}'s setup has news. If there is a code, send {person} the link and the code now, in your private chat, and say how long it works. Otherwise the setup is over: read its result, tell them how it went and finish what it says. If they'd rather not, stop the job: nothing was kept."),
+        // As many as a flight's watch. A restart or a pause runs the command again, and each run
+        // has a code of its own; a run ends by itself soon after its code does.
+        "max_wakes": 100,
+        "prompt": format!("{agent}'s setup has news. If its job has ended, no code of it works any more, so send none: read its result, tell {person} how it went and do what it says. If it ended with no result, nobody is waiting for a code now: run `{again}`, which gives this call again. If the job is still running and there is a code, send {person} the link, the newest code and the time it works until, now, in your private chat; if you sent one before, say this one replaces it. If they'd rather not, cancel this watch, which ends the sign-in."),
     });
     let resume = next_step(
         command.clone(),
-        "shows the code, waits for them and then sets everything up; an agent passes `data.watch` to its `shell` tool as it is",
+        format!(
+            "shows the code, waits for them and then sets everything up. An agent on this computer ({}) passes `data.watch` to its `shell` tool as it is; one that got here over ssh puts `ssh -tt` and this computer in front of its `command`, quoted for that shell",
+            hands.computer
+        ),
     );
     let mut out = needs_human(&reason, resume);
     out.data = Some(json!({"watch": watch}));
@@ -663,26 +753,26 @@ fn regex_for(text: &str) -> String {
 fn no_token(answers: &Answers, why: NoToken, again: &str) -> Stop {
     let Answers { agent, person, .. } = answers;
     let new_code = format!("run `{again} --sign-in` for a new code");
+    let other = format!("put another provider and its credential in the answers and run `{again}`");
     let (problem, fix) = match why {
         NoToken::RanOut => (
-            "the code ran out before anybody typed it".to_string(),
-            format!("when {person} is ready with their phone, {new_code}"),
+            format!(
+                "the code ended before a yes from {person} got here. Either they hadn't finished, or GitHub couldn't be reached when they had"
+            ),
+            format!(
+                "when {person} is ready with their phone, {new_code}, since the old one is over"
+            ),
         ),
         NoToken::SaidNo => (
             format!("{person} said no on GitHub"),
-            format!(
-                "ask them; if they meant yes, {new_code}, or put another provider in the answers"
-            ),
+            format!("ask them; if they meant yes, {new_code}; or {other}"),
         ),
         NoToken::EndsSoon => (
             "GitHub gave a sign-in that ends within hours, and the agent would stop answering then"
                 .into(),
-            "put another provider in the answers, and report this at https://github.com/ourostack/ouroboros/issues".into(),
+            format!("{other}, and report this at https://github.com/ourostack/ouroboros/issues"),
         ),
-        NoToken::Failed(why) => (
-            why,
-            format!("{new_code}; if it says this again, put another provider in the answers"),
-        ),
+        NoToken::Failed(why) => (why, format!("{new_code}; if it says this again, {other}")),
     };
     stop(
         "sign_in_ended",
@@ -695,16 +785,13 @@ fn needs_account(
     agent: &str,
     person: &str,
     provider: Option<&str>,
+    lead: &str,
     by_code: bool,
     again: &str,
 ) -> ExecResult {
     let field = match provider {
         Some("github-copilot") => r#""credentials": {"githubToken": "..."}"#,
         _ => r#""credentials": {"apiKey": "..."}"#,
-    };
-    let lead = match provider {
-        Some(provider) => format!("The answers have no credential for `{provider}`."),
-        None => "The answers name no account for a model.".into(),
     };
     let reason = format!(
         "{lead} {agent} thinks with a model, so {person} needs one account with a provider, and any one of these does. {}. Nothing was changed.",
@@ -748,11 +835,11 @@ fn take_turn(bundles: &Path) -> std::io::Result<std::fs::File> {
     Ok(turn)
 }
 
-fn not_made(agent: &str, e: std::io::Error) -> Stop {
+fn not_made(agent: &str, e: std::io::Error, again: &str) -> Stop {
     stop(
         "bundle_not_made",
         format!("{agent}'s folder could not be made: {e}; no agent was left behind"),
-        "clear what it names, then run this again",
+        format!("clear what it names, then run `{again}`"),
     )
 }
 
@@ -761,7 +848,7 @@ fn not_made(agent: &str, e: std::io::Error) -> Stop {
 /// included; one that is killed can leave its credential. Says whether it replaced another one.
 fn make(answers: &Answers, root: &Path, hands: &Hands, again: &str) -> Result<bool, Stop> {
     let staging = hands.bundles.join(format!(".{}.hatching", answers.agent));
-    let not_made = |e| not_made(&answers.agent, e);
+    let not_made = |e| not_made(&answers.agent, e, again);
     if staging.exists() {
         std::fs::remove_dir_all(&staging).map_err(not_made)?;
     }
@@ -790,7 +877,7 @@ fn move_in(
     let Some(credential) = &answers.credential else {
         return std::fs::rename(staging, root)
             .map(|()| false)
-            .map_err(|e| not_made(agent, e));
+            .map_err(|e| not_made(agent, e, again));
     };
     let no_model = |problem: String, fix: &str| {
         stop(
@@ -822,13 +909,13 @@ fn move_in(
         .and_then(|()| {
             (hands.answers)(&daemon, &switch).map_err(|e| {
                 let fix = match answers.by_code {
-                    true => "check that the GitHub account they signed in to has Copilot, or add a `model` it has",
+                    true => "if that is an outage or a lost connection, wait until it is over; otherwise check that the GitHub account they signed in to has Copilot, or add a `model` it has",
                     false => "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
                 };
                 no_model(format!("{model} on `{provider}`: {e}"), fix)
             })
         })
-        .and_then(|()| std::fs::rename(staging, root).map_err(|e| not_made(agent, e)));
+        .and_then(|()| std::fs::rename(staging, root).map_err(|e| not_made(agent, e, again)));
     let before = before.as_ref().map(|secret| secret.as_str());
     let replaced = before.is_some_and(|before| before.trim() != credential.trim());
     moved.map(|()| replaced).map_err(|mut why| {

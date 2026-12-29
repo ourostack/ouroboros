@@ -10,12 +10,25 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 /// Ouro's GitHub app. None until ourostack registers it
-/// (<https://github.com/ourostack/ouroboros/issues/4900>), and then nobody is offered a code. Never
+/// (<https://github.com/ourostack/ouroboros/issues/4900>), and until then nobody is offered a code.
+/// The `set-up-an-agent` skill says what Copilot takes, so it changes with this. Never
 /// put another program's here: undoing an app's access ends every token made through that app.
 pub(crate) const CLIENT_ID: Option<&str> = None;
 
 const CODE_URL: &str = "https://github.com/login/device/code";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+/// How long one request may take to answer. A longer silence is a lost connection, and the next
+/// request finds out more than waiting would.
+// 20 s: agent slugger-mini 2026-12-29, for ouroboros#4900; GitHub answers in under a second; guess
+pub(crate) const ANSWER_MS: u64 = 20_000;
+/// The errors GitHub documents that no later request would clear. Anything else it says, an outage
+/// or a rate limit included, may have passed by the next one.
+const FINAL: [&str; 4] = [
+    "unsupported_grant_type",
+    "incorrect_client_credentials",
+    "incorrect_device_code",
+    "device_flow_disabled",
+];
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Where GitHub has people type a code. A watcher of the output looks for it.
@@ -25,12 +38,14 @@ pub(crate) const TYPE_IT_AT: &str = "https://github.com/login/device";
 #[derive(Debug)]
 pub(crate) struct Code {
     pub user_code: String,
-    pub minutes: u64,
+    /// When it stops working, in Unix milliseconds.
+    pub ends_ms: u64,
 }
 
 /// Why there is no token.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NoToken {
+    /// The code ended and no yes got here. They may have typed it while GitHub was out of reach.
     RanOut,
     SaidNo,
     /// GitHub gave one that ends within hours, which would leave the agent silent by then.
@@ -65,23 +80,21 @@ pub(crate) fn sign_in(
     let mut pause = given["interval"].as_u64().unwrap_or(5).max(1);
     show(&Code {
         user_code: user_code.into(),
-        minutes: lasts / 60,
+        ends_ms: ends,
     });
     let form = [
         ("client_id", client_id),
         ("device_code", device.as_str()),
         ("grant_type", GRANT),
     ];
-    while clock.now_ms() < ends {
+    loop {
+        // One look always comes after the end, so a yes isn't missed because the computer slept.
         let left = ends.saturating_sub(clock.now_ms());
         sleeper.sleep(
             pause.saturating_mul(1000).min(left),
             &CancelToken::default(),
         );
-        // A dropped connection or a GitHub that is down for a moment doesn't end the code.
-        let Ok(answer) = ask(github, TOKEN_URL, &form) else {
-            continue;
-        };
+        let answer = ask(github, TOKEN_URL, &form).unwrap_or_default();
         if let Some(token) = answer["access_token"].as_str().filter(|t| !t.is_empty()) {
             return match answer["expires_in"].is_null() {
                 true => Ok(Zeroizing::new(token.into())),
@@ -89,14 +102,17 @@ pub(crate) fn sign_in(
             };
         }
         match answer["error"].as_str() {
-            Some("authorization_pending") => {}
             Some("slow_down") => pause = answer["interval"].as_u64().unwrap_or(0).max(pause + 5),
             Some("expired_token") => return Err(NoToken::RanOut),
             Some("access_denied") => return Err(NoToken::SaidNo),
-            _ => return Err(NoToken::Failed(said(&answer))),
+            Some(error) if FINAL.contains(&error) => return Err(NoToken::Failed(said(&answer))),
+            // Not typed yet, or a GitHub that is down for a moment.
+            _ => {}
+        }
+        if left == 0 {
+            return Err(NoToken::RanOut);
         }
     }
-    Err(NoToken::RanOut)
 }
 
 /// GitHub's own name for what went wrong. The rest of its answer can hold a token.
@@ -156,6 +172,10 @@ mod tests {
             match answer {
                 Value::Null => web.push_error(TransportError::Connect("gone".into())),
                 Value::String(page) => web.push(FakeResponse::new(502, page)),
+                busy if busy["status"].is_u64() => web.push(FakeResponse::json(
+                    busy["status"].as_u64().unwrap() as u16,
+                    &json!({"message": "try again later"}),
+                )),
                 answer => web.push(FakeResponse::json(200, answer)),
             };
         }
@@ -183,10 +203,13 @@ mod tests {
             json!({"error": "slow_down", "interval": 12}),
             Value::Null,
             json!("<html>bad gateway</html>"),
+            json!({"status": 503}),
+            json!({"status": 429}),
+            error("server_error"),
             json!({"access_token": "gho_made_up", "token_type": "bearer", "scope": ""}),
         ]);
         assert_eq!(ended.unwrap().as_str(), "gho_made_up");
-        assert_eq!(waits, [5, 5, 12, 12, 12]);
+        assert_eq!(waits, [5, 5, 12, 12, 12, 12, 12, 12]);
         let body = |at: usize| String::from_utf8(asked[at].body.clone()).unwrap();
         assert_eq!(asked[0].url, CODE_URL);
         assert_eq!(body(0), "client_id=ouro-app");
@@ -225,6 +248,37 @@ mod tests {
         let (ended, waits, _) = github(&[]);
         assert_eq!(ended.unwrap_err(), NoToken::RanOut);
         assert_eq!(waits.iter().sum::<u64>(), 900);
+    }
+
+    /// The computer sleeps through the first wait, past the code's end.
+    #[test]
+    fn a_yes_given_while_the_computer_slept_is_still_found() {
+        struct Slept(Arc<ManualClock>);
+        impl Sleeper for Slept {
+            fn sleep(&self, _: u64, _: &CancelToken) -> bool {
+                self.0.advance(3_600_000);
+                true
+            }
+        }
+        for (after, found) in [(None, true), (Some("lost"), true), (Some("no"), false)] {
+            let web = FakeTransport::new();
+            web.push(FakeResponse::json(
+                200,
+                &json!({"device_code": "d", "user_code": "WDJB-MJHT", "expires_in": 900}),
+            ));
+            if after == Some("lost") {
+                web.push_error(TransportError::Connect("not back yet".into()));
+            }
+            if found {
+                web.push(FakeResponse::json(
+                    200,
+                    &json!({"access_token": "gho_made_up"}),
+                ));
+            }
+            let clock = Arc::new(ManualClock::new(0));
+            let ended = sign_in("x", &web, clock.as_ref(), &Slept(clock.clone()), &|_| {});
+            assert_eq!(ended.is_ok(), found, "{after:?}");
+        }
     }
 
     #[test]
