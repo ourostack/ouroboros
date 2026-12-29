@@ -1,7 +1,7 @@
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemorySearchOptions, SCHEMA_VERSION,
-    bundle_db_path,
+    ArcStore, Calendar, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS,
+    KIND_NOTES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemorySearchOptions,
+    SCHEMA_VERSION, bundle_db_path,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -132,14 +132,18 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
     );
 
     // First sync inserts all 11 documents (8 SQLite kinds + diary + notes + friends).
-    let r1 = store.sync_memory_index(Some(root), now_ms).unwrap();
+    let r1 = store
+        .sync_memory_index(Some(root), now_ms, &Calendar::default())
+        .unwrap();
     assert_eq!(r1.inserted, 11);
     assert_eq!(r1.updated, 0);
     assert_eq!(r1.unchanged, 0);
     assert_eq!(r1.removed, 0);
 
     // Second sync with zero modifications performs zero FTS rewrites.
-    let r2 = store.sync_memory_index(Some(root), now_ms + 1_000).unwrap();
+    let r2 = store
+        .sync_memory_index(Some(root), now_ms + 1_000, &Calendar::default())
+        .unwrap();
     assert_eq!(r2.inserted, 0);
     assert_eq!(r2.updated, 0);
     assert_eq!(r2.unchanged, 11);
@@ -156,7 +160,9 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
         .unwrap();
     std::fs::remove_file(root.join("desk/_record/notes/friend-ari.md")).unwrap();
 
-    let r3 = store.sync_memory_index(Some(root), now_ms + 2_000).unwrap();
+    let r3 = store
+        .sync_memory_index(Some(root), now_ms + 2_000, &Calendar::default())
+        .unwrap();
     assert_eq!(r3.inserted, 0);
     assert_eq!(r3.updated, 1);
     assert_eq!(r3.unchanged, 9);
@@ -170,6 +176,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
                 kinds: vec![KIND_DIARY.into()],
                 limit: 5,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -185,6 +192,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
                 kinds: vec![KIND_FRIENDS.into()],
                 limit: 5,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -200,6 +208,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
                 kinds: vec![KIND_NOTES.into()],
                 limit: 5,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -237,7 +246,9 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
         )
         .unwrap();
 
-    store.sync_memory_index(Some(root), now_ms).unwrap();
+    store
+        .sync_memory_index(Some(root), now_ms, &Calendar::default())
+        .unwrap();
 
     // Recency boost ranks 2026-12-09 strictly ahead of 2025-01-10 for identical BM25 text.
     let ranked = store
@@ -247,6 +258,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
                 kinds: vec![KIND_DIARY.into()],
                 limit: 10,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -270,6 +282,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
                     kinds: Vec::new(),
                     limit: 10,
                     now_ms,
+                    ..MemorySearchOptions::default()
                 },
             )
             .unwrap();
@@ -289,6 +302,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
             kinds: vec!["nonexistent_kind".into()],
             limit: 5,
             now_ms,
+            ..MemorySearchOptions::default()
         },
     );
     assert!(bad_kind.is_err());
@@ -324,12 +338,15 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
     let profile = json!({"id": "ari", "name": "Ari", "notes": "Gatefold's creator", "updatedAt": "2026-12-23"});
     write(root, "friends/ari.json", &profile.to_string());
     write(root, "desk/_record/diary/friend-zoë.md", "2026-12-01 Zoë\n");
-    store.sync_memory_index(Some(root), now_ms).unwrap();
+    store
+        .sync_memory_index(Some(root), now_ms, &Calendar::default())
+        .unwrap();
     let search = |query: &str, limit| {
         let options = MemorySearchOptions {
             kinds: Vec::new(),
             limit,
             now_ms,
+            ..MemorySearchOptions::default()
         };
         store.search_memory(query, &options).unwrap()
     };
@@ -339,6 +356,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         kinds: Vec::new(),
         limit: 1,
         now_ms,
+        ..MemorySearchOptions::default()
     };
     let found = store
         .recall_candidates("gatefold", &[], &options, &|_| true)
@@ -373,6 +391,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         kinds: Vec::new(),
         limit: 25,
         now_ms,
+        ..MemorySearchOptions::default()
     };
     let early = |hit: &ouro_arc::MemoryHit| hit.updated_at_ms < 1_796_200_000_000; // 2026-12-02
     let early = store.recall_memory(Some("gatefold"), &options, &early);
@@ -397,11 +416,14 @@ fn recalled(day: &str, lines: &str, query: &str, also: &[&str]) -> Vec<ouro_arc:
     write(root, &format!("desk/_record/diary/{day}.md"), lines);
     let now_ms = 1_781_006_400_000; // 2026-06-09T12:00:00Z
     let store = ArcStore::open_bundle(root).unwrap();
-    store.sync_memory_index(Some(root), now_ms).unwrap();
+    store
+        .sync_memory_index(Some(root), now_ms, &Calendar::default())
+        .unwrap();
     let options = MemorySearchOptions {
         kinds: Vec::new(),
         limit: 3,
         now_ms,
+        ..MemorySearchOptions::default()
     };
     let also: Vec<String> = also.iter().map(|word| word.to_string()).collect();
     store
@@ -424,12 +446,15 @@ fn a_search_says_when_it_left_something_out() {
     write(root, "desk/_record/diary/2026-04-02.md", "Album two.\n");
     let now_ms = 1_781_006_400_000; // 2026-06-09T12:00:00Z
     let store = ArcStore::open_bundle(root).unwrap();
-    store.sync_memory_index(Some(root), now_ms).unwrap();
+    store
+        .sync_memory_index(Some(root), now_ms, &Calendar::default())
+        .unwrap();
     let search = |query: &str, limit| {
         let options = MemorySearchOptions {
             kinds: Vec::new(),
             limit,
             now_ms,
+            ..MemorySearchOptions::default()
         };
         store
             .recall_closest(query, &[], &options, &|_| true)
@@ -578,12 +603,15 @@ fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
         json!({"kind": "works_on", "text": "undated kiln"}),
     ];
     write(root, kept, &json!(world).to_string());
-    store.sync_memory_index(Some(root), 1).unwrap();
+    store
+        .sync_memory_index(Some(root), 1, &Calendar::default())
+        .unwrap();
     let find = |query: &str| {
         let options = MemorySearchOptions {
             kinds: vec![KIND_FRIENDS.into()],
             limit: 5,
             now_ms: 1,
+            ..MemorySearchOptions::default()
         };
         store.search_memory(query, &options).unwrap()
     };
@@ -604,13 +632,17 @@ fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
 {"id":"end"}]
 "#;
     write(root, &format!("{kept}l"), lines);
-    store.sync_memory_index(Some(root), 2).unwrap();
+    store
+        .sync_memory_index(Some(root), 2, &Calendar::default())
+        .unwrap();
     assert_eq!(find("lighthouse")[0].id, "bot-1");
     assert!(find("greenhouse").is_empty() && find("kiln").is_empty());
 
     // Told to forget it, the agent finds it no more; a file it can't read is no trouble.
     write(root, &format!("{kept}l"), "not json");
-    store.sync_memory_index(Some(root), 3).unwrap();
+    store
+        .sync_memory_index(Some(root), 3, &Calendar::default())
+        .unwrap();
     assert!(find("lighthouse").is_empty());
     assert_eq!(find("biscuit")[0].id, "bot-1");
 }

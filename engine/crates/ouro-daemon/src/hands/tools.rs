@@ -35,11 +35,11 @@ use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
-    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
-    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
-    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    ArcStore, AttemptOutcome, Calendar, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
+    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
+    SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter, dated_lines, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_written,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -1984,29 +1984,46 @@ impl DaemonTools {
         .map(|v| v.to_string())
     }
 
-    /// A note that starts with its day, today's unless it names one, so a search can tell its age.
+    /// A note that starts with its day, so a search can tell its age: today's, unless it names an
+    /// earlier one.
     fn dated(&self, text: &str) -> String {
         let first = text.lines().next().unwrap_or_default();
-        if dated_lines("", first, u64::MAX).any(|(at_ms, _)| at_ms < u64::MAX) {
+        let calendar = self.calendar();
+        let today = calendar.day(self.clock.now_ms());
+        let named = dated_lines("", first, u64::MAX, &calendar).next();
+        let named = named.filter(|(said, _)| said.at_ms < u64::MAX);
+        if named.is_some_and(|(said, _)| said.day.to_string() <= today) {
             return text.to_string();
         }
         let note = text.trim_start().trim_start_matches("- ");
-        format!("- {}: {note}", day_from_ms(self.clock.now_ms()))
+        format!("- {today}: {note}")
+    }
+
+    fn calendar(&self) -> Calendar {
+        crate::local_time::owner_calendar(&self.bundle_root)
     }
 
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records, newest first.
     pub fn search(&self, query: &str) -> Value {
         let needle = query.trim().to_ascii_lowercase();
         let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
-        // (day, source, line, text): sorting backwards puts the last line of the last day first.
-        let mut found: Vec<(String, String, usize, String)> = Vec::new();
+        // Sorting backwards puts the last line written first.
+        let mut found: Vec<(u64, String, String, usize, String)> = Vec::new();
+        let calendar = self.calendar();
         for (kind, label) in [(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")] {
             for entry in self.desk.entries(kind).unwrap_or_default() {
-                let file_ms = record_file_ms(&entry.name, &entry.path).unwrap_or(0);
-                let lines = dated_lines(&entry.name, &entry.content, file_ms).enumerate();
-                for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
+                let file_ms = record_file_ms(&entry.name, &entry.path, &calendar).unwrap_or(0);
+                let lines =
+                    dated_lines(&entry.name, &entry.content, file_ms, &calendar).enumerate();
+                for (idx, (written, line)) in lines.filter(|(_, (_, line))| hit(line)) {
                     let source = format!("desk/{label}/{}", entry.name);
-                    found.push((day_from_ms(at_ms), source, idx + 1, line.to_string()));
+                    found.push((
+                        written.at_ms,
+                        written.day.to_string(),
+                        source,
+                        idx + 1,
+                        line.to_string(),
+                    ));
                 }
             }
         }
@@ -2023,8 +2040,10 @@ impl DaemonTools {
             for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {
-                    let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
-                    found.push((day, format!("arc/{kind}/{}", r.id), 0, body));
+                    let written = record_written(&r.body, &calendar);
+                    let (at_ms, day) =
+                        written.map_or_else(Default::default, |w| (w.at_ms, w.day.to_string()));
+                    found.push((at_ms, day, format!("arc/{kind}/{}", r.id), 0, body));
                 }
             }
         }
@@ -2033,7 +2052,7 @@ impl DaemonTools {
         let matches: Vec<Value> = found
             .into_iter()
             .take(MAX_SEARCH_MATCHES)
-            .map(|(day, source, line, text)| {
+            .map(|(_, day, source, line, text)| {
                 let snippet: String = self.redactor.redact(&text).chars().take(240).collect();
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
@@ -2289,7 +2308,7 @@ impl ToolExecutor for DaemonTools {
                     self.desk
                         .append(
                             DeskKind::Diary,
-                            &ouro_arc::day_from_ms(self.clock.now_ms()),
+                            &self.calendar().day(self.clock.now_ms()),
                             text,
                         )
                         .map(|p| format!("appended to {}", p.display()))

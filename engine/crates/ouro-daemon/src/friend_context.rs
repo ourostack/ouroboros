@@ -14,7 +14,7 @@
 
 use ouro_arc::{
     KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit, day_from_ms,
+    KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit,
 };
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
@@ -95,7 +95,7 @@ pub(crate) fn cite(hit: &MemoryHit) -> String {
         &hit.id,
         hit.status.as_deref(),
         hit.open,
-        hit.updated_at_ms,
+        hit.day.as_deref(),
     )
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn cite_tag(
     id: &str,
     status: Option<&str>,
     open: Option<bool>,
-    updated_at_ms: u64,
+    day: Option<&str>,
 ) -> String {
     let label = kind_label(kind);
     match open {
@@ -116,8 +116,10 @@ pub(crate) fn cite_tag(
                 .unwrap_or_else(|| if open { "open" } else { "closed" }.to_string());
             format!("[{label}:{id} status={status}]")
         }
-        None if updated_at_ms > 0 => format!("[{label}:{id} {}]", day_from_ms(updated_at_ms)),
-        None => format!("[{label}:{id}]"),
+        None => match day {
+            Some(day) => format!("[{label}:{id} {day}]"),
+            None => format!("[{label}:{id}]"),
+        },
     }
 }
 
@@ -537,6 +539,7 @@ mod tests {
             title: "t".into(),
             snippet: String::new(),
             updated_at_ms: 0,
+            day: None,
             score: 0.0,
             status: Some("waiting for merge".into()),
             open: Some(true),

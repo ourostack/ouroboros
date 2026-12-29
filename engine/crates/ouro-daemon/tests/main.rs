@@ -18,6 +18,7 @@ mod hot_reload_and_hooks;
 mod imessage_restart;
 mod lanes_reminders_checkpoints;
 mod live_steer_and_continuity;
+mod local_days;
 mod mail_sender;
 mod mcp_contract_revalidation;
 mod mcp_resilience;

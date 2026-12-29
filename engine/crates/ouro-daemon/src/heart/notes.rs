@@ -7,7 +7,7 @@
 //! when it has, with a diary line. Nothing is stored: the note is the record.
 
 use super::obligations::{PROMISE_KINDS, card_field};
-use ouro_arc::{ArcStore, day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms};
+use ouro_arc::{ArcStore, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms};
 use ouro_mind::now::ago;
 use ouro_mind::{DeskKind, DeskRecord};
 use regex::Regex;
@@ -398,7 +398,8 @@ fn drop_line(root: &Path, file: &Path, line: &str, why: &str, now_ms: u64) -> st
             format_iso8601_utc(now_ms)
         );
         // The line is in the bundle's git history too.
-        let _ = DeskRecord::new(root).append(DeskKind::Diary, &day_from_ms(now_ms), &said);
+        let today = crate::local_time::owner_calendar(root).day(now_ms);
+        let _ = DeskRecord::new(root).append(DeskKind::Diary, &today, &said);
     }
     Ok(())
 }
@@ -639,6 +640,7 @@ mod tests {
             "# T\n- Old way. Drop this line once a/tool#1 merges.\n- Soon. Drop this line once a/tool#2 merges.\n- Never. Drop this line once a/tool#3 merges.\n- Away. Drop this line after 2026-12-20.\n- Back. Drop this line after 2026-12-30.\n- Vague. Drop this line once it merges.\n- Both. Drop this line once a/tool#1 merges and a/tool#2 merges.\n- Undo. Drop this line once the revert of a/tool#1 merges.\n- Keep. Do not delete this line when a/tool#1 merges.\n- Plan. Drop this line when a/tool#5 closes.\n- Today. Drop this line after 2026-12-22.\n",
             &[],
         );
+        crate::local_time::owner_in(dir.path(), "Pacific/Auckland");
         assert_eq!(
             read(&dir),
             [
@@ -660,7 +662,8 @@ mod tests {
                 && left.ends_with("- Today. Drop this line after 2026-12-22.\n"),
             "{left}"
         );
-        let diary = dir.path().join("desk/_record/diary/2026-12-22.md");
+        // Noon in UTC on the 22nd is the 23rd for the owner.
+        let diary = dir.path().join("desk/_record/diary/2026-12-23.md");
         let diary = fs::read_to_string(diary).unwrap();
         assert!(
             diary.contains("since a/tool#1 merged: - Old way."),

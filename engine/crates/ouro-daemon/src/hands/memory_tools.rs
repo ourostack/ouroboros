@@ -15,9 +15,9 @@ use crate::heart::obligations::{
     unfinished_ask, unkept,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
+    ArcError, ArcStore, Calendar, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
     MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
-    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    Record, Span, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -36,7 +36,6 @@ const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
 const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close"];
 /// What `told` says when the person needs no message.
 const NOT_NEEDED: &str = "not needed";
-const MS_PER_DAY: u64 = 86_400_000;
 
 pub struct MemoryTools {
     bundle_root: PathBuf,
@@ -70,26 +69,60 @@ fn bounded_text(text: &str) -> String {
     out
 }
 
-/// Epoch milliseconds for an ISO date (`2026-12-01`, the start of that UTC day, or its last
-/// millisecond with `end_of_day`) or an RFC-3339 UTC date-time (`2026-12-01T17:00:00Z`).
-fn parse_when(key: &str, raw: &str, end_of_day: bool) -> Result<u64, String> {
+/// Epoch milliseconds for an ISO date (`2026-12-01`, the start of that day in UTC) or an RFC-3339
+/// UTC date-time (`2026-12-01T17:00:00Z`).
+fn parse_when(key: &str, raw: &str) -> Result<u64, String> {
     let raw = raw.trim();
-    let date_only = raw.len() == 10;
-    let full = if date_only {
+    let full = if raw.len() == 10 {
         format!("{raw}T00:00:00Z")
     } else {
         raw.to_string()
     };
-    let ms = parse_iso8601_utc_ms(&full).map_err(|e| {
+    parse_iso8601_utc_ms(&full).map_err(|e| {
         format!(
             "`{key}` must be an ISO date like 2026-12-01 or a UTC date-time like \
              2026-12-01T17:00:00Z ({e})"
         )
-    })?;
-    Ok(if date_only && end_of_day {
-        ms + MS_PER_DAY - 1
-    } else {
-        ms
+    })
+}
+
+/// Where a range of memories starts or ends: a day compares with the day a memory is kept under, and
+/// a time with when it was written.
+struct Edge {
+    at_ms: u64,
+    day: Option<String>,
+}
+
+impl Edge {
+    fn is_before(&self, hit: &MemoryHit) -> bool {
+        match &self.day {
+            Some(day) => hit.day.as_ref() >= Some(day),
+            None => hit.updated_at_ms >= self.at_ms,
+        }
+    }
+
+    fn is_after(&self, hit: &MemoryHit) -> bool {
+        hit.updated_at_ms > 0
+            && match &self.day {
+                Some(day) => hit.day.as_ref() <= Some(day),
+                None => hit.updated_at_ms <= self.at_ms,
+            }
+    }
+}
+
+fn parse_edge(key: &str, raw: &str, last: bool, calendar: &Calendar) -> Result<Edge, String> {
+    let at = parse_when(key, raw)?;
+    let day = Some(raw.trim().to_string()).filter(|raw| raw.len() == 10);
+    let edge = day.as_deref().and_then(|day| {
+        if last {
+            calendar.end(day)
+        } else {
+            calendar.start(day)
+        }
+    });
+    Ok(Edge {
+        at_ms: edge.unwrap_or(at),
+        day,
     })
 }
 
@@ -285,8 +318,8 @@ impl MemoryTools {
         obj.insert("id".into(), json!(self.redactor.redact(&hit.id)));
         obj.insert("title".into(), json!(self.redactor.redact(&hit.title)));
         obj.insert("snippet".into(), json!(self.redactor.redact(&hit.snippet)));
-        if hit.updated_at_ms > 0 {
-            obj.insert("when".into(), json!(day_from_ms(hit.updated_at_ms)));
+        if let Some(day) = &hit.day {
+            obj.insert("when".into(), json!(day));
         }
         if let Some(day) = &hit.newer_entry {
             obj.insert("newer_entry".into(), json!(day));
@@ -330,32 +363,34 @@ impl MemoryTools {
             .transpose()?;
         let since_raw = optional_str(input, "since")?;
         let until_raw = optional_str(input, "until")?;
+        let calendar = crate::local_time::owner_calendar(&self.bundle_root);
         let since = since_raw
-            .map(|raw| parse_when("since", raw, false))
+            .map(|raw| parse_edge("since", raw, false, &calendar))
             .transpose()?;
         let until = until_raw
-            .map(|raw| parse_when("until", raw, true))
+            .map(|raw| parse_edge("until", raw, true, &calendar))
             .transpose()?;
-        if let (Some(from), Some(to)) = (since, until)
-            && from > to
+        if let (Some(from), Some(to)) = (&since, &until)
+            && from.at_ms > to.at_ms
         {
             return Err("`since` is after `until`".into());
         }
 
         let now_ms = self.clock.now_ms();
         self.store
-            .sync_memory_index(Some(&self.bundle_root), now_ms)
+            .sync_memory_index(Some(&self.bundle_root), now_ms, &calendar)
             .map_err(|e| e.to_string())?;
         let keep = |hit: &MemoryHit| {
             status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
-                && since.is_none_or(|from| hit.updated_at_ms >= from)
-                && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
+                && since.as_ref().is_none_or(|from| from.is_before(hit))
+                && until.as_ref().is_none_or(|to| to.is_after(hit))
         };
         let options = MemorySearchOptions {
             kinds: kinds.clone(),
             limit,
             now_ms,
+            calendar,
         };
         // Before gathering a thousand memories nobody will read.
         let resting = self.reader.as_ref().and_then(|reader| reader.resting());
@@ -543,7 +578,7 @@ impl MemoryTools {
         let now = format_iso8601_utc(now_ms);
         let due = match optional_str(input, "due")? {
             Some(raw) => {
-                parse_when("due", raw, false)?;
+                parse_when("due", raw)?;
                 Some(raw.trim().to_string())
             }
             None if words.is_some() => None,
@@ -599,7 +634,7 @@ impl MemoryTools {
         self.after_write();
 
         let payload = json!({
-            "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), now_ms),
+            "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), None),
             "id": id,
             "friend": friend_json(&friend),
             "promise": bounded_text(promise),
@@ -826,7 +861,7 @@ impl MemoryTools {
             "id": record.id,
             "lane": if kind == KIND_OBLIGATIONS_INNER { "inner" } else { "outward" },
             "kind": kind,
-            "cite": cite_tag(kind, &record.id, status, open, 0),
+            "cite": cite_tag(kind, &record.id, status, open, None),
             "open": open,
             "status": status,
             "promise": title(&body),
@@ -855,6 +890,7 @@ impl MemoryTools {
                     kinds: vec![kind.to_string()],
                     limit: 1,
                     now_ms,
+                    ..MemorySearchOptions::default()
                 },
                 &|hit: &MemoryHit| hit.id == id,
             )
@@ -903,7 +939,7 @@ impl MemoryTools {
         self.after_write();
 
         let mut payload = json!({
-            "closed": cite_tag(kind, &id, Some(outcome), Some(false), now_ms),
+            "closed": cite_tag(kind, &id, Some(outcome), Some(false), None),
             "outcome": outcome,
             "id": id,
             "promise": title,
@@ -1128,11 +1164,11 @@ impl ToolExecutor for MemoryTools {
                         },
                         "since": {
                             "type": "string",
-                            "description": "Only memories dated on or after this ISO date (`2026-12-01`) or UTC date-time."
+                            "description": "Only memories dated on or after this ISO date (`2026-12-01`, my owner's day) or UTC date-time."
                         },
                         "until": {
                             "type": "string",
-                            "description": "Only memories dated on or before this ISO date (the whole day counts) or UTC date-time."
+                            "description": "Only memories dated on or before this ISO date (my owner's day, all of it) or UTC date-time."
                         },
                         "limit": {
                             "type": "integer",
@@ -1200,19 +1236,23 @@ mod tests {
 
     #[test]
     fn parses_dates_statuses_and_promise_references() {
-        assert_eq!(
-            parse_when("since", "2026-12-01", false).unwrap(),
-            1_796_083_200_000
-        );
-        assert_eq!(
-            parse_when("until", "2026-12-01", true).unwrap(),
-            1_796_083_200_000 + MS_PER_DAY - 1
-        );
-        assert_eq!(
-            parse_when("when", "2026-12-01T17:00:00Z", true).unwrap(),
-            1_796_083_200_000 + 17 * 3_600_000
-        );
-        let err = parse_when("since", "last week", false).unwrap_err();
+        let hour = 3_600_000;
+        let utc = Calendar::default();
+        let la = Calendar::new(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
+        let edge = |raw, last, calendar| parse_edge("since", raw, last, calendar).unwrap().at_ms;
+        let (first, last) = ("2026-10-31", "2026-11-01");
+        let day = edge(last, false, &utc);
+        assert_eq!(day, 1_793_491_200_000);
+        assert_eq!(edge(last, true, &utc), day + 24 * hour - 1);
+        // The clocks go back that night, so the day has 25 hours.
+        assert_eq!(edge(first, false, &la), day - 17 * hour);
+        assert_eq!(edge(last, false, &la), day + 7 * hour);
+        assert_eq!(edge(last, true, &la), day + 32 * hour - 1);
+        // A time says its own zone.
+        let time = "2026-11-01T17:00:00Z";
+        assert_eq!(edge(time, true, &la), day + 17 * hour);
+        assert_eq!(parse_when("due", last).unwrap(), day);
+        let err = parse_edge("since", "last week", false, &la).err().unwrap();
         assert!(err.contains("ISO date like 2026-12-01"), "{err}");
 
         let hit = |status: Option<&str>, open: Option<bool>| MemoryHit {
@@ -1221,6 +1261,7 @@ mod tests {
             title: String::new(),
             snippet: String::new(),
             updated_at_ms: 0,
+            day: None,
             score: 0.0,
             status: status.map(str::to_string),
             open,

@@ -8,7 +8,7 @@
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, Calendar};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -37,6 +37,29 @@ pub fn rhythm(bundle_root: &Path, friend_id: &str) -> Rhythm {
             .filter(|z| TimeZone::get(z).is_ok())
             .map(str::to_string),
     }
+}
+
+/// The days memory goes by: the owner's, in their zone, or this machine's until it is known.
+pub(crate) fn owner_calendar(bundle_root: &Path) -> Calendar {
+    let owner = BundleFriends::new(bundle_root).owner();
+    let zone = owner.and_then(|owner| rhythm(bundle_root, &owner.id).time_zone);
+    let zone = zone.and_then(|zone| TimeZone::get(&zone).ok());
+    Calendar::new(zone.unwrap_or_else(TimeZone::system))
+}
+
+/// Makes a bundle whose owner is in `zone`.
+#[cfg(test)]
+pub(crate) fn owner_in(bundle_root: &Path, zone: &str) {
+    let friends = bundle_root.join("friends");
+    std::fs::create_dir_all(friends.join("_rhythms")).unwrap();
+    let robin = serde_json::json!({
+        "id": "friend-robin", "name": "Robin", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "local", "externalId": "robin"}],
+    });
+    std::fs::write(friends.join("friend-robin.json"), robin.to_string()).unwrap();
+    let rhythm = serde_json::json!({"timeZone": zone});
+    let file = friends.join("_rhythms/friend-robin.json");
+    std::fs::write(file, rhythm.to_string()).unwrap();
 }
 
 fn rhythm_path(bundle_root: &Path, friend_id: &str) -> Option<std::path::PathBuf> {
