@@ -38,6 +38,7 @@ type ExecResponse = {
   auditFailureOutput?: string
   versionCommits?: Array<{ sha: string; subject: string; from: string; to: string }>
   baseNotes?: Record<string, string>
+  baseDebt?: unknown
 }
 
 type ReadResponse = {
@@ -87,6 +88,10 @@ function makeExecSyncImpl(response: ExecResponse = {}) {
       return JSON.stringify({
         versions: (response.baseChangelogVersions ?? ["0.1.0-alpha.407"]).map((version) => ({ version, changes: ["x"] })),
       })
+    }
+
+    if (command === "git show 'base-sha:docs/intentional-debt.json'" && response.baseDebt) {
+      return typeof response.baseDebt === "string" ? response.baseDebt : JSON.stringify(response.baseDebt)
     }
 
     const baseNote = Object.entries(response.baseNotes ?? {}).find(([file]) => command === `git show 'base-sha:${file}'`)
@@ -204,6 +209,31 @@ function makePackageRootWithRequiredAssets(): string {
 }
 
 describe("release-preflight", () => {
+  it("lets a debt entry fall due without failing a pull request that didn't add it", () => {
+    const packageRoot = makePackageRootWithRequiredAssets()
+    const intentionalDebtPath = path.join(packageRoot, "debt.json")
+    const debt = { schemaVersion: 1, items: [{ id: "slow-start", status: "open", owner: "Shepherd", due: "2026-12-06", removalCriteria: "Start faster." }] }
+    fs.writeFileSync(intentionalDebtPath, JSON.stringify(debt))
+    const preflight = (baseDebt: unknown) => runReleasePreflight({}, {
+      execSyncImpl: makeExecSyncImpl({ changedFiles: ["docs/auth-and-providers.md"], baseDebt }),
+      readFileSyncImpl: makeReadFileSyncImpl(),
+      packageRoot,
+      intentionalDebtPath,
+      now: () => new Date("2026-12-06T00:00:00.000Z"),
+    })
+    try {
+      const untouched = preflight(debt)
+      expect(untouched.errors).toEqual([])
+      expect(untouched.messages.join("\n")).toContain("already due on the base branch, and its owner's to act on: slow-start (Shepherd, due 2026-12-06)")
+      const added = "slow-start: open intentional debt is due 2026-12-06; resolve it or give it a later date"
+      expect(preflight({ schemaVersion: 1, items: [] }).errors).toContain(added)
+      expect(preflight(undefined).errors).toContain(added)
+      expect(preflight("{ not json").errors).toContain(added)
+    } finally {
+      fs.rmSync(packageRoot, { recursive: true, force: true })
+    }
+  })
+
   it("checks the required source asset before build without weakening packed-artifact validation", () => {
     const packageRoot = makePackageRootWithRequiredAssets()
     const compiled = path.join(packageRoot, "dist/actions/generated/mailbox/actions.json")
@@ -837,6 +867,7 @@ describe("release-preflight", () => {
   it("reads the base from the merge base", () => {
     expect(readBaseState("origin/main", makeExecSyncImpl({ existingNotes: ["changes/old.md"], baseCliVersion: "0.1.0-alpha.9" }))).toEqual({
       mergeBase: "base-sha",
+      debt: null,
       version: "0.1.0-alpha.9",
       changelogVersions: ["0.1.0-alpha.407"],
       notes: new Set(["changes/old.md"]),

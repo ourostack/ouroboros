@@ -132,8 +132,8 @@ const DROP_BUMP_HINT =
   "into a change note under changes/, puts the release files back, merges main and rebuilds the branch as one commit " +
   "on main, so no commit on it changes the version."
 
-// What the branch started from: its merge base's version, changelog versions and change notes, and the notes on the
-// base ref's tip, whose names a new note must not take.
+// What the branch started from: its merge base's version, intentional debt, changelog versions and change notes, and the
+// notes on the base ref's tip, whose names a new note must not take.
 function readBaseState(baseRef, execSyncImpl) {
   const quiet = { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }
   const mergeBase = execSyncImpl(`git merge-base ${shellQuote(baseRef)} HEAD`, quiet).trim()
@@ -145,6 +145,13 @@ function readBaseState(baseRef, execSyncImpl) {
     }
   }
   const packageJson = show("package.json")
+  // A base file that can't be read excuses nothing, and its repair must be able to land.
+  let debt
+  try {
+    debt = JSON.parse(show("docs/intentional-debt.json"))
+  } catch {
+    debt = undefined
+  }
   const changelog = show("changelog.json")
   const versions = changelog ? JSON.parse(changelog).versions : undefined
   const versionOf = (spec) => {
@@ -165,6 +172,7 @@ function readBaseState(baseRef, execSyncImpl) {
   })
   return {
     mergeBase,
+    debt,
     version: packageJson ? JSON.parse(packageJson).version : undefined,
     changelogVersions: Array.isArray(versions) ? versions.map((entry) => entry?.version) : undefined,
     notes: new Set(splitLines(execSyncImpl(`git ls-tree -r --name-only ${shellQuote(mergeBase)} -- changes/`, quiet))),
@@ -605,7 +613,7 @@ function runReleasePreflight(options = {}, deps = {}) {
   messages.push(...formatOperationalContractMessages(operationalContracts))
 
   try {
-    const intentionalDebtResult = validateIntentionalDebtFile(intentionalDebtPath, deps.now?.() ?? new Date())
+    const intentionalDebtResult = validateIntentionalDebtFile(intentionalDebtPath, deps.now?.() ?? new Date(), baseState.debt)
     if (!intentionalDebtResult.ok) {
       errors.push(intentionalDebtResult.message, ...intentionalDebtResult.errors)
     } else {

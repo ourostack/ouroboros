@@ -46,6 +46,10 @@ A cancelled merge queue run is handled separately, because the queue rebuilds an
 
 Recovery executes only trusted default-branch code, never the triggering PR's code or artifacts. Its dependency-free regression tests run with `node --test .github/scripts/recover-cancelled-checks.node-test.cjs`; the workflow enforces complete coverage for the recovery module. The `node-test` filename keeps Vitest from discovering a suite that belongs to a different runner.
 
+## Intentional Debt
+
+`docs/intentional-debt.json` lists shortcuts taken on purpose, each with an owner, a due date and what ends it. Preflight fails a pull request that adds or changes an entry that is invalid or already due. An entry that falls due on `main` fails nobody's checks: the daily `Intentional debt` workflow opens an issue for its owner, and closes it once the entry is resolved or given a later date.
+
 ## Dated npm Audit Exceptions
 
 The existing release-preflight policy permits reviewed entries in `docs/audit-exceptions.json` when no patched release exists. A normal repository-reviewed PR and required-check merge authorize an entry; the policy does not name a separate approval role. General `intentional-debt.json` records do not accept npm advisories.
