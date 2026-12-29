@@ -28,6 +28,7 @@ use crate::hands::messages;
 use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until};
 use crate::heart::monitors::{self, Watched};
+use crate::proprioception::now_board::Lately;
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
 use base64::Engine as _;
@@ -194,6 +195,9 @@ struct Note {
     /// The sign-ins that end soon that the agent was told of there.
     #[serde(default)]
     ends_told: Vec<EndTold>,
+    /// Its turns under way and what it said lately, for the other machines' now boards.
+    #[serde(default)]
+    lately: Lately,
 }
 
 /// A sign-in's end the agent was told of ([`peers::Ending`]).
@@ -235,6 +239,18 @@ pub struct Here {
     pub addresses: Vec<String>,
     /// The home of the person whose Messages can be read here.
     pub messages_home: Option<PathBuf>,
+    /// What the now board says of this machine's sessions.
+    pub lately: Lately,
+}
+
+/// Another copy as this one last heard it, for the now board.
+pub(crate) struct There {
+    pub machine: String,
+    pub name: String,
+    pub heard_ms: u64,
+    pub stopped: bool,
+    pub alive: bool,
+    pub lately: Lately,
 }
 
 impl Here {
@@ -262,6 +278,7 @@ impl Here {
                 .map(|h| h.addresses)
                 .unwrap_or_default(),
             messages_home,
+            lately: Lately::of(daemon),
         }
     }
 }
@@ -1130,6 +1147,7 @@ impl Copies {
                     told_ms: end.at_ms,
                 })
                 .collect(),
+            lately: here.lately,
         })
     }
 
@@ -1472,6 +1490,27 @@ impl Copies {
             teams: p.note.teams.clone(),
         });
         others.collect()
+    }
+
+    /// What the other copies were doing and had said when this one last heard them. One that has
+    /// been silent for [`FORGOTTEN`] is left out.
+    pub(crate) fn elsewhere(&self) -> Vec<There> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let peers = state.peers.values();
+        let peers = peers.filter(|p| now.saturating_sub(p.moved_ms) < FORGOTTEN);
+        let mut there: Vec<_> = peers
+            .map(|p| There {
+                machine: p.note.machine.clone(),
+                name: p.note.name.clone(),
+                heard_ms: p.moved_ms,
+                stopped: p.note.stopped,
+                alive: p.alive(now),
+                lately: p.note.lately.clone(),
+            })
+            .collect();
+        there.sort_by(|a, b| a.name.cmp(&b.name));
+        there
     }
 
     /// What the watches the other copies keep are for, each with its machine's name.

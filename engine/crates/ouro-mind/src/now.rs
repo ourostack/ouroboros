@@ -10,7 +10,7 @@ pub const GIST_CHARS: usize = 120;
 const CUT: &str = "… [cut; the rest may include a restriction]";
 
 /// A session, or a harness part that acted, by its id and as people know it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Named {
     pub id: String,
     /// `imessage chat with Pat`; `None` where the id is all there is (`habit:heartbeat`).
@@ -165,6 +165,27 @@ pub struct Earlier {
     pub count: usize,
 }
 
+/// Another machine the agent runs on, as this one last heard it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub on: String,
+    pub heard_ago_ms: u64,
+    /// Not heard for a while, or stopped: what it was doing then says nothing about now.
+    pub silence: Option<Silence>,
+    /// Its turns in flight when it was last heard.
+    pub working: Vec<Working>,
+    pub sent: Vec<Sent>,
+    pub rested: Vec<Rested>,
+    pub earlier: Vec<Earlier>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    Quiet,
+    /// It said that it was stopping.
+    Stopped,
+}
+
 /// Notes from the agent's other sessions that a chat has not read: it reads them when it next runs,
 /// which may be only once the person writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +279,7 @@ pub struct NowBoard {
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
     pub earlier: Vec<Earlier>,
+    pub elsewhere: Vec<Elsewhere>,
     /// How far back the board reads, in hours.
     pub hours: u64,
     /// Only an explicitly verified all-Family audience can see other sessions' words.
@@ -282,7 +304,8 @@ impl NowBoard {
             && self.asked.is_empty()
             && self.untold.is_empty()
             && (!self.all_family
-                || (self.work.is_empty()
+                || (self.elsewhere.is_empty()
+                    && self.work.is_empty()
                     && self.paused_watches.is_empty()
                     && self.family_requests.is_empty()
                     && !self.family_requests_unknown
@@ -309,22 +332,10 @@ impl NowBoard {
                 ""
             }
         )];
-        for w in self.working.iter().filter(|_| self.all_family) {
-            let mut line = format!(
-                "- in flight {}: {}",
-                ago(w.running_ms),
-                clean(&w.chat.to_string())
-            );
-            if w.who.is_some() || w.what.is_some() {
-                line.push_str(", received");
-            }
-            if let Some(who) = &w.who {
-                line.push_str(&format!(" from {}", clean(who)));
-            }
-            if let Some(what) = &w.what {
-                line.push_str(&format!(": \"{}\"", clean(what)));
-            }
-            out.push(line);
+        if self.all_family {
+            let here = self.working.iter();
+            out.extend(here.map(|w| format!("- in flight {}: {}", ago(w.running_ms), w.line())));
+            out.extend(self.elsewhere.iter().flat_map(Elsewhere::doing));
         }
         out.extend(self.said());
         let promises = (self.asked.iter().map(|a| Some(a.friend_id.as_str())))
@@ -571,42 +582,12 @@ impl NowBoard {
                 .map(|s| format!("- sent {} ago here: \"{}\"", ago(s.ago_ms), clean(&s.text)))
                 .collect();
         }
-        let sent = self.sent.iter().map(|s| {
-            // A chat's own session sent it unless the line says who did.
-            let by = if s.by == s.chat {
-                String::new()
-            } else {
-                format!(" by {}", clean(&s.by.to_string()))
-            };
-            let since = s.since.iter().map(|s| format!("; {}", Self::since(s)));
-            format!(
-                "- sent {} ago to {}{by}: \"{}\"{}",
-                ago(s.ago_ms),
-                clean(&s.chat.to_string()),
-                clean(&s.text),
-                since.collect::<String>()
-            )
-        });
-        let rested = self.rested.iter().map(|r| {
-            format!(
-                "- rested in {} {} ago: {}",
-                clean(&r.chat.to_string()),
-                ago(r.ago_ms),
-                clean(&r.reason)
-            )
-        });
-        let earlier = self.earlier.iter().map(|e| {
-            let name = e.chat.name.as_ref();
-            format!(
-                "- {} earlier{}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
-                e.count,
-                name.map(|n| format!(" in {}", clean(n)))
-                    .unwrap_or_default(),
-                clean(&e.chat.id),
-                clean(&e.until)
-            )
-        });
-        sent.chain(rested).chain(earlier).collect()
+        let here = said_lines(None, &self.sent, &self.rested, &self.earlier);
+        let there = self
+            .elsewhere
+            .iter()
+            .flat_map(|e| said_lines(Some(&e.on), &e.sent, &e.rested, &e.earlier));
+        here.into_iter().chain(there).collect()
     }
 
     fn since(since: &Since) -> String {
@@ -642,6 +623,107 @@ impl NowBoard {
                 };
                 format!("{} {how} to it {} ago", clean(who), ago(*ago_ms))
             }
+        }
+    }
+}
+
+/// What one machine's sessions said and decided; `on` names it when it is another one.
+fn said_lines(
+    on: Option<&str>,
+    sent: &[Sent],
+    rested: &[Rested],
+    earlier: &[Earlier],
+) -> Vec<String> {
+    let at = on
+        .map(|on| format!("on {}, ", clean(on)))
+        .unwrap_or_default();
+    let peek = on
+        .map(|on| format!(", \"on\": \"{}\"", clean(on)))
+        .unwrap_or_default();
+    let sent = sent.iter().map(|s| {
+        // A chat's own session sent it unless the line says who did.
+        let by = if s.by == s.chat {
+            String::new()
+        } else {
+            format!(" by {}", clean(&s.by.to_string()))
+        };
+        let since = s.since.iter().map(|s| format!("; {}", NowBoard::since(s)));
+        format!(
+            "- {at}sent {} ago to {}{by}: \"{}\"{}",
+            ago(s.ago_ms),
+            clean(&s.chat.to_string()),
+            clean(&s.text),
+            since.collect::<String>()
+        )
+    });
+    let rested = rested.iter().map(|r| {
+        format!(
+            "- {at}rested in {} {} ago: {}",
+            clean(&r.chat.to_string()),
+            ago(r.ago_ms),
+            clean(&r.reason)
+        )
+    });
+    let earlier = earlier.iter().map(|e| {
+        let name = e.chat.name.as_ref();
+        format!(
+            "- {at}{} earlier{}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"{peek}}}",
+            e.count,
+            name.map(|n| format!(" in {}", clean(n)))
+                .unwrap_or_default(),
+            clean(&e.chat.id),
+            clean(&e.until)
+        )
+    });
+    sent.chain(rested).chain(earlier).collect()
+}
+
+impl Working {
+    fn line(&self) -> String {
+        let mut line = clean(&self.chat.to_string());
+        if self.who.is_some() || self.what.is_some() {
+            line.push_str(", received");
+        }
+        if let Some(who) = &self.who {
+            line.push_str(&format!(" from {}", clean(who)));
+        }
+        if let Some(what) = &self.what {
+            line.push_str(&format!(": \"{}\"", clean(what)));
+        }
+        line
+    }
+}
+
+impl Elsewhere {
+    /// What its turns are doing, or were when it was last heard.
+    fn doing(&self) -> Vec<String> {
+        let (on, heard) = (clean(&self.on), ago(self.heard_ago_ms));
+        let then = |w: &Working| format!("- on {on} {heard} ago, maybe not now: {}", w.line());
+        match self.silence {
+            None => {
+                let working = self.working.iter();
+                working
+                    .map(|w| {
+                        let running = ago(w.running_ms);
+                        format!(
+                            "- on {on}, in flight {running}, heard {heard} ago: {}",
+                            w.line()
+                        )
+                    })
+                    .collect()
+            }
+            Some(Silence::Quiet) => {
+                let quiet = format!(
+                    "- {on}, another machine you run on, is quiet: last heard {heard} ago, so \
+                     what it is doing now isn't known"
+                );
+                std::iter::once(quiet)
+                    .chain(self.working.iter().map(then))
+                    .collect()
+            }
+            Some(Silence::Stopped) => vec![format!(
+                "- {on}, another machine you run on, stopped {heard} ago"
+            )],
         }
     }
 }

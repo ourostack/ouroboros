@@ -9,9 +9,12 @@
 //! step, so two sessions running at once see each other's words without either one waiting. What
 //! a session already read is in its history, so it is not shown again, except the last thing each
 //! chat was sent. The current session's own chat and sends are left off: its history holds them.
+//!
+//! The agent's other machines tell theirs in their notes ([`Lately`]), so they are on the board
+//! too, each with its machine and how old the news is. Nothing here waits for one of them.
 
 use crate::hands::outbound_record::note_read;
-use crate::heart::copies::{Copies, same_chat};
+use crate::heart::copies::{Copies, There, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
@@ -25,7 +28,8 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Step, Work, Working,
+    Asked, Due, Earlier, Elsewhere, Ended, Named, NowBoard, Problems, Rested, Sent, Silence, Since,
+    Step, Work, Working, gist,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -56,6 +60,96 @@ pub(crate) struct View<'a> {
     pub copies: Option<&'a Copies>,
     /// How far back to read (`context.nowBoardHours`).
     pub hours: u64,
+}
+
+/// What this machine's sessions are doing and said lately, as its note tells the other machines:
+/// a line for each, never a history.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Lately {
+    running: Vec<Running>,
+    /// Newest first.
+    said: Vec<Said>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Running {
+    chat: Named,
+    who: Option<String>,
+    what: Option<String>,
+    started_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Said {
+    key: String,
+    chat: Named,
+    /// The session that sent it; `None` when it is a reason for saying nothing.
+    by: Option<Named>,
+    text: String,
+    at_ms: u64,
+}
+
+impl Lately {
+    pub(crate) fn of(daemon: &crate::Daemon) -> Self {
+        let Ok(arc) = daemon.arc_store() else {
+            return Self::default();
+        };
+        let bundle = daemon.bundle();
+        let labels = Labels::new(&arc, bundle.root());
+        let now_ms = daemon.clock.now_ms();
+        let running = arc.running_inbound(now_ms.saturating_sub(RUNNING_WINDOW_MS));
+        let running = running.unwrap_or_default();
+        let hours = bundle.agent.context.now_board_hours;
+        let span = Span {
+            since: Some(Mark::at(window(now_ms, hours))),
+            own: true,
+            ..Span::default()
+        };
+        let said = arc.timeline(&span).unwrap_or_default().into_iter();
+        Self {
+            running: daemon
+                .steering
+                .active(None)
+                .iter()
+                .map(|t| {
+                    let (ext, what) = answering(t, &running);
+                    Running {
+                        chat: labels.session(&t.session_id),
+                        who: ext.and_then(|ext| labels.person(&t.transport, &ext)),
+                        what: what.map(|what| gist(&what)),
+                        started_ms: t.started_ms,
+                    }
+                })
+                .collect(),
+            said: said
+                .filter(|m| m.kind != MomentKind::Rested || !ouro_core::is_silent_reply(&m.text))
+                .map(|m| Said {
+                    chat: labels.session(&m.session),
+                    by: (m.kind == MomentKind::Sent).then(|| labels.sender(&m.key, &m.session)),
+                    text: gist(&m.text),
+                    at_ms: m.at_ms,
+                    key: m.key,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Where a board that reads `hours` back begins.
+fn window(now_ms: u64, hours: u64) -> u64 {
+    now_ms.saturating_sub(hours.saturating_mul(60 * 60 * 1000))
+}
+
+/// Who wrote the message turn `t` answers, by their id on its transport, and what it says.
+fn answering(t: &ActiveTurn, running: &[RunningInbound]) -> (Option<String>, Option<String>) {
+    let asked = running
+        .iter()
+        .find(|r| session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id));
+    let ext = asked.and_then(|r| r.payload["params"]["sender_external_id"].as_str());
+    (
+        ext.map(str::to_string),
+        asked.and_then(|r| asked_text(&r.payload)),
+    )
 }
 
 /// A watch's words, after the name of the other machine it runs on.
@@ -130,17 +224,12 @@ impl View<'_> {
             .iter()
             .filter(|t| t.session_id != self.session)
             .map(|t| {
-                let asked = running.iter().flatten().find(|r| {
-                    session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
-                });
-                let ext = asked
-                    .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
-                    .map(str::to_string);
+                let (ext, what) = answering(t, running.as_deref().unwrap_or_default());
                 senders.push((t.transport.clone(), ext.clone()));
                 Working {
                     chat: labels.session(&t.session_id),
                     who: ext.and_then(|ext| labels.person(&t.transport, &ext)),
-                    what: asked.and_then(|r| asked_text(&r.payload)),
+                    what,
                     running_ms: now_ms.saturating_sub(t.started_ms),
                 }
             })
@@ -671,7 +760,7 @@ impl View<'_> {
     /// At a turn's `start`, each chat's last send is there even when it has been seen. A first
     /// look has each chat's newest and a count of the older ones.
     fn said(&self, now_ms: u64, start: bool) -> (NowBoard, Vec<String>) {
-        let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
+        let since = window(now_ms, self.hours);
         // Same-chat sends already live in history. Other moments have no audience proof here.
         let mut moments = if self.whole {
             self.arc
@@ -685,6 +774,30 @@ impl View<'_> {
             Vec::new()
         };
         moments.retain(|m| shows(m, self.session));
+        // What another machine sent in this very chat is news here: this history doesn't hold it.
+        let there = match self.copies {
+            Some(copies) if self.whole => copies.elsewhere(),
+            _ => Vec::new(),
+        };
+        let mut from: Vec<Option<(usize, &Said)>> = vec![None; moments.len()];
+        for (on, there) in there.iter().enumerate() {
+            for said in there.lately.said.iter().filter(|s| s.at_ms >= since) {
+                from.push(Some((on, said)));
+                moments.push(Moment {
+                    kind: match said.by {
+                        Some(_) => MomentKind::Sent,
+                        None => MomentKind::Rested,
+                    },
+                    // A copied database has the first machine's keys.
+                    key: format!("{} on {}", said.key, there.machine),
+                    message_id: None,
+                    session: said.chat.id.clone(),
+                    sender: None,
+                    text: said.text.clone(),
+                    at_ms: said.at_ms,
+                });
+            }
+        }
         let (unseen, first) =
             self.steering
                 .look((self.session, self.whole), &moments, (since, now_ms), start);
@@ -694,20 +807,41 @@ impl View<'_> {
             all_family: self.whole,
             session: Some(self.session.into()),
             direct_friend: self.friend_id.map(str::to_string),
+            elsewhere: there.iter().map(|t| elsewhere(t, now_ms)).collect(),
             ..NowBoard::default()
         };
         // Per chat: its newest moment, whether a send came by, and how many were only counted.
-        let mut chats: BTreeMap<String, (String, bool, usize)> = BTreeMap::new();
-        for m in moments {
+        let mut chats: BTreeMap<(Option<usize>, String), (String, bool, usize)> = BTreeMap::new();
+        for (m, from) in moments.into_iter().zip(from) {
             let ago_ms = now_ms.saturating_sub(m.at_ms);
-            let newest = !chats.contains_key(&m.session);
-            let (_, sent, counted) = chats
-                .entry(m.session.clone())
-                .or_insert_with(|| (m.key.clone(), false, 0));
+            let chat = (from.map(|(on, _)| on), m.session.clone());
+            let newest = !chats.contains_key(&chat);
+            let (_, sent, counted) = chats.entry(chat).or_insert_with(|| {
+                let key = from.map_or(&m.key, |(_, said)| &said.key);
+                (key.clone(), false, 0)
+            });
             let new = unseen.contains(&m.key);
             let whole = new && (newest || (self.whole && !first));
             let last_send = m.kind == MomentKind::Sent && !std::mem::replace(sent, true) && start;
-            if m.kind == MomentKind::Sent && (whole || last_send) {
+            if let Some((on, said)) = from {
+                let on = &mut board.elsewhere[on];
+                match &said.by {
+                    Some(by) if whole || last_send => on.sent.push(Sent {
+                        chat: said.chat.clone(),
+                        by: by.clone(),
+                        text: m.text,
+                        ago_ms,
+                        since: None,
+                    }),
+                    None if whole => on.rested.push(Rested {
+                        chat: said.chat.clone(),
+                        reason: m.text,
+                        ago_ms,
+                    }),
+                    _ if new => *counted += 1,
+                    _ => {}
+                }
+            } else if m.kind == MomentKind::Sent && (whole || last_send) {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
@@ -725,21 +859,65 @@ impl View<'_> {
                 *counted += 1;
             }
         }
-        board.earlier = chats
-            .iter()
-            .filter(|(_, (_, _, counted))| *counted > 0)
-            .map(|(session, (newest, _, count))| Earlier {
-                chat: labels.session(session),
+        for ((on, session), (newest, _, count)) in &chats {
+            if *count == 0 {
+                continue;
+            }
+            let earlier = |chat| Earlier {
+                chat,
                 until: newest.clone(),
                 count: *count,
-            })
-            .collect();
+            };
+            match on {
+                Some(on) => {
+                    // Only that machine may know who the chat is with.
+                    let mut said = there[*on].lately.said.iter();
+                    if let Some(said) = said.find(|s| s.chat.id == *session) {
+                        board.elsewhere[*on]
+                            .earlier
+                            .push(earlier(said.chat.clone()));
+                    }
+                }
+                None => board.earlier.push(earlier(labels.session(session))),
+            }
+        }
+        // One that is up and has nothing to tell takes no line.
+        board.elsewhere.retain(|e| {
+            e.silence.is_some()
+                || !e.working.is_empty()
+                || !e.sent.is_empty()
+                || !e.rested.is_empty()
+                || !e.earlier.is_empty()
+        });
         let sent_to = chats
             .into_iter()
-            .filter(|(_, (_, sent, _))| *sent)
-            .map(|(session, _)| session)
+            .filter(|((on, _), (_, sent, _))| on.is_none() && *sent)
+            .map(|((_, session), _)| session)
             .collect();
         (board, sent_to)
+    }
+}
+
+/// Another machine and its turns when it was last heard, before what it said.
+fn elsewhere(there: &There, now_ms: u64) -> Elsewhere {
+    let running = there.lately.running.iter();
+    Elsewhere {
+        on: there.name.clone(),
+        heard_ago_ms: now_ms.saturating_sub(there.heard_ms),
+        silence: match (there.stopped, there.alive) {
+            (true, _) => Some(Silence::Stopped),
+            (_, false) => Some(Silence::Quiet),
+            _ => None,
+        },
+        working: running
+            .map(|r| Working {
+                chat: r.chat.clone(),
+                who: r.who.clone(),
+                what: r.what.clone(),
+                running_ms: now_ms.saturating_sub(r.started_ms),
+            })
+            .collect(),
+        ..Elsewhere::default()
     }
 }
 
