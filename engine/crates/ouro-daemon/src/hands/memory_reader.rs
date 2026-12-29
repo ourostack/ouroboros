@@ -67,25 +67,24 @@ fn prompt(asked: &str, hits: &[MemoryHit], most: usize, now_ms: u64) -> (String,
     (text, fit)
 }
 
-/// The hits an answer names, best first and each once. An answer that is more than numbers names
-/// none: in "1. line 45" or "the 3 dangers are" some numbers aren't lines.
+/// The hits an answer names, best first and each once: those in its last list, since some models
+/// think aloud first or correct themselves. A list of one gives way to a longer one before it, as
+/// it may be an aside. Numbers outside a list count only when the answer is nothing else: in
+/// "1. line 45" or "the 3 dangers are" some aren't lines.
 fn named(answer: &str, count: usize) -> Vec<usize> {
-    let answer = answer.trim();
-    let answer = answer
-        .strip_prefix("```json")
-        .or_else(|| answer.strip_prefix("```"))
-        .and_then(|inside| inside.strip_suffix("```"))
-        .unwrap_or(answer);
-    let numbers = |c: char| c.is_ascii_digit() || c.is_whitespace() || "[],".contains(c);
-    if !answer.chars().all(numbers) {
-        return Vec::new();
-    }
+    let numbers = |text: &str| -> Option<Vec<usize>> {
+        let only = |c: char| c.is_ascii_digit() || c.is_whitespace() || ",\"'".contains(c);
+        let numbers = text.split(|c: char| !c.is_ascii_digit());
+        let numbers: Vec<usize> = numbers.filter_map(|n| n.parse().ok()).collect();
+        (text.chars().all(only) && !numbers.is_empty()).then_some(numbers)
+    };
+    let lists = answer.rsplit('[').filter_map(|rest| rest.split_once(']'));
+    let lists: Vec<_> = lists.filter_map(|(list, _)| numbers(list)).collect();
+    let longer = lists.iter().find(|list| list.len() > 1);
+    let named = longer.or(lists.first()).cloned();
     let mut picked = Vec::new();
-    for number in answer.split(|c: char| !c.is_ascii_digit()) {
-        if let Ok(at) = number.parse::<usize>()
-            && (1..=count).contains(&at)
-            && !picked.contains(&(at - 1))
-        {
+    for at in named.or_else(|| numbers(answer)).unwrap_or_default() {
+        if (1..=count).contains(&at) && !picked.contains(&(at - 1)) {
             picked.push(at - 1);
         }
     }
@@ -439,17 +438,26 @@ mod tests {
     }
 
     #[test]
-    fn only_an_answer_of_plain_numbers_names_lines() {
+    fn an_answer_names_the_lines_in_its_last_list() {
         for answer in [
             "[3, 1]",
             "3 1",
             "3,\n1",
             "```json\n[3, 1]\n```",
             "[3, 3, 90, 1]",
+            "[\"3\", \"1\"]",
+            "Line 5 is about [somebody] else, and 2 of 4 agree.\n\n[3, 1]\n\nI left out [5].",
+            "[5, 2]\n\nWait, let me finish cleanly.\n\n[3, 1]",
         ] {
             assert_eq!(named(answer, 5), [2, 0], "{answer}");
         }
-        for answer in ["1. 45\n2. 3", "The 3 dangers: 4", "[]", ""] {
+        for answer in [
+            "1. 45\n2. 3",
+            "The 3 dangers: 4",
+            "Line 4 [see 3] matters",
+            "[]",
+            "",
+        ] {
             assert!(named(answer, 50).is_empty(), "{answer}");
         }
     }
