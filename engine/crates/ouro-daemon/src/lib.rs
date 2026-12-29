@@ -30,7 +30,7 @@ pub mod synthetic;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
-use heart::hand_off::InTurn;
+use heart::hand_off::{self, InTurn};
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -6899,6 +6899,7 @@ impl Daemon {
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
+        let read_ms = self.clock.now_ms();
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
@@ -7117,18 +7118,19 @@ impl Daemon {
             .sent_by(asker)
             .written_by(&req.askers)
             .owing(owes);
-        // A job acts for the chat that handed it off, and that chat may have heard of it by now.
-        let job = heart::hand_off::job_in(&req.session)
-            .and_then(|id| Some((id, heart::hand_off::of(&shared.arc, id)?)));
-        let answering = match (&job, &req.beside_in) {
-            (Some((id, job)), _) => job.acting(id, answering),
-            (None, Some(chat)) => answering.beside(chat.clone()),
-            (None, None) => answering,
+        let answering = match &req.beside_in {
+            Some(chat) => answering.beside(chat.clone()),
+            None => answering,
         };
+        let (answering, knows_ms) = hand_off::acting(&shared.arc, &req.session, answering);
+        let knows_ms = knows_ms.min(read_ms);
         let chat = answering.chat().unwrap_or(&req.session);
-        self.mcp_tools.chat_has_heard(chat, |id, since_ms| {
-            heart::hand_off::has_heard(&shared.arc, chat, id, since_ms)
-        });
+        self.mcp_tools.chat_has_heard(
+            chat,
+            (&req.session, knows_ms),
+            |job, since_ms| hand_off::told(&shared.arc, job, since_ms),
+            |told_ms| hand_off::may_have_missed(&shared.arc, chat, told_ms),
+        );
         cfg.message = Some(Arc::new(answering));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
@@ -7150,6 +7152,7 @@ impl Daemon {
                             &hooks,
                             self.subagent_turn_config(req, &cfg, &evidence),
                             child_model,
+                            knows_ms,
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -7600,13 +7603,15 @@ impl Daemon {
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
         child_model: Option<Arc<dyn ModelExecutor>>,
+        // Until when it knows what its chat was told.
+        knows_ms: u64,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
         let message = cfg_preview.message.as_deref();
-        let base = heart::hand_off::asked_by(origin.clone(), message, &shared.arc, base);
+        let base = hand_off::asked_by(origin.clone(), message, knows_ms, &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let Some(model) = child_model else {
             return base;
@@ -7889,7 +7894,13 @@ impl Daemon {
         let answers = checkpoint.as_ref().and_then(|cp| cp.answers.clone());
         cfg.message = match (answers, &original_key) {
             (Some(answers), _) => Some(Arc::new(Answering::going_on(answers))),
-            (None, Some(key)) => Some(Arc::new(Answering::new(key))),
+            // Saved by an older build.
+            (None, Some(key)) => {
+                let message = Answering::new(key);
+                Some(Arc::new(
+                    hand_off::acting(&shared.arc, &req.session, message).0,
+                ))
+            }
             (None, None) => None,
         };
         // The yes can come from anywhere, so the session says which chat goes on.
@@ -7901,6 +7912,8 @@ impl Daemon {
             &hooks,
             self.subagent_turn_config(req, &cfg, &evidence),
             child_model.filter(|_| !in_chat),
+            // It may have waited long for the approval.
+            0,
         );
         if in_chat {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());

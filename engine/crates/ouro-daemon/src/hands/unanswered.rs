@@ -294,6 +294,10 @@ impl Unanswered {
             }),
             asker => asker != message.and_then(|m| m.asker()),
         };
+        // Whoever a scheduled task runs for, that stays the same.
+        if session.starts_with("scheduled:") && top(&self.sent_in) == top(session) {
+            self.withheld = false;
+        }
         let asked =
             |m: &Arc<Answering>| self.was_for(m) || self.asked_in.iter().any(|key| m.is_on(key));
         self.carried = message.is_some_and(asked);
@@ -763,9 +767,17 @@ impl Book {
         }
     }
 
-    /// Lets go of the answered calls that the conversation `chat` knows of by now: it `has_heard`
-    /// how a job that knew of the call since then ended.
-    pub fn chat_has_heard(&self, chat: &str, has_heard: impl Fn(&str, u64) -> bool) {
+    /// Lets go of the answered calls that the conversation `chat` was told of: `told` says when it
+    /// heard how a job that knew of the call since a time ended. While another job of the chat
+    /// `may_have_missed` that, the call stays for it, and `turn`, a session of the chat and until
+    /// when that knows what the chat was told, isn't shown it.
+    pub fn chat_has_heard(
+        &self,
+        chat: &str,
+        (session, knows_ms): (&str, u64),
+        told: impl Fn(&str, u64) -> Option<u64>,
+        may_have_missed: impl Fn(u64) -> bool,
+    ) {
         if !self.dir.is_dir() {
             return;
         }
@@ -773,9 +785,18 @@ impl Book {
         self.forget_heard();
         for mut call in self.every().filter(Unanswered::answered) {
             let its = call.heard_in() == Some(chat);
-            if !(its || call.saw.iter().any(|s| s == chat))
-                || !call.learned.iter().any(|l| has_heard(&l.job, l.at_ms))
-            {
+            if !its && !call.saw.iter().any(|s| s == chat) {
+                continue;
+            }
+            let told = call.learned.iter().filter_map(|l| told(&l.job, l.at_ms));
+            let Some(told_ms) = told.max() else {
+                continue;
+            };
+            if may_have_missed(told_ms) {
+                if knows_ms > told_ms {
+                    add(&mut call.known, top(session));
+                    let _ = write(&call);
+                }
                 continue;
             }
             call.saw.retain(|s| s != chat);
