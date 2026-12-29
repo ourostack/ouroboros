@@ -1457,7 +1457,7 @@ pub fn run_update(
 pub(crate) fn run_update_for_candidate(
     opts: &UpdateOptions,
     transport: &dyn ReleaseTransport,
-    candidate: Option<&str>,
+    candidate: Option<(&str, Option<&str>)>,
 ) -> Result<UpdateResult, String> {
     validate_repo(&opts.repo)?;
     if let Some(tag) = &opts.requested_version {
@@ -1504,7 +1504,7 @@ pub(crate) fn run_update_for_candidate(
         )?,
         None => latest_release(transport, &opts.repo)?,
     };
-    if candidate.is_some_and(|tag| tag != release.tag_name) {
+    if candidate.is_some_and(|(tag, _)| tag != release.tag_name) {
         return Err(
             "the waiting release changed; its priority will be checked on the next run".into(),
         );
@@ -1595,6 +1595,17 @@ pub(crate) fn run_update_for_candidate(
             "release archive `{}` did not contain `{main_bin}`",
             archive_asset.name
         ));
+    }
+    if let Some((_, Some(commit))) = candidate {
+        for (name, path) in &staged_binaries {
+            if !ouro_daemon::installation::Record::read_binary(path, name)
+                .is_some_and(|record| record.commit == commit)
+            {
+                return Err(format!(
+                    "{name} is not the build whose priority was checked; nothing was installed"
+                ));
+            }
+        }
     }
 
     // Another install may have finished during the download; an older answer never replaces it.
@@ -1944,13 +1955,65 @@ mod tests {
         assert_eq!(rep.latest_version, "v2-2.0.23");
         assert!(rep.update_available);
 
-        let moved = run_update_for_candidate(&check, &transport, Some("v2-2.0.20")).unwrap_err();
+        let moved =
+            run_update_for_candidate(&check, &transport, Some(("v2-2.0.20", None))).unwrap_err();
         assert!(moved.contains("waiting release changed"), "{moved}");
-        assert!(run_update_for_candidate(&check, &transport, Some("v2-2.0.23")).is_ok());
+        assert!(run_update_for_candidate(&check, &transport, Some(("v2-2.0.23", None))).is_ok());
 
         // A release that can't be read now isn't one that isn't there.
         let err = run_update(&check, &Offline(&transport, "tags/v2-2.0.23")).unwrap_err();
         assert_eq!(err, "connection reset");
+    }
+
+    #[test]
+    fn priority_is_bound_to_the_downloaded_build_even_when_a_tag_is_reused() {
+        let target = current_target().unwrap();
+        let tag = "v2-2.0.99";
+        let asset = target.archive_name(tag);
+        let archive_url = "https://example.invalid/priority/archive";
+        let sums_url = "https://example.invalid/priority/sums";
+        let archive = build_mock_archive(target, tag, &[("ouro-v2", &release_bytes(tag))]);
+        let transport = MockTransport {
+            json_map: published(&[json!({"tag_name": tag, "assets": [
+                {"name": asset, "browser_download_url": archive_url},
+                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
+            ]})]),
+            bytes_map: BTreeMap::from([
+                (archive_url.into(), archive.clone()),
+                (
+                    sums_url.into(),
+                    format!("{}  {asset}\n", sha256_hex(&archive)).into_bytes(),
+                ),
+            ]),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(target.main_binary_name());
+        let before = release_bytes("v2-2.0.1");
+        std::fs::write(&main, &before).unwrap();
+        let opts = UpdateOptions {
+            current_version: "v2-2.0.1".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            install_dir: Some(dir.path().into()),
+            target,
+        };
+        // The same tag now serves a valid-checksum build from another commit.
+        let evaluated = "2".repeat(40);
+        let error =
+            run_update_for_candidate(&opts, &transport, Some((tag, Some(&evaluated)))).unwrap_err();
+        assert!(
+            error.contains("not the build whose priority was checked"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&main).unwrap(), before);
+        assert!(!previous::folder(dir.path()).exists());
+
+        let unchanged = "1".repeat(40);
+        let installed =
+            run_update_for_candidate(&opts, &transport, Some((tag, Some(&unchanged)))).unwrap();
+        assert!(matches!(installed, UpdateResult::Installed(_)));
+        assert_eq!(std::fs::read(&main).unwrap(), release_bytes(tag));
     }
 
     #[test]
