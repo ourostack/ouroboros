@@ -620,30 +620,55 @@ fn delivered_by(
     }
 }
 
-/// What the `send_message` calls in `turn` said in `room`. A file is only mentioned: its name may
-/// be private.
+/// What the `send_message` calls in `turn` said in `room`.
 fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
-    send_results(turn)
-        .filter(|(_, _, error)| !error)
-        .filter_map(|(input, content, _)| {
-            let receipt = serde_json::from_str(content).ok()?;
-            let sent = Delivered::from_receipt(input, &receipt)?;
-            sent.is_to(&room.sense, &room.conversation_id)
-                .then(|| said_in(input, &receipt))
-        })
+    send_calls(turn)
+        .filter(|call| call.arrived_in(room))
+        .map(|call| said_with(call.input, call.result))
         .collect()
+}
+
+/// What a send with this result said ([`said_in`]).
+fn said_with(input: &Value, result: &str) -> String {
+    said_in(input, &serde_json::from_str(result).unwrap_or_default())
+}
+
+/// A saved `send_message` call that has its result.
+struct SendCall<'a> {
+    /// The id of the message that made it.
+    step: Option<&'a str>,
+    id: &'a str,
+    /// Includes its inline target.
+    input: &'a Value,
+    result: &'a str,
+    error: bool,
+}
+
+impl SendCall<'_> {
+    fn delivered(&self) -> Option<Delivered> {
+        let receipt = serde_json::from_str(self.result).ok()?;
+        Delivered::from_receipt(self.input, &receipt).filter(|_| !self.error)
+    }
+
+    fn arrived_in(&self, room: &ReplyTo) -> bool {
+        (self.delivered()).is_some_and(|sent| sent.is_to(&room.sense, &room.conversation_id))
+    }
 }
 
 /// A saved send's input (including its inline target), result and error flag.
 fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> {
-    let mut calls: HashMap<&str, &Value> = HashMap::new();
+    send_calls(turn).map(|call| (call.input, call.result, call.error))
+}
+
+fn send_calls(turn: &[Message]) -> impl Iterator<Item = SendCall<'_>> {
+    let mut calls: HashMap<&str, (Option<&str>, &Value)> = HashMap::new();
     turn.iter()
-        .flat_map(|m| &m.content)
-        .filter_map(move |block| match block {
+        .flat_map(|m| m.content.iter().map(move |block| (m.id.as_deref(), block)))
+        .filter_map(move |(step, block)| match block {
             ContentBlock::ToolUse { id, name, input } => {
                 // Providers can reuse an id on a later step, even for a different tool.
                 if name == "send_message" {
-                    calls.insert(id.as_str(), input);
+                    calls.insert(id.as_str(), (step, input));
                 } else {
                     calls.remove(id.as_str());
                 }
@@ -654,11 +679,16 @@ fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> 
                 content,
                 is_error,
                 ..
-            } => Some((
-                calls.remove(tool_use_id.as_str())?,
-                content.as_str(),
-                *is_error,
-            )),
+            } => {
+                let (step, input) = calls.remove(tool_use_id.as_str())?;
+                Some(SendCall {
+                    step,
+                    id: tool_use_id,
+                    input,
+                    result: content,
+                    error: *is_error,
+                })
+            }
             _ => None,
         })
 }
@@ -2043,6 +2073,8 @@ struct TrimmingExecutor<'a> {
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    /// Where the turn opens, and the lines only its requests add to its evidence.
+    request_lines: Option<(usize, String)>,
     state: Mutex<TrimState>,
 }
 
@@ -2159,8 +2191,16 @@ impl<'a> TrimmingExecutor<'a> {
             clock,
             guard,
             viewer,
+            request_lines: None,
             state: Mutex::new(TrimState::default()),
         }
+    }
+
+    /// Adds `lines` to the evidence of the message at `at` in the loop's history, in what this
+    /// turn sends and never in what is saved: they may not be for the chat's next turn. Everyone
+    /// who reads the chat may see them, so they stay when the rest is cut for its viewer.
+    fn only_in_requests(&mut self, at: usize, lines: &[String]) {
+        self.request_lines = (!lines.is_empty()).then(|| (at, lines.join("\n")));
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, TrimState> {
@@ -2292,7 +2332,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room, sends) = &self.viewer;
-        let mut heard = recent_exchange::left_in(
+        let mut history = recent_exchange::left_in(
             *trust,
             *room,
             &guarded,
@@ -2300,19 +2340,22 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             sends,
             &self.guard.attempts,
         );
-        // A hidden name leaves nothing out, so such a request still measures the history.
-        state.partial = matches!(heard, Cow::Owned(_));
-        if trust.is_guest() {
-            outbound_record::hide_sessions(&mut heard, *room);
+        // Added evidence and a hidden name leave nothing out, so such a request still measures the
+        // history.
+        state.partial = matches!(history, Cow::Owned(_));
+        if let Some((at, lines)) = &self.request_lines
+            && let Some(block) = (history.get(*at).and_then(turn_context_of))
+                .and_then(|block| ouro_mind::prompt::extend_turn_context(block, lines))
+        {
+            history.to_mut()[*at].content[0] = ContentBlock::text(block);
         }
-        let heard = match heard {
-            Cow::Owned(heard) => Some(heard),
-            Cow::Borrowed(_) => None,
-        };
-        let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
+        if trust.is_guest() {
+            outbound_record::hide_sessions(&mut history, *room);
+        }
+        let rewritten = matches!(history, Cow::Owned(_));
+        let differs = rewritten || matches!(guarded, Cow::Owned(_));
         // A refused item is looked up in the stored history, which holds it whole.
-        let stored = heard.is_some().then_some(&*guarded);
-        let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
+        let stored = rewritten.then_some(&*guarded);
         let session = (state.dropped > 0 || differs).then(|| {
             without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
         });
@@ -6783,6 +6826,13 @@ impl Daemon {
         .map(|report| Some(report).filter(|r| r.status != "in_progress"))
     }
 
+    /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
+    /// be missing.
+    fn quotes(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
+        let words = self.copies()?.conversation(req, history)?;
+        Some(self.redactor.redact(&words))
+    }
+
     fn build_user_message(&self, req: &TurnRequest) -> Message {
         if req.media.is_empty() {
             return Message::user_text(&req.message);
@@ -7138,7 +7188,11 @@ impl Daemon {
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
-        let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let mut new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let quotes = self.quotes(req, &history);
+        if let Some(quotes) = &quotes {
+            new_message += estimate_tokens(&[Message::user_text(quotes)]);
+        }
         let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
             Some(prompt) => (
                 usize::try_from(prompt)
@@ -7179,7 +7233,7 @@ impl Daemon {
         let mine = own - trim.messages_dropped;
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             budget,
             &req.session,
@@ -7199,6 +7253,12 @@ impl Daemon {
                 answers.as_ref(),
                 outbound_record::TakenSends::of(&history),
             ),
+        );
+        let private_work = req.trust == Trust::Own && req.group.is_none();
+        let machine = view.local_machine(private_work, &self.redactor);
+        looped.only_in_requests(
+            turn_start,
+            &Vec::from_iter(machine.into_iter().chain(quotes)),
         );
         let deps = self.deps(
             &looped,
@@ -7805,7 +7865,7 @@ impl Daemon {
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
             &req.session,
@@ -7828,6 +7888,19 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        // What only the requests carried isn't saved, so the rest of the turn is given it again.
+        let asked = TurnRequest {
+            inbound_key: original_key.clone(),
+            // An answer to a card names only the session.
+            transport: req
+                .transport
+                .clone()
+                .or_else(|| Some(req.session.split_once(':')?.0.into())),
+            ..req.clone()
+        };
+        let machine = view.local_machine(false, &self.redactor);
+        let quotes = self.quotes(&asked, &history);
+        looped.only_in_requests(opened, &Vec::from_iter(machine.into_iter().chain(quotes)));
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);

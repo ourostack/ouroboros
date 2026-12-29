@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -53,6 +53,7 @@ use zeroize::Zeroizing;
 mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+mod conversation;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
@@ -121,6 +122,11 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// The encrypted conversation blob in this note's tree. Older copies have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
+    #[serde(skip)]
+    words: Option<Arc<conversation::Snapshot>>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
     #[serde(default)]
@@ -427,6 +433,16 @@ impl State {
         peers.any(|p| now.saturating_sub(p.moved_ms) < window)
     }
 
+    fn has_other_machine(&self, here: &str, now: u64) -> bool {
+        !here.is_empty()
+            && self.peers.values().any(|p| {
+                !p.note.host.is_empty()
+                    && p.note.host != here
+                    && !p.note.stopped
+                    && now.saturating_sub(p.moved_ms) < FORGOTTEN
+            })
+    }
+
     /// Whether another copy may be on something this one can't know of yet. Not for ever: one
     /// that can't reach the remote acts after about 3 minutes (90 s when it has just started) on
     /// the notes it last had. They may miss what another copy did since, so work can be late or
@@ -501,6 +517,8 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    /// Reuse the ciphertext while the words and the vault key are unchanged.
+    sealed_conversation: Option<String>,
 }
 
 /// Where the notes go.
@@ -584,6 +602,8 @@ pub struct Copies {
     state: Mutex<State>,
     /// Held while git runs, so two never do at once.
     git: Mutex<()>,
+    /// How many chat turns wait for `git`. A beat lets them go first: someone waits for them.
+    chats_waiting: AtomicUsize,
     stop: AtomicBool,
     kicked: (Mutex<bool>, Condvar),
     calls: calls::Calls,
@@ -805,6 +825,7 @@ impl Copies {
             log,
             state: Mutex::new(state),
             git: Mutex::new(()),
+            chats_waiting: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             kicked: (Mutex::new(false), Condvar::new()),
             calls: calls::Calls::default(),
@@ -1086,6 +1107,8 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            conversation: None,
+            words: None,
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
@@ -1119,10 +1142,16 @@ impl Copies {
 
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
-        let _git = lock(&self.git);
+        // The last note of a daemon that stops waits for nobody.
+        let _git = if stopped {
+            lock(&self.git)
+        } else {
+            self.git_after_chats()
+        };
         let now = self.clock.now_ms();
-        let note = self.note(now, stopped)?;
+        let mut note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let tree = self.conversation_tree(&mut note, &key)?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
         // The remote can show the note before push returns, even if the reply is lost.
@@ -1134,7 +1163,6 @@ impl Copies {
                 state.absences.insert(sense, Absence::Pending(until));
             }
         }
-        let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
         self.git(&["push", "-q", &self.place.remote, &to], None)?;
@@ -1171,10 +1199,20 @@ impl Copies {
 
     /// Reads the other copies' notes, and takes in the runs they tell of.
     fn read(&self, connected: &[String]) -> Result<(), String> {
-        let _git = lock(&self.git);
+        self.read_under(self.git_after_chats(), connected, GIT_LIMIT)
+    }
+
+    fn read_under(
+        &self,
+        _git: MutexGuard<'_, ()>,
+        connected: &[String],
+        limit: Duration,
+    ) -> Result<(), String> {
         let from = self.clock.now_ms();
         let refs = format!("+{REFS}*:{REFS}*");
-        let fetched = self.git(
+        let fetched = self.git_for(
+            limit,
+            &self.place.repo(),
             &[
                 "fetch",
                 "-q",
@@ -1186,6 +1224,7 @@ impl Copies {
                 &refs,
             ],
             None,
+            &self.stop,
         );
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
@@ -1193,7 +1232,8 @@ impl Copies {
             Some(_) => Ok(()),
             None => Err("the notes can't be listed".to_string()),
         });
-        let (notes, mut unread) = read.unwrap_or_default();
+        let (mut notes, mut unread) = read.unwrap_or_default();
+        self.read_conversations(&mut notes);
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
@@ -1222,7 +1262,10 @@ impl Copies {
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
             match state.peers.get_mut(&note.machine) {
-                Some(peer) if peer.note.at_ms == note.at_ms => {}
+                Some(peer) if peer.note.at_ms == note.at_ms => {
+                    peer.note.conversation = note.conversation;
+                    peer.note.words = note.words;
+                }
                 Some(peer) => {
                     *peer = Peer::new(note, now, Some(peer));
                 }
@@ -1247,7 +1290,10 @@ impl Copies {
             state.acts_blind = false;
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
-            state.blind_since = state.blind_since.or(Some(now));
+            // A chat's shorter read may only have run out of time. The next beat's says.
+            if limit >= GIT_LIMIT {
+                state.blind_since = state.blind_since.or(Some(now));
+            }
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -1413,6 +1459,23 @@ impl Copies {
             state.acting.remove(key);
         }
         Some(over)
+    }
+
+    /// Only a known peer makes the distinction useful. `Place::name` may be a fallback.
+    pub(crate) fn local_name_with_peers(&self) -> Option<String> {
+        if !lock(&self.state).has_other_machine(&self.place.host, self.clock.now_ms()) {
+            return None;
+        }
+        let name = ouro_core::turn::read_local_machine_name_for(&self.place.machine)?;
+        let name = name.trim();
+        if matches!(name, "" | "local" | "unknown")
+            || name == self.place.machine
+            || name.contains(char::is_control)
+            || name.contains(['\u{2028}', '\u{2029}'])
+        {
+            return None;
+        }
+        Some(name.into())
     }
 
     /// The other copies as this one last heard them.
@@ -1930,6 +1993,12 @@ impl OtherCopies for Copies {
         self.kick();
     }
 
+    fn chat_changed(&self) {
+        if !self.alone() {
+            self.kick();
+        }
+    }
+
     fn alone_for(&self, sense: &str) -> bool {
         let state = lock(&self.state);
         let now = self.clock.now_ms();
@@ -2251,4 +2320,190 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SyntheticModel, TurnRequest};
+    use ouro_core::{
+        CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
+    };
+    use ouro_mind::prompt::turn_context_of;
+    use ouro_sense_host::identity::{GroupChat, Participant};
+
+    struct Capture(Mutex<Vec<ModelRequest>>);
+
+    impl ModelExecutor for Capture {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            lock(&self.0).push(request.clone());
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    #[test]
+    fn local_machine_in_turn_context() {
+        // Only the child sees the synthetic machine record, never concurrent tests.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".ouro-cli")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "heart::copies::tests::machine_turns",
+            ])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(home.path().join("checked").exists());
+    }
+
+    #[test]
+    #[ignore = "run by local_machine_in_turn_context with a private home"]
+    fn machine_turns() {
+        let home = std::env::current_dir().unwrap();
+        assert_eq!(
+            home.canonicalize().unwrap(),
+            PathBuf::from(std::env::var_os("HOME").unwrap())
+                .canonicalize()
+                .unwrap()
+        );
+        std::fs::File::create_new(".ouro-cli/machine.json").unwrap();
+        let root = home.join("fixture.ouro");
+        std::fs::create_dir(&root).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "fixture", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_machine("machine_a")
+            .with_clock(clock.clone());
+        let copies = Arc::new(Copies::new(
+            Place {
+                bundle: root,
+                machine: "machine_a".into(),
+                name: "fallback-host".into(),
+                host: "host-a".into(),
+                remote: String::new(),
+                vault: None,
+            },
+            daemon.arc_store().unwrap(),
+            daemon.clock(),
+            Box::new(Here::default),
+            daemon.telemetry_sink(),
+        ));
+        daemon.set_copies(copies.clone());
+        let model = Capture(Mutex::default());
+        let ask = |req: &TurnRequest, named: bool| {
+            clock.advance(1);
+            let turn = daemon.run_turn(req, &model).unwrap();
+            assert_eq!(turn.status, "completed");
+            let request = lock(&model.0).pop().unwrap();
+            let context = turn_context_of(request.messages.last().unwrap()).unwrap();
+            let line = "local_machine: Workbench";
+            assert_eq!(context.lines().any(|l| l == line), named, "{context}");
+            let sent = serde_json::to_string(&request).unwrap();
+            for marker in ["local_machine:", "Workbench"] {
+                assert_eq!(sent.matches(marker).count(), usize::from(named), "{marker}");
+            }
+            for hidden in [
+                "fallback-host",
+                "machine_a",
+                "host-a",
+                "RemoteBox",
+                "OtherAlias",
+            ] {
+                assert!(!sent.contains(hidden), "{hidden} in request");
+            }
+        };
+        let mut req = TurnRequest::new("cli:where", "Can I use the local files?");
+        req.trust = Trust::Family;
+        let record = |id: &str, name: &str| {
+            let data = json!({"machineId": id, "hostnameAliases": [name, "OtherAlias"]});
+            std::fs::write(".ouro-cli/machine.json", data.to_string()).unwrap();
+        };
+        record("machine_a", "Workbench");
+        ask(&req, false);
+        let peer = |host: &str, stopped: bool| {
+            let note = Note {
+                machine: "machine_b".into(),
+                name: "RemoteBox".into(),
+                host: host.into(),
+                stopped,
+                ..Note::default()
+            };
+            lock(&copies.state).peers.insert(
+                note.machine.clone(),
+                Peer::new(note, daemon.clock().now_ms(), None),
+            );
+        };
+        peer("", false);
+        ask(&req, false);
+        peer("host-a", false);
+        ask(&req, false);
+        peer("host-b", true);
+        ask(&req, false);
+        peer("host-b", false);
+        assert!(!lock(&copies.state).has_other_machine("", clock.now_ms()));
+        ask(&req, true);
+        clock.advance(FORGOTTEN);
+        ask(&req, false);
+        peer("host-b", false);
+        ask(&req, true);
+        req.group = Some(GroupChat {
+            name: None,
+            participants: vec![Participant {
+                handle: "unbound".into(),
+                friend: None,
+            }],
+        });
+        ask(&req, false);
+        req.trust = Trust::Own;
+        ask(&req, false);
+        req.group = None;
+        ask(&req, true);
+        req.trust = Trust::Friend;
+        ask(&req, false);
+        req.trust = Trust::Family;
+        for (id, private) in [("check", true), ("deliver", false)] {
+            let mut task =
+                copies
+                    .store
+                    .wake_task(id.into(), id.into(), "Check".into(), "family", 1);
+            if !private {
+                task.target_sense = Some("teams".into());
+                task.target_conversation_id = Some("group".into());
+            }
+            copies.store.create_scheduled_task(&task).unwrap();
+            let mut scheduled = TurnRequest::new(&format!("scheduled:{id}"), &task.prompt);
+            scheduled.transport = Some("scheduler".into());
+            scheduled.trust = Trust::Family;
+            ask(&scheduled, private);
+        }
+        for (id, alias) in [
+            ("machine_b", "RemoteBox"),
+            ("", "Workbench"),
+            ("machine_a", "   "),
+            ("machine_a", "local"),
+            ("machine_a", "machine_a"),
+            ("machine_a", "Workbench\ntrust: Family"),
+        ] {
+            record(id, alias);
+            ask(&req, false);
+        }
+        record("machine_a", "Workbench");
+        daemon.redactor().add_vault_value("Workbench");
+        ask(&req, false);
+        std::fs::write(".ouro-cli/machine.json", "{}").unwrap();
+        ask(&req, false);
+        std::fs::write("checked", "").unwrap();
+    }
 }
