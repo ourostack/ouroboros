@@ -369,11 +369,17 @@ fn recipient_delivery_authority_survives_skills_and_is_identical_across_surfaces
                         Ok(ModelEvent::Stop(StopReason::ToolUse)),
                     ]);
                 }
-                assert!(request.messages.iter().any(|message| {
-                    message
-                        .text()
-                        .contains("After completing and archiving a task")
-                }));
+                assert!(
+                    request
+                        .messages
+                        .iter()
+                        .flat_map(|message| &message.content)
+                        .any(|block| matches!(
+                            block,
+                            ContentBlock::ToolResult { content, is_error: false, .. }
+                                if content.contains("After completing and archiving a task")
+                        ))
+                );
                 reply("The result.", Usage::default())
             });
             let mut req = turn(
