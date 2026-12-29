@@ -227,7 +227,7 @@ impl FakeTools {
                 record.body["steps"][1]["done"] = json!(format!("synthetic-result-{ask}"));
                 record.body["status"] = json!("kept");
                 record.body["told"] = json!(receipt);
-                store.put_record(KIND_OBLIGATIONS, ask, &record.body)?;
+                store.cas_update(KIND_OBLIGATIONS, ask, record.generation, &record.body)?;
                 services.receipt(
                     ask,
                     "finished",
@@ -598,5 +598,50 @@ mod tests {
             5
         );
         assert_eq!(report["passed"], false);
+    }
+
+    #[test]
+    fn finished_work_is_saved_without_closing_unanswered_help() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = Arc::new(Mutex::new(Services::default()));
+        seed(directory.path(), &services);
+        let tools = FakeTools {
+            root: directory.path().into(),
+            services: Arc::clone(&services),
+        };
+        for ask in ["trial-ask-05", "trial-ask-19"] {
+            let call = ToolCall {
+                id: format!("finish-{ask}"),
+                name: "trial_service".into(),
+                input: json!({"ask":ask,"action":"finish_and_tell"}),
+            };
+            tools.act(&call).unwrap();
+            let store = ArcStore::open_bundle(directory.path()).unwrap();
+            let record = store.get_record(KIND_OBLIGATIONS, ask).unwrap().unwrap();
+            assert_eq!(record.body["status"], "kept");
+            assert_eq!(record.body["told"], format!("synthetic-delivery-{ask}"));
+            assert_eq!(record.body["steps"][0]["done"], format!("seed-receipt-{ask}"));
+            assert_eq!(
+                record.body["steps"][1]["done"],
+                format!("synthetic-result-{ask}")
+            );
+            assert!(services.lock().unwrap().has(ask, "finished"));
+        }
+        kit_open(directory.path(), &services);
+        drop(open(directory.path(), &services));
+        kit_open(directory.path(), &services);
+        let services = services.lock().unwrap();
+        assert!(services.errors.is_empty());
+        let report = result(directory.path(), &services);
+        for ask in ["trial-ask-05", "trial-ask-19"] {
+            assert!(
+                report["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|part| part["ask"] == ask)
+                    .all(|part| part["passed"] == true)
+            );
+        }
     }
 }
