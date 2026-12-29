@@ -2063,6 +2063,8 @@ struct TrimState {
     left: Vec<Message>,
     /// Where the turn's question is in the loop's history, once a cut has gone past it.
     opened: Option<usize>,
+    /// About how long the turn's own steps are that a request leaves out.
+    own_tokens: usize,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2136,23 +2138,30 @@ impl TrimNotice {
         if can_peek {
             line.push_str(" Check this chat's timeline with peek_session if needed.");
         }
-        // Only the request's volatile tail changes, never a cached opening or saved history.
-        if let Some(tail) = messages.last_mut()
-            && turn_context_of(tail).is_some()
-            && let ContentBlock::Text { text, .. } = &mut tail.content[0]
-        {
-            text.insert_str(text.len() - TURN_CONTEXT_CLOSE.len(), &format!("{line}\n"));
-        } else if let Some(block) = render_turn_context(&line) {
-            // A later step (including approval resume) can start with tool results or guidance.
-            match messages.last_mut() {
-                Some(tail) if tail.role == Role::User => {
-                    tail.content.push(ContentBlock::text(block))
-                }
-                _ => messages.push(Message::user_text(block)),
-            }
+        tell(messages, &line);
+    }
+}
+
+/// Adds `line` to the evidence a request ends with. Only its volatile tail changes, never a
+/// cached opening or saved history.
+fn tell(messages: &mut Vec<Message>, line: &str) {
+    if let Some(tail) = messages.last_mut()
+        && turn_context_of(tail).is_some()
+        && let ContentBlock::Text { text, .. } = &mut tail.content[0]
+    {
+        text.insert_str(text.len() - TURN_CONTEXT_CLOSE.len(), &format!("{line}\n"));
+    } else if let Some(block) = render_turn_context(line) {
+        // A later step (including approval resume) can start with tool results or guidance.
+        match messages.last_mut() {
+            Some(tail) if tail.role == Role::User => tail.content.push(ContentBlock::text(block)),
+            _ => messages.push(Message::user_text(block)),
         }
     }
 }
+
+/// Told while a request leaves out steps the turn took itself, since a retry is told they are
+/// above.
+const OWN_STEPS_LEFT_OUT: &str = "This turn's oldest steps are too long to show here. They did run: before you repeat a call that sends or changes something, check whether it was done.";
 
 impl<'a> TrimmingExecutor<'a> {
     fn new(
@@ -2210,18 +2219,14 @@ impl<'a> TrimmingExecutor<'a> {
             .position(|m| resume::turn_key(m) == Some(turn))
     }
 
-    /// How much of `history` a request may leave out: all that came before what the turn adds,
-    /// but for the call that answers.
+    /// How much of `history` a request may leave out: what came before the last step the turn
+    /// goes on from, whose results it may not have answered yet.
     fn cut_limit(&self, history: &[Message]) -> usize {
         let start = self.guard.start.min(history.len());
-        let answers = history.get(start).is_some_and(|m| {
-            let mut blocks = m.content.iter();
-            blocks.any(|b| matches!(b, ContentBlock::ToolResult { .. }))
-        });
-        let call = history[..start]
+        let step = history[..start]
             .iter()
             .rposition(|m| m.role == Role::Assistant);
-        call.filter(|_| answers).unwrap_or(start)
+        step.unwrap_or(start)
     }
 
     /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
@@ -2246,7 +2251,15 @@ impl<'a> TrimmingExecutor<'a> {
     fn measured_prompt_tokens(&self) -> Option<u64> {
         let state = self.state();
         let measured = state.last_prompt_tokens.load(Ordering::SeqCst);
-        (measured > 0 && !state.partial).then_some(measured)
+        let whole = if state.own_tokens > 0 {
+            // With those steps, which stay saved, it was too long.
+            let own = u64::try_from(state.own_tokens).unwrap_or(u64::MAX);
+            let window = u64::try_from(self.budget.context_window).unwrap_or(u64::MAX);
+            measured.saturating_add(own).max(window)
+        } else {
+            measured
+        };
+        (measured > 0 && !state.partial).then_some(whole)
     }
 
     /// The message the turn's last request was refused for, if the provider pointed at one,
@@ -2288,7 +2301,7 @@ impl<'a> TrimmingExecutor<'a> {
     /// Adds what happened between the turn's steps to its report.
     fn annotate(&self, report: &mut TurnReport) {
         let state = self.state();
-        report.trimmed_messages += state.dropped;
+        report.trimmed_messages += state.dropped.min(self.keep_from);
         report.overflow_retries = state.overflow_retries;
     }
 
@@ -2310,6 +2323,9 @@ impl<'a> TrimmingExecutor<'a> {
                     let can_peek = self.viewer.0 == Trust::Family
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
                     notice.attach(&mut messages, can_peek);
+                }
+                if state.dropped > self.keep_from {
+                    tell(&mut messages, OWN_STEPS_LEFT_OUT);
                 }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
                 let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
@@ -2355,7 +2371,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             &self.guard.attempts,
         );
         // A hidden name leaves nothing out, so such a request still measures the history.
-        state.partial = matches!(heard, Cow::Owned(_)) || state.dropped > self.keep_from;
+        state.partial = matches!(heard, Cow::Owned(_));
         if trust.is_guest() {
             outbound_record::hide_sessions(&mut heard, *room);
         }
@@ -2371,7 +2387,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             let rest = history.get(state.dropped..).unwrap_or_default();
             without_cache_marks([&state.left[..], rest].concat())
         });
-        let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
+        let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
@@ -2379,72 +2395,88 @@ impl ModelExecutor for TrimmingExecutor<'_> {
                 return self.note_refusal(&mut state, sent, stored, first, other);
             }
         };
-        let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        // The turn's own steps go only when nothing older is left to leave out.
         let own_limit = self.cut_limit(&guarded);
-        let limit = if state.dropped < self.keep_from {
-            self.keep_from
-        } else {
-            own_limit
-        };
-        let limit = limit.saturating_sub(state.dropped);
-        // The cut is made in the saved history too, so it is chosen where every call is in sight.
-        let trim = trim_report(
-            guarded.get(state.dropped..).unwrap_or_default(),
-            &self.budget,
-            self.budget.context_window.saturating_mul(2),
-            limit,
-        );
-        working.drain(..state.left.len());
-        // The question is only moved, so a cut of nothing else would send the same request again.
-        let question = self.opening(&working[..trim.messages_dropped]);
-        if trim.messages_dropped <= usize::from(question.is_some()) {
-            return Err(overflow);
+        let mut again = false;
+        loop {
+            // The turn's own steps go only once the model has refused a request without what came
+            // before them, and then all of that goes first.
+            let older = self.keep_from.saturating_sub(state.dropped);
+            let into_own = own_limit > self.keep_from && (again || older == 0);
+            if again && !into_own {
+                return Err(overflow);
+            }
+            let limit = if into_own {
+                own_limit.saturating_sub(state.dropped)
+            } else {
+                older
+            };
+            // The cut is made in the saved history too, so it is chosen where every call is in
+            // sight.
+            let trim = trim_report(
+                guarded.get(state.dropped..).unwrap_or_default(),
+                &self.budget,
+                self.budget.context_window.saturating_mul(2),
+                limit,
+            );
+            let cut = if into_own {
+                trim.messages_dropped.max(older)
+            } else {
+                trim.messages_dropped
+            };
+            // The question is only moved, so a cut of nothing else would send the same request.
+            let question = guarded
+                .get(state.dropped..state.dropped + cut)
+                .and_then(|dropped| self.opening(dropped));
+            if cut <= usize::from(question.is_some()) {
+                return Err(overflow);
+            }
+            if older > 0 {
+                let from = state.dropped;
+                state.note_cut(&history[from..from + cut.min(older)]);
+            }
+            let before = state.dropped;
+            state.dropped += cut;
+            let (dropped, kept) = guarded.split_at(state.dropped);
+            state.own_tokens = estimate_tokens(dropped.get(self.keep_from..).unwrap_or_default());
+            state.opened = self.opening(dropped);
+            let unsettled = &self.unsettled_sends;
+            let mut left = outbound_record::left_by_cut(dropped, kept, state.opened, unsettled);
+            // The question goes on as the viewer may hear it.
+            if let Some((place, at)) = self.opening(&left).zip(state.opened) {
+                left[place] = history[at].clone();
+            }
+            let mut left = Cow::Owned(left);
+            if trust.is_guest() {
+                outbound_record::hide_sessions(&mut left, *room);
+            }
+            state.left = without_cache_marks(left.into_owned());
+            let working =
+                without_cache_marks([&state.left[..], &history[state.dropped..]].concat());
+            state.overflow_retries += 1;
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "context_overflow_retry",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", self.session_id)
+                .attr("error", overflow.to_string())
+                .attr("messages_before", guarded.len() - before)
+                .attr("messages_dropped", cut),
+            );
+            let sent = self.send(request, Some(&working), cancel, &mut state);
+            match sent {
+                Err(error) if is_context_overflow(&error) => {
+                    overflow = error;
+                    again = true;
+                }
+                sent => {
+                    let first = state.dropped;
+                    return self.note_refusal(&mut state, &working, stored, first, sent);
+                }
+            }
         }
-        let (before, after) = working.split_at(question.unwrap_or(trim.messages_dropped));
-        state.note_cut(before);
-        if question.is_some() {
-            state.note_cut(&after[1..trim.messages_dropped - before.len()]);
-        }
-        state.dropped += trim.messages_dropped;
-        state.partial |= state.dropped > self.keep_from;
-        let (dropped, kept) = guarded.split_at(state.dropped);
-        state.opened = self.opening(dropped);
-        let mut left =
-            outbound_record::left_by_cut(dropped, kept, state.opened, &self.unsettled_sends);
-        // The question goes on as the viewer may hear it.
-        if let Some((place, at)) = self.opening(&left).zip(state.opened) {
-            left[place] = history[at].clone();
-        }
-        let mut left = Cow::Owned(left);
-        if trust.is_guest() {
-            outbound_record::hide_sessions(&mut left, *room);
-        }
-        state.left = without_cache_marks(left.into_owned());
-        working.splice(..trim.messages_dropped, state.left.iter().cloned());
-        state.overflow_retries += 1;
-        self.sink.emit(
-            TelemetryEvent::new(
-                "daemon",
-                "context_overflow_retry",
-                Level::Warn,
-                self.clock.now_ms(),
-            )
-            .attr("session_id", self.session_id)
-            .attr("error", overflow.to_string())
-            .attr("messages_before", trim.messages_before)
-            .attr("messages_dropped", trim.messages_dropped),
-        );
-        let sent = self.send(request, Some(&working), cancel, &mut state);
-        if sent.as_ref().is_err_and(is_context_overflow)
-            && state.dropped == self.keep_from
-            && own_limit > state.dropped
-        {
-            drop(state);
-            return self.complete(request, cancel);
-        }
-        let first = state.dropped;
-        self.note_refusal(&mut state, &working, stored, first, sent)
     }
 }
 
