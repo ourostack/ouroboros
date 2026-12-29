@@ -367,7 +367,7 @@ mod tests {
             "This chat has no stored history."
         );
         let mut saved = stored();
-        t.apply(&mut saved);
+        t.apply(&mut saved, 0);
         assert_eq!(saved, stored());
     }
 
@@ -388,13 +388,13 @@ mod tests {
 
         // A trim since moved it: it is found as the same message.
         let mut saved = stored()[1..].to_vec();
-        t.apply(&mut saved);
+        t.apply(&mut saved, 1);
         assert_eq!(saved[1].removed.as_deref(), Some("refused"));
         assert_eq!(saved[1].text(), "the refused one");
 
         let said = t.run(&json!({"restore": 2})).unwrap();
         assert!(said.contains("2 user: the refused one"), "{said}");
-        t.apply(&mut saved);
+        t.apply(&mut saved, 1);
         assert_eq!(saved[1].removed, None);
         assert!(t.run(&json!({})).unwrap().contains("Around item 3:"));
     }

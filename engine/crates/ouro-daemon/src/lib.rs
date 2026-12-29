@@ -7076,15 +7076,17 @@ impl Daemon {
             self.steering.note_ran(&req.session, tools);
         };
         note_ran(&history);
-        // How many of the items stored before the turn the saved history no longer holds.
-        let gone = Cell::new(0);
+        // Which items the saved history holds, counted from the start of what was stored before
+        // the turn: from the first number up to the second.
+        let before = kept.len() + trim.messages_dropped;
+        let on_disk = Cell::new((0, before + turn_start));
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             let dropped = trim.messages_dropped + looped.dropped();
             let mut saved = stored(looped.saved(history), dropped);
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
-                gone.set(dropped);
+                on_disk.set((dropped, before + history.len()));
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7160,9 +7162,9 @@ impl Daemon {
         if outcome.is_err() && waits.left() {
             return Ok(report(key, "in_progress", ""));
         }
-        let before = kept.len() + trim.messages_dropped;
+        let (gone, end) = on_disk.get();
         let outcome = outcome
-            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, gone.get()))?;
+            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, gone..end))?;
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, &mut saved, key);
@@ -7194,15 +7196,16 @@ impl Daemon {
 
     /// `error` naming the stored history item a provider refused the request for, when it
     /// pointed at one (`messages.N`), so a recovery turn can remove it (`chat_history`).
-    /// `before` is how many stored items came before the loop's history, and `gone` how many of
-    /// them the saved history no longer holds.
+    /// `before` is how many stored items came before the loop's history, and `on_disk` which
+    /// items the saved history holds, counted from the first of those. An item whose save failed
+    /// isn't named: an older one can look the same.
     fn name_refused_item(
         &self,
         session: &str,
         error: TurnError,
         looped: &TrimmingExecutor<'_>,
         before: usize,
-        gone: usize,
+        on_disk: std::ops::Range<usize>,
     ) -> TurnError {
         let TurnError::Model(ModelError::InvalidRequest(detail)) = &error else {
             return error;
@@ -7211,7 +7214,11 @@ impl Daemon {
         else {
             return error;
         };
-        match chat_history::locate(&history, &message, (before + at).saturating_sub(gone)) {
+        let item = before + at;
+        if !on_disk.contains(&item) {
+            return error;
+        }
+        match chat_history::locate(&history, &message, item - on_disk.start) {
             Some(item) => TurnError::Model(ModelError::InvalidRequest(
                 ouro_core::message::with_stored_item(detail, item),
             )),

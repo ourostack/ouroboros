@@ -2054,3 +2054,58 @@ fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id(
     let named = format!("[stored history item {}]", result_for(&saved, 12));
     assert!(failed.contains(&named), "{failed}");
 }
+
+/// When a result's save fails, no stored item is it, though older results with the same id whose
+/// output has left look like it.
+#[test]
+fn a_refused_result_that_was_never_saved_is_not_named_as_an_older_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let left = ouro_mind::context::OUTPUT_LEFT;
+    let stored = [
+        Message::user_text("What is in row 1?"),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "call_0",
+            "fetch_report",
+            json!({"row": 1}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result("call_0", left, false)]),
+        Message::assistant_text("Row 1 matched."),
+    ];
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    let other = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let text = serde_json::to_string(&stored).unwrap();
+    let model = Scripted::new(move |n, request| {
+        if n == 0 {
+            // Another writer saves the chat first, so none of this turn's own saves go through.
+            let row = other
+                .session_history_blob_with_generation("ledger")
+                .unwrap();
+            let generation = row.map_or(0, |row| row.generation);
+            let saved = other.put_session_history_blob_cas("ledger", &text, generation);
+            assert!(saved.unwrap().is_some());
+            return stream(vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "call_0",
+                    "chat_history",
+                    json!({}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        let result = request.sendable().messages.len() - 1;
+        Err(ModelError::InvalidRequest(format!(
+            "HTTP 400: messages.{result}.content.0: this block is refused"
+        )))
+    });
+
+    let failed = d
+        .run_turn(&turn("ledger", "And row 2?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    assert!(!events(&d, "history_checkpoint_failed").is_empty());
+    assert!(failed.contains("this block is refused"), "{failed}");
+    assert!(!failed.contains("[stored history item"), "{failed}");
+}
