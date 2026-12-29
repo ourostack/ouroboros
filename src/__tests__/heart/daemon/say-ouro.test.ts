@@ -15,6 +15,11 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 doctor --bundle /b/ada.ouro --fix", "ouro repair --agent ada"],
     ["ouro-v2 doctor --fix --probe", "ouro repair --agent ada"],
     ["ouro-v2 restart", "ouro restart --agent ada"],
+    ["ouro-v2 restart --agent me --json", "ouro restart --json --agent ada"],
+    ["ouro-v2 cancel --agent me --session cli --json", "ouro cancel --session cli --json --agent ada"],
+    ["ouro-v2 models --agent me --use claude-opus-5.7 --json", "ouro models --use claude-opus-5.7 --json --agent ada"],
+    ["ouro-v2 senses --agent ada --json", "ouro senses --json --agent ada"],
+    ["ouro-v2 down --bundle ~/AgentBundles/me.ouro", "ouro stop --agent ada"],
     ["ouro-v2 restart --agent bo", "ouro restart --agent bo"],
     ["ouro-v2 models --bundle /b/ada.ouro --use nope --lane outward", "ouro models --use nope --lane outward --agent ada"],
     ["ouro-v2 models --bundle '/a b/ada.ouro' --use 'my model'", "ouro models --use 'my model' --agent ada"],
@@ -38,7 +43,6 @@ describe("saying ouro-v2's commands as ouro ones", () => {
 
   it.each([
     "ouro-v2 doctor --agent ada --json",
-    "ouro-v2 senses --agent ada --json",
     "ouro-v2 doctor --probe",
     "ouro-v2 doctor --all --tell",
     "ouro-v2 update --version v2-alpha.80",
@@ -69,6 +73,11 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     const said = `${verb} \`ouro-v2 auth --provider github-copilot --credential-stdin --bundle /b/ada.ouro\``
     expect(sayOuro(said, "ada")).toBe("sign in with `ouro auth --agent ada --provider github-copilot`")
     expect(sayOuro(said, "bo")).toBe(said)
+  })
+
+  it("says a Copilot sign-in once when ouro-v2 offers two ways", () => {
+    const said = "sign in with `ouro auth --agent ada --provider github-copilot`, or pipe its credential into `ouro-v2 auth --bundle /b/ada.ouro --provider github-copilot --credential-stdin`, then run the same command again"
+    expect(sayOuro(said, "ada")).toBe("sign in with `ouro auth --agent ada --provider github-copilot`, then run the same command again")
   })
 })
 

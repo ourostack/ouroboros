@@ -77,7 +77,7 @@ function printed(answer: V2Answer): string {
 function failure(verb: V2Verb, agent: V2Agent, answer: V2Answer): string {
   const again = `ouro-v2 ${verb} --bundle ${shellArg(agent.bundleRoot)}`
   if (answer.exitCode === null) return `ouro-v2 didn't answer in time, so whether ${agent.name} runs is unknown. Run it yourself to watch it: ${again}`
-  return printed(answer) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing. Run it yourself to watch it: ${again}`
+  return sayOuro(printed(answer), agent.name) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing. Run it yourself to watch it: ${again}`
 }
 
 function indent(text: string): string {
@@ -159,7 +159,7 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgre
   }
   progress.failPhase(label)
   deps.setExitCode?.(1)
-  return `${agent.name}: couldn't start.\n${indent(sayOuro(why, agent.name))}`
+  return `${agent.name}: couldn't start.\n${indent(why)}`
 }
 
 interface AgentStatus {

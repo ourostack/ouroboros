@@ -408,6 +408,7 @@ describe("ouro CLI parsing", () => {
     expect(() => parseOuroCommand(["auth", "verify", "nosuch"])).toThrow("Unknown argument `nosuch`")
     expect(() => parseOuroCommand(["auth", "openai-codex"])).toThrow("Use `ouro auth --provider openai-codex`.")
     expect(() => parseOuroCommand(["auth", "verify", "minimax"])).toThrow("Use `ouro auth verify --provider minimax`.")
+    expect(() => parseOuroCommand(["auth", "--agent"])).toThrow("--agent needs a name")
     expect(() => parseOuroCommand(["auth", "--provider"])).toThrow("--provider needs a name. Use --provider azure|")
   })
 

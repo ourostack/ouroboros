@@ -315,9 +315,10 @@ function authProvider(value: string | undefined): AgentProvider {
 }
 
 function unknownAuthArgument(command: "ouro auth" | "ouro auth verify", word: string): Error {
+  if (word === "--agent") return new Error(`--agent needs a name: \`${command} --agent <name>\`.`)
   const instead = isAgentProvider(word)
     ? `Use \`${command} --provider ${word}\`.`
-    : `Use \`ouro auth --provider <name>\` to sign in, \`ouro auth verify\` to check a sign-in, or \`ouro auth --help\` for the rest.`
+    : `Use \`ouro auth --agent <name> --provider <name>\` to sign in, \`ouro auth verify --agent <name>\` to check a sign-in, or \`ouro auth --help\` for the rest.`
   return new Error(`Unknown argument \`${word}\`. ${instead}`)
 }
 
