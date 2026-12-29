@@ -678,9 +678,6 @@ struct Inner {
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
-    /// What each chat's side turns sent under. A side turn can outlast the turn it ran beside, so
-    /// this outlasts the chat's [`Conv`].
-    side_keys: Mutex<HashMap<String, Vec<String>>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
@@ -958,7 +955,6 @@ impl Host {
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
-                side_keys: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -2660,7 +2656,6 @@ impl Host {
                 Some(job) => conv.turn = Turn::new(job, ck, now),
                 None => {
                     convs.remove(ck);
-                    self.forget_sides(&convs, ck);
                 }
             }
             (absorbed, following, unseen)
@@ -3166,7 +3161,7 @@ impl Host {
             },
         );
         self.close_mailbox(ck, &reply, &cancel, None);
-        self.note_writing(job, false, None);
+        self.note_writing(job, false, false);
         if *lock(&typing) {
             self.typing(link, &job.params, TypingState::Stop);
         }
@@ -3260,7 +3255,7 @@ impl Host {
         let starts = stream.buffer.is_empty() && !delta.is_empty();
         stream.buffer.push_str(delta);
         if starts {
-            self.note_writing(ctx.job, true, None);
+            self.note_writing(ctx.job, true, false);
         }
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
@@ -3274,12 +3269,7 @@ impl Host {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
                 *lock(typing) = true;
             }
-            let id = stream_id(ctx);
-            stream.began_ms = self.now();
-            if let Err(e) = self.inner.store.stream_began(&id, stream.began_ms) {
-                self.alert("stream_start_unrecorded", &id, &e.to_string());
-            }
-            stream.id = Some(id);
+            stream.id = Some(stream_id(ctx));
             OutboundKind::StreamStart
         } else {
             OutboundKind::StreamUpdate
@@ -3287,7 +3277,7 @@ impl Host {
         // Streamed pieces are display only: the journaled final carries the whole text.
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
         if sent.is_ok() {
-            self.note_writing(ctx.job, true, Some(stream.began_ms));
+            self.note_writing(ctx.job, true, true);
         }
     }
 
@@ -3300,7 +3290,7 @@ impl Host {
         stream: &mut StreamState,
         group_typing: Option<&Mutex<bool>>,
     ) {
-        self.note_writing(ctx.job, false, None);
+        self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
             return;
@@ -7346,8 +7336,6 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
-    /// When it started to show.
-    began_ms: u64,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a
