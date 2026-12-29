@@ -10,10 +10,10 @@ use ouro_sandbox::{
     booted_at, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
@@ -48,6 +48,24 @@ pub(crate) fn mode(profile: &str) -> String {
 
 /// What a look at a pid found: its process, none, or an error when the look itself failed.
 type Look = std::io::Result<Option<ProcInfo>>;
+
+/// The jobs a thread of this process waits on. That thread records how each ends, so a look that
+/// comes just after the end must not call it dead first (Windows keeps no exit file to go by).
+static WAITED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn waited() -> MutexGuard<'static, Option<HashSet<String>>> {
+    WAITED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn waits_here(id: &str) -> bool {
+    waited().as_ref().is_some_and(|ids| ids.contains(id))
+}
+
+fn no_longer_waits(id: &str) {
+    if let Some(ids) = waited().as_mut() {
+        ids.remove(id);
+    }
+}
 
 pub struct JobManager {
     store: Arc<ArcStore>,
@@ -126,7 +144,7 @@ impl JobManager {
         let alive = self.alive(inspect);
         let mut missing = HashMap::new();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if !alive(&job) && !self.finalize(&job)? {
+            if !waits_here(&job.job_id) && !alive(&job) && !self.finalize(&job)? {
                 missing.insert(job.job_id, job.generation);
             }
         }
@@ -204,9 +222,16 @@ impl JobManager {
         let exit = exit_file(&self.dir, &id);
         let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
         std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
+        // A watch may try this again every minute.
+        let undo = || {
+            let _ = std::fs::remove_dir_all(&job_dir);
+        };
         let mut spec = spec.clone();
         for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {
-            std::fs::File::create(file).map_err(|e| JobError::Io(e.to_string()))?;
+            std::fs::File::create(file).map_err(|e| {
+                undo();
+                JobError::Io(e.to_string())
+            })?;
             if writes {
                 spec = spec.writes(file);
             }
@@ -215,12 +240,10 @@ impl JobManager {
         let mut detached = self
             .sandbox
             .spawn_detached(&spec, &cmd, &log)
-            .inspect_err(|_| {
-                // A watch may try this again every minute.
-                let _ = std::fs::remove_dir_all(&job_dir);
-            })?;
+            .inspect_err(|_| undo())?;
         let found = inspect_process(detached.pid).ok().flatten();
         let token = found.map_or(0, |i| token(i.start_token));
+        waited().get_or_insert_default().insert(id.clone());
         let registered = self.store.register_job(&NewJob {
             job_id: id.clone(),
             pid: detached.pid,
@@ -233,6 +256,7 @@ impl JobManager {
         if let Err(e) = registered {
             kill_tree(detached.pid, detached.container.as_ref());
             let _ = detached.child.wait();
+            no_longer_waits(&id);
             return Err(e.into());
         }
         let store = Arc::clone(&self.store);
@@ -247,12 +271,17 @@ impl JobManager {
             {
                 let _ = store.set_job_status(&job_id, job.generation, JobStatus::Exited, code);
             }
+            no_longer_waits(&job_id);
         });
         Ok(id)
     }
 
     /// The job's record, refreshed first when it claims to run but the process is gone.
     pub fn status(&self, id: &str) -> Result<JobRecord, JobError> {
+        if waits_here(id) {
+            let job = self.store.get_job(id)?;
+            return job.ok_or_else(|| JobError::Unknown(id.into()));
+        }
         self.status_with(id, inspect_process)
     }
 
@@ -306,7 +335,11 @@ impl JobManager {
         {
             return Err(JobError::Elsewhere(id.into(), machine.into()));
         }
-        inspect(job.pid).map_err(|e| JobError::Unchecked(id.into(), e))?;
+        let seen = inspect(job.pid).map_err(|e| JobError::Unchecked(id.into(), e))?;
+        let job = self.status_with(id, |_| Ok(seen.clone()))?;
+        if job.status != JobStatus::Running {
+            return Ok(job);
+        }
         // Record first so the monitor thread cannot relabel the death as an ordinary exit.
         let _ = self
             .store
@@ -449,6 +482,17 @@ mod tests {
         let seen = jobs.status_with("job-kept", |_| process(42, false));
         assert_eq!(seen.unwrap().status, JobStatus::Running);
 
+        // Its end is recorded by the thread that waits on it, not by a look that came first.
+        register("job-waited");
+        waited().get_or_insert_default().insert("job-waited".into());
+        assert!(jobs.reconcile_with(|_| Ok(None)).unwrap() == ["job-kept"]);
+        assert_eq!(
+            jobs.status("job-waited").unwrap().status,
+            JobStatus::Running
+        );
+        no_longer_waits("job-waited");
+        assert_eq!(jobs.status("job-waited").unwrap().status, JobStatus::Dead);
+
         let looks: [(&str, &dyn Fn(u32) -> Look); 3] = [
             ("job-gone", &|_| Ok(None)),
             ("job-zombie", &|_| process(42, true)),
@@ -457,6 +501,17 @@ mod tests {
         for (id, look) in looks {
             register(id);
             assert_eq!(jobs.status_with(id, look).unwrap().status, JobStatus::Dead);
+            // A kill whose first look failed goes by all its second one shows.
+            let id = format!("{id}-kill");
+            register(&id);
+            let first = std::cell::Cell::new(true);
+            let stopped = jobs.kill_with(&id, |pid| {
+                if first.replace(false) {
+                    return failed(pid);
+                }
+                look(pid)
+            });
+            assert_eq!(stopped.unwrap().status, JobStatus::Dead);
         }
     }
 }

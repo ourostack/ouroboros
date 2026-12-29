@@ -18,8 +18,9 @@ fn fnv(text: &str) -> u64 {
 /// which says nothing about the process.
 #[cfg(target_os = "linux")]
 pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => parse_linux_stat(&stat)
+    // It holds the program's name, which needn't be UTF-8.
+    match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => parse_linux_stat(&String::from_utf8_lossy(&stat))
             .map(Some)
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into()),
         // Without /proc no process has a file there.
