@@ -454,7 +454,7 @@ describe("runSelfUpdate", () => {
     }
   })
 
-  it.each(["memory", "a version check"])("remembers the previous version when a release waiting for %s takes its place", async (waitsFor) => {
+  it.each(["memory", "a version check", "nothing, after a killed pass,"])("remembers the previous version when a release waiting for %s takes its place", async (waitsFor) => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-waiting-"))
     try {
       const cli = path.join(homeDir, ".ouro-cli")
@@ -468,12 +468,15 @@ describe("runSelfUpdate", () => {
       const { getCurrentVersion, activate, missingPrevious, pruneWaiting } = createDefaultSelfUpdateDeps({ homeDir })
       Object.assign(m.deps, { getCurrentVersion, activate, missingPrevious, pruneWaiting, isInstalled: () => true, sleep: async () => {} })
       if (waitsFor === "memory") m.deps.memory = () => ({ availableBytes: 0, floorBytes: 250 * 1024 * 1024 })
-      else vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, timedOutAfterMs: 60_000 })
+      if (waitsFor === "a version check") vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, timedOutAfterMs: 60_000 })
 
-      expect((await runSelfUpdate(m.deps)).outcome).toBe(waitsFor === "memory" ? "deferred" : "check-timed-out")
-      expect(fs.readdirSync(versions).sort()).toEqual([current, waiting])
-      expect(fs.readdirSync(cli)).not.toContain("previous")
-      expect(m.state?.removedPrevious).toBe(previous)
+      if (waitsFor.startsWith("nothing")) fs.rmSync(path.join(versions, previous), { recursive: true })
+      else {
+        expect((await runSelfUpdate(m.deps)).outcome).toBe(waitsFor === "memory" ? "deferred" : "check-timed-out")
+        expect(fs.readdirSync(versions).sort()).toEqual([current, waiting])
+        expect(fs.readdirSync(cli)).not.toContain("previous")
+        expect(m.state?.removedPrevious).toBe(previous)
+      }
 
       m.deps.memory = () => null
       m.deps.restartDaemon = vi.fn(async () => ({ ok: false, detail: "no answer" }))

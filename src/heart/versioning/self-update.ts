@@ -233,6 +233,9 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const recordRemoved = (version: string) => {
     if (!removedPrevious || !failedVersions.includes(version)) removedPrevious = version
   }
+  // A pass that was killed can leave the link without its version, and activating another replaces the link.
+  const lost = deps.missingPrevious?.()
+  if (lost) recordRemoved(lost.version)
 
   const finish = async (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): Promise<SelfUpdateResult> => {
     const { summary, ...rest } = fields
