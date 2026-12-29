@@ -7,12 +7,18 @@ use ouro_arc::{ArcError, bundle_db_path};
 use ouro_daemon::DaemonError;
 use std::path::Path;
 
-/// The fix for `error`, which stopped the daemon of the agent at `root` from starting.
-pub(crate) fn fix(root: &Path, error: &DaemonError) -> String {
+/// The fix for `error`, which stopped the daemon of the agent at `root` from starting on the
+/// address somebody chose, if they chose one.
+pub(crate) fn fix(root: &Path, chosen: Option<&str>, error: &DaemonError) -> String {
     let scope = format!("--bundle {}", shell_word(&root.display().to_string()));
-    match error {
-        DaemonError::Address(_) => "pass a valid loopback `--addr 127.0.0.1:<port>`".into(),
-        DaemonError::Arc(error) => database(root, &scope, error),
+    match (error, chosen) {
+        (DaemonError::Address(_), Some(_)) => {
+            "leave out `--addr` to use any free port on this computer, or pass another port as `--addr 127.0.0.1:<port>`".into()
+        }
+        (DaemonError::Address(_), None) => format!(
+            "{TOOL_NAME} listens on 127.0.0.1, which only this computer can reach; let it, if a sandbox or security software stops it, and close programs if too many files are open. Then start the agent again"
+        ),
+        (DaemonError::Arc(error), _) => database(root, &scope, error),
         _ => format!("run `{TOOL_NAME} doctor {scope}` and fix what it names, then retry"),
     }
 }
@@ -20,57 +26,213 @@ pub(crate) fn fix(root: &Path, error: &DaemonError) -> String {
 fn database(root: &Path, scope: &str, error: &ArcError) -> String {
     let path = bundle_db_path(root);
     let db = path.display();
+    let keep = format!("keep the agent's database, `{db}`, where it is");
     if path.is_dir() {
         return replace(
             root,
             scope,
             &format!("`{db}` is a folder, and the agent's database should be a file there"),
-            "that folder",
-        );
-    }
-    if error.is_damaged() {
-        return replace(
-            root,
-            scope,
-            &format!("the agent's database, `{db}`, can't be read"),
-            "`ouro.db`, with `ouro.db-wal` and `ouro.db-shm` if they're there,",
         );
     }
     if error.is_busy() {
         return format!(
-            "another process is using the agent's database, `{db}`; let it finish, then run `{TOOL_NAME} up {scope}` again"
+            "another process is using the agent's database, `{db}`; let it finish, then start the agent again"
         );
     }
-    if let ArcError::SchemaTooNew { .. } = error {
-        return format!(
-            "a newer {TOOL_NAME} wrote the agent's database, `{db}`; run `{TOOL_NAME} update`, then `{TOOL_NAME} up {scope}`"
-        );
+    match error {
+        ArcError::SchemaTooNew { .. } => format!(
+            "{keep}. A newer {TOOL_NAME} wrote it: run `{TOOL_NAME} update`, then start the agent again"
+        ),
+        ArcError::Invalid {
+            what: "journal mode",
+            ..
+        } => format!(
+            "the disk that holds the agent's database, `{db}`, can't run it, as some network drives can't. Run `{TOOL_NAME} down {scope}`, move the whole folder `{}` to a disk in this computer, and start the agent from there",
+            root.display()
+        ),
+        _ if error.is_out_of_reach() => format!(
+            "{keep}. Make sure this user can read and write it, any file beside it whose name starts with `ouro.db-`, and their folder. None of those files may be a folder, or a link to something that isn't there. Make sure the disk has room, then start the agent again"
+        ),
+        _ if error.is_damaged() => replace(
+            root,
+            scope,
+            &format!("the agent's database, `{db}`, can't be read"),
+        ),
+        _ => replace(
+            root,
+            scope,
+            &format!("the agent's database, `{db}`, can't be used as it is"),
+        ),
     }
-    let keep = format!("keep the agent's database, `{db}`, where it is");
-    if error.is_out_of_reach() {
-        return format!(
-            "{keep}; make sure this user can read and write it and its folder, and that the disk has room, then run `{TOOL_NAME} up {scope}`"
-        );
-    }
-    format!("{keep}, and run `{TOOL_NAME} doctor {scope}`")
 }
 
-/// How to put a backup where `what` is wrong, keeping `old`. The agent is stopped first, or
-/// launchd or systemd could start it with an empty database halfway through.
-fn replace(root: &Path, scope: &str, what: &str, old: &str) -> String {
+/// How to put a good copy where the database is wrong, and keep the old one. The agent is stopped
+/// first, or launchd or systemd could start it with an empty database halfway through. The files
+/// beside the old database move with it: they hold its latest changes, and SQLite would write
+/// them into whatever took its place.
+fn replace(root: &Path, scope: &str, what: &str) -> String {
     let db = bundle_db_path(root);
-    let db = db.display();
-    let start = format!(
-        "{what}. Don't delete it: it may hold what the agent knows. Run `{TOOL_NAME} down {scope}`"
+    let dir = backup_cli::backups_dir(root);
+    let elsewhere = format!(
+        "look for another copy, such as in Time Machine. Copy its `ouro.db`, and `ouro.db-wal` if it has one, to `{}`, then run `{TOOL_NAME} backup {scope}`, which fails if the copy is damaged. Once that works, start the agent again; it may be missing recent changes. With no database there, the agent starts with a new, empty one",
+        root.join("state").display()
     );
-    match backup_cli::newest(root) {
-        Some(backup) => format!(
-            "{start}, then `{TOOL_NAME} backup verify {}`. If that backup is good, move {old} to a folder you keep, copy the backup to `{db}` and run `{TOOL_NAME} up {scope}`. Anything newer than the backup is only in what you moved",
-            shell_word(&backup.display().to_string())
+    let copy = match backup_cli::kept(&dir).map(|kept| kept.into_iter().next()) {
+        Ok(Some(newest)) => format!(
+            "Check the newest backup with `{TOOL_NAME} backup verify {}`; if it isn't good, `{TOOL_NAME} backup list {scope}` names older ones to check. Copy the first good one to `{}` and start the agent again. Anything newer is only in what you moved. If no backup is good, {elsewhere}",
+            shell_word(&newest.path.display().to_string()),
+            db.display()
         ),
-        None => format!(
-            "{start} and move {old} to a folder you keep. There's no backup in `{}`, so look for a copy of the database elsewhere, such as Time Machine, and put it at `{db}`. Then run `{TOOL_NAME} up {scope}`. With nothing there, the agent starts with a new, empty database",
-            backup_cli::backups_dir(root).display()
+        Ok(None) => format!("There's no backup in `{}`, so {elsewhere}", dir.display()),
+        Err(e) => format!(
+            "The backups in `{}` can't be read ({e}). Fix that, and `{TOOL_NAME} backup list {scope}` names them, newest first; `{TOOL_NAME} backup verify {scope} <name>` checks one. Copy the first good one to `{}` and start the agent again. If there's none, {elsewhere}",
+            dir.display(),
+            db.display()
         ),
+    };
+    format!(
+        "{what}. Don't delete it: it may hold what the agent knows. Run `{TOOL_NAME} down {scope}`. Move `{}`, and every file beside it whose name starts with `ouro.db-`, together into a folder you keep. {copy}",
+        db.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{Error, ErrorCode, ffi};
+
+    fn sqlite(code: i32) -> DaemonError {
+        ArcError::Sqlite(Error::SqliteFailure(ffi::Error::new(code), None)).into()
+    }
+
+    /// Each cause gets its own advice, and no other cause's.
+    #[test]
+    fn each_cause_gets_its_own_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("two words.ouro");
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let newer = ArcError::SchemaTooNew {
+            found: 9,
+            supported: 1,
+        };
+        let journal = ArcError::Invalid {
+            what: "journal mode",
+            detail: String::new(),
+        };
+        let row = ArcError::CorruptRow {
+            table: String::new(),
+            id: String::new(),
+            detail: String::new(),
+        };
+        let causes: [(&str, Option<&str>, DaemonError); 14] = [
+            (
+                "leave out `--addr`",
+                Some("a"),
+                DaemonError::Address("".into()),
+            ),
+            (
+                "listens on 127.0.0.1",
+                None,
+                DaemonError::Address("".into()),
+            ),
+            ("doctor", None, DaemonError::ControlApi("".into())),
+            ("is using", None, sqlite(ffi::SQLITE_BUSY)),
+            ("is using", None, sqlite(ffi::SQLITE_LOCKED)),
+            ("ouro-v2 update", None, newer.into()),
+            ("can't run it", None, journal.into()),
+            (
+                "this user can read and write",
+                None,
+                sqlite(ffi::SQLITE_CANTOPEN),
+            ),
+            (
+                "this user can read and write",
+                None,
+                sqlite(ffi::SQLITE_READONLY),
+            ),
+            (
+                "this user can read and write",
+                None,
+                sqlite(ffi::SQLITE_FULL),
+            ),
+            ("can't be read.", None, sqlite(ffi::SQLITE_NOTADB)),
+            ("can't be read.", None, sqlite(ffi::SQLITE_CORRUPT)),
+            ("can't be used as it is.", None, sqlite(ffi::SQLITE_ERROR)),
+            ("can't be used as it is.", None, row.into()),
+        ];
+        let marks: std::collections::BTreeSet<&str> = causes.iter().map(|c| c.0).collect();
+        for (mark, chosen, error) in &causes {
+            let fix = fix(&root, *chosen, error);
+            for other in &marks {
+                assert_eq!(
+                    fix.contains(other),
+                    other == mark,
+                    "{error:?}, {other}: {fix}"
+                );
+            }
+            if let DaemonError::Arc(_) = error {
+                assert!(
+                    fix.contains(bundle_db_path(&root).to_str().unwrap()),
+                    "{fix}"
+                );
+            }
+        }
+        assert_eq!(
+            Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_NOTADB), None).sqlite_error_code(),
+            Some(ErrorCode::NotADatabase)
+        );
+    }
+
+    #[test]
+    fn replacing_a_database_names_every_step_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("two words.ouro");
+        let db = bundle_db_path(&root);
+        let backups = db.with_file_name("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let ordered = |steps: &[&str]| {
+            let fix = fix(&root, None, &sqlite(ffi::SQLITE_NOTADB));
+            let mut rest = fix.as_str();
+            for step in steps {
+                let Some(at) = rest.find(step) else {
+                    panic!("{step} is missing or out of order: {fix}");
+                };
+                rest = &rest[at + step.len()..];
+            }
+            fix
+        };
+        let scope = format!("--bundle {}", shell_word(root.to_str().unwrap()));
+        let down = format!("Run `ouro-v2 down {scope}`");
+        let moved = format!("Move `{}`, and every file beside it", db.display());
+        let first = ["Don't delete it", &down, &moved, "`ouro.db-`"];
+        let check = format!("`ouro-v2 backup {scope}`, which fails if the copy is damaged");
+        let elsewhere = [
+            "`ouro.db-wal` if it has one",
+            &check,
+            "start the agent again",
+            "empty",
+        ];
+        let none = [&first[..], &["There's no backup in"], &elsewhere].concat();
+        ordered(&none);
+
+        // `backup list` shows this one too, whatever it is called.
+        std::fs::write(backups.join("before the move.db"), "x").unwrap();
+        let named = shell_word(backups.join("before the move.db").to_str().unwrap());
+        let verify = format!("`ouro-v2 backup verify {named}`");
+        let list = format!("`ouro-v2 backup list {scope}`");
+        let copy = format!("Copy the first good one to `{}`", db.display());
+        let some = [
+            &first[..],
+            &[verify.as_str(), &list, &copy, "If no backup is good"],
+            &elsewhere,
+        ];
+        let fix = ordered(&some.concat());
+        assert!(!fix.contains("There's no backup"), "{fix}");
+
+        std::fs::remove_dir_all(&backups).unwrap();
+        ordered(&none);
+        std::fs::write(&backups, "a file").unwrap();
+        let fix = ordered(&[&first[..], &["can't be read (", &list, &copy], &elsewhere].concat());
+        assert!(!fix.contains("There's no backup"), "{fix}");
     }
 }

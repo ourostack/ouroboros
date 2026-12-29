@@ -2780,7 +2780,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                     "up",
                     &e,
                     "agent-runnable",
-                    &start_fix::fix(&root, &e),
+                    &start_fix::fix(&root, flag(p, "addr"), &e),
                 );
                 let text = o
                     .error
