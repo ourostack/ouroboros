@@ -180,8 +180,10 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Only main saves this cache, in the last step: see "Save main's cargo cache".
+      - name: Restore main's cargo cache
+        id: cargo
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -221,6 +223,18 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
+      # main's within minutes, and only main's can be read by all of them (#3074).
+      - name: Save main's cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
   lived-in:
     name: lived-in gate
     needs: changes
@@ -236,8 +250,10 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Only main saves this cache, in the last step: see "Save main's cargo cache".
+      - name: Restore main's cargo cache
+        id: cargo
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -270,6 +286,18 @@ jobs:
           path: ${{ runner.temp }}/lived-in/
           if-no-files-found: ignore
           retention-days: 7
+
+      # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
+      # main's within minutes, and only main's can be read by all of them (#3074).
+      - name: Save main's cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # Always-reporting summary gate for required branch/merge-queue status checks.
   # Passes immediately when `changes` reports no watched paths changed; otherwise
