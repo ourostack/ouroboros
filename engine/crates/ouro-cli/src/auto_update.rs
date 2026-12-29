@@ -258,6 +258,35 @@ fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Green notes for conditions that can clear while an update is being checked.
+const DISAPPEARING_GREEN_AREAS: &[&str] = &[
+    "imessage arrivals",
+    "refusals",
+    "turns",
+    "saved tasks",
+    "habits",
+    "copilot",
+    "sign-ins",
+];
+
+/// Previously green areas that are now red, unavailable, or unexpectedly absent.
+fn lost<'a>(before: &'a BTreeSet<String>, after: Option<&[(String, bool)]>) -> Vec<&'a String> {
+    let Some(after) = after else {
+        return before.iter().collect();
+    };
+    let after_green = green(after);
+    before
+        .iter()
+        .filter(|area| {
+            let present = after.iter().any(|(current, _)| current == *area);
+            if !present && DISAPPEARING_GREEN_AREAS.contains(&area.as_str()) {
+                return false;
+            }
+            !after_green.contains(*area)
+        })
+        .collect()
+}
+
 /// Why [`restart_onto`] stopped, and how many agents it had restarted by then (counting the
 /// one it stopped at when it restarted that one).
 #[derive(Debug)]
@@ -360,11 +389,8 @@ fn restart_one(
                 why = format!("{} does not run build {build}", agent.name);
                 continue;
             }
-            let now = host.lines(agent).map(|lines| green(&lines));
-            let lost: Vec<&String> = match &now {
-                Some(now) => before.iter().filter(|a| !now.contains(*a)).collect(),
-                None => before.iter().collect(),
-            };
+            let now = host.lines(agent);
+            let lost = lost(before, now.as_deref());
             if lost.is_empty() {
                 return Ok(true);
             }
@@ -1164,6 +1190,7 @@ mod tests {
         state: RefCell<State>,
         hold: RefCell<Option<Hold>>,
         hold_during_checks: RefCell<Option<Hold>>,
+        line_change: RefCell<Option<(Vec<(String, bool)>, Vec<(String, bool)>)>>,
         steps: RefCell<Vec<String>>,
     }
 
@@ -1194,6 +1221,7 @@ mod tests {
                 state: RefCell::default(),
                 hold: RefCell::default(),
                 hold_during_checks: RefCell::default(),
+                line_change: RefCell::default(),
                 steps: RefCell::default(),
             }
         }
@@ -1353,6 +1381,13 @@ mod tests {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
             }
+            if let Some((before, after)) = self.line_change.borrow().as_ref() {
+                return Some(if *self.installed.borrow() == OLD {
+                    before.clone()
+                } else {
+                    after.clone()
+                });
+            }
             let bad = *self.installed.borrow() != OLD && !self.good;
             Some(vec![("lanes".into(), !bad), ("copies".into(), false)])
         }
@@ -1420,6 +1455,69 @@ mod tests {
             ["install v2-alpha.48", "restart onto v2-alpha.48"]
         );
         assert_eq!(world.state(), State::default());
+    }
+
+    #[test]
+    fn a_healed_imessage_arrivals_line_does_not_put_back_the_release() {
+        let world = World::new(true);
+        *world.line_change.borrow_mut() = Some((
+            vec![
+                ("imessage".into(), false),
+                ("imessage arrivals".into(), true),
+            ],
+            vec![("imessage".into(), true)],
+        ));
+
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(*world.installed.borrow(), NEW);
+        assert_eq!(
+            *world.steps.borrow(),
+            ["install v2-alpha.48", "restart onto v2-alpha.48"]
+        );
+    }
+
+    #[test]
+    fn transient_green_doctor_areas_may_disappear_without_failing_an_update() {
+        let before: BTreeSet<String> = DISAPPEARING_GREEN_AREAS
+            .iter()
+            .map(|area| (*area).into())
+            .collect();
+        assert!(lost(&before, Some(&[])).is_empty());
+
+        let persistent = BTreeSet::from(["lanes".to_string()]);
+        assert_eq!(
+            lost(&persistent, Some(&[]))
+                .iter()
+                .map(|area| area.as_str())
+                .collect::<Vec<_>>(),
+            ["lanes"]
+        );
+        for area in DISAPPEARING_GREEN_AREAS {
+            let before = BTreeSet::from([(*area).to_string()]);
+            let after = vec![(area.to_string(), false)];
+            assert_eq!(
+                lost(&before, Some(&after))
+                    .first()
+                    .map(|area| area.as_str()),
+                Some(*area)
+            );
+        }
+    }
+
+    #[test]
+    fn a_red_imessage_line_still_puts_back_the_release() {
+        let world = World::new(true);
+        *world.line_change.borrow_mut() = Some((
+            vec![
+                ("imessage".into(), true),
+                ("imessage arrivals".into(), true),
+            ],
+            vec![("imessage".into(), false)],
+        ));
+
+        assert!(matches!(run(&world), Done::RolledBack { .. }));
+        assert_eq!(*world.installed.borrow(), OLD);
+        assert!(world.state().failed.unwrap().why.contains("imessage"));
     }
 
     /// What a daemon says of the traffic in its own journal, with a message every two minutes.
