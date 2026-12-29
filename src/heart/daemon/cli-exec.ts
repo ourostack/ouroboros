@@ -2649,10 +2649,12 @@ async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch
   if (!fs.statSync(file).isFile() || /^\/(?:dev\/(?:fd|stdin)|proc)(?:\/|$)/.test(path.resolve(file))) {
     throw hatchUsage(`The answers in ${file} are for ouro-v2, which reads them from an ordinary file. Nothing was changed. Save them in a file only you can read, run ${ouroCommand(deps)} hatch --answers <path>, and delete it once the agent is made.`)
   }
-  const takes = answers.provider === "github-copilot" ? ["githubToken", "baseUrl"] : ["apiKey"]
-  const unused = Object.keys(answers.credentials ?? {}).filter((key) => !takes.includes(key))
+  // ouro-v2 says itself what is wrong with a missing provider or one it doesn't have.
+  const provider = answers.provider?.trim() as AgentProvider | undefined
+  const takes = provider === "github-copilot" ? ["githubToken", "baseUrl"] : provider && V2_API_KEYS[provider] ? ["apiKey"] : null
+  const unused = takes ? Object.keys(answers.credentials ?? {}).filter((key) => !takes.includes(key)) : []
   if (unused.length > 0) {
-    throw hatchUsage(`ouro-v2 can't use ${unused.map((key) => `"${key}"`).join(", ")} in the credentials of ${file}. Nothing was changed. Give ${takes[0]} for ${answers.provider ?? "the provider"} and leave out the rest, then run this again.`)
+    throw hatchUsage(`ouro-v2 can't use ${unused.map((key) => `"${key}"`).join(", ")} in the credentials of ${file}. Nothing was changed. Give ${takes![0]} for ${provider} and leave out the rest, then run this again.`)
   }
   const args = ["hatch", "--answers", file]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
