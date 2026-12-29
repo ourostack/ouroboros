@@ -55,6 +55,7 @@ mod previous;
 pub mod printing;
 mod push_line_check;
 mod restart_cli;
+mod schema_compatibility;
 mod sense_connect;
 mod serve;
 mod serve_v1;
@@ -100,6 +101,11 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use ax::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE};
+
+/// Configure database tracking for the executable, without changing library consumers.
+pub fn track_installation() -> Result<(), String> {
+    schema_compatibility::track()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -1436,7 +1442,7 @@ const COMMANDS: &[Command] = &[
                 "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every half minute, install it as soon as no turn runs in any agent this install starts (at once when it is urgent, and after half a minute anyway, though never during a phone call), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
-        refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
+        refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "database_incompatible", "update_failed"],
         example: "ouro-v2 update --check --json",
     },
     Command {
@@ -5878,6 +5884,8 @@ fn execute(
                 let limited = problem.starts_with(updater::RATE_LIMITED);
                 let code = if limited {
                     "rate_limited"
+                } else if schema_compatibility::refused(&problem) {
+                    "database_incompatible"
                 } else if problem.contains("SHA-256") {
                     "checksum_mismatch"
                 } else {
@@ -5891,6 +5899,8 @@ fn execute(
                         again = runnable_command(&again, &program);
                     }
                     rate_limit_fix(&again, repo, &problem)
+                } else if schema_compatibility::refused(&problem) {
+                    schema_compatibility::REPAIR.to_owned()
                 } else if code == "checksum_mismatch" {
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
