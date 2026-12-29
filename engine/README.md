@@ -129,7 +129,9 @@ The installer verifies `github.com/ourostack/ouroboros` as the source. It builds
 
 `ouro-v2 update --check --install-dir <directory> --json` reports `not_installed` for an empty destination without writing there. The suggested command keeps the directory and any `--repo` you chose. `update` checks the destination again just before it replaces anything, installs into an empty directory and won't automatically replace a newer or unverified build. Use `--version <tag>` to choose a release explicitly.
 
-For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, then `GH_TOKEN`. If neither is set, it asks `gh` to use your existing github.com sign-in. If `gh` is unavailable or signed out, `update` still checks public releases anonymously. GitHub limits how many of those one network address gets. When it refuses a first install, or you're offline, `update --install-dir <directory>` installs the release it was unpacked from and says so. Any other update that the limit stops says when to try again, if GitHub says.
+For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, then `GH_TOKEN`. If neither is set, it asks `gh` to use your existing github.com sign-in. If `gh` fails for any reason, `update` still checks public releases anonymously.
+
+GitHub allows 60 anonymous API requests an hour from one internet address, shared by every program behind it. When they are used up, or the API can't answer for any other reason, `update` finds the newest release in the repository's public tag list and downloads it as usual, checksum included. That needs no sign-in and no setup, so automatic updates keep working. If that fails too, a first install with `update --install-dir <directory>` installs the release it was unpacked from and says so. Any other update says why each way failed and, if GitHub says, when to try again. It says how to sign in only when `gh` is missing or signed out.
 
 On macOS, grant the few permissions the engine needs once, up front: [macOS permissions](../docs/macos-permissions.md) lists each one, which program asks and what stops working without it.
 

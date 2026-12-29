@@ -488,7 +488,11 @@ fn update(host: &dyn Host) -> Done {
     let tag = match host.newer() {
         Ok(Some(tag)) => tag,
         Ok(None) => return up_to_date(state),
-        Err(e) => return Done::Failed(format!("could not look for a release: {e}")),
+        Err(e) => {
+            return Done::Failed(format!(
+                "could not look for a release, and tries again within the hour: {e}"
+            ));
+        }
     };
     if state.failed.as_ref().is_some_and(|f| f.tag == tag) {
         return Done::KnownBad(tag);
@@ -593,7 +597,11 @@ fn update(host: &dyn Host) -> Done {
         Ok(None) => return up_to_date(state),
         Err(e) => {
             return host.on_hold().map_or_else(
-                || Done::Failed(format!("could not install {tag}: {e}")),
+                || {
+                    Done::Failed(format!(
+                        "could not install {tag}, and tries again within the hour: {e}"
+                    ))
+                },
                 Done::OnHold,
             );
         }

@@ -160,11 +160,12 @@ fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, Stri
         .env_remove("GH_HOST")
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
+        .env_remove("GH_DEBUG")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
     ouro_core::exec::find_program(&mut command);
     HttpsReleaseTransport::gh_json(command, super::GH_LIMIT)
-        .ok_or_else(|| "GitHub priority metadata is unavailable; check `gh auth status`".into())
+        .map_err(|e| format!("GitHub priority metadata is unavailable: {}{}", e.why, e.advice))
 }
 
 #[cfg(test)]
