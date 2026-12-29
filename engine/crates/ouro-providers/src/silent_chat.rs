@@ -5,7 +5,7 @@ use ouro_core::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, Usage,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 // Ari chose 30 s in #4823 (2026-12-28): a chat needn't wait for a silent request's
@@ -15,6 +15,56 @@ const SILENT_MS: u64 = 30_000;
 enum Reply {
     Event(usize, Result<ModelEvent, ModelError>),
     End(usize),
+}
+
+#[derive(Default)]
+struct SelectedUsage {
+    finished: Option<(usize, Usage, bool)>,
+    abandoned: bool,
+}
+
+struct Accounting {
+    selected: Mutex<SelectedUsage>,
+    clock: Arc<dyn Clock>,
+    sink: Arc<dyn TelemetrySink>,
+    session: String,
+    model: String,
+}
+
+impl Accounting {
+    fn update(&self, change: impl FnOnce(&mut SelectedUsage)) {
+        let mut selected = self.selected.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut selected);
+        if !selected.abandoned {
+            return;
+        }
+        let Some((id, usage, complete)) = selected.finished.take() else {
+            return;
+        };
+        if usage == Usage::default() && complete {
+            return;
+        }
+        self.discard(id, usage, complete);
+    }
+
+    fn discard(&self, id: usize, usage: Usage, complete: bool) {
+        self.sink.emit(
+            TelemetryEvent::new(
+                "providers",
+                "silent_chat_discarded_usage",
+                Level::Warn,
+                self.clock.now_ms(),
+            )
+            .attr("session_id", self.session.as_str())
+            .attr("model", self.model.as_str())
+            .attr("attempt", id)
+            .attr("input_tokens", usage.input_tokens)
+            .attr("output_tokens", usage.output_tokens)
+            .attr("cache_read_tokens", usage.cache_read_tokens)
+            .attr("cache_write_tokens", usage.cache_write_tokens)
+            .attr("usage_complete", complete),
+        );
+    }
 }
 
 pub(crate) fn start(
@@ -31,6 +81,14 @@ pub(crate) fn start(
     let started = clock.now_ms();
     let cancel = cancel.child();
     let running = cancel.clone();
+    let accounting = Arc::new(Accounting {
+        selected: Mutex::new(SelectedUsage::default()),
+        clock: clock.clone(),
+        sink: sink.clone(),
+        session: session.clone(),
+        model: request.model.clone(),
+    });
+    let recording = accounting.clone();
     let (out, received) = mpsc::channel();
     std::thread::Builder::new()
         .name("ouro-chat-race".into())
@@ -40,6 +98,7 @@ pub(crate) fn start(
                 let may_hedge = Arc::new(AtomicBool::new(true));
                 let first = running.child();
                 let second = running.child();
+                let initial_beats = first.beats();
                 let launch = |id, token: CancelToken| {
                     let tx = tx.clone();
                     let may_hedge = Arc::clone(&may_hedge);
@@ -53,9 +112,11 @@ pub(crate) fn start(
                         let mut reported_usage = false;
                         let mut stopped = false;
                         let mut failed = false;
+                        let mut accepted = false;
                         let ran =
                             ouro_core::panics::catch(|| match model.complete(request, &token) {
                                 Ok(stream) => {
+                                    accepted = true;
                                     for event in stream {
                                         if let Ok(ModelEvent::Usage(u)) = &event {
                                             usage.add(u);
@@ -99,7 +160,7 @@ pub(crate) fn start(
                         }
                         may_hedge.store(false, Ordering::SeqCst);
                         let _ = tx.send(Reply::End(id));
-                        (id, usage, reported_usage && stopped && !failed)
+                        (id, usage, reported_usage && stopped && !failed, accepted)
                     })
                 };
                 let initial = launch(1, first.clone());
@@ -108,6 +169,7 @@ pub(crate) fn start(
                 let mut ended = [false; 2];
                 let mut errors = [None, None];
                 let mut pending = [Vec::new(), Vec::new()];
+                let mut preface = [Vec::new(), Vec::new()];
                 loop {
                     if running.is_cancelled() {
                         let _ = out.send(Err(ModelError::Cancelled));
@@ -124,6 +186,7 @@ pub(crate) fn start(
                         None => {
                             if extra.is_none()
                                 && clock.now_ms().saturating_sub(started) >= SILENT_MS
+                                && first.beats() == initial_beats
                                 && may_hedge
                                     .compare_exchange(
                                         true,
@@ -157,7 +220,7 @@ pub(crate) fn start(
                         Reply::Event(id, event) => (id, Some(event)),
                         Reply::End(id) => {
                             ended[id - 1] = true;
-                            if winner.is_none() && errors[id - 1].is_none() {
+                            if winner.is_none() && errors[id - 1].is_none() && extra.is_some() {
                                 errors[id - 1] = Some(ModelError::Invalid(
                                     "model stream ended before any response".into(),
                                 ));
@@ -178,6 +241,36 @@ pub(crate) fn start(
                                 pending[id - 1].push(Ok(ModelEvent::Usage(u)));
                                 continue;
                             }
+                            Some(Ok(ref event))
+                                if extra.is_some()
+                                    && matches!(
+                                        event,
+                                        ModelEvent::TextDelta(text) if text.trim().is_empty()
+                                    ) =>
+                            {
+                                preface[id - 1].push(event.clone());
+                                continue;
+                            }
+                            Some(Ok(ref event))
+                                if extra.is_some()
+                                    && matches!(
+                                        event,
+                                        ModelEvent::ThinkingDelta(_)
+                                            | ModelEvent::Block(
+                                                ouro_core::ContentBlock::Thinking { .. }
+                                                    | ouro_core::ContentBlock::RedactedThinking { .. }
+                                            )
+                                    ) =>
+                            {
+                                preface[id - 1].push(event.clone());
+                                continue;
+                            }
+                            Some(Ok(ModelEvent::Stop(_))) if extra.is_some() => {
+                                errors[id - 1] = Some(ModelError::Invalid(
+                                    "model stream ended before any response".into(),
+                                ));
+                                continue;
+                            }
                             _ => {
                                 if errors[id - 1].is_some() {
                                     if extra.is_none() || ended.iter().all(|done| *done) {
@@ -191,8 +284,8 @@ pub(crate) fn start(
                                 } else {
                                     first.cancel();
                                 }
-                                for buffered in pending[id - 1].drain(..) {
-                                    if out.send(buffered).is_err() {
+                                for buffered in preface[id - 1].drain(..) {
+                                    if out.send(Ok(buffered)).is_err() {
                                         running.cancel();
                                     }
                                 }
@@ -200,7 +293,26 @@ pub(crate) fn start(
                         }
                     }
                     if winner == Some(id) {
+                        let succeeded = match &event {
+                            Some(Ok(ModelEvent::Stop(ouro_core::StopReason::Other(reason)))) => {
+                                ModelError::refusal(reason).is_none()
+                            }
+                            None | Some(Ok(ModelEvent::Stop(_))) => true,
+                            _ => false,
+                        };
+                        if succeeded {
+                            for buffered in pending[id - 1].drain(..) {
+                                if out.send(buffered).is_err() {
+                                    running.cancel();
+                                }
+                            }
+                        }
                         match event {
+                            Some(Ok(ModelEvent::Usage(usage))) => {
+                                // A failed collector drops its accumulated usage, so release
+                                // these counts only with a successful terminal event or EOF.
+                                pending[id - 1].push(Ok(ModelEvent::Usage(usage)));
+                            }
                             Some(event) => {
                                 let failed = event.is_err();
                                 if out.send(event).is_err() || failed {
@@ -222,27 +334,16 @@ pub(crate) fn start(
                 drop(out);
                 first.cancel();
                 second.cancel();
-                let extra_was_started = extra.is_some();
                 let workers = [Some(initial), extra];
                 for worker in workers.into_iter().flatten() {
                     match worker.join() {
-                        Ok((id, usage, complete)) if extra_was_started && winner != Some(id) => {
-                            sink.emit(
-                                TelemetryEvent::new(
-                                    "providers",
-                                    "silent_chat_discarded_usage",
-                                    Level::Warn,
-                                    clock.now_ms(),
-                                )
-                                .attr("session_id", session.as_str())
-                                .attr("model", request.model.as_str())
-                                .attr("attempt", id)
-                                .attr("input_tokens", usage.input_tokens)
-                                .attr("output_tokens", usage.output_tokens)
-                                .attr("cache_read_tokens", usage.cache_read_tokens)
-                                .attr("cache_write_tokens", usage.cache_write_tokens)
-                                .attr("usage_complete", complete),
-                            );
+                        Ok((id, usage, complete, true)) if winner != Some(id) => {
+                            recording.discard(id, usage, complete);
+                        }
+                        Ok((id, usage, complete, _)) if winner == Some(id) => {
+                            recording.update(|selected| {
+                                selected.finished = Some((id, usage, complete));
+                            });
                         }
                         Ok(_) => {}
                         Err(_) => sink.emit(
@@ -265,6 +366,7 @@ pub(crate) fn start(
     Ok(Box::new(Receiving {
         received,
         cancel,
+        accounting,
         ended: false,
     }))
 }
@@ -272,6 +374,7 @@ pub(crate) fn start(
 struct Receiving {
     received: mpsc::Receiver<Result<ModelEvent, ModelError>>,
     cancel: CancelToken,
+    accounting: Arc<Accounting>,
     ended: bool,
 }
 
@@ -283,11 +386,22 @@ impl Iterator for Receiving {
             return None;
         }
         if self.cancel.is_cancelled() {
+            self.accounting.update(|selected| selected.abandoned = true);
             self.ended = true;
             return Some(Err(ModelError::Cancelled));
         }
         match self.received.recv() {
-            Ok(event) => Some(event),
+            Ok(event) => {
+                if let Ok(ModelEvent::Stop(reason)) = &event {
+                    self.ended = match reason {
+                        ouro_core::StopReason::Other(reason) => {
+                            ModelError::refusal(reason).is_none()
+                        }
+                        _ => true,
+                    };
+                }
+                Some(event)
+            }
             Err(_) => {
                 self.ended = true;
                 None
@@ -298,6 +412,9 @@ impl Iterator for Receiving {
 
 impl Drop for Receiving {
     fn drop(&mut self) {
+        if !self.ended {
+            self.accounting.update(|selected| selected.abandoned = true);
+        }
         self.cancel.cancel();
     }
 }

@@ -1,1 +1,3 @@
 A message-sense chat whose model request has sent nothing for 30 seconds asks the same question once more beside the original. Either request can supply the single reply and tool calls; a progressing request and a job keep their existing behavior. The discarded request's reported tokens are recorded separately, including late delivery, and an interrupted request explicitly leaves its usage incomplete rather than pretending it cost nothing.
+
+The same protection remains available after a transient provider refusal. An empty completion cannot displace the other request's answer, and cancelling a reply preserves its available partial and late usage without counting a completed answer twice.

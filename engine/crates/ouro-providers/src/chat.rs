@@ -568,4 +568,8 @@ impl Decoder for ChatDecoder {
     fn done(&self) -> bool {
         self.done
     }
+
+    fn interrupted_usage(&mut self) -> Option<ouro_core::exec::Usage> {
+        self.usage.take()
+    }
 }

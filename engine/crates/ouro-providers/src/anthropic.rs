@@ -730,4 +730,9 @@ impl Decoder for AnthropicDecoder {
     fn done(&self) -> bool {
         self.done
     }
+
+    fn interrupted_usage(&mut self) -> Option<Usage> {
+        let usage = std::mem::take(&mut self.usage);
+        (usage != Usage::default()).then_some(usage)
+    }
 }
