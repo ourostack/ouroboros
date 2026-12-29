@@ -1,0 +1,1 @@
+`ouro-v2 doctor` now waits for three slow `ouro` updates in a row before turning red. It counts an unreachable source, timeouts at every install source, a slow version check and a timeout of the whole update together. A successful pass resets the count. A completed install error still turns doctor red immediately, even if another source timed out.

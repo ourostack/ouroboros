@@ -89,6 +89,16 @@ describe("what keeps ouro up to date on a Mac", () => {
     expect(message).not.toContain("updates it now")
   })
 
+  it("reads older install counts and the combined slow streak from doctor", () => {
+    bundle("slugger", "{}", "rust-v2")
+    ouroV2Ran(1, { ok: false, says: "install-timed-out: every source timed out", install_timeouts: 2 })
+    expect(macUpdates(home)).toMatchObject({ by: "ouro-v2", works: true })
+    for (const [unreachable, works] of [[1, true], [2, true], [3, false]] as const) {
+      ouroV2Ran(1, { ok: false, says: "`ouro self-update` was stopped after 45 min", unreachable })
+      expect(macUpdates(home)).toMatchObject({ by: "ouro-v2", works })
+    }
+  })
+
   it("is v1's alone on a Mac with a v1 agent, or none", () => {
     expect(macUpdates(home)).toEqual({ by: "nothing" })
     bundle("slugger", JSON.stringify({ autoUpdate: false }), "rust-v2")

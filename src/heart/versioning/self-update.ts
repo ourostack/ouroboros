@@ -138,7 +138,7 @@ function installNotServedYet(error: unknown, text: string, version: string): boo
 }
 
 async function trackWait(deps: SelfUpdateDeps, previous: SelfUpdateState | null, state: SelfUpdateState, summary: string, now: number): Promise<void> {
-  const waiting = state.outcome === "deferred" || state.outcome === "install-failed" || state.outcome === "check-timed-out"
+  const waiting = state.outcome === "deferred" || state.outcome === "install-failed" || state.outcome === "install-timed-out" || state.outcome === "check-timed-out"
   if (!waiting && !(state.outcome === "unreachable" && previous?.deferredSince)) return
 
   // A different download or a transient lookup failure isn't progress. Older records only
@@ -522,6 +522,13 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
     }
   } catch (error) {
     const said = errorText(error)
+    if (error instanceof ReleaseInstallError && error.allTimedOut) {
+      return finish("install-timed-out", {
+        summary: `every source timed out installing ${latest}; ${currentVersion ? `staying on ${currentVersion}` : "no version was activated"}`,
+        detail: said,
+        latestVersion: latest,
+      })
+    }
     // Wait quietly only when every source said "not served yet"; one mirror's ETARGET must not hide another source's real failure.
     if (installNotServedYet(error, said, latest)) {
       return finish("deferred", {
