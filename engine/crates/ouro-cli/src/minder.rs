@@ -1211,6 +1211,9 @@ mod tests {
         }
     }
 
+    /// What a daemon leaves behind by each look.
+    type Leaves<'a> = &'a dyn Fn(&Agent, u64);
+
     #[test]
     fn a_record_that_shows_no_progress_never_puts_off_the_stop() {
         let none = |_: &Agent, _: u64| ();
@@ -1220,7 +1223,7 @@ mod tests {
         // Left by the daemon before it, and one with times still to come.
         let anothers = |agent: &Agent, look: u64| agent.wrote(6, look, 1, 1);
         let ahead = |agent: &Agent, look: u64| agent.wrote(7, look, -3600, 1);
-        let records: [(&dyn Fn(&Agent, u64), &str); 4] = [
+        let records: [(Leaves<'_>, &str); 4] = [
             (&none, "no record of its progress"),
             (&garbled, "no record of its progress"),
             (&anothers, "no record of its progress"),
