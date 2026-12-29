@@ -599,14 +599,13 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .map(|lanes| lanes.into_iter().flatten().map(|r| r.id).collect());
     let shown = match memory_tools(daemon, store).promise(&id) {
         // Before anything is clipped: a secret cut short no longer looks like one.
-        Ok(shown) => {
-            shown.map(|shown| ouro_core::redact::hide_link_keys_in(&redactor.redact_value(&shown)))
-        }
+        // Asked for by its id, so its links are whole, as a message's are in `sessions --message`.
+        Ok(shown) => shown.map(|shown| redactor.redact_value(&shown)),
         Err(problem) => {
             return finish(store_failure("obligations", problem, daemon), "", &redactor);
         }
     };
-    let Some(mut shown) = shown else {
+    let Some(shown) = shown else {
         let ids = match ids {
             Ok(ids) => ids,
             Err(problem) => {
@@ -652,9 +651,7 @@ fn show_promise(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
             let saved = saved_sessions(daemon).unwrap_or_default();
             saved.iter().any(|s| s["id"] == session.as_str())
         });
-    let mut lines = promise_lines(&shown);
-    say_whole_link(&mut shown, &mut lines);
-    let text = lines.join("\n");
+    let text = promise_lines(&shown).join("\n");
     out.data = Some(shown);
     out.next = session
         .map(|session| {

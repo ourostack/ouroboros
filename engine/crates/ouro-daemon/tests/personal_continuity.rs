@@ -461,6 +461,7 @@ fn a_session_finishes_a_step_by_the_name_it_was_shown() {
         refused.contains(shown) && !refused.contains(link),
         "{refused}"
     );
+    assert!(refused.contains("obligations --show"), "{refused}");
     assert_eq!(other(shown).unwrap()["left"], 2);
     // Two steps read alike with their keys hidden, so neither is guessed.
     let alike = "read https://plans.example/s/[REDACTED:link-key]";

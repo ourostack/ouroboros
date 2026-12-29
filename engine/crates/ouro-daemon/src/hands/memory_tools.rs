@@ -1105,8 +1105,17 @@ impl ToolExecutor for MemoryTools {
         };
         match result {
             Ok(text) => ToolOutcome::ok(text),
-            // It can quote what another session wrote in a promise.
-            Err(err) => ToolOutcome::error(ouro_core::redact::hide_link_keys(&err)),
+            Err(err) => {
+                // It can quote what another session wrote in a promise.
+                let mut shown = ouro_core::redact::hide_link_keys(&err);
+                if shown != err {
+                    shown.push_str(&format!(
+                        ". {}",
+                        crate::recent_exchange::WHOLE_LINK_IN_RECORD
+                    ));
+                }
+                ToolOutcome::error(shown)
+            }
         }
     }
 }

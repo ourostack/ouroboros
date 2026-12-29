@@ -858,6 +858,30 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
     let obls = client.obligations().unwrap();
     assert!(obls["outward"][0]["title"].is_string());
 
+    // Made up: it opens nothing. The companion a person reads gets the working link; what an agent
+    // reads of its promises hides the key and says how to read it.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let mut owed = store.list("obligations").unwrap().remove(0);
+    owed.body["title"] = json!(format!("Update {link}"));
+    owed.body["steps"] = json!([{"step": format!("read {link}"), "done": null}]);
+    owed.body["note"] = json!(format!("it is at {link}"));
+    store
+        .put_record("obligations", &owed.id, &owed.body)
+        .unwrap();
+    let whole = client.obligations().unwrap();
+    assert_eq!(whole["outward"][0]["title"], format!("Update {link}"));
+    let acted = client.action("inspect_obligations", &json!({})).unwrap();
+    for shown in [&acted["data"], &daemon.obligations_snapshot().unwrap()] {
+        let text = shown.to_string();
+        assert!(!text.contains("q7Zt0VbX3nLr"), "{text}");
+        assert_eq!(text.matches("/s/[REDACTED:link-key]").count(), 4, "{text}");
+        let how = shown["hidden"].as_str().unwrap();
+        assert!(how.contains("ouro-v2 obligations --show"), "{how}");
+        assert_eq!(shown["outward"][0]["id"], owed.id.as_str());
+    }
+    assert!(!acted.to_string().contains("q7Zt0VbX3nLr"), "{acted}");
+
     let senses = client.senses().unwrap();
     assert!(senses["senses"][0]["name"].is_string() && senses["senses"][0]["paused"].is_boolean());
 

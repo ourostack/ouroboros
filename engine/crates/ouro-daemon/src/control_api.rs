@@ -1298,7 +1298,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                 }
             }
         }
-        ("GET", ["v1", "obligations"]) => match state.daemon.obligations_snapshot() {
+        ("GET", ["v1", "obligations"]) => match state.daemon.promises_whole() {
             Ok(mut data) => {
                 data["cares_page"] = state.daemon.cares_page();
                 HttpResp::json(200, "OK", &data)
