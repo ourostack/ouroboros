@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        round: [1, 2]
+        round: [1, 2, 3]
         chat: [done]
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +29,7 @@ jobs:
       - name: Build the versions
         working-directory: small-machine
         run: |
-          npm pack --silent @ouro.bot/cli@0.1.0-alpha.3306; mv ouro.bot-cli-*.tgz ouro.tgz
+          npm pack --silent @ouro.bot/cli@0.1.0-alpha.3446; mv ouro.bot-cli-*.tgz ouro.tgz
           docker build -q -t ouro-standin:release .
           docker run --rm ouro-standin:release sh -c 'P=/ouro/node_modules/@ouro.bot/cli; grep -m1 "\"version\"" $P/package.json; cat $P/vendor/desk/.ouro-desk.json' | tee -a "$GITHUB_STEP_SUMMARY"
           docker save ouro-standin:release | limactl shell --workdir / small sudo docker load
