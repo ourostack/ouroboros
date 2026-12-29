@@ -242,10 +242,10 @@ describe("ouro connect a2a on ouro-v2", () => {
     const before = files.map((file) => fs.readFileSync(file))
     const here = mac()
 
-    for (const args of [[], ["--host", "0.0.0.0"], ["--port", "19000"]]) {
+    for (const args of [[], ["--host", "0.0.0.0", "--port", "19000"], ["--public-url", "https://ada.example"], ["--port", "19000", "--public-url", "https://ada.example"]]) {
       await expect(here.connect("a2a", ...args)).rejects.toMatchObject({
         code: "v1-vault-unread",
-        message: expect.stringMatching(/A2A address.*vault is locked.*Nothing was changed.*ouro vault unlock --agent ada/),
+        message: expect.stringMatching(/^The address other agents reach ada at.*vault is locked.*Nothing was changed.*ouro vault unlock --agent ada\nTo go on without it, give all of --host, --port and --public-url\.$/),
       })
     }
     expect(here.runV2Command).not.toHaveBeenCalled()
@@ -254,7 +254,7 @@ describe("ouro connect a2a on ouro-v2", () => {
     expect(store.key).toBe(own.seed)
   })
 
-  it("uses defaults when no address is saved, and accepts an explicit public URL if the vault is unreadable", async () => {
+  it("uses defaults when no address is saved, and needs no vault when the whole address is given", async () => {
     const own = await key()
     known(own.did)
     store.key = own.seed
@@ -263,14 +263,13 @@ describe("ouro connect a2a on ouro-v2", () => {
 
     await here.connect("a2a")
     store.vault = { ok: false, reason: "unavailable", error: "vault is locked." }
-    await here.connect("a2a", "--public-url", "https://ada.example")
+    vi.mocked(refreshMachineRuntimeCredentialConfig).mockClear()
     await here.connect("a2a", "--host", "0.0.0.0", "--port", "19000", "--public-url", "https://ada.example")
+    expect(refreshMachineRuntimeCredentialConfig).not.toHaveBeenCalled()
     expect(here.asked()).toEqual([
       `--listen 127.0.0.1:${defaultA2APort("ada")}`,
-      `--listen 127.0.0.1:${defaultA2APort("ada")} --public-url https://ada.example`,
       "--listen 0.0.0.0:19000 --public-url https://ada.example",
     ])
-    expect(here.deps.writeStdout).toHaveBeenCalledWith(expect.stringContaining("Couldn't read ada's saved A2A address"))
   })
 
   it("uses an existing v2 listener without reading the saved v1 address", async () => {

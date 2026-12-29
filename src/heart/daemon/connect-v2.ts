@@ -779,10 +779,10 @@ async function readMachineConfig(agent: string, machineId: string) {
 }
 
 /** What the vault says of A2A on this machine: its key, and where it listened. */
-async function v1A2AConfig(agent: string, machineId?: string, forAddress = false): Promise<Record<string, unknown>> {
+async function v1A2AConfig(agent: string, machineId?: string, what = `key other agents know ${agent} by`, without = ""): Promise<Record<string, unknown>> {
   if (!machineId) return {}
   const { config, problem } = await readMachineConfig(agent, machineId)
-  if (problem) throw new Error(`The ${forAddress ? "A2A address" : "key other agents know " + agent + " by"} may be in ${agent}'s vault, which can't be read: ${problem} Nothing was changed. Run: ouro vault unlock --agent ${shellArg(agent)}`)
+  if (problem) throw new Error(`The ${what} may be in its vault, which can't be read: ${problem} Nothing was changed. Run: ouro vault unlock --agent ${shellArg(agent)}${without}`)
   return config
 }
 
@@ -836,13 +836,12 @@ async function connectA2A(agent: string, command: ConnectCommand, deps: OuroCliD
     .catch((error: Error) => { throw connectRefusal("a2a-key-unsettled", error.message) })
   if (copiedTo) deps.writeStdout(`Copied ${agent}'s A2A key from its vault to ${copiedTo}, so other agents still know it. It stays there whatever comes next.`)
   const listen = a2aListen(agent, deps)
+  const readSaved = () => v1A2AConfig(agent, machineId, `address other agents reach ${agent} at`, "\nTo go on without it, give all of --host, --port and --public-url.")
+    .catch((error: Error) => { throw connectRefusal("v1-vault-unread", error.message) })
+  const allGiven = command.a2aHost !== undefined && command.port !== undefined && command.a2aPublicUrl !== undefined
   const now = listen
     ? { host: listen.slice(0, listen.lastIndexOf(":")), port: listen.slice(listen.lastIndexOf(":") + 1), publicUrl: undefined }
-    : ((v1Config ?? await v1A2AConfig(agent, machineId, true).catch((error: Error) => {
-      if (command.a2aPublicUrl === undefined) throw connectRefusal("v1-vault-unread", error.message)
-      deps.writeStdout(`Couldn't read ${agent}'s saved A2A address. Using the given public URL and defaults for any host or port not given.`)
-      return {} as Record<string, unknown>
-    })).a2a ?? {}) as { host?: string; port?: number; publicUrl?: string }
+    : ((v1Config ?? (allGiven ? {} : await readSaved())).a2a ?? {}) as { host?: string; port?: number; publicUrl?: string }
   const host = command.a2aHost ?? now.host ?? A2A_DEFAULT_HOST
   const port = command.port ?? now.port ?? defaultA2APort(agent)
   const publicUrl = command.a2aPublicUrl ?? now.publicUrl
