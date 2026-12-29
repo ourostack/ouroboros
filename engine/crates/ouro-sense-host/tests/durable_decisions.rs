@@ -1051,6 +1051,38 @@ fn an_approve_sent_again_while_the_first_is_acted_on_never_answers_the_other_req
 }
 
 #[test]
+fn an_approve_sent_again_while_the_reply_is_on_its_way_never_answers_the_other_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    for (key, text) in [("m1", "/ask deploy"), ("m2", "/ask publish")] {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    // The chat app holds the first reply, so the host can't know yet that it landed.
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    *rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    client.send_inbound(&dm("m3", "1")).unwrap();
+    gate.wait_reached(1);
+    // The app hears that a message is in only once it is done with the reply it holds.
+    std::thread::scope(|s| {
+        s.spawn(|| client.send_inbound(&dm("m4", "approve")).unwrap());
+        wait_for("the second word is in", || {
+            rig.store.turn_attempt(&turn_key("m4")).unwrap().is_some()
+        });
+        gate.release();
+    });
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(
+        rec.texts()[2..],
+        ["cp-deploy approved=true", WHICH_BUT_PUBLISH]
+    );
+    stop(rig, client);
+}
+
+#[test]
 fn an_approve_sent_again_between_two_attempts_never_answers_the_other_request() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
