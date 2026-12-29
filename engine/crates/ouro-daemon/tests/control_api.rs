@@ -1409,7 +1409,7 @@ fn spawn_delayed_http_server(
                 break;
             };
             workers.push(std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
                 let _ = reader.read_line(&mut request_line);
@@ -1472,9 +1472,10 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     let (base_url, server_handle) = spawn_delayed_http_server(Duration::from_millis(350), 6);
     let client = ControlClient::new(&base_url, "tok")
         .with_read_timeout(Duration::from_millis(120))
-        .with_turn_timeout(Duration::from_millis(2_000));
+        // #5119, 2026-12-29: only the negative read/turn cases use the short limit.
+        .with_turn_timeout(Duration::from_secs(10));
     assert_eq!(client.read_timeout(), Duration::from_millis(120));
-    assert_eq!(client.turn_timeout(), Duration::from_millis(2_000));
+    assert_eq!(client.turn_timeout(), Duration::from_secs(10));
 
     // Snappy control/read endpoints respect the short read timeout.
     let health_err = client.health().unwrap_err();

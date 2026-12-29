@@ -140,9 +140,8 @@ fn a_call_that_shows_no_progress_times_out() {
     assert!(matches!(err, McpError::Timeout { .. }), "{err:?}");
 }
 
-/// How long a call may go without progress in the test below. Its server shows some every 100 ms,
-/// so a busy machine has room to pause.
-const CALL_LIMIT: Duration = Duration::from_secs(2);
+/// #5119, 2026-12-29: healthy progress gets ten seconds even on a busy test machine.
+const CALL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Answers a server's question only after the call's limit.
 struct SlowThinker;
@@ -167,7 +166,8 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_lon
             if asked["method"] == "initialize" {
                 tell(crate::common::init_result(&asked["id"]));
             } else if asked["method"] == "tools/call" {
-                for step in 0..25 {
+                let steps = (CALL_LIMIT.as_millis() + 500) / 100;
+                for step in 0..steps {
                     std::thread::sleep(Duration::from_millis(100));
                     tell(
                         json!({"jsonrpc": "2.0", "method": "notifications/progress", "params":
