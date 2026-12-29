@@ -1,0 +1,49 @@
+name: probe-linux
+on:
+  push:
+    branches: ["probe/busy-peer-6"]
+permissions:
+  contents: read
+jobs:
+  alone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash {0}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          r() { n=$1; shift; "$@" > "$RUNNER_TEMP/$n.log" 2>&1; x=$?; echo "RESULT $n exit $x"; [ $x = 0 ] || bad=1; grep -A3 "panicked at" "$RUNNER_TEMP/$n.log"; grep -E "^(error|warning: unused|test .*FAILED|test result|failures:|Diff in)|panicked at|^ +--> " "$RUNNER_TEMP/$n.log" | sort | uniq -c | head -60; }
+          r fmt cargo fmt --all --check
+          r clippy cargo clippy --locked -p ouro-sense-host -p ouro-daemon -p ouro-sense-sdk -p sense-a2a -p ouro-arc --all-targets -- -D warnings
+          r host cargo test --locked --no-fail-fast -p ouro-sense-host
+          r sdk cargo test --locked --no-fail-fast -p ouro-sense-sdk
+          r a2a cargo test --locked --no-fail-fast -p sense-a2a
+          r checks cargo test --locked --no-fail-fast -p ouro-daemon -p ouro-arc
+          [ -z "$bad" ] || { cat "$RUNNER_TEMP/clippy.log" | tail -150; echo "RESULT FAILED, read the lines above" | tee -a "$GITHUB_STEP_SUMMARY"; }
+  old:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash {0}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          t() { p=$1; t=$2; cargo test --locked -p $p $t > "$RUNNER_TEMP/old.log" 2>&1; echo "RESULT broken-$t exit $? (101 expected)"; grep -A3 -E "panicked at|^error|^test result: F" "$RUNNER_TEMP/old.log"; }
+          git fetch -q --depth 1 origin 2e108f1b412cccd0be403fc44269f9ac2d6becb5 || echo "RESULT nofetch exit 9"
+          git checkout FETCH_HEAD -- crates/ouro-daemon/src crates/ouro-sense-host/src crates/ouro-arc/src
+          sed -i 's/, &\[\]),*$/)/; s/, &\[\])/)/' crates/ouro-daemon/tests/proactive_send.rs
+          t ouro-daemon a_question_answered_with_a_file_is_not_answered_again
+          t ouro-daemon a_note_whose_fate_changes
+          git fetch -q --depth 1 origin 7937244b5cb6f3df9ae48e94dd5ec8b4b935ba4d || echo "RESULT nofetch2 exit 9"
+          git checkout FETCH_HEAD -- crates/ouro-daemon/src crates/ouro-sense-host/src crates/ouro-arc/src
+          t ouro-sense-host a_busy_send_that_could_not_be_kept
+          t ouro-sense-host after_a_restart_a_question_is_answered
+          t ouro-sense-host a_refusal_after_an_approval_is_told
+          t ouro-sense-host after_a_restart_a_send_that_failed
